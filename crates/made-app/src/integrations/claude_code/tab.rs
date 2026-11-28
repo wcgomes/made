@@ -71,6 +71,11 @@ pub(crate) struct ClaudeTabState {
     remote_owned: bool,
     /// A listing trigger detected for the remote tab, until it is sent.
     remote_trigger: bool,
+    /// The remote tab's attach-time snapshot already held a live owned
+    /// session, which emits no protocol status until its next state change.
+    remote_live_at_attach: bool,
+    /// When the first hook-derived event arrived after that attach.
+    remote_hook_event_at: Option<Instant>,
 }
 
 impl ClaudeTabState {
@@ -87,6 +92,8 @@ impl ClaudeTabState {
             remote_hooks: None,
             remote_owned: false,
             remote_trigger: false,
+            remote_live_at_attach: false,
+            remote_hook_event_at: None,
         }
     }
 
@@ -105,6 +112,23 @@ impl ClaudeTabState {
     /// is pending.
     pub(crate) fn set_remote_detection(&mut self, detected: Option<bool>) {
         self.remote_detected = detected;
+    }
+
+    /// Record whether the attach-time snapshot of this remote tab held a live
+    /// owned session. The flag intentionally stays set after that session
+    /// ends: `live_session` guards the row and the presence-loss reset in
+    /// `poll` clears it.
+    pub(crate) fn note_remote_attach_snapshot(&mut self, live: bool) {
+        self.remote_live_at_attach = live;
+        self.remote_hook_event_at = None;
+    }
+
+    /// Record a hook-derived status change; only the first one after an attach
+    /// to a live session counts.
+    pub(crate) fn note_remote_hook_event(&mut self, now: Instant) {
+        if self.remote_live_at_attach {
+            self.remote_hook_event_at.get_or_insert(now);
+        }
     }
 
     /// Apply the server's owned-session state to a remote tab: its sessions,
@@ -183,6 +207,10 @@ impl ClaudeTabState {
                 }),
             live_session: runtime.is_some_and(|runtime| runtime.tab.session_count() > 0),
             protocol_observed: runtime.is_some_and(|runtime| runtime.tab.protocol_status_seen()),
+            live_at_attach: remote && self.remote_live_at_attach,
+            hook_event_age: self
+                .remote_hook_event_at
+                .map(|at| Instant::now().saturating_duration_since(at)),
         })
     }
 
@@ -190,6 +218,24 @@ impl ClaudeTabState {
     #[cfg(test)]
     pub(crate) fn set_plugin(&mut self, plugin: Option<PathBuf>) {
         self.plugin = plugin;
+    }
+
+    /// When the first hook-derived status change arrived after the attach.
+    #[cfg(test)]
+    pub(crate) fn remote_hook_event_at(&self) -> Option<Instant> {
+        self.remote_hook_event_at
+    }
+
+    /// Whether the tab attached to a session that was already live.
+    #[cfg(test)]
+    pub(crate) fn remote_live_at_attach(&self) -> bool {
+        self.remote_live_at_attach
+    }
+
+    /// Replace when the first hook-derived event arrived after the attach.
+    #[cfg(test)]
+    pub(crate) fn set_remote_hook_event_at(&mut self, at: Option<Instant>) {
+        self.remote_hook_event_at = at;
     }
 
     /// Replace when Claude Code last became present in this tab.
@@ -407,6 +453,9 @@ impl TabState for ClaudeTabState {
             runtime.present_since.get_or_insert(now);
         } else if runtime.present_since.take().is_some() {
             runtime.tab.reset_observations();
+            // A Claude Code that starts later is not the one attached to.
+            self.remote_live_at_attach = false;
+            self.remote_hook_event_at = None;
         }
         // A remote directory goes to the remote workspace, never to the host
         // follow coordinator.
@@ -449,6 +498,8 @@ impl TabState for ClaudeTabState {
         self.runtime = None;
         self.remote_owned = false;
         self.remote_trigger = false;
+        self.remote_live_at_attach = false;
+        self.remote_hook_event_at = None;
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -514,6 +565,8 @@ mod tests {
             remote_hooks: None,
             remote_owned: false,
             remote_trigger: false,
+            remote_live_at_attach: false,
+            remote_hook_event_at: None,
         };
         let mut poll = |state: &mut ClaudeTabState, after: Duration| {
             let mut io = TabIo {

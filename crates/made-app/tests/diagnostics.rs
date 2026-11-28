@@ -1310,6 +1310,8 @@ mod claude_row {
             present_for: CLAUDE_GRACE + Duration::from_secs(1),
             live_session: true,
             protocol_observed: true,
+            live_at_attach: false,
+            hook_event_age: None,
         }
     }
 
@@ -1454,6 +1456,77 @@ mod claude_row {
                 DiagnosticsPill::Degraded,
                 "Claude Code status protocol is unavailable.".to_owned()
             )
+        );
+    }
+
+    #[test]
+    fn a_session_live_at_attach_waits_for_its_status_until_the_grace_after_a_hook_event() {
+        const WAITING: &str =
+            "Waiting for Claude Code status; it appears after the next interaction.";
+        let waiting = ClaudeDiagnosticsInputs {
+            protocol_observed: false,
+            live_at_attach: true,
+            ..ready()
+        };
+        // The badge is the starting state's, whatever the time present.
+        assert_eq!(
+            row(waiting),
+            (DiagnosticsPill::Inactive, WAITING.to_owned())
+        );
+        assert_eq!(
+            row(ClaudeDiagnosticsInputs {
+                present_for: Duration::from_secs(1),
+                ..waiting
+            }),
+            (DiagnosticsPill::Inactive, WAITING.to_owned())
+        );
+        // A hook event inside the grace keeps waiting; one grace later it ends.
+        assert_eq!(
+            row(ClaudeDiagnosticsInputs {
+                hook_event_age: Some(Duration::from_secs(1)),
+                ..waiting
+            })
+            .1,
+            WAITING
+        );
+        assert_eq!(
+            row(ClaudeDiagnosticsInputs {
+                hook_event_age: Some(CLAUDE_GRACE),
+                ..waiting
+            }),
+            (
+                DiagnosticsPill::Degraded,
+                "Claude Code status protocol is unavailable.".to_owned()
+            )
+        );
+        // A protocol status ends the wait at once.
+        assert_eq!(
+            row(ClaudeDiagnosticsInputs {
+                protocol_observed: true,
+                ..waiting
+            }),
+            (
+                DiagnosticsPill::Ready,
+                "Claude Code session follow is ready.".to_owned()
+            )
+        );
+        // Other states keep precedence, and a session that started after the
+        // attach is unchanged.
+        assert_eq!(
+            row(ClaudeDiagnosticsInputs {
+                live_session: false,
+                ..waiting
+            })
+            .1,
+            "Claude Code session-status hooks are unavailable."
+        );
+        assert_eq!(
+            row(ClaudeDiagnosticsInputs {
+                live_at_attach: false,
+                ..waiting
+            })
+            .1,
+            "Claude Code status protocol is unavailable."
         );
     }
 
@@ -1711,6 +1784,8 @@ mod copied_report_characterization {
             present_for: CLAUDE_GRACE + Duration::from_secs(1),
             live_session: true,
             protocol_observed: true,
+            live_at_attach: false,
+            hook_event_age: None,
         }
     }
 
