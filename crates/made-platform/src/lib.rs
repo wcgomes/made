@@ -159,6 +159,8 @@ pub mod macos;
 #[cfg(feature = "desktop")]
 pub mod native_backdrop;
 #[cfg(feature = "desktop")]
+pub mod trash;
+#[cfg(feature = "desktop")]
 pub mod update;
 #[cfg(target_os = "windows")]
 pub mod windows;

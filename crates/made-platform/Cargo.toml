@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = ["desktop"]
-desktop = ["dep:arboard", "dep:image", "dep:raw-window-handle", "dep:objc2", "dep:objc2-app-kit", "dep:velopack", "dep:ureq", "dep:semver", "dep:url", "dep:sha2", "dep:serde", "dep:serde_json"]
+desktop = ["dep:arboard", "dep:image", "dep:raw-window-handle", "dep:objc2", "dep:objc2-app-kit", "dep:velopack", "dep:ureq", "dep:semver", "dep:url", "dep:sha2", "dep:serde", "dep:serde_json", "dep:trash"]
 # Test-only: exposes the injectable update transport used by the tamper,
 # redirect and allowlist tests. Never enabled by a release build.
 update-test-seam = ["desktop"]
@@ -44,6 +44,12 @@ url = { version = "2.5", optional = true }
 sha2 = { version = "0.10", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
+# Operating-system trash for explorer deletes: the macOS Trash (NSFileManager,
+# no osascript or Finder permission), the Windows Recycle Bin and the
+# freedesktop.org trash implemented in pure Rust (no D-Bus, GIO or portal
+# library, so no new Linux runtime prerequisite under REL-04). The portal
+# backend stays off for that reason.
+trash = { version = "5.4", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Optional NSVisualEffectView vibrancy; the in-app glass remains the fallback.

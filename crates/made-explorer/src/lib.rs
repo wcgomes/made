@@ -17,9 +17,10 @@
 //! the workspace. Directory loads read exactly one directory, preview reads are
 //! capped at 2 MiB and binary-guarded, highlighting is capped at
 //! [`highlight::HIGHLIGHT_SIZE_LIMIT`] so it stays off the hot path for large
-//! files. The only workspace write in this crate is [`save::save_file`], an
-//! explicit, all-or-nothing save of one document behind the owning root's
-//! guard; the preview loader, tree and watcher never write.
+//! files. The workspace writes in this crate are [`save::save_file`], an
+//! explicit, all-or-nothing save of one document, and the guarded, explicit
+//! operations of [`file_ops`], all behind the owning root's guard; the preview
+//! loader, tree and watcher never write.
 //!
 //! # Thread safety
 //!
@@ -36,6 +37,7 @@
 //! events through the model APIs so older work is rejected after a root switch.
 
 pub mod document;
+pub mod file_ops;
 pub mod highlight;
 pub mod paths;
 pub mod preview;
@@ -46,6 +48,9 @@ pub mod tree;
 pub mod watch;
 
 pub use document::{Document, LineEnding, LineEndingStyle, PreparedSave};
+pub use file_ops::{
+    validate_name, FileOpDone, FileOpError, FileOpOutcome, FileOps, NameError, NameRules,
+};
 pub use highlight::HIGHLIGHT_SIZE_LIMIT;
 pub use paths::{PathError, PathGuard};
 pub use preview::{Preview, PreviewKind, PreviewLoader, BINARY_SNIFF_LEN, PREVIEW_SIZE_LIMIT};
