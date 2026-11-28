@@ -1,0 +1,62 @@
+// Made fixture: SCSS with variables, mixins, nesting and control flow.
+// Authored for this repository; MIT, same as the repository LICENSE.
+@use "sass:math";
+@import "variables";
+
+$primary: #0d6efd !default;
+$gap: 1rem;
+$breakpoints: (sm: 576px, md: 768px, lg: 992px);
+
+@mixin respond($name) {
+  @media (min-width: map-get($breakpoints, $name)) {
+    @content;
+  }
+}
+
+@function rem($px, $base: 16) {
+  @return math.div($px, $base) * 1rem;
+}
+
+%btn-base {
+  display: inline-block;
+  padding: rem(6) rem(12);
+}
+
+.btn {
+  @extend %btn-base;
+  color: darken($primary, 10%);
+  border: 1px solid transparent;
+
+  &:hover,
+  &:focus {
+    background: lighten($primary, 40%);
+  }
+
+  &--large {
+    padding: $gap * 2;
+  }
+
+  .icon {
+    margin-right: #{$gap / 2};
+  }
+
+  @include respond(md) {
+    display: block;
+  }
+}
+
+@each $name, $width in $breakpoints {
+  .container-#{$name} {
+    max-width: $width;
+  }
+}
+
+@for $i from 1 through 3 {
+  .m-#{$i} { margin: #{$i * 4}px; }
+}
+
+@if $primary == #0d6efd {
+  .is-default { color: $primary; }
+} @else {
+  .is-custom { color: $primary; }
+}

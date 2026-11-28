@@ -2,20 +2,25 @@
 //! 2.13-2.14).
 //!
 //! Highlighting is a SHOULD. `syntect` is used with its pure-Rust regex engine
-//! so the explorer needs no C or oniguruma dependency. Unsupported extensions,
-//! binary-looking content, oversized content, and any highlighter error fall
-//! back to plain text with the same owned span shape.
+//! so the explorer needs no C or oniguruma dependency. Grammars come from the
+//! `two-face` crate (the `bat` project's curated set, compiled in, so they work
+//! offline); their licenses are recorded in `assets/syntaxes/`. The language is
+//! chosen by exact file name first, then by the longest matching extension.
+//! Unsupported names, binary-looking content, oversized content, and any
+//! highlighter error fall back to plain text with the same owned span shape.
 //!
 //! The output is UI-neutral: one [`HighlightedLine`] per source line, each with
 //! foreground/font-style spans. `Highlighter` performs no filesystem access; the
 //! caller passes text that already came through the preview loader and path
 //! guard.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{FontStyle, Style, Theme, ThemeSet};
-use syntect::parsing::SyntaxSet;
+use syntect::highlighting::{FontStyle, Style, Theme};
+use syntect::parsing::{SyntaxReference, SyntaxSet};
+use two_face::theme::EmbeddedThemeName;
 
 use crate::preview::BINARY_SNIFF_LEN;
 
@@ -27,8 +32,35 @@ use crate::preview::BINARY_SNIFF_LEN;
 /// cost for them.
 pub const HIGHLIGHT_SIZE_LIMIT: u64 = 256 * 1024;
 
-/// Default theme name used when available.
-pub const DEFAULT_THEME: &str = "base16-ocean.dark";
+/// Theme used for every document.
+///
+/// The former `base16-ocean.dark` leaves property names, most values and
+/// punctuation in the default text color, so a stylesheet looked uncolored
+/// apart from its selectors. Catppuccin Mocha colors those scopes and keeps
+/// every color readable on the dark file view card.
+const DEFAULT_THEME: EmbeddedThemeName = EmbeddedThemeName::CatppuccinMocha;
+
+/// Lookup keys whose grammar is fixed regardless of what the bundled set
+/// registers: `(lowercase key, grammar name, name shown to the user)`.
+///
+/// - `.sass` must be Sass, not Haml (both register it).
+/// - `.mjs` and `.cjs` are JavaScript modules.
+/// - `.jsx` uses the TSX grammar, which parses JSX, and is shown as JSX.
+/// - `Containerfile` and `.gitconfig` are a Dockerfile and an INI-style file.
+const FIXED_KEYS: &[(&str, &str, &str)] = &[
+    ("sass", "Sass", "Sass"),
+    ("mjs", "JavaScript", "JavaScript"),
+    ("cjs", "JavaScript", "JavaScript"),
+    ("jsx", "TypeScriptReact", "JSX"),
+    ("containerfile", "Dockerfile", "Dockerfile"),
+    (".gitconfig", "INI", "INI"),
+];
+
+/// Grammar names that are shown under a friendlier language name.
+const DISPLAY_NAMES: &[(&str, &str)] = &[("TypeScriptReact", "TSX"), ("Less", "LESS")];
+
+/// Names beginning with these prefixes are Dockerfiles (`Dockerfile.dev`).
+const DOCKERFILE_PREFIXES: &[&str] = &["dockerfile.", "containerfile."];
 
 /// RGB foreground color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -134,6 +166,8 @@ impl HighlightedFile {
 #[derive(Debug, Clone)]
 pub struct Highlighter {
     syntaxes: SyntaxSet,
+    /// Lowercase file name or extension to `(syntax index, shown name)`.
+    index: HashMap<String, (usize, String)>,
     theme: Theme,
     default_style: TextStyle,
 }
@@ -142,17 +176,13 @@ impl Highlighter {
     /// Creates a highlighter with the default syntax and theme sets.
     #[must_use]
     pub fn new() -> Self {
-        let syntaxes = SyntaxSet::load_defaults_newlines();
-        let themes = ThemeSet::load_defaults();
-        let theme = themes
-            .themes
-            .get(DEFAULT_THEME)
-            .cloned()
-            .or_else(|| themes.themes.values().next().cloned())
-            .unwrap_or_default();
+        let syntaxes = two_face::syntax::extra_newlines();
+        let index = build_index(&syntaxes);
+        let theme = two_face::theme::extra().get(DEFAULT_THEME).clone();
         let default_style = default_style(&theme);
         Self {
             syntaxes,
+            index,
             theme,
             default_style,
         }
@@ -166,7 +196,8 @@ impl Highlighter {
 
     /// Highlights `text` for `path`, or returns a plain-text fallback.
     ///
-    /// The extension selects the syntax. Unknown extensions, NUL bytes in the
+    /// The exact file name selects the syntax first, then the longest matching
+    /// extension. Unknown names, NUL bytes in the
     /// first 8 KiB, content over [`HIGHLIGHT_SIZE_LIMIT`], and parser errors all
     /// return owned plain spans instead of failing.
     #[must_use]
@@ -175,12 +206,7 @@ impl Highlighter {
             return self.plain(text);
         }
 
-        let Some(syntax) = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase)
-            .and_then(|extension| self.syntaxes.find_syntax_by_extension(&extension))
-        else {
+        let Some((syntax, shown)) = self.find_syntax(path) else {
             return self.plain(text);
         };
 
@@ -198,10 +224,36 @@ impl Highlighter {
         }
 
         HighlightedFile {
-            syntax: Some(syntax.name.clone()),
+            syntax: Some(shown.to_owned()),
             lines,
             plain_text: false,
         }
+    }
+
+    /// Finds the grammar and the language name to show for `path`: exact file
+    /// name, then `Dockerfile.<suffix>`, then the longest matching extension.
+    fn find_syntax(&self, path: &Path) -> Option<(&SyntaxReference, &str)> {
+        let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+        let hit = |key: &str| {
+            self.index
+                .get(key)
+                .map(|(position, shown)| (&self.syntaxes.syntaxes()[*position], shown.as_str()))
+        };
+        if let Some(found) = hit(&name) {
+            return Some(found);
+        }
+        if DOCKERFILE_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            return hit("dockerfile");
+        }
+        // `a.b.c` tries `b.c` and then `c`; a leading dot belongs to the name.
+        name.match_indices('.')
+            .filter(|(position, _)| *position > 0)
+            .map(|(position, _)| &name[position + 1..])
+            .filter(|extension| !extension.is_empty())
+            .find_map(hit)
     }
 
     /// Returns plain text spans without consulting the syntax set.
@@ -231,6 +283,36 @@ impl Default for Highlighter {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn build_index(syntaxes: &SyntaxSet) -> HashMap<String, (usize, String)> {
+    let shown = |name: &str| {
+        DISPLAY_NAMES
+            .iter()
+            .find(|(grammar, _)| *grammar == name)
+            .map_or(name, |(_, shown)| *shown)
+            .to_owned()
+    };
+    let mut index = HashMap::new();
+    // Later grammars win, as `SyntaxSet::find_syntax_by_extension` does.
+    for (position, syntax) in syntaxes.syntaxes().iter().enumerate() {
+        for extension in &syntax.file_extensions {
+            index.insert(
+                extension.to_ascii_lowercase(),
+                (position, shown(&syntax.name)),
+            );
+        }
+    }
+    for (key, grammar, display) in FIXED_KEYS {
+        if let Some(position) = syntaxes
+            .syntaxes()
+            .iter()
+            .position(|syntax| syntax.name == *grammar)
+        {
+            index.insert((*key).to_owned(), (position, (*display).to_owned()));
+        }
+    }
+    index
 }
 
 fn should_use_plain_text(text: &str) -> bool {
