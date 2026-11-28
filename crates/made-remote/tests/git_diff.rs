@@ -114,7 +114,7 @@ fn diff_reads_join_the_closed_read_set_as_read_only_entries() {
         GitCommand::DiffWorkingTree,
         GitCommand::DiffUntracked,
     ];
-    assert_eq!(GitCommand::ALL.len(), 17);
+    assert_eq!(GitCommand::ALL.len(), 20);
     assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
     for command in diffs {
         assert!(GitCommand::ALL.contains(&command));
@@ -147,8 +147,11 @@ fn diff_reads_join_the_closed_read_set_as_read_only_entries() {
             );
         }
     }
+    // The recoverability reads of a deletion are the other reads that take
+    // file operands.
+    let operand_reads = [GitCommand::RecoverFiles, GitCommand::RecoverStatus];
     for command in GitCommand::ALL {
-        if !diffs.contains(&command) {
+        if !diffs.contains(&command) && !operand_reads.contains(&command) {
             assert!(!command.takes_operands(), "{}", command.label());
         }
     }
@@ -179,7 +182,8 @@ fn diff_reads_join_the_closed_read_set_as_read_only_entries() {
                 "diff",
                 "for-each-ref",
                 "symbolic-ref",
-                "remote"
+                "remote",
+                "ls-files"
             ]
             .contains(&args[0]),
             "{args:?}"

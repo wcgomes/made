@@ -46,7 +46,11 @@ use made_explorer::save::{DiskState, FileSaver, FileVersion, SaveError, SavedFil
 use made_explorer::tree::{DirListing, DirRequest, EntryKind, TreeModel, TreeRow};
 use made_explorer::watch::{FsWatcher, WatchEvent, WatchEventKind};
 
+use crate::branch_switcher::{self, BranchIds, BranchRequest, BranchSwitcher, SWITCH_BRANCH};
 use crate::diagnostics::{DiagnosticLog, LogLevel};
+use crate::diff_view::{
+    diff_card_ui, DiffAction, DiffBody, DiffCard, DiffIds, DiffTarget, DiffView,
+};
 use crate::editor_view::{shared_highlighter, EditorParams, EditorView, GUTTER_WIDTH, ROW_HEIGHT};
 use crate::explorer_file_ops::{ExplorerFileOps, OpsEnv, OpsFrame, TreeEffect};
 use crate::explorer_icons;
@@ -54,7 +58,15 @@ use crate::media_view::{MediaView, SvgMode};
 use crate::sanitize::sanitize_display;
 use crate::theme;
 use crate::unsaved::{Choice, Effect, Intent, Notice, NoticeAction, SaveOutcome, UnsavedEdits};
-use crate::worktree::{ChangeKind, FolderMark, GitStatusSnapshot};
+use crate::worktree::{
+    BranchReply, ChangeKind, DiffRequest, DiffSide, FolderMark, GitDiffRead, GitStatusRow,
+    GitStatusSnapshot, GROUP_CHANGES, GROUP_MERGE, GROUP_STAGED, GROUP_UNTRACKED,
+};
+
+/// The detail that marks a root whose folder no longer exists, as when a
+/// branch switch removed it. The explorer then says so instead of the generic
+/// unavailable-root message.
+pub(crate) const ROOT_GONE: &str = "the folder no longer exists";
 
 /// Edge of the square icon slot that file and folder rows reserve, in points.
 const ENTRY_ICON_SIZE: f32 = 16.0;
@@ -65,6 +77,8 @@ const STATUS_DOT_HIT_WIDTH: f32 = 28.0;
 const MAX_TREE_RESULTS_PER_FRAME: usize = 64;
 const MAX_WATCH_EVENTS_PER_FRAME: usize = 512;
 const MAX_RELOAD_DIRS_PER_EVENT: usize = 64;
+/// How long a written file settles before its open diff is read again.
+const DIFF_REREAD_DELAY: Duration = Duration::from_millis(150);
 const MAX_PREVIEW_RESULTS_PER_FRAME: usize = 8;
 const MAX_PENDING_TREE_LOADS: usize = 64;
 const MAX_PENDING_TREE_RETRIES_PER_TICK: usize = 8;
@@ -970,12 +984,23 @@ enum ExplorerRowAction {
     Activate(usize),
 }
 
+/// The head line of the git view painted as the control that opens the branch
+/// list.
+#[derive(Debug, Clone, Copy)]
+struct HeadControl {
+    /// Where the control is, which the list hangs from.
+    rect: egui::Rect,
+    activated: bool,
+}
+
 #[derive(Debug, Default)]
 struct ExplorerCardResult {
     switch: Option<ExplorerViewKind>,
     row: Option<ExplorerRowAction>,
     git_row: Option<(usize, usize)>,
     retry: bool,
+    head: Option<HeadControl>,
+    branch_notice_dismissed: bool,
 }
 
 /// A tooltip source for a tree row. Local rows keep their path borrowed; remote
@@ -1085,6 +1110,11 @@ struct ExplorerCardView<'a> {
     scroll_to_selection: bool,
     /// Only offer Retry when the caller can actually re-request the root.
     retry_available: bool,
+    /// The head line opens the branch list, with these ids. Only a local
+    /// workspace offers it.
+    branch_ids: Option<BranchIds>,
+    /// A refusal of a branch write that arrived while the list was closed.
+    branch_notice: Option<String>,
 }
 
 /// Branch and worktree facts the explorer header needs. Made never invents a branch.
@@ -1117,6 +1147,10 @@ pub struct ExplorerGitChrome {
     pub failed: bool,
     /// A status read is in flight and no snapshot is ready yet.
     pub loading: bool,
+    /// Counts the status reads that finished, so an open diff is read again
+    /// after each one: staging outside Made writes only the index and may leave
+    /// the listed rows as they were.
+    pub serial: u64,
 }
 
 /// Explorer + preview surface for one active root.
@@ -1172,6 +1206,24 @@ pub struct ExplorerPane {
     file_ops: ExplorerFileOps,
     /// A file just created, which opens as text.
     created_open: Option<PathBuf>,
+    /// The diff of a changed file, shown in place of a file view.
+    diff: Option<DiffView>,
+    /// A diff read the workbench has not taken yet.
+    pending_diff: Option<DiffRequest>,
+    /// What the status said of the open diff's file when last looked: how it
+    /// changed and the path it came from. A different answer re-reads the diff.
+    diff_entry: Option<(ChangeKind, Option<PathBuf>)>,
+    /// The serial of the status read last seen.
+    status_serial: u64,
+    /// A diff read was handed to the workbench and has not answered.
+    diff_in_flight: bool,
+    /// The diff should be read again as soon as the read in flight answers.
+    diff_reread: bool,
+    /// When the file of the open diff was last seen to change on disk, until
+    /// the diff is read again.
+    diff_dirty_at: Option<Instant>,
+    /// The branch list popup of the head line.
+    branches: BranchSwitcher,
 }
 
 impl std::fmt::Debug for ExplorerPane {
@@ -1232,6 +1284,14 @@ impl ExplorerPane {
             git_selected: None,
             file_ops: ExplorerFileOps::default(),
             created_open: None,
+            diff: None,
+            pending_diff: None,
+            diff_entry: None,
+            status_serial: 0,
+            diff_in_flight: false,
+            diff_reread: false,
+            diff_dirty_at: None,
+            branches: BranchSwitcher::new(),
         };
         pane.install_root(root.as_ref());
         pane
@@ -1743,9 +1803,152 @@ impl ExplorerPane {
         self.request_intent(Intent::OpenFile(path));
     }
 
+    /// Open the diff of the git view row `row` of the section `title`. A row
+    /// of `Merge Changes` opens the working-tree file for resolution, a
+    /// directory opens nothing. Replacing a document with unsaved edits first
+    /// asks the user.
+    fn open_git_change(&mut self, title: &str, row: &GitStatusRow) {
+        if !row.opens_preview() {
+            return;
+        }
+        if title == GROUP_MERGE {
+            self.open_preview(row.path.clone());
+            return;
+        }
+        let side = match title {
+            GROUP_STAGED => DiffSide::Staged,
+            GROUP_UNTRACKED => DiffSide::Untracked,
+            _ => DiffSide::WorkingTree,
+        };
+        let target = DiffTarget {
+            request: DiffRequest {
+                side,
+                path: row.relative.clone(),
+                original: row.original_relative.clone(),
+            },
+            path: row.path.clone(),
+            deleted: row.kind == ChangeKind::Deleted,
+        };
+        self.preview_opened = true;
+        self.focus_preview();
+        self.request_intent(Intent::OpenDiff(target));
+    }
+
+    /// Replace the file view with the diff of `target`.
+    fn start_diff(&mut self, target: DiffTarget) {
+        self.focus_preview();
+        self.file = None;
+        self.preview = PreviewState::default();
+        self.created_open = None;
+        self.pending_diff = Some(target.request.clone());
+        let title = diff_group_title(target.request.side);
+        self.diff_entry = self.git_status.as_ref().and_then(|status| {
+            status
+                .groups
+                .iter()
+                .filter(|group| group.title == title)
+                .flat_map(|group| group.rows.iter())
+                .find(|row| row.path == target.path)
+                .map(|row| (row.kind, row.original_relative.clone()))
+        });
+        self.diff_dirty_at = None;
+        self.diff_in_flight = false;
+        self.diff_reread = false;
+        self.diff = Some(DiffView::new(target));
+    }
+
+    /// The next branch read or write the workbench should run.
+    pub fn take_branch_request(&mut self) -> Option<BranchRequest> {
+        self.branches.take_request()
+    }
+
+    /// Take what the workbench answered for the branch list.
+    pub fn apply_branch_reply(&mut self, reply: BranchReply) {
+        self.branches.apply_reply(reply);
+    }
+
+    /// The workbench could not start a write: another one still runs.
+    pub fn branch_write_busy(&mut self) {
+        self.branches.write_busy();
+    }
+
+    /// Close the branch list, as when the workspace is left.
+    pub fn close_branch_list(&mut self) {
+        self.branches.close();
+    }
+
+    /// The branch list popup.
+    pub fn branch_switcher(&self) -> &BranchSwitcher {
+        &self.branches
+    }
+
+    /// The ids of the branch list's widgets.
+    pub fn branch_ids(&self) -> BranchIds {
+        BranchIds::new(self.ui_scope)
+    }
+
+    /// The diff read the workbench should start, once.
+    pub fn take_diff_request(&mut self) -> Option<DiffRequest> {
+        let request = self.pending_diff.take();
+        self.diff_in_flight |= request.is_some();
+        request
+    }
+
+    /// The read of the open diff answered: ask again if something changed
+    /// while it ran.
+    fn diff_read_answered(&mut self) {
+        self.diff_in_flight = false;
+        if std::mem::take(&mut self.diff_reread) {
+            self.ask_for_diff();
+        }
+    }
+
+    /// Show what git answered for `request`. An answer for anything but the
+    /// diff that is open is dropped.
+    pub fn apply_diff_reply(&mut self, request: &DiffRequest, read: GitDiffRead) {
+        if let Some(diff) = self.diff.as_mut() {
+            if diff.target().request == *request {
+                diff.apply(read);
+                self.diff_read_answered();
+            }
+        }
+    }
+
+    /// [`Self::apply_diff_reply`] for an answer whose fingerprint a worker
+    /// already computed.
+    pub fn apply_diff_reply_fingerprinted(
+        &mut self,
+        request: &DiffRequest,
+        read: GitDiffRead,
+        fingerprint: u64,
+    ) {
+        if let Some(diff) = self.diff.as_mut() {
+            if diff.target().request == *request {
+                diff.apply_fingerprinted(read, fingerprint);
+                self.diff_read_answered();
+            }
+        }
+    }
+
+    /// The open diff, if any.
+    pub fn diff_view(&self) -> Option<&DiffView> {
+        self.diff.as_ref()
+    }
+
+    /// Stable widget id for a diff header action.
+    pub fn diff_action_id(&self, action: DiffAction) -> egui::Id {
+        match action {
+            DiffAction::Close => self.preview_action_id(PreviewAction::Close),
+            DiffAction::CopyPath => self.preview_action_id(PreviewAction::CopyPath),
+            other => self.ui_scope.with(("diff-action", other.label())),
+        }
+    }
+
     /// Replace the file view with a new one for `path`.
     fn start_file_view(&mut self, path: PathBuf) {
         self.focus_preview();
+        self.diff = None;
+        self.pending_diff = None;
         let Some(guard) = self.tree.as_ref().map(|tree| tree.path_guard().clone()) else {
             self.file = None;
             self.preview
@@ -1867,6 +2070,12 @@ impl ExplorerPane {
     }
 
     pub fn clear_preview(&mut self) {
+        self.diff = None;
+        self.pending_diff = None;
+        self.diff_entry = None;
+        self.diff_dirty_at = None;
+        self.diff_in_flight = false;
+        self.diff_reread = false;
         self.preview = PreviewState::default();
         self.preview_focus_pending = false;
         self.file = None;
@@ -1907,6 +2116,7 @@ impl ExplorerPane {
         match intent {
             Intent::Close => self.close_ready = true,
             Intent::OpenFile(path) => self.start_file_view(path),
+            Intent::OpenDiff(target) => self.start_diff(target),
             Intent::Refresh => self.refresh_preview(),
             Intent::CloseTab => self.close_tab_ready = true,
         }
@@ -2261,6 +2471,12 @@ impl ExplorerPane {
         self.retry_pending_tree_loads();
         self.poll_tree_results(log);
         self.poll_watch_events(log);
+        if self
+            .diff_dirty_at
+            .is_some_and(|at| at.elapsed() >= DIFF_REREAD_DELAY)
+        {
+            self.refresh_diff();
+        }
         let env = self.ops_env();
         self.file_ops.poll(env.as_ref());
         self.apply_file_op_effects(log);
@@ -2400,6 +2616,18 @@ impl ExplorerPane {
             return;
         }
         self.fs_activity = true;
+        if let Some(diff) = self.diff.as_ref() {
+            // The file behind an open diff was written: read the diff again
+            // once the writing has settled.
+            let path = &diff.target().path;
+            if events.iter().any(|event| {
+                event.kind == WatchEventKind::Rescan
+                    || event.path == *path
+                    || event.old_path.as_ref() == Some(path)
+            }) {
+                self.diff_dirty_at.get_or_insert_with(Instant::now);
+            }
+        }
         self.apply_tree_events(events, log);
     }
 
@@ -2666,11 +2894,80 @@ impl ExplorerPane {
     pub fn apply_git_chrome(&mut self, chrome: ExplorerGitChrome) {
         if !chrome.header.show_icon {
             self.source_control_open = false;
+            self.branches.close();
         }
         self.git_header = chrome.header;
         self.git_status = chrome.status;
         self.git_status_failed = chrome.failed;
         self.git_status_loading = chrome.loading;
+        self.follow_status_with_diff(chrome.serial);
+    }
+
+    /// An open diff follows the status: a change that is gone from it means `No
+    /// changes`, a change whose own entry differs from the last look (it moved
+    /// section, became a rename, was deleted) is read again with the
+    /// out-of-date banner, and every finished status read re-reads it silently.
+    fn follow_status_with_diff(&mut self, serial: u64) {
+        let seen = std::mem::replace(&mut self.status_serial, serial);
+        let (Some(diff), Some(status)) = (self.diff.as_mut(), self.git_status.as_ref()) else {
+            return;
+        };
+        let target = diff.target();
+        let title = diff_group_title(target.request.side);
+        let entry = status
+            .groups
+            .iter()
+            .filter(|group| group.title == title)
+            .flat_map(|group| group.rows.iter())
+            .find(|row| row.path == target.path)
+            .map(|row| (row.kind, row.original_relative.clone()));
+        let Some(entry) = entry else {
+            if !matches!(diff.body(), DiffBody::Ready(read) if read.content == crate::worktree::DiffContent::NoChanges)
+            {
+                diff.show_no_changes();
+            }
+            self.pending_diff = None;
+            self.diff_dirty_at = None;
+            return;
+        };
+        let known = self.diff_entry.replace(entry.clone());
+        // The first look only learns what the entry is.
+        if known.is_some_and(|known| known != entry) {
+            self.refresh_diff();
+        } else if serial != seen {
+            // Any finished status read may stand for a change that is only in
+            // the index: read again, with no out-of-date banner. A diff that
+            // comes out the same keeps what is shown.
+            if self
+                .diff
+                .as_ref()
+                .is_some_and(|diff| !matches!(diff.body(), DiffBody::Loading))
+            {
+                self.ask_for_diff();
+            }
+        }
+    }
+
+    /// Read the open diff again, keeping what it shows until the answer comes.
+    fn refresh_diff(&mut self) {
+        self.diff_dirty_at = None;
+        if let Some(diff) = self.diff.as_mut() {
+            diff.begin_refresh();
+        }
+        self.ask_for_diff();
+    }
+
+    /// Ask for the open diff to be read: now, or once the read in flight has
+    /// answered, so reads never supersede each other before any answers.
+    fn ask_for_diff(&mut self) {
+        let Some(diff) = self.diff.as_ref() else {
+            return;
+        };
+        if self.diff_in_flight {
+            self.diff_reread = true;
+        } else {
+            self.pending_diff = Some(diff.target().request.clone());
+        }
     }
 
     /// Whether the source-control view is showing. Per workspace, in memory.
@@ -2690,7 +2987,10 @@ impl ExplorerPane {
 
     /// Selected preview path, including loading and guarded error states.
     pub fn preview_path(&self) -> Option<&Path> {
-        self.preview.path.as_deref()
+        match self.diff.as_ref() {
+            Some(diff) => Some(diff.target().path.as_path()),
+            None => self.preview.path.as_deref(),
+        }
     }
 
     /// Paint the read-only file surface independently of the explorer.
@@ -2704,6 +3004,7 @@ impl ExplorerPane {
     }
 
     fn explorer_card(&mut self, ui: &mut Ui, log: &mut DiagnosticLog, layout: &theme::Layout) {
+        let card_width = ui.available_width();
         let git_open = self.source_control_open();
         let env = self.ops_env();
         let session = self.file.as_ref();
@@ -2766,6 +3067,8 @@ impl ExplorerPane {
                 git,
                 scroll_to_selection,
                 retry_available: true,
+                branch_ids: git_open.then(|| BranchIds::new(self.ui_scope)),
+                branch_notice: self.branches.notice().map(str::to_owned),
             };
             // Files only: the git view offers no file operations.
             let mut frame = root_path
@@ -2796,6 +3099,22 @@ impl ExplorerPane {
         if git_open {
             self.file_ops.close_transient();
         }
+        if result.branch_notice_dismissed {
+            self.branches.dismiss_notice();
+        }
+        match result.head.filter(|_| git_open) {
+            Some(head) => {
+                if head.activated {
+                    self.branches.toggle();
+                }
+                if self.branches.is_open() {
+                    let ids = BranchIds::new(self.ui_scope);
+                    let width = (card_width - 16.0).clamp(180.0, 320.0);
+                    self.branches.popup_ui(ui.ctx(), &ids, head.rect, width);
+                }
+            }
+            None => self.branches.close(),
+        }
         self.apply_explorer_card_result(result);
         self.apply_file_op_effects(log);
     }
@@ -2803,7 +3122,10 @@ impl ExplorerPane {
     fn apply_explorer_card_result(&mut self, result: ExplorerCardResult) {
         if let Some(switch) = result.switch {
             match switch {
-                ExplorerViewKind::Files => self.source_control_open = false,
+                ExplorerViewKind::Files => {
+                    self.source_control_open = false;
+                    self.branches.close();
+                }
                 ExplorerViewKind::Git => {
                     self.source_control_open = true;
                     self.source_control_opened = true;
@@ -2851,9 +3173,12 @@ impl ExplorerPane {
                 .cloned()
             {
                 self.git_selected = Some(row.path.clone());
-                if row.opens_preview() {
-                    self.open_preview(row.path);
-                }
+                let title = self
+                    .git_status
+                    .as_ref()
+                    .and_then(|status| status.groups.get(group_index))
+                    .map_or("", |group| group.title);
+                self.open_git_change(title, &row);
             }
         }
     }
@@ -2868,6 +3193,9 @@ impl ExplorerPane {
             // The user closed the file view and nothing stood in the way.
             self.clear_preview();
             return PreviewUiAction::Close;
+        }
+        if self.diff.is_some() {
+            return self.diff_card(ui, log, layout);
         }
         if self.preview.path.is_none() {
             // No default preview placeholder: the terminal owns the left pane
@@ -2981,6 +3309,78 @@ impl ExplorerPane {
     }
 }
 
+impl ExplorerPane {
+    /// The diff arm of the left surface: the diff card in place of a file.
+    fn diff_card(
+        &mut self,
+        ui: &mut Ui,
+        log: &mut DiagnosticLog,
+        layout: &theme::Layout,
+    ) -> PreviewUiAction {
+        let ids = DiffIds {
+            focus: self.preview_focus_id(),
+            close: self.diff_action_id(DiffAction::Close),
+            copy: self.diff_action_id(DiffAction::CopyPath),
+            unified: self.diff_action_id(DiffAction::Unified),
+            side_by_side: self.diff_action_id(DiffAction::SideBySide),
+            open_file: self.diff_action_id(DiffAction::OpenFile),
+        };
+        let scope = self.ui_scope.with("diff");
+        let focus_pending = self.preview_focus_pending;
+        let in_view = ui.ctx().memory(|memory| memory.has_focus(ids.focus));
+        let mut result = crate::diff_view::DiffCardResult::default();
+        let mut refresh = false;
+        for action in take_shortcut_actions(ui.ctx(), in_view) {
+            match action {
+                PreviewAction::Refresh => refresh = true,
+                PreviewAction::CopyPath => result.copy_path = true,
+                PreviewAction::Close => result.close = true,
+                PreviewAction::Save => {}
+            }
+        }
+        let Some(view) = self.diff.as_mut() else {
+            return PreviewUiAction::None;
+        };
+        let painted = diff_card_ui(
+            ui,
+            DiffCard {
+                view,
+                ids,
+                focus_pending,
+                scope,
+            },
+            layout,
+        );
+        self.preview_focus_pending = false;
+        let path = self
+            .diff
+            .as_ref()
+            .map(|diff| diff.target().path.clone())
+            .unwrap_or_default();
+        if result.copy_path || painted.copy_path {
+            ui.ctx()
+                .copy_text(sanitize_display(&path.display().to_string(), 4096));
+            log.record(LogLevel::Info, "diff path copied");
+        }
+        if refresh {
+            if let Some(diff) = self.diff.as_mut() {
+                diff.begin_refresh();
+                self.pending_diff = Some(diff.target().request.clone());
+            }
+        }
+        if painted.open_file {
+            self.open_preview(path);
+        } else if result.close || painted.close {
+            self.request_intent(Intent::Close);
+        }
+        if std::mem::take(&mut self.close_ready) {
+            self.clear_preview();
+            return PreviewUiAction::Close;
+        }
+        PreviewUiAction::None
+    }
+}
+
 struct LocalRows<'a> {
     rows: &'a [TreeRow],
     icons: &'a [Option<explorer_icons::IconId>],
@@ -3021,6 +3421,15 @@ impl ExplorerRowSource for LocalRows<'_> {
 
     fn selected_index(&self) -> Option<usize> {
         self.rows.iter().position(|row| row.selected)
+    }
+}
+
+/// The git view section a diff's side is listed under.
+fn diff_group_title(side: DiffSide) -> &'static str {
+    match side {
+        DiffSide::Staged => GROUP_STAGED,
+        DiffSide::WorkingTree => GROUP_CHANGES,
+        DiffSide::Untracked => GROUP_UNTRACKED,
     }
 }
 
@@ -3162,7 +3571,15 @@ fn explorer_card_ui(
                 egui::vec2(name_width, left_rect.height()),
             );
             if git_open {
-                paint_repos_aside_ui(ui, name_rect, &text, &hover, shown_name.as_deref(), scope);
+                result.head = paint_repos_aside_ui(
+                    ui,
+                    name_rect,
+                    &text,
+                    &hover,
+                    shown_name.as_deref(),
+                    scope,
+                    view.branch_ids.as_ref(),
+                );
             } else {
                 paint_clipped_label(
                     ui,
@@ -3204,10 +3621,17 @@ fn explorer_card_ui(
             26.0,
             theme::WARNING_TINT,
             theme::WARNING,
-            "Active root unavailable — showing the last folder.",
+            if unavailable == ROOT_GONE {
+                "This folder no longer exists — showing its last listing."
+            } else {
+                "Active root unavailable — showing the last folder."
+            },
             sanitize_display(unavailable, 600),
         );
         body.add_space(4.0);
+    }
+    if let (Some(ids), Some(text)) = (view.branch_ids.as_ref(), view.branch_notice.as_deref()) {
+        result.branch_notice_dismissed = branch_switcher::notice_ui(&mut body, ids, text);
     }
     if git_open {
         if let Some(git) = &view.git {
@@ -3667,6 +4091,9 @@ fn explorer_tree_rows_ui(
     }
 }
 
+/// Paint the head line and the linked-worktree name of the git view. With
+/// `control` the head is the control that opens the branch list, and its
+/// rectangle and activation are returned.
 fn paint_repos_aside_ui(
     ui: &mut Ui,
     clip: egui::Rect,
@@ -3674,24 +4101,36 @@ fn paint_repos_aside_ui(
     head_hover: &str,
     shown_name: Option<&str>,
     scope: egui::Id,
-) {
+    control: Option<&BranchIds>,
+) -> Option<HeadControl> {
     let head = sanitize_display(head, 160);
     let shown = shown_name
         .map(|name| sanitize_display(name, 160))
         .filter(|name| !name.is_empty());
-    let Some(name) = shown else {
-        if !head.is_empty() {
-            paint_clipped_label(
-                ui,
-                clip,
-                clip.left(),
-                &head,
-                clip.width(),
-                scope.with("source-control-head"),
-                Some(head_hover),
-            );
+    // With a control the tooltip belongs to it: `Switch branch` first, then
+    // the existing hover text.
+    let label_hover = |hover: &'_ str| control.is_none().then_some(hover.to_owned());
+    let head_control = |ui: &mut Ui, text_rect: egui::Rect| {
+        let ids = control?;
+        if text_rect.width() < 1.0 {
+            return None;
         }
-        return;
+        Some(head_control_ui(ui, text_rect, clip, ids, head_hover))
+    };
+    let Some(name) = shown else {
+        if head.is_empty() {
+            return None;
+        }
+        let text_rect = paint_clipped_label(
+            ui,
+            clip,
+            clip.left(),
+            &head,
+            clip.width(),
+            scope.with("source-control-head"),
+            label_hover(head_hover).as_deref(),
+        );
+        return head_control(ui, text_rect);
     };
     let gap = 4.0;
     let icon = theme::LINKED_WORKTREE_ICON;
@@ -3710,20 +4149,22 @@ fn paint_repos_aside_ui(
         head_w = (head_w - (overflow - name_cut)).max(0.0);
     }
     let mut x = clip.left();
+    let mut control_result = None;
     if head_w >= 1.0 && !head.is_empty() {
-        paint_clipped_label(
+        let text_rect = paint_clipped_label(
             ui,
             clip,
             x,
             &head,
             head_w,
             scope.with("source-control-head"),
-            Some(head_hover),
+            label_hover(head_hover).as_deref(),
         );
+        control_result = head_control(ui, text_rect);
         x += head_w + gap;
     }
     if x + icon > clip.right() {
-        return;
+        return control_result;
     }
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(x + icon * 0.5, clip.center().y),
@@ -3741,7 +4182,7 @@ fn paint_repos_aside_ui(
     if name_w < 1.0 {
         ui.interact(icon_rect, scope.with("linked-worktree"), Sense::hover())
             .on_hover_text(sanitize_display(&hover, 600));
-        return;
+        return control_result;
     }
     let text_rect = paint_clipped_label(ui, clip, x, &name, name_w, scope, None);
     ui.interact(
@@ -3750,6 +4191,47 @@ fn paint_repos_aside_ui(
         Sense::hover(),
     )
     .on_hover_text(sanitize_display(&hover, 600));
+    control_result
+}
+
+/// The head line as a keyboard-reachable control named `Switch branch`.
+fn head_control_ui(
+    ui: &mut Ui,
+    text_rect: egui::Rect,
+    clip: egui::Rect,
+    ids: &BranchIds,
+    hover: &str,
+) -> HeadControl {
+    let hit = branch_switcher::head_hit_rect(text_rect, clip);
+    let response = ui.interact(hit, ids.head(), Sense::click());
+    if response.hovered() {
+        ui.painter().rect_stroke(
+            hit,
+            CornerRadius::same(6),
+            Stroke::new(1.0, theme::BORDER_CONTROL),
+            StrokeKind::Inside,
+        );
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.has_focus() {
+        theme::paint_focus_ring(ui, hit, CornerRadius::same(6), theme::BG_HEADER);
+    }
+    let keyboard = response.has_focus()
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+        });
+    let activated = response.clicked() || keyboard;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, SWITCH_BRANCH));
+    let tooltip = if hover.is_empty() {
+        SWITCH_BRANCH.to_owned()
+    } else {
+        format!("{SWITCH_BRANCH}\n{}", sanitize_display(hover, 600))
+    };
+    response.on_hover_text(tooltip);
+    HeadControl {
+        rect: hit,
+        activated,
+    }
 }
 
 fn explorer_header_icons_ui(
@@ -4819,7 +5301,7 @@ fn paint_status_dot(
     pointer_in_strip
 }
 
-fn paint_card_header(ui: &Ui, rect: egui::Rect, layout: &theme::Layout, fill: Color32) {
+pub(crate) fn paint_card_header(ui: &Ui, rect: egui::Rect, layout: &theme::Layout, fill: Color32) {
     let radius = CornerRadius {
         nw: layout.card_radius,
         ne: layout.card_radius,
@@ -4845,7 +5327,7 @@ pub(crate) fn paint_entry_icon(ui: &Ui, center: egui::Pos2, icon: explorer_icons
     egui::Image::from_bytes(icon.uri(), icon.bytes()).paint_at(ui, rect);
 }
 
-fn tone_strip(
+pub(crate) fn tone_strip(
     ui: &mut Ui,
     layout: &theme::Layout,
     height: f32,
@@ -5295,6 +5777,8 @@ pub fn remote_explorer_ui(
         git,
         scroll_to_selection: false,
         retry_available: allow_root_retry,
+        branch_ids: None,
+        branch_notice: None,
     };
     let result = explorer_card_ui(ui, &view, scope, native_backdrop, layout, None);
     let mut actions = Vec::new();
@@ -9295,9 +9779,11 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            pane.prompt_intent(),
-            Some(&Intent::OpenFile(changed)),
+        assert!(
+            matches!(
+                pane.prompt_intent(),
+                Some(Intent::OpenDiff(target)) if target.path == changed
+            ),
             "the git view asks before replacing the document"
         );
         assert_eq!(pane.preview_path(), Some(a.as_path()));

@@ -2409,6 +2409,8 @@ impl AppModel {
             if let Some(watch) = workbench.take_remote_close() {
                 self.remote_closes.push(watch);
             }
+            // Quitting is the only place a running branch write is stopped.
+            workbench.abandon_branch_writes();
             workbench.shutdown();
         }
         for state in self.app_states.iter_mut() {

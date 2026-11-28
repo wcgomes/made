@@ -97,6 +97,26 @@ const REMOTE_LIST_ARGS: &[&str] = &["remote"];
 // The names of configuration-defined hooks (`hook.<name>.command`, git 2.54 and
 // later). Reading configuration runs no program.
 const HOOK_CONFIG_ARGS: &[&str] = &["config", "--name-only", "--get-regexp", r"^hook\."];
+// Recoverability of a deletion. The first lists every tracked path under the
+// operand with git's flags: the tag (`H` cached, `h` assume-unchanged, `S`
+// skip-worktree, `M` unmerged, ...), the mode (`160000` is a submodule) and
+// the stage (non-zero is a conflict). The second lists every path under the
+// operand that is modified, staged, conflicted, untracked or ignored; for a
+// tracked, unmodified entry it prints nothing. Both only read; neither refreshes
+// the index.
+const RECOVER_FILES_ARGS: &[&str] = &["ls-files", "-v", "-s", "-z", "--"];
+const RECOVER_STATUS_ARGS: &[&str] = &[
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+    "--ignored=matching",
+    "--ignore-submodules=dirty",
+    "--",
+];
+// The superproject's working tree when the current one is a submodule's, and
+// nothing when it is not. Reads only.
+const SUPERPROJECT_ARGS: &[&str] = &["rev-parse", "--show-superproject-working-tree"];
 const FILTER_DRIVERS_UNSCOPED_ARGS: &[&str] = &[
     "config",
     "--name-only",
@@ -245,6 +265,9 @@ pub const READ_ONLY_GIT_ARGUMENTS: &[&[&str]] = &[
     BRANCH_CURRENT_ARGS,
     REMOTE_LIST_ARGS,
     HOOK_CONFIG_ARGS,
+    RECOVER_FILES_ARGS,
+    RECOVER_STATUS_ARGS,
+    SUPERPROJECT_ARGS,
 ];
 
 /// Read-only git command surface.
@@ -308,11 +331,22 @@ pub enum GitCommand {
     /// `config --name-only --get-regexp '^hook\.'`: the names of hooks defined
     /// in configuration, each disabled by a branch write.
     HookConfig,
+    /// `ls-files -v -s -z --`: the tracked paths under an operand with their
+    /// flags, mode and stage. Run through [`GitRunner::recoverability`].
+    RecoverFiles,
+    /// `status --porcelain=v1 -z --untracked-files=all --ignored=matching
+    /// --ignore-submodules=dirty --`: everything under an operand that is not
+    /// tracked and unmodified. Follows the filter-driver rules of
+    /// [`Self::Status`].
+    RecoverStatus,
+    /// `rev-parse --show-superproject-working-tree`: the superproject of a
+    /// submodule's working tree, empty outside a submodule.
+    SuperprojectRoot,
 }
 
 impl GitCommand {
     /// Every command the module can run.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 20] = [
         Self::ShowToplevel,
         Self::Branch,
         Self::GitDir,
@@ -330,6 +364,9 @@ impl GitCommand {
         Self::BranchCurrent,
         Self::RemoteList,
         Self::HookConfig,
+        Self::RecoverFiles,
+        Self::RecoverStatus,
+        Self::SuperprojectRoot,
     ];
 
     /// Fixed argument vector for this command.
@@ -352,6 +389,9 @@ impl GitCommand {
             Self::BranchCurrent => BRANCH_CURRENT_ARGS,
             Self::RemoteList => REMOTE_LIST_ARGS,
             Self::HookConfig => HOOK_CONFIG_ARGS,
+            Self::RecoverFiles => RECOVER_FILES_ARGS,
+            Self::RecoverStatus => RECOVER_STATUS_ARGS,
+            Self::SuperprojectRoot => SUPERPROJECT_ARGS,
         }
     }
 
@@ -360,7 +400,11 @@ impl GitCommand {
     pub const fn takes_operands(self) -> bool {
         matches!(
             self,
-            Self::DiffStaged | Self::DiffWorkingTree | Self::DiffUntracked
+            Self::DiffStaged
+                | Self::DiffWorkingTree
+                | Self::DiffUntracked
+                | Self::RecoverFiles
+                | Self::RecoverStatus
         )
     }
 
@@ -369,7 +413,7 @@ impl GitCommand {
     pub(crate) const fn compares_working_tree(self) -> bool {
         matches!(
             self,
-            Self::Status | Self::DiffWorkingTree | Self::DiffUntracked
+            Self::Status | Self::DiffWorkingTree | Self::DiffUntracked | Self::RecoverStatus
         )
     }
 
@@ -393,6 +437,9 @@ impl GitCommand {
             Self::BranchCurrent => "branch-current",
             Self::RemoteList => "remote-list",
             Self::HookConfig => "hook-config",
+            Self::RecoverFiles => "recover-files",
+            Self::RecoverStatus => "recover-status",
+            Self::SuperprojectRoot => "superproject-root",
         }
     }
 }
@@ -1199,6 +1246,19 @@ impl GitRunner {
                 unknown_reason.get_or_insert_with(|| "git did not report a branch".to_owned());
                 (None, false)
             }
+            // A branch with no commit yet has no `HEAD` to abbreviate: that
+            // one failure, and no other, falls back to the symbolic ref, which
+            // still names the branch.
+            Err(error) if is_unborn_head(&error) => {
+                match self.run(GitCommand::BranchCurrent, directory) {
+                    Ok(name) if !name.is_empty() => (Some(name), false),
+                    _ => {
+                        unknown_reason
+                            .get_or_insert_with(|| format!("branch read failed: {error}"));
+                        (None, false)
+                    }
+                }
+            }
             Err(error) => {
                 unknown_reason.get_or_insert_with(|| format!("branch read failed: {error}"));
                 (None, false)
@@ -1311,6 +1371,17 @@ impl GitRunner {
             },
         }
     }
+}
+
+/// Whether `rev-parse --abbrev-ref HEAD` failed because the branch has no
+/// commit yet: git exits 128 saying `HEAD` is an unknown revision. A timeout, a
+/// spawn failure or any other failure is not that.
+fn is_unborn_head(error: &GitRunError) -> bool {
+    matches!(
+        error,
+        GitRunError::Failed { code: Some(128), stderr }
+            if stderr.contains("ambiguous argument 'HEAD'") || stderr.contains("unknown revision")
+    )
 }
 
 /// Whether `git config` refused `--show-scope` as an unknown option, as

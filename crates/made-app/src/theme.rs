@@ -1086,6 +1086,10 @@ pub enum IconGlyph {
     Refresh,
     /// Three dots: the `Host actions` menu of an SSH host.
     More,
+    /// Bin with a lid: delete the row it sits on.
+    Trash,
+    /// Tick: confirm, or mark the current choice.
+    Check,
 }
 
 /// Linked-worktree mark beside the worktree name. Not the source-control toggle.
@@ -1400,6 +1404,27 @@ fn paint_icon_with(
             for x in [-4.0, 0.0, 4.0] {
                 painter.circle_filled(point(x, 0.0), 1.2, color);
             }
+        }
+        IconGlyph::Check => {
+            line(vec![point(-4.5, 0.5), point(-1.5, 3.5), point(4.5, -3.5)]);
+        }
+        IconGlyph::Trash => {
+            // Lid with a handle, and a tapered body with two ribs.
+            line(vec![point(-5.0, -3.0), point(5.0, -3.0)]);
+            line(vec![
+                point(-1.8, -3.0),
+                point(-1.8, -5.0),
+                point(1.8, -5.0),
+                point(1.8, -3.0),
+            ]);
+            line(vec![
+                point(-3.6, -3.0),
+                point(-3.0, 5.0),
+                point(3.0, 5.0),
+                point(3.6, -3.0),
+            ]);
+            line(vec![point(-1.1, -0.5), point(-1.1, 2.5)]);
+            line(vec![point(1.1, -0.5), point(1.1, 2.5)]);
         }
         IconGlyph::LinkedWorktree => {
             // Worktree-compact: a short stem forks into two right-pointing

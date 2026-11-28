@@ -5690,7 +5690,7 @@ pub fn file_prompt_action_id(pane_id: &str, action: &str) -> egui::Id {
 fn file_prompt_reason(intent: &Intent) -> &'static str {
     match intent {
         Intent::Close => "before closing it",
-        Intent::OpenFile(_) => "before opening another file",
+        Intent::OpenFile(_) | Intent::OpenDiff(_) => "before opening another file",
         Intent::Refresh => "before reloading it from disk",
         Intent::CloseTab => "before closing this workspace",
     }

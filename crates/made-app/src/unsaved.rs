@@ -7,7 +7,7 @@
 //! answers with the [`Effect`] to carry out.
 //!
 //! - An action that would discard the edits ([`Intent`]: close the file view,
-//!   open another file, Refresh, close the workspace tab) first asks the user
+//!   open another file or a diff, Refresh, close the workspace tab) first asks the user
 //!   to Save, Don't Save or Cancel. Cancel changes nothing, Don't Save discards
 //!   and continues, Save continues only when the write succeeded; a failed or
 //!   conflicting save cancels the action and keeps the edits.
@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 
 use made_explorer::save::FileVersion;
 
+use crate::diff_view::DiffTarget;
+
 /// An action that would discard a document's unsaved edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Intent {
@@ -33,6 +35,8 @@ pub enum Intent {
     Close,
     /// Replace the file view with another file.
     OpenFile(PathBuf),
+    /// Replace the file view with the diff of a changed file.
+    OpenDiff(DiffTarget),
     /// Reload the file from disk.
     Refresh,
     /// Close the workspace tab.

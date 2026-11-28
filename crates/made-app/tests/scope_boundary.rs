@@ -243,6 +243,10 @@ const GIT_SOURCES: &[(&str, &str)] = &[
         "git_branch.rs",
         include_str!("../../made-remote/src/git_branch.rs"),
     ),
+    (
+        "git_recoverable.rs",
+        include_str!("../../made-remote/src/git_recoverable.rs"),
+    ),
 ];
 
 /// Source-control writes stay limited to the three branch operations:
@@ -320,7 +324,8 @@ fn the_read_allowlist_stays_read_only() {
                 "diff",
                 "for-each-ref",
                 "symbolic-ref",
-                "remote"
+                "remote",
+                "ls-files"
             ]
             .contains(&args[0]),
             "{}",
@@ -417,6 +422,9 @@ fn no_write_form_of_a_read_verb_or_index_verb_exists() {
             "symbolic-ref" => assert_eq!(args, ["symbolic-ref", "--short", "-q", "HEAD"]),
             // `remote add|remove|rename|set-url|update|prune` write or fetch.
             "remote" => assert_eq!(args, ["remote"]),
+            // `ls-files` only lists: never `--refresh`, `--others`, `--deleted`
+            // or any option beyond the fixed read of the recoverability.
+            "ls-files" => assert_eq!(args, ["ls-files", "-v", "-s", "-z", "--"]),
             "config" => {
                 assert!(args.contains(&"--get-regexp"), "{args:?}");
                 assert!(args.contains(&"--name-only"), "{args:?}");

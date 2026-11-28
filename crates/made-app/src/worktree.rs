@@ -51,6 +51,7 @@ pub use made_remote::git_diff::{
     DiffContent, DiffHunk, DiffLine, DiffLineKind, DiffRequest, DiffSide, DiffStatus, GitDiff,
     GitDiffRead, MAX_DIFF_BYTES,
 };
+pub use made_remote::git_recoverable::Recoverability as GitRecoverability;
 
 use crate::open_workspace::{CountsState, GitState, WorktreeItem};
 
@@ -150,6 +151,18 @@ impl GitRunner {
 }
 
 impl GitRunner {
+    /// Whether git can restore everything deleting `entry` would remove.
+    /// Read-only and bounded by the determination's own limits (30 seconds,
+    /// 16 MiB); every undetermined case is not recoverable. Synchronous: the
+    /// delete flow runs it on its worker. See
+    /// [`made_remote::git::GitRunner::recoverability`].
+    pub fn read_recoverability(&self, entry: &Path) -> GitRecoverability {
+        if entry.as_os_str().is_empty() {
+            return GitRecoverability::NotRecoverable("the path is empty");
+        }
+        self.inner.recoverability(entry)
+    }
+
     /// Read the diff of `request` for the explorer root `directory`, with
     /// the bounded limits of the Open workspace screen reads. Synchronous:
     /// the UI runs it through [`GitDiffReads`]. See
@@ -508,6 +521,9 @@ pub struct GitDiffReply {
     pub request: DiffRequest,
     /// What git returned.
     pub read: GitDiffRead,
+    /// What `read` hashes to ([`crate::diff_view::diff_fingerprint`]), computed
+    /// on the worker so the UI thread need not compare two large diffs.
+    pub fingerprint: u64,
 }
 
 struct DiffJob {
@@ -578,11 +594,13 @@ impl GitDiffReads {
                             continue;
                         }
                         let read = runner.read_diff(&job.root, &job.request);
+                        let fingerprint = crate::diff_view::diff_fingerprint(&read);
                         let reply = GitDiffReply {
                             generation: job.gate.generation,
                             epoch: job.gate.epoch,
                             request: job.request,
                             read,
+                            fingerprint,
                         };
                         if sender.send((job.sequence, reply)).is_err() {
                             break;
@@ -607,15 +625,18 @@ impl GitDiffReads {
             None => Some(job),
         };
         if let Some(job) = unsent {
+            let read = GitDiffRead::Unavailable {
+                reason: "the diff worker could not start".to_owned(),
+            };
+            let fingerprint = crate::diff_view::diff_fingerprint(&read);
             let _ = self.reply_sender.send((
                 job.sequence,
                 GitDiffReply {
                     generation: job.gate.generation,
                     epoch: job.gate.epoch,
                     request: job.request,
-                    read: GitDiffRead::Unavailable {
-                        reason: "the diff worker could not start".to_owned(),
-                    },
+                    read,
+                    fingerprint,
                 },
             ));
         }

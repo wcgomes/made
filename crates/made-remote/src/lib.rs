@@ -8,6 +8,7 @@ pub mod filesystem;
 pub mod git;
 pub mod git_branch;
 pub mod git_diff;
+pub mod git_recoverable;
 pub mod grok;
 pub mod integration;
 pub mod protocol;

@@ -2239,6 +2239,7 @@ fn the_git_view_offers_no_file_operation() {
         status: None,
         failed: false,
         loading: false,
+        serial: 0,
     });
     tree.settle();
     tree.click_widget(tree.scope().with("source-control"));

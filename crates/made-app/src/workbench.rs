@@ -24,10 +24,12 @@ use made_platform::{
 };
 
 use crate::app::WorkspaceId;
+use crate::branch_switcher::BranchRequest;
 use crate::diagnostics::{
     Diagnostics, DiagnosticsSnapshot, LogEntry, LogLevel, WorkspaceDiagnostics, DEFAULT_LOG_FILE,
     MAX_LOG_FILE_BYTES,
 };
+use crate::explorer_file_ops::Recoverability;
 use crate::explorer_view::{
     ExplorerGitChrome, ExplorerPane, GitHeader, PreviewDocument, PreviewUiAction,
 };
@@ -47,7 +49,8 @@ use crate::theme::EXPLORER_DEFAULT_WIDTH_WIDE;
 use crate::tui::TerminalTarget;
 use crate::workspace::{fallback_terminal_cwd, LaunchPlan, WorkspaceError};
 use crate::worktree::{
-    GitRunner, GitStatusRead, GitStatusSnapshot, MetadataStatus, WorktreeMetadata,
+    BranchOps, GitDiffReads, GitGate, GitRunner, GitStatusRead, GitStatusSnapshot, MetadataStatus,
+    WorktreeMetadata,
 };
 use crate::{APP_NAME, APP_VERSION};
 
@@ -614,6 +617,12 @@ pub struct Workbench {
     git_status_worker: GitStatusWorker,
     pending_git_status: PendingGitStatusRequest,
     git_status: GitStatusRuntime,
+    /// Off-thread reads of the diff the explorer shows.
+    git_diff: GitDiffReads,
+    /// Off-thread branch reads and writes of the branch list.
+    branch_ops: BranchOps,
+    /// A branch write was running at the last tick.
+    branch_writing: bool,
     shell_capability: Option<made_platform::ShellCwdCapability>,
     shell_root_worker: ShellRootWorker,
     shell_root_unavailable: Option<ShellRootUnavailable>,
@@ -942,6 +951,9 @@ impl Workbench {
             git_status_worker: GitStatusWorker::start(),
             pending_git_status: PendingGitStatusRequest::default(),
             git_status: GitStatusRuntime::default(),
+            git_diff: GitDiffReads::new(GitRunner::from_env()),
+            branch_ops: BranchOps::new(GitRunner::from_env()),
+            branch_writing: false,
             shell_capability: None,
             shell_root_worker: ShellRootWorker::start(),
             shell_root_unavailable: None,
@@ -1084,7 +1096,7 @@ impl Workbench {
                 .as_ref()
                 .map(SessionFollowCoordinator::generation)
                 .unwrap_or(RootGeneration::INITIAL);
-            workbench.explorer = Some(ExplorerPane::new(&root, generation));
+            workbench.explorer = Some(local_explorer(&root, generation));
             workbench.request_worktree(root, generation);
         }
         workbench
@@ -1780,6 +1792,7 @@ impl Workbench {
         if let Some(explorer) = self.explorer.as_mut() {
             explorer.clear_preview();
         }
+        self.git_diff.clear();
         if let Some(remote) = self.remote.as_mut() {
             if remote.workspace.projection().preview.is_some() {
                 let _ = remote.workspace.close_preview();
@@ -1880,6 +1893,12 @@ impl Workbench {
         let was_visible = self.visible;
         if was_visible != visible {
             self.visible = visible;
+            if !visible {
+                // Another workspace was selected: its list closes.
+                if let Some(explorer) = self.explorer.as_mut() {
+                    explorer.close_branch_list();
+                }
+            }
             if visible {
                 self.instrumentation
                     .activation_started
@@ -4496,6 +4515,12 @@ impl Workbench {
             active = true;
         }
         self.push_git_chrome();
+        if self.pump_git_diff() {
+            active = true;
+        }
+        if self.pump_branches(now) {
+            active = true;
+        }
 
         let bridge_counters = session_bridge(self.integrations, &self.tab_states)
             .map(|bridge| (bridge.dropped_events(), bridge.coalesced_states()));
@@ -5004,7 +5029,7 @@ impl Workbench {
                 .explorer
                 .as_mut()
                 .and_then(ExplorerPane::detach_retained);
-            let mut explorer = ExplorerPane::new(&root, generation);
+            let mut explorer = local_explorer(&root, generation);
             if let Some(retained) = retained {
                 explorer.adopt_retained(retained);
             }
@@ -5067,7 +5092,7 @@ impl Workbench {
         let Some(explorer) = self.explorer.as_mut() else {
             return;
         };
-        *explorer = ExplorerPane::new(&root, generation);
+        *explorer = local_explorer(&root, generation);
         if let Some(retained) = retained {
             explorer.adopt_retained(retained);
         }
@@ -5238,6 +5263,7 @@ impl Workbench {
                 continue;
             }
             self.git_status.loading = false;
+            self.git_status.serial += 1;
             changed = true;
             match result.read {
                 GitStatusRead::Ready(snapshot) => {
@@ -5318,7 +5344,92 @@ impl Workbench {
             status: self.git_status.snapshot.clone(),
             failed: self.git_status.failed && self.git_status.snapshot.is_none(),
             loading,
+            serial: self.git_status.serial,
         });
+    }
+
+    /// Run the branch reads and writes the list asked for and hand it the
+    /// answers of the current root. A write that finishes, whatever the root
+    /// it started under, makes the head line and the status read again.
+    fn pump_branches(&mut self, now: Instant) -> bool {
+        let mut active = false;
+        if let Some(explorer) = self.explorer.as_mut() {
+            if let (Some(root), generation) = (
+                explorer.root().map(Path::to_path_buf),
+                explorer.generation(),
+            ) {
+                let gate = GitGate {
+                    generation,
+                    epoch: 0,
+                };
+                while let Some(request) = explorer.take_branch_request() {
+                    match request {
+                        BranchRequest::List => self.branch_ops.request_list(gate, root.clone()),
+                        BranchRequest::Write(write) => {
+                            if self.branch_ops.write(gate, root.clone(), write).is_err() {
+                                explorer.branch_write_busy();
+                            }
+                        }
+                    }
+                    active = true;
+                }
+                for reply in self.branch_ops.poll(gate) {
+                    explorer.apply_branch_reply(reply);
+                    active = true;
+                }
+            }
+        }
+        let writing = self.branch_ops.is_writing();
+        if self.branch_writing && !writing {
+            // The branch, the files and the changes may all be different now.
+            if let Some(root) = self
+                .explorer
+                .as_ref()
+                .and_then(|explorer| explorer.root().map(Path::to_path_buf))
+            {
+                let generation = self.worktree.generation;
+                self.request_worktree(root, generation);
+            }
+            self.note_git_fs_activity(now);
+            active = true;
+        }
+        self.branch_writing = writing;
+        active
+    }
+
+    /// The application is quitting: stop a branch write that still runs by
+    /// stopping git and all of its child processes. Nothing else does that;
+    /// closing a workspace lets the write finish.
+    pub fn abandon_branch_writes(&mut self) {
+        self.branch_ops.abandon_on_quit();
+    }
+
+    /// Start the diff read the explorer asked for and hand it the answers of
+    /// the one that is current. A diff read belongs to the explorer root and
+    /// its generation, so an answer for a replaced root is dropped.
+    fn pump_git_diff(&mut self) -> bool {
+        let Some(explorer) = self.explorer.as_mut() else {
+            return false;
+        };
+        let (Some(root), generation) = (
+            explorer.root().map(Path::to_path_buf),
+            explorer.generation(),
+        ) else {
+            return false;
+        };
+        let gate = GitGate {
+            generation,
+            epoch: 0,
+        };
+        if let Some(request) = explorer.take_diff_request() {
+            self.git_diff.request(gate, root, request);
+        }
+        let mut applied = false;
+        for reply in self.git_diff.poll(gate) {
+            explorer.apply_diff_reply_fingerprinted(&reply.request, reply.read, reply.fingerprint);
+            applied = true;
+        }
+        applied
     }
 
     /// Terminate the child, stop the bridge, verify config immutability, and
@@ -5693,6 +5804,8 @@ struct GitStatusRuntime {
     snapshot: Option<GitStatusSnapshot>,
     failed: bool,
     loading: bool,
+    /// Status reads that finished since the root was installed.
+    serial: u64,
     attempted: bool,
     dirty_at: Option<Instant>,
     request_started_at: Option<Instant>,
@@ -5705,6 +5818,7 @@ impl Default for GitStatusRuntime {
             snapshot: None,
             failed: false,
             loading: false,
+            serial: 0,
             attempted: false,
             dirty_at: None,
             request_started_at: None,
@@ -5964,6 +6078,24 @@ fn diagnostics_log_path(paths: Option<&AppPaths>) -> Option<PathBuf> {
     paths.map(|paths| paths.log_dir.join(DEFAULT_LOG_FILE))
 }
 
+/// An explorer for a local root. Its permanent deletes ask git, with the
+/// hardened read-only reads, whether everything they would remove can be
+/// restored; a remote explorer is not an [`ExplorerPane`] and installs none.
+fn local_explorer(root: &Path, generation: RootGeneration) -> ExplorerPane {
+    let mut explorer = ExplorerPane::new(root, generation);
+    let runner = GitRunner::from_env();
+    explorer
+        .file_ops_mut()
+        .set_recoverability_probe(Arc::new(move |entry| {
+            if runner.read_recoverability(entry).is_recoverable() {
+                Recoverability::Recoverable
+            } else {
+                Recoverability::NotRecoverable
+            }
+        }));
+    explorer
+}
+
 fn usable_directory(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
@@ -5974,8 +6106,13 @@ fn probe_directory(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() || !path.is_absolute() {
         return Err("directory path is empty or not absolute".to_owned());
     }
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|error| format!("directory cannot be resolved: {error}"))?;
+    let canonical = std::fs::canonicalize(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            crate::explorer_view::ROOT_GONE.to_owned()
+        } else {
+            format!("directory cannot be resolved: {error}")
+        }
+    })?;
     let metadata = std::fs::metadata(&canonical)
         .map_err(|error| format!("directory cannot be inspected: {error}"))?;
     if !metadata.is_dir() {
@@ -6879,6 +7016,9 @@ mod tests {
             git_status_worker: GitStatusWorker::start(),
             pending_git_status: PendingGitStatusRequest::default(),
             git_status: GitStatusRuntime::default(),
+            git_diff: GitDiffReads::new(GitRunner::from_env()),
+            branch_ops: BranchOps::new(GitRunner::from_env()),
+            branch_writing: false,
             shell_capability: None,
             shell_root_worker: ShellRootWorker::start(),
             shell_root_unavailable: None,

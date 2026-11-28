@@ -10,10 +10,12 @@
 //! runtime/scope guards. The egui shell composes these APIs.
 
 pub mod app;
+pub mod branch_switcher;
 mod cell_glyphs;
 pub mod cli;
 mod credential_cache;
 pub mod diagnostics;
+pub mod diff_view;
 pub mod editor_view;
 pub mod explorer_file_ops;
 pub mod explorer_icons;

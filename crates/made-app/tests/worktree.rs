@@ -51,6 +51,55 @@ fn runner() -> GitRunner {
 }
 
 #[test]
+fn a_branch_with_no_commit_yet_is_the_known_head_line() {
+    let temp = tempfile::tempdir().unwrap();
+    let fresh = temp.path().join("fresh");
+    fs::create_dir_all(&fresh).unwrap();
+    run_git(&fresh, &["init", "-q", "-b", "trunk"]);
+
+    let metadata = runner().read_metadata(&fresh);
+
+    assert_eq!(metadata.status, MetadataStatus::Known);
+    assert_eq!(metadata.branch.as_deref(), Some("trunk"));
+    assert!(!metadata.detached);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_branch_read_that_fails_for_another_reason_never_falls_back_to_the_symbolic_ref() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = temp.path().join("repo");
+    init_repo(&repository);
+    let log = temp.path().join("argv.log");
+    // The branch read never finishes in time; everything else is real git.
+    let hanging = script_in(
+        temp.path(),
+        "hanging-branch-git",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *--abbrev-ref*) sleep 5 ;; esac\nexec git \"$@\"\n",
+            log.display()
+        ),
+    );
+    let runner = made_remote::git::GitRunner::with_limits(
+        &hanging,
+        GitLimits {
+            deadline: Some(Duration::from_millis(400)),
+            max_output_bytes: None,
+        },
+    );
+
+    let metadata = runner.read_metadata(&repository);
+
+    assert_ne!(metadata.status, MetadataStatus::Known);
+    assert_eq!(metadata.branch, None);
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(
+        !logged.contains("symbolic-ref"),
+        "the fallback ran after a timeout: {logged}"
+    );
+}
+
+#[test]
 fn main_checkout_metadata_has_branch_and_toplevel() {
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
@@ -1200,7 +1249,7 @@ mod diff_reads {
             GitCommand::DiffWorkingTree,
             GitCommand::DiffUntracked,
         ];
-        assert_eq!(GitCommand::ALL.len(), 17);
+        assert_eq!(GitCommand::ALL.len(), 20);
         assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
         for command in diffs {
             assert!(is_read_only_git_args(command.args()), "{}", command.label());
@@ -1221,7 +1270,8 @@ mod diff_reads {
                     "diff",
                     "for-each-ref",
                     "symbolic-ref",
-                    "remote"
+                    "remote",
+                    "ls-files"
                 ]
                 .contains(&verb),
                 "{args:?}"
@@ -1444,6 +1494,59 @@ mod diff_reads {
         }
         assert_eq!(diffs, 3, "{logged}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_recoverability_wrapper_issues_only_allowlisted_reads_and_answers_for_the_link() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = fs::canonicalize({
+        let main = temp.path().join("main");
+        init_repo(&main);
+        fs::write(main.join("new.txt"), "new\n").unwrap();
+        main
+    })
+    .unwrap();
+    let log = temp.path().join("git-args.log");
+    let logging_git = script_in(
+        temp.path(),
+        "logging-git",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec git \"$@\"\n",
+            log.display()
+        ),
+    );
+    let runner = GitRunner::with_program(&logging_git);
+
+    assert!(runner
+        .read_recoverability(&main.join("README.md"))
+        .is_recoverable());
+    assert!(!runner
+        .read_recoverability(&main.join("new.txt"))
+        .is_recoverable());
+    assert!(!runner.read_recoverability(Path::new("")).is_recoverable());
+
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(!logged.is_empty());
+    for line in logged.lines() {
+        let (settings, rest) = line.split_once(" -C ").expect(line);
+        assert!(
+            settings.starts_with(
+                "-c core.fsmonitor=false -c log.showSignature=false -c protocol.allow=never "
+            ),
+            "{line}"
+        );
+        assert!(
+            READ_ONLY_GIT_ARGUMENTS.iter().any(|args| {
+                rest.contains(&format!(" {} ", args.join(" ")))
+                    || rest.ends_with(&format!(" {}", args.join(" ")))
+                    || rest.contains(&format!(" {}", args.join(" ")))
+            }),
+            "not a read-only git invocation: {line}"
+        );
+    }
+    assert!(logged.contains(" ls-files -v -s -z -- "), "{logged}");
+    assert!(logged.contains(" --ignored=matching "), "{logged}");
 }
 
 // --- branch reads and writes (explorer-editing-and-git-actions, E1) ---------------
