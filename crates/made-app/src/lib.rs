@@ -18,6 +18,7 @@ pub mod explorer_icons;
 pub mod explorer_view;
 pub mod integration_status;
 pub mod integrations;
+pub mod media_view;
 pub mod metrics;
 pub mod open_workspace;
 pub mod preferences;

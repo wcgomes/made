@@ -34,6 +34,7 @@
 //! events through the model APIs so older work is rejected after a root switch.
 
 pub mod highlight;
+pub mod media;
 pub mod paths;
 pub mod preview;
 pub mod preview_refresh;

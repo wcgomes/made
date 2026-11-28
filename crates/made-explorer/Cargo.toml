@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# Image and font decoders (PNG, JPEG, GIF, ICO, WebP, BMP, sfnt names, WOFF and
+# WOFF2). Off by default: `made-remote` links this crate for media
+# classification and the size cap only and must not pull in the decoders.
+media-decode = ["dep:image", "dep:ttf-parser", "dep:wuff"]
+
 [dependencies]
 notify = "8.2"
 syntect = { version = "5.3", default-features = false, features = [
@@ -12,6 +18,18 @@ syntect = { version = "5.3", default-features = false, features = [
     "default-themes",
     "regex-fancy",
 ] }
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "ico",
+    "webp",
+    "bmp",
+], optional = true }
+ttf-parser = { version = "0.25", default-features = false, features = [
+    "std",
+], optional = true }
+wuff = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

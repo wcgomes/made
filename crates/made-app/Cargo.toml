@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 made-bridge = { path = "../made-bridge" }
-made-explorer = { path = "../made-explorer" }
+made-explorer = { path = "../made-explorer", features = ["media-decode"] }
 made-platform = { path = "../made-platform", default-features = true }
 made-remote = { path = "../made-remote" }
 made-terminal = { path = "../made-terminal" }
@@ -30,6 +30,12 @@ eframe = { version = "0.37", default-features = false, features = [
 # Explorer icons are embedded SVGs decoded through egui's image pipeline. Only
 # the SVG loader is enabled; no file, HTTP, or raster loader is ever installed.
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
+
+# The media view renders SVG itself so it can refuse every external reference:
+# `resvg` with its default features off has no text, system-font or file access,
+# and `raster-images` only lets an SVG use images embedded as data. The version
+# matches the one `egui_extras` already links.
+resvg = { version = "0.45", default-features = false, features = ["raster-images"] }
 
 [build-dependencies]
 embed-resource = "3"
