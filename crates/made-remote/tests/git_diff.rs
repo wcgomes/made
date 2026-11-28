@@ -114,7 +114,7 @@ fn diff_reads_join_the_closed_read_set_as_read_only_entries() {
         GitCommand::DiffWorkingTree,
         GitCommand::DiffUntracked,
     ];
-    assert_eq!(GitCommand::ALL.len(), 13);
+    assert_eq!(GitCommand::ALL.len(), 15);
     assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
     for command in diffs {
         assert!(GitCommand::ALL.contains(&command));
@@ -170,7 +170,17 @@ fn diff_reads_join_the_closed_read_set_as_read_only_entries() {
     // No read verb of the set writes.
     for args in READ_ONLY_GIT_ARGUMENTS {
         assert!(
-            ["rev-parse", "worktree", "log", "status", "config", "diff"].contains(&args[0]),
+            [
+                "rev-parse",
+                "worktree",
+                "log",
+                "status",
+                "config",
+                "diff",
+                "for-each-ref",
+                "symbolic-ref"
+            ]
+            .contains(&args[0]),
             "{args:?}"
         );
         for verb in ["add", "commit", "checkout", "switch", "reset", "branch"] {

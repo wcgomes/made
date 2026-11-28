@@ -1,0 +1,1539 @@
+//! Branch reads and the hardened branch writes with real temporary repositories.
+
+use made_remote::git::{
+    is_read_only_git_args, GitCommand, GitLimits, GitRunner, READ_ONLY_GIT_ARGUMENTS,
+};
+use made_remote::git_branch::{
+    is_branch_write_args, BranchList, BranchListRead, BranchOutcome, BranchWrite,
+    BRANCH_WRITE_ARGUMENTS, FILE_FILTERS_MESSAGE, MAX_MESSAGE_CHARS,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+fn git_run(directory: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args([
+            "-c",
+            "user.name=Made Test",
+            "-c",
+            "user.email=made-test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// Succeeds or not, returning the exit state and combined output.
+fn git_try(directory: &Path, args: &[&str]) -> (bool, String) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+}
+
+/// `main` (current, tracking `origin/main`), `fix-b` (merged) and
+/// `feature/a` (one commit ahead, changing `b.txt`); remote-tracking refs
+/// `origin/HEAD`, `origin/main`, `origin/rfeature` (at `feature/a`),
+/// `upstream/rfeature` and `upstream/fix-b`, none of which was ever fetched.
+fn fixture(base: &Path) -> PathBuf {
+    let repository = base.join("repo");
+    fs::create_dir_all(&repository).unwrap();
+    git_run(&repository, &["init", "-q", "-b", "main"]);
+    fs::write(repository.join("a.txt"), "one\n").unwrap();
+    fs::write(repository.join("b.txt"), "two\n").unwrap();
+    git_run(&repository, &["add", "-A"]);
+    git_run(&repository, &["commit", "-q", "-m", "first"]);
+    git_run(&repository, &["branch", "fix-b"]);
+    git_run(&repository, &["switch", "-q", "-c", "feature/a"]);
+    fs::write(repository.join("b.txt"), "feature\n").unwrap();
+    git_run(&repository, &["commit", "-q", "-am", "feature work"]);
+    git_run(&repository, &["switch", "-q", "main"]);
+    for remote in ["origin", "upstream"] {
+        git_run(
+            &repository,
+            &[
+                "config",
+                &format!("remote.{remote}.url"),
+                "https://example.invalid/never-contacted.git",
+            ],
+        );
+        git_run(
+            &repository,
+            &[
+                "config",
+                &format!("remote.{remote}.fetch"),
+                &format!("+refs/heads/*:refs/remotes/{remote}/*"),
+            ],
+        );
+    }
+    let main = git_run(&repository, &["rev-parse", "main"]);
+    let feature = git_run(&repository, &["rev-parse", "feature/a"]);
+    for (name, commit) in [
+        ("origin/main", &main),
+        ("origin/rfeature", &feature),
+        ("upstream/rfeature", &feature),
+        ("upstream/fix-b", &main),
+    ] {
+        git_run(
+            &repository,
+            &["update-ref", &format!("refs/remotes/{name}"), commit],
+        );
+    }
+    git_run(
+        &repository,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git_run(
+        &repository,
+        &["branch", "--set-upstream-to=origin/main", "main"],
+    );
+    repository
+}
+
+fn list(runner: &GitRunner, repository: &Path) -> BranchList {
+    match runner.read_branches(repository) {
+        BranchListRead::Ready(list) => list,
+        other => panic!("expected the branch list, got {other:?}"),
+    }
+}
+
+fn local_names(list: &BranchList) -> Vec<&str> {
+    list.locals
+        .iter()
+        .map(|branch| branch.name.as_str())
+        .collect()
+}
+
+fn remote_names(list: &BranchList) -> Vec<String> {
+    list.remotes
+        .iter()
+        .map(|branch| format!("{}/{}", branch.remote, branch.name))
+        .collect()
+}
+
+fn switch(name: &str) -> BranchWrite {
+    BranchWrite::Switch { name: name.into() }
+}
+fn create(name: &str) -> BranchWrite {
+    BranchWrite::Create { name: name.into() }
+}
+fn delete(name: &str) -> BranchWrite {
+    BranchWrite::Delete { name: name.into() }
+}
+fn remote(remote: &str, name: &str) -> BranchWrite {
+    BranchWrite::SwitchRemote {
+        remote: remote.into(),
+        name: name.into(),
+    }
+}
+
+fn head(repository: &Path) -> String {
+    git_run(repository, &["rev-parse", "--abbrev-ref", "HEAD"])
+}
+
+fn branches(repository: &Path) -> String {
+    git_run(
+        repository,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads",
+        ],
+    )
+}
+
+fn refused_message(outcome: BranchOutcome) -> String {
+    match outcome {
+        BranchOutcome::Refused { message } => message,
+        other => panic!("expected git's refusal, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+fn script(base: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = base.join(name);
+    fs::write(&path, body).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// A program that records that it ran and fails. It never reads its input, so
+/// a transport, editor or prompt that wrongly starts cannot hang a test.
+#[cfg(unix)]
+fn marker_script(base: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let marker = base.join(format!("{name}.marker"));
+    let path = script(
+        base,
+        name,
+        &format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", marker.display()),
+    );
+    (path, marker)
+}
+
+/// A filter driver that records that it ran and passes its input through.
+#[cfg(unix)]
+fn filter_script(base: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let marker = base.join(format!("{name}.marker"));
+    let path = script(
+        base,
+        name,
+        &format!("#!/bin/sh\necho ran >> '{}'\ncat\n", marker.display()),
+    );
+    (path, marker)
+}
+
+// --- the closed sets -----------------------------------------------------------
+
+#[test]
+fn the_branch_reads_join_the_closed_read_set_and_stay_read_only() {
+    assert_eq!(GitCommand::ALL.len(), 15);
+    assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
+    for command in [GitCommand::BranchList, GitCommand::BranchCurrent] {
+        assert!(GitCommand::ALL.contains(&command));
+        assert!(is_read_only_git_args(command.args()), "{}", command.label());
+        assert!(!command.takes_operands());
+    }
+    assert_eq!(
+        GitCommand::BranchCurrent.args(),
+        &["symbolic-ref", "--short", "-q", "HEAD"]
+    );
+    assert_eq!(GitCommand::BranchList.args()[0], "for-each-ref");
+    for args in READ_ONLY_GIT_ARGUMENTS {
+        assert!(
+            [
+                "rev-parse",
+                "worktree",
+                "log",
+                "status",
+                "config",
+                "diff",
+                "for-each-ref",
+                "symbolic-ref"
+            ]
+            .contains(&args[0]),
+            "{args:?}"
+        );
+        // A read never carries an option that writes a ref.
+        for forbidden in ["-d", "-D", "--delete", "-m", "-c", "-C", "--create"] {
+            assert!(
+                !(args[0] == "symbolic-ref" && args.contains(&forbidden)),
+                "{args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_write_set_is_exactly_switch_create_and_safe_delete() {
+    assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 4);
+    let verbs: Vec<_> = BRANCH_WRITE_ARGUMENTS.iter().map(|args| args[0]).collect();
+    assert_eq!(verbs, ["switch", "switch", "switch", "branch"]);
+    for args in BRANCH_WRITE_ARGUMENTS {
+        assert!(is_branch_write_args(args));
+        assert!(!is_read_only_git_args(args), "{args:?} is also a read");
+        for forbidden in [
+            "-D",
+            "--force",
+            "-f",
+            "-C",
+            "--discard-changes",
+            "--merge",
+            "-m",
+            "--orphan",
+            "--detach",
+            "--recurse-submodules",
+            "--delete",
+            "--move",
+            "--copy",
+            "--set-upstream-to",
+            "--unset-upstream",
+            "--edit-description",
+        ] {
+            assert!(!args.contains(&forbidden), "{args:?} contains {forbidden}");
+        }
+        // A name never follows without a separator git cannot misread.
+        assert!(
+            args.contains(&"--end-of-options") || args.last() == Some(&"--create"),
+            "{args:?}"
+        );
+        assert!(args.contains(&"--quiet") || args[0] == "branch");
+    }
+    assert!(BRANCH_WRITE_ARGUMENTS
+        .iter()
+        .any(|args| *args == ["branch", "-d", "--end-of-options"]));
+    assert!(BRANCH_WRITE_ARGUMENTS
+        .iter()
+        .all(|args| !args.contains(&"--no-recurse-submodules") || args[0] == "switch"));
+    // Nothing else is a branch write.
+    for args in [
+        &["branch", "-D", "x"][..],
+        &["branch", "--force", "x"],
+        &["branch", "-d", "x"],
+        &["switch", "--force", "x"],
+        &["switch", "--discard-changes", "x"],
+        &["checkout", "x"],
+        &["reset", "--hard"],
+        &["commit", "-m", "x"],
+        &["stash"],
+        &["fetch"],
+        &["push"],
+        &["add", "."],
+        &["worktree", "add", "/tmp/x"],
+        &["tag", "x"],
+    ] {
+        assert!(!is_branch_write_args(args), "{args:?}");
+    }
+}
+
+// --- the branch list --------------------------------------------------------------
+
+#[test]
+fn the_list_has_local_and_remote_tracking_branches_without_fetching() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    let list = list(&GitRunner::new(), &repository);
+    assert_eq!(list.current.as_deref(), Some("main"));
+    assert_eq!(local_names(&list), ["main", "feature/a", "fix-b"]);
+    assert_eq!(
+        remote_names(&list),
+        [
+            "origin/main",
+            "origin/rfeature",
+            "upstream/fix-b",
+            "upstream/rfeature"
+        ],
+        "the symbolic origin/HEAD is excluded"
+    );
+    let main = &list.locals[0];
+    assert_eq!(main.upstream.as_deref(), Some("refs/remotes/origin/main"));
+    assert_eq!(list.locals[1].upstream, None);
+    assert_eq!(list.remotes[1].remote, "origin");
+    assert_eq!(list.remotes[1].name, "rfeature");
+}
+
+#[test]
+fn a_detached_head_marks_no_branch_current_and_an_unborn_one_is_listed() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    git_run(&repository, &["switch", "-q", "--detach", "HEAD"]);
+    let detached = list(&GitRunner::new(), &repository);
+    assert_eq!(detached.current, None);
+    assert_eq!(local_names(&detached), ["feature/a", "fix-b", "main"]);
+
+    let fresh = temp.path().join("fresh");
+    fs::create_dir_all(&fresh).unwrap();
+    git_run(&fresh, &["init", "-q", "-b", "trunk"]);
+    let unborn = list(&GitRunner::new(), &fresh);
+    assert_eq!(unborn.current.as_deref(), Some("trunk"));
+    assert_eq!(local_names(&unborn), ["trunk"]);
+    // Git refuses to switch away from a branch that has no commit.
+    let outcome = GitRunner::new().write_branch(&fresh, &switch("trunk"));
+    assert!(
+        !matches!(outcome, BranchOutcome::Unavailable { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn the_current_branch_leads_the_list_even_when_it_sorts_last() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    git_run(&repository, &["switch", "-q", "fix-b"]);
+    let list = list(&GitRunner::new(), &repository);
+    assert_eq!(local_names(&list), ["fix-b", "feature/a", "main"]);
+}
+
+#[test]
+fn a_failed_list_read_is_unavailable() {
+    let temp = tempfile::tempdir().unwrap();
+    let plain = temp.path().join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    assert!(matches!(
+        GitRunner::new().read_branches(&plain),
+        BranchListRead::Unavailable { .. }
+    ));
+    assert!(matches!(
+        GitRunner::with_program(temp.path().join("no-such-git")).read_branches(&plain),
+        BranchListRead::Unavailable { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn listing_never_fetches_or_runs_a_repository_program() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let (hook, marker) = marker_script(&base, "list-hook");
+    git_run(
+        &repository,
+        &["config", "core.fsmonitor", hook.to_str().unwrap()],
+    );
+    git_run(
+        &repository,
+        &["config", "remote.origin.uploadpack", hook.to_str().unwrap()],
+    );
+    git_run(
+        &repository,
+        &["config", "core.sshCommand", hook.to_str().unwrap()],
+    );
+    let log = base.join("argv.log");
+    let logging = script(
+        &base,
+        "logging-git",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec git \"$@\"\n",
+            log.display()
+        ),
+    );
+    let before = git_run(&repository, &["for-each-ref"]);
+    let runner = GitRunner::with_limits(&logging, GitLimits::BOUNDED);
+    let list = list(&runner, &repository);
+    assert_eq!(local_names(&list).len(), 3);
+    assert!(!marker.exists(), "a repository program ran for the list");
+    let logged = fs::read_to_string(&log).unwrap();
+    for verb in [" fetch", " pull", " ls-remote", " remote update"] {
+        assert!(!logged.contains(verb), "{logged}");
+    }
+    for line in logged.lines() {
+        let (_, rest) = line.split_once(" -C ").expect(line);
+        assert!(
+            READ_ONLY_GIT_ARGUMENTS
+                .iter()
+                .any(|args| rest.ends_with(&format!(" {}", args.join(" ")))),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        git_run(&repository, &["for-each-ref"]),
+        before,
+        "no ref moved"
+    );
+}
+
+// --- switch -------------------------------------------------------------------------
+
+#[test]
+fn switching_updates_the_head_and_the_working_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    let runner = GitRunner::new();
+    assert_eq!(
+        runner.write_branch(&repository, &switch("feature/a")),
+        BranchOutcome::Done
+    );
+    assert_eq!(head(&repository), "feature/a");
+    assert_eq!(
+        fs::read_to_string(repository.join("b.txt")).unwrap(),
+        "feature\n"
+    );
+    assert_eq!(
+        runner.write_branch(&repository, &switch("main")),
+        BranchOutcome::Done
+    );
+    assert_eq!(
+        fs::read_to_string(repository.join("b.txt")).unwrap(),
+        "two\n"
+    );
+}
+
+#[test]
+fn a_dirty_tree_is_never_forced_stashed_or_discarded() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    let runner = GitRunner::new();
+    // `b.txt` differs on feature/a, so git refuses; `a.txt` does not.
+    fs::write(repository.join("b.txt"), "local edit\n").unwrap();
+    let before = branches(&repository);
+    let message = refused_message(runner.write_branch(&repository, &switch("feature/a")));
+    assert!(
+        message.contains("local changes") && message.contains("b.txt"),
+        "{message}"
+    );
+    assert!(message.chars().count() <= MAX_MESSAGE_CHARS);
+    assert!(!message.contains('\n') && !message.contains('\t'));
+    assert_eq!(head(&repository), "main");
+    assert_eq!(
+        fs::read_to_string(repository.join("b.txt")).unwrap(),
+        "local edit\n"
+    );
+    assert_eq!(branches(&repository), before);
+    assert_eq!(
+        git_run(&repository, &["stash", "list"]),
+        "",
+        "nothing stashed"
+    );
+
+    // Changes git can carry across succeed and stay.
+    fs::write(repository.join("b.txt"), "two\n").unwrap();
+    fs::write(repository.join("a.txt"), "carried\n").unwrap();
+    assert_eq!(
+        runner.write_branch(&repository, &switch("feature/a")),
+        BranchOutcome::Done
+    );
+    assert_eq!(
+        fs::read_to_string(repository.join("a.txt")).unwrap(),
+        "carried\n"
+    );
+}
+
+#[test]
+fn a_branch_checked_out_in_another_worktree_is_refused_for_switch_and_delete() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    let linked = temp.path().join("linked");
+    git_run(
+        &repository,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            linked.to_str().unwrap(),
+            "feature/a",
+        ],
+    );
+    let runner = GitRunner::new();
+    let before = branches(&repository);
+    let switched = refused_message(runner.write_branch(&repository, &switch("feature/a")));
+    assert!(switched.contains("feature/a"), "{switched}");
+    let deleted = refused_message(runner.write_branch(&repository, &delete("feature/a")));
+    assert!(deleted.contains("feature/a"), "{deleted}");
+    assert_eq!(branches(&repository), before);
+    assert_eq!(head(&repository), "main");
+}
+
+#[test]
+fn switching_to_a_name_that_is_not_a_local_branch_creates_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    let before = branches(&repository);
+    let runner = GitRunner::new();
+    // `--no-guess`: `rfeature` exists only as origin/rfeature.
+    assert!(matches!(
+        runner.write_branch(&repository, &switch("rfeature")),
+        BranchOutcome::Refused { .. }
+    ));
+    assert_eq!(branches(&repository), before);
+}
+
+// --- delete ---------------------------------------------------------------------------
+
+#[test]
+fn only_a_merged_branch_is_deleted_and_never_forced() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    let runner = GitRunner::new();
+    assert_eq!(
+        runner.write_branch(&repository, &delete("fix-b")),
+        BranchOutcome::Done
+    );
+    assert!(!local_names(&list(&runner, &repository)).contains(&"fix-b"));
+    let message = refused_message(runner.write_branch(&repository, &delete("feature/a")));
+    assert!(message.contains("not fully merged"), "{message}");
+    assert!(local_names(&list(&runner, &repository)).contains(&"feature/a"));
+    // The current branch is refused by git, not deleted.
+    let current = refused_message(runner.write_branch(&repository, &delete("main")));
+    assert!(current.contains("main"), "{current}");
+    assert!(local_names(&list(&runner, &repository)).contains(&"main"));
+    assert_eq!(head(&repository), "main");
+}
+
+// --- create -----------------------------------------------------------------------------
+
+#[test]
+fn create_makes_the_branch_at_head_and_keeps_uncommitted_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    let runner = GitRunner::new();
+    fs::write(repository.join("a.txt"), "uncommitted\n").unwrap();
+    let main = git_run(&repository, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        runner.write_branch(&repository, &create("topic")),
+        BranchOutcome::Done
+    );
+    assert_eq!(head(&repository), "topic");
+    assert_eq!(git_run(&repository, &["rev-parse", "topic"]), main);
+    assert_eq!(
+        fs::read_to_string(repository.join("a.txt")).unwrap(),
+        "uncommitted\n"
+    );
+    // No upstream is invented for a branch made at the current commit.
+    let created = list(&runner, &repository);
+    assert_eq!(
+        created
+            .locals
+            .iter()
+            .find(|b| b.name == "topic")
+            .unwrap()
+            .upstream,
+        None
+    );
+
+    git_run(&repository, &["switch", "-q", "--detach", "feature/a"]);
+    assert_eq!(
+        runner.write_branch(&repository, &create("topic-2")),
+        BranchOutcome::Done
+    );
+    assert_eq!(head(&repository), "topic-2");
+    assert_eq!(
+        git_run(&repository, &["rev-parse", "topic-2"]),
+        git_run(&repository, &["rev-parse", "feature/a"])
+    );
+    assert_eq!(
+        fs::read_to_string(repository.join("a.txt")).unwrap(),
+        "uncommitted\n"
+    );
+}
+
+#[test]
+fn invalid_branch_names_are_refused_with_nothing_written() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    let runner = GitRunner::new();
+    let before = branches(&repository);
+    for name in [
+        "",
+        "bad..name",
+        "-x",
+        "--force",
+        "a b",
+        "x~1",
+        "main",
+        "end.lock",
+        "/lead",
+    ] {
+        let outcome = runner.write_branch(&repository, &create(name));
+        assert!(
+            matches!(
+                outcome,
+                BranchOutcome::Invalid { .. } | BranchOutcome::Refused { .. }
+            ),
+            "{name:?}: {outcome:?}"
+        );
+        assert_eq!(branches(&repository), before, "{name:?}");
+        assert_eq!(head(&repository), "main", "{name:?}");
+    }
+    // Names that begin with `-` never reach git as options, for any write.
+    for write in [switch("-x"), delete("--force"), remote("origin", "-x")] {
+        assert!(
+            matches!(
+                runner.write_branch(&repository, &write),
+                BranchOutcome::Invalid { .. } | BranchOutcome::Refused { .. }
+            ),
+            "{write:?}"
+        );
+    }
+    assert_eq!(branches(&repository), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn hostile_names_are_passed_literally_and_each_operation_acts_on_that_branch() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let marker = base.join("owned");
+    let runner = GitRunner::new();
+    let names = [
+        format!("x;touch-{}", marker.display()).replace('/', "_"),
+        "$(touch-owned)".to_owned(),
+        "`touch-owned`".to_owned(),
+        "a&b|c>d".to_owned(),
+        "caf\u{e9}-\u{4e2d}\u{6587}".to_owned(),
+        "rtl-\u{202e}gnp".to_owned(),
+        "n".repeat(200),
+        "feature/a-sub".to_owned(),
+    ];
+    for name in &names {
+        assert_eq!(
+            runner.write_branch(&repository, &create(name)),
+            BranchOutcome::Done,
+            "{name:?}"
+        );
+        assert_eq!(head(&repository), *name);
+        assert_eq!(
+            runner.write_branch(&repository, &switch("main")),
+            BranchOutcome::Done
+        );
+        assert!(local_names(&list(&runner, &repository)).contains(&name.as_str()));
+        assert_eq!(
+            runner.write_branch(&repository, &switch(name)),
+            BranchOutcome::Done,
+            "{name:?}"
+        );
+        assert_eq!(head(&repository), *name);
+        assert_eq!(
+            runner.write_branch(&repository, &switch("main")),
+            BranchOutcome::Done
+        );
+        assert_eq!(
+            runner.write_branch(&repository, &delete(name)),
+            BranchOutcome::Done,
+            "{name:?}"
+        );
+        assert!(!local_names(&list(&runner, &repository)).contains(&name.as_str()));
+    }
+    assert!(!marker.exists());
+    assert!(!base.join("repo/owned").exists());
+    assert_eq!(
+        local_names(&list(&runner, &repository)),
+        ["main", "feature/a", "fix-b"]
+    );
+}
+
+// --- remote-tracking choices --------------------------------------------------------------
+
+#[test]
+fn choosing_a_remote_tracking_branch_acts_on_the_local_branch_of_that_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    let runner = GitRunner::new();
+    // No local `rfeature`: create it at origin/rfeature, tracking it, and switch.
+    assert_eq!(
+        runner.write_branch(&repository, &remote("origin", "rfeature")),
+        BranchOutcome::Done
+    );
+    assert_eq!(head(&repository), "rfeature");
+    assert_eq!(
+        git_run(&repository, &["rev-parse", "rfeature"]),
+        git_run(&repository, &["rev-parse", "origin/rfeature"])
+    );
+    assert_eq!(
+        git_run(
+            &repository,
+            &["rev-parse", "--abbrev-ref", "rfeature@{upstream}"]
+        ),
+        "origin/rfeature"
+    );
+    assert_eq!(
+        fs::read_to_string(repository.join("b.txt")).unwrap(),
+        "feature\n"
+    );
+
+    // `main` tracks origin/main: switch to it without moving it, and a
+    // second choice while it is current changes nothing.
+    let main = git_run(&repository, &["rev-parse", "main"]);
+    git_run(
+        &repository,
+        &["update-ref", "refs/remotes/origin/main", "rfeature"],
+    );
+    assert_eq!(
+        runner.write_branch(&repository, &remote("origin", "main")),
+        BranchOutcome::Done
+    );
+    assert_eq!(head(&repository), "main");
+    assert_eq!(
+        git_run(&repository, &["rev-parse", "main"]),
+        main,
+        "main was not moved"
+    );
+    assert_eq!(
+        runner.write_branch(&repository, &remote("origin", "main")),
+        BranchOutcome::Unchanged
+    );
+
+    // `fix-b` exists and tracks nothing: refused with the exact message.
+    let before = branches(&repository);
+    let message = refused_message(runner.write_branch(&repository, &remote("upstream", "fix-b")));
+    assert_eq!(
+        message,
+        "A local branch named fix-b already exists and does not track upstream/fix-b."
+    );
+    assert_eq!(branches(&repository), before);
+    assert_eq!(head(&repository), "main");
+}
+
+#[test]
+fn a_local_branch_that_shares_the_commit_but_not_the_upstream_is_still_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    // `fix-b` and `upstream/fix-b` point at the same commit, yet fix-b does
+    // not track it; `feature/a` tracks `origin/main` of another commit.
+    git_run(
+        &repository,
+        &["branch", "--set-upstream-to=origin/main", "fix-b"],
+    );
+    let message =
+        refused_message(GitRunner::new().write_branch(&repository, &remote("upstream", "fix-b")));
+    assert!(
+        message.starts_with("A local branch named fix-b already exists"),
+        "{message}"
+    );
+    assert_eq!(head(&repository), "main");
+}
+
+#[test]
+fn a_refused_remote_tracking_switch_leaves_no_new_branch() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    let runner = GitRunner::new();
+    fs::write(repository.join("b.txt"), "local edit\n").unwrap();
+    let before = branches(&repository);
+    let message = refused_message(runner.write_branch(&repository, &remote("origin", "rfeature")));
+    assert!(message.contains("b.txt"), "{message}");
+    assert_eq!(branches(&repository), before, "no local `rfeature` remains");
+    assert_eq!(head(&repository), "main");
+    assert_eq!(
+        fs::read_to_string(repository.join("b.txt")).unwrap(),
+        "local edit\n"
+    );
+    assert_eq!(git_run(&repository, &["stash", "list"]), "");
+    // A remote branch the repository does not know is refused, not guessed.
+    assert!(matches!(
+        runner.write_branch(&repository, &remote("origin", "missing")),
+        BranchOutcome::Invalid { .. }
+    ));
+    assert_eq!(branches(&repository), before);
+}
+
+// --- hooks, environment, locks, bounds ----------------------------------------------------------
+
+/// Hooks in the hooks directory and in a locally configured hooks path, each
+/// writing `marker`.
+#[cfg(unix)]
+fn install_hooks(repository: &Path, base: &Path, marker: &Path) -> PathBuf {
+    let body = format!("#!/bin/sh\necho \"$0\" >> '{}'\nexit 0\n", marker.display());
+    let configured = base.join("configured-hooks");
+    fs::create_dir_all(&configured).unwrap();
+    for directory in [repository.join(".git/hooks"), configured.clone()] {
+        fs::create_dir_all(&directory).unwrap();
+        for hook in ["post-checkout", "reference-transaction", "pre-commit"] {
+            script(&directory, hook, &body);
+        }
+    }
+    configured
+}
+
+#[cfg(unix)]
+#[test]
+fn repository_hooks_never_run_for_any_branch_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let marker = base.join("hook.marker");
+    let configured = install_hooks(&repository, &base, &marker);
+    let runner = GitRunner::new();
+
+    // Control: plain git runs the hooks directory's hooks.
+    assert!(git_try(&repository, &["switch", "-q", "feature/a"]).0);
+    assert!(marker.exists(), "control: plain git runs post-checkout");
+    fs::remove_file(&marker).unwrap();
+    assert!(git_try(&repository, &["switch", "-q", "main"]).0);
+    fs::remove_file(&marker).unwrap();
+
+    for configured_path in [false, true] {
+        if configured_path {
+            git_run(
+                &repository,
+                &["config", "core.hooksPath", configured.to_str().unwrap()],
+            );
+        }
+        for write in [
+            switch("feature/a"),
+            switch("main"),
+            create("topic"),
+            switch("main"),
+            delete("topic"),
+            remote("origin", "rfeature"),
+            switch("main"),
+            delete("rfeature"),
+        ] {
+            let outcome = runner.write_branch(&repository, &write);
+            assert!(
+                matches!(outcome, BranchOutcome::Done | BranchOutcome::Refused { .. }),
+                "{write:?}: {outcome:?}"
+            );
+            assert!(
+                !marker.exists(),
+                "a hook ran for {write:?} (configured hooks path: {configured_path})"
+            );
+        }
+    }
+    assert_eq!(head(&repository), "main");
+}
+
+/// Runs in a child process started with variables a write must not honor.
+#[cfg(unix)]
+#[test]
+fn inherited_variables_never_reach_a_branch_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let marker = base.join("env.marker");
+    let (program, _) = marker_script(&base, "env-program");
+    let hooks = base.join("global-hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    script(
+        &hooks,
+        "post-checkout",
+        &format!("#!/bin/sh\necho hook >> '{}'\n", marker.display()),
+    );
+    let config = base.join("global-config");
+    fs::write(
+        &config,
+        format!(
+            "[core]\n\thooksPath = {}\n\teditor = {}\n\taskPass = {}\n",
+            hooks.display(),
+            program.display(),
+            program.display()
+        ),
+    )
+    .unwrap();
+    let ran = base.join("env-program.marker");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "child_runs_branch_writes_with_hostile_environment",
+            "--nocapture",
+        ])
+        .env("MADE_BRANCH_CHILD", &repository)
+        .env("GIT_DIR", base.join("nowhere"))
+        .env("GIT_WORK_TREE", base.join("nowhere"))
+        .env("GIT_INDEX_FILE", base.join("nowhere-index"))
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", &hooks)
+        .env("GIT_ASKPASS", &program)
+        .env("SSH_ASKPASS", &program)
+        .env("GIT_SSH_COMMAND", &program)
+        .env("GIT_SEQUENCE_EDITOR", &program)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!marker.exists(), "an inherited hooks path ran a hook");
+    assert!(
+        !ran.exists(),
+        "an inherited program ran (prompt, editor or transport)"
+    );
+}
+
+#[test]
+fn child_runs_branch_writes_with_hostile_environment() {
+    let Some(repository) = std::env::var_os("MADE_BRANCH_CHILD") else {
+        return;
+    };
+    let repository = PathBuf::from(repository);
+    let runner = GitRunner::new();
+    for write in [
+        create("topic"),
+        switch("feature/a"),
+        switch("main"),
+        delete("topic"),
+        remote("origin", "rfeature"),
+        switch("main"),
+    ] {
+        assert_eq!(
+            runner.write_branch(&repository, &write),
+            BranchOutcome::Done,
+            "{write:?}"
+        );
+    }
+    assert_eq!(head(&repository), "main");
+}
+
+#[cfg(unix)]
+#[test]
+fn writes_take_the_normal_locks_and_reads_do_not() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    let runner = GitRunner::new();
+    // Another git process holds the index lock.
+    fs::write(repository.join(".git/index.lock"), "").unwrap();
+    let message = refused_message(runner.write_branch(&repository, &switch("feature/a")));
+    assert!(message.contains("index.lock"), "{message}");
+    assert_eq!(head(&repository), "main");
+    // Reads and the list keep working under the lock.
+    assert_eq!(list(&runner, &repository).current.as_deref(), Some("main"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_runs_with_the_write_hardening_and_the_normal_environment() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let log = base.join("writes.log");
+    let logging = script(
+        &base,
+        "logging-git",
+        &format!(
+            "#!/bin/sh\nprintf '%s|locks=%s|editor=%s|prompt=%s|lazy=%s\\n' \"$*\" \"$GIT_OPTIONAL_LOCKS\" \"$GIT_EDITOR\" \"$GIT_TERMINAL_PROMPT\" \"$GIT_NO_LAZY_FETCH\" >> '{}'\nexec git \"$@\"\n",
+            log.display()
+        ),
+    );
+    let runner = GitRunner::with_limits(&logging, GitLimits::BOUNDED);
+    for write in [
+        create("topic"),
+        switch("main"),
+        delete("topic"),
+        remote("origin", "rfeature"),
+    ] {
+        assert_eq!(
+            runner.write_branch(&repository, &write),
+            BranchOutcome::Done
+        );
+    }
+    let logged = fs::read_to_string(&log).unwrap();
+    let mut writes = 0;
+    for line in logged.lines() {
+        let Some((settings, rest)) = line.split_once(" -C ") else {
+            panic!("{line}");
+        };
+        if !(rest.contains(" switch ") || rest.contains(" branch ")) {
+            continue;
+        }
+        writes += 1;
+        for setting in [
+            "-c core.fsmonitor=false",
+            "-c log.showSignature=false",
+            "-c protocol.allow=never",
+            "-c protocol.ssh.allow=never",
+            "-c core.hooksPath=/dev/null",
+            "-c submodule.recurse=false",
+        ] {
+            assert!(settings.contains(setting), "{line}");
+        }
+        assert!(
+            rest.contains("--end-of-options") || rest.contains(" --create "),
+            "{line}"
+        );
+        assert!(
+            line.ends_with("|locks=1|editor=:|prompt=0|lazy=1"),
+            "normal locks, no editor, no prompt, no lazy fetch: {line}"
+        );
+    }
+    assert!(writes >= 4, "{logged}");
+    for forbidden in [
+        " -D ", " --force", " -f ", " fetch", " pull", " push", " stash", " reset",
+    ] {
+        assert!(!logged.contains(forbidden), "{logged}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_is_bounded_in_time_and_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let slow = script(&base, "slow-git", "#!/bin/sh\nsleep 5\n");
+    let runner = GitRunner::with_limits(
+        &slow,
+        GitLimits {
+            deadline: Some(Duration::from_millis(300)),
+            max_output_bytes: Some(4096),
+        },
+    );
+    let started = Instant::now();
+    assert!(matches!(
+        runner.write_branch(&repository, &switch("feature/a")),
+        BranchOutcome::Unavailable { .. }
+    ));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(matches!(
+        runner.read_branches(&repository),
+        BranchListRead::Unavailable { .. }
+    ));
+
+    // A chatty git is neither killed nor allowed to flood the message.
+    let noisy = script(
+        &base,
+        "noisy-git",
+        "#!/bin/sh\ncase \"$*\" in *' config '*) exit 1 ;; esac\nyes 'error: noise noise noise noise noise noise' | head -c 3000000 >&2\nexit 1\n",
+    );
+    let runner = GitRunner::with_limits(&noisy, GitLimits::BOUNDED);
+    let message = refused_message(runner.write_branch(&repository, &delete("fix-b")));
+    assert!(
+        message.chars().count() <= MAX_MESSAGE_CHARS,
+        "{}",
+        message.len()
+    );
+    let runner = GitRunner::with_limits(&noisy, GitLimits::UNBOUNDED);
+    let message = refused_message(runner.write_branch(&repository, &delete("fix-b")));
+    assert!(message.chars().count() <= MAX_MESSAGE_CHARS);
+
+    let missing = GitRunner::with_program(base.join("no-such-git"));
+    assert!(matches!(
+        missing.write_branch(&repository, &delete("fix-b")),
+        BranchOutcome::Unavailable { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_partial_clone_switch_fails_without_a_transport_and_a_submodule_is_left_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let (program, marker) = marker_script(&base, "transport");
+    for (key, value) in [
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.url", "ssh://example.invalid/repo"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.uploadpack", program.to_str().unwrap()),
+        ("core.sshCommand", program.to_str().unwrap()),
+        ("protocol.ssh.allow", "always"),
+    ] {
+        git_run(&repository, &["config", key, value]);
+    }
+    let blob = git_run(&repository, &["rev-parse", "feature/a:b.txt"]);
+    fs::remove_file(
+        repository
+            .join(".git/objects")
+            .join(&blob[..2])
+            .join(&blob[2..]),
+    )
+    .unwrap();
+    // Control: plain git tries to fetch the missing blob lazily.
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&repository)
+        .args(["switch", "-q", "feature/a"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(marker.exists(), "control: plain git starts the transport");
+    fs::remove_file(&marker).unwrap();
+    git_run(&repository, &["switch", "-q", "--force", "main"]);
+
+    // Git reports the unreadable object but exits 0 (and carries on); Made
+    // surfaces git's message as a failure and starts no transport.
+    let message = refused_message(GitRunner::new().write_branch(&repository, &switch("feature/a")));
+    assert!(
+        message.contains("unable to read") || message.contains("lazy fetching disabled"),
+        "{message}"
+    );
+    assert!(!marker.exists(), "a transport command started");
+}
+
+#[cfg(unix)]
+#[test]
+fn submodules_are_not_fetched_updated_or_checked_out_by_a_switch() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let inner = base.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    git_run(&inner, &["init", "-q", "-b", "main"]);
+    fs::write(inner.join("s.txt"), "s\n").unwrap();
+    git_run(&inner, &["add", "-A"]);
+    git_run(&inner, &["commit", "-q", "-m", "s1"]);
+    let outer = fixture(&base.join("o"));
+    git_run(
+        &outer,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            inner.to_str().unwrap(),
+            "sm",
+        ],
+    );
+    git_run(&outer, &["commit", "-q", "-m", "sm"]);
+    let submodule = outer.join("sm");
+    let first = git_run(&submodule, &["rev-parse", "HEAD"]);
+    git_run(&outer, &["switch", "-q", "-c", "newer"]);
+    fs::write(submodule.join("t.txt"), "t\n").unwrap();
+    git_run(&submodule, &["add", "-A"]);
+    git_run(&submodule, &["commit", "-q", "-m", "s2"]);
+    git_run(&outer, &["add", "sm"]);
+    git_run(&outer, &["commit", "-q", "-m", "bump"]);
+    git_run(&outer, &["switch", "-q", "main"]);
+    git_run(&submodule, &["checkout", "-q", &first]);
+    git_run(&outer, &["config", "submodule.recurse", "true"]);
+    git_run(&outer, &["config", "fetch.recurseSubmodules", "true"]);
+
+    // Control: with `submodule.recurse` plain git moves the submodule.
+    assert!(git_try(&outer, &["switch", "-q", "newer"]).0);
+    let moved = git_run(&submodule, &["rev-parse", "HEAD"]);
+    assert_ne!(moved, first, "control: plain git updated the submodule");
+    git_run(&outer, &["config", "submodule.recurse", "false"]);
+    git_run(&outer, &["switch", "-q", "main"]);
+    git_run(&submodule, &["checkout", "-q", &first]);
+    git_run(&outer, &["config", "submodule.recurse", "true"]);
+
+    let outcome = GitRunner::new().write_branch(&outer, &switch("newer"));
+    assert_eq!(outcome, BranchOutcome::Done);
+    assert_eq!(head(&outer), "newer");
+    assert_eq!(
+        git_run(&submodule, &["rev-parse", "HEAD"]),
+        first,
+        "the submodule was not updated"
+    );
+}
+
+// --- the filter-driver gate ------------------------------------------------------------------------
+
+/// Make `b.txt` use a smudge driver defined at `scope` (`local` config).
+#[cfg(unix)]
+fn local_smudge(repository: &Path, base: &Path) -> PathBuf {
+    let (program, marker) = filter_script(base, "smudge");
+    git_run(
+        repository,
+        &["config", "filter.evil.smudge", program.to_str().unwrap()],
+    );
+    fs::write(
+        repository.join(".git/info/attributes"),
+        "b.txt filter=evil\n",
+    )
+    .unwrap();
+    marker
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repository_filter_refuses_the_switch_and_the_remote_choice_but_not_create_or_delete() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let marker = local_smudge(&repository, &base);
+    let runner = GitRunner::new();
+    let before = branches(&repository);
+    let tree = fs::read_to_string(repository.join("b.txt")).unwrap();
+
+    for write in [switch("feature/a"), remote("origin", "rfeature")] {
+        assert_eq!(
+            runner.write_branch(&repository, &write),
+            BranchOutcome::FileFilters,
+            "{write:?}"
+        );
+    }
+    assert!(FILE_FILTERS_MESSAGE.contains("file filters"));
+    assert!(FILE_FILTERS_MESSAGE.contains("terminal"));
+    assert!(!marker.exists(), "the smudge command ran");
+    assert_eq!(branches(&repository), before, "no branch was left behind");
+    assert_eq!(head(&repository), "main");
+    assert_eq!(fs::read_to_string(repository.join("b.txt")).unwrap(), tree);
+
+    // Create changes no file and delete checks nothing out: both go through.
+    assert_eq!(
+        runner.write_branch(&repository, &create("topic")),
+        BranchOutcome::Done
+    );
+    assert_eq!(head(&repository), "topic");
+    assert_eq!(
+        runner.write_branch(
+            &repository,
+            &BranchWrite::Create {
+                name: "topic-2".into()
+            }
+        ),
+        BranchOutcome::Done
+    );
+    git_run(&repository, &["switch", "-q", "main"]);
+    assert_eq!(
+        runner.write_branch(&repository, &delete("fix-b")),
+        BranchOutcome::Done
+    );
+    assert_eq!(
+        runner.write_branch(&repository, &delete("topic")),
+        BranchOutcome::Done
+    );
+    assert!(!marker.exists(), "create or delete ran the smudge command");
+}
+
+#[cfg(unix)]
+#[test]
+fn create_and_delete_run_no_repository_filter_even_on_a_touched_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let (clean, marker) = filter_script(&base, "clean");
+    git_run(
+        &repository,
+        &["config", "filter.evil.clean", clean.to_str().unwrap()],
+    );
+    fs::write(
+        repository.join(".git/info/attributes"),
+        "*.txt filter=evil\n",
+    )
+    .unwrap();
+    assert!(Command::new("touch")
+        .args(["-t", "202001010000"])
+        .arg(repository.join("a.txt"))
+        .status()
+        .unwrap()
+        .success());
+    let runner = GitRunner::new();
+    assert_eq!(
+        runner.write_branch(&repository, &create("topic")),
+        BranchOutcome::Done
+    );
+    assert!(Command::new("touch")
+        .args(["-t", "202001010001"])
+        .arg(repository.join("a.txt"))
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        runner.write_branch(&repository, &delete("fix-b")),
+        BranchOutcome::Done
+    );
+    assert!(!marker.exists(), "a repository clean filter ran");
+}
+
+/// A user home whose global configuration defines a smudge driver `up` that
+/// logs to `marker` and passes content through, plus a git wrapper using it.
+#[cfg(unix)]
+fn trusted_home(base: &Path) -> (PathBuf, PathBuf) {
+    let home = base.join("home");
+    fs::create_dir_all(home.join("xdg")).unwrap();
+    let marker = base.join("global.marker");
+    let driver = script(
+        base,
+        "driver.sh",
+        &format!("#!/bin/sh\necho ran >> '{}'\ncat\n", marker.display()),
+    );
+    fs::write(
+        home.join(".gitconfig"),
+        format!(
+            "[filter \"up\"]\n\tclean = cat\n\tsmudge = {}\n\trequired = true\n",
+            driver.display()
+        ),
+    )
+    .unwrap();
+    let wrapper = script(
+        base,
+        "home-git.sh",
+        &format!(
+            "#!/bin/sh\nHOME='{home}' XDG_CONFIG_HOME='{home}/xdg' exec git \"$@\"\n",
+            home = home.display()
+        ),
+    );
+    (wrapper, marker)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_global_filter_driver_runs_and_the_switch_works() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let (wrapper, marker) = trusted_home(&base);
+    fs::write(repository.join(".git/info/attributes"), "b.txt filter=up\n").unwrap();
+    let runner = GitRunner::with_limits(&wrapper, GitLimits::BOUNDED);
+    assert_eq!(
+        runner.write_branch(&repository, &switch("feature/a")),
+        BranchOutcome::Done
+    );
+    assert_eq!(
+        fs::read_to_string(repository.join("b.txt")).unwrap(),
+        "feature\n"
+    );
+    assert!(marker.exists(), "the user's global driver ran");
+    // The same driver redefined by the repository is refused.
+    let (program, _) = marker_script(&base, "redefinition");
+    git_run(
+        &repository,
+        &["config", "filter.up.process", program.to_str().unwrap()],
+    );
+    assert_eq!(
+        runner.write_branch(&repository, &switch("main")),
+        BranchOutcome::FileFilters
+    );
+    assert_eq!(head(&repository), "feature/a");
+}
+
+/// Real git-lfs configured only globally, when it is installed.
+#[cfg(unix)]
+#[test]
+fn global_git_lfs_switches_with_real_content() {
+    let installed = Command::new("git")
+        .args(["lfs", "version"])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    if !installed {
+        eprintln!("SKIPPED global_git_lfs_switches_with_real_content: git-lfs is not installed");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let home = base.join("home");
+    fs::create_dir_all(home.join("xdg")).unwrap();
+    let with_home = |args: &[&str], directory: &Path| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("xdg"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    with_home(&["lfs", "install", "--skip-repo"], &base);
+    let repository = base.join("repo");
+    fs::create_dir_all(&repository).unwrap();
+    with_home(&["init", "-q", "-b", "main"], &repository);
+    fs::write(
+        repository.join(".gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    fs::write(repository.join("a.txt"), "a\n").unwrap();
+    with_home(&["add", "-A"], &repository);
+    with_home(&["commit", "-q", "-m", "base"], &repository);
+    with_home(&["switch", "-q", "-c", "lfs"], &repository);
+    fs::write(repository.join("big.bin"), "real content\n").unwrap();
+    with_home(&["add", "big.bin"], &repository);
+    with_home(&["commit", "-q", "-m", "lfs"], &repository);
+    with_home(&["switch", "-q", "main"], &repository);
+    let wrapper = script(
+        &base,
+        "home-git.sh",
+        &format!(
+            "#!/bin/sh\nHOME='{home}' XDG_CONFIG_HOME='{home}/xdg' exec git \"$@\"\n",
+            home = home.display()
+        ),
+    );
+    let runner = GitRunner::with_limits(&wrapper, GitLimits::BOUNDED);
+    assert_eq!(
+        runner.write_branch(&repository, &switch("lfs")),
+        BranchOutcome::Done
+    );
+    assert_eq!(
+        fs::read_to_string(repository.join("big.bin")).unwrap(),
+        "real content\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn old_git_and_unreadable_scopes_refuse_the_switch_as_specified() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let (home_git, _) = trusted_home(&base);
+    let repository = fixture(&base);
+    fs::write(repository.join(".git/info/attributes"), "b.txt filter=up\n").unwrap();
+    // Git before 2.26 rejects `--show-scope`; everything else is the user's git
+    // with the global `up` driver.
+    let old_git = script(
+        &base,
+        "old-git.sh",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *--show-scope*) echo 'error: unknown option `show-scope'\"'\"'' >&2; exit 129 ;; esac\nexec '{}' \"$@\"\n",
+            home_git.display()
+        ),
+    );
+    let runner = GitRunner::with_limits(&old_git, GitLimits::BOUNDED);
+    // A global driver is configured: an old git cannot tell it is trusted.
+    assert_eq!(
+        runner.write_branch(&repository, &switch("feature/a")),
+        BranchOutcome::FileFilters
+    );
+    assert_eq!(head(&repository), "main");
+
+    // The same old git with no driver configured switches normally.
+    let plain_old = script(
+        &base,
+        "plain-old-git.sh",
+        "#!/bin/sh\ncase \"$*\" in *--show-scope*) echo 'error: unknown option `show-scope'\"'\"'' >&2; exit 129 ;; esac\nexec git \"$@\"\n",
+    );
+    let clean = fixture(&base.join("clean"));
+    let runner = GitRunner::with_limits(&plain_old, GitLimits::BOUNDED);
+    assert_eq!(
+        runner.write_branch(&clean, &switch("feature/a")),
+        BranchOutcome::Done
+    );
+    assert_eq!(head(&clean), "feature/a");
+
+    // A scope read that fails another way refuses, and writes nothing.
+    let failing = script(
+        &base,
+        "scope-fails.sh",
+        "#!/bin/sh\ncase \"$*\" in *--get-regexp*) echo 'fatal: bad config line 3' >&2; exit 128 ;; esac\nexec git \"$@\"\n",
+    );
+    let other = fixture(&base.join("other"));
+    let runner = GitRunner::with_limits(&failing, GitLimits::BOUNDED);
+    let before = branches(&other);
+    for write in [switch("feature/a"), remote("origin", "rfeature")] {
+        assert_eq!(
+            runner.write_branch(&other, &write),
+            BranchOutcome::FileFilters,
+            "{write:?}"
+        );
+    }
+    assert_eq!(branches(&other), before);
+    assert_eq!(head(&other), "main");
+    // Create and delete do not read the scopes at all.
+    assert_eq!(
+        runner.write_branch(&other, &create("topic")),
+        BranchOutcome::Done
+    );
+    git_run(&other, &["switch", "-q", "main"]);
+    assert_eq!(
+        runner.write_branch(&other, &delete("topic")),
+        BranchOutcome::Done
+    );
+}
+
+#[test]
+fn a_name_git_cannot_create_beside_an_existing_branch_is_refused_with_nothing_left() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    // `feature/a` exists, so git cannot also create a branch named `feature`.
+    let commit = git_run(&repository, &["rev-parse", "main"]);
+    git_run(
+        &repository,
+        &["update-ref", "refs/remotes/origin/feature", &commit],
+    );
+    let before = branches(&repository);
+    let message =
+        refused_message(GitRunner::new().write_branch(&repository, &remote("origin", "feature")));
+    assert!(message.contains("feature"), "{message}");
+    assert_eq!(branches(&repository), before);
+    assert_eq!(head(&repository), "main");
+}

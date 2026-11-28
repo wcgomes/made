@@ -1,4 +1,7 @@
-//! Shared read-only Git observer. No mutation or arbitrary argv entry point.
+//! Shared Git observer: the closed read-only command set and the hardened
+//! runner. The only writes are the fixed branch operations of
+//! [`crate::git_branch`], run by the same runner; there is no arbitrary argv
+//! entry point.
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -74,6 +77,19 @@ const DIFF_UNTRACKED_ARGS: &[&str] = &[
     "--",
     "/dev/null",
 ];
+// Branch list: local heads and remote-tracking refs with the symbolic target
+// of a symbolic ref (a remote's `HEAD`) and each branch's upstream. Reads only
+// refs already in the repository; nothing is fetched. A record is
+// `refname NUL symref NUL upstream`, one per line.
+const BRANCH_LIST_ARGS: &[&str] = &[
+    "for-each-ref",
+    "--format=%(refname)%00%(symref)%00%(upstream)",
+    "refs/heads/",
+    "refs/remotes/",
+];
+// The checked-out branch, also on a branch with no commit yet. Exits 1 on a
+// detached HEAD.
+const BRANCH_CURRENT_ARGS: &[&str] = &["symbolic-ref", "--short", "-q", "HEAD"];
 const FILTER_DRIVERS_UNSCOPED_ARGS: &[&str] = &[
     "config",
     "--name-only",
@@ -206,6 +222,8 @@ pub const READ_ONLY_GIT_ARGUMENTS: &[&[&str]] = &[
     DIFF_STAGED_ARGS,
     DIFF_WORKING_TREE_ARGS,
     DIFF_UNTRACKED_ARGS,
+    BRANCH_LIST_ARGS,
+    BRANCH_CURRENT_ARGS,
 ];
 
 /// Read-only git command surface.
@@ -259,11 +277,16 @@ pub enum GitCommand {
     /// `diff --no-index ... -- /dev/null`: an untracked file as entirely
     /// added. Follows the same filter-driver rules.
     DiffUntracked,
+    /// `for-each-ref --format=... refs/heads/ refs/remotes/`: the branch
+    /// list. Run through [`GitRunner::read_branches`].
+    BranchList,
+    /// `symbolic-ref --short -q HEAD`: the current branch name.
+    BranchCurrent,
 }
 
 impl GitCommand {
     /// Every command the module can run.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::ShowToplevel,
         Self::Branch,
         Self::GitDir,
@@ -277,6 +300,8 @@ impl GitCommand {
         Self::DiffStaged,
         Self::DiffWorkingTree,
         Self::DiffUntracked,
+        Self::BranchList,
+        Self::BranchCurrent,
     ];
 
     /// Fixed argument vector for this command.
@@ -295,6 +320,8 @@ impl GitCommand {
             Self::DiffStaged => DIFF_STAGED_ARGS,
             Self::DiffWorkingTree => DIFF_WORKING_TREE_ARGS,
             Self::DiffUntracked => DIFF_UNTRACKED_ARGS,
+            Self::BranchList => BRANCH_LIST_ARGS,
+            Self::BranchCurrent => BRANCH_CURRENT_ARGS,
         }
     }
 
@@ -332,6 +359,8 @@ impl GitCommand {
             Self::DiffStaged => "diff-staged",
             Self::DiffWorkingTree => "diff-working-tree",
             Self::DiffUntracked => "diff-untracked",
+            Self::BranchList => "branch-list",
+            Self::BranchCurrent => "branch-current",
         }
     }
 }
@@ -924,6 +953,7 @@ impl GitRunner {
                     {
                         Ok(GitOutput {
                             stdout: output.unwrap_or_default(),
+                            stderr,
                         })
                     } else {
                         Err(GitRunError::Failed {
@@ -1162,6 +1192,8 @@ impl<'a> Run<'a> {
 
 pub(crate) struct GitOutput {
     pub(crate) stdout: Vec<u8>,
+    /// Trimmed stderr of a run that succeeded.
+    pub(crate) stderr: String,
 }
 
 /// Read metadata with the environment-configured runner.

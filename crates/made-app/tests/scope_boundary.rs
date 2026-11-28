@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use made_app::integration_status::V1_SCOPE;
 use made_app::integrations::{CLAUDE_CODE, GROK, OPENCODE, PRODUCT};
 use made_app::worktree::{
-    is_read_only_git_args, GitCommand, READ_ONLY_GIT_ARGUMENTS, WORKTREE_MANAGEMENT_AVAILABLE,
+    is_branch_write_args, is_read_only_git_args, GitCommand, BRANCH_WRITE_ARGUMENTS,
+    READ_ONLY_GIT_ARGUMENTS, WORKTREE_MANAGEMENT_AVAILABLE,
 };
 
 const WORKTREE_SOURCE: &str = include_str!("../src/worktree.rs");
@@ -229,5 +230,176 @@ fn the_app_core_has_no_acp_or_multi_agent_protocol_types() {
         assert!(!lower.contains("acp::"));
         assert!(!lower.contains("agentprotocol"));
         assert!(!lower.contains("agent_protocol"));
+    }
+}
+
+const GIT_SOURCES: &[(&str, &str)] = &[
+    ("git.rs", include_str!("../../made-remote/src/git.rs")),
+    (
+        "git_diff.rs",
+        include_str!("../../made-remote/src/git_diff.rs"),
+    ),
+    (
+        "git_branch.rs",
+        include_str!("../../made-remote/src/git_branch.rs"),
+    ),
+];
+
+/// Source-control writes stay limited to the three branch operations:
+/// switch, create (with an optional upstream) and safe delete.
+#[test]
+fn the_only_git_writes_are_the_three_branch_operations() {
+    assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 4);
+    let verbs: Vec<_> = BRANCH_WRITE_ARGUMENTS.iter().map(|args| args[0]).collect();
+    assert_eq!(verbs, ["switch", "switch", "switch", "branch"]);
+    for args in BRANCH_WRITE_ARGUMENTS {
+        assert!(is_branch_write_args(args));
+        // Never forced, never destructive, never a rename.
+        for forbidden in [
+            "-D",
+            "--force",
+            "-f",
+            "-C",
+            "-m",
+            "-M",
+            "--move",
+            "--discard-changes",
+            "--merge",
+            "--orphan",
+            "--detach",
+            "--delete",
+            "--set-upstream-to",
+        ] {
+            assert!(!args.contains(&forbidden), "{args:?}");
+        }
+        assert!(
+            !READ_ONLY_GIT_ARGUMENTS.contains(args),
+            "a write is in the read allowlist"
+        );
+    }
+    assert!(BRANCH_WRITE_ARGUMENTS.contains(&["branch", "-d", "--end-of-options"].as_slice()));
+    for banned in [
+        &["add", "."][..],
+        &["restore", "--staged", "x"],
+        &["reset", "--hard"],
+        &["checkout", "--", "x"],
+        &["commit", "-m", "x"],
+        &["commit", "--amend"],
+        &["stash"],
+        &["merge", "x"],
+        &["rebase", "x"],
+        &["cherry-pick", "x"],
+        &["tag", "x"],
+        &["fetch"],
+        &["pull"],
+        &["push"],
+        &["branch", "-D", "x"],
+        &["branch", "-m", "a", "b"],
+        &["switch", "--force", "x"],
+        &["worktree", "add", "/tmp/x"],
+    ] {
+        assert!(!is_branch_write_args(banned), "{banned:?}");
+        assert!(!is_read_only_git_args(banned), "{banned:?}");
+    }
+}
+
+/// The read allowlist stays read-only after the diff and branch reads join it.
+#[test]
+fn the_read_allowlist_stays_read_only() {
+    assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
+    for command in GitCommand::ALL {
+        let args = command.args();
+        assert!(is_read_only_git_args(args), "{}", command.label());
+        assert!(
+            [
+                "rev-parse",
+                "worktree",
+                "log",
+                "status",
+                "config",
+                "diff",
+                "for-each-ref",
+                "symbolic-ref"
+            ]
+            .contains(&args[0]),
+            "{}",
+            command.label()
+        );
+        // `config` reads: never a `--add`, `--unset`, `--replace-all` ...
+        if args[0] == "config" {
+            assert!(args.contains(&"--get-regexp"));
+        }
+        for forbidden in [
+            "--ext-diff",
+            "--textconv",
+            "--output",
+            "-d",
+            "-D",
+            "--delete",
+            "--create",
+            "--force",
+            "--fetch",
+        ] {
+            assert!(
+                !args.contains(&forbidden),
+                "{} has {forbidden}",
+                command.label()
+            );
+        }
+    }
+    // The diff reads pin the no-conversion switches.
+    for command in [
+        GitCommand::DiffStaged,
+        GitCommand::DiffWorkingTree,
+        GitCommand::DiffUntracked,
+    ] {
+        assert!(command.args().contains(&"--no-ext-diff"));
+        assert!(command.args().contains(&"--no-textconv"));
+    }
+}
+
+/// No source of the git layer spells a git verb outside the allowlists.
+#[test]
+fn the_git_sources_name_no_other_git_verb() {
+    for (name, source) in GIT_SOURCES {
+        for verb in [
+            "add",
+            "commit",
+            "reset",
+            "stash",
+            "merge",
+            "rebase",
+            "cherry-pick",
+            "tag",
+            "fetch",
+            "pull",
+            "push",
+            "checkout",
+            "restore",
+            "clean",
+            "rm",
+            "mv",
+            "revert",
+            "apply",
+            "gc",
+            "prune",
+            "init",
+            "clone",
+            "update-ref",
+        ] {
+            assert!(
+                !source.contains(&format!("\"{verb}\"")),
+                "{name} names the git verb {verb:?}"
+            );
+        }
+        for flag in [
+            "\"-D\"",
+            "\"--force\"",
+            "\"-f\"",
+            "\"--hard\"",
+            "\"--discard-changes\"",
+        ] {
+            assert!(!source.contains(flag), "{name} passes {flag}");
+        }
     }
 }

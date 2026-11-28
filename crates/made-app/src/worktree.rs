@@ -1,8 +1,10 @@
 //! Read-only git metadata and worktree indicator.
 //!
 //! Made observes worktrees; it never creates, removes, merges, or prunes them.
-//! Every git invocation goes through the closed [`GitCommand`] enum so the
-//! process surface is a fixed read-only allowlist. There is no API for an
+//! Every read goes through the closed [`GitCommand`] enum so the process
+//! surface is a fixed read-only allowlist. The only writes are the three
+//! branch operations of [`BRANCH_WRITE_ARGUMENTS`] (switch, create, safe
+//! delete), each started by an explicit user action. There is no API for an
 //! arbitrary git argument vector. The implementation, allowlist, and status
 //! parsers are re-exported from `made_remote::git`.
 //!
@@ -25,7 +27,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -40,6 +42,10 @@ pub use made_remote::git::{
     READ_ONLY_GIT_ARGUMENTS, WORKTREE_MANAGEMENT_AVAILABLE,
 };
 
+pub use made_remote::git_branch::{
+    is_branch_write_args, BranchList, BranchListRead, BranchOutcome, BranchWrite, LocalBranch,
+    RemoteBranch, BRANCH_WRITE_ARGUMENTS, FILE_FILTERS_MESSAGE, MAX_MESSAGE_CHARS,
+};
 pub use made_remote::git_diff::{
     DiffContent, DiffHunk, DiffLine, DiffLineKind, DiffRequest, DiffSide, DiffStatus, GitDiff,
     GitDiffRead, MAX_DIFF_BYTES,
@@ -154,6 +160,31 @@ impl GitRunner {
             };
         }
         self.bounded().read_diff(directory, request)
+    }
+
+    /// Read the branch list of the repository at `directory`, with the
+    /// bounded limits of the Open workspace screen reads. Synchronous: the UI
+    /// runs it through [`BranchOps`].
+    pub fn read_branches(&self, directory: &Path) -> BranchListRead {
+        if directory.as_os_str().is_empty() {
+            return BranchListRead::Unavailable {
+                reason: "the directory path is empty".to_owned(),
+            };
+        }
+        self.bounded().read_branches(directory)
+    }
+
+    /// Run one branch write in the repository at `directory`: switch,
+    /// create or safe delete, hardened and bounded as
+    /// [`made_remote::git::GitRunner::write_branch`] describes. Synchronous:
+    /// the UI runs it through [`BranchOps`].
+    pub fn write_branch(&self, directory: &Path, write: &BranchWrite) -> BranchOutcome {
+        if directory.as_os_str().is_empty() {
+            return BranchOutcome::Unavailable {
+                reason: "the directory path is empty".to_owned(),
+            };
+        }
+        self.inner.write_branch(directory, write)
     }
 }
 
@@ -566,6 +597,168 @@ impl GitDiffReads {
             })
             .map(|(_, reply)| reply)
             .collect()
+    }
+}
+
+/// A branch write was refused because another is still running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BranchBusy;
+
+/// The result of one [`BranchOps`] request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchReply {
+    /// A branch-list read.
+    List {
+        /// Root generation the request was made under.
+        generation: RootGeneration,
+        /// Connection epoch the request was made under.
+        epoch: u64,
+        /// What git returned.
+        read: BranchListRead,
+    },
+    /// A branch write.
+    Write {
+        /// Root generation the request was made under.
+        generation: RootGeneration,
+        /// Connection epoch the request was made under.
+        epoch: u64,
+        /// The write this answers.
+        write: BranchWrite,
+        /// What happened.
+        outcome: BranchOutcome,
+    },
+}
+
+impl BranchReply {
+    const fn gate(&self) -> (RootGeneration, u64) {
+        match self {
+            Self::List {
+                generation, epoch, ..
+            }
+            | Self::Write {
+                generation, epoch, ..
+            } => (*generation, *epoch),
+        }
+    }
+}
+
+enum BranchJob {
+    List {
+        gate: GitGate,
+        root: PathBuf,
+    },
+    Write {
+        gate: GitGate,
+        root: PathBuf,
+        write: BranchWrite,
+    },
+}
+
+/// Off-thread branch reads and writes on one worker thread, in request order,
+/// started with the first request. At most one write runs at a time. A reply
+/// is applied only while its [`GitGate`] is still current: a write that
+/// already started is never rolled back, but its result for a previous root
+/// or connection is dropped, and the state is read again afterwards.
+#[derive(Debug)]
+pub struct BranchOps {
+    runner: GitRunner,
+    writing: Arc<AtomicBool>,
+    jobs: Option<Sender<BranchJob>>,
+    replies: Receiver<BranchReply>,
+    reply_sender: Sender<BranchReply>,
+}
+
+impl BranchOps {
+    /// Operations with `runner`'s executable.
+    pub fn new(runner: GitRunner) -> Self {
+        let (reply_sender, replies) = mpsc::channel();
+        Self {
+            runner,
+            writing: Arc::new(AtomicBool::new(false)),
+            jobs: None,
+            replies,
+            reply_sender,
+        }
+    }
+
+    /// Read the branch list of the repository at `root` under `gate`.
+    pub fn request_list(&mut self, gate: GitGate, root: PathBuf) {
+        self.send(BranchJob::List { gate, root });
+    }
+
+    /// Run `write` in the repository at `root` under `gate`. Refused with
+    /// [`BranchBusy`], starting nothing, while another write runs.
+    pub fn write(
+        &mut self,
+        gate: GitGate,
+        root: PathBuf,
+        write: BranchWrite,
+    ) -> Result<(), BranchBusy> {
+        if self.writing.swap(true, Ordering::SeqCst) {
+            return Err(BranchBusy);
+        }
+        self.send(BranchJob::Write { gate, root, write });
+        Ok(())
+    }
+
+    /// Whether a branch write is running, whatever its gate.
+    pub fn is_writing(&self) -> bool {
+        self.writing.load(Ordering::SeqCst)
+    }
+
+    /// Replies whose gate equals `current`, in request order. Replies of a
+    /// previous root or connection are discarded.
+    pub fn poll(&mut self, current: GitGate) -> Vec<BranchReply> {
+        self.replies
+            .try_iter()
+            .filter(|reply| reply.gate() == (current.generation, current.epoch))
+            .collect()
+    }
+
+    fn send(&mut self, job: BranchJob) {
+        if self.jobs.is_none() {
+            let (jobs, queue) = mpsc::channel::<BranchJob>();
+            let runner = self.runner.clone();
+            let writing = Arc::clone(&self.writing);
+            let sender = self.reply_sender.clone();
+            let started = thread::Builder::new()
+                .name("made-git-branch".to_owned())
+                .spawn(move || {
+                    while let Ok(job) = queue.recv() {
+                        let reply = match job {
+                            BranchJob::List { gate, root } => BranchReply::List {
+                                generation: gate.generation,
+                                epoch: gate.epoch,
+                                read: runner.read_branches(&root),
+                            },
+                            BranchJob::Write { gate, root, write } => {
+                                let outcome = runner.write_branch(&root, &write);
+                                writing.store(false, Ordering::SeqCst);
+                                BranchReply::Write {
+                                    generation: gate.generation,
+                                    epoch: gate.epoch,
+                                    write,
+                                    outcome,
+                                }
+                            }
+                        };
+                        if sender.send(reply).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .is_ok();
+            if started {
+                self.jobs = Some(jobs);
+            }
+        }
+        match &self.jobs {
+            Some(jobs) => {
+                let _ = jobs.send(job);
+            }
+            // A worker that cannot start never answers; do not stay busy.
+            None => self.writing.store(false, Ordering::SeqCst),
+        }
     }
 }
 

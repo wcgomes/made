@@ -1194,13 +1194,13 @@ mod diff_reads {
     }
 
     #[test]
-    fn the_diff_reads_are_the_only_additions_to_the_read_allowlist() {
+    fn the_diff_reads_are_read_only_allowlist_entries() {
         let diffs = [
             GitCommand::DiffStaged,
             GitCommand::DiffWorkingTree,
             GitCommand::DiffUntracked,
         ];
-        assert_eq!(GitCommand::ALL.len(), 13);
+        assert_eq!(GitCommand::ALL.len(), 15);
         assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
         for command in diffs {
             assert!(is_read_only_git_args(command.args()), "{}", command.label());
@@ -1208,11 +1208,21 @@ mod diff_reads {
             assert!(command.args().contains(&"--no-ext-diff"));
             assert!(command.args().contains(&"--no-textconv"));
         }
-        // Nothing else that writes or converts joined the set.
+        // Nothing else that writes or converts is in the set.
         for args in READ_ONLY_GIT_ARGUMENTS {
             let verb = args[0];
             assert!(
-                ["rev-parse", "worktree", "log", "status", "config", "diff"].contains(&verb),
+                [
+                    "rev-parse",
+                    "worktree",
+                    "log",
+                    "status",
+                    "config",
+                    "diff",
+                    "for-each-ref",
+                    "symbolic-ref"
+                ]
+                .contains(&verb),
                 "{args:?}"
             );
         }
@@ -1432,5 +1442,257 @@ mod diff_reads {
             }
         }
         assert_eq!(diffs, 3, "{logged}");
+    }
+}
+
+// --- branch reads and writes (explorer-editing-and-git-actions, E1) ---------------
+
+#[cfg(unix)]
+mod branch_ops {
+    use super::*;
+    use made_app::worktree::{
+        is_branch_write_args, BranchBusy, BranchListRead, BranchOps, BranchOutcome, BranchReply,
+        BranchWrite, GitGate, BRANCH_WRITE_ARGUMENTS,
+    };
+    use made_explorer::root_switch::RootGeneration;
+    use std::time::Instant;
+
+    fn gate(generation: u64, epoch: u64) -> GitGate {
+        GitGate {
+            generation: RootGeneration::new(generation),
+            epoch,
+        }
+    }
+
+    fn repository(temp: &Path) -> PathBuf {
+        let main = temp.join("main");
+        init_repo(&main);
+        run_git(&main, &["branch", "feature"]);
+        run_git(&main, &["branch", "fix-b"]);
+        fs::canonicalize(main).unwrap()
+    }
+
+    fn drain(ops: &mut BranchOps, current: GitGate, wait: Duration) -> Vec<BranchReply> {
+        let deadline = Instant::now() + wait;
+        let mut replies = Vec::new();
+        while Instant::now() < deadline {
+            replies.extend(ops.poll(current));
+            if !replies.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        replies
+    }
+
+    fn switch(name: &str) -> BranchWrite {
+        BranchWrite::Switch { name: name.into() }
+    }
+
+    #[test]
+    fn the_only_writes_are_the_three_branch_operations() {
+        assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 4);
+        for args in BRANCH_WRITE_ARGUMENTS {
+            assert!(is_branch_write_args(args));
+            assert!(!is_read_only_git_args(args));
+            assert!(["switch", "branch"].contains(&args[0]));
+        }
+        for args in [
+            &["branch", "-D", "x"][..],
+            &["switch", "--force", "x"],
+            &["reset", "--hard"],
+            &["stash", "push"],
+            &["commit", "-m", "x"],
+        ] {
+            assert!(!is_branch_write_args(args), "{args:?}");
+            assert!(!is_read_only_git_args(args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn branch_reads_and_writes_run_off_the_ui_thread_with_one_write_at_a_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        // A switch takes a second; everything else is the real git.
+        let slow_git = script_in(
+            temp.path(),
+            "slow-git",
+            "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep 1 ;; esac\nexec git \"$@\"\n",
+        );
+        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
+        let current = gate(3, 0);
+        let started = Instant::now();
+        ops.request_list(current, main.clone());
+        assert_eq!(ops.write(current, main.clone(), switch("feature")), Ok(()));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "requesting blocked the caller"
+        );
+        assert!(ops.is_writing());
+        // No second write starts while one runs.
+        assert_eq!(
+            ops.write(current, main.clone(), switch("fix-b")),
+            Err(BranchBusy)
+        );
+        let mut replies = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while replies.len() < 2 && Instant::now() < deadline {
+            replies.extend(ops.poll(current));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!ops.is_writing());
+        let BranchReply::List {
+            generation,
+            epoch,
+            read,
+        } = &replies[0]
+        else {
+            panic!("{replies:?}");
+        };
+        assert_eq!((*generation, *epoch), (RootGeneration::new(3), 0));
+        let BranchListRead::Ready(list) = read else {
+            panic!("{read:?}");
+        };
+        assert_eq!(list.current.as_deref(), Some("main"));
+        let BranchReply::Write {
+            generation,
+            epoch,
+            write,
+            outcome,
+        } = &replies[1]
+        else {
+            panic!("{replies:?}");
+        };
+        assert_eq!((*generation, *epoch), (RootGeneration::new(3), 0));
+        assert_eq!(write, &switch("feature"));
+        assert_eq!(outcome, &BranchOutcome::Done);
+        assert_eq!(
+            run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "feature"
+        );
+        // The next write is accepted once the first finished.
+        assert_eq!(ops.write(current, main.clone(), switch("main")), Ok(()));
+        assert_eq!(drain(&mut ops, current, Duration::from_secs(20)).len(), 1);
+    }
+
+    #[test]
+    fn results_of_a_previous_root_or_connection_are_not_applied_but_the_write_is_not_rolled_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let mut ops = BranchOps::new(runner());
+        let wait = Duration::from_millis(1500);
+
+        // The root changed while the switch ran.
+        assert_eq!(
+            ops.write(gate(1, 0), main.clone(), switch("feature")),
+            Ok(())
+        );
+        assert!(drain(&mut ops, gate(2, 0), wait).is_empty());
+        assert_eq!(
+            run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "feature"
+        );
+        assert!(!ops.is_writing());
+        // The connection changed while it ran.
+        assert_eq!(ops.write(gate(2, 5), main.clone(), switch("main")), Ok(()));
+        assert!(drain(&mut ops, gate(2, 6), wait).is_empty());
+        assert_eq!(
+            run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "main"
+        );
+        // The same for list reads.
+        ops.request_list(gate(2, 6), main.clone());
+        assert!(drain(&mut ops, gate(3, 6), wait).is_empty());
+        // A matching gate is applied.
+        ops.request_list(gate(3, 6), main.clone());
+        let replies = drain(&mut ops, gate(3, 6), Duration::from_secs(20));
+        assert!(matches!(
+            replies.as_slice(),
+            [BranchReply::List {
+                read: BranchListRead::Ready(_),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_refusal_comes_back_as_git_s_message_and_changes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        run_git(&main, &["switch", "-q", "feature"]);
+        fs::write(main.join("README.md"), "feature\n").unwrap();
+        run_git(&main, &["commit", "-q", "-am", "feature"]);
+        run_git(&main, &["switch", "-q", "main"]);
+        fs::write(main.join("README.md"), "local edit\n").unwrap();
+        let mut ops = BranchOps::new(runner());
+        let current = gate(1, 0);
+        assert_eq!(ops.write(current, main.clone(), switch("feature")), Ok(()));
+        let replies = drain(&mut ops, current, Duration::from_secs(20));
+        let [BranchReply::Write {
+            outcome: BranchOutcome::Refused { message },
+            ..
+        }] = replies.as_slice()
+        else {
+            panic!("{replies:?}");
+        };
+        assert!(message.contains("README.md"), "{message}");
+        assert_eq!(
+            run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "main"
+        );
+        assert_eq!(
+            fs::read_to_string(main.join("README.md")).unwrap(),
+            "local edit\n"
+        );
+    }
+
+    #[test]
+    fn the_wrapper_issues_only_allowlisted_invocations() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let log = temp.path().join("git-args.log");
+        let logging_git = script_in(
+            temp.path(),
+            "logging-git",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec git \"$@\"\n",
+                log.display()
+            ),
+        );
+        let runner = GitRunner::with_program(&logging_git);
+        assert!(matches!(
+            runner.read_branches(&main),
+            BranchListRead::Ready(_)
+        ));
+        for write in [
+            BranchWrite::Create {
+                name: "topic".into(),
+            },
+            switch("main"),
+            BranchWrite::Delete {
+                name: "topic".into(),
+            },
+        ] {
+            assert_eq!(runner.write_branch(&main, &write), BranchOutcome::Done);
+        }
+        let logged = fs::read_to_string(&log).unwrap();
+        let (mut reads, mut writes) = (0, 0);
+        for line in logged.lines() {
+            let (_, rest) = line.split_once(" -C ").expect(line);
+            let is_read = READ_ONLY_GIT_ARGUMENTS
+                .iter()
+                .any(|args| rest.ends_with(&format!(" {}", args.join(" "))));
+            let is_write = BRANCH_WRITE_ARGUMENTS
+                .iter()
+                .any(|args| rest.contains(&format!(" {} ", args.join(" "))));
+            assert!(is_read || is_write, "not an allowlisted invocation: {line}");
+            if is_write {
+                writes += 1;
+                assert!(line.contains("-c core.hooksPath=/dev/null"), "{line}");
+            } else {
+                reads += 1;
+            }
+        }
+        assert!(reads >= 2 && writes == 3, "{logged}");
     }
 }
