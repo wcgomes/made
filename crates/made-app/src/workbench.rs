@@ -452,6 +452,56 @@ fn rearm_claude_state(remote: &mut RemoteTab, client: &made_remote::client::Remo
             .ok();
     }
 }
+
+/// Whether a relayed Claude Code snapshot or event holds a live owned session.
+fn claude_snapshot_is_live(operation: &made_remote::protocol::Operation) -> bool {
+    use made_remote::protocol::Operation;
+    matches!(
+        operation,
+        Operation::ClaudeSnapshot { snapshot } | Operation::ClaudeEvent { snapshot }
+            if !snapshot.sessions.is_empty()
+    )
+}
+
+/// Whether a relayed Claude Code event shows a hook-derived status change: a
+/// session that is new, or whose activity differs from the last accepted
+/// snapshot. A directory, title or recency change alone is not one, and a
+/// nested session never counts.
+fn claude_status_changed(
+    previous: Option<&made_remote::protocol::ClaudeSessionSnapshot>,
+    operation: &made_remote::protocol::Operation,
+) -> bool {
+    let made_remote::protocol::Operation::ClaudeEvent { snapshot } = operation else {
+        return false;
+    };
+    // A nested `claude -p` child is not the tab's interaction.
+    snapshot
+        .sessions
+        .iter()
+        .filter(|session| !session.nested)
+        .any(|session| {
+            !previous.is_some_and(|previous| {
+                previous.sessions.iter().any(|old| {
+                    old.session_id == session.session_id && old.activity == session.activity
+                })
+            })
+        })
+}
+
+/// The attach-time Claude Code snapshot arrived: a live session in it predates
+/// the attach and emits no status until its next state change.
+fn note_attach_snapshot(list: IntegrationList, slots: &mut Slots<Box<dyn TabState>>, live: bool) {
+    if let Some(state) = crate::integrations::claude_code::tab_state_mut(list, slots) {
+        state.note_remote_attach_snapshot(live);
+    }
+}
+
+/// A hook-derived Claude Code status change arrived.
+fn note_hook_event(list: IntegrationList, slots: &mut Slots<Box<dyn TabState>>) {
+    if let Some(state) = crate::integrations::claude_code::tab_state_mut(list, slots) {
+        state.note_remote_hook_event(Instant::now());
+    }
+}
 // END remote-path
 
 impl RemoteTab {
@@ -3772,7 +3822,10 @@ impl Workbench {
                         // workspace id map; it is not root-generation scoped.
                         if remote.claude_state_request == Some(reply.request_id) {
                             remote.claude_state_request = None;
-                            let _ = remote.workspace.accept_claude(reply);
+                            let live = claude_snapshot_is_live(&reply.operation);
+                            if remote.workspace.accept_claude(reply).is_ok() {
+                                note_attach_snapshot(self.integrations, &mut self.tab_states, live);
+                            }
                             continue;
                         }
                         // END remote-path
@@ -3909,7 +3962,13 @@ impl Workbench {
                             made_remote::protocol::Operation::ClaudeEvent { .. }
                                 | made_remote::protocol::Operation::ClaudeListing { .. }
                         ) {
-                            let _ = remote.workspace.accept_claude(reply);
+                            let changed = claude_status_changed(
+                                remote.workspace.projection().claude.as_ref(),
+                                &reply.operation,
+                            );
+                            if remote.workspace.accept_claude(reply).is_ok() && changed {
+                                note_hook_event(self.integrations, &mut self.tab_states);
+                            }
                             continue;
                         }
                         // END remote-path
@@ -6502,6 +6561,12 @@ mod tests {
         /// The Claude Code state of this tab.
         fn claude_state_mut(&mut self) -> &mut claude_code::ClaudeTabState {
             claude_code::tab_state_mut(self.integrations, &mut self.tab_states)
+                .expect("the product list has Claude Code")
+        }
+
+        /// The Claude Code state of this tab, read-only.
+        fn claude_state(&self) -> &claude_code::ClaudeTabState {
+            claude_code::tab_state(self.integrations, &self.tab_states)
                 .expect("the product list has Claude Code")
         }
 
@@ -10100,6 +10165,484 @@ mod tests {
             assert!(
                 !report.contains("Claude Code session follow is ready."),
                 "{report}"
+            );
+        }
+
+        /// The Claude Code row of the bench's remote tab, after the tab applied
+        /// the owned-session state the server relayed.
+        fn remote_claude_row(
+            bench: &mut RemoteBench,
+        ) -> (crate::diagnostics::DiagnosticsPill, String) {
+            settle_claude(bench, |bench| {
+                bench.workbench.claude_tab().is_some()
+                    && bench
+                        .workbench
+                        .remote_workspace()
+                        .is_some_and(|workspace| workspace.projection().claude.is_some())
+            });
+            quiet_triggers(bench);
+            let snapshot = bench.workbench.diagnostics_snapshot();
+            let row = snapshot.row("claude status").unwrap();
+            (row.pill, row.sentence.clone())
+        }
+
+        const WAITING_FOR_STATUS: &str =
+            "Waiting for Claude Code status; it appears after the next interaction.";
+
+        #[test]
+        fn remote_claude_reattached_to_a_live_session_waits_for_its_status() {
+            use crate::diagnostics::DiagnosticsPill::Inactive;
+            use made_remote::protocol::ClaudeActivity as Remote;
+
+            let (mut bench, attach, state) = claude_parity_bench(APP_VERSION);
+            bench.workbench.set_remote_claude_detection(Some(true));
+            // The attach-time snapshot already holds a live owned session.
+            bench.reply(
+                &state.unwrap(),
+                Operation::ClaudeSnapshot {
+                    snapshot: claude_state(
+                        1,
+                        vec![claude_session("a", 40, Some("/claude-a"), 1, Remote::Idle)],
+                    ),
+                },
+            );
+            assert_eq!(
+                remote_claude_row(&mut bench),
+                (Inactive, WAITING_FOR_STATUS.to_owned())
+            );
+            // The wait outlasts the starting grace: no emission is not a fault.
+            bench.workbench.claude_state_mut().set_present_since(Some(
+                Instant::now() - crate::integrations::claude_code::diagnostics::CLAUDE_GRACE * 2,
+            ));
+            assert_eq!(remote_claude_row(&mut bench).1, WAITING_FOR_STATUS);
+            // The next state change emits a status: the row is ready.
+            remote_terminal_bytes(
+                &mut bench,
+                attach,
+                b"\x1b]7501;state=working:app=claude-code\x07",
+            );
+            assert_eq!(
+                remote_claude_row(&mut bench).1,
+                "Claude Code session follow is ready."
+            );
+        }
+
+        #[test]
+        fn remote_claude_wait_ends_one_grace_after_the_first_hook_event() {
+            use crate::diagnostics::DiagnosticsPill::Degraded;
+            use crate::integrations::claude_code::diagnostics::CLAUDE_GRACE;
+            use made_remote::protocol::ClaudeActivity as Remote;
+
+            let (mut bench, attach, state) = claude_parity_bench(APP_VERSION);
+            bench.workbench.set_remote_claude_detection(Some(true));
+            bench.reply(
+                &state.unwrap(),
+                Operation::ClaudeSnapshot {
+                    snapshot: claude_state(
+                        1,
+                        vec![claude_session("a", 40, Some("/claude-a"), 1, Remote::Idle)],
+                    ),
+                },
+            );
+            assert_eq!(remote_claude_row(&mut bench).1, WAITING_FOR_STATUS);
+            bench
+                .workbench
+                .claude_state_mut()
+                .set_present_since(Some(Instant::now() - CLAUDE_GRACE * 2));
+            // An interaction: a hook-derived event, but no emission yet.
+            claude_push(
+                &bench,
+                attach,
+                Operation::ClaudeEvent {
+                    snapshot: claude_state(
+                        2,
+                        vec![claude_session("a", 40, Some("/claude-a"), 2, Remote::Busy)],
+                    ),
+                },
+            );
+            settle_claude(&mut bench, |bench| {
+                bench
+                    .workbench
+                    .claude_state()
+                    .remote_hook_event_at()
+                    .is_some()
+            });
+            assert_eq!(
+                remote_claude_row(&mut bench).1,
+                WAITING_FOR_STATUS,
+                "the grace runs from the event, not from the attach"
+            );
+            bench
+                .workbench
+                .claude_state_mut()
+                .set_remote_hook_event_at(Some(Instant::now() - CLAUDE_GRACE * 2));
+            assert_eq!(
+                remote_claude_row(&mut bench),
+                (
+                    Degraded,
+                    "Claude Code status protocol is unavailable.".to_owned()
+                )
+            );
+            // A late emission still makes the row ready.
+            remote_terminal_bytes(
+                &mut bench,
+                attach,
+                b"\x1b]7501;state=working:app=claude-code\x07",
+            );
+            assert_eq!(
+                remote_claude_row(&mut bench).1,
+                "Claude Code session follow is ready."
+            );
+        }
+
+        /// A bench whose attach-time snapshot holds one live idle session.
+        fn live_at_attach_bench() -> (RemoteBench, u64) {
+            use made_remote::protocol::ClaudeActivity as Remote;
+
+            let (mut bench, attach, state) = claude_parity_bench(APP_VERSION);
+            bench.workbench.set_remote_claude_detection(Some(true));
+            bench.reply(
+                &state.unwrap(),
+                Operation::ClaudeSnapshot {
+                    snapshot: claude_state(
+                        1,
+                        vec![claude_session("a", 40, Some("/claude-a"), 1, Remote::Idle)],
+                    ),
+                },
+            );
+            assert_eq!(remote_claude_row(&mut bench).1, WAITING_FOR_STATUS);
+            assert!(bench.workbench.claude_state_mut().remote_live_at_attach());
+            (bench, attach)
+        }
+
+        fn hook_event_at(bench: &mut RemoteBench) -> Option<Instant> {
+            bench.workbench.claude_state_mut().remote_hook_event_at()
+        }
+
+        #[test]
+        fn remote_claude_hook_event_time_ignores_pushes_that_change_no_status() {
+            use made_remote::protocol::ClaudeActivity as Remote;
+
+            let (mut bench, attach) = live_at_attach_bench();
+            // A directory and recency change alone is not an interaction.
+            claude_push(
+                &bench,
+                attach,
+                Operation::ClaudeEvent {
+                    snapshot: claude_state(
+                        2,
+                        vec![claude_session("a", 40, Some("/claude-b"), 2, Remote::Idle)],
+                    ),
+                },
+            );
+            quiet_triggers(&mut bench);
+            assert_eq!(hook_event_at(&mut bench), None);
+            // A stale revision is rejected whole.
+            claude_push(
+                &bench,
+                attach,
+                Operation::ClaudeEvent {
+                    snapshot: claude_state(
+                        1,
+                        vec![claude_session("a", 40, Some("/claude-b"), 3, Remote::Busy)],
+                    ),
+                },
+            );
+            quiet_triggers(&mut bench);
+            assert_eq!(hook_event_at(&mut bench), None);
+            assert_eq!(remote_claude_row(&mut bench).1, WAITING_FOR_STATUS);
+            // A real status change starts the grace.
+            claude_push(
+                &bench,
+                attach,
+                Operation::ClaudeEvent {
+                    snapshot: claude_state(
+                        3,
+                        vec![claude_session("a", 40, Some("/claude-b"), 3, Remote::Busy)],
+                    ),
+                },
+            );
+            settle_claude(&mut bench, |bench| {
+                bench
+                    .workbench
+                    .claude_state()
+                    .remote_hook_event_at()
+                    .is_some()
+            });
+        }
+
+        #[test]
+        fn remote_claude_nested_session_changes_do_not_start_the_grace() {
+            use made_remote::protocol::ClaudeActivity as Remote;
+
+            let (mut bench, attach) = live_at_attach_bench();
+            let parent =
+                |recency, activity| claude_session("a", 40, Some("/claude-a"), recency, activity);
+            let child = |activity| {
+                let mut child = claude_session("n", 41, Some("/claude-a"), 2, activity);
+                child.nested = true;
+                child
+            };
+            // A nested session starts, then flips activity.
+            for (revision, activity) in [(2, Remote::Idle), (3, Remote::Busy)] {
+                claude_push(
+                    &bench,
+                    attach,
+                    Operation::ClaudeEvent {
+                        snapshot: claude_state(
+                            revision,
+                            vec![parent(1, Remote::Idle), child(activity)],
+                        ),
+                    },
+                );
+                quiet_triggers(&mut bench);
+                assert_eq!(hook_event_at(&mut bench), None);
+            }
+            // The parent's own activity change does.
+            claude_push(
+                &bench,
+                attach,
+                Operation::ClaudeEvent {
+                    snapshot: claude_state(4, vec![parent(1, Remote::Busy), child(Remote::Busy)]),
+                },
+            );
+            settle_claude(&mut bench, |bench| {
+                bench
+                    .workbench
+                    .claude_state()
+                    .remote_hook_event_at()
+                    .is_some()
+            });
+        }
+
+        #[test]
+        fn remote_claude_event_without_sessions_sets_no_event_time() {
+            // The session ends: an empty event is not an interaction.
+            let (mut bench, attach) = live_at_attach_bench();
+            claude_push(
+                &bench,
+                attach,
+                Operation::ClaudeEvent {
+                    snapshot: claude_state(2, vec![]),
+                },
+            );
+            quiet_triggers(&mut bench);
+            assert_eq!(hook_event_at(&mut bench), None);
+        }
+
+        #[test]
+        fn remote_claude_event_after_an_attach_without_sessions_sets_no_event_time() {
+            use made_remote::protocol::ClaudeActivity as Remote;
+
+            let (mut bench, attach, state) = claude_parity_bench(APP_VERSION);
+            bench.workbench.set_remote_claude_detection(Some(true));
+            bench.reply(
+                &state.unwrap(),
+                Operation::ClaudeSnapshot {
+                    snapshot: claude_state(1, vec![]),
+                },
+            );
+            claude_push(
+                &bench,
+                attach,
+                Operation::ClaudeEvent {
+                    snapshot: claude_state(
+                        2,
+                        vec![claude_session("a", 40, Some("/claude-a"), 1, Remote::Busy)],
+                    ),
+                },
+            );
+            quiet_triggers(&mut bench);
+            assert_eq!(hook_event_at(&mut bench), None);
+            assert!(!bench.workbench.claude_state_mut().remote_live_at_attach());
+        }
+
+        #[test]
+        fn remote_claude_event_before_the_attach_reply_sets_no_event_time() {
+            use made_remote::protocol::ClaudeActivity as Remote;
+
+            let (mut bench, attach, state) = claude_parity_bench(APP_VERSION);
+            bench.workbench.set_remote_claude_detection(Some(true));
+            claude_push(
+                &bench,
+                attach,
+                Operation::ClaudeEvent {
+                    snapshot: claude_state(
+                        1,
+                        vec![claude_session("a", 40, Some("/claude-a"), 1, Remote::Busy)],
+                    ),
+                },
+            );
+            quiet_triggers(&mut bench);
+            assert_eq!(hook_event_at(&mut bench), None);
+            // The pending request may have been re-armed behind the event.
+            let pending = bench
+                .workbench
+                .remote
+                .as_ref()
+                .unwrap()
+                .claude_state_request
+                .expect("the attach-time state request is pending");
+            drop(state);
+            bench.send(WireEnvelope::new(
+                current_identity(&bench),
+                pending,
+                Operation::ClaudeSnapshot {
+                    snapshot: claude_state(
+                        2,
+                        vec![claude_session("a", 40, Some("/claude-a"), 1, Remote::Busy)],
+                    ),
+                },
+            ));
+            quiet_triggers(&mut bench);
+            assert!(bench.workbench.claude_state_mut().remote_live_at_attach());
+            assert_eq!(hook_event_at(&mut bench), None);
+        }
+
+        #[test]
+        fn remote_claude_wait_is_cleared_by_a_lost_transport() {
+            use made_remote::protocol::ClaudeActivity as Remote;
+
+            let event = |revision, sessions| Operation::ClaudeEvent {
+                snapshot: claude_state(revision, sessions),
+            };
+            let busy = || vec![claude_session("a", 40, Some("/claude-a"), 2, Remote::Busy)];
+
+            // A lost transport.
+            let (mut bench, attach) = live_at_attach_bench();
+            claude_push(&bench, attach, event(2, busy()));
+            settle_claude(&mut bench, |bench| {
+                bench
+                    .workbench
+                    .claude_state()
+                    .remote_hook_event_at()
+                    .is_some()
+            });
+            bench
+                .workbench
+                .remote
+                .as_ref()
+                .unwrap()
+                .client
+                .as_ref()
+                .unwrap()
+                .disconnect();
+            bench.pump();
+            bench.workbench.poll_integrations(Instant::now());
+            bench.pump();
+            assert!(!bench.workbench.claude_state_mut().remote_live_at_attach());
+            assert_eq!(hook_event_at(&mut bench), None);
+        }
+
+        #[test]
+        fn remote_claude_wait_is_cleared_by_a_second_attach() {
+            let (mut bench, _) = live_at_attach_bench();
+            // Any fresh request id stands in for the second attach's.
+            let client = bench
+                .workbench
+                .remote
+                .as_ref()
+                .unwrap()
+                .client
+                .clone()
+                .unwrap();
+            let second = client.request(Operation::Capabilities, None).unwrap();
+            bench.workbench.remote.as_mut().unwrap().attach_request = Some(second);
+            bench.send(WireEnvelope::new(
+                bench.identity.clone(),
+                second,
+                Operation::Attached,
+            ));
+            bench.send(WireEnvelope::new(
+                bench.identity.clone(),
+                second,
+                Operation::TerminalOutput {
+                    data: Chunk::new(b"terminal-live".to_vec()).unwrap(),
+                    done: true,
+                },
+            ));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while bench.workbench.claude_state_mut().remote_live_at_attach() {
+                bench.pump();
+                bench.workbench.poll_integrations(Instant::now());
+                assert!(Instant::now() < deadline, "the second attach did not apply");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn remote_claude_wait_is_cleared_when_a_new_claude_starts_in_the_tab() {
+            use made_remote::protocol::ClaudeActivity as Remote;
+
+            let event = |revision, sessions| Operation::ClaudeEvent {
+                snapshot: claude_state(revision, sessions),
+            };
+            let busy = || vec![claude_session("a", 40, Some("/claude-a"), 2, Remote::Busy)];
+            let (mut bench, attach) = live_at_attach_bench();
+            claude_push(&bench, attach, event(2, busy()));
+            settle_claude(&mut bench, |bench| {
+                bench
+                    .workbench
+                    .claude_state()
+                    .remote_hook_event_at()
+                    .is_some()
+            });
+            claude_push(&bench, attach, event(3, vec![]));
+            settle_claude(&mut bench, |bench| {
+                !bench.workbench.claude_state().remote_live_at_attach()
+            });
+            assert_eq!(hook_event_at(&mut bench), None);
+            claude_push(&bench, attach, event(4, busy()));
+            quiet_triggers(&mut bench);
+            assert!(!bench.workbench.claude_state_mut().remote_live_at_attach());
+            assert_ne!(remote_claude_row(&mut bench).1, WAITING_FOR_STATUS);
+        }
+
+        #[test]
+        fn remote_claude_started_after_the_attach_keeps_the_unavailable_state() {
+            use crate::diagnostics::DiagnosticsPill::{Degraded, Inactive};
+            use crate::integrations::claude_code::diagnostics::CLAUDE_GRACE;
+            use made_remote::protocol::ClaudeActivity as Remote;
+
+            let (mut bench, attach, state) = claude_parity_bench(APP_VERSION);
+            bench.workbench.set_remote_claude_detection(Some(true));
+            // No session at the attach; one starts afterwards.
+            bench.reply(
+                &state.unwrap(),
+                Operation::ClaudeSnapshot {
+                    snapshot: claude_state(1, vec![]),
+                },
+            );
+            claude_push(
+                &bench,
+                attach,
+                Operation::ClaudeEvent {
+                    snapshot: claude_state(
+                        2,
+                        vec![claude_session("a", 40, Some("/claude-a"), 1, Remote::Idle)],
+                    ),
+                },
+            );
+            settle_claude(&mut bench, |bench| {
+                bench
+                    .workbench
+                    .claude_tab()
+                    .is_some_and(|tab| tab.session_count() == 1)
+            });
+            assert_eq!(
+                remote_claude_row(&mut bench),
+                (Inactive, "Claude Code is starting.".to_owned())
+            );
+            bench
+                .workbench
+                .claude_state_mut()
+                .set_present_since(Some(Instant::now() - CLAUDE_GRACE * 2));
+            assert_eq!(
+                remote_claude_row(&mut bench),
+                (
+                    Degraded,
+                    "Claude Code status protocol is unavailable.".to_owned()
+                )
             );
         }
 

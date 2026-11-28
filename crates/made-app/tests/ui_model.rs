@@ -12950,8 +12950,11 @@ fn restart_confirmation_lives_inside_about_and_not_now_touches_nothing() {
 
 // ---- Claude Code menu row and tab presentation ------------------------------
 
+#[cfg(target_os = "linux")]
 const CLAUDE_ESC_WORKING: &[u8] = b"\x1b]7501;state=working:app=claude-code\x07";
+#[cfg(target_os = "linux")]
 const CLAUDE_ESC_IDLE: &[u8] = b"\x1b]7501;state=idle:app=claude-code\x07";
+#[cfg(target_os = "linux")]
 const CLAUDE_ESC_CLEAR: &[u8] = b"\x1b]7501;state=clear:app=claude-code\x07";
 
 /// Assert the 16px official Claude mark is painted inside `area`, left of
@@ -12992,6 +12995,7 @@ fn assert_claude_mark(
 }
 
 /// Whether a 16px image is painted in `area` left of `left_of`.
+#[cfg(target_os = "linux")]
 fn has_leading_image(output: &egui::FullOutput, area: egui::Rect, left_of: f32) -> bool {
     painted_images(output).into_iter().any(|image| {
         (image.rect.width() - 16.0).abs() < 0.75

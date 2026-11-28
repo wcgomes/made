@@ -1951,6 +1951,8 @@ mod remote_claude_row {
             present_for,
             live_session,
             protocol_observed,
+            live_at_attach: false,
+            hook_event_age: None,
         }
     }
 

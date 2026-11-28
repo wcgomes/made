@@ -234,7 +234,7 @@ mod neutrality {
         ("diagnostics.rs", 228),
         ("tui.rs", 40),
         ("ui.rs", 51),
-        ("workbench.rs", 468),
+        ("workbench.rs", 527),
     ];
 
     /// Core-named items that stay outside remote-path regions, in two named
