@@ -23,8 +23,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui::{self, ColorImage, FontData, FontFamily, FontId, TextureHandle, TextureOptions};
-use made_explorer::media::decode::{Decoded, MediaFailure, MediaItem, MediaOutcome, MediaTask};
-use made_explorer::media::{FontFormat, ImageFormat, MediaKind, MediaLoader};
+use made_explorer::media::decode::{
+    Decoded, FailureKind, MediaFailure, MediaItem, MediaOutcome, MediaTask,
+};
+use made_explorer::media::{
+    FontFormat, ImageFormat, MediaFile, MediaKind, MediaLoader, MEDIA_SIZE_LIMIT,
+};
 use resvg::{tiny_skia, usvg};
 use sha2::{Digest, Sha256};
 
@@ -476,7 +480,8 @@ pub struct MediaUiOutput {
 /// One media file shown in the file view.
 #[derive(Debug)]
 pub struct MediaView {
-    loader: MediaLoader,
+    /// The loader of a local file; a view of bytes a remote server sent has none.
+    loader: Option<MediaLoader>,
     path: PathBuf,
     size: Option<u64>,
     content: Content,
@@ -490,11 +495,78 @@ impl MediaView {
         let path = path.into();
         let task = MediaTask::spawn(loader.clone(), path.clone());
         Self {
-            loader,
+            loader: Some(loader),
             path,
             size: None,
             content: Content::Loading,
             task: Some(task),
+        }
+    }
+
+    /// A media file whose bytes a remote server read: it is decoded here on a
+    /// worker thread and no host file is opened. `state` is what the server
+    /// classified; anything but `Loaded` shows the matching message.
+    #[must_use]
+    pub fn from_remote(
+        path: impl Into<PathBuf>,
+        kind: MediaKind,
+        state: made_remote::protocol::MediaState,
+        size: u64,
+        bytes: Vec<u8>,
+    ) -> Self {
+        use made_remote::protocol::MediaState;
+        let path = path.into();
+        let (failure, message) = match state {
+            MediaState::Loaded => {
+                let task = MediaTask::spawn_decode(MediaFile {
+                    path: path.clone(),
+                    kind,
+                    size,
+                    bytes,
+                });
+                return Self {
+                    loader: None,
+                    path,
+                    size: None,
+                    content: Content::Loading,
+                    task: Some(task),
+                };
+            }
+            MediaState::TooLarge => (
+                FailureKind::TooLarge,
+                format!(
+                    "File is {size} bytes; images and fonts are limited to {MEDIA_SIZE_LIMIT} bytes (16 MiB)."
+                ),
+            ),
+            MediaState::NotMedia => (
+                FailureKind::NotMedia,
+                "This file is not an image, SVG or font.".to_owned(),
+            ),
+            MediaState::Missing => (
+                FailureKind::Missing,
+                "File is missing or no longer available.".to_owned(),
+            ),
+            MediaState::Unreadable => (
+                FailureKind::Unreadable,
+                "File is unreadable.".to_owned(),
+            ),
+            MediaState::NotRegular => (
+                FailureKind::Unreadable,
+                "File is unreadable: not a regular file.".to_owned(),
+            ),
+        };
+        let failure = MediaFailure {
+            path: path.clone(),
+            size: matches!(state, MediaState::TooLarge).then_some(size),
+            kind: failure,
+            message,
+        };
+        Self {
+            loader: None,
+            path,
+            size: failure.size,
+            content: Content::Failed(failure),
+            task: None,
         }
     }
 
@@ -542,7 +614,10 @@ impl MediaView {
         if self.has_unsaved_edits() {
             return;
         }
-        self.task = Some(MediaTask::spawn(self.loader.clone(), self.path.clone()));
+        // A view of remote bytes is refreshed by reading the server again.
+        if let Some(loader) = self.loader.as_ref() {
+            self.task = Some(MediaTask::spawn(loader.clone(), self.path.clone()));
+        }
     }
 
     fn apply(&mut self, outcome: MediaOutcome) {

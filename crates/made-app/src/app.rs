@@ -4944,6 +4944,11 @@ mod tests {
             helper_version: "probe".to_owned(),
             grok: false,
             python3: false,
+            editing: false,
+            media: false,
+            file_ops: false,
+            git_diff: false,
+            git_branches: false,
         }
     }
 

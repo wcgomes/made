@@ -71,8 +71,12 @@ if printf '%s\n' "$tree" | grep -F 'feature "desktop"'; then
   echo "made-platform desktop feature leaked into the companion" >&2
   exit 1
 fi
+if printf '%s\n' "$tree" | grep -F 'feature "media-decode"'; then
+  echo "made-explorer media-decode feature leaked into the companion" >&2
+  exit 1
+fi
 packages="$(cargo tree -p made-remote --locked --target "$target" --prefix none --format '{p}')"
-if printf '%s\n' "$packages" | grep -E '^(arboard|image|raw-window-handle|objc2|objc2-app-kit|window-vibrancy|wayland-client|wayland-sys|x11rb|x11-dl|winit|gtk) '; then
+if printf '%s\n' "$packages" | grep -E '^(arboard|image|raw-window-handle|objc2|objc2-app-kit|window-vibrancy|wayland-client|wayland-sys|x11rb|x11-dl|winit|gtk|ttf-parser|wuff|resvg|usvg|tiny-skia) '; then
   echo "GUI crate leaked into the companion graph" >&2
   exit 1
 fi

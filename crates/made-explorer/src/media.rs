@@ -17,7 +17,7 @@
 //! only to read their names and to hand back plain sfnt bytes; they are never
 //! installed or registered with the operating system by this crate.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -103,7 +103,15 @@ impl MediaKind {
 /// stay with the text preview.
 #[must_use]
 pub fn classify(path: &Path) -> Option<MediaKind> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    classify_extension(path.extension()?.to_str()?)
+}
+
+/// Classifies a file by its extension, without the leading dot,
+/// case-insensitively. For a name that is not a path of this machine, such as
+/// one on a remote server.
+#[must_use]
+pub fn classify_extension(extension: &str) -> Option<MediaKind> {
+    let extension = extension.to_ascii_lowercase();
     Some(match extension.as_str() {
         "png" => MediaKind::Image(ImageFormat::Png),
         "jpg" | "jpeg" => MediaKind::Image(ImageFormat::Jpeg),
@@ -301,7 +309,7 @@ impl MediaLoader {
             return refusal;
         }
 
-        let file = match File::open(&canonical) {
+        let file = match made_platform::open_regular_nonblocking(&canonical) {
             Ok(file) => file,
             Err(error) => return load_from_io_error(&canonical, &error),
         };
@@ -816,6 +824,25 @@ pub mod decode {
                 receiver,
                 path,
                 generation,
+                finished: false,
+            }
+        }
+
+        /// Starts decoding bytes that were read elsewhere, as a remote client
+        /// does with the bytes the server sent: no file is opened.
+        #[must_use]
+        pub fn spawn_decode(file: MediaFile) -> Self {
+            let path = file.path.clone();
+            let (sender, receiver) = mpsc::channel();
+            let _ = thread::Builder::new()
+                .name("made-media-decode".to_owned())
+                .spawn(move || {
+                    let _ = sender.send(decode(file));
+                });
+            Self {
+                receiver,
+                path,
+                generation: RootGeneration::INITIAL,
                 finished: false,
             }
         }

@@ -22,8 +22,9 @@
 use crate::{
     claude::{self, ClaudeSpool, ClaudeTracker, ListingWorker},
     clipboard::Uploads,
-    filesystem::Filesystem,
+    filesystem::{Filesystem, PendingSave, Saves},
     git::GitRunner,
+    git_branch::{BranchOutcome, BranchWrite, WriteControl},
     grok::{self, GrokTracker},
     integration::Integration,
     protocol::*,
@@ -44,9 +45,9 @@ use std::{
     net::{Shutdown, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -581,6 +582,10 @@ fn is_data(operation: &Operation) -> bool {
             | Operation::Listed { .. }
             | Operation::GitResult { .. }
             | Operation::PreviewResult { .. }
+            | Operation::DocumentResult { .. }
+            | Operation::MediaResult { .. }
+            | Operation::DiffResult { .. }
+            | Operation::BranchListResult { .. }
             | Operation::ClaudeSnapshot { .. }
             | Operation::ClaudeEvent { .. }
             | Operation::ClaudeListing { .. }
@@ -601,6 +606,101 @@ struct Attachment {
     cwd_pending: bool,
     pending_relay: Option<Vec<u8>>,
     pending_control: Vec<WireEnvelope>,
+    /// Frames of a multi-frame reply that did not fit the data lane yet, sent
+    /// in order as it drains. Bounded by `MAX_PENDING_STREAM`.
+    pending_stream: std::collections::VecDeque<WireEnvelope>,
+}
+
+/// Most frames of multi-frame replies one attachment holds back. A 16 MiB
+/// media read is 257 frames, so one such reply always fits; a second large
+/// reply is refused as a whole (`Limit`) until the first has drained.
+const MAX_PENDING_STREAM: usize = 512;
+
+/// Whether a reply operation is one of the large, chunked replies of the
+/// editing, media, diff and branch surface.
+fn is_streamed(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::DocumentResult { .. }
+            | Operation::MediaResult { .. }
+            | Operation::DiffResult { .. }
+            | Operation::BranchListResult { .. }
+    )
+}
+
+/// Requests whose answer waits on git or on a long walk of the tree. They run
+/// one at a time on a worker thread, so a slow `git`, or a delete of a large
+/// tree, never stops the loop that serves the terminal, heartbeats and every
+/// other request.
+fn is_heavy(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::DeleteCheck { .. }
+            | Operation::DeletePermanent { .. }
+            | Operation::DiffRead { .. }
+            | Operation::BranchRead
+    )
+}
+
+/// Most heavy requests held while one runs; the client sends one at a time.
+const MAX_HEAVY_QUEUED: usize = 8;
+
+type HeavyDone = (WireEnvelope, Result<Vec<Operation>, ErrorCode>);
+
+struct HeavyWork {
+    sender: mpsc::Sender<HeavyDone>,
+    results: Receiver<HeavyDone>,
+    /// The request on the worker, if any.
+    running: Option<u64>,
+    /// The running request was cancelled: its answer is dropped.
+    running_cancelled: bool,
+    /// Each request with the view of the filesystem it was accepted under.
+    queue: std::collections::VecDeque<(WireEnvelope, Filesystem)>,
+}
+
+impl Default for HeavyWork {
+    fn default() -> Self {
+        let (sender, results) = mpsc::channel();
+        Self {
+            sender,
+            results,
+            running: None,
+            running_cancelled: false,
+            queue: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+fn run_heavy(
+    files: &Filesystem,
+    git: &GitRunner,
+    operation: &Operation,
+) -> Result<Vec<Operation>, ErrorCode> {
+    Ok(match operation {
+        Operation::DeleteCheck { path } => vec![Operation::DeleteChecked {
+            path: path.clone(),
+            recoverable: files.recoverable(git, path),
+        }],
+        Operation::DeletePermanent { path, recheck } => vec![Operation::DeleteResult {
+            outcome: files.delete_permanent(git, path, *recheck),
+        }],
+        Operation::DiffRead {
+            side,
+            path,
+            original,
+        } => return files.diff(git, *side, path, original.as_ref()),
+        Operation::BranchRead => return files.branches(git),
+        _ => return Err(ErrorCode::InvalidRequest),
+    })
+}
+
+/// Branch writes of one tab. Git runs on its own thread to completion whatever
+/// the connection does; the attached client asks for the outcome by id.
+#[derive(Default)]
+struct BranchWrites {
+    next: u64,
+    running: Option<u64>,
+    last: Option<(u64, BranchOutcome)>,
 }
 
 /// Heartbeat, terminal I/O, and close are not filesystem-generation scoped.
@@ -622,6 +722,9 @@ pub fn generation_exempt(operation: &Operation) -> bool {
             | Operation::UploadChunk { .. }
             | Operation::UploadCommit { .. }
             | Operation::UploadAbort { .. }
+            // The write belongs to the repository, not to a root generation: a
+            // root change must not make a running write look unknown.
+            | Operation::BranchWriteStatus { .. }
     )
 }
 
@@ -637,6 +740,14 @@ pub struct Supervisor {
     session: NativeSession,
     filesystem: Filesystem,
     uploads: Uploads,
+    saves: Saves,
+    /// The hardened git runner of every read and branch write of this tab.
+    git: GitRunner,
+    branch_writes: Arc<Mutex<BranchWrites>>,
+    /// Set when the supervisor ends: git's process group is then stopped, the
+    /// only way a started write ends early.
+    branch_abort: Arc<AtomicBool>,
+    heavy: HeavyWork,
     integration: Option<Integration>,
     grok: GrokTracker,
     grok_detected: bool,
@@ -811,6 +922,11 @@ impl Supervisor {
             session,
             filesystem,
             uploads,
+            saves: Saves::default(),
+            git: GitRunner::new(),
+            branch_writes: Arc::default(),
+            branch_abort: Arc::default(),
+            heavy: HeavyWork::default(),
             integration,
             grok: grok_tracker,
             grok_detected,
@@ -838,6 +954,14 @@ impl Supervisor {
             redraw: None,
             closed: false,
         })
+    }
+
+    /// Use `runner` for every read and branch write of this tab instead of the
+    /// `git` found on `PATH`.
+    #[must_use]
+    pub fn with_git_runner(mut self, runner: GitRunner) -> Self {
+        self.git = runner;
+        self
     }
 
     fn install_attachment(&mut self, connection: RpcConnection) -> Result<(), ErrorCode> {
@@ -926,6 +1050,8 @@ impl Supervisor {
         self.claude_state_pending = None;
         self.claude_subscribed = false;
         self.uploads.pending_abort_all();
+        // A save the previous connection began is never completed by this one.
+        self.saves.abort_all();
         thread::spawn(move || {
             while let Ok(frame) = read_envelope(&mut reader) {
                 if input_tx.send(frame).is_err() {
@@ -955,11 +1081,16 @@ impl Supervisor {
             cwd_pending: reattach,
             pending_relay: None,
             pending_control: Vec::new(),
+            pending_stream: std::collections::VecDeque::new(),
         });
         Ok(())
     }
 
     fn detach_frontend(&mut self) {
+        // Whatever the dropped connection began is gone with it: a half-sent
+        // save is never completed afterwards, and a started branch write keeps
+        // running under the lease.
+        self.saves.abort_all();
         if let Some(attachment) = self.attachment.take() {
             let _ = attachment.stream.shutdown(Shutdown::Both);
             drop(attachment);
@@ -979,8 +1110,13 @@ impl Supervisor {
         let (authenticated, ready) = mpsc::sync_channel(8);
         let pending = Arc::new(AtomicUsize::new(0));
         loop {
-            if self.lease.expired(Instant::now()) || self.closed {
+            // A closed tab still owns a branch write git has started: the
+            // supervisor stays, with no client, until git finishes or the
+            // lease ends, and only then removes the runtime directory.
+            let draining = self.closed && self.branch_write_running();
+            if self.lease.expired(Instant::now()) || (self.closed && !draining) {
                 self.detach_frontend();
+                self.branch_abort.store(true, Ordering::SeqCst);
                 let _ = self.session.terminate();
                 break;
             }
@@ -999,7 +1135,9 @@ impl Supervisor {
                 }
             }
             if let Ok(connection) = ready.try_recv() {
-                let _ = self.install_attachment(connection);
+                if !self.closed {
+                    let _ = self.install_attachment(connection);
+                }
             }
             let request = match self
                 .attachment
@@ -1021,23 +1159,24 @@ impl Supervisor {
                             code: ErrorCode::Stale,
                         },
                     );
+                } else if is_heavy(&request.operation) {
+                    self.submit_heavy(&request);
                 } else {
                     let close = matches!(request.operation, Operation::Close);
                     match self.dispatch(&request) {
-                        Ok(replies) => {
-                            for operation in replies {
-                                self.reply(&request, operation);
-                            }
-                        }
+                        Ok(replies) => self.reply_all(&request, replies),
                         Err(code) => self.reply(&request, Operation::Error { code }),
                     }
                     if close {
                         thread::sleep(Duration::from_millis(20));
                         self.detach_frontend();
-                        break;
+                        if !self.branch_write_running() {
+                            break;
+                        }
                     }
                 }
             }
+            self.poll_heavy();
             self.poll_events();
             thread::sleep(Duration::from_millis(1));
         }
@@ -1057,6 +1196,61 @@ impl Supervisor {
     fn reply(&mut self, request: &WireEnvelope, operation: Operation) {
         let response = WireEnvelope::new(request.identity.clone(), request.request_id, operation);
         self.enqueue(response);
+    }
+
+    fn reply_all(&mut self, request: &WireEnvelope, replies: Vec<Operation>) {
+        if replies.len() > 1 && replies.first().is_some_and(is_streamed) {
+            self.reply_stream(request, replies);
+        } else {
+            for operation in replies {
+                self.reply(request, operation);
+            }
+        }
+    }
+
+    /// Queue a chunked reply in order, holding back what the data lane cannot
+    /// take yet. A reply that cannot be held at all is refused as one error,
+    /// never delivered in part.
+    fn reply_stream(&mut self, request: &WireEnvelope, replies: Vec<Operation>) {
+        let Some(attachment) = self.attachment.as_mut() else {
+            return;
+        };
+        if attachment.pending_stream.len() + replies.len() > MAX_PENDING_STREAM {
+            self.reply(
+                request,
+                Operation::Error {
+                    code: ErrorCode::Limit,
+                },
+            );
+            return;
+        }
+        for operation in replies {
+            attachment.pending_stream.push_back(WireEnvelope::new(
+                request.identity.clone(),
+                request.request_id,
+                operation,
+            ));
+        }
+        self.flush_stream();
+    }
+
+    fn flush_stream(&mut self) {
+        let Some(attachment) = self.attachment.as_mut() else {
+            return;
+        };
+        while let Some(frame) = attachment.pending_stream.pop_front() {
+            match attachment.output.try_send(frame) {
+                Ok(()) => {}
+                Err(TrySendError::Full(frame)) => {
+                    attachment.pending_stream.push_front(frame);
+                    return;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.detach_frontend();
+                    return;
+                }
+            }
+        }
     }
 
     /// Full is backpressure: keep the frontend. Only a disconnected queue drops it.
@@ -1093,6 +1287,11 @@ impl Supervisor {
                     // Honest runtime detection. tmux stays false on the wire.
                     grok: self.grok_detected,
                     python3: false,
+                    editing: true,
+                    media: true,
+                    file_ops: true,
+                    git_diff: true,
+                    git_branches: true,
                 },
             },
             Heartbeat => {
@@ -1103,12 +1302,14 @@ impl Supervisor {
                 self.closed = true;
                 Closed {
                     confirmed: self.session.terminate(),
+                    write_continues: self.branch_write_running(),
                 }
             }
             RootValidate { path } => self.filesystem.validate_root(path)?,
             RootSelect { path } => {
                 let result = self.filesystem.select(path)?;
                 self.uploads.pending_abort_all();
+                self.saves.abort_all();
                 self.identity.generation = self.filesystem.generation();
                 if let Some(attachment) = &mut self.attachment {
                     attachment.identity.generation = self.identity.generation;
@@ -1129,6 +1330,74 @@ impl Supervisor {
                 self.filesystem.list(path)?;
                 Changed { path: path.clone() }
             }
+            DocumentOpen { path } => return self.filesystem.document(path),
+            MediaRead { path } => return self.filesystem.media(path),
+            SaveBegin {
+                save_id,
+                path,
+                expected,
+                overwrite,
+                owner,
+                total,
+            } => {
+                self.saves.begin(
+                    *save_id,
+                    PendingSave {
+                        path: path.clone(),
+                        expected: *expected,
+                        overwrite: *overwrite,
+                        owner: owner.clone(),
+                        total: *total,
+                        bytes: Vec::new(),
+                    },
+                )?;
+                Ack
+            }
+            SaveChunk {
+                save_id,
+                offset,
+                data,
+            } => {
+                self.saves.chunk(*save_id, *offset, data)?;
+                Ack
+            }
+            SaveCommit { save_id } => {
+                let pending = self.saves.commit(*save_id)?;
+                SaveResult {
+                    save_id: *save_id,
+                    outcome: self.filesystem.save(&pending),
+                }
+            }
+            SaveAbort { save_id } => {
+                self.saves.abort(*save_id);
+                Ack
+            }
+            FileCreate {
+                folder,
+                name,
+                directory,
+            } => FileOpResult {
+                reply: self.filesystem.create(folder, name, *directory),
+            },
+            FileRename { path, name } => FileOpResult {
+                reply: self.filesystem.rename(path, name),
+            },
+            FileMove { path, destination } => FileOpResult {
+                reply: self.filesystem.move_entry(path, destination),
+            },
+            RetainRoot { owner } => {
+                self.filesystem.retain_root(owner)?;
+                Ack
+            }
+            ReleaseRoot => {
+                self.filesystem.release_root();
+                Ack
+            }
+            BranchWriteStart { write } => self.start_branch_write(write),
+            BranchWriteStatus { write_id } => BranchWriteState {
+                write_id: *write_id,
+                state: self.branch_write_state(*write_id),
+            },
             GitRead { command } => {
                 let bytes = GitRunner::new()
                     .read_bytes((*command).into(), self.filesystem.root())
@@ -1197,6 +1466,14 @@ impl Supervisor {
                 Ack
             }
             Cancel { request_id } => {
+                // A request not yet started never runs; one that runs is
+                // not stopped (git is never killed) but is not answered.
+                self.heavy
+                    .queue
+                    .retain(|(queued, _)| queued.request_id != *request_id);
+                if self.heavy.running == Some(*request_id) {
+                    self.heavy.running_cancelled = true;
+                }
                 if let Some(attachment) = &mut self.attachment {
                     if attachment.watch_request == Some(*request_id) {
                         attachment.watch_request = None;
@@ -1211,6 +1488,153 @@ impl Supervisor {
             _ => return Err(ErrorCode::InvalidRequest),
         };
         Ok(vec![reply])
+    }
+
+    fn submit_heavy(&mut self, request: &WireEnvelope) {
+        // Re-reading the diff of a file replaces the read still waiting for
+        // it: the newest answer is the one wanted, and the replaced request
+        // is told it is stale.
+        if let Operation::DiffRead { path, .. } = &request.operation {
+            let mut replaced = Vec::new();
+            self.heavy
+                .queue
+                .retain(|(queued, _)| match &queued.operation {
+                    Operation::DiffRead {
+                        path: queued_path, ..
+                    } if queued_path == path => {
+                        replaced.push(queued.clone());
+                        false
+                    }
+                    _ => true,
+                });
+            for old in replaced {
+                self.reply(
+                    &old,
+                    Operation::Error {
+                        code: ErrorCode::Stale,
+                    },
+                );
+            }
+        }
+        if self.heavy.queue.len() >= MAX_HEAVY_QUEUED {
+            self.reply(
+                request,
+                Operation::Error {
+                    code: ErrorCode::Limit,
+                },
+            );
+            return;
+        }
+        self.heavy
+            .queue
+            .push_back((request.clone(), self.filesystem.worker_view()));
+        self.start_heavy();
+    }
+
+    fn start_heavy(&mut self) {
+        if self.heavy.running.is_some() {
+            return;
+        }
+        let Some((request, files)) = self.heavy.queue.pop_front() else {
+            return;
+        };
+        self.heavy.running = Some(request.request_id);
+        self.heavy.running_cancelled = false;
+        let git = self.git.clone();
+        let sender = self.heavy.sender.clone();
+        thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_heavy(&files, &git, &request.operation)
+            }))
+            .unwrap_or(Err(ErrorCode::Unavailable));
+            let _ = sender.send((request, result));
+        });
+    }
+
+    /// Answer finished heavy requests. An answer for a connection that is gone
+    /// is dropped: the client that asked has already treated it as lost.
+    fn poll_heavy(&mut self) {
+        while let Ok((request, result)) = self.heavy.results.try_recv() {
+            self.heavy.running = None;
+            let cancelled = std::mem::take(&mut self.heavy.running_cancelled);
+            if !cancelled
+                && self.attachment.is_some()
+                && transport_matches(&request.identity, &self.identity)
+            {
+                match result {
+                    Ok(replies) => self.reply_all(&request, replies),
+                    Err(code) => self.reply(&request, Operation::Error { code }),
+                }
+            }
+            self.start_heavy();
+        }
+    }
+
+    fn branch_write_running(&self) -> bool {
+        self.branch_writes
+            .lock()
+            .is_ok_and(|writes| writes.running.is_some())
+    }
+
+    /// Start one branch write on its own thread and acknowledge at once. Git
+    /// is never held to a time limit and keeps running when the client
+    /// detaches; only the end of the supervisor stops it. A second write while
+    /// one runs starts nothing.
+    fn start_branch_write(&mut self, write: &BranchWrite) -> Operation {
+        let Ok(mut writes) = self.branch_writes.lock() else {
+            return Operation::Error {
+                code: ErrorCode::Unavailable,
+            };
+        };
+        if let Some(running) = writes.running {
+            return Operation::BranchWriteStarted {
+                write_id: running,
+                fresh: false,
+            };
+        }
+        writes.next += 1;
+        let id = writes.next;
+        writes.running = Some(id);
+        drop(writes);
+        let shared = Arc::clone(&self.branch_writes);
+        let runner = self.git.clone();
+        let abort = Arc::clone(&self.branch_abort);
+        let root = self.filesystem.root().to_path_buf();
+        let write = write.clone();
+        thread::spawn(move || {
+            let outcome = runner.write_branch_with(
+                &root,
+                &write,
+                &WriteControl {
+                    soft_deadline: None,
+                    on_pending: None,
+                    abort: Some(&abort),
+                },
+            );
+            if let Ok(mut writes) = shared.lock() {
+                writes.running = None;
+                writes.last = Some((id, outcome));
+            }
+        });
+        Operation::BranchWriteStarted {
+            write_id: id,
+            fresh: true,
+        }
+    }
+
+    fn branch_write_state(&self, id: u64) -> WriteState {
+        let Ok(writes) = self.branch_writes.lock() else {
+            return WriteState::Unknown;
+        };
+        if writes.running == Some(id) {
+            return WriteState::Running;
+        }
+        match &writes.last {
+            Some((last, outcome)) if *last == id => WriteState::Finished {
+                outcome: outcome.clone(),
+            },
+            _ => WriteState::Unknown,
+        }
     }
 
     fn step_redraw_nudge(&mut self) {
@@ -1393,6 +1817,7 @@ impl Supervisor {
     }
 
     fn flush_attachment(&mut self) {
+        self.flush_stream();
         let Some(attachment) = self.attachment.as_mut() else {
             return;
         };

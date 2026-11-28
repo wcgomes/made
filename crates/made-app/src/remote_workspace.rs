@@ -7,11 +7,20 @@ use std::{
     time::Instant,
 };
 
-use made_remote::protocol::{
-    ClaudeListingResult, ClaudeSessionSnapshot, DirectoryEntry, ErrorCode, GitRead, GrokEventKind,
-    GrokSessionEvent, GrokSessionInfo, GrokSessionSnapshot, Identity, Operation, PreviewKind,
-    ProtocolError, RemotePath, ReplyProgress, WireEnvelope, CLOSE_TIMEOUT, MAX_IN_FLIGHT,
-    MAX_QUEUED_CHUNKS, MAX_TREE_DEPTH, MAX_TREE_ROWS, RPC_TIMEOUT,
+use made_remote::{
+    git_branch::{BranchListRead, BranchOutcome, BranchWrite},
+    git_diff::{parse_diff, DiffSide, GitDiffRead},
+    protocol::{
+        decode_structured, Capabilities, Chunk, ClaudeListingResult, ClaudeSessionSnapshot,
+        DeleteWire, DiffState, DirectoryEntry, ErrorCode, FileFailure, FileOpReply, FileOpWire,
+        FileVersionWire, GitRead, GrokEventKind, GrokSessionEvent, GrokSessionInfo,
+        GrokSessionSnapshot, Identity, MediaState, Operation, OwningRoot, PreviewKind,
+        ProtocolError, RemotePath, ReplyProgress, SaveFailure, SaveWire, WireEnvelope, WriteState,
+        CLOSE_TIMEOUT, MAX_BRANCH_WIRE_BYTES, MAX_CHUNK_BYTES, MAX_IN_FLIGHT, MAX_QUEUED_CHUNKS,
+        MAX_TREE_DEPTH, MAX_TREE_ROWS, MAX_WIRE_TEXT_BYTES, RPC_BOUND, RPC_TIMEOUT,
+        WRITE_POLL_INTERVAL,
+    },
+    sanitize::sanitize_display,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +131,10 @@ pub struct WorkspaceProjection {
     pub claude: Option<ClaudeSessionSnapshot>,
     pub mode: ExplorerMode,
     pub cleanup_unconfirmed: bool,
+    /// The delete dialog being decided or confirmed.
+    pub delete: Option<DeleteFlow>,
+    /// The branch write the server is running or just finished.
+    pub branch_write: Option<BranchWriteView>,
 }
 #[derive(Clone, Copy)]
 enum Purpose {
@@ -129,6 +142,380 @@ enum Purpose {
     Follow(RootSource),
     Shell,
     Resnapshot,
+}
+
+/// What the server's companion helper can do beyond the read-only surface,
+/// from its `Capabilities` reply. A flag the helper never sent is false, so an
+/// older helper is never sent an operation it cannot decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RemoteFeatures {
+    /// Reading a document with its version and saving it.
+    pub editing: bool,
+    /// Reading image, SVG and font bytes.
+    pub media: bool,
+    /// Creating, renaming, moving and permanently deleting entries.
+    pub file_ops: bool,
+    /// Reading a change diff.
+    pub git_diff: bool,
+    /// Reading the branch list and the branch writes.
+    pub git_branches: bool,
+}
+
+impl RemoteFeatures {
+    pub fn from_capabilities(capabilities: &Capabilities) -> Self {
+        Self {
+            editing: capabilities.editing,
+            media: capabilities.media,
+            file_ops: capabilities.file_ops,
+            git_diff: capabilities.git_diff,
+            git_branches: capabilities.git_branches,
+        }
+    }
+}
+
+/// Shown where an action needs a helper newer than the one on the server, in
+/// words that name no program.
+pub const NEEDS_UPDATED_HELPER: &str = "This needs the updated server helper.";
+/// SSH-09 transport reason of a tab that is not attached.
+pub const REASON_NOT_ATTACHED: &str = "The SSH session is not attached.";
+/// SSH-09 transport reason of a tab whose connection dropped.
+pub const REASON_CONNECTION_LOST: &str =
+    "The SSH connection was lost; the remote session state is unknown until it reconnects.";
+
+/// Why an action was not started. Nothing was queued for any of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionError {
+    /// The server's helper predates the operation.
+    NeedsUpdatedHelper,
+    /// The tab never attached.
+    NotAttached,
+    /// The connection dropped: edits are kept and nothing is replayed.
+    ConnectionLost,
+    /// Another operation of the same kind is still running.
+    Busy,
+    /// The request itself was refused: outside the root, over a bound.
+    Rejected(ProtocolError),
+}
+
+impl ActionError {
+    /// The words shown to the user.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::NeedsUpdatedHelper => NEEDS_UPDATED_HELPER,
+            Self::NotAttached => REASON_NOT_ATTACHED,
+            Self::ConnectionLost => REASON_CONNECTION_LOST,
+            Self::Busy => "Another operation is still running.",
+            Self::Rejected(_) => "This request was refused.",
+        }
+    }
+}
+
+impl From<ProtocolError> for ActionError {
+    fn from(error: ProtocolError) -> Self {
+        Self::Rejected(error)
+    }
+}
+
+/// Which action a failure belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    Document,
+    Media,
+    Save,
+    FileOp,
+    DeleteCheck,
+    Delete,
+    Diff,
+    BranchList,
+    BranchWrite,
+    /// Keeping the root of a document that stays open.
+    Retain,
+    /// Releasing the root that was kept.
+    Release,
+}
+
+/// An action of the editing surface that ended without a server result: the
+/// server refused it, it ran out of time, or the connection was lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionFailure {
+    pub kind: ActionKind,
+    pub code: ErrorCode,
+    pub path: Option<RemotePath>,
+    pub save_id: Option<u64>,
+}
+
+/// A document to write: its bytes, the version it was based on, and, for a
+/// document kept open across an automatic root change, the root that owned it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveRequest {
+    pub path: RemotePath,
+    pub bytes: Vec<u8>,
+    pub expected: FileVersionWire,
+    pub overwrite: bool,
+    pub owner: Option<OwningRoot>,
+}
+
+/// What the delete dialog of an entry is about to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteStage {
+    /// The server is still deciding whether git can restore the entry: no
+    /// delete action is offered.
+    Determining,
+    /// Git restores everything: the ordinary confirmation.
+    Ordinary,
+    /// Anything else, every undetermined case included: the confirmation that
+    /// states the deletion is permanent.
+    Permanent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteFlow {
+    pub path: RemotePath,
+    pub stage: DeleteStage,
+    /// The deletion was sent and no result has come back.
+    pub running: bool,
+}
+
+/// How a branch write the server runs is going.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchWritePhase {
+    /// The start request is not acknowledged yet.
+    Starting,
+    /// Git is running on the server. Past the RPC bound with the connection
+    /// alive this is still the phase: neither failed nor unknown.
+    Running {
+        write_id: u64,
+    },
+    Finished(BranchOutcome),
+    /// The server is running another branch operation: nothing was started.
+    Busy,
+    /// The connection was lost mid-operation (or the server lost the write):
+    /// read the branches again to see what happened.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchWriteView {
+    pub write: BranchWrite,
+    pub phase: BranchWritePhase,
+}
+
+/// A change diff as the server printed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffReply {
+    pub side: DiffSide,
+    pub path: RemotePath,
+    pub original: Option<RemotePath>,
+    pub state: DiffState,
+    pub text: String,
+}
+
+impl DiffReply {
+    /// The same parsed diff a local read gives.
+    pub fn into_read(self) -> GitDiffRead {
+        match self.state {
+            DiffState::Text => GitDiffRead::Ready(parse_diff(&self.text, self.original.is_some())),
+            DiffState::TooLarge => GitDiffRead::TooLarge,
+            DiffState::Unavailable => GitDiffRead::Unavailable {
+                reason: sanitize_display(&self.text, 512),
+            },
+        }
+    }
+}
+
+/// The unsaved-edit machine's answer for a server's save result. A changed or
+/// missing file is the conflict that asks before overwriting, never a write.
+pub fn save_outcome(outcome: &SaveWire) -> crate::unsaved::SaveOutcome {
+    use crate::unsaved::SaveOutcome;
+    match outcome {
+        SaveWire::Saved { .. } => SaveOutcome::Saved { still_dirty: false },
+        SaveWire::Conflict { disk: _ } => SaveOutcome::Conflict,
+        SaveWire::Failed { reason } => SaveOutcome::Failed(
+            match reason {
+                SaveFailure::TooLarge => {
+                    "The document is larger than the 2 MiB save limit. Nothing was written."
+                }
+                SaveFailure::OutsideRoot => {
+                    "The file is outside the workspace folder. Nothing was written."
+                }
+                SaveFailure::NotRegular => "The target is not a regular file. Nothing was written.",
+                SaveFailure::FolderMissing => "The folder no longer exists. Nothing was written.",
+                SaveFailure::ReadOnly => "The file is read-only. Nothing was written.",
+                SaveFailure::Io => "The server could not write the file. Nothing was written.",
+                SaveFailure::Unauthorized => {
+                    "This document's folder is no longer open for saving. Nothing was written."
+                }
+            }
+            .to_owned(),
+        ),
+    }
+}
+
+/// The words for a refused file operation or delete.
+pub fn file_failure_reason(reason: FileFailure) -> &'static str {
+    match reason {
+        FileFailure::InvalidName => "That name is not valid.",
+        FileFailure::OutsideRoot => "That is outside the workspace folder.",
+        FileFailure::RootNotOperable => {
+            "The workspace folder itself cannot be renamed, moved or deleted."
+        }
+        FileFailure::SourceMissing => "That no longer exists.",
+        FileFailure::NotAFolder => "The destination is not a folder.",
+        FileFailure::NameTaken => "That name is already taken.",
+        FileFailure::MoveIntoSelf => {
+            "A folder cannot be moved into itself or one of its subfolders."
+        }
+        FileFailure::CrossesFilesystem => {
+            "The destination is on another filesystem; nothing was moved or copied."
+        }
+        FileFailure::PermissionDenied => "Permission denied.",
+        FileFailure::ReadOnlyFilesystem => "The filesystem is read-only.",
+        FileFailure::Io => "The server could not complete the operation.",
+    }
+}
+
+/// The path of the child `name` of `folder`.
+fn child_path(folder: &RemotePath, name: &[u8]) -> Option<RemotePath> {
+    let mut bytes = folder.as_bytes().to_vec();
+    if bytes != b"/" {
+        bytes.push(b'/');
+    }
+    bytes.extend_from_slice(name);
+    RemotePath::new(bytes).ok()
+}
+
+fn parent_path(path: &RemotePath) -> Option<RemotePath> {
+    let bytes = path.as_bytes();
+    let cut = bytes.iter().rposition(|byte| *byte == b'/')?;
+    RemotePath::new(if cut == 0 {
+        b"/".to_vec()
+    } else {
+        bytes[..cut].to_vec()
+    })
+    .ok()
+}
+
+fn base_name(path: &RemotePath) -> &[u8] {
+    let bytes = path.as_bytes();
+    bytes
+        .iter()
+        .rposition(|byte| *byte == b'/')
+        .map_or(bytes, |cut| &bytes[cut + 1..])
+}
+
+/// Whether a file operation's reply describes what was asked, inside the root.
+/// A reply that names other paths is not applied (SSH-08): the server is
+/// untrusted even when well-formed.
+fn file_reply_matches(request: &Operation, reply: &FileOpReply, root: &RemotePath) -> bool {
+    let FileOpReply::Done { done } = reply else {
+        return true;
+    };
+    match (request, done) {
+        (_, FileOpWire::NoChange) => true,
+        (Operation::FileCreate { folder, name, .. }, FileOpWire::Created { path, .. }) => {
+            path.is_within(root) && child_path(folder, name.as_bytes()).as_ref() == Some(path)
+        }
+        (Operation::FileRename { path, name }, FileOpWire::Moved { from, to, .. }) => {
+            from == path
+                && to.is_within(root)
+                && parent_path(path)
+                    .and_then(|parent| child_path(&parent, name.as_bytes()))
+                    .as_ref()
+                    == Some(to)
+        }
+        (Operation::FileMove { path, destination }, FileOpWire::Moved { from, to, .. }) => {
+            from == path
+                && to.is_within(root)
+                && child_path(destination, base_name(path)).as_ref() == Some(to)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `result` answers an action of the editing surface, whose answer
+/// the tab applies itself.
+pub fn is_action_result(result: &RemoteResult) -> bool {
+    matches!(
+        result,
+        RemoteResult::Document { .. }
+            | RemoteResult::Media { .. }
+            | RemoteResult::Saved { .. }
+            | RemoteResult::FileOp(_)
+            | RemoteResult::DeleteChecked { .. }
+            | RemoteResult::Deleted(_)
+            | RemoteResult::Diff(_)
+            | RemoteResult::Branches(_)
+            | RemoteResult::BranchWrite(_)
+            | RemoteResult::Failed(_)
+    )
+}
+
+/// The action an operation belongs to, when it is one of the editing surface.
+fn action_kind(operation: &Operation) -> Option<ActionKind> {
+    Some(match operation {
+        Operation::DocumentOpen { .. } => ActionKind::Document,
+        Operation::MediaRead { .. } => ActionKind::Media,
+        Operation::SaveBegin { .. }
+        | Operation::SaveChunk { .. }
+        | Operation::SaveCommit { .. }
+        | Operation::SaveAbort { .. } => ActionKind::Save,
+        Operation::FileCreate { .. }
+        | Operation::FileRename { .. }
+        | Operation::FileMove { .. } => ActionKind::FileOp,
+        Operation::DeleteCheck { .. } => ActionKind::DeleteCheck,
+        Operation::DeletePermanent { .. } => ActionKind::Delete,
+        Operation::DiffRead { .. } => ActionKind::Diff,
+        Operation::BranchRead => ActionKind::BranchList,
+        Operation::BranchWriteStart { .. } | Operation::BranchWriteStatus { .. } => {
+            ActionKind::BranchWrite
+        }
+        Operation::RetainRoot { .. } => ActionKind::Retain,
+        Operation::ReleaseRoot => ActionKind::Release,
+        _ => return None,
+    })
+}
+
+fn action_failure(operation: &Operation, code: ErrorCode) -> Option<ActionFailure> {
+    let kind = action_kind(operation)?;
+    let (path, save_id) = match operation {
+        Operation::DocumentOpen { path } | Operation::MediaRead { path } => {
+            (Some(path.clone()), None)
+        }
+        Operation::SaveBegin { save_id, .. }
+        | Operation::SaveChunk { save_id, .. }
+        | Operation::SaveCommit { save_id }
+        | Operation::SaveAbort { save_id } => (None, Some(*save_id)),
+        _ => (None, None),
+    };
+    Some(ActionFailure {
+        kind,
+        code,
+        path,
+        save_id,
+    })
+}
+
+/// A write being sent: chunks go out a few at a time as the server
+/// acknowledges them, then the commit.
+struct SaveJob {
+    bytes: Vec<u8>,
+    offset: usize,
+    in_flight: usize,
+    begun: bool,
+    commit_sent: bool,
+}
+
+/// Chunks of one save in flight at once.
+const SAVE_WINDOW: usize = 4;
+
+/// The RPC bound of one request. A branch write's start is acknowledged within
+/// it like any other; git itself is not held to it, only the acknowledgement.
+fn rpc_bound(operation: &Operation) -> Option<std::time::Duration> {
+    match operation {
+        Operation::Close => Some(CLOSE_TIMEOUT),
+        operation if action_kind(operation).is_some() => Some(RPC_BOUND),
+        _ => Some(RPC_TIMEOUT),
+    }
 }
 
 /// Connection health is independent of optional OpenCode integration health.
@@ -174,6 +561,36 @@ pub enum RemoteResult {
     Closed {
         confirmed: bool,
     },
+    /// A document read for editing, with the version the server stamped.
+    Document {
+        path: RemotePath,
+        kind: PreviewKind,
+        version: Option<FileVersionWire>,
+        writable: bool,
+        text: String,
+    },
+    Media {
+        path: RemotePath,
+        state: MediaState,
+        size: u64,
+        bytes: Vec<u8>,
+    },
+    Saved {
+        save_id: u64,
+        outcome: SaveWire,
+    },
+    FileOp(FileOpReply),
+    DeleteChecked {
+        path: RemotePath,
+        recoverable: bool,
+    },
+    Deleted(DeleteWire),
+    Diff(DiffReply),
+    Branches(BranchListRead),
+    /// The phase of the branch write the server runs.
+    BranchWrite(BranchWritePhase),
+    /// An action of the editing surface the server refused or could not finish.
+    Failed(ActionFailure),
 }
 impl std::fmt::Debug for PreviewProjection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -250,6 +667,23 @@ pub struct RemoteWorkspace {
     /// A Claude Code directory whose check failed transiently, retried once
     /// its backoff has passed.
     claude_retry: Option<(RemotePath, Instant)>,
+    /// What the server's helper can do; `None` until its `Capabilities` reply,
+    /// which counts as nothing.
+    features: Option<RemoteFeatures>,
+    saves: HashMap<u64, SaveJob>,
+    next_save: u64,
+    /// Actions that ended without a result of their own, until the UI takes them.
+    lost: Vec<ActionFailure>,
+    /// The root a document that may outlive a root change was opened under.
+    kept_document: Option<OwningRoot>,
+    /// The root the server was told to keep, until it is released.
+    declared_root: Option<OwningRoot>,
+    /// The status read of the branch write in flight.
+    branch_poll: Option<u64>,
+    branch_polled: Option<Instant>,
+    /// The file the full-left file view shows, whose content (document or
+    /// media bytes) is read again whenever its preview is.
+    open_file: Option<RemotePath>,
 }
 
 /// How long a transiently failed Claude Code directory waits before it is
@@ -290,7 +724,18 @@ impl RemoteWorkspace {
                 claude: None,
                 mode: ExplorerMode::Files,
                 cleanup_unconfirmed: false,
+                delete: None,
+                branch_write: None,
             },
+            features: None,
+            saves: HashMap::new(),
+            next_save: 1,
+            lost: Vec::new(),
+            kept_document: None,
+            declared_root: None,
+            branch_poll: None,
+            branch_polled: None,
+            open_file: None,
             shell: None,
             selection: None,
             shell_report: None,
@@ -385,6 +830,23 @@ impl RemoteWorkspace {
                 | Operation::GrokState
                 | Operation::Focus { .. }
                 | Operation::Close
+                | Operation::DocumentOpen { .. }
+                | Operation::MediaRead { .. }
+                | Operation::SaveBegin { .. }
+                | Operation::SaveChunk { .. }
+                | Operation::SaveCommit { .. }
+                | Operation::SaveAbort { .. }
+                | Operation::FileCreate { .. }
+                | Operation::FileRename { .. }
+                | Operation::FileMove { .. }
+                | Operation::DeleteCheck { .. }
+                | Operation::DeletePermanent { .. }
+                | Operation::DiffRead { .. }
+                | Operation::BranchRead
+                | Operation::BranchWriteStart { .. }
+                | Operation::BranchWriteStatus { .. }
+                | Operation::RetainRoot { .. }
+                | Operation::ReleaseRoot
         ) {
             return Err(ProtocolError::UnexpectedResponse);
         }
@@ -397,7 +859,9 @@ impl RemoteWorkspace {
             | Operation::Preview { path }
             | Operation::Refresh { path }
             | Operation::Watch { path }
-            | Operation::Rescan { path } => self.check_tree_path(path)?,
+            | Operation::Rescan { path }
+            | Operation::DocumentOpen { path }
+            | Operation::MediaRead { path } => self.check_tree_path(path)?,
             _ => {}
         }
         if matches!(
@@ -406,6 +870,8 @@ impl RemoteWorkspace {
                 | Operation::Preview { .. }
                 | Operation::Refresh { .. }
                 | Operation::GitRead { .. }
+                | Operation::DocumentOpen { .. }
+                | Operation::MediaRead { .. }
         ) && matches!(self.projection.root_state, Freshness::Unavailable(_))
         {
             return Err(ProtocolError::Identity);
@@ -423,6 +889,540 @@ impl RemoteWorkspace {
             },
         );
         Ok(request)
+    }
+
+    /// Record what the server's helper can do, from its `Capabilities` reply.
+    pub fn set_features(&mut self, features: RemoteFeatures) {
+        self.features = Some(features);
+    }
+
+    /// What the helper can do; `None` until its `Capabilities` reply.
+    pub fn features(&self) -> Option<RemoteFeatures> {
+        self.features
+    }
+
+    /// The transport and the helper both have to allow an action before
+    /// anything is queued for it.
+    fn gate(&self, needs: fn(&RemoteFeatures) -> bool) -> Result<(), ActionError> {
+        if self.connection != ConnectionState::Connected {
+            return Err(
+                if matches!(self.projection.root_state, Freshness::Unavailable(_)) {
+                    ActionError::NotAttached
+                } else {
+                    ActionError::ConnectionLost
+                },
+            );
+        }
+        if self.close_state != CloseState::Open {
+            return Err(ActionError::Rejected(ProtocolError::Identity));
+        }
+        match &self.features {
+            Some(features) if needs(features) => Ok(()),
+            _ => Err(ActionError::NeedsUpdatedHelper),
+        }
+    }
+
+    fn enqueue_action(&mut self, operation: Operation) -> Result<u64, ActionError> {
+        Ok(self.enqueue(operation, None, Purpose::User)?)
+    }
+
+    /// The root this tab holds now: what a document opened under it names as
+    /// its owning root if the root later changes on its own.
+    pub fn owning_root(&self) -> OwningRoot {
+        OwningRoot {
+            generation: self.identity.generation,
+            path: self.root.clone(),
+        }
+    }
+
+    /// Read a document for editing, with the version the server stamps on it.
+    pub fn open_document(&mut self, path: RemotePath) -> Result<u64, ActionError> {
+        self.gate(|features| features.editing)?;
+        self.cancel_where(|p| matches!(p.request.operation, Operation::DocumentOpen { .. }))?;
+        self.enqueue_action(Operation::DocumentOpen { path })
+    }
+
+    /// Read the bytes of an image, SVG or font; decoding stays on this side.
+    pub fn read_media(&mut self, path: RemotePath) -> Result<u64, ActionError> {
+        self.gate(|features| features.media)?;
+        self.cancel_where(|p| matches!(p.request.operation, Operation::MediaRead { .. }))?;
+        self.enqueue_action(Operation::MediaRead { path })
+    }
+
+    /// Write a document on the server, only if the server's file is still the
+    /// version it was based on (or `overwrite` was chosen). The write is sent
+    /// once: a lost connection ends it and nothing is sent again.
+    pub fn save_document(&mut self, save: SaveRequest) -> Result<u64, ActionError> {
+        self.gate(|features| features.editing)?;
+        if self.saves.len() >= 2 {
+            return Err(ActionError::Busy);
+        }
+        let save_id = self.next_save;
+        self.next_save = save_id.checked_add(1).ok_or(ProtocolError::Limit)?;
+        let SaveRequest {
+            path,
+            bytes,
+            expected,
+            overwrite,
+            owner,
+        } = save;
+        let total = bytes.len() as u64;
+        self.saves.insert(
+            save_id,
+            SaveJob {
+                bytes,
+                offset: 0,
+                in_flight: 0,
+                begun: false,
+                commit_sent: false,
+            },
+        );
+        let begun = self.enqueue_action(Operation::SaveBegin {
+            save_id,
+            path,
+            expected,
+            overwrite,
+            owner,
+            total,
+        });
+        if let Err(error) = begun {
+            self.saves.remove(&save_id);
+            return Err(error);
+        }
+        Ok(save_id)
+    }
+
+    /// A document stays open after the root changed: tell the server to keep
+    /// the root `owner` names, which the tab just left, so the document can
+    /// still be saved under it. One root at a time.
+    pub fn retain_root(&mut self, owner: OwningRoot) -> Result<u64, ActionError> {
+        self.gate(|features| features.editing)?;
+        let id = self.enqueue_action(Operation::RetainRoot {
+            owner: owner.clone(),
+        })?;
+        self.declared_root = Some(owner);
+        Ok(id)
+    }
+
+    /// The kept document is gone: the server drops the root it kept.
+    pub fn release_root(&mut self) -> Result<u64, ActionError> {
+        self.gate(|features| features.editing)?;
+        let id = self.enqueue_action(Operation::ReleaseRoot)?;
+        self.declared_root = None;
+        Ok(id)
+    }
+
+    /// Say which root the open document, if it may outlive a root change, was
+    /// opened under. The next root change then declares that root to the
+    /// server while it is still the current one, so any number of changes
+    /// after it still find it kept.
+    pub fn keep_document_root(&mut self, owner: Option<OwningRoot>) {
+        self.kept_document = owner;
+    }
+
+    /// Whether the server was told to keep the root `owner` names.
+    pub fn root_declared(&self, owner: &OwningRoot) -> bool {
+        self.declared_root.as_ref() == Some(owner)
+    }
+
+    /// Declare the current root for the document that may outlive this root
+    /// change. Best effort here: the workbench declares it afterwards if this
+    /// could not, and reports a refusal.
+    fn declare_kept_root(&mut self) {
+        let Some(owner) = self.kept_document.clone() else {
+            return;
+        };
+        if owner != self.owning_root() || self.root_declared(&owner) {
+            return;
+        }
+        let _ = self.retain_root(owner);
+    }
+
+    /// Stop sending a save: the server is told to drop what it received.
+    pub fn cancel_save(&mut self, save_id: u64) {
+        if self.saves.remove(&save_id).is_some() {
+            let _ = self.cancel_where(|p| {
+                matches!(
+                    &p.request.operation,
+                    Operation::SaveBegin { save_id: id, .. }
+                        | Operation::SaveChunk { save_id: id, .. }
+                        | Operation::SaveCommit { save_id: id } if *id == save_id
+                )
+            });
+            let _ = self.enqueue(Operation::SaveAbort { save_id }, None, Purpose::User);
+        }
+    }
+
+    fn advance_save(&mut self, operation: &Operation) {
+        let save_id = match operation {
+            Operation::SaveBegin { save_id, .. } => {
+                if let Some(job) = self.saves.get_mut(save_id) {
+                    job.begun = true;
+                }
+                *save_id
+            }
+            Operation::SaveChunk { save_id, .. } => {
+                if let Some(job) = self.saves.get_mut(save_id) {
+                    job.in_flight = job.in_flight.saturating_sub(1);
+                }
+                *save_id
+            }
+            _ => return,
+        };
+        if self.pump_save(save_id).is_err() {
+            let failure = ActionFailure {
+                kind: ActionKind::Save,
+                code: ErrorCode::Limit,
+                path: None,
+                save_id: Some(save_id),
+            };
+            self.end_action(&failure);
+            self.lost.push(failure);
+        }
+    }
+
+    /// Send the next chunks of a save the server acknowledged, then the commit.
+    fn pump_save(&mut self, save_id: u64) -> Result<(), ProtocolError> {
+        loop {
+            let Some(job) = self.saves.get_mut(&save_id) else {
+                return Ok(());
+            };
+            if !job.begun || job.commit_sent {
+                return Ok(());
+            }
+            if job.offset < job.bytes.len() {
+                if job.in_flight >= SAVE_WINDOW {
+                    return Ok(());
+                }
+                let offset = job.offset;
+                let end = (offset + MAX_CHUNK_BYTES).min(job.bytes.len());
+                let data = Chunk::new(job.bytes[offset..end].to_vec())?;
+                job.offset = end;
+                job.in_flight += 1;
+                self.enqueue(
+                    Operation::SaveChunk {
+                        save_id,
+                        offset: offset as u64,
+                        data,
+                    },
+                    None,
+                    Purpose::User,
+                )?;
+            } else if job.in_flight == 0 {
+                job.commit_sent = true;
+                self.enqueue(Operation::SaveCommit { save_id }, None, Purpose::User)?;
+                return Ok(());
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    pub fn create_entry(
+        &mut self,
+        folder: &RemotePath,
+        name: &str,
+        directory: bool,
+    ) -> Result<u64, ActionError> {
+        self.gate(|features| features.file_ops)?;
+        self.enqueue_action(Operation::FileCreate {
+            folder: folder.clone(),
+            name: name.to_owned(),
+            directory,
+        })
+    }
+
+    pub fn rename_entry(&mut self, path: &RemotePath, name: &str) -> Result<u64, ActionError> {
+        self.gate(|features| features.file_ops)?;
+        self.enqueue_action(Operation::FileRename {
+            path: path.clone(),
+            name: name.to_owned(),
+        })
+    }
+
+    pub fn move_entry(
+        &mut self,
+        path: &RemotePath,
+        destination: &RemotePath,
+    ) -> Result<u64, ActionError> {
+        self.gate(|features| features.file_ops)?;
+        self.enqueue_action(Operation::FileMove {
+            path: path.clone(),
+            destination: destination.clone(),
+        })
+    }
+
+    /// Open a delete dialog: the server decides whether git can restore the
+    /// entry, and no delete action is offered until it has.
+    pub fn begin_delete(&mut self, path: RemotePath) -> Result<(), ActionError> {
+        self.gate(|features| features.file_ops)?;
+        self.cancel_where(|p| matches!(p.request.operation, Operation::DeleteCheck { .. }))?;
+        self.enqueue_action(Operation::DeleteCheck { path: path.clone() })?;
+        self.projection.delete = Some(DeleteFlow {
+            path,
+            stage: DeleteStage::Determining,
+            running: false,
+        });
+        Ok(())
+    }
+
+    /// Delete after the dialog's confirmation. An ordinary confirmation has the
+    /// server repeat the determination first, and nothing is removed when it
+    /// is no longer recoverable.
+    pub fn confirm_delete(&mut self) -> Result<u64, ActionError> {
+        self.gate(|features| features.file_ops)?;
+        let Some(flow) = self.projection.delete.as_ref() else {
+            return Err(ActionError::Busy);
+        };
+        let recheck = match flow.stage {
+            DeleteStage::Determining => return Err(ActionError::Busy),
+            _ if flow.running => return Err(ActionError::Busy),
+            DeleteStage::Ordinary => true,
+            DeleteStage::Permanent => false,
+        };
+        let path = flow.path.clone();
+        let id = self.enqueue_action(Operation::DeletePermanent { path, recheck })?;
+        if let Some(flow) = &mut self.projection.delete {
+            flow.running = true;
+        }
+        Ok(id)
+    }
+
+    /// Dismiss the delete dialog. A deletion already sent is not recalled.
+    pub fn cancel_delete(&mut self) {
+        let running = self
+            .projection
+            .delete
+            .as_ref()
+            .is_some_and(|flow| flow.running);
+        if !running {
+            let _ =
+                self.cancel_where(|p| matches!(p.request.operation, Operation::DeleteCheck { .. }));
+        }
+        self.projection.delete = None;
+    }
+
+    pub fn read_diff(
+        &mut self,
+        side: DiffSide,
+        path: RemotePath,
+        original: Option<RemotePath>,
+    ) -> Result<u64, ActionError> {
+        self.gate(|features| features.git_diff)?;
+        self.cancel_where(|p| matches!(p.request.operation, Operation::DiffRead { .. }))?;
+        self.enqueue_action(Operation::DiffRead {
+            side,
+            path,
+            original,
+        })
+    }
+
+    pub fn read_branches(&mut self) -> Result<u64, ActionError> {
+        self.gate(|features| features.git_branches)?;
+        self.cancel_where(|p| matches!(p.request.operation, Operation::BranchRead))?;
+        self.enqueue_action(Operation::BranchRead)
+    }
+
+    /// Start a branch write on the server. The start is acknowledged at once;
+    /// git runs to completion there and the result comes back by status reads.
+    pub fn start_branch_write(&mut self, write: BranchWrite) -> Result<u64, ActionError> {
+        self.gate(|features| features.git_branches)?;
+        if matches!(
+            self.projection
+                .branch_write
+                .as_ref()
+                .map(|view| &view.phase),
+            Some(BranchWritePhase::Starting | BranchWritePhase::Running { .. })
+        ) {
+            return Err(ActionError::Busy);
+        }
+        let id = self.enqueue_action(Operation::BranchWriteStart {
+            write: write.clone(),
+        })?;
+        self.projection.branch_write = Some(BranchWriteView {
+            write,
+            phase: BranchWritePhase::Starting,
+        });
+        Ok(id)
+    }
+
+    /// Ask for the result of the running branch write, at most once per
+    /// interval and never while a status read is unanswered.
+    pub fn poll_branch_write(&mut self, now: Instant) {
+        let Some(BranchWritePhase::Running { write_id }) = self
+            .projection
+            .branch_write
+            .as_ref()
+            .map(|view| view.phase.clone())
+        else {
+            return;
+        };
+        if self.branch_poll.is_some()
+            || self.connection != ConnectionState::Connected
+            || self
+                .branch_polled
+                .is_some_and(|at| now.saturating_duration_since(at) < WRITE_POLL_INTERVAL)
+        {
+            return;
+        }
+        if let Ok(id) = self.enqueue(
+            Operation::BranchWriteStatus { write_id },
+            None,
+            Purpose::User,
+        ) {
+            self.branch_poll = Some(id);
+            self.branch_polled = Some(now);
+        }
+    }
+
+    /// Forget a finished branch write once its result has been shown.
+    pub fn clear_branch_write(&mut self) {
+        if !matches!(
+            self.projection
+                .branch_write
+                .as_ref()
+                .map(|view| &view.phase),
+            Some(BranchWritePhase::Starting | BranchWritePhase::Running { .. })
+        ) {
+            self.projection.branch_write = None;
+        }
+    }
+
+    /// Actions that ended without a result of their own (connection lost, out
+    /// of time, a reply that could not be trusted), once each.
+    pub fn take_lost(&mut self) -> Vec<ActionFailure> {
+        std::mem::take(&mut self.lost)
+    }
+
+    /// An action ended without the result it asked for: settle what depends
+    /// on it, always in the safe direction.
+    fn end_action(&mut self, failure: &ActionFailure) {
+        match failure.kind {
+            ActionKind::Save => {
+                if let Some(save_id) = failure.save_id {
+                    if let Some(job) = self.saves.remove(&save_id) {
+                        if job.begun
+                            && !job.commit_sent
+                            && self.connection == ConnectionState::Connected
+                        {
+                            let _ =
+                                self.enqueue(Operation::SaveAbort { save_id }, None, Purpose::User);
+                        }
+                    }
+                }
+            }
+            // An undetermined entry is a permanent deletion.
+            ActionKind::DeleteCheck => {
+                if let Some(flow) = &mut self.projection.delete {
+                    if flow.stage == DeleteStage::Determining {
+                        flow.stage = DeleteStage::Permanent;
+                    }
+                }
+            }
+            ActionKind::Delete => {
+                if let Some(flow) = &mut self.projection.delete {
+                    flow.running = false;
+                }
+            }
+            // The server does not hold the root: nothing is left declared.
+            ActionKind::Retain => self.declared_root = None,
+            ActionKind::BranchWrite => {
+                self.branch_poll = None;
+                let starting = matches!(
+                    self.projection
+                        .branch_write
+                        .as_ref()
+                        .map(|view| &view.phase),
+                    Some(BranchWritePhase::Starting)
+                );
+                if starting {
+                    // Refused, or not acknowledged within the RPC bound: the
+                    // row is never left starting. The branches are read again
+                    // to show what happened.
+                    let reason = if failure.code == ErrorCode::Timeout {
+                        "The server did not acknowledge the branch operation in time; the branches are read again to show what happened."
+                    } else {
+                        "The branch operation could not be started."
+                    };
+                    if let Some(view) = &mut self.projection.branch_write {
+                        view.phase = BranchWritePhase::Finished(BranchOutcome::Unavailable {
+                            reason: reason.to_owned(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A reply that names other paths than its request: dropped, with the
+    /// action ended in the safe direction and reported.
+    fn forged(&mut self, request_id: u64, operation: &Operation) -> ProtocolError {
+        self.pending.remove(&request_id);
+        if let Some(failure) = action_failure(operation, ErrorCode::InvalidRequest) {
+            self.end_action(&failure);
+            self.lost.push(failure);
+        }
+        ProtocolError::Path
+    }
+
+    /// The connection is gone: every action in flight is over, whatever the
+    /// server did, and none of them is ever sent again.
+    fn lose_actions(&mut self, code: ErrorCode) {
+        let mut seen_saves = HashSet::new();
+        let mut lost = Vec::new();
+        for pending in self.pending.values() {
+            if let Some(failure) = action_failure(&pending.request.operation, code) {
+                if failure.kind == ActionKind::BranchWrite {
+                    continue;
+                }
+                if failure.save_id.is_some_and(|id| !seen_saves.insert(id)) {
+                    continue;
+                }
+                lost.push(failure);
+            }
+        }
+        for save_id in self.saves.keys() {
+            if seen_saves.insert(*save_id) {
+                lost.push(ActionFailure {
+                    kind: ActionKind::Save,
+                    code,
+                    path: None,
+                    save_id: Some(*save_id),
+                });
+            }
+        }
+        self.saves.clear();
+        self.branch_poll = None;
+        // The outcome of a branch write is unknown from here on, and only
+        // reading the branches again tells.
+        if let Some(view) = &mut self.projection.branch_write {
+            if matches!(
+                view.phase,
+                BranchWritePhase::Starting | BranchWritePhase::Running { .. }
+            ) {
+                view.phase = BranchWritePhase::Unknown;
+                lost.push(ActionFailure {
+                    kind: ActionKind::BranchWrite,
+                    code,
+                    path: None,
+                    save_id: None,
+                });
+            }
+        }
+        if let Some(flow) = &mut self.projection.delete {
+            if flow.stage == DeleteStage::Determining {
+                flow.stage = DeleteStage::Permanent;
+            }
+            flow.running = false;
+        }
+        if lost
+            .iter()
+            .any(|failure| failure.kind == ActionKind::Retain)
+        {
+            self.declared_root = None;
+        }
+        self.lost.extend(lost);
     }
 
     pub fn cancel(&mut self, request_id: u64) -> bool {
@@ -488,11 +1488,24 @@ impl RemoteWorkspace {
             .ok_or(ProtocolError::Identity)?;
         if let Err(error) = pending.progress.accept(&reply) {
             // Poisoned streams are discarded, including any accumulated content.
+            let operation = pending.request.operation.clone();
             self.pending.remove(&reply.request_id);
+            // A reply that cannot be trusted ends the action it answered, in
+            // the safe direction: a delete is then the permanent confirmation.
+            if let Some(failure) = action_failure(&operation, ErrorCode::Unavailable) {
+                self.end_action(&failure);
+                self.lost.push(failure);
+            }
             return Err(error);
         }
         let purpose = pending.purpose;
         let original = pending.request.operation.clone();
+        let reply_id = reply.request_id;
+        if matches!(reply.operation, Operation::Ack) {
+            self.pending.remove(&reply.request_id);
+            self.advance_save(&original);
+            return Ok(None);
+        }
         let result = match reply.operation {
             Operation::RootResult {
                 requested,
@@ -565,8 +1578,146 @@ impl RemoteWorkspace {
                 accepted,
             }),
             Operation::Changed { path } => Some(RemoteResult::Changed(path)),
-            Operation::Error { code } => Some(RemoteResult::Error(code)),
-            Operation::Closed { confirmed } => Some(RemoteResult::Closed { confirmed }),
+            Operation::Error { code } => Some(match action_failure(&original, code) {
+                Some(failure) => RemoteResult::Failed(failure),
+                None => RemoteResult::Error(code),
+            }),
+            Operation::Closed { confirmed, .. } => Some(RemoteResult::Closed { confirmed }),
+            Operation::DocumentResult {
+                path,
+                kind,
+                version,
+                writable,
+                data,
+                done,
+                ..
+            } => {
+                pending.bytes.extend_from_slice(data.as_bytes());
+                if done {
+                    // The reply stream was validated as UTF-8 for text.
+                    let text = String::from_utf8(std::mem::take(&mut pending.bytes))
+                        .map_err(|_| ProtocolError::Malformed)?;
+                    Some(RemoteResult::Document {
+                        path,
+                        kind,
+                        version,
+                        writable,
+                        text,
+                    })
+                } else {
+                    None
+                }
+            }
+            Operation::MediaResult {
+                path,
+                state,
+                size,
+                data,
+                done,
+                ..
+            } => {
+                pending.bytes.extend_from_slice(data.as_bytes());
+                // A stream that keeps arriving is alive: the bound is on silence.
+                pending.started = Instant::now();
+                done.then(|| RemoteResult::Media {
+                    path,
+                    state,
+                    size,
+                    bytes: std::mem::take(&mut pending.bytes),
+                })
+            }
+            Operation::SaveResult { save_id, outcome } => {
+                Some(RemoteResult::Saved { save_id, outcome })
+            }
+            Operation::FileOpResult { reply } => {
+                if !file_reply_matches(&original, &reply, &self.root) {
+                    return Err(self.forged(reply_id, &original));
+                }
+                Some(RemoteResult::FileOp(reply))
+            }
+            Operation::DeleteChecked { path, recoverable } => {
+                Some(RemoteResult::DeleteChecked { path, recoverable })
+            }
+            Operation::DeleteResult { outcome } => {
+                let named = match (&original, &outcome) {
+                    (
+                        Operation::DeletePermanent { path, .. },
+                        DeleteWire::Removed { path: removed, .. },
+                    ) => removed == path,
+                    _ => true,
+                };
+                if !named {
+                    return Err(self.forged(reply_id, &original));
+                }
+                Some(RemoteResult::Deleted(outcome))
+            }
+            Operation::DiffResult {
+                state, data, done, ..
+            } => {
+                pending.bytes.extend_from_slice(data.as_bytes());
+                if done {
+                    let text = String::from_utf8(std::mem::take(&mut pending.bytes))
+                        .map_err(|_| ProtocolError::Malformed)?;
+                    let Operation::DiffRead {
+                        side,
+                        path,
+                        original,
+                    } = &original
+                    else {
+                        return Err(ProtocolError::UnexpectedResponse);
+                    };
+                    Some(RemoteResult::Diff(DiffReply {
+                        side: *side,
+                        path: path.clone(),
+                        original: original.clone(),
+                        state,
+                        text,
+                    }))
+                } else {
+                    None
+                }
+            }
+            Operation::BranchListResult { data, done, .. } => {
+                pending.bytes.extend_from_slice(data.as_bytes());
+                if done {
+                    let bytes = std::mem::take(&mut pending.bytes);
+                    let read = decode_structured::<BranchListRead>(&bytes, MAX_BRANCH_WIRE_BYTES)?;
+                    if !branch_read_is_sound(&read) {
+                        return Err(ProtocolError::Malformed);
+                    }
+                    Some(RemoteResult::Branches(read))
+                } else {
+                    None
+                }
+            }
+            Operation::BranchWriteStarted { write_id, fresh } => {
+                Some(RemoteResult::BranchWrite(if fresh {
+                    BranchWritePhase::Running { write_id }
+                } else {
+                    // Another operation holds the server's one write slot:
+                    // this one was not started, and the row says so.
+                    BranchWritePhase::Busy
+                }))
+            }
+            Operation::BranchWriteState { write_id, state } => {
+                let running = matches!(
+                    self.projection.branch_write.as_ref().map(|view| &view.phase),
+                    Some(BranchWritePhase::Running { write_id: current }) if *current == write_id
+                );
+                if !running {
+                    // A status for a write this client no longer follows.
+                    self.pending.remove(&reply.request_id);
+                    self.branch_poll = None;
+                    return Err(ProtocolError::Identity);
+                }
+                Some(RemoteResult::BranchWrite(match state {
+                    WriteState::Running => BranchWritePhase::Running { write_id },
+                    WriteState::Finished { outcome } => {
+                        BranchWritePhase::Finished(sound_outcome(outcome))
+                    }
+                    WriteState::Unknown => BranchWritePhase::Unknown,
+                }))
+            }
             _ => return Err(ProtocolError::UnexpectedResponse),
         };
         if result.is_some() {
@@ -743,6 +1894,7 @@ impl RemoteWorkspace {
 
     /// Discard all pending requests; no input, focus or upload is replayed.
     pub fn disconnect(&mut self) {
+        self.lose_actions(ErrorCode::SessionLost);
         self.connection = ConnectionState::Disconnected;
         self.integration = IntegrationState::Unknown;
         self.pending.clear();
@@ -807,6 +1959,8 @@ impl RemoteWorkspace {
         self.identity.epoch = epoch;
         self.connection = ConnectionState::Connected;
         self.integration = IntegrationState::Unknown;
+        // The helper behind the new connection is asked again what it can do.
+        self.features = None;
         // Previous-epoch Grok and Claude Code state is never reused; the
         // post-attach refresh re-establishes it from a fresh snapshot.
         self.clear_grok();
@@ -818,6 +1972,7 @@ impl RemoteWorkspace {
     /// and publish a bounded unavailable state so the Explorer never spins.
     /// Post-attach transport loss uses `disconnect` and keeps prior rows.
     pub fn project_unavailable(&mut self, code: made_remote::protocol::ErrorCode) {
+        self.lose_actions(ErrorCode::SessionLost);
         self.connection = ConnectionState::Disconnected;
         self.integration = IntegrationState::Unknown;
         self.projection.root_state = Freshness::Unavailable(code);
@@ -942,6 +2097,28 @@ impl RemoteWorkspace {
     /// before the RootSelect is sent, so old-root Cance frames would only fill
     /// its bounded in-flight queue and starve the transition itself.
     fn abandon_all_pending(&mut self) {
+        // Work for the old root is over: a save in flight is dropped (the
+        // server drops its half too) and reported, never completed later.
+        let saves: Vec<u64> = self.saves.keys().copied().collect();
+        for save_id in saves {
+            self.lost.push(ActionFailure {
+                kind: ActionKind::Save,
+                code: ErrorCode::Stale,
+                path: None,
+                save_id: Some(save_id),
+            });
+        }
+        self.saves.clear();
+        self.branch_poll = None;
+        // A start whose acknowledgement was just dropped is not left
+        // starting; a write the server runs stays followed.
+        if let Some(view) = &mut self.projection.branch_write {
+            if view.phase == BranchWritePhase::Starting {
+                view.phase = BranchWritePhase::Finished(BranchOutcome::Unavailable {
+                    reason: "The folder changed before the server acknowledged the branch operation; the branches are read again to show what happened.".to_owned(),
+                });
+            }
+        }
         self.pending.clear();
         self.outbox.clear();
         self.follow_request = None;
@@ -965,12 +2142,8 @@ impl RemoteWorkspace {
             .pending
             .iter()
             .filter(|(_, p)| {
-                now.saturating_duration_since(p.started)
-                    >= if matches!(p.request.operation, Operation::Close) {
-                        CLOSE_TIMEOUT
-                    } else {
-                        RPC_TIMEOUT
-                    }
+                rpc_bound(&p.request.operation)
+                    .is_some_and(|bound| now.saturating_duration_since(p.started) >= bound)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -979,11 +2152,15 @@ impl RemoteWorkspace {
                 let operation = pending.request.operation.clone();
                 let purpose = pending.purpose;
                 self.cancel_request(*id)?;
-                self.apply(
-                    &RemoteResult::Error(ErrorCode::Timeout),
-                    &operation,
-                    purpose,
-                )?;
+                // An action of the editing surface names what timed out.
+                let result = match action_failure(&operation, ErrorCode::Timeout) {
+                    Some(failure) => {
+                        self.lost.push(failure.clone());
+                        RemoteResult::Failed(failure)
+                    }
+                    None => RemoteResult::Error(ErrorCode::Timeout),
+                };
+                self.apply(&result, &operation, purpose)?;
             }
         }
         Ok(ids)
@@ -1037,6 +2214,7 @@ impl RemoteWorkspace {
     }
     pub fn open_preview(&mut self, path: RemotePath) -> Result<u64, ProtocolError> {
         self.check_tree_path(&path)?;
+        self.open_file = None;
         self.cancel_where(|p| {
             matches!(
                 p.request.operation,
@@ -1057,10 +2235,73 @@ impl RemoteWorkspace {
         self.projection.preview_revision = self.projection.preview_revision.wrapping_add(1);
         Ok(id)
     }
+    /// Open a file in the file view: the read-only preview every helper
+    /// serves, and, when the helper can, the editable document or the media
+    /// bytes on top of it. An older helper is asked for neither.
+    pub fn open_file(&mut self, path: RemotePath) -> Result<u64, ProtocolError> {
+        let id = self.open_preview(path.clone())?;
+        self.open_file = Some(path.clone());
+        self.read_file_content(&path);
+        Ok(id)
+    }
+
+    /// The path the file view shows, if any.
+    pub fn open_file_path(&self) -> Option<&RemotePath> {
+        self.open_file.as_ref()
+    }
+
+    /// The open file, or a folder above it, was renamed or moved on the
+    /// server: the file view follows it to its new path.
+    pub fn retarget_file(&mut self, from: &RemotePath, to: &RemotePath) {
+        let moved = |path: &RemotePath| -> Option<RemotePath> {
+            if path == from {
+                Some(to.clone())
+            } else if path.is_within(from) {
+                let mut bytes = to.as_bytes().to_vec();
+                bytes.extend_from_slice(&path.as_bytes()[from.as_bytes().len()..]);
+                RemotePath::new(bytes).ok()
+            } else {
+                None
+            }
+        };
+        if let Some(path) = self.open_file.as_ref().and_then(moved) {
+            self.open_file = Some(path);
+        }
+        if let Some(preview) = &mut self.projection.preview {
+            if let Some(path) = moved(&preview.path) {
+                preview.path = path;
+                self.projection.preview_revision = self.projection.preview_revision.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Read the document and media content of `path`. An SVG is both: its
+    /// bytes are rendered and its text is the document behind the Source mode.
+    fn read_file_content(&mut self, path: &RemotePath) {
+        use made_explorer::media::{classify_extension, MediaKind};
+        // The extension of the last segment of the remote name.
+        let name = String::from_utf8_lossy(path.as_bytes()).into_owned();
+        let kind = name
+            .rsplit('/')
+            .next()
+            .and_then(|segment| segment.rsplit_once('.'))
+            .and_then(|(stem, extension)| (!stem.is_empty()).then_some(extension))
+            .and_then(classify_extension);
+        if kind.is_some() {
+            let _ = self.read_media(path.clone());
+        }
+        if kind.is_none() || kind == Some(MediaKind::Svg) {
+            let _ = self.open_document(path.clone());
+        }
+    }
+
     pub fn refresh_preview(&mut self) -> Result<Option<u64>, ProtocolError> {
         let Some(path) = self.projection.preview.as_ref().map(|p| p.path.clone()) else {
             return Ok(None);
         };
+        if self.open_file.as_ref() == Some(&path) {
+            self.read_file_content(&path);
+        }
         self.cancel_where(|p| {
             matches!(
                 p.request.operation,
@@ -1075,10 +2316,14 @@ impl RemoteWorkspace {
         Ok(Some(id))
     }
     pub fn close_preview(&mut self) -> Result<(), ProtocolError> {
+        self.open_file = None;
         self.cancel_where(|p| {
             matches!(
                 p.request.operation,
-                Operation::Preview { .. } | Operation::Refresh { .. }
+                Operation::Preview { .. }
+                    | Operation::Refresh { .. }
+                    | Operation::DocumentOpen { .. }
+                    | Operation::MediaRead { .. }
             )
         })?;
         if self.projection.preview.take().is_some() {
@@ -1343,7 +2588,10 @@ impl RemoteWorkspace {
         // silently: the client is reset before RootSelect, and per-request
         // Cance frames would exhaust its bounded in-flight queue.
         self.abandon_all_pending();
+        self.declare_kept_root();
         self.clear_root_projection();
+        // A dialog about an entry of the old root does not carry over.
+        self.projection.delete = None;
         self.projection.source = source;
         self.projection.requested_root = Some(path.clone());
         self.projection.root_state = Freshness::Loading;
@@ -1357,6 +2605,7 @@ impl RemoteWorkspace {
     }
     fn clear_root_projection(&mut self) {
         self.watch = None;
+        self.open_file = None;
         self.projection.directories.clear();
         self.projection.expanded.clear();
         self.projection.selected = None;
@@ -1722,6 +2971,46 @@ impl RemoteWorkspace {
                     self.mark_changed(path)?;
                 }
             }
+            RemoteResult::Document { .. }
+            | RemoteResult::Media { .. }
+            | RemoteResult::FileOp(_)
+            | RemoteResult::Diff(_)
+            | RemoteResult::Branches(_) => {}
+            RemoteResult::Saved { save_id, .. } => {
+                self.saves.remove(save_id);
+            }
+            RemoteResult::DeleteChecked { path, recoverable } => {
+                if let Some(flow) = &mut self.projection.delete {
+                    if &flow.path == path && flow.stage == DeleteStage::Determining {
+                        flow.stage = if *recoverable {
+                            DeleteStage::Ordinary
+                        } else {
+                            DeleteStage::Permanent
+                        };
+                    }
+                }
+            }
+            RemoteResult::Deleted(outcome) => {
+                if matches!(outcome, DeleteWire::NoLongerRecoverable) {
+                    if let Some(flow) = &mut self.projection.delete {
+                        flow.stage = DeleteStage::Permanent;
+                        flow.running = false;
+                    }
+                } else {
+                    self.projection.delete = None;
+                }
+            }
+            RemoteResult::BranchWrite(phase) => {
+                self.branch_poll = None;
+                if let Some(view) = &mut self.projection.branch_write {
+                    view.phase = phase.clone();
+                }
+                if matches!(phase, BranchWritePhase::Finished(_)) {
+                    // Whatever git said, the list shown is the server's now.
+                    let _ = self.read_branches();
+                }
+            }
+            RemoteResult::Failed(failure) => self.end_action(failure),
             RemoteResult::Closed { confirmed } => {
                 self.close_state = if *confirmed {
                     CloseState::Confirmed
@@ -1987,6 +3276,49 @@ impl RemoteWorkspace {
             has_status,
         });
         Ok(())
+    }
+}
+
+/// A branch list a hostile or broken server could send must not carry names
+/// that are empty, oversized or hold control characters: a name shown is the
+/// name acted on.
+fn branch_read_is_sound(read: &BranchListRead) -> bool {
+    let sound = |text: &str| {
+        !text.is_empty() && text.len() <= MAX_WIRE_TEXT_BYTES && !text.chars().any(char::is_control)
+    };
+    match read {
+        BranchListRead::Ready(list) => {
+            list.current.as_deref().is_none_or(sound)
+                && list.locals.iter().all(|branch| {
+                    sound(&branch.name) && branch.upstream.as_deref().is_none_or(sound)
+                })
+                && list
+                    .remotes
+                    .iter()
+                    .all(|branch| sound(&branch.remote) && sound(&branch.name))
+        }
+        BranchListRead::Unavailable { reason } => reason.len() <= MAX_WIRE_TEXT_BYTES,
+    }
+}
+
+/// Git's message as shown: bounded and free of control characters, whatever
+/// the server sent.
+fn sound_outcome(outcome: BranchOutcome) -> BranchOutcome {
+    let clean = |text: String| sanitize_display(&text, made_remote::git_branch::MAX_MESSAGE_CHARS);
+    match outcome {
+        BranchOutcome::DoneWithWarning { message } => BranchOutcome::DoneWithWarning {
+            message: clean(message),
+        },
+        BranchOutcome::Refused { message } => BranchOutcome::Refused {
+            message: clean(message),
+        },
+        BranchOutcome::Invalid { reason } => BranchOutcome::Invalid {
+            reason: clean(reason),
+        },
+        BranchOutcome::Unavailable { reason } => BranchOutcome::Unavailable {
+            reason: clean(reason),
+        },
+        other => other,
     }
 }
 

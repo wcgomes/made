@@ -37,6 +37,10 @@ pub const REMOTE_LABEL: &str = "Remote branches";
 /// What the list says when the branches could not be read.
 pub const UNAVAILABLE_MESSAGE: &str = "Branches unavailable";
 
+/// What the list says on a remote workspace whose server helper predates
+/// branch operations. It names no program.
+pub const UPDATED_HELPER_MESSAGE: &str = "This needs the updated server helper.";
+
 /// Tooltip of the mark on the current branch.
 pub const CURRENT_TOOLTIP: &str = "Current branch";
 
@@ -144,6 +148,8 @@ enum ListState {
     Loading,
     Ready(BranchList),
     Unavailable,
+    /// The server's helper cannot list or write branches.
+    NeedsUpdatedHelper,
 }
 
 /// The write that runs for the list.
@@ -325,7 +331,10 @@ impl BranchSwitcher {
 
     /// Whether the list could not be read.
     pub const fn is_unavailable(&self) -> bool {
-        matches!(self.list, ListState::Unavailable)
+        matches!(
+            self.list,
+            ListState::Unavailable | ListState::NeedsUpdatedHelper
+        )
     }
 
     /// The branches as read, if the read answered.
@@ -390,6 +399,12 @@ impl BranchSwitcher {
             current: false,
         });
         rows
+    }
+
+    /// The server's helper cannot read branches: the list says so.
+    pub fn needs_updated_helper(&mut self) {
+        self.list = ListState::NeedsUpdatedHelper;
+        self.focus = 0;
     }
 
     /// Take what the workbench answered.
@@ -461,6 +476,18 @@ impl BranchSwitcher {
                 self.notice = Some(message);
             }
         }
+    }
+
+    /// Ask for `write` as choosing its row does: it runs unless another write
+    /// runs from this list.
+    pub fn start_write(&mut self, write: BranchWrite) {
+        self.start(write);
+    }
+
+    /// The write this list was waiting for belongs to a root that is gone: it
+    /// no longer holds the list, and its result is not shown.
+    pub fn abandon_write(&mut self) {
+        self.running = None;
     }
 
     fn start(&mut self, write: BranchWrite) {
@@ -705,6 +732,7 @@ impl BranchSwitcher {
         let message_text = match &self.list {
             ListState::Loading => Some("Reading branches…"),
             ListState::Unavailable => Some(UNAVAILABLE_MESSAGE),
+            ListState::NeedsUpdatedHelper => Some(UPDATED_HELPER_MESSAGE),
             ListState::Ready(_) => None,
         };
         if let Some(text) = message_text {

@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     git::{reports_error, GitCommand, GitOutput, GitRunError, GitRunner, Run, Template},
     sanitize::sanitize_display,
@@ -95,7 +97,7 @@ pub fn is_branch_write_args(args: &[&str]) -> bool {
 }
 
 /// One local branch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalBranch {
     /// Branch name without `refs/heads/`.
     pub name: String,
@@ -104,7 +106,7 @@ pub struct LocalBranch {
 }
 
 /// One remote-tracking branch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteBranch {
     /// Remote name.
     pub remote: String,
@@ -113,7 +115,7 @@ pub struct RemoteBranch {
 }
 
 /// The repository's branches as already known; nothing is fetched.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchList {
     /// The checked-out branch; `None` on a detached HEAD.
     pub current: Option<String>,
@@ -125,7 +127,7 @@ pub struct BranchList {
 }
 
 /// Outcome of a branch-list read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BranchListRead {
     /// Git answered.
     Ready(BranchList),
@@ -137,7 +139,7 @@ pub enum BranchListRead {
 }
 
 /// One branch write.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BranchWrite {
     /// Switch to the existing local branch `name`.
     Switch {
@@ -166,7 +168,7 @@ pub enum BranchWrite {
 }
 
 /// Outcome of a branch write.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BranchOutcome {
     /// Git did it.
     Done,

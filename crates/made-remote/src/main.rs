@@ -116,6 +116,11 @@ fn capabilities() -> io::Result<Capabilities> {
         helper_version: env!("CARGO_PKG_VERSION").into(),
         grok,
         python3: false,
+        editing: true,
+        media: true,
+        file_ops: true,
+        git_diff: true,
+        git_branches: true,
     })
 }
 fn run() -> io::Result<()> {

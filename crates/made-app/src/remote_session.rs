@@ -363,7 +363,7 @@ pub fn await_close_until(
                 continue;
             }
             match reply.operation {
-                Operation::Closed { confirmed } => {
+                Operation::Closed { confirmed, .. } => {
                     client.disconnect();
                     return close_report(confirmed);
                 }
@@ -592,7 +592,10 @@ mod tests {
                         let reply = made_remote::protocol::WireEnvelope::new(
                             frame.identity,
                             frame.request_id,
-                            made_remote::protocol::Operation::Closed { confirmed: true },
+                            made_remote::protocol::Operation::Closed {
+                                confirmed: true,
+                                write_continues: false,
+                            },
                         );
                         let bytes = made_remote::protocol::encode(&reply).expect("reply encodes");
                         self.replied = true;

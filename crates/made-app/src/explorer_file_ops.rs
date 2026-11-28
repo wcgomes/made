@@ -52,6 +52,14 @@ use made_explorer::permanent_delete::{
 };
 use made_explorer::root_switch::{GenerationGate, RootGeneration};
 use made_explorer::tree::{EntryKind, TreeRow};
+use made_remote::protocol::{
+    DeleteWire, ErrorCode, FileFailure, FileOpReply, FileOpWire, RemotePath,
+};
+
+use crate::remote_workspace::{
+    ActionFailure, ActionKind, DeleteStage as DeleteStageOfWorkspace, RemoteResult,
+    RemoteWorkspace, REASON_CONNECTION_LOST,
+};
 use made_platform::trash::{move_to_trash, trash_usable_for, TrashError, TrashUsability};
 use made_platform::PlatformFamily;
 
@@ -828,6 +836,157 @@ pub struct ExplorerFileOps {
     scroll_offset: f32,
     /// The scroll the held drag asks for on the next frame, in points.
     autoscroll: f32,
+    /// The operations are run by a remote server, not by the worker: they are
+    /// queued as [`RemoteJob`]s for the owner to send.
+    remote: bool,
+    remote_jobs: Vec<RemoteJob>,
+    /// What each queued remote job was, until its answer arrives.
+    remote_work: std::collections::HashMap<u64, Work>,
+    /// Why file operations are not offered, when the server's helper cannot
+    /// run them. The menu says so and nothing starts.
+    unavailable: Option<&'static str>,
+}
+
+/// One operation for the server to run. Paths are the display paths of the
+/// remote rows: the owner maps them back to the exact remote paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteJob {
+    /// The token the answer comes back under.
+    pub token: u64,
+    /// What to run.
+    pub op: RemoteOp,
+}
+
+/// What a remote job asks the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteOp {
+    /// Create a file or folder named `name` in `folder`.
+    Create {
+        folder: PathBuf,
+        name: String,
+        directory: bool,
+    },
+    /// Rename `entry` inside its folder.
+    Rename { entry: PathBuf, name: String },
+    /// Move `entry` into the folder `destination`.
+    Move {
+        entry: PathBuf,
+        destination: PathBuf,
+    },
+    /// Whether git can restore everything deleting `entry` removes.
+    Determine { entry: PathBuf },
+    /// Delete `entry` for good; with `recheck` the determination is repeated
+    /// first.
+    Delete { entry: PathBuf, recheck: bool },
+}
+
+/// The display path of a remote path. It is injective: two different remote
+/// paths never share one, so a row is identified by it without ambiguity, and
+/// [`remote_from_display`] gives the exact remote path back. Bytes that are not
+/// UTF-8 are written as `%HH`; a literal `%` and a backslash (a separator on a
+/// Windows client) are written `%25` and `%5C`. It is never used to reach a
+/// file.
+#[must_use]
+pub fn remote_display_path(path: &RemotePath) -> PathBuf {
+    let mut text = String::with_capacity(path.as_bytes().len());
+    let mut rest = path.as_bytes();
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                push_escaped(&mut text, valid);
+                break;
+            }
+            Err(error) => {
+                let (valid, after) = rest.split_at(error.valid_up_to());
+                push_escaped(&mut text, std::str::from_utf8(valid).unwrap_or_default());
+                let bad = error.error_len().unwrap_or(after.len());
+                for byte in &after[..bad] {
+                    text.push_str(&format!("%{byte:02X}"));
+                }
+                rest = &after[bad..];
+            }
+        }
+    }
+    PathBuf::from(text)
+}
+
+fn push_escaped(text: &mut String, valid: &str) {
+    for ch in valid.chars() {
+        match ch {
+            '%' => text.push_str("%25"),
+            '\\' => text.push_str("%5C"),
+            other => text.push(other),
+        }
+    }
+}
+
+/// The exact remote path a display path of [`remote_display_path`] stands for.
+#[must_use]
+pub fn remote_from_display(path: &Path) -> Option<RemotePath> {
+    let text = path.to_str()?.as_bytes();
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        if text[at] == b'%' {
+            let pair = text.get(at + 1..at + 3)?;
+            let value = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+            bytes.push(value);
+            at += 3;
+        } else {
+            bytes.push(text[at]);
+            at += 1;
+        }
+    }
+    RemotePath::new(bytes).ok()
+}
+
+/// A remote path as text for people: bytes that are not UTF-8 show as `\xHH`,
+/// so names that would read alike differ.
+#[must_use]
+pub fn remote_marked_text(path: &RemotePath) -> String {
+    let mut text = String::with_capacity(path.as_bytes().len());
+    let mut rest = path.as_bytes();
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                text.push_str(valid);
+                break;
+            }
+            Err(error) => {
+                let (valid, after) = rest.split_at(error.valid_up_to());
+                text.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                let bad = error.error_len().unwrap_or(after.len());
+                for byte in &after[..bad] {
+                    text.push_str(&format!("\\x{byte:02x}"));
+                }
+                rest = &after[bad..];
+            }
+        }
+    }
+    text
+}
+
+/// The generation only the placeholder of a remote explorer carries.
+const REMOTE_GENERATION: RootGeneration = RootGeneration::new(u64::MAX);
+
+impl OpsEnv {
+    /// The environment a remote explorer passes where a local one passes its
+    /// root's guard. The guard is never used: a remote operation runs on the
+    /// server, under the server's own guard.
+    #[must_use]
+    pub fn for_remote() -> Option<Self> {
+        Some(Self {
+            guard: PathGuard::new(std::path::MAIN_SEPARATOR_STR).ok()?,
+            generation: REMOTE_GENERATION,
+        })
+    }
+
+    /// Whether this is the placeholder of a remote explorer. A local worker
+    /// refuses it: its guard is not a root anyone chose.
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.generation == REMOTE_GENERATION
+    }
 }
 
 impl std::fmt::Debug for ExplorerFileOps {
@@ -881,7 +1040,78 @@ impl ExplorerFileOps {
             restore_tree_focus: false,
             scroll_offset: 0.0,
             autoscroll: 0.0,
+            remote: false,
+            remote_jobs: Vec::new(),
+            remote_work: std::collections::HashMap::new(),
+            unavailable: None,
         }
+    }
+
+    /// The state for a remote workspace: the operations run on the server
+    /// (POSIX names), there is no Trash, and a delete goes straight to the
+    /// server's recoverability determination.
+    #[must_use]
+    pub fn new_remote() -> Self {
+        Self {
+            remote: true,
+            ..Self::new(NameRules::Posix)
+        }
+    }
+
+    /// Whether the operations are run by a remote server.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        self.remote
+    }
+
+    /// Says why no operation can run (the server's helper predates them), or
+    /// that they can. While it is set the menu shows the reason with every
+    /// item disabled, and a key or a drop gives the reason as the notice.
+    pub fn set_unavailable(&mut self, reason: Option<&'static str>) {
+        self.unavailable = reason;
+        if reason.is_some() {
+            self.inline = None;
+            self.drag = None;
+        }
+    }
+
+    /// Whether an operation must not start; the reason is then the notice.
+    fn refused(&mut self) -> bool {
+        match self.unavailable {
+            Some(reason) => {
+                self.menu = None;
+                self.notice = Some(reason.to_owned());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Fail every operation in flight with `reason` and close every menu,
+    /// field, dialog and drag: the folder they were about is gone, or the
+    /// server cannot answer. The notice says why.
+    /// Show `text` as the notice, whether or not work was abandoned.
+    pub(crate) fn set_remote_notice(&mut self, text: &str) {
+        self.notice = Some(text.to_owned());
+    }
+
+    pub(crate) fn abandon_remote(&mut self, reason: &str) {
+        let tokens: Vec<u64> = self.remote_work.keys().copied().collect();
+        let had_work = !tokens.is_empty() || self.dialog.is_some() || self.inline.is_some();
+        for token in tokens {
+            self.finish_remote_failed(token, reason);
+        }
+        self.reset();
+        self.remote_jobs.clear();
+        self.remote_work.clear();
+        if had_work {
+            self.notice = Some(reason.to_owned());
+        }
+    }
+
+    /// The jobs the server has to run, once each.
+    pub(crate) fn take_remote_jobs(&mut self) -> Vec<RemoteJob> {
+        std::mem::take(&mut self.remote_jobs)
     }
 
     /// Sets the naming rules of the filesystem that holds the root.
@@ -1038,6 +1268,9 @@ impl ExplorerFileOps {
     /// Starts a new file or folder in `folder`: the field appears as the first
     /// child of that folder once the folder is expanded.
     pub fn begin_new(&mut self, folder: PathBuf, kind: EntryKind) {
+        if self.refused() {
+            return;
+        }
         self.menu = None;
         self.effects
             .push_back(TreeEffect::ExpandFolder(folder.clone()));
@@ -1060,6 +1293,9 @@ impl ExplorerFileOps {
     /// Starts renaming a row: the field replaces its label, with the name
     /// without its last extension selected.
     pub fn begin_rename(&mut self, path: PathBuf, kind: EntryKind) {
+        if self.refused() {
+            return;
+        }
         self.menu = None;
         let name = path
             .file_name()
@@ -1138,6 +1374,9 @@ impl ExplorerFileOps {
         kind: EntryKind,
         loses_unsaved_edits: bool,
     ) {
+        if self.refused() {
+            return;
+        }
         self.menu = None;
         self.cancel_inline();
         let name = path
@@ -1154,6 +1393,23 @@ impl ExplorerFileOps {
             return;
         }
         let probe = self.next_token();
+        if self.remote {
+            // No Trash on a server: the dialog goes straight to what git can
+            // restore, and no delete action is offered until that is known.
+            self.dialog = Some(DeleteDialog {
+                path: path.clone(),
+                name,
+                kind,
+                items: None,
+                loses_unsaved_edits,
+                stage: DeleteStage::Determining,
+                focused_for: None,
+                token: None,
+                probe_started: None,
+            });
+            self.start_determination(env, &path);
+            return;
+        }
         self.dialog = Some(DeleteDialog {
             path: path.clone(),
             name,
@@ -1234,6 +1490,9 @@ impl ExplorerFileOps {
 
     /// Moves `source` into the folder `destination`.
     pub fn submit_move(&mut self, env: &OpsEnv, source: &Path, destination: &Path) {
+        if self.refused() {
+            return;
+        }
         let token = self.next_token();
         self.submit(
             env,
@@ -1301,6 +1560,14 @@ impl ExplorerFileOps {
         }
     }
 
+    /// [`Self::finish_drag`] for a remote workspace, which has no environment
+    /// to hand.
+    pub fn finish_drag_remote(&mut self, released_inside: bool) {
+        if let Some(env) = OpsEnv::for_remote() {
+            self.finish_drag(&env, released_inside);
+        }
+    }
+
     // ── Results ─────────────────────────────────────────────────────────────
 
     /// Applies the results the worker has finished. Results for another root
@@ -1347,20 +1614,9 @@ impl ExplorerFileOps {
                     let folder = entry.parent().map(Path::to_path_buf).unwrap_or_default();
                     self.finish_inline(token, outcome.result, &name, &folder);
                 }
-                Work::Move { entry, destination } => match outcome.result {
-                    Ok(FileOpDone::Moved { from, to, .. }) => {
-                        self.effects.push_back(TreeEffect::Moved { from, to });
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        self.notice = Some(format!(
-                            "Could not move \"{}\" into \"{}\": {}.",
-                            display_name(&entry),
-                            display_name(&destination),
-                            reason_text(&error)
-                        ));
-                    }
-                },
+                Work::Move { entry, destination } => {
+                    self.finish_move(&entry, &destination, outcome.result);
+                }
                 _ => {}
             },
             Outcome::Trash(outcome, unavailable) => {
@@ -1379,17 +1635,7 @@ impl ExplorerFileOps {
                     self.finish_permanent(token, result);
                 }
             }
-            Outcome::NoLongerRecoverable => {
-                if let Some(dialog) = self.live_dialog(token) {
-                    dialog.stage = DeleteStage::Permanent;
-                    dialog.token = None;
-                } else if let Some(path) = self.take_background(token) {
-                    self.notice = Some(format!(
-                        "\"{}\" changed and was not deleted. Delete it again to confirm.",
-                        display_name(&path)
-                    ));
-                }
-            }
+            Outcome::NoLongerRecoverable => self.finish_no_longer_recoverable(token),
             Outcome::Count(items) => {
                 if let Work::Count { entry } = &work {
                     if let Some(dialog) = self.dialog.as_mut() {
@@ -1399,6 +1645,42 @@ impl ExplorerFileOps {
                     }
                 }
             }
+        }
+    }
+
+    fn finish_move(
+        &mut self,
+        entry: &Path,
+        destination: &Path,
+        result: Result<FileOpDone, FileOpError>,
+    ) {
+        match result {
+            Ok(FileOpDone::Moved { from, to, .. }) => {
+                self.effects.push_back(TreeEffect::Moved { from, to });
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.notice = Some(format!(
+                    "Could not move \"{}\" into \"{}\": {}.",
+                    display_name(entry),
+                    display_name(destination),
+                    reason_text(&error)
+                ));
+            }
+        }
+    }
+
+    /// The repeated determination was no longer recoverable: nothing was
+    /// removed and the permanent confirmation takes the dialog's place.
+    fn finish_no_longer_recoverable(&mut self, token: u64) {
+        if let Some(dialog) = self.live_dialog(token) {
+            dialog.stage = DeleteStage::Permanent;
+            dialog.token = None;
+        } else if let Some(path) = self.take_background(token) {
+            self.notice = Some(format!(
+                "\"{}\" changed and was not deleted. Delete it again to confirm.",
+                display_name(&path)
+            ));
         }
     }
 
@@ -1634,6 +1916,14 @@ impl ExplorerFileOps {
     /// file operations must not wait behind it. Returns `false`, with a
     /// notice, when the queue is full; the state of the caller is unchanged.
     fn submit(&mut self, env: &OpsEnv, token: u64, work: Work) -> bool {
+        if self.remote {
+            return self.submit_remote(token, work);
+        }
+        if env.is_remote() {
+            // The placeholder of a remote explorer is never a local root.
+            self.notice = Some("That file operation is not available here.".to_owned());
+            return false;
+        }
         let is_probe = matches!(work, Work::Probe { .. });
         let job = Job {
             token,
@@ -1659,6 +1949,183 @@ impl ExplorerFileOps {
             return false;
         }
         true
+    }
+
+    /// Queues `work` for the server. There is no Trash and no item count on a
+    /// remote workspace: those are not asked.
+    fn submit_remote(&mut self, token: u64, work: Work) -> bool {
+        let op = match &work {
+            Work::Create { folder, name, kind } => RemoteOp::Create {
+                folder: folder.clone(),
+                name: name.clone(),
+                directory: *kind == EntryKind::Directory,
+            },
+            Work::Rename { entry, name } => RemoteOp::Rename {
+                entry: entry.clone(),
+                name: name.clone(),
+            },
+            Work::Move { entry, destination } => RemoteOp::Move {
+                entry: entry.clone(),
+                destination: destination.clone(),
+            },
+            Work::Determine { entry } => RemoteOp::Determine {
+                entry: entry.clone(),
+            },
+            Work::DeletePermanently { entry, recheck } => RemoteOp::Delete {
+                entry: entry.clone(),
+                recheck: *recheck,
+            },
+            Work::Count { .. } => return true,
+            Work::Trash { .. } | Work::Probe { .. } => return false,
+        };
+        if self.remote_jobs.len() >= 32 {
+            self.notice =
+                Some("The file operation queue is busy; try again in a moment.".to_owned());
+            return false;
+        }
+        self.remote_work.insert(token, work);
+        self.remote_jobs.push(RemoteJob { token, op });
+        true
+    }
+
+    /// The server's answer to a create, a rename or a move.
+    pub(crate) fn finish_remote_file(&mut self, token: u64, reply: FileOpReply) {
+        let Some(work) = self.remote_work.remove(&token) else {
+            return;
+        };
+        let hint = match &work {
+            Work::Create { folder, .. } => folder.clone(),
+            Work::Rename { entry, .. } | Work::Move { entry, .. } => entry.clone(),
+            _ => return,
+        };
+        let name = match &work {
+            Work::Create { name, .. } | Work::Rename { name, .. } => name.clone(),
+            _ => file_name(&hint),
+        };
+        let result = match reply {
+            FileOpReply::Done { done } => Ok(match done {
+                FileOpWire::Created { path, directory } => FileOpDone::Created {
+                    path: remote_display_path(&path),
+                    kind: if directory {
+                        EntryKind::Directory
+                    } else {
+                        EntryKind::File
+                    },
+                },
+                FileOpWire::Moved {
+                    from,
+                    to,
+                    directory,
+                } => FileOpDone::Moved {
+                    from: remote_display_path(&from),
+                    to: remote_display_path(&to),
+                    kind: if directory {
+                        EntryKind::Directory
+                    } else {
+                        EntryKind::File
+                    },
+                },
+                FileOpWire::NoChange => FileOpDone::NoChange,
+            }),
+            FileOpReply::Failed { reason } => Err(remote_failure(reason, &hint, &name)),
+        };
+        self.apply_file_result(token, work, result);
+    }
+
+    fn apply_file_result(
+        &mut self,
+        token: u64,
+        work: Work,
+        result: Result<FileOpDone, FileOpError>,
+    ) {
+        match work {
+            Work::Create { folder, name, .. } => self.finish_inline(token, result, &name, &folder),
+            Work::Rename { entry, name } => {
+                let folder = entry.parent().map(Path::to_path_buf).unwrap_or_default();
+                self.finish_inline(token, result, &name, &folder);
+            }
+            Work::Move { entry, destination } => self.finish_move(&entry, &destination, result),
+            _ => {}
+        }
+    }
+
+    /// The server's answer to the recoverability determination.
+    pub(crate) fn finish_remote_check(&mut self, token: u64, recoverable: bool) {
+        self.remote_work.remove(&token);
+        self.finish_determination(
+            token,
+            if recoverable {
+                Recoverability::Recoverable
+            } else {
+                Recoverability::NotRecoverable
+            },
+        );
+    }
+
+    /// The server's answer to a permanent delete.
+    pub(crate) fn finish_remote_delete(&mut self, token: u64, outcome: DeleteWire) {
+        let Some(Work::DeletePermanently { entry, .. }) = self.remote_work.remove(&token) else {
+            return;
+        };
+        match outcome {
+            DeleteWire::Removed { path, removed } => self.finish_permanent(
+                token,
+                Ok(made_explorer::permanent_delete::Removed {
+                    path: remote_display_path(&path),
+                    removed: usize::try_from(removed).unwrap_or(usize::MAX),
+                }),
+            ),
+            DeleteWire::NoLongerRecoverable => self.finish_no_longer_recoverable(token),
+            DeleteWire::Refused { reason } => self.finish_permanent(
+                token,
+                Err(PermanentDeleteError::Refused(remote_failure(
+                    reason,
+                    &entry,
+                    &file_name(&entry),
+                ))),
+            ),
+            DeleteWire::Partial { removed, failures } => self.finish_permanent(
+                token,
+                Err(PermanentDeleteError::Partial(
+                    made_explorer::permanent_delete::PartialDelete {
+                        path: entry,
+                        removed: usize::try_from(removed).unwrap_or(usize::MAX),
+                        failures: Vec::new(),
+                        more_failures: usize::try_from(failures).unwrap_or(usize::MAX),
+                    },
+                )),
+            ),
+        }
+    }
+
+    /// An operation ended without an answer: the connection was lost, the
+    /// server did not answer in time, or it refused. Nothing is sent again.
+    /// A determination that fails is the cautious answer: not recoverable.
+    pub(crate) fn finish_remote_failed(&mut self, token: u64, reason: &str) {
+        let Some(work) = self.remote_work.remove(&token) else {
+            return;
+        };
+        let failure = |entry: &Path| FileOpError::Io {
+            path: entry.to_path_buf(),
+            source: std::io::Error::other(reason.to_owned()),
+        };
+        match work {
+            Work::Determine { .. } => {
+                self.finish_determination(token, Recoverability::NotRecoverable);
+            }
+            Work::DeletePermanently { entry, .. } => {
+                self.finish_permanent(token, Err(PermanentDeleteError::Refused(failure(&entry))))
+            }
+            Work::Create { ref folder, .. } => {
+                let error = failure(folder);
+                self.apply_file_result(token, work, Err(error));
+            }
+            Work::Rename { ref entry, .. } | Work::Move { ref entry, .. } => {
+                let error = failure(entry);
+                self.apply_file_result(token, work, Err(error));
+            }
+            Work::Trash { .. } | Work::Probe { .. } | Work::Count { .. } => {}
+        }
     }
 
     /// Asks what git can restore of `entry`; when the question cannot be
@@ -1701,6 +2168,38 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// What the server refused, as the local error the dialogs already word.
+fn remote_failure(reason: FileFailure, path: &Path, name: &str) -> FileOpError {
+    let io = |kind: std::io::ErrorKind, text: &str| FileOpError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(kind, text.to_owned()),
+    };
+    match reason {
+        FileFailure::InvalidName => io(std::io::ErrorKind::InvalidInput, "that name is not valid"),
+        FileFailure::OutsideRoot => FileOpError::OutsideRoot {
+            path: path.to_path_buf(),
+        },
+        FileFailure::RootNotOperable => FileOpError::RootNotOperable,
+        FileFailure::SourceMissing => FileOpError::SourceMissing {
+            path: path.to_path_buf(),
+        },
+        FileFailure::NotAFolder => FileOpError::NotAFolder {
+            path: path.to_path_buf(),
+        },
+        FileFailure::NameTaken => FileOpError::NameTaken {
+            name: name.to_owned(),
+        },
+        FileFailure::MoveIntoSelf => FileOpError::MoveIntoSelf,
+        FileFailure::CrossesFilesystem => FileOpError::CrossesFilesystem,
+        FileFailure::PermissionDenied => io(std::io::ErrorKind::PermissionDenied, "denied"),
+        FileFailure::ReadOnlyFilesystem => io(std::io::ErrorKind::ReadOnlyFilesystem, "read-only"),
+        FileFailure::Io => io(
+            std::io::ErrorKind::Other,
+            "the server could not complete the operation",
+        ),
+    }
 }
 
 fn display_name(path: &Path) -> String {
@@ -2026,6 +2525,7 @@ impl ExplorerFileOps {
         // frame, so the focus is asked for until it has landed.
         let focus_pending = menu.focus_pending;
         let focus = menu.focus;
+        let unavailable = self.unavailable;
         let frame_nr = ctx.cumulative_frame_nr();
         let opened_frame = *menu.opened_frame.get_or_insert(frame_nr);
         let area = egui::Area::new(scope.with("file-op-menu"))
@@ -2043,9 +2543,13 @@ impl ExplorerFileOps {
                             if focus_pending && index == focus {
                                 ui.memory_mut(|memory| memory.request_focus(id));
                             }
-                            if menu_item_ui(ui, id, *item) {
+                            if menu_item_ui(ui, id, *item, unavailable.is_none()) {
                                 chosen = Some(*item);
                             }
+                        }
+                        if let Some(reason) = unavailable {
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(reason).size(11.0).color(theme::TEXT_TERTIARY));
                         }
                     });
             });
@@ -2282,17 +2786,19 @@ pub(crate) fn autoscroll_delta(pointer_y: f32, top: f32, bottom: f32, dt: f32) -
 
 /// One context menu row: a full-width target with the label and its shortcut
 /// hint, the hover fill of the tree rows, and a focus ring.
-fn menu_item_ui(ui: &mut Ui, id: egui::Id, item: MenuItem) -> bool {
+fn menu_item_ui(ui: &mut Ui, id: egui::Id, item: MenuItem, enabled: bool) -> bool {
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
     let response = ui.interact(rect, id, Sense::click());
-    let hovered = response.hovered();
+    let hovered = response.hovered() && enabled;
     if hovered {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), theme::BG_HOVER);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let color = if hovered || response.has_focus() {
+    let color = if !enabled {
+        theme::TEXT_TERTIARY
+    } else if hovered || response.has_focus() {
         theme::TEXT_PRIMARY
     } else {
         theme::TEXT_SECONDARY
@@ -2316,12 +2822,12 @@ fn menu_item_ui(ui: &mut Ui, id: egui::Id, item: MenuItem) -> bool {
     if response.has_focus() {
         theme::paint_focus_ring(ui, rect, CornerRadius::same(6), theme::BG_CARD);
     }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, true, item.label()));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, enabled, item.label()));
     let keyboard = response.has_focus()
         && ui.input(|input| {
             input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
         });
-    response.clicked() || keyboard
+    enabled && (response.clicked() || keyboard)
 }
 
 /// Paints the inline name field in the row at `rect` and reads what the user
@@ -2450,4 +2956,250 @@ fn paint_inline_field(
             });
     }
     action
+}
+
+// ── The remote executor ─────────────────────────────────────────────────────
+
+/// Hands the jobs of a remote [`ExplorerFileOps`] to the remote workspace and
+/// the server's answers back, in order. One per remote tab.
+///
+/// Create, rename and move are answered in the order they were sent, so the
+/// oldest unanswered one is the one an answer or a failure belongs to. A
+/// delete is one at a time and follows the workspace's own delete flow: the
+/// determination, then the confirmation, which repeats the determination when
+/// the dialog said the entry was recoverable.
+#[derive(Debug, Default)]
+pub struct RemoteFileOpsPump {
+    files: std::collections::VecDeque<u64>,
+    delete: Option<u64>,
+}
+
+/// What the user is told when the server's success for an operation arrived
+/// together with a change of folder: it happened, in the folder just left.
+pub const ROOT_CHANGED_FINISHED: &str =
+    "That operation finished before the folder changed. It was done in the folder you left.";
+
+/// What the user is told when the folder changed before the server answered.
+pub const ROOT_CHANGED_UNANSWERED: &str =
+    "The folder changed before the server answered; that operation was not applied.";
+
+impl RemoteFileOpsPump {
+    /// The folder changed while answers may be waiting in `results`. A success
+    /// among them is told as finished before the change and never applied to
+    /// the new tree; whatever was not answered is told as unanswered.
+    pub fn root_changed_after(
+        &mut self,
+        ops: &mut ExplorerFileOps,
+        results: &mut Vec<RemoteResult>,
+    ) {
+        let mut finished = false;
+        let mut rest = Vec::new();
+        for result in results.drain(..) {
+            match result {
+                RemoteResult::FileOp(FileOpReply::Done { .. }) => {
+                    if let Some(token) = self.files.pop_front() {
+                        ops.finish_remote_failed(token, ROOT_CHANGED_FINISHED);
+                        finished = true;
+                    }
+                }
+                RemoteResult::Deleted(DeleteWire::Removed { .. }) => {
+                    if let Some(token) = self.delete.take() {
+                        ops.finish_remote_failed(token, ROOT_CHANGED_FINISHED);
+                        finished = true;
+                    }
+                }
+                other => rest.push(other),
+            }
+        }
+        *results = rest;
+        let unanswered = !self.files.is_empty() || self.delete.is_some();
+        self.root_changed(
+            ops,
+            if finished && !unanswered {
+                ROOT_CHANGED_FINISHED
+            } else {
+                ROOT_CHANGED_UNANSWERED
+            },
+        );
+        if finished && !unanswered {
+            ops.set_remote_notice(ROOT_CHANGED_FINISHED);
+        }
+    }
+
+    /// The folder changed: nothing in flight is answered for the new one.
+    pub fn root_changed(&mut self, ops: &mut ExplorerFileOps, reason: &str) {
+        self.files.clear();
+        self.delete = None;
+        ops.abandon_remote(reason);
+    }
+
+    /// Fail everything in flight, as when answers were dropped.
+    pub fn fail_all(&mut self, ops: &mut ExplorerFileOps, reason: &str) {
+        self.root_changed(ops, reason);
+    }
+
+    /// Whether nothing is waiting for the server.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.files.is_empty() && self.delete.is_none()
+    }
+
+    /// Send the new jobs, apply the answers in `results` that belong to file
+    /// operations (the others stay), and settle what `lost` and the
+    /// workspace's own delete flow say about operations that cannot finish.
+    pub fn run(
+        &mut self,
+        ops: &mut ExplorerFileOps,
+        workspace: &mut RemoteWorkspace,
+        results: &mut Vec<RemoteResult>,
+        lost: &[ActionFailure],
+        remote_path: &dyn Fn(&Path) -> Option<RemotePath>,
+    ) {
+        if !ops.remote {
+            return;
+        }
+        for job in ops.take_remote_jobs() {
+            self.send(ops, workspace, job, remote_path);
+        }
+        let mut rest = Vec::new();
+        for result in results.drain(..) {
+            match result {
+                RemoteResult::FileOp(reply) => {
+                    if let Some(token) = self.files.pop_front() {
+                        ops.finish_remote_file(token, reply);
+                    }
+                }
+                RemoteResult::DeleteChecked { recoverable, .. } => {
+                    if let Some(token) = self.delete.take() {
+                        ops.finish_remote_check(token, recoverable);
+                    }
+                }
+                RemoteResult::Deleted(outcome) => {
+                    if let Some(token) = self.delete.take() {
+                        ops.finish_remote_delete(token, outcome);
+                    }
+                }
+                // Only the failures of this pump's own operations are its to
+                // take; the others (a save, a kept root, a diff) belong to
+                // whoever asked for them.
+                RemoteResult::Failed(failure)
+                    if matches!(
+                        failure.kind,
+                        ActionKind::FileOp | ActionKind::DeleteCheck | ActionKind::Delete
+                    ) =>
+                {
+                    self.fail(ops, &failure);
+                }
+                other => rest.push(other),
+            }
+        }
+        *results = rest;
+        for failure in lost {
+            self.fail(ops, failure);
+        }
+        // A determination the workspace gave up on (it timed out, the
+        // connection dropped, the root changed) is the permanent confirmation.
+        let waiting = ops
+            .dialog()
+            .is_some_and(|dialog| dialog.stage() == DeleteStage::Determining);
+        let flow = workspace
+            .projection()
+            .delete
+            .as_ref()
+            .map(|flow| flow.stage);
+        if waiting && flow != Some(DeleteStageOfWorkspace::Determining) {
+            if let Some(token) = self.delete.take() {
+                ops.finish_remote_check(token, false);
+            }
+        }
+        // A dismissed dialog drops the workspace's flow with it.
+        if ops.dialog().is_none() && flow.is_some() && self.delete.is_none() {
+            workspace.cancel_delete();
+        }
+    }
+
+    fn send(
+        &mut self,
+        ops: &mut ExplorerFileOps,
+        workspace: &mut RemoteWorkspace,
+        job: RemoteJob,
+        remote_path: &dyn Fn(&Path) -> Option<RemotePath>,
+    ) {
+        let RemoteJob { token, op } = job;
+        let missing = || "That entry is no longer listed.";
+        let sent = match &op {
+            RemoteOp::Create {
+                folder,
+                name,
+                directory,
+            } => remote_path(folder)
+                .ok_or(missing())
+                .and_then(|folder| {
+                    workspace
+                        .create_entry(&folder, name, *directory)
+                        .map_err(|error| error.reason())
+                })
+                .map(|_| self.files.push_back(token)),
+            RemoteOp::Rename { entry, name } => remote_path(entry)
+                .ok_or(missing())
+                .and_then(|entry| {
+                    workspace
+                        .rename_entry(&entry, name)
+                        .map_err(|error| error.reason())
+                })
+                .map(|_| self.files.push_back(token)),
+            RemoteOp::Move { entry, destination } => remote_path(entry)
+                .zip(remote_path(destination))
+                .ok_or(missing())
+                .and_then(|(entry, destination)| {
+                    workspace
+                        .move_entry(&entry, &destination)
+                        .map_err(|error| error.reason())
+                })
+                .map(|_| self.files.push_back(token)),
+            RemoteOp::Determine { entry } => remote_path(entry)
+                .ok_or(missing())
+                .and_then(|entry| {
+                    workspace
+                        .begin_delete(entry)
+                        .map_err(|error| error.reason())
+                })
+                .map(|()| self.delete = Some(token)),
+            RemoteOp::Delete { .. } => workspace
+                .confirm_delete()
+                .map_err(|error| error.reason())
+                .map(|_| self.delete = Some(token)),
+        };
+        if let Err(reason) = sent {
+            ops.finish_remote_failed(token, reason);
+        }
+    }
+
+    /// An action ended without an answer of its own.
+    fn fail(&mut self, ops: &mut ExplorerFileOps, failure: &ActionFailure) {
+        let reason = match failure.code {
+            ErrorCode::SessionLost => REASON_CONNECTION_LOST,
+            ErrorCode::Timeout => "The server did not answer in time.",
+            _ => "The server could not complete the operation.",
+        };
+        match failure.kind {
+            ActionKind::FileOp => {
+                // A lost connection ends every operation in flight.
+                let tokens: Vec<u64> = if failure.code == ErrorCode::SessionLost {
+                    self.files.drain(..).collect()
+                } else {
+                    self.files.pop_front().into_iter().collect()
+                };
+                for token in tokens {
+                    ops.finish_remote_failed(token, reason);
+                }
+            }
+            ActionKind::DeleteCheck | ActionKind::Delete => {
+                if let Some(token) = self.delete.take() {
+                    ops.finish_remote_failed(token, reason);
+                }
+            }
+            _ => {}
+        }
+    }
 }

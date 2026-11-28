@@ -4870,6 +4870,16 @@ fn notice_parts(notice: &Notice) -> (String, &'static [NoticeAction], bool) {
             &[NoticeAction::Dismiss],
             true,
         ),
+        Notice::NeedsUpdatedHelper => (
+            "Saving needs the updated server helper.".to_owned(),
+            &[],
+            false,
+        ),
+        Notice::KeptRootUnavailable => (
+            crate::unsaved::REASON_KEPT_ROOT_UNAVAILABLE.to_owned(),
+            &[],
+            true,
+        ),
     }
 }
 
@@ -5609,6 +5619,16 @@ pub enum RemoteExplorerAction {
     Select(made_remote::protocol::RemotePath),
     SelectGit(made_remote::protocol::RemotePath),
     OpenPreview(made_remote::protocol::RemotePath),
+    /// A row of a git view section other than the merge one: its change is
+    /// shown as a diff.
+    OpenChange {
+        path: made_remote::protocol::RemotePath,
+        /// The section the row is listed under.
+        title: &'static str,
+        /// The previous path of a staged rename.
+        original: Option<made_remote::protocol::RemotePath>,
+        deleted: bool,
+    },
     RetryRoot,
 }
 
@@ -5634,6 +5654,38 @@ pub struct RemoteExplorerCache {
     key: Option<(made_remote::protocol::RemotePath, u64)>,
     rows: RemoteRows,
     file_marks: std::collections::HashMap<made_remote::protocol::RemotePath, Vec<ChangeKind>>,
+    /// The rows as the file operations see them, by display path.
+    ops_rows: Vec<TreeRow>,
+    /// The exact remote path of every listed row and of the root, by display
+    /// path: what an operation on a row is sent as.
+    paths: std::collections::HashMap<PathBuf, made_remote::protocol::RemotePath>,
+    /// The environment a remote file operation passes where a local one
+    /// passes its guard; never used to reach a file.
+    env: Option<OpsEnv>,
+}
+
+impl RemoteExplorerCache {
+    /// The exact remote path behind the display path of a listed row or the
+    /// root.
+    #[must_use]
+    pub fn remote_path(&self, path: &Path) -> Option<made_remote::protocol::RemotePath> {
+        self.paths.get(path).cloned()
+    }
+}
+
+/// What a remote explorer frame offers beyond the tree: the branch list of
+/// the head line and the file operations.
+#[derive(Default)]
+pub struct RemoteExplorerExtras<'a> {
+    pub branches: Option<&'a mut BranchSwitcher>,
+    pub file_ops: Option<RemoteOpsContext<'a>>,
+}
+
+/// What the remote explorer needs to offer file operations in one frame.
+pub struct RemoteOpsContext<'a> {
+    pub ops: &'a mut ExplorerFileOps,
+    /// Whether deleting a path would throw away unsaved edits.
+    pub loses_unsaved: &'a dyn Fn(&Path) -> bool,
 }
 
 impl ExplorerRowSource for RemoteRows {
@@ -5682,7 +5734,32 @@ pub fn remote_explorer_ui(
     options: RemoteExplorerOptions,
     cache: &mut RemoteExplorerCache,
 ) -> Vec<RemoteExplorerAction> {
+    remote_explorer_ui_with(
+        ui,
+        root,
+        projection,
+        layout,
+        options,
+        cache,
+        RemoteExplorerExtras::default(),
+    )
+}
+
+/// [`remote_explorer_ui`] with the branch list of the head line. The list is
+/// the same card as the local one; what it asks for is run on the server by
+/// the owning tab.
+pub fn remote_explorer_ui_with(
+    ui: &mut Ui,
+    root: &made_remote::protocol::RemotePath,
+    projection: &crate::remote_workspace::WorkspaceProjection,
+    layout: &theme::Layout,
+    options: RemoteExplorerOptions,
+    cache: &mut RemoteExplorerCache,
+    extras: RemoteExplorerExtras<'_>,
+) -> Vec<RemoteExplorerAction> {
     use crate::remote_workspace::{ExplorerMode, Freshness};
+    let RemoteExplorerExtras { branches, file_ops } = extras;
+    let card_width = ui.available_width();
 
     let scope = options.scope;
     let native_backdrop = options.native_backdrop;
@@ -5740,6 +5817,25 @@ pub fn remote_explorer_ui(
                     0,
                 );
             }
+            cache.ops_rows.clear();
+            cache.paths.clear();
+            cache.paths.insert(
+                crate::explorer_file_ops::remote_display_path(header_root),
+                header_root.clone(),
+            );
+            for row in &cache.rows.rows {
+                let display = crate::explorer_file_ops::remote_display_path(&row.path);
+                cache.paths.insert(display.clone(), row.path.clone());
+                cache.ops_rows.push(TreeRow {
+                    path: display,
+                    name: row.name.clone(),
+                    depth: row.depth,
+                    kind: row.kind,
+                    expanded: row.expanded,
+                    selected: row.selected,
+                    error: None,
+                });
+            }
             cache.key = Some(cache_key);
         }
         match directory {
@@ -5777,10 +5873,65 @@ pub fn remote_explorer_ui(
         git,
         scroll_to_selection: false,
         retry_available: allow_root_retry,
-        branch_ids: None,
-        branch_notice: None,
+        branch_ids: branches
+            .as_ref()
+            .filter(|_| git_open)
+            .map(|_| BranchIds::new(scope)),
+        branch_notice: branches
+            .as_ref()
+            .and_then(|branches| branches.notice().map(str::to_owned)),
     };
-    let result = explorer_card_ui(ui, &view, scope, native_backdrop, layout, None);
+    let ops_root = crate::explorer_file_ops::remote_display_path(header_root);
+    let ops_selection = projection
+        .selected
+        .as_ref()
+        .map(crate::explorer_file_ops::remote_display_path);
+    if cache.env.is_none() {
+        cache.env = OpsEnv::for_remote();
+    }
+    let mut file_ops = file_ops;
+    if git_open {
+        // Files only: the git view offers no file operations.
+        if let Some(context) = file_ops.as_mut() {
+            context.ops.close_transient();
+        }
+    }
+    let result = {
+        let mut frame = file_ops
+            .as_mut()
+            .filter(|_| !git_open && !root_failed)
+            .map(|context| OpsFrame {
+                ops: &mut *context.ops,
+                env: cache.env.as_ref(),
+                rows: &cache.ops_rows,
+                root: &ops_root,
+                loses_unsaved: context.loses_unsaved,
+                selection: ops_selection.as_deref(),
+                scope,
+            });
+        let result = explorer_card_ui(ui, &view, scope, native_backdrop, layout, frame.as_mut());
+        if let Some(frame) = frame.as_mut() {
+            frame.overlays_ui(ui.ctx());
+        }
+        result
+    };
+    if let Some(branches) = branches {
+        if result.branch_notice_dismissed {
+            branches.dismiss_notice();
+        }
+        match result.head.filter(|_| git_open) {
+            Some(head) => {
+                if head.activated {
+                    branches.toggle();
+                }
+                if branches.is_open() {
+                    let width = (card_width - 16.0).clamp(180.0, 320.0);
+                    branches.popup_ui(ui.ctx(), &BranchIds::new(scope), head.rect, width);
+                }
+            }
+            None => branches.close(),
+        }
+    }
     let mut actions = Vec::new();
     if projection.mode == ExplorerMode::Git && !show_icon {
         actions.push(RemoteExplorerAction::SetMode(ExplorerMode::Files));
@@ -5831,7 +5982,19 @@ pub fn remote_explorer_ui(
         {
             actions.push(RemoteExplorerAction::SelectGit(row.path.clone()));
             if !row.directory {
-                actions.push(RemoteExplorerAction::OpenPreview(row.path.clone()));
+                let title = git_view
+                    .and_then(|git| git.groups.get(group_index))
+                    .map_or("", |group| group.title);
+                actions.push(if title == GROUP_MERGE || title.is_empty() {
+                    RemoteExplorerAction::OpenPreview(row.path.clone())
+                } else {
+                    RemoteExplorerAction::OpenChange {
+                        path: row.path.clone(),
+                        title,
+                        original: row.original.clone(),
+                        deleted: row.kind == made_remote::git::ChangeKind::Deleted,
+                    }
+                });
             }
         }
     }
@@ -6176,9 +6339,7 @@ fn remote_root_name(path: &made_remote::protocol::RemotePath) -> String {
 }
 
 pub(crate) fn remote_path_text(path: &made_remote::protocol::RemotePath) -> String {
-    path.to_utf8()
-        .map(str::to_owned)
-        .unwrap_or_else(|_| String::from_utf8_lossy(path.as_bytes()).into_owned())
+    crate::explorer_file_ops::remote_marked_text(path)
 }
 
 pub(crate) fn remote_file_name(path: &made_remote::protocol::RemotePath) -> String {
@@ -9131,6 +9292,8 @@ mod tests {
             claude: None,
             mode: ExplorerMode::Files,
             cleanup_unconfirmed: false,
+            delete: None,
+            branch_write: None,
         }
     }
 
@@ -9564,6 +9727,8 @@ mod tests {
             claude: None,
             mode: ExplorerMode::Files,
             cleanup_unconfirmed: false,
+            delete: None,
+            branch_write: None,
         };
         let mut rows = Vec::new();
         collect_remote_rows(

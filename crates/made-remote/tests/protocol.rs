@@ -1860,3 +1860,931 @@ fn browse_grants_and_tab_grants_never_address_each_other() {
     );
     assert!(serde_json::from_value::<Identity>(serde_json::to_value(&identity).unwrap()).is_err());
 }
+
+// ── Editing, media, file operations, diff and branches (explorer-editing-and-git-actions F1) ──
+
+fn version(size: u64) -> FileVersionWire {
+    FileVersionWire {
+        size,
+        modified: Some((1_700_000_000, 5)),
+        hash: 0xfeed,
+    }
+}
+
+fn chunk(bytes: &[u8]) -> Chunk {
+    Chunk::new(bytes.to_vec()).unwrap()
+}
+
+/// A request frame stamped for the root `/root` at generation 1.
+fn request(operation: Operation) -> WireEnvelope {
+    frame(operation)
+}
+
+#[test]
+fn capability_flags_for_the_new_operations_default_to_false_for_an_older_companion() {
+    // An older companion's frame has none of the new fields.
+    let legacy: Capabilities = serde_json::from_str(
+        r#"{"target":"LinuxX64","tmux":false,"opencode":true,"shell_cwd":false,"helper_version":"0.2.0","grok":true}"#,
+    )
+    .unwrap();
+    assert!(!legacy.editing);
+    assert!(!legacy.media);
+    assert!(!legacy.file_ops);
+    assert!(!legacy.git_diff);
+    assert!(!legacy.git_branches);
+    // The protocol stays at major 1: the additions are not a new version.
+    assert_eq!(PROTOCOL_MAJOR, 1);
+    let current: Capabilities = serde_json::from_str(
+        r#"{"target":"LinuxX64","tmux":false,"opencode":false,"shell_cwd":true,"helper_version":"0.2.0","editing":true,"media":true,"file_ops":true,"git_diff":true,"git_branches":true}"#,
+    )
+    .unwrap();
+    assert!(current.editing && current.media && current.file_ops);
+    assert!(current.git_diff && current.git_branches);
+    // A frame of another major is refused whatever it carries.
+    let mut next = frame(Operation::Heartbeat);
+    next.major = PROTOCOL_MAJOR + 1;
+    assert_eq!(next.validate(), Err(ProtocolError::Version));
+}
+
+#[test]
+fn document_reads_carry_the_server_version_and_stay_consistent_and_bounded() {
+    let open = request(Operation::DocumentOpen {
+        path: path("/root/a.txt"),
+    });
+    open.validate_request(&path("/root"), None).unwrap();
+    let text = |offset, data: &[u8], done, version: Option<FileVersionWire>, writable| {
+        response(
+            &open,
+            Operation::DocumentResult {
+                path: path("/root/a.txt"),
+                kind: PreviewKind::Text,
+                version,
+                writable,
+                offset,
+                data: chunk(data),
+                done,
+            },
+        )
+    };
+    // A single-frame document.
+    let mut one = ReplyProgress::new(open.clone()).unwrap();
+    one.accept(&text(0, b"hello\n", true, Some(version(6)), true))
+        .unwrap();
+    one.finish().unwrap();
+    // A stream that restates a different version or writability is refused.
+    let mut changed = ReplyProgress::new(open.clone()).unwrap();
+    changed
+        .accept(&text(0, b"hel", false, Some(version(6)), true))
+        .unwrap();
+    assert!(changed
+        .accept(&text(3, b"lo\n", true, Some(version(7)), true))
+        .is_err());
+    let mut flipped = ReplyProgress::new(open.clone()).unwrap();
+    flipped
+        .accept(&text(0, b"hel", false, Some(version(6)), true))
+        .unwrap();
+    assert!(flipped
+        .accept(&text(3, b"lo\n", true, Some(version(6)), false))
+        .is_err());
+    // The stated size is the bytes the stream carries.
+    let mut short = ReplyProgress::new(open.clone()).unwrap();
+    assert_eq!(
+        short.accept(&text(0, b"hello\n", true, Some(version(99)), true)),
+        Err(ProtocolError::Transfer)
+    );
+    // Text without a version, and a version on a non-text result, are malformed.
+    assert_eq!(
+        text(0, b"x", true, None, true).validate(),
+        Err(ProtocolError::Malformed)
+    );
+    let binary = response(
+        &open,
+        Operation::DocumentResult {
+            path: path("/root/a.txt"),
+            kind: PreviewKind::Binary,
+            version: Some(version(0)),
+            writable: false,
+            offset: 0,
+            data: chunk(b""),
+            done: true,
+        },
+    );
+    assert_eq!(binary.validate(), Err(ProtocolError::Malformed));
+    // Content never travels for a non-text result, and NUL is binary.
+    let content_on_binary = response(
+        &open,
+        Operation::DocumentResult {
+            path: path("/root/a.txt"),
+            kind: PreviewKind::Binary,
+            version: None,
+            writable: false,
+            offset: 0,
+            data: chunk(b"x"),
+            done: true,
+        },
+    );
+    assert_eq!(content_on_binary.validate(), Err(ProtocolError::Limit));
+    assert_eq!(
+        text(0, b"a\0b", true, Some(version(3)), true).validate(),
+        Err(ProtocolError::Malformed)
+    );
+    // Past the 2 MiB document cap.
+    let past = text(MAX_PREVIEW_BYTES, b"x", true, Some(version(1)), true);
+    assert_eq!(past.validate(), Err(ProtocolError::Limit));
+    // A reply for another path or from another epoch, generation or authority.
+    let foreign = response(
+        &open,
+        Operation::DocumentResult {
+            path: path("/root/b.txt"),
+            kind: PreviewKind::Missing,
+            version: None,
+            writable: false,
+            offset: 0,
+            data: chunk(b""),
+            done: true,
+        },
+    );
+    assert_eq!(
+        foreign.validate_reply(&open),
+        Err(ProtocolError::UnexpectedResponse)
+    );
+    // A path outside the root is not a document the client may ask for.
+    let outside = request(Operation::DocumentOpen {
+        path: path("/elsewhere/a.txt"),
+    });
+    assert_eq!(
+        outside.validate_request(&path("/root"), None),
+        Err(ProtocolError::Path)
+    );
+}
+
+#[test]
+fn media_reads_are_bounded_to_16_mib_and_end_exactly_at_the_stated_size() {
+    assert_eq!(MAX_MEDIA_BYTES, 16 * 1024 * 1024);
+    let read = request(Operation::MediaRead {
+        path: path("/root/pic.png"),
+    });
+    read.validate_request(&path("/root"), None).unwrap();
+    let media = |state, size, offset, data: &[u8], done| {
+        response(
+            &read,
+            Operation::MediaResult {
+                path: path("/root/pic.png"),
+                state,
+                size,
+                offset,
+                data: chunk(data),
+                done,
+            },
+        )
+    };
+    let mut progress = ReplyProgress::new(read.clone()).unwrap();
+    progress
+        .accept(&media(MediaState::Loaded, 6, 0, b"abc", false))
+        .unwrap();
+    progress
+        .accept(&media(MediaState::Loaded, 6, 3, b"def", true))
+        .unwrap();
+    progress.finish().unwrap();
+    assert_eq!(progress.received_bytes(), 6);
+    // An empty media file is one empty final frame.
+    let mut empty = ReplyProgress::new(read.clone()).unwrap();
+    empty
+        .accept(&media(MediaState::Loaded, 0, 0, b"", true))
+        .unwrap();
+    empty.finish().unwrap();
+    // A stream that ends short, restates its size, skips ahead or is not final
+    // with empty bytes is refused.
+    let mut short = ReplyProgress::new(read.clone()).unwrap();
+    short
+        .accept(&media(MediaState::Loaded, 6, 0, b"abc", false))
+        .unwrap();
+    assert!(short
+        .accept(&media(MediaState::Loaded, 6, 3, b"de", true))
+        .is_err());
+    assert_eq!(
+        media(MediaState::Loaded, 6, 0, b"abc", true).validate(),
+        Err(ProtocolError::Limit)
+    );
+    let mut restated = ReplyProgress::new(read.clone()).unwrap();
+    restated
+        .accept(&media(MediaState::Loaded, 6, 0, b"abc", false))
+        .unwrap();
+    assert!(restated
+        .accept(&media(MediaState::Loaded, 9, 3, b"def", true))
+        .is_err());
+    let mut gap = ReplyProgress::new(read.clone()).unwrap();
+    assert!(gap
+        .accept(&media(MediaState::Loaded, 6, 3, b"def", true))
+        .is_err());
+    // Nothing past the cap is ever described as loaded.
+    assert_eq!(
+        media(MediaState::Loaded, MAX_MEDIA_BYTES + 1, 0, b"x", false).validate(),
+        Err(ProtocolError::Limit)
+    );
+    // A file over the cap is a size message only: its bytes never travel.
+    media(MediaState::TooLarge, 20 * 1024 * 1024, 0, b"", true)
+        .validate()
+        .unwrap();
+    assert_eq!(
+        media(MediaState::TooLarge, 20 * 1024 * 1024, 0, b"x", true).validate(),
+        Err(ProtocolError::Limit)
+    );
+    // The whole file in bounded chunks fits the cap exactly.
+    let mut full = ReplyProgress::new(read.clone()).unwrap();
+    let zeros = vec![0u8; MAX_CHUNK_BYTES];
+    let mut offset = 0u64;
+    while offset < MAX_MEDIA_BYTES {
+        let done = offset + MAX_CHUNK_BYTES as u64 == MAX_MEDIA_BYTES;
+        full.accept(&media(
+            MediaState::Loaded,
+            MAX_MEDIA_BYTES,
+            offset,
+            &zeros,
+            done,
+        ))
+        .unwrap();
+        offset += MAX_CHUNK_BYTES as u64;
+    }
+    full.finish().unwrap();
+    assert_eq!(full.received_bytes(), MAX_MEDIA_BYTES);
+}
+
+#[test]
+fn a_save_is_a_bounded_chunked_upload_confined_to_the_current_or_owning_root() {
+    let root = path("/root");
+    let begin = |owner: Option<OwningRoot>, target: &str, total| {
+        request(Operation::SaveBegin {
+            save_id: 1,
+            path: path(target),
+            expected: version(10),
+            overwrite: false,
+            owner,
+            total,
+        })
+    };
+    begin(None, "/root/a.txt", 10)
+        .validate_request(&root, None)
+        .unwrap();
+    // The current root confines a save with no owner.
+    assert_eq!(
+        begin(None, "/old/a.txt", 10).validate_request(&root, None),
+        Err(ProtocolError::Path)
+    );
+    // A retained document is confined to the root that owned it, not to the
+    // current one, and not to anything else.
+    let owner = OwningRoot {
+        generation: 1,
+        path: path("/old"),
+    };
+    begin(Some(owner.clone()), "/old/dir/a.txt", 10)
+        .validate_request(&root, None)
+        .unwrap();
+    assert_eq!(
+        begin(Some(owner.clone()), "/root/a.txt", 10).validate_request(&root, None),
+        Err(ProtocolError::Path)
+    );
+    assert_eq!(
+        begin(Some(owner), "/older/a.txt", 10).validate_request(&root, None),
+        Err(ProtocolError::Path)
+    );
+    // Bounds: the 2 MiB save cap, non-zero ids and generations.
+    assert_eq!(
+        begin(None, "/root/a.txt", MAX_SAVE_BYTES + 1).validate(),
+        Err(ProtocolError::Limit)
+    );
+    begin(None, "/root/a.txt", MAX_SAVE_BYTES)
+        .validate()
+        .unwrap();
+    begin(None, "/root/a.txt", 0).validate().unwrap();
+    assert_eq!(
+        begin(
+            Some(OwningRoot {
+                generation: 0,
+                path: path("/old"),
+            }),
+            "/old/a.txt",
+            1,
+        )
+        .validate(),
+        Err(ProtocolError::Identity)
+    );
+    let chunk_frame = |id, offset, bytes: &[u8]| {
+        request(Operation::SaveChunk {
+            save_id: id,
+            offset,
+            data: chunk(bytes),
+        })
+    };
+    chunk_frame(1, 0, b"abc").validate().unwrap();
+    assert_eq!(
+        chunk_frame(0, 0, b"abc").validate(),
+        Err(ProtocolError::Identity)
+    );
+    assert_eq!(
+        chunk_frame(1, MAX_SAVE_BYTES, b"a").validate(),
+        Err(ProtocolError::Limit)
+    );
+    for operation in [
+        Operation::SaveCommit { save_id: 0 },
+        Operation::SaveAbort { save_id: 0 },
+    ] {
+        assert_eq!(request(operation).validate(), Err(ProtocolError::Identity));
+    }
+    // Replies: each begin, chunk and abort is acknowledged; the commit alone
+    // answers with the outcome of the same save.
+    for operation in [
+        begin(None, "/root/a.txt", 3).operation,
+        chunk_frame(1, 0, b"abc").operation,
+        Operation::SaveAbort { save_id: 1 },
+    ] {
+        let asked = request(operation);
+        response(&asked, Operation::Ack)
+            .validate_reply(&asked)
+            .unwrap();
+        assert_eq!(
+            response(
+                &asked,
+                Operation::Closed {
+                    confirmed: true,
+                    write_continues: false
+                }
+            )
+            .validate_reply(&asked),
+            Err(ProtocolError::UnexpectedResponse)
+        );
+    }
+    let commit = request(Operation::SaveCommit { save_id: 7 });
+    let saved = |id| {
+        response(
+            &commit,
+            Operation::SaveResult {
+                save_id: id,
+                outcome: SaveWire::Saved {
+                    version: version(3),
+                    recreated: false,
+                },
+            },
+        )
+    };
+    saved(7).validate_reply(&commit).unwrap();
+    assert_eq!(
+        saved(8).validate_reply(&commit),
+        Err(ProtocolError::UnexpectedResponse)
+    );
+    for outcome in [
+        SaveWire::Conflict {
+            disk: DiskWire::Changed,
+        },
+        SaveWire::Failed {
+            reason: SaveFailure::Unauthorized,
+        },
+    ] {
+        response(
+            &commit,
+            Operation::SaveResult {
+                save_id: 7,
+                outcome,
+            },
+        )
+        .validate_reply(&commit)
+        .unwrap();
+    }
+    // The version is only ever echoed back as the server stamped it.
+    let wire = serde_json::to_string(&version(3)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<FileVersionWire>(&wire).unwrap(),
+        version(3)
+    );
+    assert!(serde_json::from_str::<FileVersionWire>(
+        r#"{"size":1,"modified":null,"hash":1,"extra":true}"#
+    )
+    .is_err());
+}
+
+#[test]
+fn file_operation_and_delete_requests_are_root_confined_and_pair_with_their_replies() {
+    let root = path("/root");
+    let create = request(Operation::FileCreate {
+        folder: path("/root/dir"),
+        name: "new.txt".into(),
+        directory: false,
+    });
+    create.validate_request(&root, None).unwrap();
+    let outside = request(Operation::FileCreate {
+        folder: path("/etc"),
+        name: "new.txt".into(),
+        directory: false,
+    });
+    assert_eq!(
+        outside.validate_request(&root, None),
+        Err(ProtocolError::Path)
+    );
+    // A name is data, not a path: the server refuses `../x`, the frame only
+    // bounds its size.
+    request(Operation::FileCreate {
+        folder: path("/root"),
+        name: "../x".into(),
+        directory: false,
+    })
+    .validate()
+    .unwrap();
+    assert_eq!(
+        request(Operation::FileCreate {
+            folder: path("/root"),
+            name: "n".repeat(MAX_WIRE_TEXT_BYTES + 1),
+            directory: false,
+        })
+        .validate(),
+        Err(ProtocolError::Limit)
+    );
+    let rename = request(Operation::FileRename {
+        path: path("/root/a"),
+        name: "b".into(),
+    });
+    rename.validate_request(&root, None).unwrap();
+    let moved = request(Operation::FileMove {
+        path: path("/root/a"),
+        destination: path("/root/dir"),
+    });
+    moved.validate_request(&root, None).unwrap();
+    assert_eq!(
+        request(Operation::FileMove {
+            path: path("/root/a"),
+            destination: path("/tmp"),
+        })
+        .validate_request(&root, None),
+        Err(ProtocolError::Path)
+    );
+    for asked in [&create, &rename, &moved] {
+        for reply in [
+            FileOpReply::Done {
+                done: FileOpWire::NoChange,
+            },
+            FileOpReply::Failed {
+                reason: FileFailure::NameTaken,
+            },
+        ] {
+            response(asked, Operation::FileOpResult { reply })
+                .validate_reply(asked)
+                .unwrap();
+        }
+    }
+    let check = request(Operation::DeleteCheck {
+        path: path("/root/a"),
+    });
+    check.validate_request(&root, None).unwrap();
+    response(
+        &check,
+        Operation::DeleteChecked {
+            path: path("/root/a"),
+            recoverable: true,
+        },
+    )
+    .validate_reply(&check)
+    .unwrap();
+    assert_eq!(
+        response(
+            &check,
+            Operation::DeleteChecked {
+                path: path("/root/b"),
+                recoverable: true,
+            },
+        )
+        .validate_reply(&check),
+        Err(ProtocolError::UnexpectedResponse)
+    );
+    let delete = request(Operation::DeletePermanent {
+        path: path("/root/a"),
+        recheck: true,
+    });
+    delete.validate_request(&root, None).unwrap();
+    assert_eq!(
+        request(Operation::DeletePermanent {
+            path: path("/other"),
+            recheck: false,
+        })
+        .validate_request(&root, None),
+        Err(ProtocolError::Path)
+    );
+    for outcome in [
+        DeleteWire::NoLongerRecoverable,
+        DeleteWire::Partial {
+            removed: 2,
+            failures: 1,
+        },
+        DeleteWire::Refused {
+            reason: FileFailure::OutsideRoot,
+        },
+    ] {
+        response(&delete, Operation::DeleteResult { outcome })
+            .validate_reply(&delete)
+            .unwrap();
+    }
+    // A delete is never answered by a file operation reply, and vice versa.
+    assert_eq!(
+        response(
+            &delete,
+            Operation::FileOpResult {
+                reply: FileOpReply::Done {
+                    done: FileOpWire::NoChange
+                },
+            },
+        )
+        .validate_reply(&delete),
+        Err(ProtocolError::UnexpectedResponse)
+    );
+}
+
+#[test]
+fn diff_and_branch_list_reads_are_chunked_contiguous_and_bounded() {
+    let root = path("/root");
+    let diff = request(Operation::DiffRead {
+        side: made_remote::git_diff::DiffSide::WorkingTree,
+        path: path("/root/src/a.rs"),
+        original: None,
+    });
+    diff.validate_request(&root, None).unwrap();
+    assert_eq!(
+        request(Operation::DiffRead {
+            side: made_remote::git_diff::DiffSide::Staged,
+            path: path("/root/a"),
+            original: Some(path("/elsewhere/a")),
+        })
+        .validate_request(&root, None),
+        Err(ProtocolError::Path)
+    );
+    let part = |state, offset, data: &[u8], done| {
+        response(
+            &diff,
+            Operation::DiffResult {
+                state,
+                offset,
+                data: chunk(data),
+                done,
+            },
+        )
+    };
+    let mut progress = ReplyProgress::new(diff.clone()).unwrap();
+    // A multibyte character split across frames is one character.
+    let text = "diff --git é".as_bytes();
+    progress
+        .accept(&part(DiffState::Text, 0, &text[..11], false))
+        .unwrap();
+    progress
+        .accept(&part(DiffState::Text, 11, &text[11..], true))
+        .unwrap();
+    progress.finish().unwrap();
+    let mut broken = ReplyProgress::new(diff.clone()).unwrap();
+    assert!(broken
+        .accept(&part(DiffState::Text, 0, &[0xff, 0xfe], true))
+        .is_err());
+    let mut restated = ReplyProgress::new(diff.clone()).unwrap();
+    restated
+        .accept(&part(DiffState::Text, 0, b"a", false))
+        .unwrap();
+    assert!(restated
+        .accept(&part(DiffState::Unavailable, 1, b"b", true))
+        .is_err());
+    // Past the 2 MiB diff cap, and bytes on a too-large marker.
+    assert_eq!(
+        part(DiffState::Text, MAX_DIFF_WIRE_BYTES, b"x", true).validate(),
+        Err(ProtocolError::Limit)
+    );
+    assert_eq!(
+        part(DiffState::TooLarge, 0, b"x", true).validate(),
+        Err(ProtocolError::Limit)
+    );
+    part(DiffState::TooLarge, 0, b"", true).validate().unwrap();
+
+    let list = request(Operation::BranchRead);
+    list.validate_request(&root, None).unwrap();
+    let branches = |offset, data: &[u8], done| {
+        response(
+            &list,
+            Operation::BranchListResult {
+                offset,
+                data: chunk(data),
+                done,
+            },
+        )
+    };
+    let mut stream = ReplyProgress::new(list.clone()).unwrap();
+    stream.accept(&branches(0, b"{\"a\"", false)).unwrap();
+    assert!(stream.accept(&branches(9, b":1}", true)).is_err());
+    assert_eq!(
+        branches(MAX_BRANCH_WIRE_BYTES, b"x", true).validate(),
+        Err(ProtocolError::Limit)
+    );
+    // The structured payload helpers refuse more than their cap.
+    let value = made_remote::git_branch::BranchListRead::Unavailable {
+        reason: "x".repeat(64),
+    };
+    let bytes = encode_structured(&value, 1024).unwrap();
+    assert_eq!(
+        decode_structured::<made_remote::git_branch::BranchListRead>(&bytes, 1024).unwrap(),
+        value
+    );
+    assert_eq!(encode_structured(&value, 8), Err(ProtocolError::Limit));
+    assert_eq!(
+        decode_structured::<made_remote::git_branch::BranchListRead>(&bytes, 8),
+        Err(ProtocolError::Limit)
+    );
+    assert_eq!(
+        decode_structured::<made_remote::git_branch::BranchListRead>(b"{", 1024),
+        Err(ProtocolError::Malformed)
+    );
+}
+
+#[test]
+fn a_branch_write_is_a_start_request_acknowledged_within_the_rpc_bound_and_polled_for_its_result() {
+    use made_remote::git_branch::{BranchOutcome, BranchWrite};
+    // Every request of the surface is held to the SSH-09 ten-second bound; git
+    // itself is not, so the write is a start plus a status read.
+    assert_eq!(RPC_BOUND, std::time::Duration::from_secs(10));
+    assert!(WRITE_POLL_INTERVAL < RPC_BOUND);
+    let root = path("/root");
+    let start = request(Operation::BranchWriteStart {
+        write: BranchWrite::Switch {
+            name: "main".into(),
+        },
+    });
+    start.validate_request(&root, None).unwrap();
+    response(
+        &start,
+        Operation::BranchWriteStarted {
+            write_id: 4,
+            fresh: true,
+        },
+    )
+    .validate_reply(&start)
+    .unwrap();
+    assert_eq!(
+        response(
+            &start,
+            Operation::BranchWriteStarted {
+                write_id: 0,
+                fresh: true,
+            },
+        )
+        .validate(),
+        Err(ProtocolError::Identity)
+    );
+    // The start request is not answered by a finished outcome: that is a later
+    // status read, never a held-open reply.
+    assert_eq!(
+        response(
+            &start,
+            Operation::BranchWriteState {
+                write_id: 4,
+                state: WriteState::Running,
+            },
+        )
+        .validate_reply(&start),
+        Err(ProtocolError::UnexpectedResponse)
+    );
+    let status = request(Operation::BranchWriteStatus { write_id: 4 });
+    status.validate_request(&root, None).unwrap();
+    for state in [
+        WriteState::Running,
+        WriteState::Unknown,
+        WriteState::Finished {
+            outcome: BranchOutcome::Refused {
+                message: "dirty".into(),
+            },
+        },
+    ] {
+        response(&status, Operation::BranchWriteState { write_id: 4, state })
+            .validate_reply(&status)
+            .unwrap();
+    }
+    assert_eq!(
+        response(
+            &status,
+            Operation::BranchWriteState {
+                write_id: 5,
+                state: WriteState::Running,
+            },
+        )
+        .validate_reply(&status),
+        Err(ProtocolError::UnexpectedResponse)
+    );
+    // Bounded text on both directions.
+    assert_eq!(
+        request(Operation::BranchWriteStart {
+            write: BranchWrite::Create {
+                name: "n".repeat(MAX_WIRE_TEXT_BYTES + 1),
+            },
+        })
+        .validate(),
+        Err(ProtocolError::Limit)
+    );
+    assert_eq!(
+        response(
+            &status,
+            Operation::BranchWriteState {
+                write_id: 4,
+                state: WriteState::Finished {
+                    outcome: BranchOutcome::Refused {
+                        message: "m".repeat(MAX_WIRE_TEXT_BYTES + 1),
+                    },
+                },
+            },
+        )
+        .validate(),
+        Err(ProtocolError::Limit)
+    );
+    // Branch names ride as data in a typed operation: never an argument vector.
+    let hostile = Operation::BranchWriteStart {
+        write: BranchWrite::Switch {
+            name: "--orphan; rm -rf /".into(),
+        },
+    };
+    let wire = serde_json::to_string(&hostile).unwrap();
+    assert_eq!(serde_json::from_str::<Operation>(&wire).unwrap(), hostile);
+}
+
+#[test]
+fn new_operations_are_routed_by_authority_epoch_generation_and_request_id() {
+    let asked = [
+        Operation::DocumentOpen {
+            path: path("/root/a"),
+        },
+        Operation::MediaRead {
+            path: path("/root/a.png"),
+        },
+        Operation::SaveCommit { save_id: 1 },
+        Operation::DeleteCheck {
+            path: path("/root/a"),
+        },
+        Operation::BranchRead,
+        Operation::BranchWriteStatus { write_id: 1 },
+    ];
+    let reply_for = |operation: &Operation| match operation {
+        Operation::DocumentOpen { path } => Operation::DocumentResult {
+            path: path.clone(),
+            kind: PreviewKind::Missing,
+            version: None,
+            writable: false,
+            offset: 0,
+            data: chunk(b""),
+            done: true,
+        },
+        Operation::MediaRead { path } => Operation::MediaResult {
+            path: path.clone(),
+            state: MediaState::Missing,
+            size: 0,
+            offset: 0,
+            data: chunk(b""),
+            done: true,
+        },
+        Operation::SaveCommit { save_id } => Operation::SaveResult {
+            save_id: *save_id,
+            outcome: SaveWire::Conflict {
+                disk: DiskWire::Missing,
+            },
+        },
+        Operation::DeleteCheck { path } => Operation::DeleteChecked {
+            path: path.clone(),
+            recoverable: false,
+        },
+        Operation::BranchRead => Operation::BranchListResult {
+            offset: 0,
+            data: chunk(b""),
+            done: true,
+        },
+        Operation::BranchWriteStatus { write_id } => Operation::BranchWriteState {
+            write_id: *write_id,
+            state: WriteState::Unknown,
+        },
+        _ => unreachable!(),
+    };
+    for operation in asked {
+        let asked = request(operation);
+        let good = response(&asked, reply_for(&asked.operation));
+        good.validate_reply(&asked).unwrap();
+        // Another tab, authority, epoch, generation or request id.
+        let mut other = good.clone();
+        other.identity.tab = TabCapability::random().unwrap();
+        assert_eq!(other.validate_reply(&asked), Err(ProtocolError::Identity));
+        let mut other = good.clone();
+        other.identity.authority = AuthorityId([9; 16]);
+        assert_eq!(other.validate_reply(&asked), Err(ProtocolError::Identity));
+        let mut other = good.clone();
+        other.identity.epoch += 1;
+        assert_eq!(other.validate_reply(&asked), Err(ProtocolError::Identity));
+        let mut other = good.clone();
+        other.identity.generation += 1;
+        assert_eq!(other.validate_reply(&asked), Err(ProtocolError::Identity));
+        let mut other = good.clone();
+        other.request_id += 1;
+        assert_eq!(other.validate_reply(&asked), Err(ProtocolError::Identity));
+        // A server reply is never a valid request.
+        assert_eq!(
+            good.validate_request(&path("/root"), None),
+            Err(ProtocolError::UnexpectedResponse)
+        );
+    }
+}
+
+#[test]
+fn malformed_and_oversized_new_frames_are_rejected_before_use() {
+    // The wire shapes are closed: no unknown field survives.
+    for raw in [
+        r#"{"op":"SaveBegin","data":{"save_id":1,"path":[47,114],"expected":{"size":1,"modified":null,"hash":1},"overwrite":false,"owner":null,"total":1,"force":true}}"#,
+        r#"{"op":"FileCreate","data":{"folder":[47,114],"name":"a","directory":false,"mode":511}}"#,
+        r#"{"op":"DeletePermanent","data":{"path":[47,114],"recheck":true,"follow":true}}"#,
+    ] {
+        assert!(serde_json::from_str::<Operation>(raw).is_err(), "{raw}");
+    }
+    // An encoded frame past the frame bound is refused on both ends.
+    let big = request(Operation::BranchWriteStart {
+        write: made_remote::git_branch::BranchWrite::Switch {
+            name: "n".repeat(MAX_WIRE_TEXT_BYTES),
+        },
+    });
+    let bytes = encode(&big).unwrap();
+    let mut decoder = FrameDecoder::new();
+    let (used, decoded) = decoder.push(&bytes).unwrap();
+    assert_eq!(used, bytes.len());
+    assert_eq!(decoded, Some(big));
+    let mut hostile = FrameDecoder::new();
+    assert_eq!(
+        hostile.push(&((MAX_FRAME_BYTES + 1) as u32).to_be_bytes()),
+        Err(ProtocolError::Limit)
+    );
+    // A stale frame (generation 0, request id 0) is rejected at decode.
+    let mut stale = request(Operation::BranchRead);
+    stale.identity.generation = 0;
+    assert_eq!(stale.validate(), Err(ProtocolError::Identity));
+    let mut stale = request(Operation::BranchRead);
+    stale.request_id = 0;
+    assert_eq!(stale.validate(), Err(ProtocolError::Identity));
+    // The wire frames of the new operations decode into the same value.
+    for operation in [
+        Operation::DocumentOpen {
+            path: path("/root/a"),
+        },
+        Operation::SaveChunk {
+            save_id: 1,
+            offset: 0,
+            data: chunk(b"abc"),
+        },
+        Operation::DeletePermanent {
+            path: path("/root/a"),
+            recheck: false,
+        },
+        Operation::BranchWriteStatus { write_id: 3 },
+    ] {
+        let original = request(operation);
+        let bytes = encode(&original).unwrap();
+        let mut decoder = FrameDecoder::new();
+        assert_eq!(decoder.push(&bytes).unwrap().1, Some(original));
+    }
+}
+
+#[test]
+fn a_kept_root_is_declared_and_released_by_acknowledged_requests() {
+    let owner = OwningRoot {
+        generation: 3,
+        path: path("/old"),
+    };
+    let retain = request(Operation::RetainRoot {
+        owner: owner.clone(),
+    });
+    retain.validate_request(&path("/root"), None).unwrap();
+    response(&retain, Operation::Ack)
+        .validate_reply(&retain)
+        .unwrap();
+    assert_eq!(
+        response(
+            &retain,
+            Operation::Closed {
+                confirmed: true,
+                write_continues: false
+            }
+        )
+        .validate_reply(&retain),
+        Err(ProtocolError::UnexpectedResponse)
+    );
+    assert_eq!(
+        request(Operation::RetainRoot {
+            owner: OwningRoot {
+                generation: 0,
+                path: path("/old")
+            }
+        })
+        .validate(),
+        Err(ProtocolError::Identity)
+    );
+    let release = request(Operation::ReleaseRoot);
+    release.validate_request(&path("/root"), None).unwrap();
+    response(&release, Operation::Ack)
+        .validate_reply(&release)
+        .unwrap();
+    for operation in [Operation::RetainRoot { owner }, Operation::ReleaseRoot] {
+        let original = request(operation);
+        let bytes = encode(&original).unwrap();
+        assert_eq!(FrameDecoder::new().push(&bytes).unwrap().1, Some(original));
+    }
+}

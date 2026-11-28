@@ -35,7 +35,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::error::Error;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::hash::Hasher;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -71,6 +71,24 @@ impl FileVersion {
             modified,
             hash: hash_bytes(bytes),
         }
+    }
+
+    /// A version rebuilt from its recorded parts, as a remote client hands back
+    /// the version the server stamped on a document it read.
+    #[must_use]
+    pub const fn from_parts(size: u64, modified: Option<SystemTime>, hash: u64) -> Self {
+        Self {
+            size,
+            modified,
+            hash,
+        }
+    }
+
+    /// Hash of the content, an opaque token meaningful only to the process
+    /// that computed it.
+    #[must_use]
+    pub const fn content_hash(&self) -> u64 {
+        self.hash
     }
 
     /// Content size in bytes.
@@ -355,7 +373,7 @@ fn finish_missing(
 /// rename needs only the folder's permission, so the file's own would be
 /// bypassed.
 fn ensure_writable(target: &Path) -> Result<(), SaveError> {
-    match OpenOptions::new().write(true).open(target) {
+    match made_platform::open_writable_regular_nonblocking(target) {
         Ok(_) => Ok(()),
         Err(error)
             if matches!(
@@ -472,7 +490,7 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 /// reading all of it.
 fn read_bounded(path: &Path, expected: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(expected as usize);
-    File::open(path)?
+    made_platform::open_regular_nonblocking(path)?
         .take(expected + 1)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -542,6 +560,47 @@ impl FileSaver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `work` on a thread and fails the test, instead of hanging it, when
+    /// it blocks.
+    #[cfg(unix)]
+    fn finishes<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(work());
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("blocked on a pipe")
+    }
+
+    #[cfg(unix)]
+    fn pipe_at(path: &Path) {
+        assert!(std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_swapped_in_for_the_target_never_blocks_the_writability_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("swapped.fifo");
+        pipe_at(&path);
+        let result = finishes(move || ensure_writable(&path));
+        assert!(result.is_err(), "a pipe is not a file a save may replace");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_swapped_in_for_the_file_never_blocks_the_bounded_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("swapped.fifo");
+        pipe_at(&path);
+        assert!(finishes(move || read_bounded(&path, 10)).is_err());
+    }
 
     #[cfg(unix)]
     #[test]

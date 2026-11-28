@@ -81,7 +81,17 @@ pub enum Notice {
     Deleted,
     /// A save failed, with the reason.
     SaveFailed(String),
+    /// The server's helper predates editing: the text reads but cannot be
+    /// saved.
+    NeedsUpdatedHelper,
+    /// The server no longer keeps the folder this document came from, so it
+    /// cannot be saved there; the edits are kept.
+    KeptRootUnavailable,
 }
+
+/// Why a document whose folder the server no longer keeps cannot be saved.
+pub const REASON_KEPT_ROOT_UNAVAILABLE: &str =
+    "This file's folder is no longer available to save to. Your edits are kept.";
 
 /// What a [`Notice`] can be answered with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

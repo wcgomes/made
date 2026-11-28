@@ -26,6 +26,7 @@ pub mod media_view;
 pub mod metrics;
 pub mod open_workspace;
 pub mod preferences;
+pub mod remote_file_view;
 pub mod remote_session;
 pub mod remote_workspace;
 pub mod render;

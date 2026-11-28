@@ -321,10 +321,15 @@ fn attached_reader_survives_idle_reads_and_close_confirms_over_a_real_socket() {
     let closed = read_until(&mut stream, deadline, |operation| {
         matches!(operation, Operation::Closed { .. })
     });
-    let Operation::Closed { confirmed } = closed.operation else {
+    let Operation::Closed {
+        confirmed,
+        write_continues,
+    } = closed.operation
+    else {
         panic!("expected Closed")
     };
     assert!(confirmed, "close was not confirmed");
+    assert!(!write_continues, "no branch write was running");
     drop(stream);
     assert!(runner.join().expect("run thread").is_ok());
     // The runtime directory is removed by the supervisor after Close.
@@ -387,9 +392,24 @@ mod live {
             plant: impl FnOnce(&Path),
             extra: &[(&str, &str)],
         ) -> (Self, TcpStream) {
+            Self::start_custom(args, claude_spool, plant, extra, |_| {}, None)
+        }
+
+        /// Like [`Self::start_with_env`], with `prepare` run on the workspace
+        /// before the supervisor starts and `git` replacing the runner the
+        /// supervisor uses for every read and branch write.
+        pub fn start_custom(
+            args: &[&str],
+            claude_spool: bool,
+            plant: impl FnOnce(&Path),
+            extra: &[(&str, &str)],
+            prepare: impl FnOnce(&Path),
+            git: Option<made_remote::git::GitRunner>,
+        ) -> (Self, TcpStream) {
             let temp = tempfile::tempdir().unwrap();
             let workspace = std::fs::canonicalize(temp.path()).unwrap().join("work");
             std::fs::create_dir_all(&workspace).unwrap();
+            prepare(&workspace);
             let runtime = temp.path().join("remote/runtime/sha256-0123456789abcdef");
             made_platform::ensure_private_directory(&runtime).unwrap();
             plant(runtime.parent().unwrap());
@@ -439,6 +459,10 @@ mod live {
                 None,
             )
             .expect("supervisor create");
+            let supervisor = match git {
+                Some(git) => supervisor.with_git_runner(git),
+                None => supervisor,
+            };
             let runner = thread::spawn(move || supervisor.run());
             let limit = deadline();
             let endpoint: Endpoint = loop {
@@ -477,6 +501,16 @@ mod live {
             stream
         }
 
+        pub fn identity(&self) -> Identity {
+            self.identity.clone()
+        }
+
+        /// Send a request and return the frames that answer it.
+        pub fn ask(&self, stream: &mut TcpStream, id: u64, operation: Operation) -> Vec<Operation> {
+            self.request(stream, id, operation);
+            reply_to(stream, id)
+        }
+
         /// Reattach as a new transport epoch, like the client does after a drop.
         pub fn reattach(&mut self, epoch: u64, rows: u16, cols: u16) -> TcpStream {
             self.identity.epoch = epoch;
@@ -509,18 +543,59 @@ mod live {
             .expect("send input");
         }
 
-        pub fn close(mut self, mut stream: TcpStream) {
+        pub fn close(self, stream: TcpStream) {
+            self.close_reporting(stream);
+        }
+
+        /// Close the tab and return what the supervisor answered.
+        pub fn close_reporting(mut self, mut stream: TcpStream) -> Operation {
             write_envelope(
                 &mut stream,
                 &WireEnvelope::new(self.identity.clone(), 9_999, Operation::Close),
             )
             .expect("send close");
-            frames_until(&mut stream, |operation| {
-                matches!(operation, Operation::Closed { .. }).then_some(())
+            let closed = frames_until(&mut stream, |operation| {
+                matches!(operation, Operation::Closed { .. }).then(|| operation.clone())
             });
             drop(stream);
             if let Some(runner) = self.runner.take() {
                 let _ = runner.join();
+            }
+            closed
+        }
+    }
+
+    /// Every frame answering request `id`, up to and including the final one.
+    /// Terminal output and other pushes in between are skipped.
+    pub fn reply_to(stream: &mut TcpStream, id: u64) -> Vec<Operation> {
+        let limit = Instant::now() + Duration::from_secs(30);
+        let mut frames = Vec::new();
+        loop {
+            assert!(
+                Instant::now() < limit,
+                "deadline waiting for the reply to request {id}"
+            );
+            match read_envelope(stream) {
+                Ok(frame) if frame.request_id == id => {
+                    let last = match &frame.operation {
+                        Operation::DocumentResult { done, .. }
+                        | Operation::MediaResult { done, .. }
+                        | Operation::DiffResult { done, .. }
+                        | Operation::BranchListResult { done, .. } => *done,
+                        _ => true,
+                    };
+                    frames.push(frame.operation);
+                    if last {
+                        return frames;
+                    }
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => panic!("attachment socket failed: {error}"),
             }
         }
     }
@@ -1067,4 +1142,1112 @@ fn browser_reaches_the_attached_client_and_is_dropped_while_detached() {
     }
     assert!(resnapshot_done, "the reattach resnapshot completed");
     session.close(stream);
+}
+
+// ── Editing, media, file operations, diff and branches over the real supervisor (F3) ──
+
+#[cfg(unix)]
+mod editing {
+    use super::*;
+    use made_remote::{
+        git::{GitLimits, GitRunner},
+        git_branch::{BranchListRead, BranchOutcome, BranchWrite},
+        git_diff::DiffSide,
+    };
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    fn git(directory: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args([
+                "-c",
+                "user.name=Made Test",
+                "-c",
+                "user.email=made@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn head(directory: &Path) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args(["symbolic-ref", "--short", "HEAD"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// A repository as the workspace itself, with hooks that would write
+    /// `marker` if git ever ran them, installed after the setup commits.
+    fn repository_with_hooks(workspace: &Path, marker: &Path) {
+        git(workspace, &["init", "-q", "-b", "main"]);
+        fs::write(workspace.join("a.txt"), "one\n").unwrap();
+        fs::write(workspace.join("b.txt"), "two\n").unwrap();
+        git(workspace, &["add", "-A"]);
+        git(workspace, &["commit", "-q", "-m", "first"]);
+        git(workspace, &["branch", "merged"]);
+        git(workspace, &["switch", "-q", "-c", "unmerged"]);
+        fs::write(workspace.join("b.txt"), "unmerged work\n").unwrap();
+        git(workspace, &["commit", "-q", "-am", "unmerged"]);
+        git(workspace, &["switch", "-q", "main"]);
+        let hooks = workspace.join(".git/hooks");
+        let outside_hooks = workspace.join(".git/elsewhere");
+        fs::create_dir_all(&outside_hooks).unwrap();
+        for directory in [&hooks, &outside_hooks] {
+            for hook in [
+                "post-checkout",
+                "reference-transaction",
+                "post-index-change",
+                "pre-commit",
+            ] {
+                let path = directory.join(hook);
+                fs::write(&path, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        // Hooks git 2.54 and later read from configuration, which a hooks
+        // directory or path override does not disable.
+        let command = format!("touch '{}'", marker.display());
+        git(workspace, &["config", "hook.mark.command", &command]);
+        for event in [
+            "reference-transaction",
+            "post-checkout",
+            "post-index-change",
+        ] {
+            git(workspace, &["config", "--add", "hook.mark.event", event]);
+        }
+        // A hooks path override that git would honor.
+        git(
+            workspace,
+            &["config", "core.hooksPath", outside_hooks.to_str().unwrap()],
+        );
+    }
+
+    fn marker_for(workspace: &Path) -> PathBuf {
+        workspace.parent().unwrap().join("hook-marker")
+    }
+
+    fn path_in(session: &live::Session, relative: &str) -> RemotePath {
+        let path = if relative.is_empty() {
+            session.workspace.clone()
+        } else {
+            session.workspace.join(relative)
+        };
+        RemotePath::new(path.as_os_str().as_encoded_bytes().to_vec()).unwrap()
+    }
+
+    fn started(frames: &[Operation]) -> (u64, bool) {
+        match frames {
+            [Operation::BranchWriteStarted { write_id, fresh }] => (*write_id, *fresh),
+            other => panic!("expected an acknowledgement: {other:?}"),
+        }
+    }
+
+    fn status(
+        session: &live::Session,
+        stream: &mut std::net::TcpStream,
+        id: u64,
+        write: u64,
+    ) -> WriteState {
+        match session
+            .ask(stream, id, Operation::BranchWriteStatus { write_id: write })
+            .as_slice()
+        {
+            [Operation::BranchWriteState { write_id, state }] => {
+                assert_eq!(*write_id, write);
+                state.clone()
+            }
+            other => panic!("expected a status: {other:?}"),
+        }
+    }
+
+    fn wait_finished(
+        session: &live::Session,
+        stream: &mut std::net::TcpStream,
+        first_id: u64,
+        write: u64,
+        within: Duration,
+    ) -> BranchOutcome {
+        let limit = Instant::now() + within;
+        let mut id = first_id;
+        loop {
+            match status(session, stream, id, write) {
+                WriteState::Finished { outcome } => return outcome,
+                WriteState::Running => {}
+                WriteState::Unknown => panic!("a running write became unknown"),
+            }
+            assert!(Instant::now() < limit, "the write never finished");
+            id += 1;
+            thread::sleep(WRITE_POLL_INTERVAL / 4);
+        }
+    }
+
+    #[test]
+    fn the_new_operations_are_tab_and_generation_scoped_and_capabilities_advertise_them() {
+        let (session, mut stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| fs::write(workspace.join("a.txt"), "x").unwrap(),
+            None,
+        );
+        let caps = session.ask(&mut stream, 2, Operation::Capabilities);
+        let [Operation::CapabilitiesResult { capabilities }] = caps.as_slice() else {
+            panic!("capabilities")
+        };
+        assert!(capabilities.editing && capabilities.media && capabilities.file_ops);
+        assert!(capabilities.git_diff && capabilities.git_branches);
+        // Served for the current generation.
+        let ok = session.ask(
+            &mut stream,
+            3,
+            Operation::DocumentOpen {
+                path: path_in(&session, "a.txt"),
+            },
+        );
+        assert!(matches!(
+            ok.as_slice(),
+            [Operation::DocumentResult {
+                kind: PreviewKind::Text,
+                ..
+            }]
+        ));
+        // Another generation, tab or epoch is refused before any filesystem
+        // access, for every operation that reads or writes.
+        let mut stale = session.identity();
+        stale.generation += 5;
+        let mut foreign_tab = session.identity();
+        foreign_tab.tab = TabCapability::random().unwrap();
+        let mut foreign_epoch = session.identity();
+        foreign_epoch.epoch += 1;
+        for (index, (identity, operation)) in [
+            (
+                &stale,
+                Operation::DocumentOpen {
+                    path: path_in(&session, "a.txt"),
+                },
+            ),
+            (
+                &stale,
+                Operation::FileCreate {
+                    folder: path_in(&session, ""),
+                    name: "created".into(),
+                    directory: false,
+                },
+            ),
+            (
+                &stale,
+                Operation::DeletePermanent {
+                    path: path_in(&session, "a.txt"),
+                    recheck: false,
+                },
+            ),
+            (
+                &foreign_tab,
+                Operation::MediaRead {
+                    path: path_in(&session, "a.png"),
+                },
+            ),
+            (&foreign_epoch, Operation::BranchRead),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = 20 + index as u64;
+            made_remote::supervisor::write_envelope(
+                &mut stream,
+                &WireEnvelope::new(identity.clone(), id, operation),
+            )
+            .unwrap();
+            let reply = live::reply_to(&mut stream, id);
+            assert_eq!(
+                reply,
+                vec![Operation::Error {
+                    code: ErrorCode::Stale
+                }],
+                "request {index}"
+            );
+        }
+        assert!(session.workspace.join("a.txt").exists());
+        assert!(!session.workspace.join("created").exists());
+        session.close(stream);
+    }
+
+    #[test]
+    fn saves_and_file_operations_come_only_from_client_requests_and_are_never_replayed_after_reattach(
+    ) {
+        let (mut session, mut stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| fs::write(workspace.join("doc.txt"), "original\r\n").unwrap(),
+            None,
+        );
+        let path = path_in(&session, "doc.txt");
+        let Some(Operation::DocumentResult {
+            version: Some(version),
+            ..
+        }) = session
+            .ask(
+                &mut stream,
+                2,
+                Operation::DocumentOpen { path: path.clone() },
+            )
+            .into_iter()
+            .next()
+        else {
+            panic!("the document opens with a version")
+        };
+        // Opening and idling write nothing.
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            fs::read(session.workspace.join("doc.txt")).unwrap(),
+            b"original\r\n"
+        );
+
+        // A chunked save over the socket is byte exact, CRLF kept.
+        let edited: Vec<u8> = b"edited line\r\n".repeat(12_000);
+        assert!(edited.len() > 2 * MAX_CHUNK_BYTES);
+        let begin = |id, total: u64| Operation::SaveBegin {
+            save_id: id,
+            path: path.clone(),
+            expected: version,
+            overwrite: false,
+            owner: None,
+            total,
+        };
+        assert_eq!(
+            session.ask(&mut stream, 3, begin(1, edited.len() as u64)),
+            vec![Operation::Ack]
+        );
+        for (index, piece) in edited.chunks(MAX_CHUNK_BYTES).enumerate() {
+            let reply = session.ask(
+                &mut stream,
+                10 + index as u64,
+                Operation::SaveChunk {
+                    save_id: 1,
+                    offset: (index * MAX_CHUNK_BYTES) as u64,
+                    data: Chunk::new(piece.to_vec()).unwrap(),
+                },
+            );
+            assert_eq!(reply, vec![Operation::Ack]);
+        }
+        let reply = session.ask(&mut stream, 50, Operation::SaveCommit { save_id: 1 });
+        let [Operation::SaveResult {
+            outcome: SaveWire::Saved { version: saved, .. },
+            ..
+        }] = reply.as_slice()
+        else {
+            panic!("the save completes: {reply:?}")
+        };
+        let saved = *saved;
+        assert_eq!(fs::read(session.workspace.join("doc.txt")).unwrap(), edited);
+
+        // A save the dropped connection began is never completed by the next
+        // one, and nothing reaches the file without a fresh client request.
+        assert_eq!(
+            session.ask(&mut stream, 60, {
+                Operation::SaveBegin {
+                    save_id: 2,
+                    path: path.clone(),
+                    expected: saved,
+                    overwrite: true,
+                    owner: None,
+                    total: 5,
+                }
+            }),
+            vec![Operation::Ack]
+        );
+        assert_eq!(
+            session.ask(
+                &mut stream,
+                61,
+                Operation::SaveChunk {
+                    save_id: 2,
+                    offset: 0,
+                    data: Chunk::new(b"ghost".to_vec()).unwrap(),
+                },
+            ),
+            vec![Operation::Ack]
+        );
+        drop(stream);
+        thread::sleep(Duration::from_millis(300));
+        let mut stream = session.reattach(2, 24, 80);
+        live::frames_until(&mut stream, |op| {
+            matches!(op, Operation::Attached).then_some(())
+        });
+        // The replay attempt: only the commit, as a replayed client would send.
+        assert_eq!(
+            session.ask(&mut stream, 62, Operation::SaveCommit { save_id: 2 }),
+            vec![Operation::Error {
+                code: ErrorCode::InvalidRequest
+            }]
+        );
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            fs::read(session.workspace.join("doc.txt")).unwrap(),
+            edited,
+            "nothing was written after the reattach"
+        );
+        // A fresh save then succeeds, or reports a conflict.
+        assert_eq!(
+            session.ask(&mut stream, 63, begin(3, 3)),
+            vec![Operation::Ack]
+        );
+        // `version` is the stale basis: the file was saved since.
+        assert_eq!(
+            session.ask(
+                &mut stream,
+                64,
+                Operation::SaveChunk {
+                    save_id: 3,
+                    offset: 0,
+                    data: Chunk::new(b"new".to_vec()).unwrap(),
+                },
+            ),
+            vec![Operation::Ack]
+        );
+        let reply = session.ask(&mut stream, 65, Operation::SaveCommit { save_id: 3 });
+        assert!(
+            matches!(
+                reply.as_slice(),
+                [Operation::SaveResult {
+                    outcome: SaveWire::Conflict { .. },
+                    ..
+                }]
+            ),
+            "{reply:?}"
+        );
+        assert_eq!(fs::read(session.workspace.join("doc.txt")).unwrap(), edited);
+        // File operations run on request.
+        let reply = session.ask(
+            &mut stream,
+            70,
+            Operation::FileCreate {
+                folder: path_in(&session, ""),
+                name: "made.txt".into(),
+                directory: false,
+            },
+        );
+        assert!(matches!(
+            reply.as_slice(),
+            [Operation::FileOpResult {
+                reply: FileOpReply::Done {
+                    done: FileOpWire::Created { .. }
+                }
+            }]
+        ));
+        assert!(session.workspace.join("made.txt").is_file());
+        session.close(stream);
+    }
+
+    #[test]
+    fn large_media_reads_stream_in_order_under_backpressure_and_over_cap_files_send_no_bytes() {
+        let (session, mut stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| {
+                let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+                png.resize(MAX_MEDIA_BYTES as usize, 9);
+                fs::write(workspace.join("big.png"), png).unwrap();
+                let huge = fs::File::create(workspace.join("huge.png")).unwrap();
+                huge.set_len(20 * 1024 * 1024).unwrap();
+            },
+            None,
+        );
+        let frames = session.ask(
+            &mut stream,
+            2,
+            Operation::MediaRead {
+                path: path_in(&session, "big.png"),
+            },
+        );
+        assert_eq!(
+            frames.len() as u64,
+            MAX_MEDIA_BYTES.div_ceil(MAX_CHUNK_BYTES as u64),
+            "every frame of a 16 MiB read arrives"
+        );
+        let mut next = 0u64;
+        for frame in &frames {
+            let Operation::MediaResult {
+                state: MediaState::Loaded,
+                size,
+                offset,
+                data,
+                ..
+            } = frame
+            else {
+                panic!("MediaResult")
+            };
+            assert_eq!((*size, *offset), (MAX_MEDIA_BYTES, next));
+            next += data.as_bytes().len() as u64;
+        }
+        assert_eq!(next, MAX_MEDIA_BYTES);
+        let frames = session.ask(
+            &mut stream,
+            3,
+            Operation::MediaRead {
+                path: path_in(&session, "huge.png"),
+            },
+        );
+        assert!(matches!(
+            frames.as_slice(),
+            [Operation::MediaResult {
+                state: MediaState::TooLarge,
+                size,
+                data,
+                ..
+            }] if *size == 20 * 1024 * 1024 && data.as_bytes().is_empty()
+        ));
+        session.close(stream);
+    }
+
+    #[test]
+    fn diff_branch_and_recoverability_run_hardened_on_the_server_and_no_hook_marker_is_written() {
+        let marker_slot = std::sync::Arc::new(std::sync::Mutex::new(PathBuf::new()));
+        let slot = std::sync::Arc::clone(&marker_slot);
+        let (session, mut stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            move |workspace| {
+                let marker = marker_for(workspace);
+                *slot.lock().unwrap() = marker.clone();
+                repository_with_hooks(workspace, &marker);
+                fs::write(workspace.join("a.txt"), "one\nchanged\n").unwrap();
+            },
+            Some(GitRunner::with_limits("git", GitLimits::BOUNDED)),
+        );
+        let marker = marker_slot.lock().unwrap().clone();
+        assert!(!marker.exists());
+        let workspace = session.workspace.clone();
+
+        // The diff, the branch list and the recoverability determination.
+        let diff = session.ask(
+            &mut stream,
+            2,
+            Operation::DiffRead {
+                side: DiffSide::WorkingTree,
+                path: path_in(&session, "a.txt"),
+                original: None,
+            },
+        );
+        let mut text = Vec::new();
+        for frame in &diff {
+            let Operation::DiffResult { state, data, .. } = frame else {
+                panic!("DiffResult")
+            };
+            assert_eq!(*state, DiffState::Text);
+            text.extend_from_slice(data.as_bytes());
+        }
+        assert!(String::from_utf8(text).unwrap().contains("+changed"));
+        let list = session.ask(&mut stream, 3, Operation::BranchRead);
+        let mut bytes = Vec::new();
+        for frame in &list {
+            if let Operation::BranchListResult { data, .. } = frame {
+                bytes.extend_from_slice(data.as_bytes());
+            }
+        }
+        let BranchListRead::Ready(branches) =
+            decode_structured::<BranchListRead>(&bytes, MAX_BRANCH_WIRE_BYTES).unwrap()
+        else {
+            panic!("branches")
+        };
+        assert_eq!(branches.current.as_deref(), Some("main"));
+        let check = session.ask(
+            &mut stream,
+            4,
+            Operation::DeleteCheck {
+                path: path_in(&session, "b.txt"),
+            },
+        );
+        assert_eq!(
+            check,
+            vec![Operation::DeleteChecked {
+                path: path_in(&session, "b.txt"),
+                recoverable: true
+            }]
+        );
+        let check = session.ask(
+            &mut stream,
+            5,
+            Operation::DeleteCheck {
+                path: path_in(&session, "a.txt"),
+            },
+        );
+        assert!(matches!(
+            check.as_slice(),
+            [Operation::DeleteChecked {
+                recoverable: false,
+                ..
+            }]
+        ));
+        assert!(!marker.exists(), "no read ran a hook");
+
+        // The writes: create, switch, an unmerged delete git refuses, a merged
+        // delete, with no hook running for any of them.
+        let run = |session: &live::Session,
+                   stream: &mut std::net::TcpStream,
+                   id: u64,
+                   write: BranchWrite| {
+            let (write_id, fresh) =
+                started(&session.ask(stream, id, Operation::BranchWriteStart { write }));
+            assert!(fresh);
+            wait_finished(session, stream, id + 1, write_id, Duration::from_secs(30))
+        };
+        assert_eq!(
+            run(
+                &session,
+                &mut stream,
+                10,
+                BranchWrite::Create {
+                    name: "made".into()
+                }
+            ),
+            BranchOutcome::Done
+        );
+        assert_eq!(head(&workspace), "made");
+        assert_eq!(
+            run(
+                &session,
+                &mut stream,
+                100,
+                BranchWrite::Switch {
+                    name: "main".into()
+                }
+            ),
+            BranchOutcome::Done
+        );
+        assert!(matches!(
+            run(
+                &session,
+                &mut stream,
+                200,
+                BranchWrite::Delete {
+                    name: "unmerged".into()
+                }
+            ),
+            BranchOutcome::Refused { .. }
+        ));
+        assert_eq!(
+            run(
+                &session,
+                &mut stream,
+                300,
+                BranchWrite::Delete {
+                    name: "merged".into()
+                }
+            ),
+            BranchOutcome::Done
+        );
+        assert!(
+            !marker.exists(),
+            "directory and path-overridden hooks never ran"
+        );
+        // A hostile name is data, refused or answered by git; nothing runs.
+        let outcome = run(
+            &session,
+            &mut stream,
+            400,
+            BranchWrite::Switch {
+                name: "--orphan=evil; touch pwned".into(),
+            },
+        );
+        assert!(
+            matches!(outcome, BranchOutcome::Invalid { .. }),
+            "{outcome:?}"
+        );
+        assert!(!workspace.join("pwned").exists());
+        session.close(stream);
+    }
+
+    /// `git` wrapper that sleeps before a switch, to model a slow checkout.
+    fn slow_switch_git(base: &Path, seconds: u32) -> GitRunner {
+        let script = base.join("slow-switch-git.sh");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\ncase \"$*\" in *' switch '*) sleep {seconds} ;; esac\nexec git \"$@\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        GitRunner::with_limits(script, GitLimits::BOUNDED)
+    }
+
+    #[test]
+    fn a_slow_branch_write_is_never_killed_outlasts_the_git_deadline_and_completes_to_the_client() {
+        let base = tempfile::tempdir().unwrap();
+        let runner = slow_switch_git(base.path(), 11);
+        let (session, mut stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| {
+                repository_with_hooks(workspace, &marker_for(workspace));
+            },
+            Some(runner),
+        );
+        let workspace = session.workspace.clone();
+        let began = Instant::now();
+        let (write_id, fresh) = started(&session.ask(
+            &mut stream,
+            2,
+            Operation::BranchWriteStart {
+                write: BranchWrite::Switch {
+                    name: "unmerged".into(),
+                },
+            },
+        ));
+        assert!(fresh);
+        assert!(
+            began.elapsed() < RPC_BOUND,
+            "the start request is acknowledged within the RPC bound"
+        );
+        // A second write while one runs starts nothing.
+        let (running, fresh) = started(&session.ask(
+            &mut stream,
+            3,
+            Operation::BranchWriteStart {
+                write: BranchWrite::Create {
+                    name: "second".into(),
+                },
+            },
+        ));
+        assert_eq!((running, fresh), (write_id, false));
+        // Past the companion's 9 s git deadline and the 10 s RPC bound the
+        // write is still running: neither killed nor failed nor unknown.
+        thread::sleep(Duration::from_millis(10_300).saturating_sub(began.elapsed()));
+        assert_eq!(
+            status(&session, &mut stream, 4, write_id),
+            WriteState::Running
+        );
+        assert_eq!(
+            head(&workspace),
+            "main",
+            "git has not finished the checkout"
+        );
+        // Its completion is delivered to the attached client afterwards.
+        let outcome = wait_finished(&session, &mut stream, 5, write_id, Duration::from_secs(20));
+        assert_eq!(outcome, BranchOutcome::Done);
+        assert!(began.elapsed() > RPC_BOUND);
+        assert_eq!(head(&workspace), "unmerged");
+        // An id the server never issued is unknown, never running.
+        assert_eq!(
+            status(&session, &mut stream, 900, write_id + 40),
+            WriteState::Unknown
+        );
+        assert!(!marker_for(&workspace).exists());
+        session.close(stream);
+    }
+
+    /// `git` wrapper that sleeps before the commands matching `pattern`.
+    fn slow_git(base: &Path, pattern: &str, seconds: u32) -> GitRunner {
+        let script = base.join("slow-read-git.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in {pattern}) sleep {seconds} ;; esac\nexec git \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        GitRunner::with_limits(script, GitLimits::BOUNDED)
+    }
+
+    #[test]
+    fn slow_diff_branch_and_delete_reads_never_stall_the_supervisor_loop() {
+        type Make = fn(&live::Session) -> Operation;
+        let cases: [(&str, Make); 3] = [
+            ("*' diff '*", |session| Operation::DiffRead {
+                side: DiffSide::WorkingTree,
+                path: path_in(session, "a.txt"),
+                original: None,
+            }),
+            ("*for-each-ref*", |_| Operation::BranchRead),
+            ("*ls-files*", |session| Operation::DeleteCheck {
+                path: path_in(session, "b.txt"),
+            }),
+        ];
+        for (pattern, operation) in cases {
+            let base = tempfile::tempdir().unwrap();
+            let runner = slow_git(base.path(), pattern, 3);
+            let (session, mut stream) = live::Session::start_custom(
+                &["--noprofile", "--norc"],
+                false,
+                |_| {},
+                &[],
+                |workspace| {
+                    repository_with_hooks(workspace, &marker_for(workspace));
+                    fs::write(workspace.join("a.txt"), "one\nchanged\n").unwrap();
+                },
+                Some(runner),
+            );
+            let began = Instant::now();
+            let slow = operation(&session);
+            session.request(&mut stream, 2, slow);
+            // While git runs for seconds the supervisor still answers.
+            let reply = session.ask(&mut stream, 3, Operation::Heartbeat);
+            assert_eq!(reply, vec![Operation::Ack], "{pattern}");
+            assert!(
+                began.elapsed() < Duration::from_millis(2_000),
+                "{pattern}: the heartbeat waited {:?} behind a git read",
+                began.elapsed()
+            );
+            // The slow read's own answer still arrives.
+            let frames = live::reply_to(&mut stream, 2);
+            assert!(
+                !matches!(frames.as_slice(), [Operation::Error { .. }]),
+                "{pattern}: {frames:?}"
+            );
+            assert!(began.elapsed() >= Duration::from_secs(3), "{pattern}");
+            session.close(stream);
+        }
+    }
+
+    fn diff_of(session: &live::Session, name: &str) -> Operation {
+        Operation::DiffRead {
+            side: DiffSide::WorkingTree,
+            path: path_in(session, name),
+            original: None,
+        }
+    }
+
+    #[test]
+    fn repeated_diff_reads_of_one_file_do_not_crowd_out_a_delete_check() {
+        let base = tempfile::tempdir().unwrap();
+        let runner = slow_git(base.path(), "*' diff '*", 2);
+        let (session, mut stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| {
+                repository_with_hooks(workspace, &marker_for(workspace));
+                fs::write(workspace.join("a.txt"), "one\nchanged\n").unwrap();
+            },
+            Some(runner),
+        );
+        // One diff runs for seconds while the same file is re-read twenty times
+        // (every status change asks again).
+        for id in 2..=22 {
+            let read = diff_of(&session, "a.txt");
+            session.request(&mut stream, id, read);
+        }
+        session.request(
+            &mut stream,
+            30,
+            Operation::DeleteCheck {
+                path: path_in(&session, "b.txt"),
+            },
+        );
+        // Collect every answer until the delete check's arrives.
+        let limit = Instant::now() + Duration::from_secs(30);
+        let mut answers: std::collections::HashMap<u64, Vec<Operation>> = Default::default();
+        while !answers.contains_key(&30) {
+            assert!(Instant::now() < limit, "no answer to the delete check");
+            match made_remote::supervisor::read_envelope(&mut stream) {
+                Ok(frame) => answers
+                    .entry(frame.request_id)
+                    .or_default()
+                    .push(frame.operation),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert!(
+            matches!(answers[&30].as_slice(), [Operation::DeleteChecked { .. }]),
+            "the delete check was refused: {:?}",
+            answers[&30]
+        );
+        // The newest re-read is the one answered with the diff; the ones it
+        // replaced are told they are stale rather than left waiting.
+        assert!(
+            matches!(answers[&22].first(), Some(Operation::DiffResult { .. })),
+            "{:?}",
+            answers.get(&22)
+        );
+        for id in 3..22 {
+            assert_eq!(
+                answers[&id],
+                vec![Operation::Error {
+                    code: ErrorCode::Stale
+                }],
+                "request {id}"
+            );
+        }
+        session.close(stream);
+    }
+
+    #[test]
+    fn a_cancelled_request_still_queued_is_never_run_or_answered() {
+        let base = tempfile::tempdir().unwrap();
+        let runner = slow_git(base.path(), "*ls-files*", 2);
+        let (session, mut stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| repository_with_hooks(workspace, &marker_for(workspace)),
+            Some(runner),
+        );
+        session.request(
+            &mut stream,
+            2,
+            Operation::DeleteCheck {
+                path: path_in(&session, "b.txt"),
+            },
+        );
+        session.request(&mut stream, 5, Operation::BranchRead);
+        let ack = session.ask(&mut stream, 6, Operation::Cancel { request_id: 5 });
+        assert_eq!(ack, vec![Operation::Ack]);
+        let first = live::reply_to(&mut stream, 2);
+        assert!(matches!(
+            first.as_slice(),
+            [Operation::DeleteChecked { .. }]
+        ));
+        // Nothing for the cancelled request ever arrives.
+        let until = Instant::now() + Duration::from_millis(1_500);
+        while Instant::now() < until {
+            match made_remote::supervisor::read_envelope(&mut stream) {
+                Ok(frame) => assert_ne!(frame.request_id, 5, "{:?}", frame.operation),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+        session.close(stream);
+    }
+
+    #[test]
+    fn closing_the_tab_leaves_a_running_branch_write_to_finish_under_the_lease() {
+        let base = tempfile::tempdir().unwrap();
+        // A switch that takes three seconds and records how git ended.
+        let finished = base.path().join("git-finished");
+        let script = base.path().join("recording-git.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep 3 ;; esac\n\
+                 git \"$@\"\nstatus=$?\ncase \"$*\" in *' switch '*) echo $status > '{}' ;; esac\n\
+                 exit $status\n",
+                finished.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let (session, mut stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| repository_with_hooks(workspace, &marker_for(workspace)),
+            Some(GitRunner::with_limits(script, GitLimits::BOUNDED)),
+        );
+        let workspace = session.workspace.clone();
+        let (_, fresh) = started(&session.ask(
+            &mut stream,
+            2,
+            Operation::BranchWriteStart {
+                write: BranchWrite::Switch {
+                    name: "unmerged".into(),
+                },
+            },
+        ));
+        assert!(fresh);
+        // The real Close path, while git is still running. The harness joins
+        // the supervisor, which therefore lives until git is done.
+        let began = Instant::now();
+        let runtime = session.runtime.clone();
+        let closed = session.close_reporting(stream);
+        assert!(
+            matches!(
+                closed,
+                Operation::Closed {
+                    confirmed: true,
+                    write_continues: true
+                }
+            ),
+            "the reply says the write continues under the lease: {closed:?}"
+        );
+        assert!(
+            began.elapsed() >= Duration::from_secs(2),
+            "Close ended the supervisor under a running write"
+        );
+        assert_eq!(
+            fs::read_to_string(&finished).unwrap_or_default().trim(),
+            "0",
+            "git must be left to finish, not killed by Close"
+        );
+        assert!(!runtime.exists(), "the runtime directory is removed after");
+        assert!(!marker_for(&workspace).exists());
+    }
+
+    #[test]
+    fn a_repository_conversion_never_runs_for_a_remote_diff_read() {
+        let marker_slot = std::sync::Arc::new(std::sync::Mutex::new(PathBuf::new()));
+        let slot = std::sync::Arc::clone(&marker_slot);
+        let (session, mut stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            move |workspace| {
+                let marker = marker_for(workspace);
+                *slot.lock().unwrap() = marker.clone();
+                git(workspace, &["init", "-q", "-b", "main"]);
+                fs::write(workspace.join("conv.txt"), "one\n").unwrap();
+                fs::write(
+                    workspace.join(".gitattributes"),
+                    "*.txt diff=evil filter=evil\n",
+                )
+                .unwrap();
+                git(workspace, &["add", "-A"]);
+                git(workspace, &["commit", "-q", "-m", "first"]);
+                let touch = format!("touch '{}'", marker.display());
+                for (key, value) in [
+                    ("diff.evil.textconv", format!("sh -c '{touch}; cat' --")),
+                    ("diff.external", format!("sh -c '{touch}' --")),
+                    ("diff.evil.command", format!("sh -c '{touch}' --")),
+                    ("filter.evil.clean", format!("sh -c '{touch}; cat' --")),
+                    ("filter.evil.smudge", format!("sh -c '{touch}; cat' --")),
+                    ("filter.evil.process", format!("sh -c '{touch}' --")),
+                    ("core.fsmonitor", format!("sh -c '{touch}' --")),
+                    ("core.pager", format!("sh -c '{touch}' --")),
+                ] {
+                    git(workspace, &["config", key, &value]);
+                }
+                fs::write(workspace.join("conv.txt"), "one\nchanged\n").unwrap();
+                fs::write(workspace.join("fresh.txt"), "fresh\n").unwrap();
+            },
+            Some(GitRunner::with_limits("git", GitLimits::BOUNDED)),
+        );
+        let marker = marker_slot.lock().unwrap().clone();
+        for (id, (side, name, needle)) in [
+            (DiffSide::WorkingTree, "conv.txt", "+changed"),
+            (DiffSide::Untracked, "fresh.txt", "+fresh"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frames = session.ask(
+                &mut stream,
+                10 + id as u64,
+                Operation::DiffRead {
+                    side,
+                    path: path_in(&session, name),
+                    original: None,
+                },
+            );
+            let mut text = Vec::new();
+            for frame in &frames {
+                if let Operation::DiffResult { data, .. } = frame {
+                    text.extend_from_slice(data.as_bytes());
+                }
+            }
+            assert!(
+                String::from_utf8_lossy(&text).contains(needle),
+                "{name}: {frames:?}"
+            );
+            assert!(!marker.exists(), "a repository conversion ran for {name}");
+        }
+        session.close(stream);
+    }
+
+    #[test]
+    fn a_branch_write_keeps_running_when_the_client_detaches_and_its_outcome_is_there_at_the_next_attach(
+    ) {
+        let base = tempfile::tempdir().unwrap();
+        let runner = slow_switch_git(base.path(), 3);
+        let (mut session, mut stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| repository_with_hooks(workspace, &marker_for(workspace)),
+            Some(runner),
+        );
+        let workspace = session.workspace.clone();
+        let (write_id, _) = started(&session.ask(
+            &mut stream,
+            2,
+            Operation::BranchWriteStart {
+                write: BranchWrite::Switch {
+                    name: "unmerged".into(),
+                },
+            },
+        ));
+        // The client quits mid-write.
+        drop(stream);
+        assert_eq!(head(&workspace), "main");
+        let limit = Instant::now() + Duration::from_secs(20);
+        while head(&workspace) != "unmerged" {
+            assert!(
+                Instant::now() < limit,
+                "the detached write must finish on its own"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        // The next attach reads the branch from the server and the write's
+        // result, and nothing is retried.
+        let mut stream = session.reattach(2, 24, 80);
+        live::frames_until(&mut stream, |op| {
+            matches!(op, Operation::Attached).then_some(())
+        });
+        assert_eq!(
+            status(&session, &mut stream, 2, write_id),
+            WriteState::Finished {
+                outcome: BranchOutcome::Done
+            }
+        );
+        let list = session.ask(&mut stream, 3, Operation::BranchRead);
+        let mut bytes = Vec::new();
+        for frame in &list {
+            if let Operation::BranchListResult { data, .. } = frame {
+                bytes.extend_from_slice(data.as_bytes());
+            }
+        }
+        let BranchListRead::Ready(branches) =
+            decode_structured::<BranchListRead>(&bytes, MAX_BRANCH_WIRE_BYTES).unwrap()
+        else {
+            panic!("branches")
+        };
+        assert_eq!(branches.current.as_deref(), Some("unmerged"));
+        assert_eq!(head(&workspace), "unmerged");
+        session.close(stream);
+    }
 }

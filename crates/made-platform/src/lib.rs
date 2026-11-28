@@ -3146,6 +3146,7 @@ pub fn in_memory_clipboard() -> InMemoryClipboard {
 mod detach;
 mod file_replace;
 pub mod locale;
+mod open_regular;
 pub mod open_url;
 mod process;
 pub mod shell_integration;
@@ -3159,6 +3160,7 @@ pub use detach::{
 };
 pub use detach::{kill_child_and_group, kill_reaped_child_group, own_process_group};
 pub use file_replace::{create_replacement_file, finish_replacement_file};
+pub use open_regular::{open_regular_nonblocking, open_writable_regular_nonblocking};
 
 /// Path of the operating system's null device: reading it is empty and nothing
 /// can be created below it, so a hooks directory set to it holds no hook.

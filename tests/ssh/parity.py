@@ -7,6 +7,9 @@ It must consume v1 frames on stdin and emit only v1 frames on stdout.
 The claude-parity mode drives the same entry points with a fixture claude
 that fires the real staged native Claude Code hook (see its section below).
 
+The editing-parity mode drives the editing, media, file-operation, diff and
+branch operations of the real companion over the loopback SSH harness.
+
 The grok-parity and grok-first-fail modes drive the real companion entry
 points (--probe, --stdio frontend, --supervisor, --install-grok-plugin) over
 the isolated loopback SSH harness with the task-2.42 Grok fixtures. Grok
@@ -3127,11 +3130,846 @@ def run_claude_scenarios(harness, fixture, workspace, only):
     return 0 if counts.get('pass') and not counts.get('fail') else 2
 
 
+# ── Editing, media, file operations, diff and branches (explorer-editing-and-git-actions F4.5) ──
+#
+# Real loopback SSH plus the real companion frontend and supervisor: the new
+# v1 operations are driven frame by frame against fixture folders and git
+# repositories on this machine. The desktop's UI and unsaved-edit rules are
+# model-level (crates/made-app tests); the older-companion case uses a stub, not
+# a real older binary.
+
+EDIT_BOUNDARY = ('real loopback SSH plus the real companion frontend and supervisor; client '
+                 'model, UI and unsaved-edit rules are model-level (crates/made-app tests); '
+                 'native GUI and the live-SSH matrix are not certified here')
+GIT_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
+STREAMED = ('DocumentResult', 'MediaResult', 'DiffResult', 'BranchListResult')
+
+
+def rpath(path):
+    return list(os.fsencode(str(path)))
+
+
+def b64(data):
+    return base64.b64encode(data).decode()
+
+
+def edit_dir(fx, name):
+    directory = pathlib.Path(os.path.realpath(fx.root)) / 'editing' / name
+    shutil.rmtree(directory, ignore_errors=True)
+    directory.mkdir(parents=True)
+    return directory
+
+
+def run_git(directory, *args, check=True):
+    env = dict(os.environ, GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_SYSTEM='/dev/null')
+    return subprocess.run(
+        ['git', '-C', str(directory), '-c', 'user.name=Fixture', '-c',
+         'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', *args],
+        stdin=subprocess.DEVNULL, capture_output=True, check=check, env=env)
+
+
+def tree_bytes(path):
+    snapshot = {}
+    for entry in sorted(pathlib.Path(path).rglob('*')):
+        if entry.is_symlink() or not entry.is_file():
+            snapshot[str(entry)] = None
+        else:
+            snapshot[str(entry)] = entry.read_bytes()
+    return snapshot
+
+
+class EditTab(GrokTab):
+    """A live shell tab of the companion with request/reply helpers for the
+    editing surface. Frames of other requests are absorbed, not lost."""
+
+    def __init__(self, h, fx, workspace, git=False, extra=None, **kwargs):
+        env = dict(extra or {})
+        if git:
+            env.setdefault('PATH', GIT_PATH)
+        super().__init__(h, fx, workspace, target='Shell', grok=False, opencode=False,
+                         extra=env or None, **kwargs)
+        if self.error is not None:
+            raise SupervisorPreflightError(str(self.error))
+        self.next_save = 0
+
+    def ask(self, op, data=None, timeout=20):
+        request = self.send(op, data)
+        frames = []
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'{op} was not answered in {timeout}s')
+            try:
+                frame = self.receive_frame(min(0.5, max(0.01, remaining)))
+            except TimeoutError:
+                continue
+            operation = frame['operation']
+            if frame.get('request_id') != request:
+                if operation.get('op') != 'Error':
+                    self.absorb(operation)
+                continue
+            frames.append(operation)
+            name = operation['op']
+            if name == 'Error' or name not in STREAMED or (operation.get('data') or {}).get('done'):
+                return frames
+
+    def answer(self, op, data=None, expect=None, timeout=20):
+        frames = self.ask(op, data, timeout)
+        if len(frames) == 1 and frames[0]['op'] == 'Error':
+            if expect == 'Error':
+                return frames[0]['data']['code']
+            raise AssertionError(f'{op} failed: {frames[0]["data"]["code"]}')
+        if expect == 'Error':
+            raise AssertionError(f'{op} should have failed')
+        return frames
+
+    def document(self, path):
+        frames = self.answer('DocumentOpen', {'path': rpath(path)})
+        first = frames[0]['data']
+        body = b''.join(base64.b64decode(f['data']['data']) for f in frames)
+        return first['kind'], first['version'], first['writable'], body
+
+    def save(self, path, data, expected, overwrite=False, owner=None, chunk=48 * 1024):
+        self.next_save += 1
+        save_id = self.next_save
+        self.answer('SaveBegin', {'save_id': save_id, 'path': rpath(path), 'expected': expected,
+                                  'overwrite': overwrite, 'owner': owner, 'total': len(data)})
+        for offset in range(0, len(data), chunk):
+            self.answer('SaveChunk', {'save_id': save_id, 'offset': offset,
+                                      'data': b64(data[offset:offset + chunk])})
+        return self.answer('SaveCommit', {'save_id': save_id})[0]['data']['outcome']
+
+    def stream_bytes(self, frames):
+        return b''.join(base64.b64decode(f['data']['data']) for f in frames)
+
+    def branch_write(self, write, timeout=30):
+        started = self.answer('BranchWriteStart', {'write': write})[0]['data']
+        if not started['fresh']:
+            raise AssertionError('another write was running')
+        return started['write_id'], self.wait_write(started['write_id'], timeout)
+
+    def wait_write(self, write_id, timeout=30):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self.answer('BranchWriteStatus', {'write_id': write_id})[0]['data']['state']
+            if state != 'Running' and state != 'Unknown':
+                return state['Finished']['outcome']
+            if state == 'Unknown':
+                raise AssertionError('a running write became unknown')
+            time.sleep(0.25)
+        raise TimeoutError('branch write never finished')
+
+
+def edit_tab(h, fx, workspace, **kwargs):
+    reason = supervisor_unavailable(h, fx, workspace)
+    if reason is not None:
+        raise SupervisorPreflightError(reason)
+    return EditTab(h, fx, workspace, **kwargs)
+
+
+def editing_capabilities(h, fx, workspace):
+    tab = edit_tab(h, fx, workspace)
+    try:
+        caps = tab.answer('Capabilities')[0]['data']['capabilities']
+        flags = {name: caps.get(name) for name in
+                 ('editing', 'media', 'file_ops', 'git_diff', 'git_branches')}
+        if flags != dict.fromkeys(flags, True):
+            raise AssertionError(f'the companion did not advertise every operation: {flags}')
+        tab.close()
+        return f'the real companion advertises {sorted(flags)}; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def editing_save_crlf(h, fx, workspace):
+    work = edit_dir(fx, 'save')
+    original = b'\xef\xbb\xbfone\r\ntwo\r\n'
+    (work / 'doc.txt').write_bytes(original)
+    tab = edit_tab(h, fx, work)
+    try:
+        kind, version, writable, body = tab.document(work / 'doc.txt')
+        if (kind, writable, body) != ('Text', True, original):
+            raise AssertionError(f'document read: {kind} {writable} {body!r}')
+        time.sleep(0.5)
+        if (work / 'doc.txt').read_bytes() != original:
+            raise AssertionError('the file changed before any save')
+        edited = original + b'three\r\n'
+        outcome = tab.save(work / 'doc.txt', edited, version)
+        if 'Saved' not in outcome:
+            raise AssertionError(f'save outcome {outcome}')
+        if (work / 'doc.txt').read_bytes() != edited:
+            raise AssertionError('the saved bytes are not exact')
+        leftovers = [p.name for p in work.iterdir() if p.name != 'doc.txt']
+        if leftovers:
+            raise AssertionError(f'temporary files left behind: {leftovers}')
+        tab.close()
+        return f'edit-and-save wrote {len(edited)} exact bytes (BOM and CRLF kept); ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def editing_save_conflict(h, fx, workspace):
+    work = edit_dir(fx, 'conflict')
+    (work / 'doc.txt').write_text('mine\n')
+    tab = edit_tab(h, fx, work)
+    try:
+        _, version, _, _ = tab.document(work / 'doc.txt')
+        (work / 'doc.txt').write_text('them\n')  # same size, other content
+        outcome = tab.save(work / 'doc.txt', b'my edit\n', version)
+        if outcome != {'Conflict': {'disk': 'Changed'}}:
+            raise AssertionError(f'expected a conflict, got {outcome}')
+        if (work / 'doc.txt').read_text() != 'them\n':
+            raise AssertionError('a conflicting save overwrote the file')
+        outcome = tab.save(work / 'doc.txt', b'my edit\n', version, overwrite=True)
+        if 'Saved' not in outcome or (work / 'doc.txt').read_text() != 'my edit\n':
+            raise AssertionError('an explicit overwrite did not write')
+        tab.close()
+        return 'a server-side change is a conflict that never overwrites; only an explicit ' \
+               'overwrite writes; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def editing_save_interrupted(h, fx, workspace):
+    work = edit_dir(fx, 'interrupted')
+    (work / 'doc.txt').write_text('start\n')
+    tab = edit_tab(h, fx, work)
+    resumed = None
+    try:
+        _, version, _, _ = tab.document(work / 'doc.txt')
+        tab.answer('SaveBegin', {'save_id': 90, 'path': rpath(work / 'doc.txt'),
+                                 'expected': version, 'overwrite': True, 'owner': None,
+                                 'total': 5})
+        tab.answer('SaveChunk', {'save_id': 90, 'offset': 0, 'data': b64(b'ghost')})
+        tab.kill_transport()
+        time.sleep(0.5)
+        resumed = EditTab(h, fx, work, identity=tab.identity, epoch=tab.identity['epoch'] + 1,
+                          mode='Attach')
+        if resumed.error is not None:
+            raise AssertionError(f'reattach failed: {resumed.error}')
+        code = resumed.answer('SaveCommit', {'save_id': 90}, expect='Error')
+        if code != 'InvalidRequest':
+            raise AssertionError(f'a replayed commit was not refused: {code}')
+        time.sleep(0.5)
+        if (work / 'doc.txt').read_text() != 'start\n':
+            raise AssertionError('nothing may be written after the reattach')
+        outcome = resumed.save(work / 'doc.txt', b'again\n', version)
+        if 'Saved' not in outcome or (work / 'doc.txt').read_text() != 'again\n':
+            raise AssertionError('a fresh save after the reattach did not succeed')
+        resumed.close()
+        return 'a half-sent save died with its connection, its commit was refused after ' \
+               'reattach, nothing was written, a fresh save succeeded; the SSH-09 transport ' \
+               'reason itself is client-side (crates/made-app tests); ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(resumed)
+        close_quietly(tab)
+
+
+def editing_retained_root(h, fx, workspace):
+    old = edit_dir(fx, 'retained-old')
+    new = edit_dir(fx, 'retained-new')
+    third = edit_dir(fx, 'retained-third')
+    (old / 'kept.txt').write_text('kept\n')
+    (new / 'kept.txt').write_text('new root\n')
+    stranger = old.parent / 'stranger.txt'
+    stranger.write_text('stranger\n')
+    tab = edit_tab(h, fx, old)
+    try:
+        _, version, _, _ = tab.document(old / 'kept.txt')
+        owner = {'generation': 1, 'path': rpath(old)}
+        # A root is kept only when the client declares a document open under
+        # it, and only a root the tab holds or has just left can be kept.
+        code = tab.answer('RetainRoot', {'owner': {'generation': 9, 'path': rpath(old)}},
+                          expect='Error')
+        if code != 'Unauthorized':
+            raise AssertionError(f'a root the tab never held was kept: {code}')
+        # Declared while it is still the current root, then left twice (A, B, C).
+        tab.answer('RetainRoot', {'owner': owner})
+        for expected, folder in ((2, new), (3, third)):
+            selected = tab.answer('RootSelect', {'path': rpath(folder)})[0]['data']
+            if selected['generation'] != expected:
+                raise AssertionError(f'unexpected generation {selected}')
+            tab.identity['generation'] = selected['generation']
+        # B was left without being declared: it is not kept.
+        outcome = tab.save(new / 'kept.txt', b'late\n', version,
+                           owner={'generation': 2, 'path': rpath(new)})
+        if outcome != {'Failed': {'reason': 'Unauthorized'}} \
+                or (new / 'kept.txt').read_text() != 'new root\n':
+            raise AssertionError(f'an undeclared root accepted a save: {outcome}')
+        outcome = tab.save(old / 'kept.txt', b'edited\n', version, owner=owner)
+        if 'Saved' not in outcome or (old / 'kept.txt').read_text() != 'edited\n':
+            raise AssertionError(f'the owning root rejected its document: {outcome}')
+        if (new / 'kept.txt').read_text() != 'new root\n':
+            raise AssertionError('the new root was written')
+        for target, who, expected in (
+                (new / 'kept.txt', owner, 'OutsideRoot'),
+                (stranger, owner, 'OutsideRoot'),
+                (stranger, {'generation': 1, 'path': rpath(old.parent)}, 'Unauthorized'),
+                (old / 'kept.txt', {'generation': 9, 'path': rpath(old)}, 'Unauthorized')):
+            outcome = tab.save(target, b'bad\n', version, owner=who)
+            if outcome != {'Failed': {'reason': expected}}:
+                raise AssertionError(f'{target.name}: expected {expected}, got {outcome}')
+        if stranger.read_text() != 'stranger\n' or (new / 'kept.txt').read_text() != 'new root\n':
+            raise AssertionError('a save escaped its owning root')
+        tab.answer('ReleaseRoot')
+        outcome = tab.save(old / 'kept.txt', b'late\n', version, owner=owner)
+        if outcome != {'Failed': {'reason': 'Unauthorized'}} \
+                or (old / 'kept.txt').read_text() != 'edited\n':
+            raise AssertionError(f'a released root still accepted a save: {outcome}')
+        tab.close()
+        return 'a root declared before the change stayed kept through two root changes and ' \
+               'saved only under itself; an undeclared left root, a root the tab never held, a ' \
+               'path beside or inside another root and a released root were refused; ' \
+               + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def editing_file_operations(h, fx, workspace):
+    work = edit_dir(fx, 'fileops')
+    outside = work.parent / 'fileops-outside'
+    shutil.rmtree(outside, ignore_errors=True)
+    outside.mkdir()
+    (outside / 'secret.txt').write_text('secret\n')
+    (work / 'dir').mkdir()
+    (work / 'taken.txt').write_text('t')
+    (work / 'a.txt').write_text('a')
+    (work / 'linked').symlink_to(outside, target_is_directory=True)
+    (work / 'sub').mkdir()
+    (work / 'inlink').symlink_to(work / 'sub', target_is_directory=True)
+    tab = edit_tab(h, fx, work)
+    try:
+        def create(folder, name, directory=False):
+            return tab.answer('FileCreate', {'folder': rpath(folder), 'name': name,
+                                             'directory': directory})[0]['data']['reply']
+        if 'Done' not in create(work, 'new.txt') or not (work / 'new.txt').is_file():
+            raise AssertionError('create failed')
+        if 'Done' not in create(work / 'dir', 'sub', True) or not (work / 'dir' / 'sub').is_dir():
+            raise AssertionError('create folder failed')
+        for name, reason in (('taken.txt', 'NameTaken'), ('a/b', 'InvalidName'), ('..', 'InvalidName')):
+            if create(work, name) != {'Failed': {'reason': reason}}:
+                raise AssertionError(f'{name!r} was not refused as {reason}')
+        if create(work / 'linked', 'evil.txt') != {'Failed': {'reason': 'OutsideRoot'}}:
+            raise AssertionError('a create through a symlink escaped')
+        renamed = tab.answer('FileRename', {'path': rpath(work / 'a.txt'), 'name': 'b.txt'})
+        if 'Done' not in renamed[0]['data']['reply'] or not (work / 'b.txt').is_file():
+            raise AssertionError('rename failed')
+        moved = tab.answer('FileMove', {'path': rpath(work / 'b.txt'),
+                                        'destination': rpath(work / 'dir')})
+        if 'Done' not in moved[0]['data']['reply'] or not (work / 'dir' / 'b.txt').is_file():
+            raise AssertionError('move failed')
+        escape = tab.answer('FileMove', {'path': rpath(work / 'dir' / 'b.txt'),
+                                         'destination': rpath(work / 'linked')})
+        if escape[0]['data']['reply'] != {'Failed': {'reason': 'OutsideRoot'}}:
+            raise AssertionError('a drag into the symlinked folder escaped')
+        if (outside / 'evil.txt').exists() or (outside / 'b.txt').exists():
+            raise AssertionError('something was written outside the root')
+        # Under a symlinked folder that stays inside the root, the replies name
+        # the paths that were asked about, which the client checks.
+        made = create(work / 'inlink', 'in.txt')
+        if made['Done']['done']['Created']['path'] != rpath(work / 'inlink' / 'in.txt'):
+            raise AssertionError(f'a create under an in-root link named another path: {made}')
+        renamed = tab.answer('FileRename', {'path': rpath(work / 'inlink' / 'in.txt'),
+                                            'name': 'in2.txt'})[0]['data']['reply']['Done']['done']
+        if renamed['Moved']['to'] != rpath(work / 'inlink' / 'in2.txt') \
+                or renamed['Moved']['from'] != rpath(work / 'inlink' / 'in.txt'):
+            raise AssertionError(f'a rename under an in-root link named other paths: {renamed}')
+        if not (work / 'sub' / 'in2.txt').is_file():
+            raise AssertionError('the in-root link did not reach its folder')
+        tab.close()
+        return 'create, rename and move ran on the server inside the root; a collision, bad names ' \
+               'and writes through a symlink to a folder outside were refused; under a symlinked ' \
+               'folder inside the root the replies named the requested paths; nothing was ' \
+               'written outside or on the host beside the fixture; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def editing_permanent_delete(h, fx, workspace):
+    work = edit_dir(fx, 'delete')
+    outside = work.parent / 'delete-outside'
+    shutil.rmtree(outside, ignore_errors=True)
+    (outside / 'deep').mkdir(parents=True)
+    (outside / 'keep.txt').write_text('keep')
+    (outside / 'deep' / 'keep2.txt').write_text('keep2')
+    (work / 'folder' / 'inner').mkdir(parents=True)
+    (work / 'folder' / 'file.txt').write_text('f')
+    (work / 'folder' / 'inner' / 'g.txt').write_text('g')
+    (work / 'folder' / 'outside-link').symlink_to(outside, target_is_directory=True)
+    (work / 'folder' / 'file-link').symlink_to(outside / 'keep.txt')
+    tab = edit_tab(h, fx, work)
+    try:
+        checked = tab.answer('DeleteCheck', {'path': rpath(work / 'folder')})[0]['data']
+        if checked['recoverable']:
+            raise AssertionError('a folder outside any repository is not recoverable')
+        result = tab.answer('DeletePermanent', {'path': rpath(work / 'folder'),
+                                                'recheck': False})[0]['data']['outcome']
+        if 'Removed' not in result or (work / 'folder').exists():
+            raise AssertionError(f'the folder was not removed: {result}')
+        if not (outside / 'keep.txt').exists() or not (outside / 'deep' / 'keep2.txt').exists():
+            raise AssertionError('the delete followed a symlink out of the root')
+        refused = tab.answer('DeletePermanent', {'path': rpath(outside), 'recheck': False})
+        if refused[0]['data']['outcome'] != {'Refused': {'reason': 'OutsideRoot'}}:
+            raise AssertionError('a delete outside the root was not refused')
+        tab.close()
+        return 'a folder holding symlinks was removed with the links as links; the folder they ' \
+               'pointed to and its contents remained; a path outside the root was refused; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def recover_repo(work):
+    run_git(work, 'init', '-q', '-b', 'main')
+    for name, content in (('tracked/a.txt', 'a\n'), ('tracked/b.txt', 'b\n'),
+                          ('tracked/sub/c.txt', 'c\n'), ('top.txt', 'top\n'),
+                          ('flag-assume.txt', 'x\n'), ('flag-skip.txt', 'x\n'),
+                          ('mixed/tracked.txt', 't\n'), ('.gitignore', '*.log\n')):
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / name).write_text(content)
+    run_git(work, 'add', '-A')
+    run_git(work, 'commit', '-q', '-m', 'first')
+    (work / 'untracked.txt').write_text('u')
+    (work / 'ignored.log').write_text('i')
+    (work / 'tracked' / 'a.txt').write_text('modified\n')
+    (work / 'tracked' / 'b.txt').write_text('staged\n')
+    run_git(work, 'add', 'tracked/b.txt')
+    run_git(work, 'update-index', '--assume-unchanged', 'flag-assume.txt')
+    run_git(work, 'update-index', '--skip-worktree', 'flag-skip.txt')
+    (work / 'flag-assume.txt').write_text('different\n')
+    (work / 'flag-skip.txt').write_text('different\n')
+    (work / 'mixed' / 'stray.txt').write_text('s')
+
+
+def editing_recoverability(h, fx, workspace):
+    work = edit_dir(fx, 'recover')
+    recover_repo(work)
+    marker = work.parent / 'recover-hook-marker'
+    marker.unlink(missing_ok=True)
+    for hook in ('post-checkout', 'reference-transaction', 'post-index-change'):
+        path = work / '.git' / 'hooks' / hook
+        path.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+        path.chmod(0o755)
+    plain = edit_dir(fx, 'recover-plain')
+    (plain / 'f.txt').write_text('f')
+    before = tree_bytes(work)
+    tab = edit_tab(h, fx, work, git=True)
+    try:
+        def recoverable(path):
+            return tab.answer('DeleteCheck', {'path': rpath(path)})[0]['data']['recoverable']
+        expected = {'top.txt': True, 'tracked/sub': True, 'untracked.txt': False,
+                    'ignored.log': False, 'tracked/a.txt': False, 'tracked/b.txt': False,
+                    'flag-assume.txt': False, 'flag-skip.txt': False, 'mixed': False,
+                    'tracked': False}
+        observed = {name: recoverable(work / name) for name in expected}
+        if observed != expected:
+            raise AssertionError(f'recoverability {observed} != {expected}')
+        if tree_bytes(work) != before or marker.exists():
+            raise AssertionError('the determination wrote to the repository or ran a hook')
+        tab.close()
+    finally:
+        close_quietly(tab)
+    # Outside a repository, and with git missing: not recoverable.
+    tab = edit_tab(h, fx, plain, git=True)
+    try:
+        if recoverable_outside := tab.answer('DeleteCheck', {'path': rpath(plain / 'f.txt')})[0]['data']['recoverable']:
+            raise AssertionError(f'outside a repository: {recoverable_outside}')
+        tab.close()
+    finally:
+        close_quietly(tab)
+    tab = edit_tab(h, fx, work, extra={'PATH': '/nonexistent'})
+    try:
+        if tab.answer('DeleteCheck', {'path': rpath(work / 'top.txt')})[0]['data']['recoverable']:
+            raise AssertionError('with git missing the entry must not be recoverable')
+        tab.close()
+    finally:
+        close_quietly(tab)
+    return 'tracked unmodified file and folder recoverable; untracked, ignored, modified, staged, ' \
+           'assume-unchanged, skip-worktree, a folder with one untracked file, outside a ' \
+           'repository and git missing all not recoverable; the repository stayed byte-identical ' \
+           'and no hook ran; ' + EDIT_BOUNDARY
+
+
+def editing_media(h, fx, workspace):
+    work = edit_dir(fx, 'media')
+    png = b'\x89PNG\r\n\x1a\n' + bytes(range(200)) * 1000
+    (work / 'pic.png').write_bytes(png)
+    (work / 'logo.svg').write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
+    (work / 'font.woff2').write_bytes(b'wOF2' + b'\0' * 64)
+    (work / 'notes.txt').write_text('text')
+    with open(work / 'huge.png', 'wb') as handle:
+        handle.truncate(20 * 1024 * 1024)
+    tab = edit_tab(h, fx, work)
+    try:
+        def media(name):
+            frames = tab.answer('MediaRead', {'path': rpath(work / name)})
+            first = frames[0]['data']
+            return first['state'], first['size'], tab.stream_bytes(frames), len(frames)
+        state, size, body, frames = media('pic.png')
+        if (state, size, body) != ('Loaded', len(png), png) or frames < 2:
+            raise AssertionError('the PNG was not read exactly in chunks')
+        for name, wanted in (('logo.svg', 'Loaded'), ('font.woff2', 'Loaded'),
+                             ('notes.txt', 'NotMedia'), ('missing.png', 'Missing')):
+            if media(name)[0] != wanted:
+                raise AssertionError(f'{name} was not {wanted}')
+        state, size, body, _ = media('huge.png')
+        if (state, size, body) != ('TooLarge', 20 * 1024 * 1024, b''):
+            raise AssertionError('an over-cap image transferred bytes')
+        tab.close()
+        return 'PNG, SVG and WOFF2 bytes were read on the server in bounded chunks; a 20 MiB ' \
+               'image came back as a size only and no bytes; decoding is client-side; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def editing_diff(h, fx, workspace):
+    work = edit_dir(fx, 'diff')
+    run_git(work, 'init', '-q', '-b', 'main')
+    (work / 'mod.txt').write_text('one\n')
+    (work / 'staged.txt').write_text('one\n')
+    (work / 'gone.txt').write_text('bye\n')
+    (work / 'bin.dat').write_bytes(b'\0\1\2\3')
+    run_git(work, 'add', '-A')
+    run_git(work, 'commit', '-q', '-m', 'first')
+    (work / 'mod.txt').write_text('one\ntwo\n')
+    (work / 'staged.txt').write_text('one\nstaged\n')
+    run_git(work, 'add', 'staged.txt')
+    (work / 'staged.txt').write_text('one\nstaged\nunstaged\n')
+    (work / 'new.txt').write_text('brand new\n')
+    (work / 'gone.txt').unlink()
+    (work / 'bin.dat').write_bytes(b'\0\1\2\3\4')
+    tab = edit_tab(h, fx, work, git=True)
+    try:
+        def diff(side, name):
+            frames = tab.answer('DiffRead', {'side': side, 'path': rpath(work / name),
+                                             'original': None})
+            return frames[0]['data']['state'], tab.stream_bytes(frames).decode()
+        for side, name, needle in (('WorkingTree', 'mod.txt', '+two'),
+                                   ('Staged', 'staged.txt', '+staged'),
+                                   ('WorkingTree', 'staged.txt', '+unstaged'),
+                                   ('Untracked', 'new.txt', '+brand new'),
+                                   ('WorkingTree', 'gone.txt', '-bye'),
+                                   ('WorkingTree', 'bin.dat', 'Binary')):
+            state, text = diff(side, name)
+            if state != 'Text' or needle not in text:
+                raise AssertionError(f'{side}/{name}: {state} {text[:200]!r}')
+        link = work / 'tracked-folder-link'
+        link.symlink_to(work.parent, target_is_directory=True)
+        code = tab.answer('DiffRead', {'side': 'Untracked', 'path': rpath(link / 'x'),
+                                       'original': None}, expect='Error')
+        if code != 'Unauthorized':
+            raise AssertionError(f'a diff through a symlinked folder was not refused: {code}')
+        tab.close()
+        return 'modified, partially staged (each side), untracked, deleted and binary diffs were ' \
+               'read on the server as git printed them; a path through a symlinked folder was ' \
+               'refused; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def editing_repository_conversion(h, fx, workspace):
+    work = edit_dir(fx, 'conversion')
+    marker = work.parent / 'conversion-ran'
+    marker.unlink(missing_ok=True)
+    run_git(work, 'init', '-q', '-b', 'main')
+    (work / 'conv.txt').write_text('one\n')
+    (work / '.gitattributes').write_text('*.txt diff=evil filter=evil\n')
+    run_git(work, 'add', '-A')
+    run_git(work, 'commit', '-q', '-m', 'first')
+    touch = f"touch '{marker}'"
+    for key, value in (('diff.evil.textconv', f"sh -c '{touch}; cat' --"),
+                       ('diff.external', f"sh -c '{touch}' --"),
+                       ('diff.evil.command', f"sh -c '{touch}' --"),
+                       ('filter.evil.clean', f"sh -c '{touch}; cat' --"),
+                       ('filter.evil.smudge', f"sh -c '{touch}; cat' --"),
+                       ('filter.evil.process', f"sh -c '{touch}' --"),
+                       ('core.fsmonitor', f"sh -c '{touch}' --"),
+                       ('core.pager', f"sh -c '{touch}' --")):
+        run_git(work, 'config', key, value)
+    (work / 'conv.txt').write_text('one\nchanged\n')
+    (work / 'fresh.txt').write_text('fresh\n')
+    tab = edit_tab(h, fx, work, git=True)
+    try:
+        for side, name, needle in (('WorkingTree', 'conv.txt', '+changed'),
+                                   ('Untracked', 'fresh.txt', '+fresh')):
+            frames = tab.answer('DiffRead', {'side': side, 'path': rpath(work / name),
+                                             'original': None})
+            if needle not in tab.stream_bytes(frames).decode():
+                raise AssertionError(f'{side}/{name}: no diff {frames[0]["data"]}')
+            if marker.exists():
+                raise AssertionError(f'repository-configured conversion ran for {name}')
+        tab.close()
+        return 'a textconv, external diff, clean/smudge/process filter, fsmonitor and pager ' \
+               'configured by the repository (with .gitattributes naming them) never ran for ' \
+               'a remote diff read; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def branch_repo(work, marker):
+    run_git(work, 'init', '-q', '-b', 'main')
+    (work / 'a.txt').write_text('one\n')
+    (work / 'b.txt').write_text('two\n')
+    run_git(work, 'add', '-A')
+    run_git(work, 'commit', '-q', '-m', 'first')
+    run_git(work, 'branch', 'merged')
+    run_git(work, 'switch', '-q', '-c', 'unmerged')
+    (work / 'b.txt').write_text('unmerged work\n')
+    run_git(work, 'commit', '-q', '-am', 'unmerged')
+    run_git(work, 'switch', '-q', 'main')
+    elsewhere = work / '.git' / 'elsewhere'
+    elsewhere.mkdir()
+    for directory in (work / '.git' / 'hooks', elsewhere):
+        for hook in ('post-checkout', 'reference-transaction', 'post-index-change'):
+            path = directory / hook
+            path.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+            path.chmod(0o755)
+    run_git(work, 'config', 'core.hooksPath', str(elsewhere))
+    # Hooks defined in configuration (git 2.54 and later) are ignored by older gits.
+    run_git(work, 'config', 'hook.mark.command', f"touch '{marker}'")
+    for event in ('reference-transaction', 'post-checkout', 'post-index-change'):
+        run_git(work, 'config', '--add', 'hook.mark.event', event)
+
+
+def head(work):
+    return run_git(work, 'symbolic-ref', '--short', 'HEAD').stdout.decode().strip()
+
+
+def editing_branches(h, fx, workspace):
+    work = edit_dir(fx, 'branches')
+    marker = work.parent / 'branches-hook-marker'
+    marker.unlink(missing_ok=True)
+    branch_repo(work, marker)
+    tab = edit_tab(h, fx, work, git=True)
+    try:
+        listing = tab.answer('BranchRead')
+        text = tab.stream_bytes(listing)
+        if b'"current":"main"' not in text or b'unmerged' not in text:
+            raise AssertionError(f'branch list: {text[:300]!r}')
+        _, outcome = tab.branch_write({'Create': {'name': 'made'}})
+        if outcome != 'Done' or head(work) != 'made':
+            raise AssertionError(f'create: {outcome} head={head(work)}')
+        _, outcome = tab.branch_write({'Switch': {'name': 'main'}})
+        if outcome != 'Done' or head(work) != 'main':
+            raise AssertionError(f'switch: {outcome}')
+        _, outcome = tab.branch_write({'Delete': {'name': 'unmerged'}})
+        if 'Refused' not in outcome or run_git(work, 'rev-parse', '--verify', 'unmerged', check=False).returncode:
+            raise AssertionError(f'an unmerged delete must be refused and kept: {outcome}')
+        _, outcome = tab.branch_write({'Delete': {'name': 'merged'}})
+        if outcome != 'Done':
+            raise AssertionError(f'merged delete: {outcome}')
+        # A dirty tree that blocks a switch is git's refusal, nothing forced.
+        (work / 'b.txt').write_text('dirty\n')
+        _, outcome = tab.branch_write({'Switch': {'name': 'unmerged'}})
+        if 'Refused' not in outcome or head(work) != 'main':
+            raise AssertionError(f'a dirty switch must be refused: {outcome}')
+        _, outcome = tab.branch_write({'Switch': {'name': '--orphan=x; touch pwned'}})
+        if 'Invalid' not in outcome or (work / 'pwned').exists():
+            raise AssertionError(f'a hostile name must be data: {outcome}')
+        if marker.exists():
+            raise AssertionError('a repository hook ran on the server')
+        tab.close()
+        return 'branch list read; create, switch, an unmerged delete (refused), a merged delete ' \
+               'and a dirty-tree switch (refused) ran on the server with directory, ' \
+               'core.hooksPath and configured hooks present and no marker written; a hostile ' \
+               'name stayed data; ' + EDIT_BOUNDARY
+
+
+    finally:
+        close_quietly(tab)
+
+
+def slow_git_dir(fx, seconds):
+    directory = pathlib.Path(os.path.realpath(fx.root)) / 'editing' / f'slow-git-{seconds}'
+    directory.mkdir(parents=True, exist_ok=True)
+    script = directory / 'git'
+    script.write_text('#!/bin/sh\ncase "$*" in *\' switch \'*) sleep %d ;; esac\n'
+                      'exec /usr/bin/git "$@"\n' % seconds)
+    script.chmod(0o755)
+    return directory
+
+
+def editing_slow_switch(h, fx, workspace):
+    work = edit_dir(fx, 'slow')
+    marker = work.parent / 'slow-hook-marker'
+    marker.unlink(missing_ok=True)
+    branch_repo(work, marker)
+    slow = slow_git_dir(fx, 11)
+    tab = edit_tab(h, fx, work, extra={'PATH': f'{slow}:{GIT_PATH}'})
+    try:
+        began = time.monotonic()
+        write_id = tab.answer('BranchWriteStart', {'write': {'Switch': {'name': 'unmerged'}}})[0]['data']['write_id']
+        if time.monotonic() - began > 10:
+            raise AssertionError('the start request was not acknowledged within the RPC bound')
+        time.sleep(max(0, 10.5 - (time.monotonic() - began)))
+        state = tab.answer('BranchWriteStatus', {'write_id': write_id})[0]['data']['state']
+        if state != 'Running' or head(work) != 'main':
+            raise AssertionError(f'past 10 s the write must still run: {state}')
+        outcome = tab.wait_write(write_id, 30)
+        if outcome != 'Done' or head(work) != 'unmerged':
+            raise AssertionError(f'the slow switch did not complete: {outcome}')
+        if time.monotonic() - began < 10.5:
+            raise AssertionError('the fixture was not slow')
+        tab.close()
+        return f'a {int(time.monotonic() - began)} s git switch was acknowledged at once, reported ' \
+               'Running past the 10 s RPC bound and the 9 s git deadline, was never killed, and ' \
+               'completed; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def editing_connection_loss(h, fx, workspace):
+    work = edit_dir(fx, 'loss')
+    marker = work.parent / 'loss-hook-marker'
+    marker.unlink(missing_ok=True)
+    branch_repo(work, marker)
+    slow = slow_git_dir(fx, 4)
+    tab = edit_tab(h, fx, work, extra={'PATH': f'{slow}:{GIT_PATH}'})
+    resumed = None
+    try:
+        write_id = tab.answer('BranchWriteStart', {'write': {'Switch': {'name': 'unmerged'}}})[0]['data']['write_id']
+        tab.kill_transport()
+        if head(work) != 'main':
+            raise AssertionError('the write finished before the connection was lost')
+        resumed = EditTab(h, fx, work, git=True, extra={'PATH': f'{slow}:{GIT_PATH}'},
+                          identity=tab.identity, epoch=tab.identity['epoch'] + 1, mode='Attach')
+        if resumed.error is not None:
+            raise AssertionError(f'reattach failed: {resumed.error}')
+        outcome = resumed.wait_write(write_id, 30)
+        if outcome != 'Done' or head(work) != 'unmerged':
+            raise AssertionError(f'the detached write did not finish: {outcome}')
+        listing = resumed.stream_bytes(resumed.answer('BranchRead'))
+        if b'"current":"unmerged"' not in listing:
+            raise AssertionError('the head line is not the branch read from the server')
+        resumed.close()
+        return 'a switch left running when the SSH connection dropped finished on the server, ' \
+               'its outcome was readable after reattach, nothing was retried, and the branch ' \
+               'list showed the new head; the client-side "unknown outcome" state is ' \
+               'model-level (crates/made-app tests); ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(resumed)
+        close_quietly(tab)
+
+
+OLD_COMPANION_STUB = r"""
+import json, struct, sys
+def read():
+    head = sys.stdin.buffer.read(4)
+    if len(head) < 4:
+        return None
+    return json.loads(sys.stdin.buffer.read(struct.unpack('>I', head)[0]))
+def write(frame):
+    body = json.dumps(frame).encode()
+    sys.stdout.buffer.write(struct.pack('>I', len(body)) + body); sys.stdout.buffer.flush()
+KNOWN = {'Capabilities'}
+while True:
+    frame = read()
+    if frame is None:
+        break
+    op = frame['operation']['op']
+    if op not in KNOWN:
+        sys.exit(3)   # an older companion cannot decode an operation it never had
+    write({'major': 1, 'identity': frame['identity'], 'request_id': frame['request_id'],
+           'operation': {'op': 'CapabilitiesResult', 'data': {'capabilities': {
+               'target': 'LinuxX64', 'tmux': False, 'opencode': False, 'shell_cwd': False,
+               'helper_version': '0.1.0'}}}})
+"""
+
+
+def editing_older_companion(h, fx, workspace):
+    stub = pathlib.Path(os.path.realpath(fx.root)) / 'editing' / 'old-companion.py'
+    stub.parent.mkdir(parents=True, exist_ok=True)
+    stub.write_text(OLD_COMPANION_STUB)
+    process = h.ssh_process('python3 ' + shlex.quote(str(stub)))
+    identity = fresh_identity()
+    process.stdin.write(encode(envelope(identity, 1, 'Capabilities')))
+    process.stdin.flush()
+    caps = receive(process.stdout.fileno())['operation']['data']['capabilities']
+    flags = ('editing', 'media', 'file_ops', 'git_diff', 'git_branches')
+    if any(caps.get(flag, False) for flag in flags):
+        raise AssertionError(f'the stub advertised {caps}')
+    # What a client that honors the absent flags sends: nothing new. What one
+    # that did not would get: a dead stream.
+    process.stdin.write(encode(envelope(identity, 2, 'DocumentOpen',
+                                        {'path': rpath(pathlib.Path('/tmp/x'))})))
+    process.stdin.flush()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        raise AssertionError('the stub should have refused an operation it never had')
+    return 'a stand-in for an older companion (a stub script, not a real older binary) omits ' \
+           'every new capability flag, which the client reads as false, and drops the stream on ' \
+           'an operation it cannot decode, which is why the client never sends one; the ' \
+           'program-neutral reason texts are model-level (crates/made-app tests)'
+
+
+# Combinations this mode does not execute. They are recorded, not passed: SSH-09
+# keeps full release acceptance blocked until each one runs.
+EDITING_UNVERIFIED = (
+    'native GUI: no window, input or rendering was exercised; the client is covered at '
+    'model level (crates/made-app tests)',
+    'older companion: a stub script stands in; no real earlier companion binary ran',
+    f'client/server OS and architecture matrix: this run is {platform.system()} '
+    f'{platform.machine()} client and server on one host; no other pairing ran',
+    'degraded link: loopback only; the 250 ms RTT / 1% loss profile and the 60-second outage '
+    'did not run',
+    'controlled-acceptance workload: no 10,000-file fixture, three-tab or timing budget was '
+    'measured',
+)
+
+
+EDITING_SCENARIOS = (
+    ('capabilities', editing_capabilities),
+    ('save-crlf-byte-exact', editing_save_crlf),
+    ('save-conflict', editing_save_conflict),
+    ('save-interrupted-never-replayed', editing_save_interrupted),
+    ('retained-document-owning-root', editing_retained_root),
+    ('file-operations-and-escape', editing_file_operations),
+    ('permanent-delete-outside-symlink', editing_permanent_delete),
+    ('recoverable-and-not-recoverable', editing_recoverability),
+    ('media-views', editing_media),
+    ('diff', editing_diff),
+    ('diff-ignores-repository-conversion', editing_repository_conversion),
+    ('branch-operations-with-hooks', editing_branches),
+    ('slow-branch-switch', editing_slow_switch),
+    ('connection-loss-mid-operation', editing_connection_loss),
+    ('older-companion', editing_older_companion),
+)
+
+
+def run_editing_scenarios(harness, fixture, workspace, only):
+    results = []
+    fixture.reset_stage()
+    for name, scenario in EDITING_SCENARIOS:
+        if only and name not in only:
+            continue
+        try:
+            evidence = scenario(harness, fixture, workspace)
+            print(f'PASS editing/{name} — {evidence}')
+            results.append((name, 'pass', evidence))
+        except SupervisorPreflightError as exc:
+            print(f'BLOCKED editing/{name}: {exc}')
+            results.append((name, 'blocked', str(exc)))
+        except (AssertionError, TimeoutError, EOFError, ValueError, KeyError,
+                subprocess.SubprocessError, OSError) as exc:
+            print(f'FAIL editing/{name}: {type(exc).__name__}: {exc}', file=sys.stderr)
+            results.append((name, 'fail', str(exc)))
+    counts = {}
+    for _, status, _ in results:
+        counts[status] = counts.get(status, 0) + 1
+    tally = ', '.join(f'{key}={value}' for key, value in sorted(counts.items())) or 'none ran'
+    print(f'SUMMARY editing/editing-parity: {tally}')
+    for line in EDITING_UNVERIFIED:
+        print(f'UNVERIFIED {line}')
+    return 0 if counts.get('pass') and not counts.get('fail') else 2
+
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('mode', choices=(
         'inspect', 'ssh-smoke', 'capabilities', 'survival', 'container-survival',
-        'grok-parity', 'grok-first-fail', 'claude-parity'))
+        'grok-parity', 'grok-first-fail', 'claude-parity', 'editing-parity'))
     parser.add_argument('--frontend', help='explicit companion remote frontend/bootstrap command')
     parser.add_argument('--companion', help='Linux aarch64 companion binary to upload')
     parser.add_argument('--fingerprint', help='out-of-band verified SHA256 host-key fingerprint')
@@ -3158,6 +3996,15 @@ def main():
             fixture = GrokFixture(harness.root, companion)
             print(f'command: loopback grok parity with companion {companion}')
             return run_grok_scenarios(harness, fixture, workspace, args.mode, only)
+    if args.mode == 'editing-parity':
+        companion = resolve_host_companion(args.host_companion)
+        only = ({name.strip() for name in args.scenario.split(',')}
+                if args.scenario else None)
+        with Harness() as harness:
+            workspace = fixtures(harness.root)
+            fixture = GrokFixture(harness.root, companion)
+            print(f'command: loopback editing parity with companion {companion}')
+            return run_editing_scenarios(harness, fixture, workspace, only)
     if args.mode == 'claude-parity':
         companion = resolve_host_companion(args.host_companion)
         only = ({name.strip() for name in args.scenario.split(',')}

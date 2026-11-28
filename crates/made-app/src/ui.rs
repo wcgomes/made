@@ -4116,13 +4116,18 @@ impl Workbench {
                     // The unsaved-changes dialog belongs to this workspace: it
                     // covers its file view only.
                     let card = ui.max_rect();
-                    let prompt = explorer.as_ref().and_then(ExplorerPane::prompt_view);
+                    let prompt = explorer
+                        .as_ref()
+                        .and_then(ExplorerPane::prompt_view)
+                        .or_else(|| self.remote_file_prompt_view());
                     if let Some(prompt) = prompt {
                         if let Some(choice) =
                             file_prompt_ui(ui, card, layout, &prompt, self.pane_id())
                         {
                             if let Some(pane) = explorer.as_mut() {
                                 pane.answer_prompt(choice);
+                            } else {
+                                self.answer_remote_file_prompt(choice);
                             }
                         }
                     }

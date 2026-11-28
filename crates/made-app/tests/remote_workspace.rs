@@ -3049,3 +3049,1495 @@ mod remote_launch {
         );
     }
 }
+
+// ── Editing, media, file operations, diff and branches over the remote workspace (F4.1) ──
+
+mod editing {
+    use super::*;
+    use made_app::unsaved::SaveOutcome;
+    use made_remote::{
+        git_branch::{BranchList, BranchListRead, BranchOutcome, BranchWrite, LocalBranch},
+        git_diff::DiffSide,
+        protocol::{
+            Capabilities, DeleteWire, DiffState, DiskWire, FileFailure, FileOpReply, FileOpWire,
+            FileVersionWire, MediaState, OwningRoot, SaveFailure, SaveWire, WriteState,
+            MAX_CHUNK_BYTES, RPC_BOUND, WRITE_POLL_INTERVAL,
+        },
+    };
+    use std::time::{Duration, Instant};
+
+    fn features(workspace: &mut RemoteWorkspace) {
+        workspace.set_features(RemoteFeatures {
+            editing: true,
+            media: true,
+            file_ops: true,
+            git_diff: true,
+            git_branches: true,
+        });
+    }
+
+    fn capable(authority: u8) -> RemoteWorkspace {
+        let mut workspace = model(authority);
+        features(&mut workspace);
+        workspace
+    }
+
+    fn version(size: u64) -> FileVersionWire {
+        FileVersionWire {
+            size,
+            modified: Some((1, 2)),
+            hash: 3,
+        }
+    }
+
+    fn next(workspace: &mut RemoteWorkspace) -> WireEnvelope {
+        workspace.next_command().expect("a request was queued")
+    }
+
+    fn feed(workspace: &mut RemoteWorkspace, request: &WireEnvelope, operation: Operation) {
+        workspace.accept(reply(request, operation)).unwrap();
+    }
+
+    fn document_reply(request: &WireEnvelope, text: &str) -> WireEnvelope {
+        reply(
+            request,
+            Operation::DocumentResult {
+                path: path("/project/a.txt"),
+                kind: PreviewKind::Text,
+                version: Some(version(text.len() as u64)),
+                writable: true,
+                offset: 0,
+                data: Chunk::new(text.as_bytes().to_vec()).unwrap(),
+                done: true,
+            },
+        )
+    }
+
+    #[test]
+    fn requests_carry_authority_epoch_and_generation_and_stale_replies_are_rejected() {
+        let mut workspace = capable(1);
+        let identity = workspace.identity().clone();
+        type Request = Box<dyn Fn(&mut RemoteWorkspace) -> u64>;
+        let operations: Vec<Request> = vec![
+            Box::new(|w| w.open_document(path("/project/a.txt")).unwrap()),
+            Box::new(|w| w.read_media(path("/project/p.png")).unwrap()),
+            Box::new(|w| w.create_entry(&path("/project"), "n.txt", false).unwrap()),
+            Box::new(|w| w.rename_entry(&path("/project/a.txt"), "b.txt").unwrap()),
+            Box::new(|w| {
+                w.move_entry(&path("/project/a.txt"), &path("/project/d"))
+                    .unwrap()
+            }),
+            Box::new(|w| {
+                w.read_diff(DiffSide::WorkingTree, path("/project/a.txt"), None)
+                    .unwrap()
+            }),
+            Box::new(|w| w.read_branches().unwrap()),
+        ];
+        for operation in operations {
+            let id = operation(&mut workspace);
+            let request = next(&mut workspace);
+            assert_eq!(request.request_id, id);
+            assert!(request.identity.matches(&identity));
+            assert_eq!(
+                (
+                    request.identity.authority,
+                    request.identity.epoch,
+                    request.identity.generation
+                ),
+                (identity.authority, identity.epoch, identity.generation)
+            );
+            // A reply for another tab, authority, epoch, generation or request
+            // is refused before any state changes.
+            let good = match &request.operation {
+                Operation::DocumentOpen { .. } => document_reply(&request, "x"),
+                Operation::MediaRead { .. } => reply(
+                    &request,
+                    Operation::MediaResult {
+                        path: path("/project/p.png"),
+                        state: MediaState::Missing,
+                        size: 0,
+                        offset: 0,
+                        data: Chunk::new(vec![]).unwrap(),
+                        done: true,
+                    },
+                ),
+                Operation::DiffRead { .. } => reply(
+                    &request,
+                    Operation::DiffResult {
+                        state: DiffState::TooLarge,
+                        offset: 0,
+                        data: Chunk::new(vec![]).unwrap(),
+                        done: true,
+                    },
+                ),
+                Operation::BranchRead => reply(
+                    &request,
+                    Operation::BranchListResult {
+                        offset: 0,
+                        data: Chunk::new(vec![]).unwrap(),
+                        done: true,
+                    },
+                ),
+                _ => reply(
+                    &request,
+                    Operation::FileOpResult {
+                        reply: FileOpReply::Done {
+                            done: FileOpWire::NoChange,
+                        },
+                    },
+                ),
+            };
+            for mutate in [
+                (|e: &mut WireEnvelope| e.identity.tab = TabCapability::random().unwrap())
+                    as fn(&mut WireEnvelope),
+                |e| e.identity.authority = AuthorityId([9; 16]),
+                |e| e.identity.epoch += 1,
+                |e| e.identity.generation += 1,
+            ] {
+                let mut forged = good.clone();
+                mutate(&mut forged);
+                assert!(workspace.accept(forged).is_err());
+            }
+            let mut wrong_id = good.clone();
+            wrong_id.request_id += 1000;
+            assert!(workspace.accept(wrong_id).is_err());
+            assert!(
+                workspace.pending_count() >= 1,
+                "a forged reply completed nothing"
+            );
+            workspace.cancel(id);
+        }
+        // A request outside the root is not generated.
+        assert!(workspace.open_document(path("/etc/passwd")).is_err());
+        assert!(workspace.create_entry(&path("/etc"), "x", false).is_err());
+        assert!(workspace.next_command().is_none());
+    }
+
+    #[test]
+    fn a_reply_from_before_a_root_change_cannot_populate_the_new_root() {
+        let mut workspace = capable(1);
+        workspace.open_document(path("/project/a.txt")).unwrap();
+        let stale = next(&mut workspace);
+        workspace.select_root(path("/project/next")).unwrap();
+        let select = next(&mut workspace);
+        feed(
+            &mut workspace,
+            &select,
+            Operation::RootResult {
+                requested: path("/project/next"),
+                path: path("/project/next"),
+                generation: 2,
+            },
+        );
+        assert!(workspace
+            .accept(document_reply(&stale, "old root text"))
+            .is_err());
+        assert_eq!(workspace.identity().generation, 2);
+    }
+
+    #[test]
+    fn an_older_companion_makes_the_actions_unavailable_with_a_program_neutral_reason() {
+        // The frame an older companion sends has none of the new flags.
+        let legacy: Capabilities = serde_json::from_str(
+            r#"{"target":"LinuxX64","tmux":false,"opencode":true,"shell_cwd":false,"helper_version":"0.1.0"}"#,
+        )
+        .unwrap();
+        let mut workspace = model(1);
+        // Before the Capabilities reply nothing new is offered either.
+        assert_eq!(
+            workspace.open_document(path("/project/a.txt")),
+            Err(ActionError::NeedsUpdatedHelper)
+        );
+        workspace.set_features(RemoteFeatures::from_capabilities(&legacy));
+        assert_eq!(workspace.features(), Some(RemoteFeatures::default()));
+        let refusals = [
+            workspace.open_document(path("/project/a.txt")),
+            workspace.read_media(path("/project/a.png")),
+            workspace.create_entry(&path("/project"), "n", false),
+            workspace.rename_entry(&path("/project/a"), "b"),
+            workspace.move_entry(&path("/project/a"), &path("/project")),
+            workspace.read_diff(DiffSide::Staged, path("/project/a"), None),
+            workspace.read_branches(),
+            workspace.start_branch_write(BranchWrite::Switch { name: "x".into() }),
+            workspace.save_document(SaveRequest {
+                path: path("/project/a.txt"),
+                bytes: b"x".to_vec(),
+                expected: version(1),
+                overwrite: false,
+                owner: None,
+            }),
+        ];
+        for refusal in refusals {
+            assert_eq!(refusal, Err(ActionError::NeedsUpdatedHelper));
+        }
+        assert_eq!(
+            workspace.begin_delete(path("/project/a.txt")),
+            Err(ActionError::NeedsUpdatedHelper)
+        );
+        let reason = ActionError::NeedsUpdatedHelper.reason();
+        assert_eq!(reason, "This needs the updated server helper.");
+        for program in ["OpenCode", "Grok", "Claude", "opencode", "grok", "claude"] {
+            assert!(!reason.contains(program));
+        }
+        // Not one frame was queued for a companion that cannot decode it, and
+        // today's read-only preview and listing keep working.
+        assert!(workspace.next_command().is_none());
+        assert!(workspace.open_preview(path("/project/a.txt")).is_ok());
+        assert!(workspace.load_directory(path("/project")).is_ok());
+        assert!(matches!(
+            workspace.next_command().unwrap().operation,
+            Operation::Preview { .. }
+        ));
+        // Features are per capability: a companion with only some of them.
+        workspace.set_features(RemoteFeatures {
+            editing: true,
+            ..RemoteFeatures::default()
+        });
+        assert!(workspace.open_document(path("/project/a.txt")).is_ok());
+        assert_eq!(
+            workspace.read_media(path("/project/a.png")),
+            Err(ActionError::NeedsUpdatedHelper)
+        );
+    }
+
+    #[test]
+    fn a_document_opens_with_the_server_version_and_a_stale_or_malformed_reply_changes_nothing() {
+        let mut workspace = capable(1);
+        workspace.open_document(path("/project/a.txt")).unwrap();
+        let request = next(&mut workspace);
+        let Some(RemoteResult::Document {
+            path: opened,
+            kind,
+            version: stamped,
+            writable,
+            text,
+        }) = workspace
+            .accept(document_reply(&request, "one\r\ntwo\r\n"))
+            .unwrap()
+        else {
+            panic!("a document result")
+        };
+        assert_eq!(opened, path("/project/a.txt"));
+        assert_eq!((kind, writable), (PreviewKind::Text, true));
+        assert_eq!(text, "one\r\ntwo\r\n", "CRLF is kept");
+        assert_eq!(stamped, Some(version(10)));
+        // A document of another path for the same request is malformed.
+        workspace.open_document(path("/project/b.txt")).unwrap();
+        let request = next(&mut workspace);
+        let wrong = reply(
+            &request,
+            Operation::DocumentResult {
+                path: path("/project/other.txt"),
+                kind: PreviewKind::Missing,
+                version: None,
+                writable: false,
+                offset: 0,
+                data: Chunk::new(vec![]).unwrap(),
+                done: true,
+            },
+        );
+        assert!(workspace.accept(wrong).is_err());
+        // The server refusing the read is a failure the caller can name.
+        workspace.open_document(path("/project/c.txt")).unwrap();
+        let request = next(&mut workspace);
+        let failed = workspace
+            .accept(reply(
+                &request,
+                Operation::Error {
+                    code: ErrorCode::Unauthorized,
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            failed,
+            Some(RemoteResult::Failed(ActionFailure {
+                kind: ActionKind::Document,
+                code: ErrorCode::Unauthorized,
+                ..
+            }))
+        ));
+    }
+
+    fn save_request(bytes: &[u8], owner: Option<OwningRoot>) -> SaveRequest {
+        SaveRequest {
+            path: path("/project/a.txt"),
+            bytes: bytes.to_vec(),
+            expected: version(5),
+            overwrite: false,
+            owner,
+        }
+    }
+
+    /// Drives one save to its commit, acknowledging every step, and returns
+    /// the commit request.
+    fn drive_to_commit(workspace: &mut RemoteWorkspace, bytes: &[u8]) -> (u64, WireEnvelope) {
+        let mut sent = Vec::new();
+        let mut commit = None;
+        let mut save_id = 0;
+        for _ in 0..200 {
+            let Some(request) = workspace.next_command() else {
+                break;
+            };
+            match &request.operation {
+                Operation::SaveBegin {
+                    save_id: id, total, ..
+                } => {
+                    assert_eq!(*total, bytes.len() as u64);
+                    save_id = *id;
+                    feed(workspace, &request, Operation::Ack);
+                }
+                Operation::SaveChunk { offset, data, .. } => {
+                    assert_eq!(*offset as usize, sent.len(), "chunks go out in order");
+                    sent.extend_from_slice(data.as_bytes());
+                    feed(workspace, &request, Operation::Ack);
+                }
+                Operation::SaveCommit { .. } => {
+                    assert_eq!(sent, bytes, "every byte was sent before the commit");
+                    commit = Some(request);
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        (save_id, commit.expect("the save reached its commit"))
+    }
+
+    #[test]
+    fn a_save_streams_acknowledged_chunks_then_commits_and_maps_the_server_outcome() {
+        let mut workspace = capable(1);
+        let bytes: Vec<u8> = (0..MAX_CHUNK_BYTES * 3 + 17)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let id = workspace.save_document(save_request(&bytes, None)).unwrap();
+        let (save_id, commit) = drive_to_commit(&mut workspace, &bytes);
+        assert_eq!(id, save_id);
+        let saved = workspace
+            .accept(reply(
+                &commit,
+                Operation::SaveResult {
+                    save_id,
+                    outcome: SaveWire::Saved {
+                        version: version(bytes.len() as u64),
+                        recreated: false,
+                    },
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            saved,
+            Some(RemoteResult::Saved {
+                outcome: SaveWire::Saved { .. },
+                ..
+            })
+        ));
+        assert_eq!(
+            workspace.pending_count(),
+            0,
+            "nothing lingers after the commit"
+        );
+        assert_eq!(
+            save_outcome(&SaveWire::Saved {
+                version: version(1),
+                recreated: false
+            }),
+            SaveOutcome::Saved { still_dirty: false }
+        );
+        // The save-conflict mapping: a changed, missing or unreadable file
+        // is the unsaved-edits conflict, never an overwrite.
+        for disk in [DiskWire::Changed, DiskWire::Missing, DiskWire::Unreadable] {
+            assert_eq!(
+                save_outcome(&SaveWire::Conflict { disk }),
+                SaveOutcome::Conflict
+            );
+        }
+        for reason in [
+            SaveFailure::TooLarge,
+            SaveFailure::OutsideRoot,
+            SaveFailure::NotRegular,
+            SaveFailure::FolderMissing,
+            SaveFailure::ReadOnly,
+            SaveFailure::Io,
+            SaveFailure::Unauthorized,
+        ] {
+            let SaveOutcome::Failed(text) = save_outcome(&SaveWire::Failed { reason }) else {
+                panic!("a failure maps to a message")
+            };
+            assert!(
+                !text.is_empty() && text.contains("Nothing was written"),
+                "{text}"
+            );
+            for program in ["OpenCode", "Grok", "Claude"] {
+                assert!(!text.contains(program));
+            }
+        }
+        // A conflict result completes the save without an overwrite.
+        workspace.save_document(save_request(b"abc", None)).unwrap();
+        let (save_id, commit) = drive_to_commit(&mut workspace, b"abc");
+        let conflict = workspace
+            .accept(reply(
+                &commit,
+                Operation::SaveResult {
+                    save_id,
+                    outcome: SaveWire::Conflict {
+                        disk: DiskWire::Changed,
+                    },
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            conflict,
+            Some(RemoteResult::Saved {
+                outcome: SaveWire::Conflict { .. },
+                ..
+            })
+        ));
+        // A refusal in the middle aborts the transfer and sends nothing more.
+        workspace.save_document(save_request(&bytes, None)).unwrap();
+        let begin = next(&mut workspace);
+        let failed = workspace
+            .accept(reply(
+                &begin,
+                Operation::Error {
+                    code: ErrorCode::Limit,
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            failed,
+            Some(RemoteResult::Failed(ActionFailure {
+                kind: ActionKind::Save,
+                save_id: Some(_),
+                ..
+            }))
+        ));
+        assert!(workspace.next_command().is_none());
+    }
+
+    #[test]
+    fn a_retained_document_save_carries_the_root_identity_that_owned_it() {
+        let mut workspace = capable(1);
+        let owner = workspace.owning_root();
+        assert_eq!(owner.path, path("/project"));
+        assert_eq!(owner.generation, 1);
+        // The tab's root changes; the retained document still names the old one.
+        workspace.select_root(path("/project/next")).unwrap();
+        let select = next(&mut workspace);
+        feed(
+            &mut workspace,
+            &select,
+            Operation::RootResult {
+                requested: path("/project/next"),
+                path: path("/project/next"),
+                generation: 2,
+            },
+        );
+        while workspace.next_command().is_some() {}
+        workspace
+            .save_document(save_request(b"kept", Some(owner.clone())))
+            .unwrap();
+        let begin = next(&mut workspace);
+        let Operation::SaveBegin {
+            owner: sent_owner,
+            path: target,
+            ..
+        } = &begin.operation
+        else {
+            panic!("SaveBegin")
+        };
+        assert_eq!(sent_owner.as_ref(), Some(&owner));
+        assert_eq!(target, &path("/project/a.txt"));
+        assert_eq!(
+            begin.identity.generation, 2,
+            "the request is for the current generation"
+        );
+        // A document outside its named owner is never sent.
+        assert!(workspace
+            .save_document(SaveRequest {
+                path: path("/elsewhere/a.txt"),
+                ..save_request(b"x", Some(owner))
+            })
+            .is_err());
+        // Without an owner the old root's path is outside the current root.
+        assert!(workspace.save_document(save_request(b"x", None)).is_err());
+    }
+
+    #[test]
+    fn a_kept_document_declares_its_root_and_release_drops_it() {
+        let mut workspace = capable(1);
+        let owner = workspace.owning_root();
+        workspace.select_root(path("/project/next")).unwrap();
+        let select = next(&mut workspace);
+        feed(
+            &mut workspace,
+            &select,
+            Operation::RootResult {
+                requested: path("/project/next"),
+                path: path("/project/next"),
+                generation: 2,
+            },
+        );
+        while workspace.next_command().is_some() {}
+        workspace.retain_root(owner.clone()).unwrap();
+        let retain = next(&mut workspace);
+        assert_eq!(retain.operation, Operation::RetainRoot { owner });
+        assert_eq!(retain.identity.generation, 2);
+        feed(&mut workspace, &retain, Operation::Ack);
+        workspace.release_root().unwrap();
+        let release = next(&mut workspace);
+        assert_eq!(release.operation, Operation::ReleaseRoot);
+        feed(&mut workspace, &release, Operation::Ack);
+        assert!(workspace.next_command().is_none());
+        // An older helper is never sent either; nor a lost connection.
+        let mut old = model(2);
+        assert_eq!(
+            old.retain_root(old.owning_root()),
+            Err(ActionError::NeedsUpdatedHelper)
+        );
+        workspace.disconnect();
+        assert_eq!(workspace.release_root(), Err(ActionError::ConnectionLost));
+    }
+
+    #[test]
+    fn a_root_change_declares_the_root_of_a_kept_document_before_selecting_the_next() {
+        let mut workspace = capable(1);
+        let owner = workspace.owning_root();
+        workspace.keep_document_root(Some(owner.clone()));
+        workspace.select_root(path("/project/next")).unwrap();
+        // The root is declared while it is still the current one.
+        let retain = next(&mut workspace);
+        assert_eq!(
+            retain.operation,
+            Operation::RetainRoot {
+                owner: owner.clone()
+            }
+        );
+        assert_eq!(retain.identity.generation, 1);
+        let select = next(&mut workspace);
+        assert!(matches!(select.operation, Operation::RootSelect { .. }));
+        feed(&mut workspace, &retain, Operation::Ack);
+        feed(
+            &mut workspace,
+            &select,
+            Operation::RootResult {
+                requested: path("/project/next"),
+                path: path("/project/next"),
+                generation: 2,
+            },
+        );
+        while workspace.next_command().is_some() {}
+        assert!(workspace.root_declared(&owner));
+        // A second change keeps the first root pinned: nothing is declared
+        // again, and the old root is not replaced by the one just left.
+        workspace.select_root(path("/project/third")).unwrap();
+        let second = next(&mut workspace);
+        assert!(
+            matches!(second.operation, Operation::RootSelect { .. }),
+            "{:?}",
+            second.operation
+        );
+        // Releasing forgets it.
+        workspace.release_root().unwrap();
+        assert!(!workspace.root_declared(&owner));
+    }
+
+    #[test]
+    fn a_save_during_disconnection_fails_with_the_ssh_09_reason_keeps_the_edits_and_replays_nothing(
+    ) {
+        let mut workspace = capable(1);
+        workspace.disconnect();
+        let error = workspace
+            .save_document(save_request(b"edited", None))
+            .unwrap_err();
+        assert_eq!(error, ActionError::ConnectionLost);
+        assert_eq!(
+            error.reason(),
+            "The SSH connection was lost; the remote session state is unknown until it reconnects."
+        );
+        assert_eq!(
+            ActionError::NotAttached.reason(),
+            "The SSH session is not attached."
+        );
+        assert!(
+            workspace.next_command().is_none(),
+            "nothing was queued to send later"
+        );
+        // The connection returns: no write is replayed, and a new save works.
+        workspace.reattach(2).unwrap();
+        features(&mut workspace);
+        let mut observed = Vec::new();
+        while let Some(request) = workspace.next_command() {
+            observed.push(request.operation);
+        }
+        assert!(
+            !observed.iter().any(|operation| matches!(
+                operation,
+                Operation::SaveBegin { .. }
+                    | Operation::SaveChunk { .. }
+                    | Operation::SaveCommit { .. }
+                    | Operation::FileCreate { .. }
+                    | Operation::FileRename { .. }
+                    | Operation::FileMove { .. }
+                    | Operation::DeletePermanent { .. }
+                    | Operation::BranchWriteStart { .. }
+            )),
+            "nothing a write was replayed: {observed:?}"
+        );
+        workspace
+            .save_document(save_request(b"edited", None))
+            .unwrap();
+        assert!(matches!(
+            next(&mut workspace).operation,
+            Operation::SaveBegin { .. }
+        ));
+        // A save in flight when the connection drops is lost, not resumed.
+        workspace
+            .save_document(save_request(b"second", None))
+            .unwrap();
+        workspace.disconnect();
+        let lost = workspace.take_lost();
+        assert!(
+            lost.iter().any(|failure| failure.kind == ActionKind::Save),
+            "{lost:?}"
+        );
+        assert!(workspace.take_lost().is_empty());
+        workspace.reattach(3).unwrap();
+        features(&mut workspace);
+        while let Some(request) = workspace.next_command() {
+            assert!(!matches!(
+                request.operation,
+                Operation::SaveBegin { .. }
+                    | Operation::SaveChunk { .. }
+                    | Operation::SaveCommit { .. }
+            ));
+        }
+        // Not attached at all: the other transport reason.
+        let mut unattached = capable(2);
+        unattached.project_unavailable(ErrorCode::Unavailable);
+        assert_eq!(
+            unattached.create_entry(&path("/project"), "n", false),
+            Err(ActionError::NotAttached)
+        );
+    }
+
+    #[test]
+    fn file_operations_report_their_result_and_failures_by_closed_reason() {
+        let mut workspace = capable(1);
+        workspace
+            .create_entry(&path("/project/dir"), "new.txt", false)
+            .unwrap();
+        let request = next(&mut workspace);
+        assert!(matches!(
+            &request.operation,
+            Operation::FileCreate { name, directory: false, .. } if name == "new.txt"
+        ));
+        let done = workspace
+            .accept(reply(
+                &request,
+                Operation::FileOpResult {
+                    reply: FileOpReply::Done {
+                        done: FileOpWire::Created {
+                            path: path("/project/dir/new.txt"),
+                            directory: false,
+                        },
+                    },
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            done,
+            Some(RemoteResult::FileOp(FileOpReply::Done {
+                done: FileOpWire::Created { .. }
+            }))
+        ));
+        // A name is data: a hostile name is sent as the field it is.
+        workspace
+            .rename_entry(&path("/project/a.txt"), "x; rm -rf /")
+            .unwrap();
+        let request = next(&mut workspace);
+        assert!(matches!(
+            &request.operation,
+            Operation::FileRename { name, .. } if name == "x; rm -rf /"
+        ));
+        let refused = workspace
+            .accept(reply(
+                &request,
+                Operation::FileOpResult {
+                    reply: FileOpReply::Failed {
+                        reason: FileFailure::OutsideRoot,
+                    },
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            refused,
+            Some(RemoteResult::FileOp(FileOpReply::Failed {
+                reason: FileFailure::OutsideRoot
+            }))
+        ));
+        for reason in [
+            FileFailure::InvalidName,
+            FileFailure::OutsideRoot,
+            FileFailure::RootNotOperable,
+            FileFailure::SourceMissing,
+            FileFailure::NotAFolder,
+            FileFailure::NameTaken,
+            FileFailure::MoveIntoSelf,
+            FileFailure::CrossesFilesystem,
+            FileFailure::PermissionDenied,
+            FileFailure::ReadOnlyFilesystem,
+            FileFailure::Io,
+        ] {
+            let text = file_failure_reason(reason);
+            assert!(!text.is_empty());
+            for program in ["OpenCode", "Grok", "Claude"] {
+                assert!(!text.contains(program));
+            }
+        }
+        // A reply to a root that has since changed is dropped.
+        workspace
+            .move_entry(&path("/project/a"), &path("/project/dir"))
+            .unwrap();
+        let request = next(&mut workspace);
+        workspace.disconnect();
+        workspace.reattach(2).unwrap();
+        assert!(workspace
+            .accept(reply(
+                &request,
+                Operation::FileOpResult {
+                    reply: FileOpReply::Done {
+                        done: FileOpWire::NoChange
+                    }
+                }
+            ))
+            .is_err());
+    }
+
+    #[test]
+    fn the_delete_confirmation_variant_follows_the_servers_recoverability_and_every_failure_is_not_recoverable(
+    ) {
+        let target = path("/project/a.txt");
+        let checked = |workspace: &mut RemoteWorkspace, recoverable| {
+            workspace.begin_delete(target.clone()).unwrap();
+            assert_eq!(
+                workspace
+                    .projection()
+                    .delete
+                    .as_ref()
+                    .map(|flow| flow.stage),
+                Some(DeleteStage::Determining),
+                "no delete action is offered while the determination runs"
+            );
+            let request = next(workspace);
+            assert!(matches!(request.operation, Operation::DeleteCheck { .. }));
+            (request, recoverable)
+        };
+        // Recoverable: ordinary confirmation.
+        let mut workspace = capable(1);
+        let (request, recoverable) = checked(&mut workspace, true);
+        feed(
+            &mut workspace,
+            &request,
+            Operation::DeleteChecked {
+                path: target.clone(),
+                recoverable,
+            },
+        );
+        assert_eq!(
+            workspace.projection().delete.as_ref().unwrap().stage,
+            DeleteStage::Ordinary
+        );
+        // Confirming repeats the determination on the server before removing.
+        workspace.confirm_delete().unwrap();
+        let request = next(&mut workspace);
+        assert!(matches!(
+            request.operation,
+            Operation::DeletePermanent { recheck: true, .. }
+        ));
+        // It is no longer recoverable: nothing was removed, the permanent
+        // confirmation is shown instead.
+        let outcome = workspace
+            .accept(reply(
+                &request,
+                Operation::DeleteResult {
+                    outcome: DeleteWire::NoLongerRecoverable,
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            Some(RemoteResult::Deleted(DeleteWire::NoLongerRecoverable))
+        ));
+        assert_eq!(
+            workspace.projection().delete.as_ref().unwrap().stage,
+            DeleteStage::Permanent
+        );
+        workspace.confirm_delete().unwrap();
+        let request = next(&mut workspace);
+        assert!(matches!(
+            request.operation,
+            Operation::DeletePermanent { recheck: false, .. }
+        ));
+        let done = workspace
+            .accept(reply(
+                &request,
+                Operation::DeleteResult {
+                    outcome: DeleteWire::Removed {
+                        path: target.clone(),
+                        removed: 1,
+                    },
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            done,
+            Some(RemoteResult::Deleted(DeleteWire::Removed { .. }))
+        ));
+        assert!(workspace.projection().delete.is_none());
+
+        // Not recoverable, a refusal, a timeout, a stale or malformed reply
+        // and a lost connection are all the permanent confirmation.
+        let mut workspace = capable(2);
+        let (request, recoverable) = checked(&mut workspace, false);
+        feed(
+            &mut workspace,
+            &request,
+            Operation::DeleteChecked {
+                path: target.clone(),
+                recoverable,
+            },
+        );
+        assert_eq!(
+            workspace.projection().delete.as_ref().unwrap().stage,
+            DeleteStage::Permanent
+        );
+        let mut workspace = capable(3);
+        let (request, _) = checked(&mut workspace, true);
+        feed(
+            &mut workspace,
+            &request,
+            Operation::Error {
+                code: ErrorCode::Unavailable,
+            },
+        );
+        assert_eq!(
+            workspace.projection().delete.as_ref().unwrap().stage,
+            DeleteStage::Permanent
+        );
+        let mut workspace = capable(4);
+        let (_request, _) = checked(&mut workspace, true);
+        workspace
+            .expire(Instant::now() + RPC_BOUND + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            workspace.projection().delete.as_ref().unwrap().stage,
+            DeleteStage::Permanent
+        );
+        let mut workspace = capable(5);
+        let (request, _) = checked(&mut workspace, true);
+        // A reply for another path is malformed; it is refused and the dialog
+        // is the permanent one, never the ordinary one it would have implied.
+        assert!(workspace
+            .accept(reply(
+                &request,
+                Operation::DeleteChecked {
+                    path: path("/project/other"),
+                    recoverable: true,
+                },
+            ))
+            .is_err());
+        assert_eq!(
+            workspace.projection().delete.as_ref().unwrap().stage,
+            DeleteStage::Permanent
+        );
+        let mut workspace = capable(6);
+        let (request, _) = checked(&mut workspace, true);
+        let mut stale = reply(
+            &request,
+            Operation::DeleteChecked {
+                path: target.clone(),
+                recoverable: true,
+            },
+        );
+        stale.identity.epoch += 1;
+        assert!(workspace.accept(stale).is_err());
+        workspace.disconnect();
+        assert_eq!(
+            workspace.projection().delete.as_ref().unwrap().stage,
+            DeleteStage::Permanent
+        );
+        // Confirming over a lost connection is refused with the transport reason.
+        assert_eq!(workspace.confirm_delete(), Err(ActionError::ConnectionLost));
+        assert!(workspace.next_command().is_none());
+        // Cancelling removes the dialog and sends nothing.
+        let mut workspace = capable(7);
+        let _ = checked(&mut workspace, true);
+        workspace.cancel_delete();
+        assert!(workspace.projection().delete.is_none());
+    }
+
+    #[test]
+    fn media_bytes_are_gathered_only_up_to_the_cap_and_an_over_cap_file_transfers_nothing() {
+        let mut workspace = capable(1);
+        workspace.read_media(path("/project/p.png")).unwrap();
+        let request = next(&mut workspace);
+        let frame = |state, size, offset, data: &[u8], done| {
+            reply(
+                &request,
+                Operation::MediaResult {
+                    path: path("/project/p.png"),
+                    state,
+                    size,
+                    offset,
+                    data: Chunk::new(data.to_vec()).unwrap(),
+                    done,
+                },
+            )
+        };
+        assert_eq!(
+            workspace
+                .accept(frame(MediaState::Loaded, 6, 0, b"abc", false))
+                .unwrap(),
+            None
+        );
+        let Some(RemoteResult::Media {
+            bytes, state, size, ..
+        }) = workspace
+            .accept(frame(MediaState::Loaded, 6, 3, b"def", true))
+            .unwrap()
+        else {
+            panic!("media result")
+        };
+        assert_eq!(
+            (state, size, bytes.as_slice()),
+            (MediaState::Loaded, 6, &b"abcdef"[..])
+        );
+        workspace.read_media(path("/project/p.png")).unwrap();
+        let request = next(&mut workspace);
+        let too_large = reply(
+            &request,
+            Operation::MediaResult {
+                path: path("/project/p.png"),
+                state: MediaState::TooLarge,
+                size: 20 * 1024 * 1024,
+                offset: 0,
+                data: Chunk::new(vec![]).unwrap(),
+                done: true,
+            },
+        );
+        assert!(matches!(
+            workspace.accept(too_large).unwrap(),
+            Some(RemoteResult::Media { state: MediaState::TooLarge, bytes, .. }) if bytes.is_empty()
+        ));
+        // A stream that is cut short (ends before its stated size) is refused.
+        workspace.read_media(path("/project/p.png")).unwrap();
+        let request = next(&mut workspace);
+        let short = reply(
+            &request,
+            Operation::MediaResult {
+                path: path("/project/p.png"),
+                state: MediaState::Loaded,
+                size: 10,
+                offset: 0,
+                data: Chunk::new(b"abc".to_vec()).unwrap(),
+                done: true,
+            },
+        );
+        assert!(short.validate().is_err());
+    }
+
+    #[test]
+    fn diff_text_reads_back_as_the_same_diff_the_local_read_produces() {
+        let mut workspace = capable(1);
+        workspace
+            .read_diff(DiffSide::WorkingTree, path("/project/a.txt"), None)
+            .unwrap();
+        let request = next(&mut workspace);
+        let text =
+            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n one\n+two\n";
+        let done = workspace
+            .accept(reply(
+                &request,
+                Operation::DiffResult {
+                    state: DiffState::Text,
+                    offset: 0,
+                    data: Chunk::new(text.as_bytes().to_vec()).unwrap(),
+                    done: true,
+                },
+            ))
+            .unwrap();
+        let Some(RemoteResult::Diff(diff)) = done else {
+            panic!("a diff result")
+        };
+        let parsed = diff.into_read();
+        assert_eq!(
+            parsed,
+            made_remote::git_diff::GitDiffRead::Ready(made_remote::git_diff::parse_diff(
+                text, false
+            ))
+        );
+        // A diff the server marked too large, and a failed read.
+        workspace
+            .read_diff(DiffSide::Untracked, path("/project/n.txt"), None)
+            .unwrap();
+        let request = next(&mut workspace);
+        let Some(RemoteResult::Diff(diff)) = workspace
+            .accept(reply(
+                &request,
+                Operation::DiffResult {
+                    state: DiffState::TooLarge,
+                    offset: 0,
+                    data: Chunk::new(vec![]).unwrap(),
+                    done: true,
+                },
+            ))
+            .unwrap()
+        else {
+            panic!("a diff result")
+        };
+        assert_eq!(
+            diff.into_read(),
+            made_remote::git_diff::GitDiffRead::TooLarge
+        );
+        workspace
+            .read_diff(DiffSide::Staged, path("/project/n.txt"), None)
+            .unwrap();
+        let request = next(&mut workspace);
+        let Some(RemoteResult::Diff(diff)) = workspace
+            .accept(reply(
+                &request,
+                Operation::DiffResult {
+                    state: DiffState::Unavailable,
+                    offset: 0,
+                    data: Chunk::new(b"git is not available".to_vec()).unwrap(),
+                    done: true,
+                },
+            ))
+            .unwrap()
+        else {
+            panic!("a diff result")
+        };
+        assert!(matches!(
+            diff.into_read(),
+            made_remote::git_diff::GitDiffRead::Unavailable { reason } if reason == "git is not available"
+        ));
+    }
+
+    fn list_reply(request: &WireEnvelope, read: &BranchListRead) -> WireEnvelope {
+        let bytes = serde_json::to_vec(read).unwrap();
+        reply(
+            request,
+            Operation::BranchListResult {
+                offset: 0,
+                data: Chunk::new(bytes).unwrap(),
+                done: true,
+            },
+        )
+    }
+
+    fn branch_list() -> BranchListRead {
+        BranchListRead::Ready(BranchList {
+            current: Some("main".into()),
+            locals: vec![LocalBranch {
+                name: "main".into(),
+                upstream: None,
+            }],
+            remotes: vec![],
+        })
+    }
+
+    #[test]
+    fn a_branch_write_still_running_past_the_rpc_bound_is_running_not_failed_or_unknown() {
+        let mut workspace = capable(1);
+        let now = Instant::now();
+        workspace
+            .start_branch_write(BranchWrite::Switch { name: "dev".into() })
+            .unwrap();
+        assert_eq!(
+            workspace.projection().branch_write.as_ref().unwrap().phase,
+            BranchWritePhase::Starting
+        );
+        let start = next(&mut workspace);
+        assert!(matches!(
+            start.operation,
+            Operation::BranchWriteStart { .. }
+        ));
+        // The acknowledgement arrives within the bound.
+        workspace
+            .accept(reply(
+                &start,
+                Operation::BranchWriteStarted {
+                    write_id: 7,
+                    fresh: true,
+                },
+            ))
+            .unwrap();
+        assert_eq!(
+            workspace.projection().branch_write.as_ref().unwrap().phase,
+            BranchWritePhase::Running { write_id: 7 }
+        );
+        // A second write is refused while one is running: one write at a time.
+        assert_eq!(
+            workspace.start_branch_write(BranchWrite::Create { name: "x".into() }),
+            Err(ActionError::Busy)
+        );
+        // Far past the 10 s bound and the 9 s git deadline, with the connection
+        // alive: each status read is answered `Running`; the row never turns
+        // failed or unknown.
+        let mut clock = now;
+        for round in 0..20 {
+            clock += Duration::from_secs(1);
+            workspace.poll_branch_write(clock);
+            let status = next(&mut workspace);
+            assert!(matches!(
+                status.operation,
+                Operation::BranchWriteStatus { write_id: 7 }
+            ));
+            // No second poll while the first is unanswered.
+            workspace.poll_branch_write(clock);
+            assert!(workspace.next_command().is_none());
+            workspace
+                .accept(reply(
+                    &status,
+                    Operation::BranchWriteState {
+                        write_id: 7,
+                        state: WriteState::Running,
+                    },
+                ))
+                .unwrap();
+            let phase = workspace
+                .projection()
+                .branch_write
+                .as_ref()
+                .unwrap()
+                .phase
+                .clone();
+            assert_eq!(
+                phase,
+                BranchWritePhase::Running { write_id: 7 },
+                "round {round}"
+            );
+            let _ = workspace.expire(clock);
+            assert!(workspace.take_lost().is_empty());
+        }
+        assert!(clock - now > RPC_BOUND);
+        // Polling is bounded: not faster than the interval.
+        workspace.poll_branch_write(clock + WRITE_POLL_INTERVAL / 4);
+        assert!(workspace.next_command().is_none());
+        // The result arrives with the completion; the list is read again.
+        workspace.poll_branch_write(clock + WRITE_POLL_INTERVAL * 2);
+        let status = next(&mut workspace);
+        let done = workspace
+            .accept(reply(
+                &status,
+                Operation::BranchWriteState {
+                    write_id: 7,
+                    state: WriteState::Finished {
+                        outcome: BranchOutcome::Refused {
+                            message: "local changes would be overwritten".into(),
+                        },
+                    },
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            done,
+            Some(RemoteResult::BranchWrite(BranchWritePhase::Finished(
+                BranchOutcome::Refused { .. }
+            )))
+        ));
+        let reread = next(&mut workspace);
+        assert!(matches!(reread.operation, Operation::BranchRead));
+        let Some(RemoteResult::Branches(list)) = workspace
+            .accept(list_reply(&reread, &branch_list()))
+            .unwrap()
+        else {
+            panic!("the list is read again")
+        };
+        assert_eq!(list, branch_list());
+        // The next write may start.
+        workspace.clear_branch_write();
+        assert!(workspace
+            .start_branch_write(BranchWrite::Delete { name: "x".into() })
+            .is_ok());
+    }
+
+    #[test]
+    fn a_branch_write_outcome_is_unknown_only_when_the_connection_is_lost_and_is_never_retried() {
+        let mut workspace = capable(1);
+        workspace
+            .start_branch_write(BranchWrite::Create {
+                name: "feature".into(),
+            })
+            .unwrap();
+        let start = next(&mut workspace);
+        workspace
+            .accept(reply(
+                &start,
+                Operation::BranchWriteStarted {
+                    write_id: 3,
+                    fresh: true,
+                },
+            ))
+            .unwrap();
+        // The connection drops mid-operation.
+        workspace.disconnect();
+        assert_eq!(
+            workspace.projection().branch_write.as_ref().unwrap().phase,
+            BranchWritePhase::Unknown
+        );
+        assert!(workspace
+            .take_lost()
+            .iter()
+            .any(|lost| lost.kind == ActionKind::BranchWrite));
+        // After reconnect: nothing retried, and the branch is read again.
+        workspace.reattach(2).unwrap();
+        features(&mut workspace);
+        while let Some(request) = workspace.next_command() {
+            assert!(!matches!(
+                request.operation,
+                Operation::BranchWriteStart { .. } | Operation::BranchWriteStatus { .. }
+            ));
+        }
+        workspace.read_branches().unwrap();
+        assert!(matches!(
+            next(&mut workspace).operation,
+            Operation::BranchRead
+        ));
+        // A server that no longer knows the write (it restarted) is the same
+        // honest unknown, shown after the list is read.
+        let mut other = capable(2);
+        other
+            .start_branch_write(BranchWrite::Switch { name: "x".into() })
+            .unwrap();
+        let start = next(&mut other);
+        feed(
+            &mut other,
+            &start,
+            Operation::BranchWriteStarted {
+                write_id: 9,
+                fresh: true,
+            },
+        );
+        other.poll_branch_write(Instant::now() + Duration::from_secs(2));
+        let status = next(&mut other);
+        feed(
+            &mut other,
+            &status,
+            Operation::BranchWriteState {
+                write_id: 9,
+                state: WriteState::Unknown,
+            },
+        );
+        assert_eq!(
+            other.projection().branch_write.as_ref().unwrap().phase,
+            BranchWritePhase::Unknown
+        );
+        // Another write is still running on the server: this start is not
+        // started and the running one stays.
+        let mut busy = capable(3);
+        busy.start_branch_write(BranchWrite::Create { name: "y".into() })
+            .unwrap();
+        let start = next(&mut busy);
+        feed(
+            &mut busy,
+            &start,
+            Operation::BranchWriteStarted {
+                write_id: 5,
+                fresh: false,
+            },
+        );
+        assert_eq!(
+            busy.projection().branch_write.as_ref().unwrap().phase,
+            BranchWritePhase::Busy,
+            "another operation is running: this request's label is not shown for it"
+        );
+        busy.clear_branch_write();
+        assert!(busy.projection().branch_write.is_none());
+    }
+
+    #[test]
+    fn a_start_not_acknowledged_within_the_rpc_bound_is_never_left_starting() {
+        let mut workspace = capable(1);
+        workspace
+            .start_branch_write(BranchWrite::Create { name: "f".into() })
+            .unwrap();
+        let _start = next(&mut workspace);
+        assert!(workspace
+            .expire(Instant::now() + RPC_BOUND / 2)
+            .unwrap()
+            .is_empty());
+        let _ = workspace.expire(Instant::now() + RPC_BOUND + Duration::from_secs(1));
+        assert!(
+            matches!(
+                workspace.projection().branch_write.as_ref().unwrap().phase,
+                BranchWritePhase::Finished(BranchOutcome::Unavailable { .. })
+            ),
+            "{:?}",
+            workspace.projection().branch_write
+        );
+        // The row can be dismissed and the next write starts.
+        workspace.clear_branch_write();
+        assert!(workspace
+            .start_branch_write(BranchWrite::Create { name: "g".into() })
+            .is_ok());
+    }
+
+    #[test]
+    fn a_root_change_never_leaves_a_branch_write_starting_and_keeps_a_running_one() {
+        let mut workspace = capable(1);
+        workspace
+            .start_branch_write(BranchWrite::Create { name: "f".into() })
+            .unwrap();
+        let _start = next(&mut workspace);
+        workspace.select_root(path("/project/next")).unwrap();
+        assert!(
+            matches!(
+                workspace.projection().branch_write.as_ref().unwrap().phase,
+                BranchWritePhase::Finished(BranchOutcome::Unavailable { .. })
+            ),
+            "{:?}",
+            workspace.projection().branch_write
+        );
+        // A write the server is running stays followed across the change.
+        let mut other = capable(2);
+        other
+            .start_branch_write(BranchWrite::Create { name: "f".into() })
+            .unwrap();
+        let start = next(&mut other);
+        feed(
+            &mut other,
+            &start,
+            Operation::BranchWriteStarted {
+                write_id: 4,
+                fresh: true,
+            },
+        );
+        other.select_root(path("/project/next")).unwrap();
+        assert_eq!(
+            other.projection().branch_write.as_ref().unwrap().phase,
+            BranchWritePhase::Running { write_id: 4 }
+        );
+    }
+
+    fn expect_ignored(
+        workspace: &mut RemoteWorkspace,
+        request: &WireEnvelope,
+        operation: Operation,
+    ) {
+        assert!(
+            workspace.accept(reply(request, operation)).is_err(),
+            "a forged reply must not be applied"
+        );
+        let lost = workspace.take_lost();
+        assert!(
+            lost.iter()
+                .any(|failure| matches!(failure.kind, ActionKind::FileOp | ActionKind::Delete)),
+            "and it is reported: {lost:?}"
+        );
+    }
+
+    #[test]
+    fn replies_that_name_other_paths_than_the_request_are_ignored_with_a_failure() {
+        let created = |p: &str| Operation::FileOpResult {
+            reply: FileOpReply::Done {
+                done: FileOpWire::Created {
+                    path: path(p),
+                    directory: false,
+                },
+            },
+        };
+        let moved = |from: &str, to: &str| Operation::FileOpResult {
+            reply: FileOpReply::Done {
+                done: FileOpWire::Moved {
+                    from: path(from),
+                    to: path(to),
+                    directory: false,
+                },
+            },
+        };
+        // A creation outside the folder asked for, in another folder, with
+        // another name, or outside the root.
+        for forged in [
+            "/etc/passwd",
+            "/project/other/x.txt",
+            "/project/dir/y.txt",
+            "/project/dir/sub/x.txt",
+        ] {
+            let mut workspace = capable(1);
+            workspace
+                .create_entry(&path("/project/dir"), "x.txt", false)
+                .unwrap();
+            let request = next(&mut workspace);
+            expect_ignored(&mut workspace, &request, created(forged));
+        }
+        // A rename that moved something else, or to another place.
+        for (from, to) in [
+            ("/project/zzz", "/project/b.txt"),
+            ("/project/a.txt", "/project/dir/b.txt"),
+            ("/project/a.txt", "/etc/b.txt"),
+        ] {
+            let mut workspace = capable(1);
+            workspace
+                .rename_entry(&path("/project/a.txt"), "b.txt")
+                .unwrap();
+            let request = next(&mut workspace);
+            expect_ignored(&mut workspace, &request, moved(from, to));
+        }
+        // A move that lands elsewhere than inside the destination.
+        for (from, to) in [
+            ("/project/a.txt", "/project/a.txt"),
+            ("/project/a.txt", "/project/other/a.txt"),
+            ("/project/a.txt", "/etc/a.txt"),
+        ] {
+            let mut workspace = capable(1);
+            workspace
+                .move_entry(&path("/project/a.txt"), &path("/project/dir"))
+                .unwrap();
+            let request = next(&mut workspace);
+            expect_ignored(&mut workspace, &request, moved(from, to));
+        }
+        // The genuine replies still apply.
+        let mut workspace = capable(1);
+        workspace
+            .create_entry(&path("/project/dir"), "x.txt", false)
+            .unwrap();
+        let request = next(&mut workspace);
+        assert!(workspace
+            .accept(reply(&request, created("/project/dir/x.txt")))
+            .is_ok());
+        workspace
+            .move_entry(&path("/project/a.txt"), &path("/project/dir"))
+            .unwrap();
+        let request = next(&mut workspace);
+        assert!(workspace
+            .accept(reply(
+                &request,
+                moved("/project/a.txt", "/project/dir/a.txt")
+            ))
+            .is_ok());
+        // A deletion that says it removed something else.
+        let mut workspace = capable(1);
+        workspace.begin_delete(path("/project/a.txt")).unwrap();
+        let check = next(&mut workspace);
+        feed(
+            &mut workspace,
+            &check,
+            Operation::DeleteChecked {
+                path: path("/project/a.txt"),
+                recoverable: false,
+            },
+        );
+        workspace.confirm_delete().unwrap();
+        let delete = next(&mut workspace);
+        expect_ignored(
+            &mut workspace,
+            &delete,
+            Operation::DeleteResult {
+                outcome: DeleteWire::Removed {
+                    path: path("/project/b.txt"),
+                    removed: 1,
+                },
+            },
+        );
+    }
+}

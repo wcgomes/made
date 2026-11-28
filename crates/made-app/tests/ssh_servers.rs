@@ -48,6 +48,11 @@ fn capabilities() -> Capabilities {
         helper_version: "1".into(),
         grok: false,
         python3: false,
+        editing: false,
+        media: false,
+        file_ops: false,
+        git_diff: false,
+        git_branches: false,
     }
 }
 

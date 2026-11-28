@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     git::{reports_error, GitCommand, GitRunError, GitRunner, Run},
     sanitize::sanitize_display,
@@ -27,7 +29,7 @@ const DEFAULT_DIFF_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_REASON_CHARS: usize = 512;
 
 /// Which versions a diff compares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiffSide {
     /// A row of `Staged Changes`: the staged version against the last commit.
     Staged,
@@ -175,8 +177,22 @@ impl GitRunner {
     ///
     /// `directory` is the explorer root; request paths are relative to it.
     pub fn read_diff(&self, directory: &Path, request: &DiffRequest) -> GitDiffRead {
+        match self.read_diff_text(directory, request) {
+            DiffText::Text(text) => {
+                GitDiffRead::Ready(parse_diff(&text, request.original.is_some()))
+            }
+            DiffText::TooLarge => GitDiffRead::TooLarge,
+            DiffText::Unavailable { reason } => GitDiffRead::Unavailable { reason },
+        }
+    }
+
+    /// The unparsed output of [`Self::read_diff`], for the remote companion to
+    /// send as it is: the client parses it with [`parse_diff`], so a diff
+    /// means the same on both sides and its wire size stays the size git
+    /// printed.
+    pub fn read_diff_text(&self, directory: &Path, request: &DiffRequest) -> DiffText {
         let Some(operands) = operands(request) else {
-            return unavailable("the path is not a relative file path");
+            return text_unavailable("the path is not a relative file path");
         };
         let command = match request.side {
             DiffSide::Staged => GitCommand::DiffStaged,
@@ -190,9 +206,9 @@ impl GitRunner {
                 Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {}
                 // The file was removed since the row was listed: no change.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return GitDiffRead::Ready(parse_diff("", false));
+                    return DiffText::Text(String::new());
                 }
-                _ => return unavailable("the path is not a file"),
+                _ => return text_unavailable("the path is not a file"),
             }
         }
         let limits = self.limits();
@@ -200,7 +216,7 @@ impl GitRunner {
         let overrides = if command.compares_working_tree() {
             match self.filter_overrides(directory, true, deadline) {
                 Ok(overrides) => overrides,
-                Err(error) => return unavailable(&error.to_string()),
+                Err(error) => return text_unavailable(&error.to_string()),
             }
         } else {
             Vec::new()
@@ -218,19 +234,30 @@ impl GitRunner {
         match self.spawn(&run, &overrides, directory, true, deadline) {
             // `diff --no-index` exits 1 for a difference and for a file it could
             // not read: an error on stderr is not a diff.
-            Ok(output) if reports_error(&output.stderr) => unavailable(&output.stderr),
-            Ok(output) => {
-                let text = String::from_utf8_lossy(&output.stdout);
-                GitDiffRead::Ready(parse_diff(&text, request.original.is_some()))
-            }
-            Err(GitRunError::OutputLimit) => GitDiffRead::TooLarge,
-            Err(error) => unavailable(&error.to_string()),
+            Ok(output) if reports_error(&output.stderr) => text_unavailable(&output.stderr),
+            Ok(output) => DiffText::Text(String::from_utf8_lossy(&output.stdout).into_owned()),
+            Err(GitRunError::OutputLimit) => DiffText::TooLarge,
+            Err(error) => text_unavailable(&error.to_string()),
         }
     }
 }
 
-fn unavailable(reason: &str) -> GitDiffRead {
-    GitDiffRead::Unavailable {
+/// Outcome of a diff read before parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffText {
+    /// Git's diff output (lossy UTF-8), at most [`MAX_DIFF_BYTES`].
+    Text(String),
+    /// The diff is larger than [`MAX_DIFF_BYTES`].
+    TooLarge,
+    /// The read failed, was refused or git could not run.
+    Unavailable {
+        /// Why.
+        reason: String,
+    },
+}
+
+fn text_unavailable(reason: &str) -> DiffText {
+    DiffText::Unavailable {
         reason: sanitize_display(reason, MAX_REASON_CHARS),
     }
 }
