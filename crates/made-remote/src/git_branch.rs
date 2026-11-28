@@ -192,7 +192,16 @@ impl GitRunner {
             }) if stderr.is_empty() => None,
             Err(error) => return unavailable_list(&error),
         };
-        BranchListRead::Ready(parse_branches(&list.stdout, current))
+        let remotes = match self.read_fixed(GitCommand::RemoteList, directory, deadline, cap) {
+            Ok(output) => output,
+            Err(error) => return unavailable_list(&error),
+        };
+        let remote_names: Vec<&str> = std::str::from_utf8(&remotes.stdout)
+            .unwrap_or_default()
+            .lines()
+            .filter(|name| !name.is_empty())
+            .collect();
+        BranchListRead::Ready(parse_branches(&list.stdout, current, &remote_names))
     }
 
     fn read_fixed(
@@ -421,7 +430,10 @@ fn check_name(name: &str) -> Result<(), String> {
 
 /// Parse `for-each-ref` records (`refname NUL symref NUL upstream`). A record
 /// that is not UTF-8 is skipped, so a name shown is exactly the name acted on.
-fn parse_branches(output: &[u8], current: Option<String>) -> BranchList {
+///
+/// A remote-tracking ref belongs to the longest configured remote name that
+/// prefixes it; a ref under no configured remote is left out.
+fn parse_branches(output: &[u8], current: Option<String>, remote_names: &[&str]) -> BranchList {
     let mut locals = Vec::new();
     let mut remotes = Vec::new();
     for record in output.split(|byte| *byte == b'\n') {
@@ -446,13 +458,18 @@ fn parse_branches(output: &[u8], current: Option<String>) -> BranchList {
             if !symref.is_empty() {
                 continue;
             }
-            if let Some((remote, name)) = rest.split_once('/') {
-                if !remote.is_empty() && !name.is_empty() {
-                    remotes.push(RemoteBranch {
-                        remote: remote.to_owned(),
-                        name: name.to_owned(),
-                    });
-                }
+            let owner = remote_names
+                .iter()
+                .filter_map(|remote| {
+                    let name = rest.strip_prefix(remote)?.strip_prefix('/')?;
+                    (!name.is_empty()).then_some((*remote, name))
+                })
+                .max_by_key(|(remote, _)| remote.len());
+            if let Some((remote, name)) = owner {
+                remotes.push(RemoteBranch {
+                    remote: remote.to_owned(),
+                    name: name.to_owned(),
+                });
             }
         }
     }

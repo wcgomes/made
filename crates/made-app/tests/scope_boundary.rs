@@ -319,7 +319,8 @@ fn the_read_allowlist_stays_read_only() {
                 "config",
                 "diff",
                 "for-each-ref",
-                "symbolic-ref"
+                "symbolic-ref",
+                "remote"
             ]
             .contains(&args[0]),
             "{}",

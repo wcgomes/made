@@ -90,6 +90,10 @@ const BRANCH_LIST_ARGS: &[&str] = &[
 // The checked-out branch, also on a branch with no commit yet. Exits 1 on a
 // detached HEAD.
 const BRANCH_CURRENT_ARGS: &[&str] = &["symbolic-ref", "--short", "-q", "HEAD"];
+// The configured remote names, one per line. Lists configuration only; it
+// contacts no remote. Needed to split `refs/remotes/<remote>/<branch>` exactly,
+// because a remote name may contain `/`.
+const REMOTE_LIST_ARGS: &[&str] = &["remote"];
 const FILTER_DRIVERS_UNSCOPED_ARGS: &[&str] = &[
     "config",
     "--name-only",
@@ -224,6 +228,7 @@ pub const READ_ONLY_GIT_ARGUMENTS: &[&[&str]] = &[
     DIFF_UNTRACKED_ARGS,
     BRANCH_LIST_ARGS,
     BRANCH_CURRENT_ARGS,
+    REMOTE_LIST_ARGS,
 ];
 
 /// Read-only git command surface.
@@ -282,11 +287,13 @@ pub enum GitCommand {
     BranchList,
     /// `symbolic-ref --short -q HEAD`: the current branch name.
     BranchCurrent,
+    /// `remote`: the configured remote names.
+    RemoteList,
 }
 
 impl GitCommand {
     /// Every command the module can run.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::ShowToplevel,
         Self::Branch,
         Self::GitDir,
@@ -302,6 +309,7 @@ impl GitCommand {
         Self::DiffUntracked,
         Self::BranchList,
         Self::BranchCurrent,
+        Self::RemoteList,
     ];
 
     /// Fixed argument vector for this command.
@@ -322,6 +330,7 @@ impl GitCommand {
             Self::DiffUntracked => DIFF_UNTRACKED_ARGS,
             Self::BranchList => BRANCH_LIST_ARGS,
             Self::BranchCurrent => BRANCH_CURRENT_ARGS,
+            Self::RemoteList => REMOTE_LIST_ARGS,
         }
     }
 
@@ -361,6 +370,7 @@ impl GitCommand {
             Self::DiffUntracked => "diff-untracked",
             Self::BranchList => "branch-list",
             Self::BranchCurrent => "branch-current",
+            Self::RemoteList => "remote-list",
         }
     }
 }

@@ -223,9 +223,13 @@ fn filter_script(base: &Path, name: &str) -> (PathBuf, PathBuf) {
 
 #[test]
 fn the_branch_reads_join_the_closed_read_set_and_stay_read_only() {
-    assert_eq!(GitCommand::ALL.len(), 15);
+    assert_eq!(GitCommand::ALL.len(), 16);
     assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
-    for command in [GitCommand::BranchList, GitCommand::BranchCurrent] {
+    for command in [
+        GitCommand::BranchList,
+        GitCommand::BranchCurrent,
+        GitCommand::RemoteList,
+    ] {
         assert!(GitCommand::ALL.contains(&command));
         assert!(is_read_only_git_args(command.args()), "{}", command.label());
         assert!(!command.takes_operands());
@@ -235,6 +239,7 @@ fn the_branch_reads_join_the_closed_read_set_and_stay_read_only() {
         &["symbolic-ref", "--short", "-q", "HEAD"]
     );
     assert_eq!(GitCommand::BranchList.args()[0], "for-each-ref");
+    assert_eq!(GitCommand::RemoteList.args(), &["remote"]);
     for args in READ_ONLY_GIT_ARGUMENTS {
         assert!(
             [
@@ -245,7 +250,8 @@ fn the_branch_reads_join_the_closed_read_set_and_stay_read_only() {
                 "config",
                 "diff",
                 "for-each-ref",
-                "symbolic-ref"
+                "symbolic-ref",
+                "remote"
             ]
             .contains(&args[0]),
             "{args:?}"
@@ -1536,4 +1542,85 @@ fn a_name_git_cannot_create_beside_an_existing_branch_is_refused_with_nothing_le
     assert!(message.contains("feature"), "{message}");
     assert_eq!(branches(&repository), before);
     assert_eq!(head(&repository), "main");
+}
+
+#[test]
+fn remote_names_are_resolved_exactly_by_the_longest_configured_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    // Remotes `a` and `a/b` coexist; `refs/remotes/a/b/topic` belongs to the
+    // longer one, `refs/remotes/a/d/e` to `a`, and a ref under no configured
+    // remote is not listed.
+    // (`a` maps only `c`, as git refuses to set up tracking where two
+    // remotes' refspecs overlap.)
+    for (remote, refspec) in [
+        ("a", "+refs/heads/c:refs/remotes/a/c"),
+        ("a/b", "+refs/heads/*:refs/remotes/a/b/*"),
+    ] {
+        git_run(
+            &repository,
+            &[
+                "config",
+                &format!("remote.{remote}.url"),
+                "https://example.invalid/never-contacted.git",
+            ],
+        );
+        git_run(
+            &repository,
+            &["config", &format!("remote.{remote}.fetch"), refspec],
+        );
+    }
+    let commit = git_run(&repository, &["rev-parse", "feature/a"]);
+    for name in ["a/b/topic", "a/d/e", "a/c", "stray/x"] {
+        git_run(
+            &repository,
+            &["update-ref", &format!("refs/remotes/{name}"), &commit],
+        );
+    }
+    let runner = GitRunner::new();
+    let listed = remote_names(&list(&runner, &repository));
+    assert!(listed.contains(&"a/b/topic".to_owned()));
+    assert!(listed.contains(&"a/d/e".to_owned()));
+    assert!(listed.contains(&"a/c".to_owned()));
+    assert!(
+        !listed.iter().any(|name| name.starts_with("stray")),
+        "{listed:?}"
+    );
+    let pairs: Vec<_> = list(&runner, &repository)
+        .remotes
+        .into_iter()
+        .filter(|branch| branch.remote.starts_with('a'))
+        .map(|branch| (branch.remote, branch.name))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("a".to_owned(), "c".to_owned()),
+            ("a".to_owned(), "d/e".to_owned()),
+            ("a/b".to_owned(), "topic".to_owned()),
+        ]
+    );
+    // A choice acts on the exact remote: the local branch `topic` tracks
+    // `a/b/topic`.
+    assert_eq!(
+        runner.write_branch(&repository, &remote("a/b", "topic")),
+        BranchOutcome::Done
+    );
+    assert_eq!(head(&repository), "topic");
+    assert_eq!(
+        git_run(
+            &repository,
+            &["rev-parse", "--abbrev-ref", "topic@{upstream}"]
+        ),
+        "a/b/topic"
+    );
+    // The same split names are unknown for the wrong remote.
+    assert!(matches!(
+        runner.write_branch(&repository, &remote("a", "topic")),
+        BranchOutcome::Invalid { .. }
+    ));
+    assert!(matches!(
+        runner.write_branch(&repository, &remote("stray", "x")),
+        BranchOutcome::Invalid { .. }
+    ));
 }
