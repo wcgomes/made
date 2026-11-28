@@ -1853,22 +1853,16 @@ mod review_findings {
             quitting.elapsed() < Duration::from_secs(5),
             "quitting waited for git"
         );
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            let alive = Command::new("kill")
-                .args(["-0", &pid])
-                .output()
-                .map(|output| output.status.success())
-                .unwrap_or(false);
-            if !alive {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the write's child survived shutdown"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        // Dead (or a zombie waiting to be reaped) the moment quitting returns.
+        let state = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .unwrap_or_default();
+        assert!(
+            state.is_empty() || state.starts_with('Z'),
+            "the write's child was still running after quitting: {state:?}"
+        );
     }
 
     #[test]

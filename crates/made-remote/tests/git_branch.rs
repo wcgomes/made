@@ -2415,3 +2415,119 @@ fn a_descendant_holding_git_s_pipes_stalls_neither_a_read_nor_a_write() {
     assert!(pid_is_gone(&read_pid), "the read's holder survived");
     assert!(pid_is_gone(&write_pid), "the write's holder survived");
 }
+
+// --- round four: incomplete output, quitting during the reads before a write ----------
+
+/// A pipe holder in its own session (so the sweep of git's process group
+/// misses it) makes a read fail rather than look like an empty success, and
+/// a write keep git's exit status with a note that its output is incomplete.
+#[cfg(unix)]
+#[test]
+fn a_pipe_holder_outside_git_s_group_fails_a_read_and_flags_a_write() {
+    let perl = Command::new("perl")
+        .arg("-v")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    if !perl {
+        eprintln!("SKIPPED a_pipe_holder_outside_git_s_group: perl is not installed");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let read_pid = base.join("session-read.pid");
+    let write_pid = base.join("session-write.pid");
+    let holder = |pid: &Path| {
+        format!(
+            "perl -MPOSIX -e 'exit 0 if fork; POSIX::setsid(); open(F, \">{}\"); print F $$; close F; sleep 30'",
+            pid.display()
+        )
+    };
+    let holding = script(
+        &base,
+        "session-git.sh",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*for-each-ref*) {read}; exit 0 ;;\n*' branch '*) {write}; exit 0 ;;\nesac\nexec git \"$@\"\n",
+            read = holder(&read_pid),
+            write = holder(&write_pid)
+        ),
+    );
+    let runner = GitRunner::with_limits(&holding, GitLimits::BOUNDED);
+    let started = Instant::now();
+    assert!(
+        matches!(
+            runner.read_branches(&repository),
+            BranchListRead::Unavailable { .. }
+        ),
+        "an unclosed pipe looked like an empty list"
+    );
+    let outcome = runner.write_branch(&repository, &delete("fix-b"));
+    assert!(started.elapsed() < Duration::from_secs(8));
+    let BranchOutcome::DoneWithWarning { message } = outcome else {
+        panic!("git's real exit status was lost: {outcome:?}");
+    };
+    assert!(message.contains("incomplete"), "{message}");
+    for pid_file in [&read_pid, &write_pid] {
+        if let Ok(pid) = fs::read_to_string(pid_file) {
+            let _ = Command::new("kill").args(["-9", pid.trim()]).output();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn quitting_during_the_reads_before_a_write_never_starts_the_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let log = base.join("argv.log");
+    // The hook-configuration read, which precedes every write, is slow.
+    let slow_read = script(
+        &base,
+        "slow-read-git.sh",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *--get-regexp*hook*) sleep 1.5 ;; esac\nexec git \"$@\"\n",
+            log.display()
+        ),
+    );
+    let runner = GitRunner::with_limits(&slow_read, GitLimits::BOUNDED);
+    let before = branches(&repository);
+
+    let abort = std::sync::Arc::new(AtomicBool::new(false));
+    let trigger = std::sync::Arc::clone(&abort);
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        trigger.store(true, Ordering::SeqCst);
+    });
+    let control = WriteControl {
+        abort: Some(&abort),
+        ..WriteControl::default()
+    };
+    let started = Instant::now();
+    let outcome = runner.write_branch_with(&repository, &create("topic"), &control);
+    stopper.join().unwrap();
+    assert!(
+        matches!(outcome, BranchOutcome::Unavailable { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "the read ignored the quit"
+    );
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(
+        !logged.lines().any(|line| line.contains(" switch ")),
+        "a write was started while quitting: {logged}"
+    );
+    assert_eq!(branches(&repository), before);
+
+    // Already quitting: nothing is spawned at all.
+    fs::remove_file(&log).unwrap();
+    let outcome = runner.write_branch_with(&repository, &switch("feature/a"), &control);
+    assert!(
+        matches!(outcome, BranchOutcome::Unavailable { .. }),
+        "{outcome:?}"
+    );
+    assert!(!log.exists(), "git was started after quitting began");
+}

@@ -11,6 +11,7 @@
 use std::{
     ffi::OsString,
     path::Path,
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
@@ -218,6 +219,14 @@ impl GitRunner {
     /// branch. Two fixed reads of the closed read set under the hardening of
     /// every read; nothing is fetched.
     pub fn read_branches(&self, directory: &Path) -> BranchListRead {
+        self.read_branches_abortable(directory, None)
+    }
+
+    fn read_branches_abortable(
+        &self,
+        directory: &Path,
+        abort: Option<&AtomicBool>,
+    ) -> BranchListRead {
         let limits = self.limits();
         let deadline = Some(Instant::now() + limits.deadline.unwrap_or(DEFAULT_READ_DEADLINE));
         let cap = Some(
@@ -225,21 +234,23 @@ impl GitRunner {
                 .max_output_bytes
                 .unwrap_or(crate::protocol::MAX_GIT_BYTES),
         );
-        let list = match self.read_fixed(GitCommand::BranchList, directory, deadline, cap) {
+        let list = match self.read_fixed(GitCommand::BranchList, directory, deadline, cap, abort) {
             Ok(output) => output,
             Err(error) => return unavailable_list(&error),
         };
-        let current = match self.read_fixed(GitCommand::BranchCurrent, directory, deadline, cap) {
-            Ok(output) => Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-                .filter(|name| !name.is_empty()),
-            // `symbolic-ref -q` exits 1, quietly, on a detached HEAD.
-            Err(GitRunError::Failed {
-                code: Some(1),
-                stderr,
-            }) if stderr.is_empty() => None,
-            Err(error) => return unavailable_list(&error),
-        };
-        let remotes = match self.read_fixed(GitCommand::RemoteList, directory, deadline, cap) {
+        let current =
+            match self.read_fixed(GitCommand::BranchCurrent, directory, deadline, cap, abort) {
+                Ok(output) => Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                    .filter(|name| !name.is_empty()),
+                // `symbolic-ref -q` exits 1, quietly, on a detached HEAD.
+                Err(GitRunError::Failed {
+                    code: Some(1),
+                    stderr,
+                }) if stderr.is_empty() => None,
+                Err(error) => return unavailable_list(&error),
+            };
+        let remotes = match self.read_fixed(GitCommand::RemoteList, directory, deadline, cap, abort)
+        {
             Ok(output) => output,
             Err(error) => return unavailable_list(&error),
         };
@@ -257,8 +268,12 @@ impl GitRunner {
         directory: &Path,
         deadline: Option<Instant>,
         cap: Option<u64>,
+        abort: Option<&AtomicBool>,
     ) -> Result<GitOutput, GitRunError> {
-        let run = Run::read(command, &[], cap);
+        let run = Run {
+            abort,
+            ..Run::read(command, &[], cap)
+        };
         self.spawn(&run, &[], directory, false, deadline)
     }
 
@@ -266,7 +281,7 @@ impl GitRunner {
     fn current_branch(&self, directory: &Path) -> Option<String> {
         let deadline = Some(Instant::now() + DEFAULT_READ_DEADLINE);
         let cap = Some(crate::protocol::MAX_GIT_BYTES);
-        self.read_fixed(GitCommand::BranchCurrent, directory, deadline, cap)
+        self.read_fixed(GitCommand::BranchCurrent, directory, deadline, cap, None)
             .ok()
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
             .filter(|name| !name.is_empty())
@@ -312,6 +327,9 @@ impl GitRunner {
         // The reads that precede a write (scopes, hooks, branches) are killed at
         // the runner's deadline; the soft deadline only governs the write.
         let deadline = Instant::now() + self.limits().deadline.unwrap_or(DEFAULT_READ_DEADLINE);
+        if quitting(control) {
+            return closing();
+        }
         match write {
             BranchWrite::Switch { name } => {
                 if let Err(reason) = check_name(name) {
@@ -363,7 +381,7 @@ impl GitRunner {
         deadline: Instant,
         control: &WriteControl<'_>,
     ) -> BranchOutcome {
-        if let Err(outcome) = self.allow_switch(directory, deadline) {
+        if let Err(outcome) = self.allow_switch(directory, deadline, control) {
             return outcome;
         }
         self.run_write(
@@ -388,7 +406,7 @@ impl GitRunner {
         deadline: Instant,
         control: &WriteControl<'_>,
     ) -> BranchOutcome {
-        let list = match self.read_branches(directory) {
+        let list = match self.read_branches_abortable(directory, control.abort) {
             BranchListRead::Ready(list) => list,
             BranchListRead::Unavailable { reason } => return BranchOutcome::Unavailable { reason },
         };
@@ -416,7 +434,7 @@ impl GitRunner {
                 )),
             },
             None => {
-                if let Err(outcome) = self.allow_switch(directory, deadline) {
+                if let Err(outcome) = self.allow_switch(directory, deadline, control) {
                     return outcome;
                 }
                 self.run_write(
@@ -433,9 +451,15 @@ impl GitRunner {
 
     /// Whether a switch may run: no filter driver is controlled by the
     /// repository. See [`Self::write_branch`].
-    fn allow_switch(&self, directory: &Path, deadline: Instant) -> Result<(), BranchOutcome> {
-        match self.repository_filter_drivers(directory, false, Some(deadline)) {
+    fn allow_switch(
+        &self,
+        directory: &Path,
+        deadline: Instant,
+        control: &WriteControl<'_>,
+    ) -> Result<(), BranchOutcome> {
+        match self.repository_filter_drivers(directory, false, Some(deadline), control.abort) {
             Ok(drivers) if drivers.is_empty() => Ok(()),
+            Err(GitRunError::Aborted) => Err(closing()),
             Err(GitRunError::Spawn(error)) => Err(BranchOutcome::Unavailable {
                 reason: bounded(&format!("could not start git: {error}")),
             }),
@@ -450,9 +474,11 @@ impl GitRunner {
         &self,
         directory: &Path,
         deadline: Instant,
+        control: &WriteControl<'_>,
     ) -> Result<Vec<String>, BranchOutcome> {
-        match self.hook_overrides(directory, Some(deadline)) {
+        match self.hook_overrides(directory, Some(deadline), control.abort) {
             Ok(overrides) => Ok(overrides),
+            Err(GitRunError::Aborted) => Err(closing()),
             Err(GitRunError::Spawn(error)) => Err(BranchOutcome::Unavailable {
                 reason: bounded(&format!("could not start git: {error}")),
             }),
@@ -474,10 +500,15 @@ impl GitRunner {
         deadline: Instant,
         control: &WriteControl<'_>,
     ) -> BranchOutcome {
-        let hooks = match self.disabled_hooks(directory, deadline) {
+        let hooks = match self.disabled_hooks(directory, deadline, control) {
             Ok(hooks) => hooks,
             Err(outcome) => return outcome,
         };
+        // Quitting during the reads above: never start a write that would be
+        // killed at once.
+        if quitting(control) {
+            return closing();
+        }
         // The soft deadline counts from here: the reads above are bounded
         // separately and killed at theirs.
         let deadline = Instant::now()
@@ -512,6 +543,9 @@ impl GitRunner {
                     _ => BranchOutcome::Refused { message },
                 }
             }
+            Ok(output) if output.incomplete => BranchOutcome::DoneWithWarning {
+                message: "Git finished, but its output was incomplete.".to_owned(),
+            },
             Ok(_) => BranchOutcome::Done,
             Err(GitRunError::Failed { stderr, .. }) => BranchOutcome::Refused {
                 message: if stderr.is_empty() {
@@ -530,6 +564,19 @@ impl GitRunner {
 
 /// Why a write was refused because configured hooks could not be disabled.
 const HOOKS_MESSAGE: &str = "Made could not make sure that the hooks this repository configures stay disabled, so it changed nothing. You can run the operation in the terminal.";
+
+/// Whether the application is quitting.
+fn quitting(control: &WriteControl<'_>) -> bool {
+    control
+        .abort
+        .is_some_and(|abort| abort.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+fn closing() -> BranchOutcome {
+    BranchOutcome::Unavailable {
+        reason: "Made is closing; the branch state is unknown until it is read again.".to_owned(),
+    }
+}
 
 fn timed_out() -> BranchOutcome {
     BranchOutcome::Unavailable {

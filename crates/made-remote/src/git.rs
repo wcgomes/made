@@ -768,7 +768,7 @@ impl GitRunner {
         deadline: Option<Instant>,
     ) -> Result<Vec<String>, GitRunError> {
         Ok(self
-            .repository_filter_drivers(directory, use_current_dir, deadline)?
+            .repository_filter_drivers(directory, use_current_dir, deadline, None)?
             .into_iter()
             .flat_map(|name| {
                 [
@@ -791,9 +791,13 @@ impl GitRunner {
         directory: &Path,
         use_current_dir: bool,
         deadline: Option<Instant>,
+        abort: Option<&AtomicBool>,
     ) -> Result<BTreeSet<String>, GitRunError> {
         let read = |command: GitCommand| {
-            let run = Run::read(command, &[], self.limits.max_output_bytes);
+            let run = Run {
+                abort,
+                ..Run::read(command, &[], self.limits.max_output_bytes)
+            };
             match self.spawn(&run, &[], directory, use_current_dir, deadline) {
                 Ok(output) => Ok(output.stdout),
                 // `git config --get-regexp` exits 1 when nothing matches.
@@ -851,8 +855,12 @@ impl GitRunner {
         &self,
         directory: &Path,
         deadline: Option<Instant>,
+        abort: Option<&AtomicBool>,
     ) -> Result<Vec<String>, GitRunError> {
-        let run = Run::read(GitCommand::HookConfig, &[], self.limits.max_output_bytes);
+        let run = Run {
+            abort,
+            ..Run::read(GitCommand::HookConfig, &[], self.limits.max_output_bytes)
+        };
         let keys = match self.spawn(&run, &[], directory, false, deadline) {
             Ok(output) => output.stdout,
             // `git config --get-regexp` exits 1 when nothing matches.
@@ -1022,6 +1030,7 @@ impl GitRunner {
         let mut exited_at: Option<Instant> = None;
         let mut swept = false;
         let mut reported = false;
+        let mut wait_failed = false;
         let result = loop {
             if run
                 .abort
@@ -1060,7 +1069,10 @@ impl GitRunner {
                         exited_at = Some(Instant::now());
                     }
                     Ok(None) => {}
-                    Err(error) => break Err(GitRunError::Io(error)),
+                    Err(error) => {
+                        wait_failed = true;
+                        break Err(GitRunError::Io(error));
+                    }
                 }
             }
             if let (Some(exit), Some(at)) = (status, exited_at) {
@@ -1073,13 +1085,25 @@ impl GitRunner {
                     made_platform::kill_reaped_child_group(pid);
                 }
                 if streams == 2 || waited >= PIPE_ABANDON {
-                    let stderr = String::from_utf8_lossy(&error_output.unwrap_or_default())
+                    // A pipe that never closed (its holder left git's group):
+                    // the output is incomplete.
+                    let incomplete = streams < 2;
+                    if incomplete && !write {
+                        break Err(GitRunError::Io(io::Error::other(
+                            "git's output did not close after it exited",
+                        )));
+                    }
+                    let mut stderr = String::from_utf8_lossy(&error_output.unwrap_or_default())
                         .trim()
                         .to_owned();
+                    if incomplete {
+                        stderr.push_str(" (output incomplete)");
+                    }
                     break if exit.success() || (run.exit_one_is_output && exit.code() == Some(1)) {
                         Ok(GitOutput {
                             stdout: output.unwrap_or_default(),
                             stderr,
+                            incomplete,
                         })
                     } else {
                         Err(GitRunError::Failed {
@@ -1112,6 +1136,9 @@ impl GitRunner {
         // exit, whatever its status.
         let stop = match &result {
             Err(GitRunError::Aborted) => true,
+            // Git could not be waited for: reap it through the platform helper
+            // rather than leave it behind.
+            Err(GitRunError::Io(_)) if wait_failed => true,
             Err(GitRunError::Deadline | GitRunError::OutputLimit | GitRunError::Io(_)) => !write,
             _ => false,
         };
@@ -1379,6 +1406,8 @@ pub(crate) struct GitOutput {
     pub(crate) stdout: Vec<u8>,
     /// Trimmed stderr of a run that succeeded.
     pub(crate) stderr: String,
+    /// A pipe stayed open after git exited and was given up on.
+    pub(crate) incomplete: bool,
 }
 
 /// Read metadata with the environment-configured runner.
