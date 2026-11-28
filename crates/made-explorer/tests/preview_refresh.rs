@@ -7,7 +7,9 @@ use notify::Watcher;
 use std::path::Path;
 
 use made_explorer::preview::{Preview, PreviewKind, PREVIEW_SIZE_LIMIT};
-use made_explorer::preview_refresh::{PreviewError, PreviewRefresher};
+use made_explorer::preview_refresh::{
+    DocumentState, PreviewError, PreviewRefresher, RefreshOutcome,
+};
 use made_explorer::root_switch::RootGeneration;
 
 const GENERATION: RootGeneration = RootGeneration::new(1);
@@ -221,6 +223,8 @@ fn selection_change_rejects_stale_refresh_and_accept() {
         path: first.clone(),
         content: "first changed".to_string(),
         size: 13,
+        writable: true,
+        version: made_explorer::save::FileVersion::of_contents(b"first changed", None),
     };
     let error = refresher
         .accept(stale_event.selection, stale_preview)
@@ -313,4 +317,162 @@ fn unreadable_file_is_reclassified_without_exposing_content() {
     assert_eq!(preview.kind(), PreviewKind::Unreadable);
     assert!(preview.text().is_none());
     assert!(preview.message().unwrap().contains("unreadable"));
+}
+
+fn loaded_version(
+    refresher: &PreviewRefresher,
+    path: &std::path::Path,
+) -> made_explorer::save::FileVersion {
+    refresher
+        .loader()
+        .load(path)
+        .version()
+        .expect("a text file has a version")
+        .clone()
+}
+
+#[test]
+fn a_clean_document_refresh_reloads_the_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let file = root.join("clean.txt");
+    fs::write(&file, "before").unwrap();
+    let mut refresher = PreviewRefresher::new(&root, GENERATION).unwrap();
+    let selection = refresher.select(&file).unwrap();
+
+    fs::write(&file, "after, and longer").unwrap();
+    let outcome = refresher
+        .refresh_document(selection, &DocumentState::Clean)
+        .unwrap();
+
+    match outcome {
+        RefreshOutcome::Reloaded(preview) => {
+            assert_eq!(preview.kind(), PreviewKind::Text);
+            assert_eq!(preview.text(), Some("after, and longer"));
+        }
+        other => panic!("expected the reloaded file, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_clean_document_refresh_reports_a_file_that_became_binary() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let file = root.join("clean.txt");
+    fs::write(&file, "text").unwrap();
+    let mut refresher = PreviewRefresher::new(&root, GENERATION).unwrap();
+    let selection = refresher.select(&file).unwrap();
+
+    fs::write(&file, b"text\0binary").unwrap();
+    let outcome = refresher
+        .refresh_document(selection, &DocumentState::Clean)
+        .unwrap();
+
+    assert!(
+        matches!(&outcome, RefreshOutcome::Reloaded(preview) if preview.kind() == PreviewKind::Binary),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_dirty_document_refresh_never_replaces_the_edits_and_reports_the_disk_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let file = root.join("dirty.txt");
+    fs::write(&file, "original\n").unwrap();
+    let mut refresher = PreviewRefresher::new(&root, GENERATION).unwrap();
+    let selection = refresher.select(&file).unwrap();
+    let based_on = loaded_version(&refresher, &file);
+    let state = DocumentState::Dirty {
+        based_on: based_on.clone(),
+    };
+
+    // Nothing changed on disk: nothing to report, no content handed back.
+    let outcome = refresher.refresh_document(selection, &state).unwrap();
+    assert!(matches!(outcome, RefreshOutcome::Unchanged), "{outcome:?}");
+
+    // Another program changes the file, even to the same size.
+    fs::write(&file, "ORIGINAL\n").unwrap();
+    let outcome = refresher.refresh_document(selection, &state).unwrap();
+    match outcome {
+        RefreshOutcome::DiskChanged { version } => {
+            let version = version.expect("the disk now holds text");
+            assert!(!version.same_content(&based_on));
+        }
+        other => panic!("a dirty document must report the change, not reload: {other:?}"),
+    }
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        b"ORIGINAL\n",
+        "the disk is untouched"
+    );
+}
+
+#[test]
+fn a_dirty_document_whose_file_became_binary_still_reports_a_disk_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let file = root.join("dirty.txt");
+    fs::write(&file, "text").unwrap();
+    let mut refresher = PreviewRefresher::new(&root, GENERATION).unwrap();
+    let selection = refresher.select(&file).unwrap();
+    let state = DocumentState::Dirty {
+        based_on: loaded_version(&refresher, &file),
+    };
+
+    fs::write(&file, b"text\0binary").unwrap();
+    let outcome = refresher.refresh_document(selection, &state).unwrap();
+
+    assert!(
+        matches!(outcome, RefreshOutcome::DiskChanged { version: None }),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_deleted_file_reports_unavailable_for_clean_and_dirty_documents() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let file = root.join("gone.txt");
+    fs::write(&file, "soon gone").unwrap();
+    let mut refresher = PreviewRefresher::new(&root, GENERATION).unwrap();
+    let selection = refresher.select(&file).unwrap();
+    let dirty = DocumentState::Dirty {
+        based_on: loaded_version(&refresher, &file),
+    };
+    fs::remove_file(&file).unwrap();
+
+    for state in [DocumentState::Clean, dirty] {
+        let outcome = refresher.refresh_document(selection, &state).unwrap();
+        match outcome {
+            RefreshOutcome::Unavailable(preview) => {
+                assert_eq!(preview.kind(), PreviewKind::Missing, "{state:?}");
+            }
+            other => panic!("{state:?}: expected unavailable, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn refresh_document_rejects_a_stale_selection_and_a_stale_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let first = root.join("first.txt");
+    let second = root.join("second.txt");
+    fs::write(&first, "1").unwrap();
+    fs::write(&second, "2").unwrap();
+    let mut refresher = PreviewRefresher::new(&root, GENERATION).unwrap();
+    let old = refresher.select(&first).unwrap();
+    refresher.select(&second).unwrap();
+
+    let error = refresher
+        .refresh_document(old, &DocumentState::Clean)
+        .unwrap_err();
+    assert!(matches!(error, PreviewError::StaleSelection { .. }));
+
+    let error = refresher
+        .loader()
+        .refresh_document(&second, RootGeneration::new(0), &DocumentState::Clean)
+        .unwrap_err();
+    assert_eq!(error.expected, GENERATION);
 }

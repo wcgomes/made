@@ -13,7 +13,7 @@ fn fixture_root(temp: &tempfile::TempDir) -> std::path::PathBuf {
 }
 
 #[test]
-fn text_file_is_returned_as_read_only_content() {
+fn text_file_is_loaded_with_its_exact_text_and_size() {
     let temp = tempfile::tempdir().unwrap();
     let root = fixture_root(&temp);
     let file = root.join("greeting.txt");
@@ -291,4 +291,108 @@ fn preview_variants_do_not_offer_content_for_non_text_results() {
     };
     assert!(!preview.is_text());
     assert!(preview.text().is_none());
+}
+
+#[test]
+fn a_writable_text_file_is_reported_editable_with_a_version_stamp() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let file = root.join("editable.txt");
+    let content = "editable\ncontent\n";
+    fs::write(&file, content).unwrap();
+
+    let preview = PreviewLoader::new(&root).unwrap().load(&file);
+
+    assert_eq!(preview.kind(), PreviewKind::Text);
+    assert!(preview.is_writable());
+    let version = preview.version().expect("text previews carry a version");
+    assert_eq!(version.size(), content.len() as u64);
+    assert_eq!(
+        version.check(preview.path()),
+        made_explorer::save::DiskState::Unchanged
+    );
+
+    fs::write(&file, "editable\nCONTENT\n").unwrap();
+    assert_eq!(
+        version.check(preview.path()),
+        made_explorer::save::DiskState::Changed,
+        "a same-size change is a different version"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_without_write_permission_is_reported_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let file = root.join("locked.txt");
+    fs::write(&file, "look but do not touch\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    if fs::OpenOptions::new().write(true).open(&file).is_ok() {
+        eprintln!("skipping read-only assertion when permissions are not enforced");
+        return;
+    }
+
+    let preview = PreviewLoader::new(&root).unwrap().load(&file);
+
+    assert_eq!(
+        preview.kind(),
+        PreviewKind::Text,
+        "a read-only file is still viewable"
+    );
+    assert_eq!(preview.text(), Some("look but do not touch\n"));
+    assert!(!preview.is_writable());
+    assert!(preview.version().is_some());
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        b"look but do not touch\n",
+        "detecting write access changed nothing"
+    );
+}
+
+#[test]
+fn loading_does_not_modify_a_writable_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let file = root.join("untouched.txt");
+    fs::write(&file, "bytes\n").unwrap();
+    let before = fs::metadata(&file).unwrap().modified().unwrap();
+
+    let preview = PreviewLoader::new(&root).unwrap().load(&file);
+
+    assert!(preview.is_writable());
+    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), before);
+    assert_eq!(fs::read(&file).unwrap(), b"bytes\n");
+}
+
+#[test]
+fn non_text_results_are_not_editable_and_carry_no_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let loader = PreviewLoader::new(&root).unwrap();
+
+    let binary = root.join("data.bin");
+    fs::write(&binary, b"abc\0def").unwrap();
+    let invalid = root.join("invalid.txt");
+    fs::write(&invalid, [0x66, 0x80, 0x80]).unwrap();
+    let large = root.join("large.txt");
+    fs::File::create(&large)
+        .unwrap()
+        .set_len(PREVIEW_SIZE_LIMIT + 1)
+        .unwrap();
+
+    for (path, kind) in [
+        (binary, PreviewKind::Binary),
+        (invalid, PreviewKind::InvalidUtf8),
+        (large, PreviewKind::TooLarge),
+        (root.join("gone.txt"), PreviewKind::Missing),
+    ] {
+        let preview = loader.load(&path);
+        assert_eq!(preview.kind(), kind, "{path:?}");
+        assert!(!preview.is_writable(), "{path:?}");
+        assert!(preview.version().is_none(), "{path:?}");
+        assert!(preview.text().is_none(), "{path:?}");
+    }
 }

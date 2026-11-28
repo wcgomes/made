@@ -1,8 +1,14 @@
 //! Preview auto-refresh for external file changes (Phase 2, tasks 2.9-2.10).
 //!
 //! Watches the open file's parent directory with `notify`, debounces bursts, and
-//! re-runs the read-only [`PreviewLoader`] for the current selection. The loader
+//! re-runs the [`PreviewLoader`] for the current selection. The loader
 //! reclassifies text, binary, oversized, deleted, and unreadable files.
+//!
+//! A refresh knows whether the document it serves has unsaved edits
+//! ([`DocumentState`]). For a clean document it reloads. For a dirty one it
+//! never hands content back that could replace the edits: it reports whether
+//! the file on disk still is what the edits are based on, differs from it, or
+//! is gone ([`RefreshOutcome`]).
 //!
 //! Selection changes are stale-safe:
 //!
@@ -29,6 +35,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use crate::paths::{PathError, PathGuard};
 use crate::preview::{Preview, PreviewLoader};
 use crate::root_switch::{RootGeneration, StaleGeneration};
+use crate::save::FileVersion;
 use crate::watch::{normalize_event_path, raw_event_channel, start_debounce, try_send_raw_event};
 
 /// Default debounce window for preview changes.
@@ -58,6 +65,68 @@ impl PreviewSelection {
     #[must_use]
     pub const fn is_stale(self, current: Self) -> bool {
         !(self.generation.is_current(current.generation) && self.sequence == current.sequence)
+    }
+}
+
+/// Whether the document being refreshed has unsaved edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocumentState {
+    /// No unsaved edits: the file on disk may replace the document.
+    Clean,
+    /// Unsaved edits based on the file as `based_on` described it.
+    Dirty {
+        /// The version the edits started from.
+        based_on: FileVersion,
+    },
+}
+
+/// What a refresh found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// A clean document: the file as it is now, which can be text or a safe
+    /// state such as binary or oversized.
+    Reloaded(Preview),
+    /// The file is missing, unreadable or outside the root. Applies to clean
+    /// and dirty documents alike; a dirty document keeps its edits.
+    Unavailable(Preview),
+    /// A dirty document whose file still holds what the edits are based on.
+    Unchanged,
+    /// A dirty document whose file changed on disk. The edits are untouched;
+    /// `version` describes the file now, or is `None` when it no longer is
+    /// editable text.
+    DiskChanged {
+        /// Version of the changed file.
+        version: Option<FileVersion>,
+    },
+}
+
+impl PreviewLoader {
+    /// Reads `path` for a document in `state` at `generation`.
+    ///
+    /// A result for an older root generation is rejected before any
+    /// filesystem access.
+    pub fn refresh_document(
+        &self,
+        path: impl AsRef<Path>,
+        generation: RootGeneration,
+        state: &DocumentState,
+    ) -> Result<RefreshOutcome, StaleGeneration> {
+        let preview = self.load_for(path, generation)?;
+        if matches!(
+            preview,
+            Preview::Missing { .. } | Preview::Unreadable { .. } | Preview::Forbidden { .. }
+        ) {
+            return Ok(RefreshOutcome::Unavailable(preview));
+        }
+        Ok(match state {
+            DocumentState::Clean => RefreshOutcome::Reloaded(preview),
+            DocumentState::Dirty { based_on } => match preview.version() {
+                Some(version) if version.same_content(based_on) => RefreshOutcome::Unchanged,
+                version => RefreshOutcome::DiskChanged {
+                    version: version.cloned(),
+                },
+            },
+        })
     }
 }
 
@@ -393,6 +462,40 @@ impl PreviewRefresher {
             });
         }
         Ok(preview)
+    }
+
+    /// Refreshes the current selection for a document in `state`.
+    ///
+    /// Returns [`PreviewError::StaleSelection`] if the selection changed since
+    /// the token was issued, including after the read completes.
+    pub fn refresh_document(
+        &self,
+        selection: PreviewSelection,
+        state: &DocumentState,
+    ) -> Result<RefreshOutcome, PreviewError> {
+        if !self.is_current(selection) {
+            return Err(PreviewError::StaleSelection {
+                current: self.current_selection(),
+                attempted: selection,
+            });
+        }
+        let Some(active) = self.selection.as_ref() else {
+            return Err(PreviewError::StaleSelection {
+                current: None,
+                attempted: selection,
+            });
+        };
+        let outcome = self
+            .loader
+            .refresh_document(&active.path, selection.generation, state)
+            .map_err(PreviewError::StaleGeneration)?;
+        if !self.is_current(selection) {
+            return Err(PreviewError::StaleSelection {
+                current: self.current_selection(),
+                attempted: selection,
+            });
+        }
+        Ok(outcome)
     }
 
     /// Validates an off-thread refresh result before it is displayed.

@@ -1,19 +1,24 @@
-//! Explorer tree and full-left read-only preview surfaces.
+//! Explorer tree and the full-left file view.
 //!
 //! The right-hand surface is a full-height lazy tree backed by [`TreeModel`].
-//! The preview replaces the terminal across the left pane and is never stacked
-//! below the tree. Directory reads, preview reads, and syntax highlighting run
-//! on background workers; the egui thread only drains bounded results and
-//! applies them through generation-checked model APIs.
+//! The file view replaces the terminal across the left pane and is never
+//! stacked below the tree. Directory reads, file reads and saves, and syntax
+//! highlighting run on background workers; the egui thread only drains bounded
+//! results and applies them through generation-checked model APIs.
 //!
-//! There is no editor, save command, dirty state, or write path.
-//! [`PREVIEW_ACTIONS`] contains only read-only actions. Preview shortcuts are
-//! scoped to preview focus; the terminal keeps Ctrl+S as XOFF.
+//! A text file the user can write opens as an editable document
+//! ([`crate::editor_view`]); everything else opens read-only or as a safe
+//! message. The only write is the explicit save of that document, through
+//! [`made_explorer::save`] under the guard of the root that owned the file when
+//! it was opened. [`PREVIEW_ACTIONS`] is the complete action set. File view
+//! shortcuts apply only while the file view is the visible left surface; the
+//! terminal keeps Ctrl+S as XOFF.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,20 +27,24 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Label, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, TextFormat, TextWrapMode, Ui, UiBuilder,
 };
+use made_explorer::document::{Document, PreparedSave};
 use made_explorer::highlight::Highlighter;
 use made_explorer::paths::{PathError, PathGuard};
 use made_explorer::preview::{Preview, PreviewKind, PreviewLoader};
 use made_explorer::preview_refresh::{
-    PreviewRefresher, PreviewSelection, DEFAULT_PREVIEW_DEBOUNCE,
+    DocumentState, PreviewRefresher, PreviewSelection, RefreshOutcome, DEFAULT_PREVIEW_DEBOUNCE,
 };
 use made_explorer::root_switch::RootGeneration;
+use made_explorer::save::{DiskState, FileSaver, FileVersion, SaveError, SavedFile};
 use made_explorer::tree::{DirListing, DirRequest, EntryKind, TreeModel, TreeRow};
 use made_explorer::watch::FsWatcher;
 
 use crate::diagnostics::{DiagnosticLog, LogLevel};
+use crate::editor_view::{shared_highlighter, EditorParams, EditorView, GUTTER_WIDTH, ROW_HEIGHT};
 use crate::explorer_icons;
 use crate::sanitize::sanitize_display;
 use crate::theme;
+use crate::unsaved::{Choice, Effect, Intent, Notice, NoticeAction, SaveOutcome, UnsavedEdits};
 use crate::worktree::{ChangeKind, FolderMark, GitStatusSnapshot};
 
 /// Edge of the square icon slot that file and folder rows reserve, in points.
@@ -51,24 +60,27 @@ const MAX_PREVIEW_RESULTS_PER_FRAME: usize = 8;
 const MAX_PENDING_TREE_LOADS: usize = 64;
 const MAX_PENDING_TREE_RETRIES_PER_TICK: usize = 8;
 
-/// Safe, read-only preview actions exposed by the UI.
+/// Actions the file view exposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewAction {
+    /// Write the document's text to its file.
+    Save,
     /// Re-read the selected file.
     Refresh,
     /// Copy the selected file's path.
     CopyPath,
-    /// Close the preview.
+    /// Close the file view.
     Close,
 }
 
 impl PreviewAction {
-    /// Every action the preview surface exposes.
-    pub const ALL: [Self; 3] = [Self::Refresh, Self::CopyPath, Self::Close];
+    /// Every action the file view exposes.
+    pub const ALL: [Self; 4] = [Self::Save, Self::Refresh, Self::CopyPath, Self::Close];
 
-    /// Label used by the UI and by the read-only UI test.
+    /// Label used by the UI and by tests.
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Save => "Save",
             Self::Refresh => "Refresh",
             Self::CopyPath => "Copy path",
             Self::Close => "Close",
@@ -76,26 +88,30 @@ impl PreviewAction {
     }
 }
 
-/// The complete read-only preview action set.
-pub const PREVIEW_ACTIONS: [PreviewAction; 3] = PreviewAction::ALL;
+/// The complete file view action set.
+pub const PREVIEW_ACTIONS: [PreviewAction; 4] = PreviewAction::ALL;
 
-/// Resolve a keyboard shortcut for the read-only preview.
+/// Resolve a keyboard shortcut for the file view.
 ///
-/// `Ctrl`/`Cmd+S` is deliberately inert while the preview has focus: there is no
-/// save command to invoke and the preview never writes a file. The terminal has
-/// its own focus scope and still sends Ctrl+S to the child as XOFF.
+/// Cmd+S on macOS and Ctrl+S elsewhere (egui's `command` modifier) is Save,
+/// but only while the file view is the visible left surface: while the
+/// terminal is visible it is the terminal's key, and the terminal still sends
+/// Ctrl+S to its program as XOFF. A shifted or alt chord is not Save.
 pub fn preview_shortcut_action(
     key: egui::Key,
     modifiers: egui::Modifiers,
+    file_view_visible: bool,
 ) -> Option<PreviewAction> {
-    let command = modifiers.command || modifiers.ctrl;
-    if key == egui::Key::S && command {
+    if !file_view_visible {
         return None;
+    }
+    if key == egui::Key::S && modifiers.command && !modifiers.shift && !modifiers.alt {
+        return Some(PreviewAction::Save);
     }
     if key == egui::Key::F5 {
         return Some(PreviewAction::Refresh);
     }
-    if command && modifiers.shift && key == egui::Key::C {
+    if modifiers.command && modifiers.shift && key == egui::Key::C {
         return Some(PreviewAction::CopyPath);
     }
     None
@@ -240,7 +256,12 @@ impl PreviewDocument {
         }
     }
 
-    fn from_text(path: PathBuf, content: &str, size: u64, highlighter: &Highlighter) -> Self {
+    pub(crate) fn from_text(
+        path: PathBuf,
+        content: &str,
+        size: u64,
+        highlighter: &Highlighter,
+    ) -> Self {
         let highlighted = highlighter.highlight(&path, content);
         let lines = highlighted
             .lines
@@ -500,47 +521,173 @@ impl WatcherInstaller {
     }
 }
 
-struct PreviewJob {
-    request: u64,
-    token: PreviewSelection,
-    loader: PreviewLoader,
-    path: PathBuf,
+/// What the file worker reads for one load.
+struct TextLoad {
+    /// The document, for text the user can write.
+    document: Option<Document>,
+    /// Size, modification time and content hash of the bytes read.
+    version: FileVersion,
+    /// Whether the user can write the file.
+    writable: bool,
 }
 
-struct PreviewResult {
-    request: u64,
-    token: PreviewSelection,
-    document: PreviewDocument,
+/// Display data and, for text, the editable document of one load.
+struct LoadedFile {
+    display: PreviewDocument,
+    text: Option<TextLoad>,
 }
 
-struct PreviewWorker {
-    jobs: SyncSender<PreviewJob>,
-    results: Receiver<PreviewResult>,
+impl LoadedFile {
+    fn from_preview(preview: Preview, highlighter: &Highlighter) -> Self {
+        let text = match &preview {
+            Preview::Text {
+                content,
+                writable,
+                version,
+                ..
+            } => Some(TextLoad {
+                document: writable.then(|| Document::parse(content)),
+                version: version.clone(),
+                writable: *writable,
+            }),
+            _ => None,
+        };
+        Self {
+            display: PreviewDocument::from_preview(preview, highlighter),
+            text,
+        }
+    }
 }
 
-impl PreviewWorker {
+/// Work for a file view's worker thread. Results come back as [`FileEvent`]s.
+enum FileJob {
+    /// Read the file for a document in `state`: a clean document loads, a
+    /// dirty one only learns whether the disk still matches its edits.
+    Load {
+        request: u64,
+        token: PreviewSelection,
+        loader: PreviewLoader,
+        path: PathBuf,
+        state: DocumentState,
+    },
+    Save {
+        id: u64,
+        saver: FileSaver,
+        path: PathBuf,
+        /// The document as it was when the save was asked for. Encoding it
+        /// (the line alignment) is the worker's work, not the frame's.
+        document: Box<Document>,
+        expected: FileVersion,
+        overwrite: bool,
+    },
+}
+
+enum FileEvent {
+    Loaded {
+        request: u64,
+        token: PreviewSelection,
+        loaded: Box<LoadedFile>,
+    },
+    /// A dirty document's file is what the edits are based on.
+    DiskUnchanged { token: PreviewSelection },
+    /// A dirty document's file changed. `based_on` is the version the edits
+    /// started from, so a result about an older base can be told apart.
+    DiskChanged {
+        token: PreviewSelection,
+        based_on: FileVersion,
+        version: Option<FileVersion>,
+    },
+    /// A dirty document's file is gone or unreadable.
+    DiskGone {
+        token: PreviewSelection,
+        based_on: FileVersion,
+    },
+    Saved {
+        id: u64,
+        prepared: PreparedSave,
+        result: Result<SavedFile, SaveError>,
+    },
+}
+
+/// One background thread per open file: it reads and saves that file and
+/// nothing else, and ends when the file view is dropped.
+struct FileWorker {
+    jobs: SyncSender<FileJob>,
+    results: Receiver<FileEvent>,
+}
+
+impl FileWorker {
     fn start() -> Self {
-        let (jobs, job_rx) = mpsc::sync_channel::<PreviewJob>(8);
-        let (result_tx, results) = mpsc::sync_channel::<PreviewResult>(16);
+        let (jobs, job_rx) = mpsc::sync_channel::<FileJob>(8);
+        let (result_tx, results) = mpsc::channel::<FileEvent>();
         thread::Builder::new()
             .name("made-preview-loader".to_owned())
             .spawn(move || {
-                let mut highlighter: Option<Highlighter> = None;
                 while let Ok(job) = job_rx.recv() {
-                    let preview = match job.loader.load_for(&job.path, job.token.generation()) {
-                        Ok(preview) => preview,
-                        Err(_) => continue,
-                    };
-                    let highlighter = highlighter.get_or_insert_with(Highlighter::new);
-                    let document = PreviewDocument::from_preview(preview, highlighter);
-                    if result_tx
-                        .send(PreviewResult {
-                            request: job.request,
-                            token: job.token,
+                    let event = match job {
+                        FileJob::Load {
+                            request,
+                            token,
+                            loader,
+                            path,
+                            state,
+                        } => {
+                            let Ok(outcome) =
+                                loader.refresh_document(&path, token.generation(), &state)
+                            else {
+                                continue;
+                            };
+                            let loaded = |preview| {
+                                Box::new(LoadedFile::from_preview(preview, shared_highlighter()))
+                            };
+                            match (outcome, state) {
+                                (RefreshOutcome::Reloaded(preview), _)
+                                | (RefreshOutcome::Unavailable(preview), DocumentState::Clean) => {
+                                    FileEvent::Loaded {
+                                        request,
+                                        token,
+                                        loaded: loaded(preview),
+                                    }
+                                }
+                                (RefreshOutcome::Unchanged, _) => {
+                                    FileEvent::DiskUnchanged { token }
+                                }
+                                (
+                                    RefreshOutcome::DiskChanged { version },
+                                    DocumentState::Dirty { based_on },
+                                ) => FileEvent::DiskChanged {
+                                    token,
+                                    based_on,
+                                    version,
+                                },
+                                (
+                                    RefreshOutcome::Unavailable(_),
+                                    DocumentState::Dirty { based_on },
+                                ) => FileEvent::DiskGone { token, based_on },
+                                // A clean document is never told its edits
+                                // are safe, and a dirty one is never handed
+                                // content: the loader pairs them that way.
+                                _ => continue,
+                            }
+                        }
+                        FileJob::Save {
+                            id,
+                            saver,
+                            path,
                             document,
-                        })
-                        .is_err()
-                    {
+                            expected,
+                            overwrite,
+                        } => {
+                            let prepared = document.prepare_save();
+                            let result = saver.save(&path, &prepared.bytes, &expected, overwrite);
+                            FileEvent::Saved {
+                                id,
+                                prepared,
+                                result,
+                            }
+                        }
+                    };
+                    if result_tx.send(event).is_err() {
                         break;
                     }
                 }
@@ -549,11 +696,11 @@ impl PreviewWorker {
         Self { jobs, results }
     }
 
-    fn request(&self, job: PreviewJob) -> bool {
+    fn request(&self, job: FileJob) -> bool {
         self.jobs.try_send(job).is_ok()
     }
 
-    fn try_recv(&self) -> Option<PreviewResult> {
+    fn try_recv(&self) -> Option<FileEvent> {
         self.results.try_recv().ok()
     }
 }
@@ -592,6 +739,127 @@ impl PreviewState {
     }
 }
 
+/// The editable text of the open file and what it was based on.
+struct Editing {
+    editor: EditorView,
+    /// Size, modification time and content hash of the file as last read or
+    /// written, checked against the disk at every save.
+    version: FileVersion,
+}
+
+/// Everything about the open file except what it looks like.
+struct FileSession {
+    /// Guard of the root that owned the file when it was opened. Saves go
+    /// through it, whatever root the explorer shows later.
+    owner: PathGuard,
+    generation: RootGeneration,
+    /// Selection token, parent-folder watcher and loader for this file.
+    refresher: PreviewRefresher,
+    worker: FileWorker,
+    editing: Option<Editing>,
+    /// A text file the user cannot write.
+    read_only_text: bool,
+    /// What may discard the edits, and what the user must be asked.
+    unsaved: UnsavedEdits,
+    /// Id of the save being written, if any.
+    save: Option<u64>,
+    next_save: u64,
+    /// A disk check for unsaved edits is owed: the last one found the worker's
+    /// queue full, and is asked for again on the next frame.
+    disk_check_wanted: bool,
+    /// The file was open when the explorer changed root on its own, and stays
+    /// open on its original path until the user closes or replaces it.
+    retained: bool,
+}
+
+impl FileSession {
+    fn new(
+        owner: PathGuard,
+        generation: RootGeneration,
+        refresher: PreviewRefresher,
+        path: PathBuf,
+    ) -> Self {
+        Self {
+            owner,
+            generation,
+            refresher,
+            worker: FileWorker::start(),
+            editing: None,
+            read_only_text: false,
+            unsaved: UnsavedEdits::new(path),
+            save: None,
+            next_save: 0,
+            disk_check_wanted: false,
+            retained: false,
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|editing| editing.editor.is_modified())
+    }
+
+    /// The state machine, told what the editor holds right now.
+    fn unsaved(&mut self) -> &mut UnsavedEdits {
+        let dirty = self.is_dirty();
+        self.unsaved.edited(dirty);
+        &mut self.unsaved
+    }
+
+    fn document_state(&self) -> DocumentState {
+        match self.editing.as_ref() {
+            Some(editing) if editing.editor.is_modified() => DocumentState::Dirty {
+                based_on: editing.version.clone(),
+            },
+            _ => DocumentState::Clean,
+        }
+    }
+}
+
+/// An open file view taken out of an [`ExplorerPane`] so it can outlive the
+/// root change that replaces the pane.
+///
+/// It keeps the document with its edits, the guard of the root that owned the
+/// file, and its watcher and worker: it saves to and refreshes from the
+/// original path whatever root the explorer shows next.
+pub struct RetainedFileView {
+    preview: PreviewState,
+    file: FileSession,
+    /// The editor had the keyboard focus when the view was taken out.
+    editor_focused: bool,
+}
+
+impl std::fmt::Debug for RetainedFileView {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RetainedFileView")
+            .field("path", &self.preview.path)
+            .field("dirty", &self.file.is_dirty())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The text on the system clipboard, or nothing when it cannot be read.
+fn system_clipboard_text() -> Option<String> {
+    use made_platform::Platform;
+    made_platform::host_platform()
+        .clipboard()
+        .ok()?
+        .get_text()
+        .ok()
+}
+
+/// What the unsaved-changes dialog shows: which file, and which action is
+/// waiting for the user's choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptView {
+    /// Display name of the file with unsaved edits.
+    pub file_name: String,
+    /// The action that would discard them.
+    pub intent: Intent,
+}
+
 /// Result requested from the full-left preview surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PreviewUiAction {
@@ -617,6 +885,8 @@ pub(crate) struct PreviewCardResult {
     pub(crate) surface: PreviewUiAction,
     pub(crate) refresh: bool,
     pub(crate) copy_path: bool,
+    pub(crate) save: bool,
+    pub(crate) notice_action: Option<NoticeAction>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -804,12 +1074,10 @@ pub struct ExplorerPane {
     watcher: Option<FsWatcher>,
     watcher_installer: WatcherInstaller,
     watcher_loading: bool,
-    refresher: Option<PreviewRefresher>,
     watcher_error: Option<String>,
     root_error: Option<String>,
     root_unavailable: Option<String>,
     tree_worker: TreeWorker,
-    preview_worker: PreviewWorker,
     pending_tree_loads: PendingTreeLoads,
     rows: Vec<TreeRow>,
     /// Icon for each row in `rows`, resolved once when the rows are rebuilt.
@@ -817,9 +1085,22 @@ pub struct ExplorerPane {
     rows_dirty: bool,
     row_rebuilds: u64,
     pending_expand: Vec<PathBuf>,
+    /// What the file view shows: path, loaded display data, loading and error.
     preview: PreviewState,
+    /// The open file: its owner root, watcher, worker and editor.
+    file: Option<FileSession>,
+    /// Reads the system clipboard for a paste into the editor.
+    paste_source: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    /// The user chose to close the file view and nothing stands in the way.
+    close_ready: bool,
+    /// The user chose to close the workspace tab and nothing stands in the way.
+    close_tab_ready: bool,
     preview_opened: bool,
     preview_focus_pending: bool,
+    /// The editor had the keyboard focus at the end of the last frame.
+    editor_focused: bool,
+    /// Give the editor the keyboard focus on the next frame.
+    editor_focus_pending: bool,
     ui_scope: egui::Id,
     switched_at: Option<(Instant, RootGeneration)>,
     switch_latency: Option<Duration>,
@@ -859,12 +1140,10 @@ impl ExplorerPane {
             watcher: None,
             watcher_installer: WatcherInstaller::start(),
             watcher_loading: false,
-            refresher: None,
             watcher_error: None,
             root_error: None,
             root_unavailable: None,
             tree_worker: TreeWorker::start(),
-            preview_worker: PreviewWorker::start(),
             pending_tree_loads: PendingTreeLoads::default(),
             rows: Vec::new(),
             row_icons: Vec::new(),
@@ -872,8 +1151,14 @@ impl ExplorerPane {
             row_rebuilds: 0,
             pending_expand: Vec::new(),
             preview: PreviewState::default(),
+            file: None,
+            paste_source: Arc::new(system_clipboard_text),
+            close_ready: false,
+            close_tab_ready: false,
             preview_opened: false,
             preview_focus_pending: false,
+            editor_focused: false,
+            editor_focus_pending: false,
             ui_scope: egui::Id::unique("made-explorer"),
             switched_at: None,
             switch_latency: None,
@@ -927,6 +1212,16 @@ impl ExplorerPane {
     /// The preview card's focus id.
     pub fn preview_focus_id(&self) -> egui::Id {
         self.ui_scope.with("preview-focus")
+    }
+
+    /// The id of the text editor of an editable document.
+    pub fn editor_id(&self) -> egui::Id {
+        self.ui_scope.with("preview-editor")
+    }
+
+    /// The id of the unsaved-changes dot, present only while it is painted.
+    pub fn unsaved_indicator_id(&self) -> egui::Id {
+        self.ui_scope.with("preview-unsaved")
     }
 
     /// Whether a file-open event is waiting to select the preview surface.
@@ -1044,7 +1339,6 @@ impl ExplorerPane {
         self.tree = None;
         self.watcher = None;
         self.watcher_loading = false;
-        self.refresher = None;
         self.watcher_error = None;
         self.root_error = None;
         self.root_unavailable = None;
@@ -1053,21 +1347,19 @@ impl ExplorerPane {
         self.row_icons.clear();
         self.rows_dirty = true;
         self.pending_expand.clear();
-        self.preview = PreviewState::default();
+        if !self.keeps_file_view_across_root_change() {
+            // A file view with unsaved edits, or one kept open across a root
+            // change, is not the tree's to discard.
+            self.preview = PreviewState::default();
+            self.file = None;
+            self.preview_focus_pending = false;
+        }
         self.preview_opened = false;
-        self.preview_focus_pending = false;
         self.root_ready = false;
 
         match TreeModel::new(requested, self.generation) {
             Ok(tree) => {
                 self.root = Some(tree.root().to_path_buf());
-                // Reuse the tree's already-validated guard; do not canonicalize
-                // and read the root a second time on the UI thread.
-                self.refresher = Some(PreviewRefresher::from_guard(
-                    tree.path_guard().clone(),
-                    self.generation,
-                    DEFAULT_PREVIEW_DEBOUNCE,
-                ));
                 let root = tree.root().to_path_buf();
                 self.tree = Some(tree);
                 self.pending_expand.push(root.clone());
@@ -1250,23 +1542,49 @@ impl ExplorerPane {
         self.activate_row(row);
     }
 
-    /// Open a real file in the read-only preview surface.
+    /// Open a real file in the file view.
+    ///
+    /// Replacing a document that has unsaved edits first asks the user.
     pub fn open_preview(&mut self, path: PathBuf) {
         self.preview_opened = true;
         self.focus_preview();
-        let Some(refresher) = self.refresher.as_mut() else {
+        if self.file.is_some() && self.preview.path.as_deref() == Some(path.as_path()) {
+            // The same file again: reload it unless it has unsaved edits.
+            self.refresh_preview();
+            return;
+        }
+        self.request_intent(Intent::OpenFile(path));
+    }
+
+    /// Replace the file view with a new one for `path`.
+    fn start_file_view(&mut self, path: PathBuf) {
+        self.focus_preview();
+        let Some(guard) = self.tree.as_ref().map(|tree| tree.path_guard().clone()) else {
+            self.file = None;
             self.preview
                 .begin_error(path, "Automatic preview is unavailable for this root.");
             return;
         };
+        let mut refresher =
+            PreviewRefresher::from_guard(guard.clone(), self.generation, DEFAULT_PREVIEW_DEBOUNCE);
         let token = match refresher.select(&path) {
             Ok(token) => token,
             Err(error) => {
+                self.file = None;
                 self.preview.begin_error(path, error.to_string());
                 return;
             }
         };
         let loader = refresher.loader().clone();
+        let canonical = refresher
+            .current_path()
+            .map_or_else(|| path.clone(), Path::to_path_buf);
+        self.file = Some(FileSession::new(
+            guard,
+            self.generation,
+            refresher,
+            canonical,
+        ));
         self.request_preview(path, token, loader);
     }
 
@@ -1274,38 +1592,422 @@ impl ExplorerPane {
         self.preview.next_request = self.preview.next_request.saturating_add(1);
         let request = self.preview.next_request;
         self.preview.begin_request(&path, request);
-        if !self.preview_worker.request(PreviewJob {
-            request,
-            token,
-            loader,
-            path,
-        }) {
+        let queued = self.file.as_ref().is_some_and(|file| {
+            file.worker.request(FileJob::Load {
+                request,
+                token,
+                loader,
+                path,
+                state: DocumentState::Clean,
+            })
+        });
+        if !queued {
             self.preview.loading = false;
             self.preview.pending_request = None;
             self.preview.error = Some("The preview queue is busy; retry in a moment.".to_owned());
         }
     }
 
+    /// Ask the worker whether the file still is what the unsaved edits are
+    /// based on. The edits are never touched.
+    fn request_disk_check(&mut self) {
+        let Some(path) = self.preview.path.clone() else {
+            return;
+        };
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        let Some(token) = file.refresher.current_selection() else {
+            return;
+        };
+        let state = file.document_state();
+        if matches!(state, DocumentState::Dirty { .. }) {
+            // A check the worker had no room for is owed, not forgotten.
+            file.disk_check_wanted = !file.worker.request(FileJob::Load {
+                request: 0,
+                token,
+                loader: file.refresher.loader().clone(),
+                path,
+                state,
+            });
+        } else {
+            file.disk_check_wanted = false;
+        }
+    }
+
+    /// Reload the open file from disk. A document with unsaved edits is never
+    /// replaced here.
     fn refresh_preview(&mut self) {
         let Some(path) = self.preview.path.clone() else {
             return;
         };
-        let Some(refresher) = self.refresher.as_ref() else {
+        let Some(file) = self.file.as_ref() else {
             return;
         };
-        let Some(token) = refresher.current_selection() else {
+        if file.is_dirty() {
+            return;
+        }
+        let Some(token) = file.refresher.current_selection() else {
             return;
         };
-        let loader = refresher.loader().clone();
+        let loader = file.refresher.loader().clone();
         self.request_preview(path, token, loader);
     }
 
     pub fn clear_preview(&mut self) {
         self.preview = PreviewState::default();
         self.preview_focus_pending = false;
-        if let Some(refresher) = self.refresher.as_mut() {
-            refresher.clear_selection();
+        self.file = None;
+        self.close_ready = false;
+        self.close_tab_ready = false;
+    }
+
+    // ── Unsaved-edit protection ─────────────────────────────────────────────
+
+    /// Ask for an action that would discard unsaved edits and carry it out
+    /// when nothing stands in its way: at once for a clean document, after the
+    /// user's choice otherwise.
+    fn request_intent(&mut self, intent: Intent) {
+        let effect = match self.file.as_mut() {
+            Some(file) => file.unsaved().request(intent),
+            None => Effect::Proceed(intent),
+        };
+        self.apply_effect(effect);
+    }
+
+    fn apply_effect(&mut self, effect: Effect) {
+        match effect {
+            Effect::None => {}
+            Effect::Proceed(intent) => self.run_intent(intent),
+            Effect::Discard(intent) => {
+                self.discard_edits();
+                self.run_intent(intent);
+            }
+            Effect::Save { overwrite } => self.start_save(overwrite),
+            Effect::Reload => {
+                self.discard_edits();
+                self.refresh_preview();
+            }
         }
+    }
+
+    fn run_intent(&mut self, intent: Intent) {
+        match intent {
+            Intent::Close => self.close_ready = true,
+            Intent::OpenFile(path) => self.start_file_view(path),
+            Intent::Refresh => self.refresh_preview(),
+            Intent::CloseTab => self.close_tab_ready = true,
+        }
+    }
+
+    /// Drop the edits: the document is the file as last read or saved.
+    fn discard_edits(&mut self) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        if let Some(editing) = file.editing.as_mut() {
+            editing.editor.document_mut().discard_edits();
+            editing.editor.note_document_changed();
+            editing.editor.reset_history();
+        }
+        file.unsaved.discarded();
+    }
+
+    /// The user answered the unsaved-changes dialog.
+    pub fn answer_prompt(&mut self, choice: Choice) {
+        let effect = match self.file.as_mut() {
+            Some(file) => file.unsaved().choose(choice),
+            None => Effect::None,
+        };
+        self.apply_effect(effect);
+    }
+
+    /// The user answered the notice band.
+    pub fn answer_notice(&mut self, action: NoticeAction) {
+        let effect = match self.file.as_mut() {
+            Some(file) => file.unsaved().notice_action(action),
+            None => Effect::None,
+        };
+        self.apply_effect(effect);
+    }
+
+    /// The action the unsaved-changes dialog is asking about, while it is open.
+    pub fn prompt_intent(&self) -> Option<&Intent> {
+        self.file.as_ref().and_then(|file| file.unsaved.prompt())
+    }
+
+    /// What the dialog needs to be shown, while it is open.
+    pub fn prompt_view(&self) -> Option<PromptView> {
+        let file = self.file.as_ref()?;
+        let intent = file.unsaved.prompt()?;
+        let name = file
+            .unsaved
+            .path()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Some(PromptView {
+            file_name: sanitize_display(&name, 120),
+            intent: intent.clone(),
+        })
+    }
+
+    /// The band the file view shows, if any.
+    pub fn notice(&self) -> Option<&Notice> {
+        self.file.as_ref().and_then(|file| file.unsaved.notice())
+    }
+
+    /// Whether the open document has edits that are not saved.
+    pub fn has_unsaved_edits(&self) -> bool {
+        self.file.as_ref().is_some_and(FileSession::is_dirty)
+    }
+
+    /// Path of the document with unsaved edits, for the application's quit
+    /// prompt.
+    pub fn unsaved_document_path(&self) -> Option<&Path> {
+        self.file
+            .as_ref()
+            .filter(|file| file.is_dirty())
+            .map(|file| file.unsaved.path())
+    }
+
+    /// Ask to close the workspace tab. Nothing standing in the way, it is
+    /// ready at once; otherwise the unsaved-changes dialog opens.
+    /// [`ExplorerPane::take_close_tab_ready`] reports the outcome.
+    pub fn request_close_tab(&mut self) {
+        self.request_intent(Intent::CloseTab);
+    }
+
+    /// Whether the user's choices let the workspace tab close now.
+    pub fn take_close_tab_ready(&mut self) -> bool {
+        std::mem::take(&mut self.close_tab_ready)
+    }
+
+    /// Save the document for the application's quit prompt. Returns `false`
+    /// when there is nothing to save.
+    pub fn save_for_quit(&mut self) -> bool {
+        let effect = match self.file.as_mut() {
+            Some(file) => {
+                // The user chose to save everything and quit: a question this
+                // document is asking about something else is answered by
+                // that choice, and does not keep it from being written.
+                let _ = file.unsaved().choose(Choice::Cancel);
+                file.unsaved().save_requested()
+            }
+            None => Effect::None,
+        };
+        let started = matches!(effect, Effect::Save { .. });
+        self.apply_effect(effect);
+        started
+    }
+
+    /// Whether the last save failed or conflicted, leaving edits unsaved.
+    pub fn save_needs_attention(&self) -> bool {
+        matches!(
+            self.notice(),
+            Some(Notice::Conflict | Notice::SaveFailed(_))
+        )
+    }
+
+    /// Follow a file or folder the explorer renamed or moved: the document
+    /// keeps its edits and its next save writes the new path. Returns `false`
+    /// when the document is not affected or the new path is not acceptable
+    /// (outside the root, or through `..`), in which case nothing changes.
+    pub fn retarget_document(&mut self, from: &Path, to: &Path) -> bool {
+        let Some(file) = self.file.as_mut() else {
+            return false;
+        };
+        let current = file.unsaved.path().to_path_buf();
+        let Ok(rest) = current.strip_prefix(from) else {
+            return false;
+        };
+        let new_path = if rest.as_os_str().is_empty() {
+            to.to_path_buf()
+        } else {
+            to.join(rest)
+        };
+        if file.refresher.select(&new_path).is_err() {
+            // The guard refused: put the watcher back on the old path.
+            let _ = file.refresher.select(&current);
+            return false;
+        }
+        let canonical = file
+            .refresher
+            .current_path()
+            .map_or_else(|| new_path.clone(), Path::to_path_buf);
+        file.unsaved.retarget(&current, &canonical);
+        if let Some(editing) = file.editing.as_mut() {
+            editing.editor.set_path(canonical.clone());
+        }
+        self.preview.path = Some(canonical);
+        true
+    }
+
+    /// Whether deleting `path` (the file or a folder above it) would throw
+    /// away unsaved edits.
+    pub fn delete_loses_unsaved_edits(&self, path: &Path) -> bool {
+        self.file
+            .as_ref()
+            .is_some_and(|file| file.is_dirty() && file.unsaved.path().starts_with(path))
+    }
+
+    /// Whether this pane's file view has to survive the explorer changing
+    /// root: it has unsaved edits, or it already is a retained document.
+    pub fn keeps_file_view_across_root_change(&self) -> bool {
+        self.file
+            .as_ref()
+            .is_some_and(|file| file.is_dirty() || file.retained)
+    }
+
+    /// Whether the open file is a retained document: it stays open on its
+    /// original path, whatever root the explorer shows.
+    pub fn is_retained(&self) -> bool {
+        self.file.as_ref().is_some_and(|file| file.retained)
+    }
+
+    /// Take the file view out for an automatic root change, when it has to
+    /// outlive it: unsaved edits, or a document already retained. A clean file
+    /// view is cleared by a root change and is not returned.
+    pub fn detach_retained(&mut self) -> Option<RetainedFileView> {
+        if !self.keeps_file_view_across_root_change() {
+            return None;
+        }
+        let mut file = self.file.take()?;
+        file.retained = true;
+        let preview = std::mem::take(&mut self.preview);
+        Some(RetainedFileView {
+            preview,
+            file,
+            editor_focused: self.editor_focused,
+        })
+    }
+
+    /// Install a retained file view in this pane, whose root is the new one.
+    pub fn adopt_retained(&mut self, view: RetainedFileView) {
+        self.preview = view.preview;
+        self.file = Some(view.file);
+        // An automatic root change is not the user asking for the file view:
+        // it keeps the focus the editor had and takes none otherwise.
+        self.editor_focus_pending = view.editor_focused;
+    }
+
+    // ── Saving ──────────────────────────────────────────────────────────────
+
+    /// The Save control or the save shortcut.
+    fn request_save(&mut self) {
+        let effect = match self.file.as_mut() {
+            Some(file) => file.unsaved().save_requested(),
+            None => Effect::None,
+        };
+        self.apply_effect(effect);
+    }
+
+    /// Whether a save is being written.
+    pub fn save_in_flight(&self) -> bool {
+        self.file.as_ref().is_some_and(|file| file.save.is_some())
+    }
+
+    /// Whether a read of the open file is in flight.
+    pub fn preview_loading(&self) -> bool {
+        self.preview.loading
+    }
+
+    /// The edit text of the open document: LF line breaks, no byte-order mark.
+    pub fn editor_text(&self) -> Option<&str> {
+        self.file
+            .as_ref()
+            .and_then(|file| file.editing.as_ref())
+            .map(|editing| editing.editor.text())
+    }
+
+    /// Whether the colors on screen belong to the current text.
+    pub fn editor_highlight_is_current(&self) -> bool {
+        self.file
+            .as_ref()
+            .and_then(|file| file.editing.as_ref())
+            .is_none_or(|editing| editing.editor.highlight_is_current())
+    }
+
+    /// Replace where an editor paste reads the clipboard from. The default is
+    /// the system clipboard.
+    pub fn set_paste_source(
+        &mut self,
+        source: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) {
+        self.paste_source = Arc::new(source);
+    }
+
+    /// Hand the worker the bytes to write. The state machine already knows a
+    /// save is under way.
+    fn start_save(&mut self, overwrite: bool) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        let queued = (|| {
+            let path = file.refresher.current_path()?.to_path_buf();
+            let editing = file.editing.as_mut()?;
+            let document = Box::new(editing.editor.document().clone());
+            file.next_save += 1;
+            let id = file.next_save;
+            let queued = file.worker.request(FileJob::Save {
+                id,
+                saver: FileSaver::new(file.owner.clone(), file.generation),
+                path,
+                document,
+                expected: editing.version.clone(),
+                overwrite,
+            });
+            if queued {
+                file.save = Some(id);
+            }
+            Some(queued)
+        })();
+        if queued != Some(true) {
+            let reason = "The save could not be started; try again in a moment.".to_owned();
+            let effect = file.unsaved().save_finished(SaveOutcome::Failed(reason));
+            self.apply_effect(effect);
+        }
+    }
+
+    fn apply_saved(
+        &mut self,
+        id: u64,
+        prepared: PreparedSave,
+        result: Result<SavedFile, SaveError>,
+        log: &mut DiagnosticLog,
+    ) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        if file.save != Some(id) {
+            return;
+        }
+        file.save = None;
+        let outcome = match result {
+            Ok(saved) => {
+                if let Some(editing) = file.editing.as_mut() {
+                    editing.editor.document_mut().apply_saved(prepared);
+                    editing.editor.refresh_modified();
+                    editing.version = saved.version;
+                }
+                log.record(LogLevel::Info, "document saved");
+                SaveOutcome::Saved {
+                    still_dirty: file.is_dirty(),
+                }
+            }
+            Err(SaveError::Conflict(
+                DiskState::Changed | DiskState::Missing | DiskState::Unchanged,
+            )) => {
+                log.record(LogLevel::Info, "save refused: the file changed on disk");
+                SaveOutcome::Conflict
+            }
+            Err(error) => {
+                log.record(LogLevel::Warn, format!("save failed: {error}"));
+                SaveOutcome::Failed(error.to_string())
+            }
+        };
+        let effect = file.unsaved().save_finished(outcome);
+        self.apply_effect(effect);
     }
 
     /// Drain background results and watcher events. The UI thread never reads a
@@ -1317,6 +2019,16 @@ impl ExplorerPane {
         self.poll_watch_events(log);
         self.poll_preview_events(log);
         self.poll_preview_results(log);
+        if self
+            .file
+            .as_ref()
+            .is_some_and(|file| file.disk_check_wanted)
+        {
+            self.request_disk_check();
+        }
+        if let Some(editing) = self.file.as_mut().and_then(|file| file.editing.as_mut()) {
+            editing.editor.poll();
+        }
     }
 
     fn poll_watcher_install(&mut self) {
@@ -1460,19 +2172,30 @@ impl ExplorerPane {
     }
 
     fn poll_preview_events(&mut self, log: &mut DiagnosticLog) {
-        let mut pending = Vec::new();
-        if let Some(refresher) = self.refresher.as_mut() {
-            while let Some(event) = refresher.poll_event() {
-                let current = refresher.current_selection();
-                if current != Some(event.selection) {
-                    log.record(LogLevel::Info, "discarded stale preview change event");
-                    continue;
-                }
-                let loader = refresher.loader().clone();
-                pending.push((event.path, event.selection, loader));
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        let mut changed = false;
+        while let Some(event) = file.refresher.poll_event() {
+            if file.refresher.current_selection() != Some(event.selection) {
+                log.record(LogLevel::Info, "discarded stale preview change event");
+                continue;
             }
+            changed = true;
         }
-        for (path, token, loader) in pending {
+        if !changed {
+            return;
+        }
+        if file.is_dirty() {
+            // The edits stay; find out whether the disk still matches them.
+            self.request_disk_check();
+            return;
+        }
+        let Some(token) = file.refresher.current_selection() else {
+            return;
+        };
+        let loader = file.refresher.loader().clone();
+        if let Some(path) = self.preview.path.clone() {
             self.request_preview(path, token, loader);
         }
     }
@@ -1480,29 +2203,144 @@ impl ExplorerPane {
     fn poll_preview_results(&mut self, log: &mut DiagnosticLog) {
         let mut count = 0;
         while count < MAX_PREVIEW_RESULTS_PER_FRAME {
-            let Some(result) = self.preview_worker.try_recv() else {
+            let Some(event) = self.file.as_ref().and_then(|file| file.worker.try_recv()) else {
                 break;
             };
             count += 1;
-            let current = self
-                .refresher
-                .as_ref()
-                .and_then(PreviewRefresher::current_selection);
-            if current != Some(result.token) {
-                log.record(LogLevel::Info, "discarded stale preview result");
-                continue;
+            match event {
+                FileEvent::Loaded {
+                    request,
+                    token,
+                    loaded,
+                } => self.apply_loaded(request, token, *loaded, log),
+                FileEvent::Saved {
+                    id,
+                    prepared,
+                    result,
+                } => self.apply_saved(id, prepared, result, log),
+                FileEvent::DiskUnchanged { token } => self.apply_disk_unchanged(token),
+                FileEvent::DiskChanged {
+                    token,
+                    based_on,
+                    version,
+                } => self.apply_disk_changed(token, &based_on, version),
+                FileEvent::DiskGone { token, based_on } => {
+                    self.apply_disk_gone(token, &based_on);
+                }
             }
-            if result.request < self.preview.last_applied {
-                continue;
-            }
-            self.preview.last_applied = result.request;
-            self.preview.document = Some(result.document);
-            self.preview.loading = self
-                .preview
-                .pending_request
-                .is_some_and(|pending| pending > result.request);
-            self.preview.error = None;
         }
+    }
+
+    /// The session if `token` is its current selection and `based_on` still is
+    /// the version its edits started from: a disk check about anything older
+    /// says nothing about the document now.
+    fn session_for_disk_result(
+        &mut self,
+        token: PreviewSelection,
+        based_on: Option<&FileVersion>,
+    ) -> Option<&mut FileSession> {
+        let file = self.file.as_mut()?;
+        if file.refresher.current_selection() != Some(token) {
+            return None;
+        }
+        if let Some(based_on) = based_on {
+            let current = file.editing.as_ref()?;
+            if !current.version.same_content(based_on) {
+                return None;
+            }
+        }
+        Some(file)
+    }
+
+    fn apply_disk_unchanged(&mut self, token: PreviewSelection) {
+        if let Some(file) = self.session_for_disk_result(token, None) {
+            file.unsaved().disk_matches();
+        }
+    }
+
+    fn apply_disk_changed(
+        &mut self,
+        token: PreviewSelection,
+        based_on: &FileVersion,
+        version: Option<FileVersion>,
+    ) {
+        let effect = match self.session_for_disk_result(token, Some(based_on)) {
+            Some(file) => file.unsaved().disk_changed(version),
+            None => Effect::None,
+        };
+        self.apply_effect(effect);
+    }
+
+    fn apply_disk_gone(&mut self, token: PreviewSelection, based_on: &FileVersion) {
+        let effect = match self.session_for_disk_result(token, Some(based_on)) {
+            Some(file) => file.unsaved().file_deleted(),
+            None => Effect::None,
+        };
+        self.apply_effect(effect);
+    }
+
+    fn apply_loaded(
+        &mut self,
+        request: u64,
+        token: PreviewSelection,
+        loaded: LoadedFile,
+        log: &mut DiagnosticLog,
+    ) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        if file.refresher.current_selection() != Some(token) {
+            log.record(LogLevel::Info, "discarded stale preview result");
+            return;
+        }
+        if request < self.preview.last_applied {
+            return;
+        }
+        self.preview.last_applied = request;
+        self.preview.loading = self
+            .preview
+            .pending_request
+            .is_some_and(|pending| pending > request);
+        self.preview.error = None;
+        if file.is_dirty() {
+            // Edits are never replaced by a read, and the read says nothing
+            // about whether the disk still matches them: typing began after it
+            // was asked for.
+            self.request_disk_check();
+            return;
+        }
+        let LoadedFile { display, text } = loaded;
+        match text {
+            Some(text) => {
+                file.read_only_text = !text.writable;
+                match (text.document, file.editing.as_mut()) {
+                    (Some(_), Some(editing)) if editing.version.same_content(&text.version) => {
+                        // The file is what the editor already shows, as after
+                        // this view's own save.
+                        editing.version = text.version;
+                    }
+                    (Some(document), _) => {
+                        let path = file
+                            .refresher
+                            .current_path()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_default();
+                        file.editing = Some(Editing {
+                            editor: EditorView::new(document, path, display.lines.clone()),
+                            version: text.version,
+                        });
+                    }
+                    (None, _) => file.editing = None,
+                }
+            }
+            None => {
+                file.read_only_text = false;
+                file.editing = None;
+            }
+        }
+        // A clean document has nothing a disk change could endanger.
+        file.unsaved().discarded();
+        self.preview.document = Some(display);
     }
 
     fn ensure_rows(&mut self) {
@@ -1729,6 +2567,11 @@ impl ExplorerPane {
         log: &mut DiagnosticLog,
         layout: &theme::Layout,
     ) -> PreviewUiAction {
+        if std::mem::take(&mut self.close_ready) {
+            // The user closed the file view and nothing stood in the way.
+            self.clear_preview();
+            return PreviewUiAction::Close;
+        }
         if self.preview.path.is_none() {
             // No default preview placeholder: the terminal owns the left pane
             // until the user opens a real file.
@@ -1741,36 +2584,96 @@ impl ExplorerPane {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| full.clone());
         let focus_pending = self.preview_focus_pending;
-        let result = preview_card_ui(
-            ui,
-            PreviewCardState {
-                path_name: Some(&name),
-                path_full: Some(&full),
-                document: self.preview.document.as_ref(),
-                loading: self.preview.loading,
-                error: self.preview.error.as_deref(),
-                focus_pending,
-            },
-            PreviewCardIds {
+        let ids = FileViewIds {
+            base: PreviewCardIds {
                 focus: self.preview_focus_id(),
                 close: self.preview_action_id(PreviewAction::Close),
                 refresh: self.preview_action_id(PreviewAction::Refresh),
                 copy: self.preview_action_id(PreviewAction::CopyPath),
             },
+            save: self.preview_action_id(PreviewAction::Save),
+            unsaved: self.unsaved_indicator_id(),
+            editor: self.editor_id(),
+        };
+        if std::mem::take(&mut self.editor_focus_pending)
+            && self
+                .file
+                .as_ref()
+                .is_some_and(|file| file.editing.is_some())
+        {
+            ui.ctx()
+                .memory_mut(|memory| memory.request_focus(ids.editor));
+        }
+        let paste_source = Arc::clone(&self.paste_source);
+        let paste = move || paste_source();
+        let (editor, file_size, read_only_label, interactive, notice) = match self.file.as_mut() {
+            Some(file) => {
+                let interactive = !file.unsaved.blocks_input();
+                let read_only = file.read_only_text;
+                let notice = file.unsaved.notice();
+                match file.editing.as_mut() {
+                    Some(editing) => (
+                        Some(&mut editing.editor),
+                        Some(editing.version.size()),
+                        false,
+                        interactive,
+                        notice,
+                    ),
+                    None => (None, None, read_only, interactive, notice),
+                }
+            }
+            None => (None, None, false, true, None),
+        };
+        let result = file_view_card_ui(
+            ui,
+            FileViewCard {
+                base: PreviewCardState {
+                    path_name: Some(&name),
+                    path_full: Some(&full),
+                    document: self.preview.document.as_ref(),
+                    loading: self.preview.loading,
+                    error: self.preview.error.as_deref(),
+                    focus_pending,
+                },
+                ids,
+                editor,
+                file_size,
+                read_only_label,
+                interactive,
+                paste: &paste,
+                notice,
+            },
             layout,
         );
         self.preview_focus_pending = false;
+        self.editor_focused = ui.ctx().memory(|memory| memory.has_focus(ids.editor));
         if result.copy_path {
-            ui.ctx().copy_text(sanitize_display(&full, 4096));
+            // The document's own path, which is where it saves, even when the
+            // explorer has moved on to another root.
+            let copied = self
+                .file
+                .as_ref()
+                .map_or(full, |file| file.unsaved.path().display().to_string());
+            ui.ctx().copy_text(sanitize_display(&copied, 4096));
             log.record(LogLevel::Info, "preview path copied");
         }
+        if let Some(action) = result.notice_action {
+            self.answer_notice(action);
+        }
+        if result.save {
+            self.request_save();
+        }
         if result.refresh {
-            self.refresh_preview();
+            self.request_intent(Intent::Refresh);
         }
         if result.surface == PreviewUiAction::Close {
-            self.clear_preview();
+            self.request_intent(Intent::Close);
         }
-        result.surface
+        if std::mem::take(&mut self.close_ready) {
+            self.clear_preview();
+            return PreviewUiAction::Close;
+        }
+        PreviewUiAction::None
     }
 }
 
@@ -2592,12 +3495,115 @@ fn git_row_ui(ui: &mut Ui, id: egui::Id, row: &GitRowView) -> bool {
     clicked
 }
 
+/// The read-only card of a remote preview: no editor, always labeled
+/// read-only.
 pub(crate) fn preview_card_ui(
     ui: &mut Ui,
     state: PreviewCardState<'_>,
     ids: PreviewCardIds,
     layout: &theme::Layout,
 ) -> PreviewCardResult {
+    let paste = || None;
+    file_view_card_ui(
+        ui,
+        FileViewCard {
+            ids: FileViewIds {
+                base: ids,
+                save: ids.focus.with("save"),
+                unsaved: ids.focus.with("unsaved"),
+                editor: ids.focus.with("editor"),
+            },
+            base: state,
+            editor: None,
+            file_size: None,
+            read_only_label: true,
+            interactive: true,
+            paste: &paste,
+            notice: None,
+        },
+        layout,
+    )
+}
+
+/// Everything the file view card paints and reads for one frame.
+pub(crate) struct FileViewCard<'a> {
+    pub(crate) base: PreviewCardState<'a>,
+    pub(crate) ids: FileViewIds,
+    /// The editor of an editable document: it brings the Save control, the
+    /// unsaved-changes indicator and the text itself.
+    pub(crate) editor: Option<&'a mut EditorView>,
+    /// Size of the file on disk, shown while the document is edited.
+    pub(crate) file_size: Option<u64>,
+    /// A document the user cannot write shows the read-only label.
+    pub(crate) read_only_label: bool,
+    /// `false` while a dialog owns the keyboard.
+    pub(crate) interactive: bool,
+    pub(crate) paste: &'a dyn Fn() -> Option<String>,
+    /// A state of the document that needs the user's attention.
+    pub(crate) notice: Option<&'a Notice>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileViewIds {
+    pub(crate) base: PreviewCardIds,
+    pub(crate) save: egui::Id,
+    pub(crate) unsaved: egui::Id,
+    pub(crate) editor: egui::Id,
+}
+
+/// The shortcut actions pressed this frame, with their key events consumed.
+///
+/// Save needs only that the file view is visible, which it is whenever this
+/// runs. Refresh and Copy path additionally need keyboard focus in the card
+/// or the editor.
+fn take_shortcut_actions(ctx: &egui::Context, in_view: bool) -> Vec<PreviewAction> {
+    let mut actions = Vec::new();
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            match preview_shortcut_action(*key, *modifiers, true) {
+                Some(PreviewAction::Save) => {
+                    actions.push(PreviewAction::Save);
+                    false
+                }
+                Some(action) if in_view => {
+                    actions.push(action);
+                    false
+                }
+                _ => true,
+            }
+        });
+    });
+    actions
+}
+
+pub(crate) fn file_view_card_ui(
+    ui: &mut Ui,
+    card: FileViewCard<'_>,
+    layout: &theme::Layout,
+) -> PreviewCardResult {
+    let FileViewCard {
+        base: state,
+        ids: all_ids,
+        editor,
+        file_size,
+        read_only_label,
+        interactive,
+        paste,
+        notice,
+    } = card;
+    let ids = all_ids.base;
+    let editable = editor.is_some();
+    let unsaved = editor.as_ref().is_some_and(|editor| editor.is_modified());
     let mut result = PreviewCardResult::default();
     let card_rect = ui.available_rect_before_wrap();
     theme::paint_card(ui.painter(), card_rect, layout, theme::BG_CARD);
@@ -2610,12 +3616,15 @@ pub(crate) fn preview_card_ui(
                 .interact_pos()
                 .is_some_and(|pos| card_rect.contains(pos))
     });
-    if state.focus_pending || pressed_here {
+    if interactive && (state.focus_pending || pressed_here) {
         focus_response.request_focus();
     }
-    if ui.memory(|memory| memory.has_focus(ids.focus)) {
-        if let Some(action) = preview_shortcut_action_from_input(ui.ctx()) {
+    if interactive {
+        let in_view =
+            ui.memory(|memory| memory.has_focus(ids.focus) || memory.has_focus(all_ids.editor));
+        for action in take_shortcut_actions(ui.ctx(), in_view) {
             match action {
+                PreviewAction::Save => result.save |= editable && unsaved,
                 PreviewAction::Refresh => result.refresh = true,
                 PreviewAction::CopyPath => result.copy_path = true,
                 PreviewAction::Close => {
@@ -2653,6 +3662,27 @@ pub(crate) fn preview_card_ui(
         .on_hover_text("Close the preview and return to the live terminal");
     if close_action.activated {
         result.surface = PreviewUiAction::Close;
+    }
+    if editable {
+        let save_action = right
+            .add_enabled_ui(unsaved && interactive, |ui| {
+                theme::ghost_action_with(
+                    ui,
+                    all_ids.save,
+                    PreviewAction::Save.label(),
+                    false,
+                    layout.button_height,
+                    theme::BG_HEADER,
+                    unsaved,
+                )
+            })
+            .inner;
+        save_action
+            .response
+            .on_hover_text("Save the document to its file");
+        if save_action.activated && unsaved {
+            result.save = true;
+        }
     }
     if layout.compact {
         let more = theme::ghost_action(
@@ -2722,7 +3752,9 @@ pub(crate) fn preview_card_ui(
     );
     theme::section_label(&mut left, "PREVIEW");
     if let Some(name) = state.path_name {
-        let remaining = (left_rect.right() - left.min_rect().right() - 6.0).max(0.0);
+        // Keep room for the unsaved-changes dot after the name.
+        let dot_room = if unsaved { 16.0 } else { 0.0 };
+        let remaining = (left_rect.right() - left.min_rect().right() - 6.0 - dot_room).max(0.0);
         let chars = ((remaining / 6.2).floor() as usize).min(filename_chars);
         if chars >= 4 {
             left.label(
@@ -2733,8 +3765,11 @@ pub(crate) fn preview_card_ui(
             .on_hover_text(sanitize_display(state.path_full.unwrap_or(name), 900));
         }
     }
+    if unsaved {
+        paint_unsaved_dot(&mut left, all_ids.unsaved);
+    }
     let pill_space = (left_rect.right() - left.min_rect().right() - 6.0).max(0.0);
-    if pill_space > 74.0 {
+    if read_only_label && pill_space > 74.0 {
         theme::pill(
             &mut left,
             "read-only",
@@ -2748,9 +3783,21 @@ pub(crate) fn preview_card_ui(
     }
     theme::paint_card_border(ui, card_rect, layout);
 
+    let band_height = if notice.is_some() {
+        NOTICE_BAND_HEIGHT
+    } else {
+        0.0
+    };
+    if let Some(notice) = notice {
+        let band_rect = egui::Rect::from_min_size(
+            egui::pos2(card_rect.left(), header_rect.bottom()),
+            egui::vec2(card_rect.width(), band_height),
+        );
+        result.notice_action = notice_band_ui(ui, band_rect, notice, ids.focus, layout);
+    }
     let meta_height = if layout.hide_preview_meta { 0.0 } else { 18.0 };
     let meta_rect = egui::Rect::from_min_size(
-        egui::pos2(card_rect.left(), header_rect.bottom()),
+        egui::pos2(card_rect.left(), header_rect.bottom() + band_height),
         egui::vec2(card_rect.width(), meta_height),
     );
     let body_top = meta_rect.bottom();
@@ -2759,7 +3806,12 @@ pub(crate) fn preview_card_ui(
         ui.new_child(UiBuilder::new().max_rect(body_rect.shrink2(egui::vec2(10.0, 6.0))));
     if !layout.hide_preview_meta {
         if let Some(document) = state.document {
-            let meta = preview_meta(document, layout.compact);
+            let meta = match editor.as_deref() {
+                Some(editor) => {
+                    preview_meta_with(document, layout.compact, editor.line_count(), file_size)
+                }
+                None => preview_meta(document, layout.compact),
+            };
             let mut meta_ui = ui.new_child(
                 UiBuilder::new()
                     .max_rect(meta_rect.shrink2(egui::vec2(layout.header_padding_x, 0.0)))
@@ -2793,17 +3845,180 @@ pub(crate) fn preview_card_ui(
     let Some(document) = state.document else {
         return result;
     };
-    if !document.is_text() {
-        preview_state_card(&mut body, document, layout);
-        return result;
+    match file_view_mode(document, editor.is_some()) {
+        FileViewMode::Message => preview_state_card(&mut body, document, layout),
+        FileViewMode::Editable => {
+            if let Some(editor) = editor {
+                let rect = body.available_rect_before_wrap();
+                editor.show(
+                    &mut body,
+                    &EditorParams {
+                        id: all_ids.editor,
+                        card_focus: ids.focus,
+                        rect,
+                        interactive,
+                        paste,
+                    },
+                );
+            }
+        }
+        FileViewMode::Empty => preview_empty_card(&mut body, document, layout),
+        FileViewMode::ReadOnly => preview_code_ui(&mut body, document),
     }
-    if document.lines.is_empty() {
-        preview_empty_card(&mut body, document, layout);
-        return result;
-    }
-    preview_code_ui(&mut body, document);
     result
 }
+
+/// What the body of the file view shows. Every arm of the file view body
+/// dispatch is one of these; the media and diff views add theirs here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileViewMode {
+    /// A text document with an editor.
+    Editable,
+    /// A text document that is shown, not edited.
+    ReadOnly,
+    /// A text file with no content.
+    Empty,
+    /// A safe message: binary, too large, unreadable or unavailable.
+    Message,
+}
+
+fn file_view_mode(document: &PreviewDocument, has_editor: bool) -> FileViewMode {
+    if !document.is_text() {
+        FileViewMode::Message
+    } else if has_editor {
+        FileViewMode::Editable
+    } else if document.lines.is_empty() {
+        FileViewMode::Empty
+    } else {
+        FileViewMode::ReadOnly
+    }
+}
+
+/// Height of the notice band under the header.
+const NOTICE_BAND_HEIGHT: f32 = 30.0;
+
+/// The words of a notice and the answers it offers.
+fn notice_parts(notice: &Notice) -> (String, &'static [NoticeAction], bool) {
+    match notice {
+        Notice::DiskChanged => (
+            "This file changed on disk.".to_owned(),
+            &[NoticeAction::Reload, NoticeAction::KeepMyEdits],
+            false,
+        ),
+        Notice::Conflict => (
+            "The file changed on disk since you opened it. Overwrite it with your version?"
+                .to_owned(),
+            &[NoticeAction::Overwrite, NoticeAction::CancelOverwrite],
+            false,
+        ),
+        Notice::Deleted => (
+            "This file no longer exists. Save recreates it.".to_owned(),
+            &[],
+            false,
+        ),
+        Notice::SaveFailed(reason) => (
+            format!("Not saved: {}", sanitize_display(reason, 300)),
+            &[NoticeAction::Dismiss],
+            true,
+        ),
+    }
+}
+
+fn notice_action_label(action: NoticeAction) -> &'static str {
+    match action {
+        NoticeAction::Reload => "Reload",
+        NoticeAction::KeepMyEdits => "Keep my edits",
+        NoticeAction::Overwrite => "Overwrite",
+        NoticeAction::CancelOverwrite => "Cancel",
+        NoticeAction::Dismiss => "Dismiss",
+    }
+}
+
+/// Stable widget id of a notice band action, scoped by the card's focus id.
+pub(crate) fn notice_action_id(card_focus: egui::Id, action: NoticeAction) -> egui::Id {
+    card_focus.with(("notice-action", notice_action_label(action)))
+}
+
+/// The band inside the file view card that says the file changed on disk,
+/// that a save would overwrite, that the file is gone, or why a save failed,
+/// with the actions that answer it.
+fn notice_band_ui(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    notice: &Notice,
+    card_focus: egui::Id,
+    layout: &theme::Layout,
+) -> Option<NoticeAction> {
+    let (text, actions, is_error) = notice_parts(notice);
+    let (fill, tone) = if is_error {
+        (theme::ERROR_TINT, theme::ERROR)
+    } else {
+        (theme::WARNING_TINT, theme::WARNING)
+    };
+    ui.painter().rect_filled(rect, 0.0, fill);
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
+        0.0,
+        tone,
+    );
+    let content = rect.shrink2(egui::vec2(layout.header_padding_x, 0.0));
+    let mut chosen = None;
+    let mut right = ui.new_child(
+        UiBuilder::new()
+            .max_rect(content)
+            .layout(egui::Layout::right_to_left(Align::Center)),
+    );
+    for action in actions.iter().rev() {
+        let answer = theme::ghost_action(
+            &mut right,
+            notice_action_id(card_focus, *action),
+            notice_action_label(*action),
+            false,
+            layout.button_height,
+            fill,
+        );
+        if answer.activated {
+            chosen = Some(*action);
+        }
+    }
+    let left_rect = egui::Rect::from_min_max(
+        content.min,
+        egui::pos2(
+            (right.min_rect().left() - 8.0).max(content.left()),
+            content.bottom(),
+        ),
+    );
+    let mut left = ui.new_child(
+        UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+    );
+    left.add(
+        egui::Label::new(
+            RichText::new(&text)
+                .font(FontId::proportional(11.0))
+                .color(tone),
+        )
+        .truncate(),
+    )
+    .on_hover_text(text);
+    chosen
+}
+
+/// The dot that says the document has unsaved changes. A shape, not only a
+/// color, with the same words as its tooltip and its accessible name.
+fn paint_unsaved_dot(ui: &mut Ui, id: egui::Id) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+    let response = ui.interact(rect, id, Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), 3.5, theme::WARNING);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, UNSAVED_CHANGES_LABEL));
+    response.on_hover_text(UNSAVED_CHANGES_LABEL);
+}
+
+/// Name of the unsaved-changes indicator.
+pub const UNSAVED_CHANGES_LABEL: &str = "Unsaved changes";
 
 /// Empty space between the folders target and the source-control target.
 const HEADER_ICON_GAP: f32 = 4.0;
@@ -3208,11 +4423,20 @@ fn tone_strip(
 }
 
 fn preview_meta(document: &PreviewDocument, compact: bool) -> String {
-    let size = document
-        .size
+    preview_meta_with(document, compact, document.line_count(), document.size)
+}
+
+/// The meta line for a document whose line count and size are not the loaded
+/// ones, as while it is being edited.
+fn preview_meta_with(
+    document: &PreviewDocument,
+    compact: bool,
+    line_count: usize,
+    size: Option<u64>,
+) -> String {
+    let size = size
         .map(theme::format_bytes)
         .unwrap_or_else(|| "size unknown".to_owned());
-    let line_count = document.line_count();
     let lines = if line_count == 1 {
         "1 line".to_owned()
     } else {
@@ -3280,8 +4504,6 @@ fn preview_empty_card(ui: &mut Ui, document: &PreviewDocument, _layout: &theme::
 }
 
 fn preview_code_ui(ui: &mut Ui, document: &PreviewDocument) {
-    const ROW_HEIGHT: f32 = 18.0;
-    const GUTTER_WIDTH: f32 = 44.0;
     let body_rect = ui.available_rect_before_wrap();
     if body_rect.width() <= GUTTER_WIDTH || body_rect.height() <= 0.0 {
         return;
@@ -3296,56 +4518,75 @@ fn preview_code_ui(ui: &mut Ui, document: &PreviewDocument) {
     );
     let mut code_ui = ui.new_child(UiBuilder::new().max_rect(code_rect));
     code_ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+    // Rows are placed by hand at exactly `ROW_HEIGHT` and the gutter is painted
+    // from the very offset the rows were placed with. `ScrollArea::show_rows`
+    // was the cause of a bug here: it sizes its rows from the item spacing in
+    // effect when it is called (the theme's 6 points) while the rows were
+    // painted with none, so it asked for a quarter too few of them and the text
+    // ended above the bottom of the viewport while the gutter, which counts in
+    // `ROW_HEIGHT`, kept numbering lines. And the offset the scroll area returns
+    // after the frame is one scroll step ahead of the rows painted in it, so
+    // the gutter drifted from the text while scrolling.
     let output = ScrollArea::both()
         .id_salt("made-preview-code")
         .auto_shrink([false, false])
-        .show_rows(
-            &mut code_ui,
-            ROW_HEIGHT,
-            document.lines.len(),
-            |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for index in range {
-                    let line = &document.lines[index];
-                    let mut job = LayoutJob::default();
-                    job.wrap.max_width = f32::INFINITY;
-                    if line.spans.is_empty() {
+        .show_viewport(&mut code_ui, |ui, viewport| {
+            let total = document.lines.len();
+            ui.set_min_height(total as f32 * ROW_HEIGHT);
+            let origin = ui.max_rect().min;
+            let first = ((viewport.min.y / ROW_HEIGHT).floor().max(0.0) as usize).min(total);
+            let last = (((viewport.max.y / ROW_HEIGHT).ceil().max(0.0) as usize) + 1).min(total);
+            for index in first..last {
+                let line = &document.lines[index];
+                let mut job = LayoutJob::default();
+                job.wrap.max_width = f32::INFINITY;
+                if line.spans.is_empty() {
+                    job.append(
+                        " ",
+                        0.0,
+                        TextFormat {
+                            font_id: FontId::monospace(13.0),
+                            color: theme::TEXT_SECONDARY,
+                            line_height: Some(ROW_HEIGHT),
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    for span in &line.spans {
+                        let color = Color32::from_rgb(span.color[0], span.color[1], span.color[2]);
                         job.append(
-                            " ",
+                            &span.text,
                             0.0,
                             TextFormat {
                                 font_id: FontId::monospace(13.0),
-                                color: theme::TEXT_SECONDARY,
+                                color,
+                                italics: span.italic,
+                                underline: if span.underline {
+                                    Stroke::new(1.0, color)
+                                } else {
+                                    Stroke::NONE
+                                },
                                 line_height: Some(ROW_HEIGHT),
                                 ..Default::default()
                             },
                         );
-                    } else {
-                        for span in &line.spans {
-                            let color =
-                                Color32::from_rgb(span.color[0], span.color[1], span.color[2]);
-                            job.append(
-                                &span.text,
-                                0.0,
-                                TextFormat {
-                                    font_id: FontId::monospace(13.0),
-                                    color,
-                                    italics: span.italic,
-                                    underline: if span.underline {
-                                        Stroke::new(1.0, color)
-                                    } else {
-                                        Stroke::NONE
-                                    },
-                                    line_height: Some(ROW_HEIGHT),
-                                    ..Default::default()
-                                },
-                            );
-                        }
                     }
-                    ui.add(Label::new(job).selectable(false));
                 }
-            },
-        );
+                let row = egui::Rect::from_min_size(
+                    egui::pos2(origin.x, origin.y + index as f32 * ROW_HEIGHT),
+                    egui::vec2(code_rect.width(), ROW_HEIGHT),
+                );
+                // `put` would center the line in its row, hiding the start of
+                // a long one; a line starts at the gutter edge.
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(row)
+                        .layout(egui::Layout::left_to_right(Align::Center)),
+                    |ui| ui.add(Label::new(job).selectable(false)),
+                );
+            }
+            viewport.min.y
+        });
 
     // The gutter is painted after the code viewport and is clipped to its own
     // fixed column, so horizontal code scrolling never moves line numbers.
@@ -3358,7 +4599,7 @@ fn preview_code_ui(ui: &mut Ui, document: &PreviewDocument) {
         ],
         Stroke::new(1.0, theme::BORDER_HEADER),
     );
-    let offset = output.state.clamped_offset().y;
+    let offset = output.inner;
     let first = ((offset / ROW_HEIGHT).floor() as isize - 1).max(0) as usize;
     let visible = (gutter_rect.height() / ROW_HEIGHT).ceil() as usize + 3;
     let last = (first + visible).min(document.lines.len());
@@ -3375,24 +4616,6 @@ fn preview_code_ui(ui: &mut Ui, document: &PreviewDocument) {
             theme::TEXT_TERTIARY,
         );
     }
-}
-
-fn preview_shortcut_action_from_input(ctx: &egui::Context) -> Option<PreviewAction> {
-    let events = ctx.input(|input| input.events.clone());
-    for event in events {
-        if let egui::Event::Key {
-            key,
-            pressed: true,
-            modifiers,
-            ..
-        } = event
-        {
-            if let Some(action) = preview_shortcut_action(key, modifiers) {
-                return Some(action);
-            }
-        }
-    }
-    None
 }
 
 fn preview_kind_heading(kind: PreviewKind) -> &'static str {
@@ -6456,7 +7679,11 @@ mod tests {
         assert!(text.contains("Close"));
         assert!(text.contains("Refresh"));
         assert!(text.contains("Copy path"));
-        assert!(text.contains("read-only"));
+        assert!(text.contains("Save"), "a writable file is editable");
+        assert!(
+            !text.contains("read-only"),
+            "a writable file shows no read-only label"
+        );
         assert!(!text.contains("Select a file"));
     }
 
@@ -6561,7 +7788,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_preview_keeps_close_and_read_only_reachable() {
+    fn compact_preview_keeps_save_and_close_reachable() {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("compact.rs");
         fs::write(&file, "fn main() {}\n").unwrap();
@@ -6586,7 +7813,8 @@ mod tests {
         output.textures_delta.clear();
         let text = output_text(&output);
         assert!(text.contains("PREVIEW"));
-        assert!(text.contains("read-only"));
+        assert!(text.contains("Save"));
+        assert!(!text.contains("read-only"));
         assert!(text.contains("Close"));
         assert!(text.contains("…"));
         assert!(ctx
@@ -7432,5 +8660,210 @@ mod tests {
         let text = output_text(&output);
         assert!(text.contains("PlantSuite"), "{text}");
         assert!(!text.contains("vscode"), "{text}");
+    }
+
+    /// A pane with `name` open and loaded, ready for typing.
+    fn pane_with_open_file(
+        temp: &Path,
+        name: &str,
+        content: &str,
+    ) -> (ExplorerPane, DiagnosticLog, PathBuf) {
+        let file = temp.join(name);
+        fs::write(&file, content).unwrap();
+        let mut pane = ExplorerPane::new(temp, RootGeneration::INITIAL);
+        let mut log = DiagnosticLog::new();
+        wait_for_root(&mut pane, &mut log);
+        pane.open_preview(file.clone());
+        wait_for_preview(&mut pane, &mut log);
+        (pane, log, file)
+    }
+
+    fn type_into_editor(pane: &mut ExplorerPane, text: &str) {
+        let editing = pane
+            .file
+            .as_mut()
+            .and_then(|file| file.editing.as_mut())
+            .expect("an editable file");
+        editing.editor.document_mut().text_mut().push_str(text);
+        editing.editor.refresh_modified();
+    }
+
+    fn tick_until(
+        pane: &mut ExplorerPane,
+        log: &mut DiagnosticLog,
+        mut done: impl FnMut(&ExplorerPane) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !done(pane) {
+            pane.tick(log);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(done(pane), "timed out");
+    }
+
+    #[test]
+    fn a_clean_load_that_lands_after_typing_began_still_checks_the_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        // Big enough for the reload to take longer than the typing.
+        let content = "alpha\n".repeat(200_000);
+        let (mut pane, mut log, file) = pane_with_open_file(temp.path(), "a.txt", &content);
+
+        // The disk changes; the pane asks for a clean reload and, before it
+        // answers, the user types.
+        fs::write(&file, "theirs\n".repeat(200_000)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pane.preview_loading() && Instant::now() < deadline {
+            pane.tick(&mut log);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(pane.preview_loading(), "the change asked for a reload");
+        type_into_editor(&mut pane, "mine");
+
+        tick_until(&mut pane, &mut log, |pane| {
+            pane.notice() == Some(&Notice::DiskChanged)
+        });
+        assert!(pane.has_unsaved_edits(), "the edits stay");
+    }
+
+    #[test]
+    fn a_disk_check_the_worker_had_no_room_for_is_asked_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut pane, mut log, file) = pane_with_open_file(temp.path(), "a.txt", "alpha\n");
+        type_into_editor(&mut pane, "mine");
+
+        // A worker that takes nothing: its queue is full from the start.
+        let (jobs, _held) = mpsc::sync_channel::<FileJob>(0);
+        let (_unused, results) = mpsc::channel::<FileEvent>();
+        let session = pane.file.as_mut().unwrap();
+        let real = std::mem::replace(&mut session.worker, FileWorker { jobs, results });
+        // The change is noticed while the check has nowhere to go.
+        fs::write(&file, "theirs\n").unwrap();
+        let noticed = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < noticed {
+            pane.tick(&mut log);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pane.notice().is_none());
+
+        // The real worker is back: the check that did not fit goes out.
+        pane.file.as_mut().unwrap().worker = real;
+        tick_until(&mut pane, &mut log, |pane| {
+            pane.notice() == Some(&Notice::DiskChanged)
+        });
+    }
+
+    #[test]
+    fn activating_a_git_view_row_asks_before_replacing_a_document_with_unsaved_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.txt"), "alpha\n").unwrap();
+        fs::write(root.join("changed.txt"), "beta\n").unwrap();
+        let mut pane = ExplorerPane::new(&root, RootGeneration::INITIAL);
+        let mut log = DiagnosticLog::new();
+        wait_for_root(&mut pane, &mut log);
+        let canonical = pane.root().expect("root").to_path_buf();
+        let a = canonical.join("a.txt");
+        let changed = canonical.join("changed.txt");
+        pane.open_preview(a.clone());
+        wait_for_preview(&mut pane, &mut log);
+        type_into_editor(&mut pane, "mine");
+        pane.apply_git_chrome(ExplorerGitChrome {
+            header: GitHeader {
+                show_icon: true,
+                ..GitHeader::default()
+            },
+            status: Some(GitStatusSnapshot {
+                groups: vec![crate::worktree::GitStatusGroup {
+                    title: crate::worktree::GROUP_CHANGES,
+                    rows: vec![GitStatusRow {
+                        letter: 'M',
+                        kind: ChangeKind::Modified,
+                        path: changed.clone(),
+                        relative: PathBuf::from("changed.txt"),
+                        is_directory: false,
+                        original_relative: None,
+                    }],
+                }],
+                ..Default::default()
+            }),
+            ..ExplorerGitChrome::default()
+        });
+        pane.source_control_open = true;
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        pane.set_ui_scope(egui::Id::unique("git-row-prompt"));
+        let mut render = |pane: &mut ExplorerPane, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 620.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                pane.tree_ui(ui, &mut log, &theme::Layout::for_window(900.0, 620.0));
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let row = text_positions(&render(&mut pane, Vec::new()))
+            .into_iter()
+            .find(|(label, _)| label.contains("changed.txt"))
+            .expect("the changed file is a row of the git view")
+            .1
+            + egui::vec2(6.0, 6.0);
+        let _ = render(&mut pane, vec![egui::Event::PointerMoved(row)]);
+        for pressed in [true, false] {
+            let _ = render(
+                &mut pane,
+                vec![egui::Event::PointerButton {
+                    pos: row,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+
+        assert_eq!(
+            pane.prompt_intent(),
+            Some(&Intent::OpenFile(changed)),
+            "the git view asks before replacing the document"
+        );
+        assert_eq!(pane.preview_path(), Some(a.as_path()));
+        assert_eq!(pane.editor_text(), Some("alpha\nmine"));
+        pane.answer_prompt(Choice::Cancel);
+        assert_eq!(pane.preview_path(), Some(a.as_path()));
+        assert_eq!(
+            pane.editor_text(),
+            Some("alpha\nmine"),
+            "Cancel keeps the edits"
+        );
+    }
+
+    #[test]
+    fn a_save_hands_the_worker_the_document_and_encodes_nothing_on_the_ui_thread() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut pane, _log, _file) = pane_with_open_file(temp.path(), "a.txt", "alpha\r\n");
+        type_into_editor(&mut pane, "mine");
+
+        // The worker's queue, read by the test instead of the worker.
+        let (jobs, queued) = mpsc::sync_channel::<FileJob>(1);
+        let (_unused, results) = mpsc::channel::<FileEvent>();
+        let session = pane.file.as_mut().unwrap();
+        let _real = std::mem::replace(&mut session.worker, FileWorker { jobs, results });
+        pane.start_save(false);
+
+        // The job is the document as it was typed, not its encoded bytes: the
+        // line alignment that encodes it runs on the worker.
+        let Ok(FileJob::Save { document, .. }) = queued.try_recv() else {
+            panic!("a save job is queued");
+        };
+        assert_eq!(document.text(), "alpha\nmine");
+        assert!(document.is_modified());
+        assert!(pane.save_in_flight());
     }
 }

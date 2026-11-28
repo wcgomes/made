@@ -1846,6 +1846,7 @@ dependencies = [
 name = "made-explorer"
 version = "0.2.0"
 dependencies = [
+ "made-platform",
  "notify",
  "syntect",
  "tempfile",

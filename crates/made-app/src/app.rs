@@ -403,6 +403,42 @@ pub struct AppModel {
     update_notice: Option<String>,
     /// The last command-line apply outcome, shown in Diagnostics.
     update_apply_outcome: Option<String>,
+    /// The application's quit prompt, while documents have unsaved edits.
+    quit: Option<QuitPrompt>,
+    /// Why the quit prompt is open again after Save All could not finish.
+    quit_note: Option<String>,
+    /// The user's choice let the window close: a close request is not asked
+    /// about again.
+    quit_confirmed: bool,
+}
+
+/// Where the quit prompt is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitPrompt {
+    /// Waiting for Save All, Don't Save or Cancel.
+    Asking,
+    /// Save All was chosen and the documents are being written.
+    Saving,
+}
+
+/// The user's answer to the quit prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitChoice {
+    /// Save every document with unsaved edits, then quit.
+    SaveAll,
+    /// Quit without saving.
+    DontSave,
+    /// Keep the application and every document open.
+    Cancel,
+}
+
+/// A document with unsaved edits, and the workspace it is open in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsavedDocument {
+    /// The workspace tab that holds the document.
+    pub workspace: WorkspaceId,
+    /// The path the document saves to.
+    pub path: PathBuf,
 }
 
 impl std::fmt::Debug for AppModel {
@@ -510,6 +546,9 @@ impl AppModel {
             update_history: Vec::new(),
             update_notice: None,
             update_apply_outcome: None,
+            quit: None,
+            quit_note: None,
+            quit_confirmed: false,
         }
     }
 
@@ -1639,8 +1678,24 @@ impl AppModel {
         true
     }
 
-    /// Shut down only this tab. Closing the final tab returns to the picker.
+    /// Close this tab. A document with unsaved edits is asked about first:
+    /// the tab is brought forward and its own unsaved-changes dialog opens, and
+    /// the tab closes only once the user's choice allows it. Returns whether
+    /// the tab closed now.
     pub fn close_workspace(&mut self, id: WorkspaceId) -> bool {
+        let Some(workbench) = self.workspace_mut(id) else {
+            return false;
+        };
+        if workbench.has_unsaved_edits() {
+            workbench.request_close_tab();
+            self.switch_workspace(id);
+            return false;
+        }
+        self.force_close_workspace(id)
+    }
+
+    /// Shut down only this tab. Closing the final tab returns to the picker.
+    fn force_close_workspace(&mut self, id: WorkspaceId) -> bool {
         let Some(index) = self.workspaces.iter().position(|(key, _)| *key == id) else {
             return false;
         };
@@ -2080,22 +2135,150 @@ impl AppModel {
         for (_, workbench) in &mut self.workspaces {
             workbench.tick(ctx);
         }
+        // A tab whose shell exited cleanly closes by itself, but never over
+        // unsaved edits: the document stays until the user decides.
         let exited: Vec<WorkspaceId> = self
             .workspaces
             .iter()
-            .filter(|(_, workbench)| workbench.shell_exited_cleanly())
+            .filter(|(_, workbench)| {
+                workbench.shell_exited_cleanly() && !workbench.has_unsaved_edits()
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in exited {
-            self.close_workspace(id);
+            self.force_close_workspace(id);
+        }
+        // Tabs whose unsaved-changes dialog ended in a choice that lets them close.
+        let ready: Vec<WorkspaceId> = self
+            .workspaces
+            .iter_mut()
+            .filter_map(|(id, workbench)| workbench.take_close_tab_ready().then_some(*id))
+            .collect();
+        for id in ready {
+            self.force_close_workspace(id);
         }
         self.push_integration_diagnostics();
         self.poll_updates(ctx);
-        if ctx.input(|input| input.viewport().close_requested()) {
-            self.shutdown();
-        }
+        self.poll_quit(ctx);
         self.frame_count = self.frame_count.saturating_add(1);
         self.pump_smoke(ctx);
+    }
+
+    /// Documents with unsaved edits in every workspace, in tab order.
+    pub fn unsaved_documents(&self) -> Vec<UnsavedDocument> {
+        self.workspaces
+            .iter()
+            .filter_map(|(id, workbench)| {
+                workbench
+                    .unsaved_document_path()
+                    .map(|path| UnsavedDocument {
+                        workspace: *id,
+                        path: path.to_path_buf(),
+                    })
+            })
+            .collect()
+    }
+
+    /// Whether the quit prompt is open: the window asked to close while
+    /// documents have unsaved edits.
+    pub fn quit_prompt_open(&self) -> bool {
+        self.quit.is_some()
+    }
+
+    /// Why the quit prompt is open again after Save All could not finish.
+    pub fn quit_note(&self) -> Option<&str> {
+        self.quit_note.as_deref()
+    }
+
+    /// Whether Save All is writing the documents before quitting.
+    pub fn quit_is_saving(&self) -> bool {
+        self.quit == Some(QuitPrompt::Saving)
+    }
+
+    /// The user answered the quit prompt.
+    pub fn answer_quit(&mut self, ctx: &egui::Context, choice: QuitChoice) {
+        if self.quit != Some(QuitPrompt::Asking) {
+            return;
+        }
+        self.quit_note = None;
+        match choice {
+            QuitChoice::Cancel => self.quit = None,
+            QuitChoice::DontSave => self.finish_quit(ctx),
+            QuitChoice::SaveAll => {
+                for (_, workbench) in &mut self.workspaces {
+                    workbench.save_for_quit();
+                }
+                self.quit = Some(QuitPrompt::Saving);
+            }
+        }
+    }
+
+    /// Everything the user chose to keep is settled: close the window.
+    fn finish_quit(&mut self, ctx: &egui::Context) {
+        self.quit = None;
+        self.quit_confirmed = true;
+        self.shutdown();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Handle a window close request and a running Save All.
+    ///
+    /// Closing the window with unsaved edits does not close it: the quit prompt
+    /// asks once, naming every document, and the window closes when the user's
+    /// choice allows it.
+    fn poll_quit(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if self.quit_confirmed || self.unsaved_documents().is_empty() {
+                self.shutdown();
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.quit.is_none() {
+                    self.quit = Some(QuitPrompt::Asking);
+                }
+            }
+        }
+        if self.quit != Some(QuitPrompt::Saving) {
+            return;
+        }
+        if self.unsaved_documents().is_empty() {
+            self.finish_quit(ctx);
+            return;
+        }
+        let attention = self
+            .workspaces
+            .iter()
+            .find(|(_, workbench)| {
+                // A failure still on show from an earlier save says nothing
+                // about the write that is under way.
+                workbench.save_needs_attention() && !workbench.save_in_flight()
+            })
+            .map(|(id, _)| *id);
+        let writing = self
+            .workspaces
+            .iter()
+            .any(|(_, workbench)| workbench.save_in_flight());
+        if attention.is_some() || !writing {
+            // A save failed or conflicted, or one could not even start: the
+            // application stays open and the tab that needs the user is shown.
+            self.quit = None;
+            if let Some(id) = attention {
+                self.switch_workspace(id);
+            } else {
+                // Every write finished, yet a document still has edits: the
+                // user typed while it was being saved. Say so, and ask again.
+                let names: Vec<String> = self
+                    .unsaved_documents()
+                    .iter()
+                    .filter_map(|document| document.path.file_name())
+                    .map(|name| crate::sanitize::sanitize_display(&name.to_string_lossy(), 120))
+                    .collect();
+                self.quit_note = Some(format!(
+                    "{} changed while it was being saved, so Save All did not finish.",
+                    names.join(", ")
+                ));
+                self.quit = Some(QuitPrompt::Asking);
+            }
+        }
     }
 
     fn pump_smoke(&mut self, ctx: &egui::Context) {
@@ -2195,6 +2378,8 @@ impl AppModel {
         if !self.show_about {
             self.update_confirming = false;
         }
+        let ctx = ui.ctx().clone();
+        ui::quit_prompt_ui(self, &ctx);
         let actions = std::mem::take(&mut panel.actions);
         if !actions.is_empty() {
             let ctx = ui.ctx().clone();
@@ -2360,6 +2545,13 @@ impl AppModel {
     fn restart_to_update(&mut self, ctx: &egui::Context) {
         self.update_confirming = false;
         if self.updates.ready_version().is_none() {
+            return;
+        }
+        // Restarting closes the application: it does not get to discard
+        // unsaved edits the quit prompt would have asked about.
+        if !self.unsaved_documents().is_empty() {
+            self.update_notice =
+                Some("Save or discard unsaved edits before restarting to update.".to_owned());
             return;
         }
         // Refuse before anything closes, for example while another window

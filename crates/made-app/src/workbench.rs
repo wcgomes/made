@@ -1693,6 +1693,7 @@ impl Workbench {
 
     /// Override the low-frequency shell-root revalidation cadence (tests use a
     /// short interval; production keeps the default).
+    #[doc(hidden)]
     pub fn set_shell_root_revalidation_interval(&mut self, interval: Duration) {
         self.shell_root_check_interval = interval;
     }
@@ -1786,6 +1787,59 @@ impl Workbench {
         }
     }
 
+    /// Whether the open document has unsaved edits. A document kept open
+    /// across a root change counts, wherever its file lives.
+    pub fn has_unsaved_edits(&self) -> bool {
+        self.explorer
+            .as_ref()
+            .is_some_and(ExplorerPane::has_unsaved_edits)
+    }
+
+    /// Path of the document with unsaved edits, for the quit prompt.
+    pub fn unsaved_document_path(&self) -> Option<&Path> {
+        self.explorer
+            .as_ref()
+            .and_then(ExplorerPane::unsaved_document_path)
+    }
+
+    /// Ask to close this workspace's tab. With unsaved edits the workspace's
+    /// own unsaved-changes dialog opens; [`Self::take_close_tab_ready`] reports
+    /// when the tab may close.
+    pub fn request_close_tab(&mut self) {
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.request_close_tab();
+        }
+    }
+
+    /// Whether the user's choices let this workspace's tab close now.
+    pub fn take_close_tab_ready(&mut self) -> bool {
+        self.explorer
+            .as_mut()
+            .is_some_and(ExplorerPane::take_close_tab_ready)
+    }
+
+    /// Start saving the document with unsaved edits for the quit prompt.
+    pub fn save_for_quit(&mut self) -> bool {
+        self.explorer
+            .as_mut()
+            .is_some_and(ExplorerPane::save_for_quit)
+    }
+
+    /// Whether a save is being written for this workspace's document.
+    pub fn save_in_flight(&self) -> bool {
+        self.explorer
+            .as_ref()
+            .is_some_and(ExplorerPane::save_in_flight)
+    }
+
+    /// Whether a save left this workspace's edits unsaved and the user needs
+    /// to look at why.
+    pub fn save_needs_attention(&self) -> bool {
+        self.explorer
+            .as_ref()
+            .is_some_and(ExplorerPane::save_needs_attention)
+    }
+
     /// Drop any in-flight preview timing when the preview is invalidated by a
     /// root transition instead of a user close. An auto-close is not a
     /// user-visible preview roundtrip and must not be reported as one.
@@ -1799,6 +1853,18 @@ impl Workbench {
     /// surface to the terminal, clear the preview document and pending read,
     /// and mark the retained tree unavailable.
     fn invalidate_preview_for_unavailable_root(&mut self, detail: impl Into<String>) {
+        if self
+            .explorer
+            .as_ref()
+            .is_some_and(ExplorerPane::keeps_file_view_across_root_change)
+        {
+            // Unsaved edits are not the root's to discard: the document stays
+            // open on its own path while the tree shows the problem.
+            if let Some(explorer) = self.explorer.as_mut() {
+                explorer.mark_root_unavailable(detail);
+            }
+            return;
+        }
         self.close_preview();
         self.clear_preview_instrumentation();
         if let Some(explorer) = self.explorer.as_mut() {
@@ -4529,7 +4595,13 @@ impl Workbench {
                         result.path.display()
                     ),
                 );
-                self.close_preview();
+                if !self
+                    .explorer
+                    .as_ref()
+                    .is_some_and(ExplorerPane::keeps_file_view_across_root_change)
+                {
+                    self.close_preview();
+                }
                 if let Some(explorer) = self.explorer.as_mut() {
                     explorer.clear_root_unavailable();
                     // The directory may have a new inode (delete + recreate).
@@ -4928,7 +5000,14 @@ impl Workbench {
             .is_none_or(|explorer| explorer.generation() != generation);
         let keep_cached_tree = self.explorer.is_some() && !usable_directory(&root);
         if needs_rebuild && !keep_cached_tree {
+            let retained = self
+                .explorer
+                .as_mut()
+                .and_then(ExplorerPane::detach_retained);
             let mut explorer = ExplorerPane::new(&root, generation);
+            if let Some(retained) = retained {
+                explorer.adopt_retained(retained);
+            }
             explorer.mark_root_unavailable(detail);
             self.explorer = Some(explorer);
             self.request_worktree(root, generation);
@@ -4971,8 +5050,16 @@ impl Workbench {
     }
 
     fn switch_root(&mut self, root: PathBuf, generation: RootGeneration, origin: RootSwitchOrigin) {
-        self.close_preview();
-        self.clear_preview_instrumentation();
+        // A document with unsaved edits, or one already kept open, outlives
+        // the root change; any other file view is cleared by it.
+        let retained = self
+            .explorer
+            .as_mut()
+            .and_then(ExplorerPane::detach_retained);
+        if retained.is_none() {
+            self.close_preview();
+            self.clear_preview_instrumentation();
+        }
         if origin != RootSwitchOrigin::ShellCwd {
             self.instrumentation.cwd_root_started_at = None;
         }
@@ -4981,6 +5068,9 @@ impl Workbench {
             return;
         };
         *explorer = ExplorerPane::new(&root, generation);
+        if let Some(retained) = retained {
+            explorer.adopt_retained(retained);
+        }
         explorer.begin_switch_measurement();
         self.diag.log_mut().record(
             LogLevel::Info,

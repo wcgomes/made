@@ -1,10 +1,12 @@
-//! Read-only preview loader with size and binary guards (Phase 2, tasks
-//! 2.7-2.8).
+//! Preview loader with size and binary guards (Phase 2, tasks 2.7-2.8).
 //!
 //! The preview size limit is 2 MiB and binary detection checks the first 8 KiB
-//! for a NUL byte. There is no write path or editor model in this module: every
-//! operation takes `&self` and returns owned display data. Do not add a
-//! write/save API here.
+//! for a NUL byte. The loader only reads: every operation takes `&self` and
+//! returns owned data. A text result also says whether the user can write the
+//! file and carries the [`FileVersion`] of the bytes it read, which an editor
+//! hands back to [`crate::save`] so a save can tell that the file changed.
+//! Writing lives in [`crate::save`], behind the same path guard; do not add a
+//! write path here.
 //!
 //! Reads go through [`PathGuard`] and therefore reject traversal, symlink
 //! escapes, and paths outside the active root. Files that change between the
@@ -23,12 +25,13 @@
 //! ordinary previews cannot hang on non-regular files; it does not make the
 //! race atomic.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::paths::{PathError, PathGuard};
 use crate::root_switch::{RootGeneration, StaleGeneration};
+use crate::save::FileVersion;
 
 /// Maximum preview size, in bytes (2 MiB).
 pub const PREVIEW_SIZE_LIMIT: u64 = 2 * 1024 * 1024;
@@ -74,6 +77,11 @@ pub enum Preview {
         content: String,
         /// Content size in bytes.
         size: u64,
+        /// Whether the user can write the file. A file that cannot be written,
+        /// including one on a read-only filesystem, is shown read-only.
+        writable: bool,
+        /// Size, modification time and content hash of the bytes read.
+        version: FileVersion,
     },
     /// Binary file; raw content is intentionally absent.
     Binary {
@@ -161,6 +169,22 @@ impl Preview {
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Text { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for text the user can write. Every other result is not
+    /// editable.
+    #[must_use]
+    pub const fn is_writable(&self) -> bool {
+        matches!(self, Self::Text { writable: true, .. })
+    }
+
+    /// Returns the version stamp of the bytes read, for text only.
+    #[must_use]
+    pub const fn version(&self) -> Option<&FileVersion> {
+        match self {
+            Self::Text { version, .. } => Some(version),
             _ => None,
         }
     }
@@ -356,11 +380,14 @@ impl PreviewLoader {
         }
 
         let size = content.len() as u64;
+        let version = FileVersion::of_contents(&content, metadata.modified().ok());
         match String::from_utf8(content) {
             Ok(content) => Preview::Text {
+                writable: is_writable(&canonical),
                 path: canonical,
                 content,
                 size,
+                version,
             },
             Err(_) => Preview::InvalidUtf8 {
                 path: canonical,
@@ -369,6 +396,13 @@ impl PreviewLoader {
             },
         }
     }
+}
+
+/// Whether the user can write `path`: it can be opened for writing without
+/// truncating it. This sees permission bits, ACLs and read-only filesystems
+/// alike, and changes nothing on disk.
+fn is_writable(path: &Path) -> bool {
+    OpenOptions::new().write(true).open(path).is_ok()
 }
 
 fn read_up_to(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {

@@ -20,13 +20,14 @@ use eframe::egui::{
 
 use crate::app::{AppModel, WorkspaceId};
 use crate::diagnostics::{DiagnosticsPill, DiagnosticsSnapshot};
-use crate::explorer_view::{ExplorerPane, PreviewUiAction};
+use crate::explorer_view::{ExplorerPane, PreviewUiAction, PromptView};
 use crate::integration_status::IntegrationStatus;
 use crate::integrations::{rank_order, IntegrationList, IntegrationRef, Mark, Presentation};
 use crate::sanitize::{sanitize_copy_text, sanitize_display};
 use crate::session_map::{truncate_end, truncate_path, SessionActivity, SessionRow};
 use crate::terminal_view::TerminalUiOutput;
 use crate::theme::{self, Layout};
+use crate::unsaved::{Choice, Intent};
 use crate::updates::{UpdateAction, UpdatePanel};
 use crate::workbench::{LeftSurface, Workbench};
 use crate::{APP_DESCRIPTION, APP_NAME, APP_VERSION};
@@ -4111,6 +4112,21 @@ impl Workbench {
                         show_preview = false;
                     }
                 }
+                if show_preview {
+                    // The unsaved-changes dialog belongs to this workspace: it
+                    // covers its file view only.
+                    let card = ui.max_rect();
+                    let prompt = explorer.as_ref().and_then(ExplorerPane::prompt_view);
+                    if let Some(prompt) = prompt {
+                        if let Some(choice) =
+                            file_prompt_ui(ui, card, layout, &prompt, self.pane_id())
+                        {
+                            if let Some(pane) = explorer.as_mut() {
+                                pane.answer_prompt(choice);
+                            }
+                        }
+                    }
+                }
                 if !show_preview {
                     self.terminal_card(ui, layout);
                 }
@@ -5662,6 +5678,234 @@ fn tab_width(row: &SessionRow, layout: &Layout) -> f32 {
         width += 10.0;
     }
     width.clamp(112.0, if layout.compact { 184.0 } else { 220.0 })
+}
+
+/// Stable id of a control of a workspace's unsaved-changes dialog: `save`,
+/// `dont-save`, `cancel`, or the `scrim` behind it.
+pub fn file_prompt_action_id(pane_id: &str, action: &str) -> egui::Id {
+    egui::Id::unique(("made-file-prompt", pane_id, action))
+}
+
+/// What the unsaved-changes dialog says about the action it asks about.
+fn file_prompt_reason(intent: &Intent) -> &'static str {
+    match intent {
+        Intent::Close => "before closing it",
+        Intent::OpenFile(_) => "before opening another file",
+        Intent::Refresh => "before reloading it from disk",
+        Intent::CloseTab => "before closing this workspace",
+    }
+}
+
+/// The unsaved-changes dialog over a workspace's file view: a scrim that takes
+/// every pointer event, the question, and Save, Don't Save and Cancel. Save has
+/// keyboard focus when it opens, Tab moves between the three and Escape is
+/// Cancel.
+fn file_prompt_ui(
+    ui: &mut Ui,
+    body: egui::Rect,
+    layout: &Layout,
+    prompt: &PromptView,
+    pane_id: &str,
+) -> Option<Choice> {
+    let ids = [
+        ("save", file_prompt_action_id(pane_id, "save")),
+        ("dont-save", file_prompt_action_id(pane_id, "dont-save")),
+        ("cancel", file_prompt_action_id(pane_id, "cancel")),
+    ];
+    ui.interact(
+        body,
+        file_prompt_action_id(pane_id, "scrim"),
+        Sense::click_and_drag(),
+    );
+    ui.painter().rect_filled(
+        body,
+        CornerRadius::same(layout.card_radius),
+        URL_DIALOG_SCRIM,
+    );
+    let width = (body.width() - 2.0 * URL_DIALOG_MARGIN).clamp(120.0, 420.0);
+    let height = 118.0_f32.min(body.height());
+    let rect = egui::Rect::from_center_size(body.center(), egui::vec2(width, height));
+    ui.interact(
+        rect,
+        file_prompt_action_id(pane_id, "card"),
+        Sense::click_and_drag(),
+    );
+    let radius = CornerRadius::same(URL_DIALOG_RADIUS);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(body));
+    painter.add(theme::SHADOW_FLOAT.as_shape(rect, radius));
+    painter.rect(
+        rect,
+        radius,
+        theme::BG_CARD,
+        Stroke::new(1.0, theme::BORDER),
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink(URL_DIALOG_PADDING);
+    let mut content = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("made-file-prompt", pane_id))
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(Align::Min)),
+    );
+    content.set_clip_rect(rect.intersect(body));
+    content.spacing_mut().item_spacing = egui::vec2(layout.gap, layout.gap);
+    let title = format!("Save changes to {}?", truncate_end(&prompt.file_name, 40));
+    content.add(
+        egui::Label::new(
+            RichText::new(title)
+                .font(FontId::proportional(13.0))
+                .color(theme::TEXT_PRIMARY),
+        )
+        .truncate(),
+    );
+    content.add(
+        egui::Label::new(theme::micro(format!(
+            "Your changes will be lost if you don't save them {}.",
+            file_prompt_reason(&prompt.intent)
+        )))
+        .wrap(),
+    );
+
+    let ctx = ui.ctx().clone();
+    // The dialog owns the keyboard: focus is always on one of its controls.
+    if !ids
+        .iter()
+        .any(|(_, id)| ctx.memory(|memory| memory.has_focus(*id)))
+    {
+        ctx.memory_mut(|memory| memory.request_focus(ids[0].1));
+    }
+    let mut choice = None;
+    content.allocate_ui_with_layout(
+        egui::vec2(inner.width(), layout.button_height.max(24.0)),
+        egui::Layout::right_to_left(Align::Center),
+        |row| {
+            if theme::primary_action(
+                row,
+                ids[0].1,
+                "Save",
+                layout.button_height,
+                true,
+                theme::BG_CARD,
+            )
+            .activated
+            {
+                choice = Some(Choice::Save);
+            }
+            if theme::secondary_action(
+                row,
+                ids[1].1,
+                "Don't Save",
+                layout.button_height,
+                true,
+                theme::BG_CARD,
+            )
+            .activated
+            {
+                choice = Some(Choice::DontSave);
+            }
+            if theme::ghost_action(
+                row,
+                ids[2].1,
+                "Cancel",
+                false,
+                layout.button_height,
+                theme::BG_CARD,
+            )
+            .activated
+            {
+                choice = Some(Choice::Cancel);
+            }
+        },
+    );
+    if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        choice = Some(Choice::Cancel);
+    }
+    choice
+}
+
+/// Stable id of a control of the application's quit prompt: `save-all`,
+/// `dont-save` or `cancel`.
+pub fn quit_prompt_action_id(action: &str) -> egui::Id {
+    egui::Id::unique(("made-quit-prompt", action))
+}
+
+/// The prompt that asks, once, what to do with every document that has unsaved
+/// edits when the window is asked to close: Save All, Don't Save or Cancel.
+/// Escape is Cancel.
+pub(crate) fn quit_prompt_ui(model: &mut AppModel, ctx: &egui::Context) {
+    if !model.quit_prompt_open() {
+        return;
+    }
+    let documents = model.unsaved_documents();
+    let saving = model.quit_is_saving();
+    let note = model.quit_note().map(str::to_owned);
+    let mut choice = None;
+    let ids = [
+        quit_prompt_action_id("save-all"),
+        quit_prompt_action_id("dont-save"),
+        quit_prompt_action_id("cancel"),
+    ];
+    let modal = egui::Modal::new(egui::Id::unique("made-quit-prompt")).show(ctx, |ui| {
+        ui.set_width(380.0);
+        ui.label(
+            RichText::new("Save changes before quitting?")
+                .font(FontId::proportional(13.5))
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.label(theme::micro(if documents.len() == 1 {
+            "This file has unsaved changes:".to_owned()
+        } else {
+            format!("These {} files have unsaved changes:", documents.len())
+        }));
+        if let Some(note) = note.as_deref() {
+            ui.label(theme::micro(note.to_owned()));
+        }
+        for document in &documents {
+            let name = document
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            ui.label(theme::mono(
+                truncate_end(&sanitize_display(&name, 120), 48),
+                11.5,
+                theme::TEXT_SECONDARY,
+            ))
+            .on_hover_text(sanitize_display(&document.path.display().to_string(), 600));
+        }
+        if !ids
+            .iter()
+            .any(|id| ctx.memory(|memory| memory.has_focus(*id)))
+        {
+            ctx.memory_mut(|memory| memory.request_focus(ids[0]));
+        }
+        ui.horizontal(|row| {
+            row.with_layout(egui::Layout::right_to_left(Align::Center), |row| {
+                if theme::primary_action(row, ids[0], "Save All", 26.0, !saving, theme::BG_CARD)
+                    .activated
+                    && !saving
+                {
+                    choice = Some(crate::app::QuitChoice::SaveAll);
+                }
+                if theme::secondary_action(row, ids[1], "Don't Save", 26.0, !saving, theme::BG_CARD)
+                    .activated
+                    && !saving
+                {
+                    choice = Some(crate::app::QuitChoice::DontSave);
+                }
+                if theme::ghost_action(row, ids[2], "Cancel", false, 26.0, theme::BG_CARD).activated
+                {
+                    choice = Some(crate::app::QuitChoice::Cancel);
+                }
+            });
+        });
+    });
+    if modal.should_close() && !saving {
+        choice = Some(crate::app::QuitChoice::Cancel);
+    }
+    if let Some(choice) = choice {
+        model.answer_quit(ctx, choice);
+    }
 }
 
 pub fn url_card_action_id(pane_id: &str, action: &str) -> egui::Id {
