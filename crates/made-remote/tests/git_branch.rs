@@ -2211,3 +2211,207 @@ fn an_embedded_bare_repository_is_not_used_for_reads_or_writes() {
         BranchOutcome::Done
     );
 }
+
+// --- round two: hook configuration shapes, pipes held by descendants ----------------
+
+/// A repository whose configuration defines hooks of the given names for
+/// `post-checkout` and `reference-transaction`, with the program they run.
+#[cfg(unix)]
+fn configure_hooks(repository: &Path, hook: &Path, names: &[&str]) {
+    for name in names {
+        git_run(
+            repository,
+            &[
+                "config",
+                &format!("hook.{name}.command"),
+                hook.to_str().unwrap(),
+            ],
+        );
+        for event in ["post-checkout", "reference-transaction"] {
+            git_run(
+                repository,
+                &["config", "--add", &format!("hook.{name}.event"), event],
+            );
+        }
+    }
+}
+
+/// Whether `program` (plain git by default) runs configured hooks at all, with
+/// the marker removed again and HEAD back on `main`.
+#[cfg(unix)]
+fn git_runs_config_hooks(repository: &Path, marker: &Path, program: &str) -> bool {
+    let switch = |branch: &str| {
+        Command::new(program)
+            .arg("-C")
+            .arg(repository)
+            .args(["switch", "-q", branch])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_CONFIG_SYSTEM")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let _ = fs::remove_file(marker);
+    assert!(switch("feature/a"));
+    let ran = marker.exists();
+    assert!(switch("main"));
+    let _ = fs::remove_file(marker);
+    ran
+}
+
+#[cfg(unix)]
+#[test]
+fn dotted_and_quoted_hook_names_and_a_top_level_hook_key_are_handled() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let (hook, marker) = passing_marker(&base, "shape-hook");
+    configure_hooks(&repository, &hook, &["my.hook", "a b", "q\"uoted"]);
+    // A key with no subsection is a setting, not a hook.
+    git_run(&repository, &["config", "hook.jobs", "4"]);
+    if !git_runs_config_hooks(&repository, &marker, "git") {
+        eprintln!("SKIPPED dotted_and_quoted_hook_names: this git has no config hooks");
+        return;
+    }
+    let runner = GitRunner::new();
+    run_hook_writes(&runner, &repository, &marker, "dotted and quoted");
+    // The setting alone never refuses a write.
+    assert_eq!(
+        runner.write_branch(&repository, &create("after")),
+        BranchOutcome::Done
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_top_level_hook_key_alone_does_not_refuse_a_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    git_run(&repository, &["config", "hook.jobs", "4"]);
+    assert_eq!(
+        GitRunner::new().write_branch(&repository, &create("topic")),
+        BranchOutcome::Done
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn hooks_from_an_include_if_and_from_the_global_scope_never_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let (hook, marker) = passing_marker(&base, "scoped-hook");
+
+    // includeIf: the included file defines the hook for this repository only.
+    let included = base.join("conditional.cfg");
+    fs::write(
+        &included,
+        format!(
+            "[hook \"cond\"]\n\tcommand = {}\n\tevent = post-checkout\n\tevent = reference-transaction\n",
+            hook.display()
+        ),
+    )
+    .unwrap();
+    git_run(
+        &repository,
+        &[
+            "config",
+            &format!("includeIf.gitdir:{}/.git.path", repository.display()),
+            included.to_str().unwrap(),
+        ],
+    );
+    if !git_runs_config_hooks(&repository, &marker, "git") {
+        eprintln!("SKIPPED hooks_from_an_include_if: this git has no config hooks");
+        return;
+    }
+    let runner = GitRunner::new();
+    run_hook_writes(&runner, &repository, &marker, "includeIf");
+
+    // The user's global configuration.
+    let home = base.join("hook-home");
+    fs::create_dir_all(home.join("xdg")).unwrap();
+    fs::write(
+        home.join(".gitconfig"),
+        format!(
+            "[hook \"global\"]\n\tcommand = {}\n\tevent = post-checkout\n\tevent = reference-transaction\n",
+            hook.display()
+        ),
+    )
+    .unwrap();
+    let wrapper = script(
+        &base,
+        "hook-home-git.sh",
+        &format!(
+            "#!/bin/sh\nHOME='{home}' XDG_CONFIG_HOME='{home}/xdg' exec git \"$@\"\n",
+            home = home.display()
+        ),
+    );
+    git_run(
+        &repository,
+        &[
+            "config",
+            "--unset",
+            &format!("includeIf.gitdir:{}/.git.path", repository.display()),
+        ],
+    );
+    let ran = Command::new(&wrapper)
+        .arg("-C")
+        .arg(&repository)
+        .args(["switch", "-q", "feature/a"])
+        .output()
+        .unwrap();
+    assert!(ran.status.success());
+    assert!(
+        marker.exists(),
+        "control: the global hook runs in plain git"
+    );
+    git_run(&repository, &["switch", "-q", "main"]);
+    let _ = fs::remove_file(&marker);
+    let runner = GitRunner::with_limits(&wrapper, GitLimits::BOUNDED);
+    run_hook_writes(&runner, &repository, &marker, "global");
+}
+
+/// A descendant that inherited git's pipes and outlives it must not hold a
+/// read or a write: both return, and the descendant is swept.
+#[cfg(unix)]
+#[test]
+fn a_descendant_holding_git_s_pipes_stalls_neither_a_read_nor_a_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let read_pid = base.join("read-holder.pid");
+    let write_pid = base.join("write-holder.pid");
+    let holding = script(
+        &base,
+        "holding-git.sh",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*for-each-ref*) sleep 30 &\necho $! > '{read}'\nexit 0 ;;\n*' branch '*) sleep 30 &\necho $! > '{write}'\nexit 0 ;;\nesac\nexec git \"$@\"\n",
+            read = read_pid.display(),
+            write = write_pid.display()
+        ),
+    );
+    let runner = GitRunner::with_limits(&holding, GitLimits::BOUNDED);
+    let started = Instant::now();
+    assert!(matches!(
+        runner.read_branches(&repository),
+        BranchListRead::Ready(_)
+    ));
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "the read waited for the holder: {:?}",
+        started.elapsed()
+    );
+    let started = Instant::now();
+    assert_eq!(
+        runner.write_branch(&repository, &delete("fix-b")),
+        BranchOutcome::Done
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "the write waited for the holder: {:?}",
+        started.elapsed()
+    );
+    assert!(pid_is_gone(&read_pid), "the read's holder survived");
+    assert!(pid_is_gone(&write_pid), "the write's holder survived");
+}

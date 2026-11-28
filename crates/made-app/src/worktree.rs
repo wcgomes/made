@@ -644,6 +644,9 @@ impl GitDiffReads {
     }
 }
 
+/// How long a branch write runs before it is reported as still running.
+pub const BRANCH_PENDING_AFTER: Duration = Duration::from_secs(3);
+
 /// A branch write was refused because another is still running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BranchBusy;
@@ -711,21 +714,27 @@ enum BranchJob {
     },
 }
 
-/// Off-thread branch reads and writes on one worker thread, in request order,
-/// started with the first request. At most one write runs at a time. A reply
-/// is applied only while its [`GitGate`] is still current: a write that
-/// already started is never rolled back, but its result for a previous root
-/// or connection is dropped, and the state is read again afterwards.
+/// Off-thread branch reads and writes, started with the first request: list
+/// reads on one worker and writes on another, so a long write never starves a
+/// list read. At most one write runs at a time. A reply is applied only while
+/// its [`GitGate`] is still current: a write that already started is never
+/// rolled back, but its result for a previous root or connection is dropped,
+/// and the state is read again afterwards.
+///
+/// Dropping the operations never stops a running write: git finishes and its
+/// result is discarded. Only [`Self::abandon_on_quit`] kills it.
 #[derive(Debug)]
 pub struct BranchOps {
     runner: GitRunner,
     soft_deadline: Option<Duration>,
     worker_fails: bool,
-    /// Set when the operations are dropped (the application is closing): a
-    /// running write is abandoned and its process group killed.
+    /// Set by [`Self::abandon_on_quit`]: a running write is abandoned and its
+    /// process group killed.
     abort: Arc<AtomicBool>,
     writing: Arc<AtomicBool>,
-    jobs: Option<Sender<BranchJob>>,
+    list_jobs: Option<Sender<BranchJob>>,
+    write_jobs: Option<Sender<BranchJob>>,
+    write_worker: Option<thread::JoinHandle<()>>,
     replies: Receiver<BranchReply>,
     reply_sender: Sender<BranchReply>,
 }
@@ -740,7 +749,9 @@ impl BranchOps {
             worker_fails: false,
             abort: Arc::new(AtomicBool::new(false)),
             writing: Arc::new(AtomicBool::new(false)),
-            jobs: None,
+            list_jobs: None,
+            write_jobs: None,
+            write_worker: None,
             replies,
             reply_sender,
         }
@@ -780,6 +791,21 @@ impl BranchOps {
         Ok(())
     }
 
+    /// The application is quitting: abandon a running write, killing git's
+    /// whole process group, and wait briefly (at most two seconds) until the
+    /// write's thread has done so. Nothing else stops a started write.
+    pub fn abandon_on_quit(&mut self) {
+        self.abort.store(true, Ordering::SeqCst);
+        self.list_jobs = None;
+        self.write_jobs = None;
+        if let Some(worker) = self.write_worker.take() {
+            let limit = std::time::Instant::now() + Duration::from_secs(2);
+            while !worker.is_finished() && std::time::Instant::now() < limit {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
     /// Whether a branch write is running, whatever its gate.
     pub fn is_writing(&self) -> bool {
         self.writing.load(Ordering::SeqCst)
@@ -794,60 +820,87 @@ impl BranchOps {
             .collect()
     }
 
-    fn send(&mut self, job: BranchJob) {
-        if self.jobs.is_none() && !self.worker_fails {
-            let (jobs, queue) = mpsc::channel::<BranchJob>();
-            let runner = self.runner.clone();
-            let writing = Arc::clone(&self.writing);
-            let abort = Arc::clone(&self.abort);
-            let soft_deadline = self.soft_deadline;
-            let sender = self.reply_sender.clone();
-            let started = thread::Builder::new()
-                .name("made-git-branch".to_owned())
-                .spawn(move || {
-                    while let Ok(job) = queue.recv() {
-                        let reply = match job {
-                            BranchJob::List { gate, root } => BranchReply::List {
-                                generation: gate.generation,
-                                epoch: gate.epoch,
-                                read: runner.read_branches(&root),
-                            },
-                            BranchJob::Write { gate, root, write } => {
-                                let announce = || {
-                                    let _ = sender.send(BranchReply::Pending {
-                                        generation: gate.generation,
-                                        epoch: gate.epoch,
-                                        write: write.clone(),
-                                    });
-                                };
-                                let control = WriteControl {
-                                    soft_deadline,
-                                    on_pending: Some(&announce),
-                                    abort: Some(&abort),
-                                };
-                                let outcome = runner.write_branch_with(&root, &write, &control);
-                                writing.store(false, Ordering::SeqCst);
-                                BranchReply::Write {
+    /// The thread that runs [`BranchJob`]s: for writes it announces a write
+    /// that is still running after the soft deadline and waits for git.
+    fn start_worker(&self, name: &str) -> Option<(Sender<BranchJob>, thread::JoinHandle<()>)> {
+        let (jobs, queue) = mpsc::channel::<BranchJob>();
+        let runner = self.runner.clone();
+        let writing = Arc::clone(&self.writing);
+        let abort = Arc::clone(&self.abort);
+        let soft_deadline = self.soft_deadline.unwrap_or(BRANCH_PENDING_AFTER);
+        let sender = self.reply_sender.clone();
+        let worker = thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                while let Ok(job) = queue.recv() {
+                    let reply = match job {
+                        BranchJob::List { gate, root } => BranchReply::List {
+                            generation: gate.generation,
+                            epoch: gate.epoch,
+                            read: runner.read_branches(&root),
+                        },
+                        BranchJob::Write { gate, root, write } => {
+                            let announce = || {
+                                let _ = sender.send(BranchReply::Pending {
                                     generation: gate.generation,
                                     epoch: gate.epoch,
-                                    write,
-                                    outcome,
-                                }
+                                    write: write.clone(),
+                                });
+                            };
+                            let control = WriteControl {
+                                soft_deadline: Some(soft_deadline),
+                                on_pending: Some(&announce),
+                                abort: Some(&abort),
+                            };
+                            let outcome = runner.write_branch_with(&root, &write, &control);
+                            writing.store(false, Ordering::SeqCst);
+                            BranchReply::Write {
+                                generation: gate.generation,
+                                epoch: gate.epoch,
+                                write,
+                                outcome,
                             }
-                        };
-                        if sender.send(reply).is_err() {
-                            break;
                         }
+                    };
+                    if sender.send(reply).is_err() {
+                        break;
                     }
-                })
-                .is_ok();
-            if started {
-                self.jobs = Some(jobs);
+                }
+            })
+            .ok()?;
+        Some((jobs, worker))
+    }
+
+    fn send(&mut self, job: BranchJob) {
+        let is_write = matches!(job, BranchJob::Write { .. });
+        let started = if is_write {
+            self.write_jobs.is_some()
+        } else {
+            self.list_jobs.is_some()
+        };
+        if !started && !self.worker_fails {
+            let name = if is_write {
+                "made-git-branch-write"
+            } else {
+                "made-git-branch-list"
+            };
+            if let Some((jobs, worker)) = self.start_worker(name) {
+                if is_write {
+                    self.write_jobs = Some(jobs);
+                    self.write_worker = Some(worker);
+                } else {
+                    self.list_jobs = Some(jobs);
+                }
             }
         }
+        let jobs = if is_write {
+            &self.write_jobs
+        } else {
+            &self.list_jobs
+        };
         // Without a worker nothing would ever answer, and the list would
         // load, or the write stay busy, forever.
-        let unsent = match &self.jobs {
+        let unsent = match jobs {
             Some(jobs) => jobs.send(job).err().map(|failed| failed.0),
             None => Some(job),
         };
@@ -874,14 +927,6 @@ impl BranchOps {
             };
             let _ = self.reply_sender.send(reply);
         }
-    }
-}
-
-impl Drop for BranchOps {
-    /// The application is closing: abandon a running write by killing git's
-    /// whole process group. This is the only way a started write ends early.
-    fn drop(&mut self) {
-        self.abort.store(true, Ordering::SeqCst);
     }
 }
 

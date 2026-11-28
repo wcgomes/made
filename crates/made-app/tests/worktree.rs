@@ -1705,7 +1705,7 @@ mod review_findings {
     use super::*;
     use made_app::worktree::{
         BranchListRead, BranchOps, BranchOutcome, BranchReply, BranchWrite, DiffRequest, DiffSide,
-        GitDiffRead, GitDiffReads, GitGate,
+        GitDiffRead, GitDiffReads, GitGate, BRANCH_PENDING_AFTER,
     };
     use made_explorer::root_switch::RootGeneration;
     use std::time::Instant;
@@ -1722,6 +1722,16 @@ mod review_findings {
         init_repo(&main);
         run_git(&main, &["branch", "feature"]);
         fs::canonicalize(main).unwrap()
+    }
+
+    fn slow_switch_git(temp: &Path, seconds: &str) -> PathBuf {
+        script_in(
+            temp,
+            "slow-switch-git",
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep {seconds} ;; esac\nexec git \"$@\"\n"
+            ),
+        )
     }
 
     fn switch(name: &str) -> BranchWrite {
@@ -1818,7 +1828,7 @@ mod review_findings {
     }
 
     #[test]
-    fn dropping_the_operations_abandons_a_running_write_with_its_children() {
+    fn abandon_on_quit_kills_a_running_write_and_its_children() {
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
         let pid_file = temp.path().join("child.pid");
@@ -1837,7 +1847,12 @@ mod review_findings {
             std::thread::sleep(Duration::from_millis(20));
         }
         let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
-        drop(ops);
+        let quitting = Instant::now();
+        ops.abandon_on_quit();
+        assert!(
+            quitting.elapsed() < Duration::from_secs(5),
+            "quitting waited for git"
+        );
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let alive = Command::new("kill")
@@ -1852,6 +1867,131 @@ mod review_findings {
                 Instant::now() < deadline,
                 "the write's child survived shutdown"
             );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn dropping_the_operations_does_not_kill_a_running_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let slow_git = slow_switch_git(temp.path(), "1.2");
+        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
+        assert_eq!(
+            ops.write(gate(1, 0), main.clone(), switch("feature")),
+            Ok(())
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        drop(ops);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]) == "feature" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the write was killed when the operations were dropped"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!main.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn a_list_read_is_answered_while_a_write_is_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let slow_git = slow_switch_git(temp.path(), "2.5");
+        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
+        let current = gate(1, 0);
+        assert_eq!(ops.write(current, main.clone(), switch("feature")), Ok(()));
+        std::thread::sleep(Duration::from_millis(300));
+        ops.request_list(current, main);
+        let deadline = Instant::now() + Duration::from_millis(1800);
+        let mut replies = Vec::new();
+        while replies.is_empty() && Instant::now() < deadline {
+            replies.extend(ops.poll(current));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [BranchReply::List {
+                    read: BranchListRead::Ready(_),
+                    ..
+                }]
+            ),
+            "the list read waited behind the write: {replies:?}"
+        );
+        assert!(ops.is_writing(), "the write was already done");
+        assert_eq!(collect(&mut ops, current, 1).len(), 1);
+    }
+
+    #[test]
+    fn a_write_is_reported_pending_after_three_seconds_by_default() {
+        assert_eq!(BRANCH_PENDING_AFTER, Duration::from_secs(3));
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let slow_git = slow_switch_git(temp.path(), "3.6");
+        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
+        let current = gate(1, 0);
+        let started = Instant::now();
+        assert_eq!(ops.write(current, main, switch("feature")), Ok(()));
+        let replies = collect(&mut ops, current, 2);
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [
+                    BranchReply::Pending { .. },
+                    BranchReply::Write {
+                        outcome: BranchOutcome::Done,
+                        ..
+                    },
+                ]
+            ),
+            "{replies:?}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(3500));
+    }
+
+    /// A descendant that inherited git's pipes and outlives it must not hold
+    /// the worker: the list read returns, and the descendant is swept.
+    #[test]
+    fn a_descendant_holding_the_pipes_does_not_stall_the_worker() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let pid_file = temp.path().join("holder.pid");
+        let holding_git = script_in(
+            temp.path(),
+            "holding-git",
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *for-each-ref*) sleep 30 &\necho $! > '{}'\nexit 0 ;; esac\nexec git \"$@\"\n",
+                pid_file.display()
+            ),
+        );
+        let mut ops = BranchOps::new(GitRunner::with_program(&holding_git));
+        let current = gate(1, 0);
+        let started = Instant::now();
+        ops.request_list(current, main);
+        let replies = collect(&mut ops, current, 1);
+        assert_eq!(replies.len(), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "the read waited for the holder: {:?}",
+            started.elapsed()
+        );
+        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = Command::new("kill")
+                .args(["-0", &pid])
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the pipe holder survived");
             std::thread::sleep(Duration::from_millis(50));
         }
     }

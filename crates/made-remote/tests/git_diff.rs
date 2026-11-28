@@ -1142,7 +1142,7 @@ fn untracked_targets_that_are_not_regular_files_or_symlinks_never_reach_git() {
             max_output_bytes: Some(MAX_DIFF_BYTES),
         },
     );
-    for name in ["pipe", "folder", "missing.txt"] {
+    for name in ["pipe", "folder"] {
         let started = std::time::Instant::now();
         assert!(
             matches!(
@@ -1165,4 +1165,15 @@ fn untracked_targets_that_are_not_regular_files_or_symlinks_never_reach_git() {
         runner.read_diff(&repository, &request(DiffSide::Untracked, "link")),
         GitDiffRead::Ready(_)
     ));
+}
+
+#[test]
+fn an_untracked_file_that_vanished_is_no_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = init_repository(temp.path());
+    fs::write(repository.join("gone.txt"), "g\n").unwrap();
+    fs::remove_file(repository.join("gone.txt")).unwrap();
+    let diff =
+        ready(GitRunner::new().read_diff(&repository, &request(DiffSide::Untracked, "gone.txt")));
+    assert_eq!(diff.content, DiffContent::NoChanges);
 }

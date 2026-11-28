@@ -8,7 +8,7 @@ use std::{
     fmt, fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{atomic::AtomicBool, mpsc},
     thread,
     time::{Duration, Instant},
@@ -181,18 +181,20 @@ const SCRUBBED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_",
 
 /// Added to [`HARDENED_CONFIG`] for a write.
 ///
-/// - `core.hooksPath` pointing at the null device: git looks for every hook
+/// - `core.hooksPath` pointing at the null device
+///   ([`made_platform::NULL_DEVICE`]): git looks for every hook
 ///   (`post-checkout`, `reference-transaction`, ...) below that path, finds
 ///   none, and ignores the repository's own hooks directory.
 /// - `submodule.recurse=false`: a switch never fetches or checks out a
 ///   submodule.
-pub(crate) const WRITE_CONFIG: &[&str] = &[
-    #[cfg(not(windows))]
-    "core.hooksPath=/dev/null",
-    #[cfg(windows)]
-    "core.hooksPath=NUL",
-    "submodule.recurse=false",
-];
+pub(crate) const WRITE_CONFIG: &[&str] = &["submodule.recurse=false"];
+
+/// How long the pipes of git may stay open after git exited before what is
+/// left of its process group is killed.
+const PIPE_GRACE: Duration = Duration::from_millis(200);
+
+/// How long to wait for the pipes after git exited before giving up on them.
+const PIPE_ABANDON: Duration = Duration::from_secs(2);
 
 /// Inherited variables a write must not honor: credential prompts, remote
 /// shell commands and editors (transports are disallowed, so no credential
@@ -863,11 +865,12 @@ impl GitRunner {
         let keys = String::from_utf8(keys).map_err(|_| GitRunError::UnsafeHook)?;
         let mut names = BTreeSet::new();
         for key in keys.lines() {
-            let name = key
-                .strip_prefix("hook.")
-                .and_then(|rest| rest.rsplit_once('.'))
-                .map(|(name, _)| name)
-                .ok_or(GitRunError::UnsafeHook)?;
+            let rest = key.strip_prefix("hook.").ok_or(GitRunError::UnsafeHook)?;
+            // `hook.<name>.<variable>`; a key without a subsection (such as
+            // `hook.jobs`) is a setting, not a hook.
+            let Some((name, _)) = rest.rsplit_once('.') else {
+                continue;
+            };
             if name.is_empty() || name.contains('=') || name.chars().any(char::is_control) {
                 return Err(GitRunError::UnsafeHook);
             }
@@ -903,6 +906,9 @@ impl GitRunner {
             process.arg("-c").arg(setting);
         }
         if write {
+            process
+                .arg("-c")
+                .arg(format!("core.hooksPath={}", made_platform::NULL_DEVICE));
             for setting in WRITE_CONFIG {
                 process.arg("-c").arg(setting);
             }
@@ -939,11 +945,9 @@ impl GitRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            process.process_group(0);
-        }
+        // Git leads its own process group so a kill reaches the programs it
+        // started (filters, transports) too.
+        made_platform::own_process_group(&mut process);
         if write {
             // Writes take git's normal locks and never open an editor.
             process
@@ -1010,10 +1014,13 @@ impl GitRunner {
             });
         }
         drop(tx);
+        let pid = child.id();
         let mut output = None;
         let mut error_output = None;
         let mut streams = 0;
         let mut status = None;
+        let mut exited_at: Option<Instant> = None;
+        let mut swept = false;
         let mut reported = false;
         let result = loop {
             if run
@@ -1031,29 +1038,52 @@ impl GitRunner {
                         error_output = Some(bytes);
                     }
                 }
-                Ok((_, Err(error))) => break Err(error),
+                Ok((is_stdout, Err(error))) => {
+                    // A started write is never killed for a stream error: that
+                    // stream is closed as empty and git is waited for.
+                    if !write {
+                        break Err(error);
+                    }
+                    streams += 1;
+                    if is_stdout {
+                        output = Some(Vec::new());
+                    } else {
+                        error_output = Some(Vec::new());
+                    }
+                }
                 Err(_) => {}
             }
-            match child.try_wait() {
-                Ok(Some(value)) => status = Some(value),
-                Ok(None) => {}
-                Err(error) => break Err(GitRunError::Io(error)),
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(value)) => {
+                        status = Some(value);
+                        exited_at = Some(Instant::now());
+                    }
+                    Ok(None) => {}
+                    Err(error) => break Err(GitRunError::Io(error)),
+                }
             }
-            if streams == 2 {
-                if let Some(status) = status {
+            if let (Some(exit), Some(at)) = (status, exited_at) {
+                let waited = at.elapsed();
+                // A descendant that inherited the pipes can keep them open
+                // after git exited: sweep what is left of git's group, and
+                // stop waiting for the pipes if even that does not close them.
+                if streams < 2 && !swept && waited >= PIPE_GRACE {
+                    swept = true;
+                    made_platform::kill_reaped_child_group(pid);
+                }
+                if streams == 2 || waited >= PIPE_ABANDON {
                     let stderr = String::from_utf8_lossy(&error_output.unwrap_or_default())
                         .trim()
                         .to_owned();
-                    break if status.success()
-                        || (run.exit_one_is_output && status.code() == Some(1))
-                    {
+                    break if exit.success() || (run.exit_one_is_output && exit.code() == Some(1)) {
                         Ok(GitOutput {
                             stdout: output.unwrap_or_default(),
                             stderr,
                         })
                     } else {
                         Err(GitRunError::Failed {
-                            code: status.code(),
+                            code: exit.code(),
                             stderr,
                         })
                     };
@@ -1075,10 +1105,23 @@ impl GitRunner {
             }
             thread::sleep(Duration::from_millis(5));
         };
-        if result.is_err() {
-            kill_process_group(&mut child);
+        // Signal git's process group only for a deadline, an abort or a read
+        // that must stop, and only through the platform helpers, which never
+        // signal Made's own group. Git that already exited was reaped, so only
+        // what holds its pipes is swept; nothing is signalled after a normal
+        // exit, whatever its status.
+        let stop = match &result {
+            Err(GitRunError::Aborted) => true,
+            Err(GitRunError::Deadline | GitRunError::OutputLimit | GitRunError::Io(_)) => !write,
+            _ => false,
+        };
+        if stop {
+            if status.is_none() {
+                made_platform::kill_child_and_group(&mut child);
+            } else if streams < 2 {
+                made_platform::kill_reaped_child_group(pid);
+            }
         }
-        let _ = child.wait();
         result
     }
 
@@ -1322,19 +1365,6 @@ impl<'a> Run<'a> {
             abort: None,
         }
     }
-}
-
-/// Kill git and every process it started: git runs in its own process group.
-fn kill_process_group(child: &mut Child) {
-    #[cfg(unix)]
-    if let Ok(pid) = i32::try_from(child.id()) {
-        // SAFETY: `kill` takes plain integers; a negative pid addresses the
-        // process group led by the child, which `spawn` created.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-    }
-    let _ = child.kill();
 }
 
 /// Whether git reported an error or a fatal condition on stderr, even on a

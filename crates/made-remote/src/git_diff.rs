@@ -185,11 +185,15 @@ impl GitRunner {
         };
         // A FIFO or a device would block git, and a folder is not a file: only
         // a regular file or a symlink (diffed as the link) is handed over.
-        if request.side == DiffSide::Untracked
-            && !std::fs::symlink_metadata(directory.join(&request.path))
-                .is_ok_and(|metadata| metadata.is_file() || metadata.file_type().is_symlink())
-        {
-            return unavailable("the path is not a file");
+        if request.side == DiffSide::Untracked {
+            match std::fs::symlink_metadata(directory.join(&request.path)) {
+                Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {}
+                // The file was removed since the row was listed: no change.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return GitDiffRead::Ready(parse_diff("", false));
+                }
+                _ => return unavailable("the path is not a file"),
+            }
         }
         let limits = self.limits();
         let deadline = Some(Instant::now() + limits.deadline.unwrap_or(DEFAULT_DIFF_DEADLINE));
