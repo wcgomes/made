@@ -53,9 +53,8 @@ def workspace_version() -> str:
 
 
 CURRENT = workspace_version()
-_major, _minor, _ = (int(part) for part in CURRENT.split("."))
-# The next minor version, so the fixture always moves forward from the repository.
-TARGET = f"{_major}.{_minor + 1}.0"
+# The stamp a release applies on top of the committed 0.0.0-dev placeholder.
+TARGET = "9.9.9"
 
 
 class BumpVersionTest(unittest.TestCase):
@@ -90,6 +89,35 @@ class BumpVersionTest(unittest.TestCase):
         self.assertIn(f'"appVersion": "{TARGET}"', readme)
         protocol = (self.root / "plugins/opencode-made/src/protocol.ts").read_text()
         self.assertIn(f'export const PLUGIN_VERSION = "{TARGET}";', protocol)
+
+    def test_the_committed_version_is_the_development_placeholder(self) -> None:
+        self.assertEqual(CURRENT, "0.0.0-dev")
+
+    def test_the_stamped_checkout_passes_the_tag_check(self) -> None:
+        check = subprocess.run(
+            [sys.executable, ".github/scripts/check-versions.py", "--tag", f"v{TARGET}"],
+            cwd=self.root, capture_output=True, text=True,
+        )
+        self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_the_stamp_helper_stamps_from_the_tag_and_verifies_it(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw) / "repo"
+            copy_repository(root)
+            result = subprocess.run(
+                ["bash", ".github/scripts/stamp-release-version.sh"],
+                cwd=root, capture_output=True, text=True, env={**os.environ, "GITHUB_REF_NAME": "v7.8.9"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn("0.0.0-dev -> 7.8.9", result.stdout)
+            self.assertIn("(tag v7.8.9)", result.stdout)
+            for bad in ("v7.8.9-beta.1", "7.8.9", ""):
+                with self.subTest(tag=bad):
+                    refused = subprocess.run(
+                        ["bash", ".github/scripts/stamp-release-version.sh", bad], cwd=root,
+                        capture_output=True, text=True, env={**os.environ, "GITHUB_REF_NAME": ""},
+                    )
+                    self.assertNotEqual(refused.returncode, 0)
 
     def test_test_fixtures_are_untouched(self) -> None:
         after = (self.root / "plugins/opencode-made/tests/lifecycle.test.ts").read_text()

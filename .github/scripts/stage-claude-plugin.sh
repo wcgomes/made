@@ -46,12 +46,11 @@ version="$(awk '
     print
     exit
   }' "$root/Cargo.toml")"
-case "$version" in
-  ""|*[!0-9.]*)
-    echo "workspace version is not dotted numeric: '$version'" >&2
-    exit 1
-    ;;
-esac
+# X.Y.Z, or the development placeholder X.Y.Z-dev that main builds carry.
+if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+  echo "workspace version is not a plain semantic version: '$version'" >&2
+  exit 1
+fi
 
 rm -rf "$out"
 mkdir -p "$out/.claude-plugin" "$out/hooks" "$out/bin"
