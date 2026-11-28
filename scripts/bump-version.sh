@@ -30,8 +30,9 @@ for tool in cargo npm "$py"; do
 done
 cd "$root"
 
+# Cargo.toml may be a CRLF checkout: section matching tolerates the carriage return.
 old="$(awk '
-  /^\[/ { in_section = ($0 == "[workspace.package]") }
+  /^\[/ { in_section = ($0 ~ /^\[workspace\.package\]\r?$/) }
   in_section && /^version[[:space:]]*=/ { gsub(/^version[[:space:]]*=[[:space:]]*"|"[[:space:]]*$/, ""); print; exit }
 ' Cargo.toml)"
 if [ -z "$old" ]; then
@@ -49,13 +50,15 @@ rewrite() {
 }
 
 awk -v new="$new" '
-  /^\[/ { in_section = ($0 == "[workspace.package]") }
-  in_section && !done && /^version[[:space:]]*=/ { print "version = \"" new "\""; done = 1; next }
+  /^\[/ { in_section = ($0 ~ /^\[workspace\.package\]\r?$/) }
+  in_section && !done && /^version[[:space:]]*=/ { print "version = \"" new "\"" (/\r$/ ? "\r" : ""); done = 1; next }
   { print }
 ' Cargo.toml > Cargo.toml.bump && cat Cargo.toml.bump > Cargo.toml && rm -f Cargo.toml.bump
 
+# A CRLF checkout leaves a carriage return before the line end; keep it.
+cr=$'\r'
 rewrite plugins/opencode-made/src/protocol.ts \
-  "s/^(export const PLUGIN_VERSION = \")[^\"]*(\";)$/\\1${new}\\2/"
+  "s/^(export const PLUGIN_VERSION = \")[^\"]*(\";)(${cr}?)$/\\1${new}\\2\\3/"
 rewrite plugins/grok-made/plugin.json \
   "s/^([[:space:]]*\"version\"[[:space:]]*:[[:space:]]*\")[^\"]*(\")/\\1${new}\\2/"
 rewrite plugins/opencode-made/README.md \

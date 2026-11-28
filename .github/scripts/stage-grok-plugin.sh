@@ -45,7 +45,7 @@ version="$(awk '
     exit
   }' "$root/Cargo.toml")"
 # X.Y.Z, or the development placeholder X.Y.Z-dev that main builds carry.
-if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+if ! printf '%s' "$version" | grep -Eq '^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}(-[0-9A-Za-z-]*[0-9A-Za-z][0-9A-Za-z-]*(\.[0-9A-Za-z-]*[0-9A-Za-z][0-9A-Za-z-]*)*)?$'; then
   echo "workspace version is not a plain semantic version: '$version'" >&2
   exit 1
 fi

@@ -119,6 +119,26 @@ class BumpVersionTest(unittest.TestCase):
                     )
                     self.assertNotEqual(refused.returncode, 0)
 
+    def test_crlf_checkouts_are_stamped_and_keep_their_line_endings(self) -> None:
+        raw = tempfile.mkdtemp()
+        # A git fsmonitor daemon can still be writing under .git while we clean up.
+        self.addCleanup(shutil.rmtree, raw, ignore_errors=True)
+        root = Path(raw) / "repo"
+        copy_repository(root)
+        sites = ("Cargo.toml", "plugins/opencode-made/src/protocol.ts")
+        for name in sites:
+            path = root / name
+            path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+        result = subprocess.run(
+            ["bash", "scripts/bump-version.sh", "7.8.9"], cwd=root, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        for name in sites:
+            data = (root / name).read_bytes()
+            self.assertNotIn(b"\n", data.replace(b"\r\n", b""), f"{name} lost a CRLF")
+        self.assertIn(b'PLUGIN_VERSION = "7.8.9";\r\n', (root / sites[1]).read_bytes())
+        self.assertIn(b'\nversion = "7.8.9"\r\n', (root / "Cargo.toml").read_bytes())
+
     def test_test_fixtures_are_untouched(self) -> None:
         after = (self.root / "plugins/opencode-made/tests/lifecycle.test.ts").read_text()
         self.assertEqual(after, self.before)
