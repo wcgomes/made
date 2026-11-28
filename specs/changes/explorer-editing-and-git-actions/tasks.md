@@ -28,28 +28,28 @@ Hotspot merge order:
 ## A. Highlighting and media views
 
 ### A1. Highlighting coverage
-- [ ] A1.1 Add failing tests for the required language list, exact-name-then-longest-extension lookup (`Dockerfile`, `Dockerfile.dev`, `Containerfile`, `Makefile`, `GNUmakefile`, `.zshrc`, `.bashrc`, `Cargo.lock`), `.sass` highlighted as Sass rather than Haml, unknown extensions as plain text, and documents over 256 KiB as plain text [P] (path: crates/made-explorer/tests/highlight.rs)
-- [ ] A1.2 Add real-world stylesheet fixtures: a framework CSS file, a minified single-line CSS file, CSS with `@media`/`@import`/custom properties, SCSS with mixins and nesting, and CSS with a BOM and CRLF, all below 256 KiB, each with its license or provenance note [P] (path: crates/made-explorer/tests/fixtures/highlight/)
-- [ ] A1.3 Reproduce the reported uncolored CSS end to end through the app's document build (highlighting plus contrast lift, local and from remote bytes). Assert at least three distinct span colors per fixture and no plain fallback, and record the root cause found in the test's doc comment [P] (path: crates/made-app/tests/highlight_render.rs)
-- [ ] A1.4 Vendor offline grammars for SCSS, Sass, LESS, TOML, Dockerfile, TypeScript, TSX, JSX and INI, plus the SHOULD list where a maintained, license-compatible grammar exists, with a license and attribution file (path: crates/made-explorer/assets/syntaxes/)
-- [ ] A1.5 Enable loading of the bundled grammars at build or startup with no C dependency and no network access (path: crates/made-explorer/Cargo.toml)
-- [ ] A1.6 Implement the exact-name then longest-extension lookup, merge the bundled grammars, map `.sass` to Sass, and fix the CSS root cause when A1.3 locates it in the highlighter (path: crates/made-explorer/src/highlight.rs)
-- [ ] A1.7 If A1.3 locates the CSS root cause in document building or contrast lift, fix it in the preview region, merged after B2.5 (path: crates/made-app/src/explorer_view.rs)
+- [x] A1.1 Add failing tests for the required language list, exact-name-then-longest-extension lookup (`Dockerfile`, `Dockerfile.dev`, `Containerfile`, `Makefile`, `GNUmakefile`, `.zshrc`, `.bashrc`, `Cargo.lock`), `.sass` highlighted as Sass rather than Haml, unknown extensions as plain text, and documents over 256 KiB as plain text [P] (path: crates/made-explorer/tests/highlight.rs)
+- [x] A1.2 Add real-world stylesheet fixtures: a framework CSS file, a minified single-line CSS file, CSS with `@media`/`@import`/custom properties, SCSS with mixins and nesting, and CSS with a BOM and CRLF, all below 256 KiB, each with its license or provenance note [P] (path: crates/made-explorer/tests/fixtures/highlight/)
+- [x] A1.3 Reproduce the reported uncolored CSS end to end through the app's document build (highlighting plus contrast lift, local and from remote bytes). Assert at least three distinct span colors per fixture and no plain fallback, and record the root cause found in the test's doc comment [P] (path: crates/made-app/tests/highlight_render.rs)
+- [x] A1.4 Vendor offline grammars for SCSS, Sass, LESS, TOML, Dockerfile, TypeScript, TSX, JSX and INI, plus the SHOULD list where a maintained, license-compatible grammar exists, with a license and attribution file (path: crates/made-explorer/assets/syntaxes/)
+- [x] A1.5 Enable loading of the bundled grammars at build or startup with no C dependency and no network access (path: crates/made-explorer/Cargo.toml)
+- [x] A1.6 Implement the exact-name then longest-extension lookup, merge the bundled grammars, map `.sass` to Sass, and fix the CSS root cause when A1.3 locates it in the highlighter (path: crates/made-explorer/src/highlight.rs)
+- [x] A1.7 If A1.3 locates the CSS root cause in document building or contrast lift, fix it in the preview region, merged after B2.5 (path: crates/made-app/src/explorer_view.rs)
 
 ### Checkpoint A1
-- [ ] verify `CSS and SCSS are colored`, `Real-world stylesheets are colored`, `Sass is not highlighted as another language`, `Names without an extension`, `Required languages are highlighted`, `Unknown and oversized documents` (Syntax highlighting coverage) pass in A1.1 and A1.3
+- [x] verify `CSS and SCSS are colored`, `Real-world stylesheets are colored`, `Sass is not highlighted as another language`, `Names without an extension`, `Required languages are highlighted`, `Unknown and oversized documents` (Syntax highlighting coverage) pass in A1.1 and A1.3
 
 ### A2. Image, SVG and font views
-- [ ] A2.1 Add media fixtures: valid png/jpg/jpeg/gif/ico/webp/bmp/svg (one with an uppercase extension), animated GIF and WebP, an ICO with 16/32/256 images, a 6000×4000 image, a truncated PNG, a text file named `.jpg`, a PNG header declaring 100000×100000, an SVG with a script, external image and stylesheet references and a reference to another root file, malformed SVG, ttf/otf/woff/woff2, a corrupt ttf, and a font whose family name holds control and bidi characters. Generate the 20 MiB file at test time [P] (path: crates/made-explorer/tests/fixtures/media/)
-- [ ] A2.2 Add failing tests for media classification by case-insensitive extension, guarded bounded reads (16 MiB cap), decode bounds (16384 px per side, 128 MiB of pixels), safe states for corrupt, truncated, mismatched and oversized files, largest ICO image, first animation frame, and sanitized and bounded font names [P] (path: crates/made-explorer/tests/media.rs)
-- [ ] A2.3 Implement media classification, guarded bounded reads and off-thread decoding into UI-neutral image and font data (path: crates/made-explorer/src/media.rs)
-- [ ] A2.4 Add pure-Rust image and font decoding dependencies (including WOFF/WOFF2 decompression) that keep the no-prerequisite release baseline, behind a non-default cargo feature (or in app-side code) so `made-remote` does not link the decoders and the server needs only classification and the size cap (path: crates/made-explorer/Cargo.toml)
-- [ ] A2.5 Add failing view-model tests for natural size vs fit-down with aspect ratio kept, the meta line (format, dimensions, size), font samples at several sizes without OS registration, SVG rendered by default, the `Rendered`/`Source` toggle, rendering of unsaved source, unsaved indicator and Save available in both SVG modes with the unsaved-edits prompts applying, a render-error state for unparseable edited source, invalid SVG keeping Source available, image and font views refreshing within 1 second after a disk change, and SVG rendering that resolves no external, network or other-file reference [P] (path: crates/made-app/tests/media_view.rs)
-- [ ] A2.6 Implement the media view: textures, font sample, and SVG rendering with an empty resource resolver (path: crates/made-app/src/media_view.rs)
-- [ ] A2.7 Add any app-side rendering features needed (image formats for textures, per-view font loading) (path: crates/made-app/Cargo.toml)
+- [x] A2.1 Add media fixtures: valid png/jpg/jpeg/gif/ico/webp/bmp/svg (one with an uppercase extension), animated GIF and WebP, an ICO with 16/32/256 images, a 6000×4000 image, a truncated PNG, a text file named `.jpg`, a PNG header declaring 100000×100000, an SVG with a script, external image and stylesheet references and a reference to another root file, malformed SVG, ttf/otf/woff/woff2, a corrupt ttf, and a font whose family name holds control and bidi characters. Generate the 20 MiB file at test time [P] (path: crates/made-explorer/tests/fixtures/media/)
+- [x] A2.2 Add failing tests for media classification by case-insensitive extension, guarded bounded reads (16 MiB cap), decode bounds (16384 px per side, 128 MiB of pixels), safe states for corrupt, truncated, mismatched and oversized files, largest ICO image, first animation frame, and sanitized and bounded font names [P] (path: crates/made-explorer/tests/media.rs)
+- [x] A2.3 Implement media classification, guarded bounded reads and off-thread decoding into UI-neutral image and font data (path: crates/made-explorer/src/media.rs)
+- [x] A2.4 Add pure-Rust image and font decoding dependencies (including WOFF/WOFF2 decompression) that keep the no-prerequisite release baseline, behind a non-default cargo feature (or in app-side code) so `made-remote` does not link the decoders and the server needs only classification and the size cap (path: crates/made-explorer/Cargo.toml)
+- [x] A2.5 Add failing view-model tests for natural size vs fit-down with aspect ratio kept, the meta line (format, dimensions, size), font samples at several sizes without OS registration, SVG rendered by default, the `Rendered`/`Source` toggle, rendering of unsaved source, unsaved indicator and Save available in both SVG modes with the unsaved-edits prompts applying, a render-error state for unparseable edited source, invalid SVG keeping Source available, image and font views refreshing within 1 second after a disk change, and SVG rendering that resolves no external, network or other-file reference [P] (path: crates/made-app/tests/media_view.rs)
+- [x] A2.6 Implement the media view: textures, font sample, and SVG rendering with an empty resource resolver (path: crates/made-app/src/media_view.rs)
+- [x] A2.7 Add any app-side rendering features needed (image formats for textures, per-view font loading) (path: crates/made-app/Cargo.toml)
 - [ ] A2.8 Wire media kinds into the file-view dispatch from B2.5, with the SVG Source mode using the editor from B2.4, the Save control and unsaved indicator available in both SVG modes, and no Save control for raster images and fonts (path: crates/made-app/src/explorer_view.rs)
-- [ ] A2.9 Register `media_view` (path: crates/made-app/src/lib.rs)
-- [ ] A2.10 Register `media` (path: crates/made-explorer/src/lib.rs)
+- [x] A2.9 Register `media_view` (path: crates/made-app/src/lib.rs)
+- [x] A2.10 Register `media` (path: crates/made-explorer/src/lib.rs)
 
 ### Checkpoint A2
 - [ ] verify every scenario of `Image, SVG and font view` (each image format, large and small images, animated and multi-image, unsafe or broken images, font sample, broken font, SVG rendered and source views, SVG unsaved edits in rendered mode, SVG cannot reach outside itself, invalid SVG) passes in A2.2 and A2.5
@@ -97,17 +97,17 @@ Hotspot merge order:
 ## C. Explorer file operations and trash
 
 ### C1. Guarded file operations
-- [ ] C1.1 Add failing tests for: name validation (empty, `.`, `..`, separators, NUL, and Windows reserved names, characters and trailing dot or space, with the Windows rules tested on every OS against a Windows-filesystem target and not applied to other filesystems); no overwrite or merge, including case-insensitive collisions; case-only rename; refusal of moves onto self or a descendant, no-op onto the current folder, and cross-filesystem refusal without copying; symlinked-ancestor escapes refused; rename, move and delete acting on the link; root not operable; failures leaving the disk unchanged; generation-tagged results; and no git invocation [P] (path: crates/made-explorer/tests/file_ops.rs)
-- [ ] C1.2 Implement guarded create, rename and move with no-replace semantics, plus name validation (path: crates/made-explorer/src/file_ops.rs)
-- [ ] C1.3 Register `file_ops` (path: crates/made-explorer/src/lib.rs)
+- [x] C1.1 Add failing tests for: name validation (empty, `.`, `..`, separators, NUL, and Windows reserved names, characters and trailing dot or space, with the Windows rules tested on every OS against a Windows-filesystem target and not applied to other filesystems); no overwrite or merge, including case-insensitive collisions; case-only rename; refusal of moves onto self or a descendant, no-op onto the current folder, and cross-filesystem refusal without copying; symlinked-ancestor escapes refused; rename, move and delete acting on the link; root not operable; failures leaving the disk unchanged; generation-tagged results; and no git invocation [P] (path: crates/made-explorer/tests/file_ops.rs)
+- [x] C1.2 Implement guarded create, rename and move with no-replace semantics, plus name validation (path: crates/made-explorer/src/file_ops.rs)
+- [x] C1.3 Register `file_ops` (path: crates/made-explorer/src/lib.rs)
 
 Follow-up note (user decision: permanent delete without a usable trash): C1 stays as implemented. Its no-git rule keeps holding for create, rename and move; the permanent delete and its read-only recoverability determination live in C4 and C5, outside `file_ops`.
 
 ### C2. Operating-system trash
-- [ ] C2.1 Add failing tests that a file, a non-empty folder and a symlink move to the platform trash and can be restored (macOS Trash, Windows Recycle Bin, freedesktop.org home and per-volume trash), and that an unavailable trash returns an error with nothing removed [P] (path: crates/made-platform/tests/trash.rs)
-- [ ] C2.2 Implement trash behind the desktop feature, never falling back to permanent delete (path: crates/made-platform/src/trash.rs)
-- [ ] C2.3 Add the trash dependencies, if any, without new runtime prerequisites under `specs/release-distribution.md` (path: crates/made-platform/Cargo.toml)
-- [ ] C2.4 Register `trash` (path: crates/made-platform/src/lib.rs)
+- [x] C2.1 Add failing tests that a file, a non-empty folder and a symlink move to the platform trash and can be restored (macOS Trash, Windows Recycle Bin, freedesktop.org home and per-volume trash), and that an unavailable trash returns an error with nothing removed [P] (path: crates/made-platform/tests/trash.rs)
+- [x] C2.2 Implement trash behind the desktop feature, never falling back to permanent delete (path: crates/made-platform/src/trash.rs)
+- [x] C2.3 Add the trash dependencies, if any, without new runtime prerequisites under `specs/release-distribution.md` (path: crates/made-platform/Cargo.toml)
+- [x] C2.4 Register `trash` (path: crates/made-platform/src/lib.rs)
 
 Follow-up note (user decision): C2 stays as implemented and the trash module still never deletes permanently. Its `TrashError::Unavailable`, with nothing removed, is now the trigger for the app-layer permanent-delete path of C3.2, built on C4 and C5, instead of a refusal.
 
