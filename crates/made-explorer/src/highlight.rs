@@ -61,7 +61,11 @@ const STYLESHEET_OVERRIDES: &[(&str, (u8, u8, u8))] = &[
     ),
     ("support.constant.property-value.css", (0xD8, 0xDE, 0xE9)),
     // nord15: numbers, units and hex colors.
-    ("constant.numeric", (0xB4, 0x8E, 0xAD)),
+    ("constant.numeric.css", (0xB4, 0x8E, 0xAD)),
+    ("constant.numeric.value.css", (0xB4, 0x8E, 0xAD)),
+    ("constant.numeric.suffix.css", (0xB4, 0x8E, 0xAD)),
+    ("constant.numeric.integer.decimal.css", (0xB4, 0x8E, 0xAD)),
+    ("constant.numeric.float.decimal.css", (0xB4, 0x8E, 0xAD)),
     ("keyword.other.unit.css", (0xB4, 0x8E, 0xAD)),
     ("constant.other.color.rgb-value.css", (0xB4, 0x8E, 0xAD)),
     // nord6: Sass and LESS variables.

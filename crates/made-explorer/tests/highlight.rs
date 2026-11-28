@@ -351,3 +351,43 @@ fn documents_over_the_highlight_limit_are_plain_even_for_new_grammars() {
         assert!(result.syntax.is_none(), "{name}");
     }
 }
+
+#[test]
+fn non_stylesheet_languages_keep_pure_nord_colors() {
+    use syntect::easy::HighlightLines;
+    use two_face::theme::EmbeddedThemeName;
+
+    let source = "const N: u32 = 1;\nfn main() { let _ = (N, 2.5, \"s\"); }\n";
+    let syntaxes = two_face::syntax::extra_newlines();
+    let nord = two_face::theme::extra()
+        .get(EmbeddedThemeName::Nord)
+        .clone();
+    let syntax = syntaxes.find_syntax_by_extension("rs").unwrap();
+    let mut expected = Vec::new();
+    let mut lines = HighlightLines::new(syntax, &nord);
+    for line in syntect::util::LinesWithEndings::from(source) {
+        for (style, text) in lines.highlight_line(line, &syntaxes).unwrap() {
+            let c = style.foreground;
+            expected.push((text.to_owned(), (c.r, c.g, c.b)));
+        }
+    }
+
+    let actual = Highlighter::new().highlight(Path::new("main.rs"), source);
+    let actual: Vec<_> = actual
+        .lines
+        .iter()
+        .flat_map(|line| &line.spans)
+        .map(|span| {
+            let c = span.style.foreground;
+            (span.text.clone(), (c.r, c.g, c.b))
+        })
+        .collect();
+    let strip = |spans: Vec<(String, (u8, u8, u8))>| {
+        spans
+            .into_iter()
+            .map(|(text, color)| (text.trim_end_matches('\n').to_owned(), color))
+            .filter(|(text, _)| !text.is_empty())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(strip(actual), strip(expected));
+}
