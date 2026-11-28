@@ -72,6 +72,6 @@ Full release acceptance stays blocked until both run and results are recorded.
 - Cross-user bridge DoS acceptance or reserved slot.
 - Open workspace redesign `UNVERIFIED` items above (real-server SSH, native-backdrop visuals).
 
-Accepted residuals such as read-only preview, optional OpenCode only, no worktree lifecycle management, no code signing or notarization (installers and auto-update now exist; see the [release record](../records/20261106-v0-1-0-release.md)), and same-user token exposure are documented in the [v1 evidence record](../records/20261026-v1-evidence.md) and [Security](../security.md).
+Accepted residuals such as optional OpenCode only, no worktree lifecycle management, no code signing or notarization (installers and auto-update now exist; see the [release record](../records/20261106-v0-1-0-release.md)), and same-user token exposure are documented in the [v1 evidence record](../records/20261026-v1-evidence.md) and [Security](../security.md).
 
 Related: [Test strategy](strategy.md), [CI platform quirks](ci-platform-quirks.md), [Performance](../performance.md), [v1 evidence](../records/20261026-v1-evidence.md).

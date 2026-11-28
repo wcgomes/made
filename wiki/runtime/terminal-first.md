@@ -57,6 +57,7 @@ Contracts live in [`specs/ssh-remote-workspaces.md`](../../specs/ssh-remote-work
 - Local and remote differ on purpose: macOS `locale -a` lists `C.UTF-8` and `en_US.UTF-8` but not plain `UTF-8`, which libc accepts and Terminal.app sets, so the local check trusts the name. Shared code is [`locale.rs`](../../crates/made-platform/src/locale.rs); `made-remote` re-exports `ensure_utf8_locale`/`installed_locales` from it.
 - Reattach: the resnapshot carries SGR attributes, and a rows-1 resize nudge forces full-screen children to redraw.
 - These fixes are Linux-tested only; live-SSH validation is pending (see the [platform matrix](../testing/platform-matrix.md)).
+- Editing, media, file operations, diffs and branch writes reach SSH tabs through new companion operations (SSH-03/SSH-04 in the change [`explorer-editing-and-git-actions`](../../specs/changes/explorer-editing-and-git-actions/spec.md)); a client never replays a write after reconnect. A document kept open across an automatic root change pins its old root on the server with `RetainRoot`/`ReleaseRoot` (one root at a time, honored only for a root that tab held). A branch write is `BranchWriteStart` plus `BranchWriteStatus` polling instead of one RPC. Trust: [Security](../security.md#hardened-git-writes).
 
 ## Root precedence
 

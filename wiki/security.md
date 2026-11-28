@@ -1,6 +1,6 @@
 # Security
 
-Made is a local-first desktop application, not a multi-user service. Its main trust boundaries are the loopback OpenCode bridge, the user's read-only OpenCode config, the workspace filesystem, untrusted text and clipboard content arriving from OpenCode or the terminal, URL open requests from pane children, repository configuration read by git, and SSH servers browsed from the Open workspace screen. This page records the implemented model and accepted v1 residuals. Normative requirements are in [OpenCode Session Follow](../specs/opencode-session-follow.md).
+Made is a local-first desktop application, not a multi-user service. Its main trust boundaries are the loopback OpenCode bridge, the user's read-only OpenCode config, the workspace filesystem (read, and written only by explicit user actions), untrusted text and clipboard content arriving from OpenCode or the terminal, URL open requests from pane children, repository configuration read by git, and SSH servers browsed from the Open workspace screen. This page records the implemented model and accepted v1 residuals. Normative requirements are in [OpenCode Session Follow](../specs/opencode-session-follow.md).
 
 ## Local bridge
 
@@ -27,7 +27,7 @@ The token is passed to the plugin through launch configuration/child environment
 
 [`made-explorer::paths`](../crates/made-explorer/src/paths.rs) canonicalizes the root and every requested target, resolves symlinks, and compares component-wise against allowed roots. Lexical `..` is rejected even if it would resolve back inside the root. Symlink escapes and traversal are rejected. A future explicit user grant can add another canonical root; v1 exposes no “open outside root” UI.
 
-Only `made-explorer` reads workspace file contents for display. Read-only git metadata goes through a bounded allowlist in [`made-app::worktree`](../crates/made-app/src/worktree.rs), which wraps the shared runner in [`made-remote::git`](../crates/made-remote/src/git.rs) (also used by the server companion); see [Hardened git reads](#hardened-git-reads). The bridge config code is the only reader of the user's OpenCode config.
+Only `made-explorer` reads workspace file contents for display. Git goes through a bounded allowlist in [`made-app::worktree`](../crates/made-app/src/worktree.rs), which wraps the shared runner in [`made-remote::git`](../crates/made-remote/src/git.rs) (also used by the server companion); see [Hardened git reads](#hardened-git-reads) and [Hardened git writes](#hardened-git-writes). Workspace writes are covered under [File view and writes](#file-view-and-writes). The bridge config code is the only reader of the user's OpenCode config.
 
 ## Hardened git reads
 
@@ -41,10 +41,21 @@ Accepted residuals:
 - **Repo-local LFS:** `git lfs install --local` or any repository-scoped `filter.lfs.*` key is treated as untrusted, so LFS-tracked files with dirty stat info can show as spurious modifications.
 - **Locale-dependent detection:** recognizing an old git relies on its English "unknown option" usage text; the runner sets `LC_ALL=C` for that reason, and any other failure fails closed.
 - **Not enumerated:** Made overrides the known execution vectors instead of enumerating the whole repository config; a future git setting that runs a program during status is not covered until it is added.
+- **Bare-repository root:** the overrides include `safe.bareRepository=explicit`, so a folder that is itself a bare repository no longer shows git information; a bare repository embedded in a working tree is not used either. This is intended, not a failed read.
+
+## Hardened git writes
+
+The branch switcher (switch, create, safe delete) runs the same hardened runner with a few differences, specified by `Hardened git branch writes` in the change [`explorer-editing-and-git-actions`](../specs/changes/explorer-editing-and-git-actions/spec.md) with rationale in its [design](../specs/changes/explorer-editing-and-git-actions/design.md). Non-obvious implementation facts:
+
+- **Hooks:** `core.hooksPath` at the null device covers the hooks directory only. Git 2.54 and later also run hooks defined in configuration (`hook.<name>.command`), which ignore `core.hooksPath`; each one found is disabled with `-c hook.<name>.enabled=false`, and a write is refused when they cannot be listed.
+- **Never killed:** a write has no deadline. Killing git mid-checkout leaves `.git/index.lock` and a half-checked-out tree. Only app quit stops one, by signalling git's whole process group through `made-platform` (`own_process_group`), never Made's own.
+- **Branch names:** `git switch` of git 2.24 to 2.43.0 rejects `--end-of-options`, so the switch and create templates cannot use it; names are validated not to start with a dash and a tracking create starts from a full `refs/remotes/...` ref. Delete (`git branch -d`) does use it. The complete write argument set is `BRANCH_WRITE_ARGUMENTS` in [`git_branch.rs`](../crates/made-remote/src/git_branch.rs).
+- **Normal locks:** unlike reads, writes take git's optional locks.
+- **Remote:** a branch write is a start request plus bounded status polling (`BranchWriteStart`, `BranchWriteStatus`), so it can outlast the 10 s RPC bound; reads keep the 9 s companion deadline.
 
 ## Remote browse grant
 
-Selecting an SSH host on the Open workspace screen opens a browse grant through the server's companion (SSH-12 in [`ssh-remote-workspaces.md`](../specs/ssh-remote-workspaces.md)). It is scoped to one screen instance and one server user, separate from every tab's root grant, and ends on screen close, host change or record removal without touching tabs. It lists folders, checks a directory and runs the hardened git reads; it never reads file contents, writes, or starts a session. Paths are validated on the server and never resolved on the host (guarded by `tests/remote_workspace.rs`, see [Terminal-first runtime](runtime/terminal-first.md#ssh-remote-runtime)); symlinks are reported as entries but never followed. Replies from a previous host, epoch or target are discarded, and one git read per grant is in flight at a time.
+Selecting an SSH host on the Open workspace screen opens a browse grant through the server's companion (SSH-12 in [`ssh-remote-workspaces.md`](../specs/ssh-remote-workspaces.md)). It is scoped to one screen instance and one server user, separate from every tab's root grant, and ends on screen close, host change or record removal without touching tabs. It lists folders, checks a directory and runs the hardened git reads; it never reads file contents, writes, or starts a session. The browse decoder is separate from the tab decoder (a browse frame never decodes as a tab frame and the reverse), and the browse protocol has no write operation, so a grant cannot be used to write. Paths are validated on the server and never resolved on the host (guarded by `tests/remote_workspace.rs`, see [Terminal-first runtime](runtime/terminal-first.md#ssh-remote-runtime)); symlinks are reported as entries but never followed. Replies from a previous host, epoch or target are discarded, and one git read per grant is in flight at a time.
 
 ## SSH password cache
 
@@ -56,19 +67,22 @@ SSH authentication stays with the host's OpenSSH and the `made-askpass` helper (
 - Prompt cards belong to the attempt that raised them, and an expired prompt is never answered.
 - Only password prompts participate; key passphrases and host-key approvals keep their one-shot flows.
 
-## Read-only preview
+## File view and writes
 
-- Preview has no edit/save/write API, no dirty state, no LSP, and no diff path. Save shortcuts are inert while preview has focus; terminal Ctrl+S remains XOFF.
-- Files over 2 MiB are rejected with a size message. Binary detection checks for a NUL byte in the first 8 KiB; invalid UTF-8 gets a safe message rather than replacement noise. A missing/unreadable/deleted file gets a contextual error.
-- Preview text is rendered as plain text, never HTML or executable content.
-- Reads happen off the UI thread and are generation-gated. A root change clears the preview and invalidates stale reads.
-- A same-user process can replace a path between canonical check and open (TOCTOU), or supply a FIFO/device. An existing FIFO/device is rejected before open and the opened handle is rechecked, but the race is not atomic. V1 accepts this under the same-user exclusion.
+Contract: `File View and Editing`, `Unsaved Edits Protection`, `Explorer File Operations` and `Writes happen only on explicit user action` in the change [`explorer-editing-and-git-actions`](../specs/changes/explorer-editing-and-git-actions/spec.md); reasoning in its [design](../specs/changes/explorer-editing-and-git-actions/design.md). The preview is an editor with explicit save; nothing writes automatically.
+
+- Only an explicit user action in the owning tab writes, always through the canonical path guard. Bridge clients, terminal output, reports and server messages cannot request a write, so bridge authentication is not load-bearing for write safety.
+- Files over 2 MiB are rejected for editing; binary detection (a NUL in the first 8 KiB) and invalid UTF-8 get a safe message rather than replacement noise. A missing/unreadable/deleted file gets a contextual error. Text is rendered as plain text, never HTML or executable content.
+- A save writes a temporary file in the target's folder and renames it over the target; there is deliberately no truncate-in-place fallback. Consequence: hard links to the file stop sharing content after a save.
+- Reads and decoding (images, SVG, fonts) run off the UI thread and are generation-gated; a root change clears a clean file view. A document with unsaved edits survives an automatic root change and saves under the guard of the root that owned it, the one write that escapes the current root's guard.
+- Delete goes to the OS trash where one is usable, otherwise it is permanent; permanence is judged by a hardened git read of whether everything removed is restorable. Permanent recursive delete removes symlinks as links and never descends into them.
+- A same-user process can replace a path between canonical check and open or rename (TOCTOU), or supply a FIFO/device. An existing FIFO/device is rejected before open and the opened handle is rechecked, but the race is not atomic. This is accepted under the same-user exclusion.
 
 ## Untrusted text and input
 
 - Session titles, paths, error strings, and log text are treated as untrusted. Central sanitization replaces controls/newlines with spaces and removes bidi/format controls before display/copy.
 - Embedded legacy/C1 bracketed-paste markers are replaced with spaces to a fixed point, so overlapping input cannot reconstruct a marker. This is input hardening, not a general escape filter; pasted control characters still reach the child unless the child handles them.
-- Terminal key semantics are preserved: Ctrl/Cmd+C copies only with a selection, otherwise Ctrl+C remains SIGINT on Linux/Windows; Ctrl+X remains CAN; Ctrl+S remains XOFF; macOS Cmd+C without selection is ignored. egui clipboard shortcuts stay disabled. Ctrl/Cmd+V forwards `0x16` when the clipboard holds an image so the child TUI reads it natively; Ctrl/Cmd+Shift+V saves the image as a private PNG and pastes its absolute path.
+- Terminal key semantics are preserved: Ctrl/Cmd+C copies only with a selection, otherwise Ctrl+C remains SIGINT on Linux/Windows; Ctrl+X remains CAN; Ctrl+S remains XOFF; macOS Cmd+C without selection is ignored. egui clipboard shortcuts stay disabled for the terminal; the editor translates the clipboard keys itself, and only while it has keyboard focus ([`editor_view.rs`](../crates/made-app/src/editor_view.rs)). Ctrl/Cmd+V forwards `0x16` when the clipboard holds an image so the child TUI reads it natively; Ctrl/Cmd+Shift+V saves the image as a private PNG and pastes its absolute path.
 - Clipboard images use the private temp directory: `clipboard-images/` is `0700`, each PNG is created `0600` with `create_new`/`O_NOFOLLOW` on Unix, and raw RGBA input is bounded to 128 MiB and 16384 px per side. Image bytes and clipboard text are never logged; `Debug` reports dimensions and byte length only.
 - App-generated clipboard PNGs are retained for at most 7 days and at most 64 files. Cleanup runs after a successful save and when a workbench starts, deletes oldest first, preserves the just-saved image, skips symlinks and unrelated files, and ignores deletion failures so the paste remains usable.
 - OSC 52 from a pane child (local or SSH) may only write text to the OS clipboard, bounded to 1 MiB decoded; queries are refused so no program can read the clipboard, and the text is never logged. Residual: vte buffers the raw OSC unbounded before dispatch. Details: [Clipboard copy](runtime/terminal-first.md#clipboard-copy-osc-52).
@@ -112,20 +126,20 @@ Installed builds (not `cargo run` or development artifacts) check GitHub Release
 |---|---|
 | Same-user token inspection through environment/process memory | Loopback-only, per-launch rotating token, redacted logs, local threat model. |
 | Cross-user bridge DoS | Eight pre-auth connection slots can delay a legitimate plugin attempt. No state disclosure and terminal stays usable; reserving a slot or OS-authenticated transport would close it. |
-| Preview TOCTOU/FIFO replacement | Same-user exclusion; display-only preview; existing FIFO/device rejected. |
+| File view TOCTOU/FIFO replacement | Same-user exclusion; check-then-open and check-then-rename are not atomic; existing FIFO/device rejected; writes only on explicit user action. |
 | Windows private-log reparse-point TOCTOU | Owner-only app directory; check/open is non-atomic; packaging-time hardening. This applies to the active log, `.1`, and `.lock` paths. Lock, replacement-rename, and mode behavior are cross-compiled but not runtime-verified on Windows. |
 | Old-version instance ignores the log lock | Current builds append one record under a bounded persistent lock; an older build without the lock can still interleave and can push the active log above 1 MiB, so mixed-version shutdowns are not protected. |
 | Final-exit log failure visibility | The shutdown write has no UI frame left; refusals/I/O failures go to stderr and cannot be shown in Diagnostics. Automated refusal tests cover the contract, but no in-app final-exit notice is claimed. |
 | Lock timeout during shutdown | A stuck current-version peer causes the append to be refused after at most one second instead of hanging shutdown; the record is not written. |
 | Windows Job Object cleanup | Implemented/cross-compiled, native runtime evidence pending; immediate-child-only is not claimed as full descendant cleanup. |
 | Native macOS/Windows backdrop | Compile-checked only; no runtime effect/contrast claim. |
-| Hardened git read gaps | Scope-read timing, git before 2.45/2.26, repo-local LFS, C-locale detection, non-enumerated config; see [Hardened git reads](#hardened-git-reads). |
+| Hardened git read gaps | Scope-read timing, git before 2.45/2.26, repo-local LFS, C-locale detection, non-enumerated config; see [Hardened git reads](#hardened-git-reads). Branch writes share them and never run hooks. |
 | Same-user hostile session title | Sanitized when it reaches the plugin; a real control+newline title blocked before hello in one probe, exact blocker not isolated. |
 
 The bridge is not defended against a same-user attacker who can inspect process memory or ptrace the process. It does defend against accidental connections, other local users on a multi-user machine, and non-loopback access.
 
 ## Evidence
 
-Targeted tests cover token redaction, auth rejection, cross-workspace/pane rejection, config immutability, path guard, preview no-write/binary/size guards, bracketed-paste fixed point, private permissions, and foreign events. See the [v1 evidence record](records/20261026-v1-evidence.md) and the bridge tests under [`crates/made-bridge/tests`](../crates/made-bridge/tests).
+Targeted tests cover token redaction, auth rejection, cross-workspace/pane rejection, config immutability, path guard, file save/version-check, file operation, binary/size guards, bracketed-paste fixed point, private permissions, and foreign events. See the [v1 evidence record](records/20261026-v1-evidence.md) and the bridge tests under [`crates/made-bridge/tests`](../crates/made-bridge/tests).
 
 Related: [OpenCode bridge](integration/opencode.md), [Architecture](architecture.md), [v1 evidence](records/20261026-v1-evidence.md).

@@ -41,6 +41,11 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 - Windows resets a TCP socket dropped with unread receive data; that reset can replace a flushed close frame and lose code 1009 (size) or 4409 (replaced). Finish closes by enqueueing `Disconnected`, signalling the replacement `done`, then flushing, draining input for a bounded time, and half-closing the write side before drop. `Disconnected` must precede the replacement's `Connected`.
 - Source: [`server.rs`](../../crates/made-bridge/src/server.rs) `finish_close`; tests: [`protocol.rs`](../../crates/made-bridge/tests/protocol.rs) `oversized_message_closes_with_1009` and `newer_connection_replaces_older_with_4409_in_event_order`.
 
+## macOS trash in tests
+
+- The macOS Trash cannot be relocated by `HOME`: `NSFileManager` ignores it, so a test that moves entries to the trash would put them in the developer's real Trash. Tests that exercise a real trash move use a throw-away `hdiutil` APFS image (its per-volume `.Trashes/<uid>` is the trash for items on it, and a read-only attach gives an unusable trash). Sources: [`trash.rs`](../../crates/made-platform/tests/trash.rs), [`file_ops.rs`](../../crates/made-explorer/tests/file_ops.rs), [`explorer_file_ops.rs`](../../crates/made-app/tests/explorer_file_ops.rs).
+- `hdiutil create` is flaky when several images are created in parallel; the helpers retry a few times and skip with a message when it keeps failing.
+
 ## Timing and budgets
 
 - egui creates tooltip areas one pass after hover; loaded runners need retries until the exact text appears. Retry readiness, never relax the assertion.

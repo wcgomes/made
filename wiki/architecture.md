@@ -1,6 +1,6 @@
 # Architecture
 
-Made is a native Rust desktop application built on eframe/egui with one window and independent workspace tabs. Each tab is a live shell plus explorer; OpenCode v2 is an optional enhancement started by the user. This page describes the implemented structure and ownership boundaries. Product requirements stay in [`specs/changes/archive/20261029-opencode-session-follow-v1/spec.md`](../specs/changes/archive/20261029-opencode-session-follow-v1/spec.md); UI requirements stay in [`specs/made-ui-ux.md`](../specs/made-ui-ux.md). The explorer git view delta is archived at [`specs/changes/archive/20261031-explorer-git-view/spec.md`](../specs/changes/archive/20261031-explorer-git-view/spec.md).
+Made is a native Rust desktop application built on eframe/egui with one window and independent workspace tabs. Each tab is a live shell plus explorer; OpenCode v2 is an optional enhancement started by the user. This page describes the implemented structure and ownership boundaries. Product requirements stay in [`specs/changes/archive/20261029-opencode-session-follow-v1/spec.md`](../specs/changes/archive/20261029-opencode-session-follow-v1/spec.md); UI requirements stay in [`specs/made-ui-ux.md`](../specs/made-ui-ux.md). The explorer git view delta is archived at [`specs/changes/archive/20261031-explorer-git-view/spec.md`](../specs/changes/archive/20261031-explorer-git-view/spec.md). Editing, media views, explorer file operations, the diff view and branch writes are specified in the change [`explorer-editing-and-git-actions`](../specs/changes/explorer-editing-and-git-actions/spec.md); rationale is in [ADR 0013](decisions/0013-editable-preview-and-branch-writes.md).
 
 ## Crate map
 
@@ -8,8 +8,8 @@ Made is a native Rust desktop application built on eframe/egui with one window a
 |---|---|---|---|
 | [`made-app`](../crates/made-app/src/lib.rs) | library + binary | Composition root: window, workspace collection, terminals, explorer/preview composition, Open workspace screen, diagnostics, metrics, CLI. | all domain crates |
 | [`made-terminal`](../crates/made-terminal/src/lib.rs) | library | `TerminalCore` boundary, VT screen state, PTY adapter, input encoding, render model. | `made-platform` |
-| [`made-platform`](../crates/made-platform/src/lib.rs) | library | Only OS-specific crate: PTY/ConPTY, shell launch and cwd hooks, process lifecycle, app paths, clipboard, IME, native backdrop, home resolution. | none |
-| [`made-explorer`](../crates/made-explorer/src/lib.rs) | library | Lazy tree, watcher, canonical path guard, read-only preview, highlighting, root generations. | none |
+| [`made-platform`](../crates/made-platform/src/lib.rs) | library | Only OS-specific crate: PTY/ConPTY, shell launch and cwd hooks, process lifecycle and process groups, app paths, clipboard, IME, native backdrop, home resolution, OS trash, replacement-file permissions. | none |
+| [`made-explorer`](../crates/made-explorer/src/lib.rs) | library | Lazy tree, watcher, canonical path guard, editable document with atomic save and version check, explorer file operations, media classification and decoding (feature `media-decode`, off by default), highlighting (syntect with two-face and the Nord theme), root generations. | `made-platform` with default features off (permissions and ownership of a save's temporary file) |
 | [`made-grok-hook`](../crates/made-grok-hook/src/lib.rs) | library + binary `made-grok-status` | Native Grok session-status hook: reads one hook event from stdin within a ~2 s deadline, appends one JSONL line to `made-grok-status.jsonl`, always exits 0 with empty stdout. Replaced the Python `status.py`; see [ADR 0006](decisions/0006-native-grok-hook.md). | `made-hook-common`, `serde_json` |
 | [`made-claude-hook`](../crates/made-claude-hook/src/lib.rs) | library + binary `made-claude-status` | Native Claude Code session-status hook for the session-only `claude-code-made` plugin: reads one hook event from stdin within a ~2 s deadline, appends one metadata-only JSONL record (with the process ancestry) to the tab's private spool, always exits 0 with empty stdout. See [Claude Code](integration/claude-code.md) and [ADR 0008](decisions/0008-claude-code-osc7501-session-plugin.md). | `made-hook-common`, `serde_json`, plus `libc` on Unix for the pid chain |
 | [`made-hook-common`](../crates/made-hook-common/src/lib.rs) | library | Code both native hooks share: stdin chunk reader with the 2 s deadline, timestamp and JSON text helpers, field lookups, the panic-silent `main` wrapper and the Windows process snapshot for parent pids. Decoders, status rules and record formats stay in each hook. See [ADR 0009](decisions/0009-static-integration-modules.md). | none (`serde_json`, plus `windows-sys` on Windows) |
@@ -23,24 +23,24 @@ The OpenCode plugin is TypeScript outside the Cargo workspace at [`plugins/openc
 made-app (binary + library, composition root)
 ├── made-terminal ──> made-platform
 ├── made-bridge
-├── made-explorer
+├── made-explorer ──> made-platform
 └── made-platform (leaf, OS capabilities)
 ```
 
 Rules enforced across the workspace:
 
 1. `made-app` is the only composition root; no crate depends on it.
-2. Domain crates do not form cycles. `made-terminal` may depend on `made-platform`; `made-bridge` and `made-explorer` are independent siblings.
+2. Domain crates do not form cycles. `made-terminal` and `made-explorer` may depend on `made-platform` (the explorer with default features off); `made-bridge` is an independent sibling.
 3. `made-platform` is a leaf and owns OS capabilities, not product behavior.
 4. OS-specific code and APIs live only in `made-platform`; the exceptions are test-only fixture selection, the Windows GUI-subsystem crate attribute in `made-app` `main.rs` (see [CI platform quirks](testing/ci-platform-quirks.md)), and the standalone native status hooks, `made-grok-hook` (parent pid), `made-claude-hook` (pid chain, file lock) and their shared `made-hook-common` (Windows process snapshot), which make small `cfg`-selected `libc`/`windows-sys` calls because they cannot depend on the app crates. [`cross_platform.rs`](../crates/made-platform/tests/cross_platform.rs) enforces this. An OS-specific startup step in `made-app` calls a `made-platform` wrapper that is a no-op elsewhere (`attach_parent_console`, `adopt_login_shell_path`).
 5. Only `made-bridge` binds a network socket.
 6. Only the plugin calls OpenCode APIs. `made-app` consumes normalized snapshots and never parses terminal output or talks to OpenCode.
-7. Only `made-explorer` reads workspace file contents for display. Read-only git metadata and closed-allowlist status are resolved by [`made-app::worktree`](../crates/made-app/src/worktree.rs); bridge config code is the only reader of the user's OpenCode config. Git observation is read-only.
+7. Only `made-explorer` reads workspace file contents for display, and workspace writes (save, create, rename, move, delete) are explicit user actions in the owning tab that go through its path guard; integration clients, terminal output and server messages cannot request one. Git metadata, status, diffs and the branch list are resolved by [`made-app::worktree`](../crates/made-app/src/worktree.rs) over the shared hardened runner; the only git writes are branch switch, create and safe delete (see [Security](security.md#hardened-git-writes)). Bridge config code is the only reader of the user's OpenCode config.
 8. Owned values and events cross crate boundaries; the app event loop owns UI state and no cross-crate mutable singleton exists.
 
 `made-remote` is the SSH server-side companion, `made-askpass` the SSH password helper, and `made-open` (a `made-platform` binary) the `BROWSER` helper that routes pane URL requests to the confirmation card ([URL open requests](runtime/terminal-first.md#url-open-requests)); all ship in the release layout (`made-app`, `plugins/`, `remote/<target>/made-remote`, `made-askpass`, `made-open`, `LICENSE`). On servers, `made-open` is a symlink to `made-remote`. Release packaging and updates are described in [Release and CI](operations/release-ci.md) and [ADR 0007](decisions/0007-github-releases-velopack-unsigned.md).
 
-Heavy UI/GPU dependencies are confined to `made-app`: eframe 0.37 brings egui, winit, and wgpu. Domain crates stay UI-free. `made-terminal` uses alacritty_terminal 0.26 behind `TerminalCore`; `made-explorer` uses notify and syntect; `made-bridge` uses tungstenite, serde, sha2, getrandom, and thiserror.
+Heavy UI/GPU dependencies are confined to `made-app`: eframe 0.37 brings egui, winit, and wgpu. Domain crates stay UI-free. `made-terminal` uses alacritty_terminal 0.26 behind `TerminalCore`; `made-explorer` uses notify, syntect and two-face; `made-bridge` uses tungstenite, serde, sha2, getrandom, and thiserror.
 
 ## Supported targets
 
@@ -51,7 +51,7 @@ Made uses one source tree and one UI workflow for **macOS arm64/x64**, **Linux x
 [`AppModel`](../crates/made-app/src/app.rs) owns an ordered collection of workspaces keyed by stable `WorkspaceId` and one active id. A [`Workbench`](../crates/made-app/src/workbench.rs) is the complete per-tab runtime. It owns:
 
 - one terminal pane, PTY/process session, and launch-local shell bootstrap;
-- one explorer root/generation/tree/watcher/preview and its width/visibility;
+- one explorer root/generation/tree/watcher/file view (document or media, plus a document kept open across an automatic root change) and its width/visibility;
 - one loopback bridge, token, pane id, and optional OpenCode connection/state;
 - session-follow precedence, session map/focus state, worktree metadata, diagnostics, and metrics;
 - left-surface state (`Terminal` or `Preview`) and focus transfer.
@@ -67,7 +67,12 @@ Module boundaries in `made-app`:
 | [`theme.rs`](../crates/made-app/src/theme.rs) | Tokens, style installation, glass painting, clear color and transparency switch. |
 | [`workbench.rs`](../crates/made-app/src/workbench.rs) | One workspace runtime: shell/PTY, root follow, bridge, optional OpenCode, diagnostics, metrics. |
 | [`terminal_view.rs`](../crates/made-app/src/terminal_view.rs), [`render.rs`](../crates/made-app/src/render.rs) | Terminal input/visibility, selection/copy/IME, damage-driven grid rendering. |
-| [`explorer_view.rs`](../crates/made-app/src/explorer_view.rs) | Full-height tree and source-control view, full-left preview, per-workspace width/visibility. |
+| [`explorer_view.rs`](../crates/made-app/src/explorer_view.rs) | Full-height tree and source-control view, full-left file view, per-workspace width/visibility. |
+| [`editor_view.rs`](../crates/made-app/src/editor_view.rs), [`unsaved.rs`](../crates/made-app/src/unsaved.rs) | The editable document surface (own clipboard-key translation, line gutter) and the unsaved-edit rulebook shared by local and remote file views. |
+| [`media_view.rs`](../crates/made-app/src/media_view.rs) | Image, SVG and font views. |
+| [`explorer_file_ops.rs`](../crates/made-app/src/explorer_file_ops.rs) | Create/rename/move/delete flow: confirmation choice (trash, git-recoverable or permanent), off-thread execution, stale-result gating. |
+| [`diff_view.rs`](../crates/made-app/src/diff_view.rs), [`branch_switcher.rs`](../crates/made-app/src/branch_switcher.rs) | Git change diff (unified/side-by-side) and the branch list popup; the workbench runs their reads and writes off the UI thread through `worktree::BranchOps`. |
+| [`remote_file_view.rs`](../crates/made-app/src/remote_file_view.rs) | The same file view for SSH tabs; saves and operations leave as requests the companion executes. |
 | [`integrations/`](../crates/made-app/src/integrations/mod.rs) | The `Integration` trait, descriptors, ranks, the static `PRODUCT` list and one module per integration (`opencode`, `grok`, `claude_code`) plus `shared` helpers. The core iterates the list at every seam. See [Adding an integration](integration/adding-an-integration.md). |
 | [`session_follow.rs`](../crates/made-app/src/session_follow.rs) | Root precedence by declared integration rank, follow policy application, generations, unavailable roots. |
 | [`session_map.rs`](../crates/made-app/src/session_map.rs), [`session_focus.rs`](../crates/made-app/src/session_focus.rs) | Optional session data and focus correlation/timeout. |
@@ -113,11 +118,11 @@ A snapshot or event from another workspace, an unauthenticated client, a foreign
 
 ### Preview and layout
 
-Explorer selection -> canonical path guard -> preview loader/refresh -> full-left read-only surface. The PTY keeps running with bounded hidden output while preview is visible. Root changes clear preview and stale reads. Explorer hide/restore/resize is per workspace and never touches the shell process.
+Explorer selection -> canonical path guard -> loader/refresh -> full-left file view (editable document, read-only document, or media view; a git change opens the diff on the same surface). The PTY keeps running with bounded hidden output while the file view is visible. A root change clears a clean file view and stale reads; a document with unsaved edits is kept under the guard of the root that owned it. Explorer hide/restore/resize is per workspace and never touches the shell process.
 
 ### Git observation
 
-[`made-app::worktree`](../crates/made-app/src/worktree.rs) also reads closed-allowlist git status (`GitCommand::Status`) off the UI thread. The explorer paints that snapshot and does not invoke git. There is no git write. Porcelain v1 paths are always relative to the repository root, even with pathspec `.`. `read_status` canonicalizes the explorer root and toplevel before `resolve_status_path` strips the prefix. On macOS, `/var` versus `/private/var` drops every entry otherwise.
+[`made-app::worktree`](../crates/made-app/src/worktree.rs) also reads closed-allowlist git status (`GitCommand::Status`) off the UI thread. The explorer paints that snapshot and does not invoke git. Diff and branch-list reads use the same runner; the branch switcher starts the only writes. Porcelain v1 paths are always relative to the repository root, even with pathspec `.`. `read_status` canonicalizes the explorer root and toplevel before `resolve_status_path` strips the prefix. On macOS, `/var` versus `/private/var` drops every entry otherwise.
 
 ## Threading and bounded work
 
@@ -136,12 +141,15 @@ Explorer selection -> canonical path guard -> preview loader/refresh -> full-lef
 | Integration list, descriptors, ranks, follow and env policy | `made-app::integrations` | menu, launch, follow, tabs, diagnostics |
 | Integration status and reasons | `made-app::integration_status` | views, diagnostics |
 | Workspace root, effective root/source, rank-based precedence | `made-app::session_follow` | views, explorer root |
-| Root generation and stale-event rejection | `made-explorer::root_switch` | tree, watcher, preview |
-| Canonical path guard | `made-explorer::paths` | tree, preview, watcher |
+| Root generation and stale-event rejection | `made-explorer::root_switch` | tree, watcher, file view |
+| Canonical path guard | `made-explorer::paths` | tree, file view, watcher, file operations |
+| Document, version check and atomic save | `made-explorer::document`, `save` | `made-app::editor_view`, `remote_file_view`, the companion |
+| Unsaved-edit rules | `made-app::unsaved` | local and remote file views |
+| Create/rename/move/delete, permanent delete, OS trash | `made-explorer::file_ops`, `permanent_delete`; `made-platform::trash` | `made-app::explorer_file_ops`, the companion |
 | Terminal screen/render model | `made-terminal::emulation` | `made-app::render`, terminal view |
 | Platform capabilities, launch plans, app paths, backdrop status | `made-platform` | `made-terminal`, `made-app` |
 | OpenCode config composition and no-write guard | `made-bridge::config`, `config_guard` | app launch path |
-| Read-only git status and porcelain path prefix | `made-app::worktree` | explorer source-control view |
+| Git status, diff, branch list and branch writes; porcelain path prefix | `made-app::worktree` over `made-remote::git` | source-control view, diff view, branch switcher |
 
 `made-explorer` receives an already-validated canonical path plus a generation token, not an app-owned `WorkspaceRoot`. `made-app` keeps the richer root/source/display model.
 
