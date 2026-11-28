@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<?xml-stylesheet type="text/css" href="http://127.0.0.1:9/style.css"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="64" height="48">
+<style>@import url("http://127.0.0.1:9/import.css"); rect { fill: #22aa22; }</style>
+<script>alert(1)</script>
+<image href="http://127.0.0.1:9/remote.png" width="8" height="8"/>
+<image xlink:href="secret.png" width="8" height="8"/>
+<image href="../secret.png" width="8" height="8"/>
+<rect width="64" height="48"/>
+</svg>

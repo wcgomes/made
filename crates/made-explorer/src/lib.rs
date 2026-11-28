@@ -39,6 +39,7 @@
 pub mod document;
 pub mod file_ops;
 pub mod highlight;
+pub mod media;
 pub mod paths;
 pub mod preview;
 pub mod preview_refresh;

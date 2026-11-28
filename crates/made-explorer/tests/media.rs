@@ -1,0 +1,576 @@
+//! Image, SVG and font classification, the guarded 16 MiB read, and (behind the
+//! `media-decode` feature) bounded off-thread decoding into UI-neutral data.
+//!
+//! Run the decoder tests with `cargo test -p made-explorer --features media-decode`;
+//! `made-app` enables the feature, so a workspace test run covers them too.
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+use made_explorer::media::{
+    classify, sanitize_font_name, FontFormat, ImageFormat, MediaKind, MediaLoad, MediaLoader,
+    MAX_FONT_NAME_CHARS, MAX_IMAGE_PIXEL_BYTES, MAX_IMAGE_SIDE, MEDIA_SIZE_LIMIT,
+};
+use made_explorer::root_switch::RootGeneration;
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("media")
+}
+
+fn loader() -> MediaLoader {
+    MediaLoader::new(fixtures()).expect("fixture root")
+}
+
+#[test]
+fn limits_match_the_spec() {
+    assert_eq!(MEDIA_SIZE_LIMIT, 16 * 1024 * 1024);
+    assert_eq!(MAX_IMAGE_SIDE, 16384);
+    assert_eq!(MAX_IMAGE_PIXEL_BYTES, 128 * 1024 * 1024);
+}
+
+// --- classification ---------------------------------------------------------
+
+#[test]
+fn classifies_every_image_extension_case_insensitively() {
+    let cases = [
+        ("a.png", ImageFormat::Png),
+        ("a.jpg", ImageFormat::Jpeg),
+        ("a.jpeg", ImageFormat::Jpeg),
+        ("a.gif", ImageFormat::Gif),
+        ("a.ico", ImageFormat::Ico),
+        ("a.webp", ImageFormat::Webp),
+        ("a.bmp", ImageFormat::Bmp),
+        ("A.PNG", ImageFormat::Png),
+        ("photo.JpEg", ImageFormat::Jpeg),
+        ("archive.tar.WEBP", ImageFormat::Webp),
+    ];
+    for (name, format) in cases {
+        assert_eq!(
+            classify(Path::new(name)),
+            Some(MediaKind::Image(format)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn classifies_svg_and_font_extensions_case_insensitively() {
+    assert_eq!(classify(Path::new("logo.svg")), Some(MediaKind::Svg));
+    assert_eq!(classify(Path::new("LOGO.SVG")), Some(MediaKind::Svg));
+    let fonts = [
+        ("a.ttf", FontFormat::Ttf),
+        ("a.otf", FontFormat::Otf),
+        ("a.woff", FontFormat::Woff),
+        ("a.woff2", FontFormat::Woff2),
+        ("A.WOFF2", FontFormat::Woff2),
+        ("a.TtF", FontFormat::Ttf),
+    ];
+    for (name, format) in fonts {
+        assert_eq!(
+            classify(Path::new(name)),
+            Some(MediaKind::Font(format)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn leaves_other_files_to_the_text_preview() {
+    for name in [
+        "notes.txt",
+        "Makefile",
+        "image",
+        "a.png.txt",
+        "a.svgz",
+        "a.ttc",
+        "a.eot",
+        "a.tiff",
+        "a.avif",
+        ".png",
+        "png",
+    ] {
+        assert_eq!(classify(Path::new(name)), None, "{name}");
+    }
+}
+
+#[test]
+fn kinds_have_display_labels_for_the_meta_line() {
+    assert_eq!(MediaKind::Image(ImageFormat::Png).label(), "PNG");
+    assert_eq!(MediaKind::Image(ImageFormat::Jpeg).label(), "JPEG");
+    assert_eq!(MediaKind::Image(ImageFormat::Webp).label(), "WebP");
+    assert_eq!(MediaKind::Svg.label(), "SVG");
+    assert_eq!(MediaKind::Font(FontFormat::Woff2).label(), "WOFF2");
+}
+
+// --- guarded bounded reads --------------------------------------------------
+
+#[test]
+fn loads_bytes_with_kind_and_size() {
+    let MediaLoad::Loaded(file) = loader().load(fixtures().join("sample.png")) else {
+        panic!("sample.png must load");
+    };
+    assert_eq!(file.kind, MediaKind::Image(ImageFormat::Png));
+    assert_eq!(file.size, file.bytes.len() as u64);
+    assert!(file.bytes.starts_with(b"\x89PNG"));
+}
+
+#[test]
+fn reads_files_with_an_uppercase_extension() {
+    let loaded = loader().load(fixtures().join("UPPER.PNG"));
+    assert!(matches!(loaded, MediaLoad::Loaded(_)), "{loaded:?}");
+}
+
+#[test]
+fn refuses_a_file_over_the_cap_without_returning_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.png");
+    // 20 MiB generated at test time, as sparse zeros.
+    File::create(&path)
+        .unwrap()
+        .set_len(20 * 1024 * 1024)
+        .unwrap();
+    let loader = MediaLoader::new(dir.path()).unwrap();
+    match loader.load(&path) {
+        MediaLoad::TooLarge {
+            size,
+            limit,
+            message,
+            ..
+        } => {
+            assert_eq!(size, 20 * 1024 * 1024);
+            assert_eq!(limit, MEDIA_SIZE_LIMIT);
+            assert!(message.contains("20971520"), "{message}");
+        }
+        other => panic!("expected TooLarge, got {other:?}"),
+    }
+}
+
+#[test]
+fn accepts_a_file_of_exactly_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("edge.ttf");
+    File::create(&path)
+        .unwrap()
+        .set_len(MEDIA_SIZE_LIMIT)
+        .unwrap();
+    let loader = MediaLoader::new(dir.path()).unwrap();
+    match loader.load(&path) {
+        MediaLoad::Loaded(file) => assert_eq!(file.bytes.len() as u64, MEDIA_SIZE_LIMIT),
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+}
+
+#[test]
+fn refuses_one_byte_over_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("edge.bmp");
+    File::create(&path)
+        .unwrap()
+        .set_len(MEDIA_SIZE_LIMIT + 1)
+        .unwrap();
+    let loader = MediaLoader::new(dir.path()).unwrap();
+    assert!(matches!(loader.load(&path), MediaLoad::TooLarge { .. }));
+}
+
+#[test]
+fn reports_missing_unreadable_forbidden_and_non_media_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("note.txt"), "hello").unwrap();
+    fs::create_dir(root.join("folder.png")).unwrap();
+    fs::write(dir.path().join("outside.png"), b"x").unwrap();
+    let loader = MediaLoader::new(&root).unwrap();
+
+    assert!(matches!(
+        loader.load(root.join("gone.png")),
+        MediaLoad::Missing { .. }
+    ));
+    assert!(matches!(
+        loader.load(root.join("folder.png")),
+        MediaLoad::Unreadable { .. }
+    ));
+    assert!(matches!(
+        loader.load(dir.path().join("outside.png")),
+        MediaLoad::Forbidden { .. }
+    ));
+    assert!(matches!(
+        loader.load(root.join("note.txt")),
+        MediaLoad::NotMedia { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_symlink_that_escapes_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(dir.path().join("secret.png"), b"x").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("secret.png"), root.join("link.png")).unwrap();
+    let loader = MediaLoader::new(&root).unwrap();
+    assert!(matches!(
+        loader.load(root.join("link.png")),
+        MediaLoad::Forbidden { .. }
+    ));
+}
+
+#[test]
+fn rejects_a_stale_generation_before_touching_the_filesystem() {
+    let dir = tempfile::tempdir().unwrap();
+    let loader = MediaLoader::with_generation(dir.path(), RootGeneration::INITIAL.next()).unwrap();
+    assert!(loader
+        .load_for(dir.path().join("a.png"), RootGeneration::INITIAL)
+        .is_err());
+}
+
+// --- font name sanitizing ---------------------------------------------------
+
+#[test]
+fn sanitizing_removes_control_and_bidi_characters() {
+    let dirty = "Evil\u{202e}Font\u{7}\u{1b}[31m\u{2066}Name\u{200f}\u{0}";
+    let clean = sanitize_font_name(dirty).expect("name survives");
+    assert_eq!(clean, "EvilFont[31mName");
+    assert!(!clean.chars().any(char::is_control));
+}
+
+#[test]
+fn sanitizing_bounds_the_length() {
+    let long = "A".repeat(10_000);
+    let clean = sanitize_font_name(&long).unwrap();
+    assert!(clean.chars().count() <= MAX_FONT_NAME_CHARS);
+}
+
+#[test]
+fn sanitizing_an_empty_result_is_none_so_the_file_name_is_used() {
+    assert_eq!(sanitize_font_name("\u{202e}\u{7}  "), None);
+    assert_eq!(sanitize_font_name(""), None);
+}
+
+// --- decoding (feature `media-decode`) --------------------------------------
+
+#[cfg(feature = "media-decode")]
+mod decode {
+    use std::time::{Duration, Instant};
+
+    use made_explorer::media::decode::{
+        decode, load_and_decode, Decoded, FailureKind, MediaOutcome, MediaTask,
+    };
+    use made_explorer::media::{ImageFormat, MediaKind, MediaLoad};
+
+    use super::*;
+
+    fn outcome(name: &str) -> MediaOutcome {
+        load_and_decode(&loader(), fixtures().join(name))
+    }
+
+    fn image(name: &str) -> (u32, u32, ImageFormat, u64) {
+        match outcome(name) {
+            MediaOutcome::Ready(item) => match item.content {
+                Decoded::Image(image) => {
+                    assert_eq!(
+                        image.rgba.len() as u64,
+                        u64::from(image.width) * u64::from(image.height) * 4
+                    );
+                    (image.width, image.height, image.format, item.size)
+                }
+                other => panic!("{name}: not an image: {other:?}"),
+            },
+            MediaOutcome::Failed(failure) => panic!("{name}: {failure:?}"),
+        }
+    }
+
+    fn failure(name: &str) -> made_explorer::media::decode::MediaFailure {
+        match outcome(name) {
+            MediaOutcome::Failed(failure) => failure,
+            MediaOutcome::Ready(item) => panic!("{name} must fail, got {:?}", item.kind),
+        }
+    }
+
+    fn font(name: &str) -> made_explorer::media::decode::DecodedFont {
+        match outcome(name) {
+            MediaOutcome::Ready(item) => match item.content {
+                Decoded::Font(font) => font,
+                other => panic!("{name}: not a font: {other:?}"),
+            },
+            MediaOutcome::Failed(failure) => panic!("{name}: {failure:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_each_image_format_with_its_dimensions() {
+        for (name, format, size) in [
+            ("sample.png", ImageFormat::Png, (32, 24)),
+            ("UPPER.PNG", ImageFormat::Png, (32, 24)),
+            ("sample.jpg", ImageFormat::Jpeg, (32, 24)),
+            ("sample.jpeg", ImageFormat::Jpeg, (32, 24)),
+            ("sample.gif", ImageFormat::Gif, (32, 24)),
+            ("sample.ico", ImageFormat::Ico, (32, 32)),
+            ("sample.webp", ImageFormat::Webp, (32, 24)),
+            ("sample.bmp", ImageFormat::Bmp, (32, 24)),
+        ] {
+            let (w, h, got, _) = image(name);
+            assert_eq!((w, h, got), (size.0, size.1, format), "{name}");
+        }
+    }
+
+    #[test]
+    fn decodes_a_6000_by_4000_photo_within_the_pixel_bound() {
+        let (w, h, format, _) = image("large.png");
+        assert_eq!((w, h, format), (6000, 4000, ImageFormat::Png));
+        assert!(u64::from(w) * u64::from(h) * 4 <= MAX_IMAGE_PIXEL_BYTES);
+    }
+
+    #[test]
+    fn animated_gif_and_webp_show_their_first_frame() {
+        let (w, h, format, _) = image("animated.gif");
+        assert_eq!((w, h, format), (16, 16, ImageFormat::Gif));
+        let (w, h, format, _) = image("animated.webp");
+        assert_eq!((w, h, format), (16, 16, ImageFormat::Webp));
+    }
+
+    #[test]
+    fn animated_gif_first_frame_is_the_first_frames_pixels() {
+        let MediaOutcome::Ready(item) = outcome("animated.gif") else {
+            panic!("animated.gif must decode");
+        };
+        let Decoded::Image(image) = item.content else {
+            panic!("image expected");
+        };
+        // Frame 0 is (0, 40, 200) with a white 4x4 corner; frame 2 is (200, 40, 20).
+        assert_eq!(&image.rgba[0..4], &[255, 255, 255, 255]);
+        let below_corner = (8 * 16 + 8) * 4;
+        assert!(image.rgba[below_corner + 2] > 150, "first frame is blue");
+    }
+
+    #[test]
+    fn an_ico_with_several_images_shows_the_largest() {
+        let (w, h, format, _) = image("multi.ico");
+        assert_eq!((w, h, format), (256, 256, ImageFormat::Ico));
+    }
+
+    #[test]
+    fn a_truncated_png_is_a_safe_failure_with_the_size() {
+        let failure = failure("truncated.png");
+        assert_eq!(failure.kind, FailureKind::Corrupt);
+        let size = fs::metadata(fixtures().join("truncated.png"))
+            .unwrap()
+            .len();
+        assert_eq!(failure.size, Some(size));
+        assert!(failure.message.contains(&size.to_string()), "{failure:?}");
+    }
+
+    #[test]
+    fn a_text_file_named_jpg_is_a_safe_failure_without_raw_bytes() {
+        let failure = failure("text.jpg");
+        assert!(
+            matches!(failure.kind, FailureKind::Mismatch | FailureKind::Corrupt),
+            "{failure:?}"
+        );
+        assert!(!failure.message.contains("plain text"), "{failure:?}");
+        assert!(failure.message.contains("31"), "size is shown: {failure:?}");
+    }
+
+    #[test]
+    fn a_png_header_declaring_100000_by_100000_is_refused_before_allocating() {
+        let started = Instant::now();
+        let failure = failure("huge-header.png");
+        assert_eq!(failure.kind, FailureKind::TooManyPixels);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(failure.message.contains("100000"), "{failure:?}");
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0_u32;
+        for byte in data {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn chunk(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        let mut crc_input = kind.to_vec();
+        crc_input.extend_from_slice(body);
+        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        out
+    }
+
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut ihdr = width.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend(chunk(b"IHDR", &ihdr));
+        out.extend(chunk(
+            b"IDAT",
+            &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        ));
+        out.extend(chunk(b"IEND", &[]));
+        out
+    }
+
+    fn decode_bytes(name: &str, bytes: Vec<u8>) -> MediaOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        load_and_decode(&MediaLoader::new(dir.path()).unwrap(), &path)
+    }
+
+    #[test]
+    fn a_side_over_16384_pixels_is_refused() {
+        let MediaOutcome::Failed(failure) = decode_bytes("wide.png", png_header(16385, 1)) else {
+            panic!("16385 px side must fail");
+        };
+        assert_eq!(failure.kind, FailureKind::TooManyPixels);
+    }
+
+    #[test]
+    fn more_than_128_mib_of_decoded_pixels_is_refused() {
+        // 16384 x 2049 x 4 bytes is just over 128 MiB.
+        let MediaOutcome::Failed(failure) = decode_bytes("tall.png", png_header(16384, 2049))
+        else {
+            panic!("over-budget pixels must fail");
+        };
+        assert_eq!(failure.kind, FailureKind::TooManyPixels);
+    }
+
+    #[test]
+    fn a_picture_that_is_not_what_its_extension_claims_is_a_mismatch() {
+        let png = fs::read(fixtures().join("sample.png")).unwrap();
+        let MediaOutcome::Failed(failure) = decode_bytes("actually-png.jpg", png) else {
+            panic!("png bytes named .jpg must fail");
+        };
+        assert_eq!(failure.kind, FailureKind::Mismatch);
+    }
+
+    #[test]
+    fn oversized_input_never_reaches_the_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.png");
+        File::create(&path)
+            .unwrap()
+            .set_len(20 * 1024 * 1024)
+            .unwrap();
+        let outcome = load_and_decode(&MediaLoader::new(dir.path()).unwrap(), &path);
+        let MediaOutcome::Failed(failure) = outcome else {
+            panic!("20 MiB must fail");
+        };
+        assert_eq!(failure.kind, FailureKind::TooLarge);
+        assert_eq!(failure.size, Some(20 * 1024 * 1024));
+    }
+
+    #[test]
+    fn decodes_ttf_otf_woff_and_woff2_with_their_names() {
+        for name in ["sample.ttf", "sample.otf", "sample.woff", "sample.woff2"] {
+            let font = font(name);
+            assert_eq!(font.family.as_deref(), Some("Made Sample"), "{name}");
+            assert_eq!(font.style.as_deref(), Some("Regular"), "{name}");
+            assert!(font.sfnt.len() > 100, "{name} keeps usable sfnt bytes");
+            assert!(
+                font.sfnt.starts_with(&[0, 1, 0, 0]) || font.sfnt.starts_with(b"OTTO"),
+                "{name} is a plain sfnt, not a web font container"
+            );
+        }
+    }
+
+    #[test]
+    fn a_corrupt_font_is_a_safe_failure_with_the_size() {
+        let failure = failure("corrupt.ttf");
+        assert_eq!(failure.kind, FailureKind::Corrupt);
+        let size = fs::metadata(fixtures().join("corrupt.ttf")).unwrap().len();
+        assert!(failure.message.contains(&size.to_string()), "{failure:?}");
+    }
+
+    #[test]
+    fn a_font_name_with_control_and_bidi_characters_is_sanitized() {
+        let font = font("bidi-name.ttf");
+        let family = font.family.expect("family survives sanitizing");
+        let style = font.style.expect("style survives sanitizing");
+        for name in [&family, &style] {
+            assert!(name.chars().count() <= MAX_FONT_NAME_CHARS);
+            assert!(!name.chars().any(char::is_control), "{name:?}");
+            assert!(
+                !name
+                    .chars()
+                    .any(|c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+                "{name:?}"
+            );
+        }
+        assert_eq!(family, "EvilFont[31mName");
+        assert_eq!(style, "Regular");
+    }
+
+    #[test]
+    fn an_image_given_a_font_extension_is_a_safe_failure() {
+        let png = fs::read(fixtures().join("sample.png")).unwrap();
+        let MediaOutcome::Failed(failure) = decode_bytes("fake.woff2", png) else {
+            panic!("png bytes named .woff2 must fail");
+        };
+        assert_eq!(failure.kind, FailureKind::Corrupt);
+    }
+
+    #[test]
+    fn svg_keeps_its_source_and_is_editable_within_the_text_limit() {
+        let MediaOutcome::Ready(item) = outcome("sample.svg") else {
+            panic!("svg must load");
+        };
+        assert_eq!(item.kind, MediaKind::Svg);
+        let Decoded::Svg(svg) = item.content else {
+            panic!("svg content expected");
+        };
+        assert!(svg.source.contains("<rect"));
+        assert!(svg.editable);
+    }
+
+    #[test]
+    fn a_large_svg_renders_but_is_not_editable() {
+        let mut source = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\"><!--");
+        source.push_str(&"x".repeat(3 * 1024 * 1024));
+        source.push_str("--></svg>");
+        let MediaOutcome::Ready(item) = decode_bytes("big.svg", source.into_bytes()) else {
+            panic!("a 3 MiB svg is within the media cap");
+        };
+        let Decoded::Svg(svg) = item.content else {
+            panic!("svg content expected");
+        };
+        assert!(!svg.editable);
+    }
+
+    #[test]
+    fn an_svg_that_is_not_utf8_is_a_safe_failure() {
+        let MediaOutcome::Failed(failure) = decode_bytes("bad.svg", vec![0xff, 0xfe, 0x00, 0x80])
+        else {
+            panic!("non-UTF-8 svg must fail");
+        };
+        assert_eq!(failure.kind, FailureKind::Corrupt);
+    }
+
+    #[test]
+    fn decode_works_on_already_loaded_bytes() {
+        let MediaLoad::Loaded(file) = loader().load(fixtures().join("sample.bmp")) else {
+            panic!("bmp loads");
+        };
+        assert!(matches!(decode(file), MediaOutcome::Ready(_)));
+    }
+
+    #[test]
+    fn the_background_task_delivers_one_outcome_off_the_calling_thread() {
+        let mut task = MediaTask::spawn(loader(), fixtures().join("large.png"));
+        let outcome = task.wait(Duration::from_secs(10));
+        assert!(matches!(outcome, Some(MediaOutcome::Ready(_))));
+        assert!(task.poll().is_none(), "the outcome is delivered once");
+    }
+}
