@@ -206,8 +206,18 @@ Note (E2): `GitRunner::read_metadata` falls back to the existing `BranchCurrent`
 
 ## G. Integration verification
 
-- [ ] G1 Run the workspace test suite, clippy with warnings denied, and formatting checks with every phase merged, and fix newly introduced warnings without suppression (path: Cargo.toml)
+- [x] G1 Run the workspace test suite, clippy with warnings denied, and formatting checks with every phase merged, and fix newly introduced warnings without suppression (path: Cargo.toml)
+  - Workspace run: fmt and clippy clean; only pre-existing environmental failures remain (made-platform `shell_integration`: `private_cwd_sink_reports_without_any_terminal_output_and_keeps_profiles` and `real_installed_shells_preserve_startup_files_and_emit_local_reports`; made-terminal `pty`: `real_bash_reports_initial_and_cd_preserving_rc_hooks_and_relaunch_cleanup`), all failing on base 5968a03.
 - [ ] G2 Record a manual native GUI validation pass at 1280×800 and 720×480 for editing, prompts, media, file operations with drag and drop, diff toggle and the branch list, separating native from headless evidence (path: tests/e2e/ux_validation.md)
 
 ## Checkpoint G
 - [ ] verify every scenario of `specs/changes/explorer-editing-and-git-actions/spec.md` maps to a passing test or a recorded, labeled evidence item, and that `Minimal Workspace Layout` and every unmodified realized requirement still pass
+
+## Supporting files
+
+Files added without a task of their own:
+
+- `crates/made-app/src/remote_file_view.rs`
+- `crates/made-app/tests/remote_file_ops.rs`, `crates/made-app/tests/recoverable_delete.rs`
+- `crates/made-platform/src/file_replace.rs`, `crates/made-platform/src/open_regular.rs` and their tests
+- Test harness modules: `app_harness`, `git_pane`, `git_repo`, `painted` and `file_view_harness` under `crates/made-app/tests/`

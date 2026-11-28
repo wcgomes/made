@@ -623,3 +623,59 @@ fn host_label_says_detection_pending_only_while_detection_can_arrive() {
         assert!(label.contains("detection pending"), "{state:?}: {label}");
     }
 }
+
+/// Scenario `Actions absent from other surfaces`, Open workspace half: the
+/// folder tree only navigates. Everything its model offers leaves the
+/// folders untouched, and neither model source reaches the explorer's
+/// file-operation module, so no create, rename, delete or move exists there.
+#[test]
+fn folder_tree_offers_no_create_rename_delete_or_move() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = work_tree(&temp);
+    let snapshot = |root: &Path| {
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(folder) = pending.pop() {
+            for entry in fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path.clone());
+                }
+                found.push(path);
+            }
+        }
+        found.sort();
+        found
+    };
+    let before = snapshot(&work);
+
+    let mut model = screen(&work);
+    let picker = model.local_picker_mut().unwrap();
+    picker.select_next();
+    let _ = picker.expand_selected();
+    let _ = picker.collapse_selected();
+    let _ = picker.toggle_selected();
+    let _ = picker.go_up();
+    let _ = picker.navigate_to(work.to_str().unwrap());
+    let _ = picker.refresh();
+    assert_eq!(snapshot(&work), before);
+
+    let source = |name: &str| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name);
+        fs::read_to_string(path).unwrap()
+    };
+    for name in ["open_workspace.rs", "workspace_picker.rs"] {
+        let text = source(name);
+        for forbidden in [
+            "explorer_file_ops",
+            "ExplorerFileOps",
+            "fs::rename",
+            "fs::remove_",
+            "fs::create_dir",
+            "fs::write",
+            "move_to_trash",
+        ] {
+            assert!(!text.contains(forbidden), "{name} names {forbidden}");
+        }
+    }
+}
