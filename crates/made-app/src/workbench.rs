@@ -330,7 +330,7 @@ struct RemoteTab {
     consent_granted: bool,
     consent_persist: bool,
     /// The private companion was staged/verified successfully in this launch.
-    /// Only then can the consented Grok plugin installer find its helper.
+    /// Only then can the automatic Grok plugin installer find its helper.
     companion_provisioned: bool,
     session_open: crate::remote_session::SessionOpen,
     /// Epoch stamped on the next client. The workspace epoch stays put until Attached.
@@ -2832,8 +2832,16 @@ impl Workbench {
             .map(|remote| remote.detail.as_str())
     }
 
+    /// The owning tab's own resolved remote target triple, once its launch
+    /// probe reported one.
+    pub(crate) fn remote_target(&self) -> Option<&str> {
+        self.remote
+            .as_ref()
+            .and_then(|remote| remote.remote_target.as_deref())
+    }
+
     /// Whether this tab's private companion was staged or verified in this
-    /// launch. The consented Grok installer needs that helper on the server.
+    /// launch. The automatic Grok installer needs that helper on the server.
     pub(crate) fn remote_companion_provisioned(&self) -> bool {
         self.remote
             .as_ref()
@@ -11118,7 +11126,7 @@ mod tests {
 
             bench
                 .workbench
-                .set_remote_grok_row(GrokDiagnosticsRow::REMOTE_HOOKS_NOT_APPROVED);
+                .set_remote_grok_row(GrokDiagnosticsRow::REMOTE_INSTALL_PENDING);
             assert_eq!(bench.workbench.grok_row(), GrokDiagnosticsRow::READY);
             assert_eq!(
                 bench
@@ -11149,13 +11157,13 @@ mod tests {
             };
 
             // A user-self-installed equal/newer plugin is ready from the first
-            // snapshot, without consent, an install attempt, sessions or dots.
+            // snapshot, without an install attempt, sessions or dots.
             let mut ready = grok_snapshot(1, true, vec![]);
             ready.hooks_ready = true;
             push(&mut bench, ready);
             bench
                 .workbench
-                .set_remote_grok_row(GrokDiagnosticsRow::REMOTE_HOOKS_NOT_APPROVED);
+                .set_remote_grok_row(GrokDiagnosticsRow::REMOTE_INSTALL_PENDING);
             assert_eq!(
                 bench
                     .workbench
@@ -11165,13 +11173,10 @@ mod tests {
                     .sentence,
                 GrokDiagnosticsRow::READY.sentence
             );
-            bench
-                .workbench
-                .set_remote_grok_row(GrokDiagnosticsRow::REMOTE_INSTALL_PENDING);
             assert_eq!(
                 bench.workbench.grok_row(),
                 GrokDiagnosticsRow::READY,
-                "a consented install is unnecessary when hooks are already armed"
+                "an install is unnecessary when hooks are already armed"
             );
             bench
                 .workbench
@@ -11181,11 +11186,10 @@ mod tests {
                 GrokDiagnosticsRow::REMOTE_TRANSPORT_DOWN
             );
 
-            // An explicit inventory-only tier keeps refusal and install
-            // failures honest instead of inferring readiness from `running`.
+            // An explicit inventory-only tier keeps a pending or failed
+            // install honest instead of inferring readiness from `running`.
             push(&mut bench, grok_snapshot(2, true, vec![]));
             for row in [
-                GrokDiagnosticsRow::REMOTE_HOOKS_NOT_APPROVED,
                 GrokDiagnosticsRow::REMOTE_INSTALL_PENDING,
                 GrokDiagnosticsRow::REMOTE_INSTALL_FAILED,
             ] {
@@ -11203,7 +11207,7 @@ mod tests {
             push(&mut bench, idle);
             bench
                 .workbench
-                .set_remote_grok_row(GrokDiagnosticsRow::REMOTE_HOOKS_NOT_APPROVED);
+                .set_remote_grok_row(GrokDiagnosticsRow::REMOTE_INSTALL_PENDING);
             assert_eq!(bench.workbench.grok_row(), GrokDiagnosticsRow::READY);
         }
 

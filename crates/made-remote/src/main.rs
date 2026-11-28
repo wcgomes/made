@@ -152,8 +152,8 @@ fn run() -> io::Result<()> {
             made_platform::shell_integration::emit_cwd_report(&socket, &bytes)
         }
         Some("--stage") => stage(),
-        // Explicit only: the per-server/version consent flow invokes this
-        // mode; watchers and launches never do.
+        // Explicit only: the desktop's automatic install invokes this mode
+        // after staging; watchers and launches never do.
         Some("--install-grok-plugin") => install_mode(),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -652,9 +652,10 @@ fn child(state: &Path) -> io::Result<()> {
     convert(made_platform::exec_remote_child(&request))
 }
 
-/// The explicit `--install-grok-plugin` mode. The per-server/version consent
-/// flow invokes it; nothing else does. stdout carries exactly one bounded
-/// honest JSON report line; the process exits non-zero on failure.
+/// The explicit `--install-grok-plugin` mode. The desktop's automatic install
+/// invokes it after the companion is staged or verified; nothing else does.
+/// stdout carries exactly one bounded honest JSON report line; the process
+/// exits non-zero on failure.
 fn install_mode() -> io::Result<()> {
     let environment = Environment::current();
     let staged = std::env::current_exe().ok().and_then(|exe| {
