@@ -1,0 +1,11 @@
+﻿/* Made fixture: UTF-8 BOM and CRLF. Authored for this repository; MIT. */
+.title {
+  color: #336699;
+  margin: 0 auto;
+}
+
+.title:hover { color: red; }
+
+@media (max-width: 600px) {
+  .title { font-size: 12px; }
+}
