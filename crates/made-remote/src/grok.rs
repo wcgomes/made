@@ -882,7 +882,9 @@ fn installed_grok_made_version(home: &Path) -> Option<Vec<u64>> {
 }
 
 fn parse_dotted_version(text: &str) -> Option<Vec<u64>> {
-    let text = text.trim();
+    // A pre-release or build suffix (the `0.0.0-dev` development placeholder)
+    // does not change the numeric core that orders versions.
+    let text = text.trim().split(['-', '+']).next()?;
     if text.is_empty() {
         return None;
     }
@@ -1043,5 +1045,21 @@ pub fn install_grok_plugin(inputs: InstallInputs) -> InstallReport {
                 return failed("install-failed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn a_suffixed_version_orders_by_its_numeric_core() {
+        assert_eq!(parse_dotted_version("0.0.0-dev").unwrap(), vec![0, 0, 0]);
+        assert_eq!(
+            parse_dotted_version("0.10.0-beta+7").unwrap(),
+            vec![0, 10, 0]
+        );
+        assert!(parse_dotted_version("-dev").is_none());
+        assert!(parse_dotted_version("beta").is_none());
     }
 }
