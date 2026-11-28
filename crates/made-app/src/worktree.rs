@@ -25,9 +25,12 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+
+use made_explorer::root_switch::RootGeneration;
 
 pub use made_remote::git::{
     group_status, is_read_only_git_args, parse_porcelain_v1_z, parse_worktree_entries,
@@ -35,6 +38,11 @@ pub use made_remote::git::{
     GitStatusRow, GitStatusSnapshot, MetadataStatus, PillKind, PorcelainRecord, WorktreeEntry,
     WorktreeMetadata, GIT_PROGRAM_ENV, GROUP_CHANGES, GROUP_MERGE, GROUP_STAGED, GROUP_UNTRACKED,
     READ_ONLY_GIT_ARGUMENTS, WORKTREE_MANAGEMENT_AVAILABLE,
+};
+
+pub use made_remote::git_diff::{
+    DiffContent, DiffHunk, DiffLine, DiffLineKind, DiffRequest, DiffSide, DiffStatus, GitDiff,
+    GitDiffRead, MAX_DIFF_BYTES,
 };
 
 use crate::open_workspace::{CountsState, GitState, WorktreeItem};
@@ -131,6 +139,21 @@ impl GitRunner {
             };
         }
         self.inner.read_status(directory, toplevel)
+    }
+}
+
+impl GitRunner {
+    /// Read the diff of `request` for the explorer root `directory`, with
+    /// the bounded limits of the Open workspace screen reads. Synchronous:
+    /// the UI runs it through [`GitDiffReads`]. See
+    /// [`made_remote::git::GitRunner::read_diff`].
+    pub fn read_diff(&self, directory: &Path, request: &DiffRequest) -> GitDiffRead {
+        if directory.as_os_str().is_empty() {
+            return GitDiffRead::Unavailable {
+                reason: "the directory path is empty".to_owned(),
+            };
+        }
+        self.bounded().read_diff(directory, request)
     }
 }
 
@@ -411,6 +434,138 @@ fn read_target(
         if sender.send(update).is_err() {
             return;
         }
+    }
+}
+
+/// The root and connection a git result belongs to. A result is applied only
+/// while both still match: `generation` is the explorer root's generation and
+/// `epoch` the connection epoch of an SSH workspace (always 0 locally).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitGate {
+    /// Generation of the explorer root.
+    pub generation: RootGeneration,
+    /// Connection epoch; 0 for a local workspace.
+    pub epoch: u64,
+}
+
+/// The result of one [`GitDiffReads`] request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitDiffReply {
+    /// Root generation the request was made under.
+    pub generation: RootGeneration,
+    /// Connection epoch the request was made under.
+    pub epoch: u64,
+    /// The request this answers.
+    pub request: DiffRequest,
+    /// What git returned.
+    pub read: GitDiffRead,
+}
+
+struct DiffJob {
+    sequence: u64,
+    gate: GitGate,
+    root: PathBuf,
+    request: DiffRequest,
+}
+
+/// Off-thread change diff reads on one worker thread, started with the first
+/// request. Only the newest request is answered: a request that is no longer
+/// the newest when the worker reaches it is skipped, and a reply is applied
+/// only for the newest request and while its [`GitGate`] is still current, so
+/// a root or connection change drops it.
+#[derive(Debug)]
+pub struct GitDiffReads {
+    runner: GitRunner,
+    next: u64,
+    latest: Option<u64>,
+    newest: Arc<AtomicU64>,
+    jobs: Option<Sender<DiffJob>>,
+    replies: Receiver<(u64, GitDiffReply)>,
+    reply_sender: Sender<(u64, GitDiffReply)>,
+}
+
+impl GitDiffReads {
+    /// Reads with `runner`'s executable and the bounded limits.
+    pub fn new(runner: GitRunner) -> Self {
+        let (reply_sender, replies) = mpsc::channel();
+        Self {
+            runner,
+            next: 0,
+            latest: None,
+            newest: Arc::new(AtomicU64::new(0)),
+            jobs: None,
+            replies,
+            reply_sender,
+        }
+    }
+
+    /// Read `request` for the explorer root `root` under `gate`,
+    /// superseding every earlier request. Never blocks on git; a worker that
+    /// cannot start leaves the diff unanswered.
+    pub fn request(&mut self, gate: GitGate, root: PathBuf, request: DiffRequest) {
+        self.next += 1;
+        let sequence = self.next;
+        self.latest = Some(sequence);
+        self.newest.store(sequence, Ordering::SeqCst);
+        if self.jobs.is_none() {
+            let (jobs, queue) = mpsc::channel::<DiffJob>();
+            let runner = self.runner.clone();
+            let newest = Arc::clone(&self.newest);
+            let sender = self.reply_sender.clone();
+            let started = thread::Builder::new()
+                .name("made-git-diff".to_owned())
+                .spawn(move || {
+                    while let Ok(job) = queue.recv() {
+                        if newest.load(Ordering::SeqCst) != job.sequence {
+                            continue;
+                        }
+                        let read = runner.read_diff(&job.root, &job.request);
+                        let reply = GitDiffReply {
+                            generation: job.gate.generation,
+                            epoch: job.gate.epoch,
+                            request: job.request,
+                            read,
+                        };
+                        if sender.send((job.sequence, reply)).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .is_ok();
+            if started {
+                self.jobs = Some(jobs);
+            }
+        }
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(DiffJob {
+                sequence,
+                gate,
+                root,
+                request,
+            });
+        }
+    }
+
+    /// Drop the request in flight, as when the diff is closed.
+    pub fn clear(&mut self) {
+        self.next += 1;
+        self.latest = None;
+        self.newest.store(self.next, Ordering::SeqCst);
+    }
+
+    /// Replies of the newest request whose gate equals `current`. Everything
+    /// else received so far is discarded.
+    pub fn poll(&mut self, current: GitGate) -> Vec<GitDiffReply> {
+        let latest = self.latest;
+        self.replies
+            .try_iter()
+            .filter(|(sequence, reply)| {
+                Some(*sequence) == latest
+                    && reply.generation == current.generation
+                    && reply.epoch == current.epoch
+            })
+            .map(|(_, reply)| reply)
+            .collect()
     }
 }
 

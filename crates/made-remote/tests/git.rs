@@ -115,7 +115,7 @@ fn every_command_keeps_its_exact_argv_vector() {
 
 #[test]
 fn closed_allowlist_and_existing_group_api_are_preserved() {
-    assert_eq!(GitCommand::ALL.len(), 10);
+    assert_eq!(GitCommand::ALL.len(), 13);
     for command in GitCommand::ALL {
         assert!(is_read_only_git_args(command.args()));
     }

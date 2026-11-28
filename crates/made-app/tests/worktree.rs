@@ -1149,3 +1149,288 @@ fn local_screen_reads_never_run_a_repository_fsmonitor_hook() {
     ));
     assert!(!marker.exists(), "the repository's fsmonitor hook ran");
 }
+
+// --- change diff reads (explorer-editing-and-git-actions, D1) -----------------
+
+#[cfg(unix)]
+mod diff_reads {
+    use super::*;
+    use made_app::worktree::{
+        DiffContent, DiffRequest, DiffSide, GitDiffRead, GitDiffReads, GitGate,
+    };
+    use made_explorer::root_switch::RootGeneration;
+    use std::time::Instant;
+
+    fn request(side: DiffSide, path: &str) -> DiffRequest {
+        DiffRequest {
+            side,
+            path: path.into(),
+            original: None,
+        }
+    }
+
+    fn gate(generation: u64, epoch: u64) -> GitGate {
+        GitGate {
+            generation: RootGeneration::new(generation),
+            epoch,
+        }
+    }
+
+    fn drain(
+        reads: &mut GitDiffReads,
+        current: GitGate,
+        wait: Duration,
+    ) -> Vec<made_app::worktree::GitDiffReply> {
+        let deadline = Instant::now() + wait;
+        let mut replies = Vec::new();
+        while Instant::now() < deadline {
+            replies.extend(reads.poll(current));
+            if !replies.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        replies
+    }
+
+    #[test]
+    fn the_diff_reads_are_the_only_additions_to_the_read_allowlist() {
+        let diffs = [
+            GitCommand::DiffStaged,
+            GitCommand::DiffWorkingTree,
+            GitCommand::DiffUntracked,
+        ];
+        assert_eq!(GitCommand::ALL.len(), 13);
+        assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
+        for command in diffs {
+            assert!(is_read_only_git_args(command.args()), "{}", command.label());
+            assert!(READ_ONLY_GIT_ARGUMENTS.contains(&command.args()));
+            assert!(command.args().contains(&"--no-ext-diff"));
+            assert!(command.args().contains(&"--no-textconv"));
+        }
+        // Nothing else that writes or converts joined the set.
+        for args in READ_ONLY_GIT_ARGUMENTS {
+            let verb = args[0];
+            assert!(
+                ["rev-parse", "worktree", "log", "status", "config", "diff"].contains(&verb),
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["diff", "--ext-diff", "--"][..],
+            &["diff", "HEAD"],
+            &["show", "HEAD"],
+            &["apply", "--index", "p.patch"],
+            &["checkout", "--", "a.txt"],
+            &["restore", "--staged", "a.txt"],
+            &["add", "-N", "a.txt"],
+        ] {
+            assert!(!is_read_only_git_args(args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn diff_reads_run_off_the_ui_thread_tagged_with_the_root_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = fs::canonicalize({
+            let main = temp.path().join("main");
+            init_repo(&main);
+            fs::write(main.join("README.md"), "# changed\n").unwrap();
+            main
+        })
+        .unwrap();
+        // Diff reads take a second; everything else is the real git.
+        let slow_git = script_in(
+            temp.path(),
+            "slow-git",
+            "#!/bin/sh\ncase \"$*\" in *' diff '*) sleep 1 ;; esac\nexec git \"$@\"\n",
+        );
+        let mut reads = GitDiffReads::new(GitRunner::with_program(&slow_git));
+        let started = Instant::now();
+        reads.request(
+            gate(7, 0),
+            main.clone(),
+            request(DiffSide::WorkingTree, "README.md"),
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "requesting a diff blocked the caller"
+        );
+        assert!(
+            reads.poll(gate(7, 0)).is_empty(),
+            "the read is still running"
+        );
+        let replies = drain(&mut reads, gate(7, 0), Duration::from_secs(20));
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].generation, RootGeneration::new(7));
+        assert_eq!(replies[0].epoch, 0);
+        assert_eq!(
+            replies[0].request,
+            request(DiffSide::WorkingTree, "README.md")
+        );
+        let GitDiffRead::Ready(diff) = &replies[0].read else {
+            panic!("{:?}", replies[0].read);
+        };
+        assert!(matches!(&diff.content, DiffContent::Text(hunks) if hunks.len() == 1));
+    }
+
+    #[test]
+    fn replies_of_a_previous_root_or_connection_are_not_applied() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = fs::canonicalize({
+            let main = temp.path().join("main");
+            init_repo(&main);
+            fs::write(main.join("README.md"), "# changed\n").unwrap();
+            main
+        })
+        .unwrap();
+        let mut reads = GitDiffReads::new(runner());
+        let wait = Duration::from_millis(1500);
+
+        // The root changed (generation 8) while the diff of generation 7 ran.
+        reads.request(
+            gate(7, 0),
+            main.clone(),
+            request(DiffSide::WorkingTree, "README.md"),
+        );
+        assert!(drain(&mut reads, gate(8, 0), wait).is_empty());
+        // The connection changed (epoch 4) while the diff of epoch 3 ran.
+        reads.request(
+            gate(8, 3),
+            main.clone(),
+            request(DiffSide::WorkingTree, "README.md"),
+        );
+        assert!(drain(&mut reads, gate(8, 4), wait).is_empty());
+        // Closing the diff drops the read in flight.
+        reads.request(
+            gate(9, 0),
+            main.clone(),
+            request(DiffSide::WorkingTree, "README.md"),
+        );
+        reads.clear();
+        assert!(drain(&mut reads, gate(9, 0), wait).is_empty());
+        // A matching generation and epoch is applied.
+        reads.request(
+            gate(9, 0),
+            main.clone(),
+            request(DiffSide::WorkingTree, "README.md"),
+        );
+        assert_eq!(
+            drain(&mut reads, gate(9, 0), Duration::from_secs(20)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn only_the_newest_diff_request_is_answered() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = fs::canonicalize({
+            let main = temp.path().join("main");
+            init_repo(&main);
+            fs::write(main.join("README.md"), "# changed\n").unwrap();
+            fs::write(main.join("new.txt"), "new\n").unwrap();
+            main
+        })
+        .unwrap();
+        let log = temp.path().join("diffs.log");
+        let slow_git = script_in(
+            temp.path(),
+            "slow-git",
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *' diff '*) echo \"$*\" >> '{}'; sleep 0.4 ;; esac\nexec git \"$@\"\n",
+                log.display()
+            ),
+        );
+        let mut reads = GitDiffReads::new(GitRunner::with_program(&slow_git));
+        let current = gate(1, 0);
+        reads.request(
+            current,
+            main.clone(),
+            request(DiffSide::WorkingTree, "README.md"),
+        );
+        // Let the first read start, then click through two more rows.
+        std::thread::sleep(Duration::from_millis(150));
+        reads.request(
+            current,
+            main.clone(),
+            request(DiffSide::Staged, "README.md"),
+        );
+        reads.request(
+            current,
+            main.clone(),
+            request(DiffSide::Untracked, "new.txt"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut replies = Vec::new();
+        while replies.is_empty() && Instant::now() < deadline {
+            replies.extend(reads.poll(current));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(900));
+        replies.extend(reads.poll(current));
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0].request, request(DiffSide::Untracked, "new.txt"));
+        let logged = fs::read_to_string(&log).unwrap();
+        assert!(
+            !logged.contains("--cached"),
+            "the superseded staged read still ran: {logged}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_reads_issue_only_allowlisted_invocations() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = fs::canonicalize({
+            let main = temp.path().join("main");
+            init_repo(&main);
+            fs::write(main.join("README.md"), "# changed\n").unwrap();
+            fs::write(main.join("new.txt"), "new\n").unwrap();
+            main
+        })
+        .unwrap();
+        let log = temp.path().join("git-args.log");
+        let logging_git = script_in(
+            temp.path(),
+            "logging-git",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec git \"$@\"\n",
+                log.display()
+            ),
+        );
+        let runner = GitRunner::with_program(&logging_git);
+        for (side, path) in [
+            (DiffSide::Staged, "README.md"),
+            (DiffSide::WorkingTree, "README.md"),
+            (DiffSide::Untracked, "new.txt"),
+        ] {
+            assert!(matches!(
+                runner.read_diff(&main, &request(side, path)),
+                GitDiffRead::Ready(_)
+            ));
+        }
+        let logged = fs::read_to_string(&log).unwrap();
+        let mut diffs = 0;
+        for line in logged.lines() {
+            let (settings, rest) = line.split_once(" -C ").expect(line);
+            assert!(
+                settings.starts_with(
+                    "-c core.fsmonitor=false -c log.showSignature=false -c protocol.allow=never "
+                ),
+                "{line}"
+            );
+            let args = READ_ONLY_GIT_ARGUMENTS
+                .iter()
+                .find(|args| {
+                    rest.contains(&format!(" {} ", args.join(" ")))
+                        || rest.ends_with(&format!(" {}", args.join(" ")))
+                })
+                .unwrap_or_else(|| panic!("not a read-only git invocation: {line}"));
+            if args[0] == "diff" {
+                diffs += 1;
+                assert!(!line.contains("--ext-diff "), "{line}");
+            }
+        }
+        assert_eq!(diffs, 3, "{logged}");
+    }
+}

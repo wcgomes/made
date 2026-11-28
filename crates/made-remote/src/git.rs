@@ -27,6 +27,53 @@ const STATUS_ARGS: &[&str] = &[
     "--",
     ".",
 ];
+// Change diffs. Each template ends where the file operands begin (after `--`),
+// so an operand can never be read as an option. The common switches pin the
+// output shape against user and repository configuration: no external diff
+// and no textconv conversion, no color, fixed `a/` and `b/` prefixes, three
+// context lines, and the same `--ignore-submodules=dirty` as status so a
+// submodule worktree is never entered; a submodule change shows as its two
+// commit ids.
+const DIFF_STAGED_ARGS: &[&str] = &[
+    "diff",
+    "--cached",
+    "-M",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=3",
+    "--ignore-submodules=dirty",
+    "--submodule=short",
+    "--",
+];
+const DIFF_WORKING_TREE_ARGS: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=3",
+    "--ignore-submodules=dirty",
+    "--submodule=short",
+    "--",
+];
+const DIFF_UNTRACKED_ARGS: &[&str] = &[
+    "diff",
+    "--no-index",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=3",
+    "--ignore-submodules=dirty",
+    "--submodule=short",
+    "--",
+    "/dev/null",
+];
 const FILTER_DRIVERS_UNSCOPED_ARGS: &[&str] = &[
     "config",
     "--name-only",
@@ -92,8 +139,38 @@ const SCRUBBED_ENV: &[&str] = &[
     "GIT_DIFF_OPTS",
     "GIT_EXEC_PATH",
     "GIT_ATTR_SOURCE",
+    // Diff pathspecs are literal; a global pathspec mode would contradict that.
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
 ];
 const SCRUBBED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
+
+/// Added to [`HARDENED_CONFIG`] for a write.
+///
+/// - `core.hooksPath` pointing at the null device: git looks for every hook
+///   (`post-checkout`, `reference-transaction`, ...) below that path, finds
+///   none, and ignores the repository's own hooks directory.
+/// - `submodule.recurse=false`: a switch never fetches or checks out a
+///   submodule.
+pub(crate) const WRITE_CONFIG: &[&str] = &[
+    #[cfg(not(windows))]
+    "core.hooksPath=/dev/null",
+    #[cfg(windows)]
+    "core.hooksPath=NUL",
+    "submodule.recurse=false",
+];
+
+/// Inherited variables a write must not honor: credential prompts, remote
+/// shell commands and editors (transports are disallowed, so no credential
+/// is ever needed).
+const WRITE_SCRUBBED_ENV: &[&str] = &[
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_PROXY_COMMAND",
+];
 
 /// Environment variable that overrides the git executable in Made's local app.
 ///
@@ -126,6 +203,9 @@ pub const READ_ONLY_GIT_ARGUMENTS: &[&[&str]] = &[
     STATUS_ARGS,
     FILTER_DRIVERS_ARGS,
     FILTER_DRIVERS_UNSCOPED_ARGS,
+    DIFF_STAGED_ARGS,
+    DIFF_WORKING_TREE_ARGS,
+    DIFF_UNTRACKED_ARGS,
 ];
 
 /// Read-only git command surface.
@@ -168,11 +248,22 @@ pub enum GitCommand {
     /// without scope, read only when git predates `--show-scope`. Every
     /// driver it names is disabled.
     FilterDriversUnscoped,
+    /// `diff --cached -M ... --`: the staged version against the last
+    /// commit. Run through [`GitRunner::read_diff`], which appends the file
+    /// operands after the trailing `--`.
+    DiffStaged,
+    /// `diff ... --`: the working-tree file against the staged version.
+    /// Its working-tree comparison follows the filter-driver rules of
+    /// [`Self::Status`].
+    DiffWorkingTree,
+    /// `diff --no-index ... -- /dev/null`: an untracked file as entirely
+    /// added. Follows the same filter-driver rules.
+    DiffUntracked,
 }
 
 impl GitCommand {
     /// Every command the module can run.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::ShowToplevel,
         Self::Branch,
         Self::GitDir,
@@ -183,6 +274,9 @@ impl GitCommand {
         Self::Status,
         Self::FilterDrivers,
         Self::FilterDriversUnscoped,
+        Self::DiffStaged,
+        Self::DiffWorkingTree,
+        Self::DiffUntracked,
     ];
 
     /// Fixed argument vector for this command.
@@ -198,7 +292,28 @@ impl GitCommand {
             Self::Status => STATUS_ARGS,
             Self::FilterDrivers => FILTER_DRIVERS_ARGS,
             Self::FilterDriversUnscoped => FILTER_DRIVERS_UNSCOPED_ARGS,
+            Self::DiffStaged => DIFF_STAGED_ARGS,
+            Self::DiffWorkingTree => DIFF_WORKING_TREE_ARGS,
+            Self::DiffUntracked => DIFF_UNTRACKED_ARGS,
         }
+    }
+
+    /// Whether the command ends in `--` (or `-- /dev/null`) so that file
+    /// operands can follow its fixed vector.
+    pub const fn takes_operands(self) -> bool {
+        matches!(
+            self,
+            Self::DiffStaged | Self::DiffWorkingTree | Self::DiffUntracked
+        )
+    }
+
+    /// Whether the command compares working-tree files and therefore reads
+    /// the filter-driver scopes first, like [`Self::Status`].
+    pub(crate) const fn compares_working_tree(self) -> bool {
+        matches!(
+            self,
+            Self::Status | Self::DiffWorkingTree | Self::DiffUntracked
+        )
     }
 
     /// Stable name for diagnostics.
@@ -214,6 +329,9 @@ impl GitCommand {
             Self::Status => "status",
             Self::FilterDrivers => "filter-drivers",
             Self::FilterDriversUnscoped => "filter-drivers-unscoped",
+            Self::DiffStaged => "diff-staged",
+            Self::DiffWorkingTree => "diff-working-tree",
+            Self::DiffUntracked => "diff-untracked",
         }
     }
 }
@@ -554,12 +672,13 @@ impl GitRunner {
             return Err(GitRunError::Rejected);
         }
         let deadline = self.limits.deadline.map(|limit| Instant::now() + limit);
-        let overrides = if command == GitCommand::Status {
+        let overrides = if command.compares_working_tree() {
             self.filter_overrides(directory, use_current_dir, deadline)?
         } else {
             Vec::new()
         };
-        self.spawn(command, &overrides, directory, use_current_dir, deadline)
+        let run = Run::read(command.args(), &[], self.limits.max_output_bytes);
+        self.spawn(&run, &overrides, directory, use_current_dir, deadline)
     }
 
     /// `-c` settings that disable every filter driver with a key from a
@@ -574,14 +693,40 @@ impl GitRunner {
     /// disabled. Fails closed otherwise: any other failed read, an
     /// unparseable line, or a disabled driver name that `-c` cannot express
     /// exactly is an error and status does not run.
-    fn filter_overrides(
+    pub(crate) fn filter_overrides(
         &self,
         directory: &Path,
         use_current_dir: bool,
         deadline: Option<Instant>,
     ) -> Result<Vec<String>, GitRunError> {
-        let read = |command| {
-            match self.spawn(command, &[], directory, use_current_dir, deadline) {
+        Ok(self
+            .repository_filter_drivers(directory, use_current_dir, deadline)?
+            .into_iter()
+            .flat_map(|name| {
+                [
+                    format!("filter.{name}.clean="),
+                    format!("filter.{name}.process="),
+                    format!("filter.{name}.required=false"),
+                ]
+            })
+            .collect())
+    }
+
+    /// Names of the filter drivers a repository controls: those with a key
+    /// from a scope other than `system` and `global`, or every configured
+    /// driver on a git that cannot report scopes. See
+    /// [`Self::filter_overrides`] for the failure rules, which apply here
+    /// unchanged. Status and diff neutralize the drivers it names; a branch
+    /// switch refuses when the set is not empty.
+    pub(crate) fn repository_filter_drivers(
+        &self,
+        directory: &Path,
+        use_current_dir: bool,
+        deadline: Option<Instant>,
+    ) -> Result<BTreeSet<String>, GitRunError> {
+        let read = |command: GitCommand| {
+            let run = Run::read(command.args(), &[], self.limits.max_output_bytes);
+            match self.spawn(&run, &[], directory, use_current_dir, deadline) {
                 Ok(output) => Ok(output.stdout),
                 // `git config --get-regexp` exits 1 when nothing matches.
                 Err(GitRunError::Failed {
@@ -624,23 +769,17 @@ impl GitRunner {
             if name.is_empty() || name.contains('=') || name.chars().any(char::is_control) {
                 return Err(GitRunError::UnsafeFilter);
             }
-            drivers.insert(name);
+            drivers.insert(name.to_owned());
         }
-        Ok(drivers
-            .into_iter()
-            .flat_map(|name| {
-                [
-                    format!("filter.{name}.clean="),
-                    format!("filter.{name}.process="),
-                    format!("filter.{name}.required=false"),
-                ]
-            })
-            .collect())
+        Ok(drivers)
     }
 
-    fn spawn(
+    /// Start one git process for a fixed template plus operands and collect
+    /// its bounded output. The caller owns the allowlist check: reads go
+    /// through [`Self::execute`], branch writes through `git_branch`.
+    pub(crate) fn spawn(
         &self,
-        command: GitCommand,
+        run: &Run<'_>,
         overrides: &[String],
         directory: &Path,
         use_current_dir: bool,
@@ -650,11 +789,21 @@ impl GitRunner {
         for setting in HARDENED_CONFIG {
             process.arg("-c").arg(setting);
         }
+        if run.write {
+            for setting in WRITE_CONFIG {
+                process.arg("-c").arg(setting);
+            }
+        }
         for setting in overrides {
             process.arg("-c").arg(setting);
         }
         for name in SCRUBBED_ENV {
             process.env_remove(name);
+        }
+        if run.write {
+            for name in WRITE_SCRUBBED_ENV {
+                process.env_remove(name);
+            }
         }
         for (name, _) in std::env::vars_os() {
             if name.to_str().is_some_and(|name| {
@@ -668,8 +817,8 @@ impl GitRunner {
         process
             .arg("-C")
             .arg(directory)
-            .args(command.args())
-            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(run.args)
+            .args(run.operands)
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_PAGER", "cat")
@@ -677,6 +826,18 @@ impl GitRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if run.write {
+            // Writes take git's normal locks and never open an editor.
+            process
+                .env("GIT_OPTIONAL_LOCKS", "1")
+                .env("GIT_EDITOR", ":")
+                .env("GIT_SEQUENCE_EDITOR", ":");
+        } else {
+            process.env("GIT_OPTIONAL_LOCKS", "0");
+        }
+        if run.literal_pathspecs {
+            process.env("GIT_LITERAL_PATHSPECS", "1");
+        }
         if use_current_dir {
             process.current_dir(directory);
         }
@@ -695,7 +856,8 @@ impl GitRunner {
             (false, Box::new(stderr) as Box<dyn Read + Send>),
         ] {
             let tx = tx.clone();
-            let max_output_bytes = self.limits.max_output_bytes;
+            let max_output_bytes = run.max_output_bytes;
+            let truncate = run.truncate_output;
             thread::spawn(move || {
                 let mut stream = stream;
                 let mut bytes = Vec::new();
@@ -706,6 +868,16 @@ impl GitRunner {
                             .take(limit.saturating_add(1))
                             .read_to_end(&mut bytes)
                         {
+                            Ok(_) if bytes.len() as u64 > limit && truncate => {
+                                // A write must not be killed halfway for being
+                                // chatty: keep the first `limit` bytes and
+                                // drain the rest.
+                                bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+                                match io::copy(&mut stream, &mut io::sink()) {
+                                    Ok(_) => Ok(bytes),
+                                    Err(error) => Err(GitRunError::Io(error)),
+                                }
+                            }
                             Ok(_) if bytes.len() as u64 > limit => Err(GitRunError::OutputLimit),
                             Ok(_) => Ok(bytes),
                             Err(error) => Err(GitRunError::Io(error)),
@@ -744,16 +916,19 @@ impl GitRunner {
             }
             if streams == 2 {
                 if let Some(status) = status {
-                    break if status.success() {
+                    let stderr = String::from_utf8_lossy(&error_output.unwrap_or_default())
+                        .trim()
+                        .to_owned();
+                    break if status.success()
+                        || (run.exit_one_is_output && status.code() == Some(1))
+                    {
                         Ok(GitOutput {
                             stdout: output.unwrap_or_default(),
                         })
                     } else {
                         Err(GitRunError::Failed {
                             code: status.code(),
-                            stderr: String::from_utf8_lossy(&error_output.unwrap_or_default())
-                                .trim()
-                                .to_owned(),
+                            stderr,
                         })
                     };
                 }
@@ -942,8 +1117,51 @@ fn rejects_show_scope(error: &GitRunError) -> bool {
     )
 }
 
-struct GitOutput {
-    stdout: Vec<u8>,
+/// One fixed process invocation: a template from a closed allowlist, the
+/// operands that follow it and how the process is bounded.
+pub(crate) struct Run<'a> {
+    /// A template from the read allowlist or the branch write set.
+    pub(crate) args: &'static [&'static str],
+    /// Operands appended after the template. Templates that take operands end
+    /// in `--` or `--end-of-options`, so git cannot read an operand as an
+    /// option.
+    pub(crate) operands: &'a [OsString],
+    /// A write: hooks, submodule recursion and editors are disabled and git's
+    /// normal locks are taken.
+    pub(crate) write: bool,
+    /// Maximum bytes kept from stdout and stderr separately.
+    pub(crate) max_output_bytes: Option<u64>,
+    /// Keep the first `max_output_bytes` and drain the rest instead of
+    /// killing git, for a write that must not be interrupted half done.
+    pub(crate) truncate_output: bool,
+    /// Treat exit code 1 with output as success, as `diff --no-index` does
+    /// when the files differ.
+    pub(crate) exit_one_is_output: bool,
+    /// Interpret operands as literal file names, never as pathspec patterns.
+    pub(crate) literal_pathspecs: bool,
+}
+
+impl<'a> Run<'a> {
+    /// A read-only invocation of `args` with `operands`.
+    pub(crate) fn read(
+        args: &'static [&'static str],
+        operands: &'a [OsString],
+        max_output_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            args,
+            operands,
+            write: false,
+            max_output_bytes,
+            truncate_output: false,
+            exit_one_is_output: false,
+            literal_pathspecs: false,
+        }
+    }
+}
+
+pub(crate) struct GitOutput {
+    pub(crate) stdout: Vec<u8>,
 }
 
 /// Read metadata with the environment-configured runner.
