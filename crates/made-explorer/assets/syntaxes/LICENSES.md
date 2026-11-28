@@ -13,7 +13,7 @@ backend) and the grammars of the `two-face` crate (`0.5.2+bat-0.26.1`, licensed
 grammars that `syntect` itself bundles. The set covers, among others, CSS, SCSS,
 Sass, LESS, TOML, Dockerfile, TypeScript, TSX (also used for JSX), INI, Kotlin,
 Swift, Dart, Vue, Svelte, Terraform/HCL, Nix, Zig, GraphQL, Protocol Buffers,
-CMake and Elixir. The theme is Catppuccin Mocha.
+CMake and Elixir. The theme is Nord (the `Nord-sublime` port by Koen Lageveen).
 
 Every license below is a permissive license (MIT, Apache-2.0, BSD-2-Clause,
 BSD-3-Clause) that is compatible with the MIT license of this repository. The
@@ -3850,14 +3850,14 @@ SOFTWARE.
 
 ---
 
-## Theme: themes/Catppuccin/LICENSE
+## Theme: themes/Nord-sublime/LICENSE
 
 License type: Mit
 
 ```text
-MIT License
+The MIT License (MIT)
 
-Copyright (c) 2021 Catppuccin
+Copyright (c) 2016 Koen Lageveen
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
