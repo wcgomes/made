@@ -172,7 +172,8 @@ class StageDesktopPackageTest(unittest.TestCase):
             self.staged("debug")
 
     def test_workspace_version_is_semver(self) -> None:
-        self.assertRegex(workspace_version(), re.compile(r"^\d+\.\d+\.\d+$"))
+        # A release checkout is stamped X.Y.Z; main carries the placeholder X.Y.Z-dev.
+        self.assertRegex(workspace_version(), re.compile(r"^\d+\.\d+\.\d+(-dev)?$"))
 
 
 if __name__ == "__main__":

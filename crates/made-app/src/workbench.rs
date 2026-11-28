@@ -401,14 +401,27 @@ fn rearm_shell_start(remote: &mut RemoteTab, client: &made_remote::client::Remot
 /// gate decides whether `StartShell` is sent (see `poll_follow_up_shell`):
 /// every operation added since is covered by the release that adds it, which
 /// raises the app version above every supervisor that cannot decode it.
+///
+/// A development build carries the placeholder `0.0.0-dev`, which orders below
+/// every release and says nothing about which operations it decodes, so it
+/// only trusts a supervisor whose version is exactly its own.
 fn claude_ops_supported(helper: &str) -> bool {
+    claude_ops_supported_by(APP_VERSION, helper)
+}
+
+/// [`claude_ops_supported`] for an explicit own version.
+fn claude_ops_supported_by(own: &str, helper: &str) -> bool {
     fn parse(version: &str) -> Option<(u64, u64, u64)> {
         let core = version.split(['-', '+']).next()?;
         let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
         let version = (parts.next()??, parts.next()??, parts.next()??);
         parts.next().is_none().then_some(version)
     }
-    matches!((parse(helper), parse(APP_VERSION)), (Some(helper), Some(own)) if helper >= own)
+    let own_core = own.split('+').next().unwrap_or(own);
+    if own_core.contains('-') {
+        return helper == own;
+    }
+    matches!((parse(helper), parse(own)), (Some(helper), Some(own)) if helper >= own)
 }
 
 /// Ask the current attach's supervisor for its Claude Code state, but only
@@ -6433,16 +6446,48 @@ mod tests {
 
     #[test]
     fn the_claude_ops_gate_ignores_pre_release_and_build_suffixes() {
+        // A stable own version: this release or newer, suffixes ignored.
+        let own = "0.2.1";
+        assert!(claude_ops_supported_by(own, own));
+        assert!(claude_ops_supported_by(own, &format!("{own}-beta.1")));
+        assert!(claude_ops_supported_by(own, &format!("{own}+build.7")));
+        assert!(claude_ops_supported_by(own, &format!("{own}-rc.2+sha.1")));
+        assert!(claude_ops_supported_by(own, "999.0.0-alpha"));
+        assert!(!claude_ops_supported_by(own, "0.0.1"));
+        assert!(!claude_ops_supported_by(own, "0.2.0"));
+        assert!(!claude_ops_supported_by(own, "0.0.1-beta.9"));
+        assert!(!claude_ops_supported_by(own, "probe"));
+        assert!(!claude_ops_supported_by(own, "1.2"));
+        assert!(!claude_ops_supported_by(own, ""));
+    }
+
+    #[test]
+    fn a_development_build_trusts_only_a_supervisor_of_exactly_its_own_version() {
+        let own = "0.0.0-dev";
+        assert!(claude_ops_supported_by(own, own));
+        for helper in [
+            "0.2.1",
+            "999.0.0",
+            "0.0.0",
+            "0.0.1",
+            "0.0.0-dev.2",
+            "0.0.0-dev+x",
+            "probe",
+            "1.2",
+            "",
+        ] {
+            assert!(!claude_ops_supported_by(own, helper), "{helper}");
+        }
+        // A build suffix on the own version is not a release either.
+        assert!(claude_ops_supported_by("0.0.0-dev+7", "0.0.0-dev+7"));
+        assert!(!claude_ops_supported_by("0.0.0-dev+7", "0.2.1"));
+    }
+
+    #[test]
+    fn the_claude_ops_gate_accepts_this_build_whatever_its_version() {
         assert!(claude_ops_supported(APP_VERSION));
-        assert!(claude_ops_supported(&format!("{APP_VERSION}-beta.1")));
-        assert!(claude_ops_supported(&format!("{APP_VERSION}+build.7")));
-        assert!(claude_ops_supported(&format!("{APP_VERSION}-rc.2+sha.1")));
-        assert!(claude_ops_supported("999.0.0-alpha"));
         assert!(!claude_ops_supported("0.0.1"));
-        assert!(!claude_ops_supported("0.0.1-beta.9"));
         assert!(!claude_ops_supported("probe"));
-        assert!(!claude_ops_supported("1.2"));
-        assert!(!claude_ops_supported(""));
     }
 
     impl Workbench {
