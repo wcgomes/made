@@ -5,8 +5,12 @@ Usage: check-versions.py [--root DIR] [--tag vX.Y.Z]
 
 The workspace `Cargo.toml` is the single version source (REL-02). Every other
 site must equal it; each disagreement is reported with its file, its version
-and the workspace version. With `--tag`, the tag must be `v<version>` and a
-stable semantic version: prerelease and build-metadata tags are refused.
+and the workspace version. Committed sources carry the development placeholder
+`0.0.0-dev`, which agrees like any other version. With `--tag`, the tag must be
+`v<version>` and a stable semantic version, and the workspace version must
+equal it: prerelease and build-metadata tags are refused, and a checkout that
+release CI has not stamped with the tag's version (scripts/bump-version.sh)
+fails.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ PACKAGE = "plugins/opencode-made/package.json"
 LOCK = "plugins/opencode-made/package-lock.json"
 PROTOCOL = "plugins/opencode-made/src/protocol.ts"
 GROK = "plugins/grok-made/plugin.json"
+DEV_VERSION = "0.0.0-dev"
 
 
 class VersionError(Exception):
@@ -95,7 +100,8 @@ def check(root: Path, tag: str | None = None) -> list[str]:
             if parsed.group(4) or parsed.group(5):
                 problems.append(f"tag {tag} is a prerelease or build version; only stable releases are published")
             if tag_version != version:
-                problems.append(f"tag {tag} version {tag_version} differs from the workspace version {version}")
+                hint = " (the checkout is not stamped; run scripts/bump-version.sh)" if version == DEV_VERSION else ""
+                problems.append(f"tag {tag} version {tag_version} differs from the workspace version {version}{hint}")
     return problems
 
 

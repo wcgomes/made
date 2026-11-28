@@ -1,10 +1,17 @@
 name: Release
 
-# Tag-triggered release (REL-01). A pushed `v<version>` tag is gated, built
-# with the release profile for all four targets, packed with Velopack,
-# installed and smoke-tested per target, then published to one GitHub Release
-# only after every target passed, and finally upgrade-checked from the previous
-# published release. Nothing here runs for branch pushes or pull requests.
+# Tag-triggered release (REL-01). A pushed `v<version>` tag on a commit already
+# on main is gated, built with the release profile for all four targets, packed
+# with Velopack, installed and smoke-tested per target, then published to one
+# GitHub Release only after every target passed, and finally upgrade-checked
+# from the previous published release. Nothing here runs for branch pushes or
+# pull requests.
+#
+# The tag alone carries the version (REL-02): committed sources hold the
+# placeholder 0.0.0-dev, and every job that compiles binaries or evaluates the
+# gate stamps `${GITHUB_REF_NAME#v}` into its checkout through
+# .github/scripts/stamp-release-version.sh before anything is built. The
+# stamp stays in the runner's checkout; nothing is committed or pushed back.
 #
 # Release jobs restore no build cache and pin every third-party action to a
 # commit. Only the publish job can write, and it runs in the protected
@@ -35,8 +42,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      # Full history: the gate checks the tagged commit is an ancestor of origin/main.
       - name: Check out the tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Stamp the tag's version
+        run: bash .github/scripts/stamp-release-version.sh
 
       - name: Refuse the tag before anything is built
         env:
@@ -90,6 +103,11 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
 
+      # Before anything is compiled; this refreshes Cargo.lock to match.
+      - name: Stamp the tag's version
+        shell: bash
+        run: bash .github/scripts/stamp-release-version.sh
+
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -109,6 +127,7 @@ jobs:
           dotnet tool install -g vpk --version "$VPK_VERSION"
           echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
 
+      # The stamp must have taken: the workspace version is the tag's version.
       - name: Read the release version
         shell: bash
         run: |
@@ -284,8 +303,14 @@ jobs:
       group: release-publish
       cancel-in-progress: false
     steps:
+      # Full history and the stamp: the publish-time gate is the same full gate.
       - name: Check out the tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Stamp the tag's version
+        run: bash .github/scripts/stamp-release-version.sh
 
       - name: Download every target's release assets
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7

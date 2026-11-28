@@ -125,6 +125,22 @@ class CheckVersionsTest(unittest.TestCase):
         self.assertNotEqual(self.run_cli("--tag", "v0.2").returncode, 0)
         self.assertNotEqual(self.run_cli("--tag", "0.2.0").returncode, 0)
 
+    def test_the_development_placeholder_agrees_but_is_not_a_release(self) -> None:
+        write_fixture(self.root, version="0.0.0-dev")
+        self.assertEqual(check_versions.check(self.root), [])
+        self.assertEqual(self.run_cli().returncode, 0)
+        for tag in ("v0.2.0", "v0.0.0-dev"):
+            with self.subTest(tag=tag):
+                result = self.run_cli("--tag", tag)
+                self.assertEqual(result.returncode, 1)
+        unstamped = self.run_cli("--tag", "v0.2.0")
+        self.assertIn("not stamped", unstamped.stderr)
+        self.assertIn("0.0.0-dev", unstamped.stderr)
+
+    def test_a_stamped_checkout_matches_its_stable_tag(self) -> None:
+        write_fixture(self.root, version="9.9.9")
+        self.assertEqual(self.run_cli("--tag", "v9.9.9").returncode, 0)
+
     def test_prerelease_tag_is_refused(self) -> None:
         write_fixture(self.root, version="0.3.0-beta.1")
         result = self.run_cli("--tag", "v0.3.0-beta.1")

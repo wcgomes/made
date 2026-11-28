@@ -2,12 +2,17 @@
 """Refuse a release tag before anything is built or published (REL-01, REL-02).
 
 Usage:
-  release-gate.py --tag vX.Y.Z [--repo OWNER/REPO]
+  release-gate.py --tag vX.Y.Z [--repo OWNER/REPO] [--main-ref REF]
   release-gate.py --tag vX.Y.Z [--repo OWNER/REPO] --delete-drafts
   release-gate.py --tag vX.Y.Z [--repo OWNER/REPO] --check-newest
 
+A release is cut by pushing the tag alone: committed sources carry the
+development placeholder `0.0.0-dev` and the release jobs stamp the tag's
+version into their checkout (scripts/bump-version.sh) before this gate runs.
 The gate refuses a tag that is not `v<stable semantic version>` (prerelease
-and build versions included), disagrees with any version site, is already a
+and build versions included), is not on `origin/main` (the tagged commit must
+be an ancestor of `--main-ref`, so the checkout needs full history), leaves
+any stamped version site disagreeing with the tag, is already a
 published release, or is not greater than the newest published stable
 release. `--delete-drafts` removes unpublished drafts for the tag left by a
 failed run; it needs a token that can write releases and never touches a
@@ -86,6 +91,26 @@ def evaluate(tag: str, releases: list[dict], root: Path) -> list[str]:
     return problems
 
 
+def ancestry_problems(tag: str, root: Path, main_ref: str = "origin/main") -> list[str]:
+    """Refuse a tag whose commit is not already on `main_ref` (so it was tested there)."""
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+
+    commit = git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
+    if commit.returncode != 0:
+        return [f"tag {tag} is not in the checkout; fetch it with full history"]
+    main = git("rev-parse", "--verify", "--quiet", f"{main_ref}^{{commit}}")
+    if main.returncode != 0:
+        return [f"{main_ref} is not in the checkout; fetch it with full history"]
+    ancestor = git("merge-base", "--is-ancestor", commit.stdout.strip(), main.stdout.strip())
+    if ancestor.returncode == 0:
+        return []
+    if ancestor.returncode == 1:
+        return [f"{tag} ({commit.stdout.strip()[:12]}) is not on {main_ref}; releases are cut only from commits already on main"]
+    return [f"cannot compare {tag} with {main_ref}: {ancestor.stderr.strip()}"]
+
+
 def newest_problems(tag: str, releases: list[dict]) -> list[str]:
     """After publishing: `tag` must be published and the newest stable release."""
     published = [r for r in releases if not r.get("draft") and not r.get("prerelease")]
@@ -113,10 +138,16 @@ def delete_drafts(tag: str, github: GitHub) -> list[int]:
     return deleted
 
 
-def main(argv: list[str] | None = None, github: GitHub | None = None, root: Path | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    github: GitHub | None = None,
+    root: Path | None = None,
+    ancestry=ancestry_problems,
+) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--tag", required=True)
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "wcgomes/made"))
+    parser.add_argument("--main-ref", default="origin/main")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--delete-drafts", action="store_true")
     mode.add_argument("--check-newest", action="store_true")
@@ -135,7 +166,7 @@ def main(argv: list[str] | None = None, github: GitHub | None = None, root: Path
         if not problems:
             print(f"{args.tag} is the newest published stable release")
         return 1 if problems else 0
-    problems = evaluate(args.tag, releases, root)
+    problems = evaluate(args.tag, releases, root) + ancestry(args.tag, root, args.main_ref)
     for problem in problems:
         print(f"release refused: {problem}", file=sys.stderr)
     if not problems:

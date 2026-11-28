@@ -520,7 +520,7 @@ Revealed About diagnostics MUST show the single Claude Code row for a remote wor
 
 #### Scenario: Out-of-date companion and older supervisor
 
-- Given a server whose staged companion predates the Claude Code package, and separately a tab still attached to a supervisor of an older Made version (a same-version supervisor started from older artifacts is an accepted residual, relying on a version bump at every release; see the proposal decision index)
+- Given a server whose staged companion predates the Claude Code package, and separately a tab still attached to a supervisor of an older Made version (a same-version supervisor started from older artifacts is an accepted residual, relying on every release being strictly newer than the last, which the tag-driven release enforces; see the proposal decision index)
 - When the user chooses `Claude Code SSH` on the first server, and types `claude` in the older tab's shell
 - Then the first shows the existing SSH-06 update-required state without starting a shell or other program and writes nothing for Claude Code before an approved update, any approved update follows the SSH-06 staging rules, and the older tab keeps running unchanged with Claude Code started without a Made plugin entry and its diagnostics row reporting session-status hooks unavailable
 

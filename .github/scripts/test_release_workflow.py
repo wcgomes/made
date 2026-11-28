@@ -107,6 +107,41 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertTrue(any(create < i < patch for i in gates), "full gate between draft creation and publish")
         self.assertTrue(any("--check-newest" in run for run in runs[patch + 1:]), "newest check after publish")
 
+    def test_every_job_that_builds_stamps_the_tag_version_before_cargo(self) -> None:
+        stamp = ".github/scripts/stamp-release-version.sh"
+
+        def index_of(job: dict, needle: str) -> int | None:
+            for i, step in enumerate(steps(job)):
+                if needle in step.get("run", ""):
+                    return i
+            return None
+
+        for name in ("gate", "build", "publish"):
+            job = self.release["jobs"][name]
+            stamped = index_of(job, stamp)
+            self.assertIsNotNone(stamped, f"{name} stamps the tag's version")
+            cargo = index_of(job, "cargo build")
+            if cargo is not None:
+                self.assertLess(stamped, cargo, f"{name}: stamp before any cargo build")
+        for name in ("gate", "publish"):
+            checkout = next(s for s in steps(self.release["jobs"][name]) if s.get("uses", "").startswith("actions/checkout"))
+            self.assertEqual(checkout["with"], {"fetch-depth": 0}, f"{name} needs full history for the main ancestry check")
+        # Every companion/askpass job compiles; the SSH smoke only runs a downloaded companion.
+        for name in ("linux-companion", "macos-companion", "windows-askpass"):
+            job = self.companions["jobs"][name]
+            stamped = [i for i, step in enumerate(steps(job)) if stamp in step.get("run", "")]
+            self.assertEqual(len(stamped), 1, name)
+            self.assertEqual(steps(job)[stamped[0]]["if"], "${{ inputs.release }}", name)
+            first_build = next(i for i, step in enumerate(steps(job)) if "build" in step.get("name", "").lower())
+            self.assertLess(stamped[0], first_build, f"{name}: stamp before the first build step")
+        self.assertFalse(any(stamp in step.get("run", "") for step in steps(self.companions["jobs"]["ssh-smoke"])))
+
+    def test_the_release_never_commits_or_pushes_the_stamp(self) -> None:
+        for name in ("release.yml", "ci-ssh-remote.yml"):
+            text = (WORKFLOWS / name).read_text(encoding="utf-8")
+            for forbidden in ("git commit", "git push", "git add", "git tag"):
+                self.assertNotIn(forbidden, text, name)
+
     def test_container_images_are_digest_pinned(self) -> None:
         image = re.compile(r"\b(?:rust|ubuntu|debian|fedora|alpine|docker\.io/[\w./-]+):[\w.-]+(@sha256:[0-9a-f]{64})?")
         for name in ("release.yml", "upgrade-check.yml", "ci-ssh-remote.yml"):
