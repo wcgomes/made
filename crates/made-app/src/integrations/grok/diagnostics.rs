@@ -361,11 +361,11 @@ impl GrokDiagnosticsRow {
     };
     pub(crate) const REMOTE_INSTALLING: Self = Self {
         pill: DiagnosticsPill::Inactive,
-        sentence: Cow::Borrowed("Installing the Grok Build plugin on this server."),
+        sentence: Cow::Borrowed("Installing the Grok Build plugin. Plugin hooks apply only to Grok sessions started after the install."),
     };
-    pub(crate) const REMOTE_HOOKS_NOT_APPROVED: Self = Self {
-        pill: DiagnosticsPill::Degraded,
-        sentence: Cow::Borrowed("Remote Grok Build session-status hooks are unavailable: the plugin install was not approved."),
+    pub(crate) const REMOTE_READY: Self = Self {
+        pill: DiagnosticsPill::Ready,
+        sentence: Cow::Borrowed("Grok Build session follow is ready. Plugin hooks apply only to Grok sessions started after the install."),
     };
     pub(crate) const REMOTE_INSTALL_PENDING: Self = Self {
         pill: DiagnosticsPill::Degraded,

@@ -1262,8 +1262,10 @@ def grok_open_close_lifecycle(h, fx, workspace, mutation=False):
 
 
 def grok_consent_refused(h, fx, workspace, mutation=False):
-    """Without the consented install the inventory tier keeps working and no
-    installer ever runs. Mutation: perform the write the refusal prevents."""
+    """A refused or cancelled staging consent leaves no companion, so the
+    automatic install is never reached: no installer ever runs, and the
+    inventory tier keeps working. Mutation: perform the write the refusal
+    prevents."""
     fx.reset_home(status_lines=[hook_line('old', '/old', 'SessionStart', 'idle')])
     fx.reset_stage(GROK_VERSION)
     if mutation:
@@ -1283,17 +1285,17 @@ def grok_consent_refused(h, fx, workspace, mutation=False):
                       hook_line('ref-1', '/ref', 'UserPromptSubmit', 'working', pid=pid))
         tab.expect_no_events(2.0)
         if fx.argv() != ['dashboard']:
-            raise AssertionError(f'an unexpected child ran without consent: {fx.argv()}')
+            raise AssertionError(f'an unexpected child ran although staging consent was refused: {fx.argv()}')
         if remote_exists(h, fx.installed_manifest):
-            raise AssertionError('a consent-refused run installed grok-made')
+            raise AssertionError('a staging-refused run installed grok-made')
         if remote_read(h, fx.config_file) != config_before:
-            raise AssertionError('Grok configuration changed without consent')
+            raise AssertionError('Grok configuration changed although staging consent was refused')
         if not tab.close():
             raise AssertionError('remote cleanup unconfirmed')
         return ('no install mode ran (the only child argv is the direct launch itself), '
                 'no installed copy, config.toml byte-identical, and the inventory tier '
-                'kept following and the running indication; desktop refusal cards are '
-                'model-level. ' + GROK_BOUNDARY)
+                'kept following and the running indication; the desktop refused-staging '
+                'path (no companion, no install) is model-level. ' + GROK_BOUNDARY)
     finally:
         close_quietly(tab)
 
@@ -1421,10 +1423,11 @@ def grok_install_failed(h, fx, workspace, mutation=False):
 
 
 def grok_consented_install_hooks(h, fx, workspace, mutation=False):
-    """The consented install runs the official installer once per version,
-    never edits config, then arms hooks: history at arm time is skipped, fresh
+    """The automatic install, which the desktop starts once the companion is
+    staged or verified, runs the official installer once per version, never
+    edits config, then arms hooks: history at arm time is skipped, fresh
     appends apply, SessionEnd removes the dot, and roots are never moved
-    server-side. Mutation: the consented install never runs."""
+    server-side. Mutation: the automatic install never runs."""
     fx.reset_stage(GROK_VERSION)
     if not mutation:
         report, code = run_install(h, fx)
@@ -1441,7 +1444,7 @@ def grok_consented_install_hooks(h, fx, workspace, mutation=False):
         if version != GROK_VERSION:
             raise AssertionError(f'the installed copy version is {version}')
         if remote_read(h, fx.config_file) != GROK_CONFIG_SENTINEL.encode():
-            raise AssertionError('the consented install edited Grok configuration')
+            raise AssertionError('the automatic install edited Grok configuration')
         report, _ = run_install(h, fx)
         if report.get('outcome') != 'skipped' or len(fx.argv()) != 1:
             raise AssertionError(f'an equal version must skip: {report} argv={fx.argv()}')

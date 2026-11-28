@@ -222,7 +222,7 @@ mod neutrality {
         ("app.rs", 9),
         ("diagnostics.rs", 2),
         ("tui.rs", 7),
-        ("ui.rs", 5),
+        ("ui.rs", 3),
         ("workbench.rs", 25),
     ];
 
@@ -230,11 +230,11 @@ mod neutrality {
     /// markers, nested regions included). Widening a region changes the
     /// count and shows in the diff of this list.
     const EXEMPT_LINE_COUNTS: &[(&str, usize)] = &[
-        ("app.rs", 773),
-        ("diagnostics.rs", 222),
+        ("app.rs", 745),
+        ("diagnostics.rs", 228),
         ("tui.rs", 40),
-        ("ui.rs", 193),
-        ("workbench.rs", 519),
+        ("ui.rs", 51),
+        ("workbench.rs", 527),
     ];
 
     /// Core-named items that stay outside remote-path regions, in two named

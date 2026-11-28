@@ -10807,10 +10807,6 @@ fn remote_grok_diagnostics_follow_the_tab_tier_and_server_state() {
         "the server's own probe detected grok"
     );
     assert!(!model.remote_grok_detected_on(other).unwrap());
-    assert!(
-        !model.remote_grok_consent_granted(authority).unwrap(),
-        "no consent exists before an explicit approval"
-    );
     // A server without detected grok offers no Grok tier at all.
     assert!(!model.remote_grok_detected_on(other).unwrap());
 
@@ -10862,8 +10858,8 @@ fn remote_grok_diagnostics_follow_the_tab_tier_and_server_state() {
         sentence(&headless)
     );
 
-    // An owned open session without consent: the inventory tier is degraded
-    // and names the missing approval. The host sentence never applies.
+    // An owned open session before the automatic install has run: the
+    // inventory tier is degraded and says so. The host sentence never applies.
     {
         let workbench = headless.model.workspace_mut(remote_id).unwrap();
         let remote = workbench.remote_workspace_mut().unwrap();
@@ -10895,7 +10891,8 @@ fn remote_grok_diagnostics_follow_the_tab_tier_and_server_state() {
         sentence(&headless)
     );
     assert!(
-        sentence(&headless).contains("not approved"),
+        sentence(&headless).contains("has not run on this server yet")
+            && !sentence(&headless).to_lowercase().contains("approv"),
         "{}",
         sentence(&headless)
     );
@@ -10909,7 +10906,8 @@ fn remote_grok_diagnostics_follow_the_tab_tier_and_server_state() {
         .model
         .hold_remote_grok_install(authority, RemoteGrokInstallHold::Running);
     assert!(
-        sentence(&headless).contains("Installing the Grok Build plugin"),
+        sentence(&headless).contains("Installing the Grok Build plugin")
+            && sentence(&headless).contains("only to Grok sessions started after the install"),
         "{}",
         sentence(&headless)
     );
@@ -10942,9 +10940,9 @@ fn remote_grok_diagnostics_follow_the_tab_tier_and_server_state() {
     headless
         .model
         .hold_remote_grok_install(authority, RemoteGrokInstallHold::Succeeded);
-    assert_eq!(
-        sentence(&headless),
-        "Grok Build session follow is ready.",
+    assert!(
+        sentence(&headless).starts_with("Grok Build session follow is ready.")
+            && sentence(&headless).contains("only to Grok sessions started after the install"),
         "{}",
         sentence(&headless)
     );
@@ -11015,8 +11013,8 @@ fn remote_grok_diagnostics_follow_the_tab_tier_and_server_state() {
 }
 
 #[test]
-fn grok_ssh_menu_row_and_consent_card_follow_per_server_detection() {
-    if isolated("grok_ssh_menu_row_and_consent_card_follow_per_server_detection") {
+fn grok_ssh_menu_row_follows_per_server_detection_and_no_install_card_exists() {
+    if isolated("grok_ssh_menu_row_follows_per_server_detection_and_no_install_card_exists") {
         return;
     }
     use made_app::ssh_servers::ServerMetadata;
@@ -11098,86 +11096,49 @@ fn grok_ssh_menu_row_and_consent_card_follow_per_server_detection() {
     ));
     assert_eq!(labels(&headless), vec!["Terminal", "Grok Build"]);
 
-    // Select the grok-capable server: the card offers approve and refuse with
-    // the honest new-sessions-only disclosure, and nothing has been installed.
-    headless.render();
-    let card = output_text(&headless.render());
-    assert!(
-        card.contains("Grok Build plugin install"),
-        "the detected server offers the consent card: {card}"
-    );
-    assert!(
-        card.contains("only to Grok sessions started after the install"),
-        "the card discloses the new-sessions-only limit: {card}"
-    );
-    assert!(
-        card.contains("Approve") && card.contains("Refuse"),
-        "the card presents approve and refuse: {card}"
-    );
-    assert!(
-        !headless
-            .model
-            .remote_grok_consent_granted(with_grok)
-            .unwrap(),
-        "no consent exists before the explicit approval"
-    );
-    assert!(
-        headless
-            .model
-            .remote_grok_install_state(with_grok)
-            .is_none(),
-        "viewing the card must not start any install"
-    );
-
-    // Refusal stores nothing and starts nothing; the terminal choice stays.
-    headless.click(top_action_id("ssh-grok-refuse"));
-    headless.render();
-    let refused = output_text(&headless.render());
-    assert!(
-        refused.contains("Refused. Nothing was installed or written"),
-        "refusal is disclosed honestly: {refused}"
-    );
-    assert!(
-        !headless
-            .model
-            .remote_grok_consent_granted(with_grok)
-            .unwrap(),
-        "refusal never records approval"
-    );
+    // No Grok install card exists in any state: not on selection, not once the
+    // companion is staged or reused (which starts the automatic install), not
+    // while it runs and not after it fails. The staging consent card is not
+    // Grok-specific and never names the plugin.
+    let assert_no_install_card = |headless: &mut Headless, state: &str| {
+        headless.render();
+        let text = output_text(&headless.render());
+        for needle in [
+            "Grok Build plugin install",
+            "Install plugin",
+            "Withdraw consent",
+            "Refuse",
+        ] {
+            assert!(!text.contains(needle), "{state}: {needle}: {text}");
+        }
+        for id in [
+            "ssh-grok-approve",
+            "ssh-grok-refuse",
+            "ssh-grok-install",
+            "ssh-grok-withdraw",
+        ] {
+            assert!(
+                headless.ctx.read_response(top_action_id(id)).is_none(),
+                "{state}: {id} must not be painted"
+            );
+        }
+    };
+    assert_no_install_card(&mut headless, "selected, nothing staged");
     assert!(
         headless
             .model
             .remote_grok_install_state(with_grok)
             .is_none(),
-        "refusal must not start an install attempt"
+        "viewing the screen must not start any install"
     );
 
-    // A fresh server has no staged helper, so the approval stays gated until
-    // this session verifies a provisioned or reused companion.
-    assert!(!headless.model.remote_grok_install_ready(with_grok));
-    headless.click(top_action_id("ssh-grok-approve"));
-    assert!(
-        !headless
-            .model
-            .remote_grok_consent_granted(with_grok)
-            .unwrap(),
-        "a gated approval stores nothing"
-    );
-    assert!(!headless.model.remote_grok_install_running(with_grok));
-
-    headless.model.hold_remote_companion_provisioned(with_grok);
-    headless.render();
-
-    // Approval persists the per-server/version consent and starts the bounded
-    // attempt; without the packaged helper it fails closed and says so.
-    headless.click(top_action_id("ssh-grok-approve"));
-    assert!(
-        headless
-            .model
-            .remote_grok_consent_granted(with_grok)
-            .unwrap(),
-        "approval persists the consent"
-    );
+    // A staged or reused companion on a grok server starts the install by
+    // itself, with no approval; without the packaged helper it fails closed.
+    headless
+        .model
+        .hold_remote_companion_provisioned(with_grok, true);
+    assert_eq!(headless.model.remote_grok_install_requests(with_grok), 1);
+    assert_no_install_card(&mut headless, "install running");
     headless.pump_until(|model| {
         !matches!(
             model.remote_grok_install_state(with_grok),
@@ -11188,28 +11149,11 @@ fn grok_ssh_menu_row_and_consent_card_follow_per_server_detection() {
         headless.model.remote_grok_install_state(with_grok),
         Some(made_app::app::RemoteGrokInstallState::Failed { .. })
     ));
-    headless.render();
-    let failed = output_text(&headless.render());
-    assert!(
-        failed.contains("install failed"),
-        "the failed attempt is disclosed honestly: {failed}"
-    );
-
-    // Withdrawal clears the consent and the card returns to its offer.
-    headless.click(top_action_id("ssh-grok-withdraw"));
-    assert!(
-        !headless
-            .model
-            .remote_grok_consent_granted(with_grok)
-            .unwrap(),
-        "withdrawal removes the consent"
-    );
-    headless.render();
-    let withdrawn = output_text(&headless.render());
-    // A success adds no notice text; the card itself shows the offer again.
-    assert!(
-        withdrawn.contains("Approve") && !withdrawn.contains("Consent withdrawn"),
-        "withdrawal returns the card to its offer: {withdrawn}"
+    assert_no_install_card(&mut headless, "install failed");
+    assert_eq!(
+        headless.model.remote_grok_install_requests(with_grok),
+        1,
+        "a failed install is not retried by rendering"
     );
 }
 

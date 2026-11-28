@@ -280,62 +280,7 @@ fn claude_detection_is_per_server_and_never_reused() {
 }
 
 #[test]
-fn grok_install_consent_is_distinct_persistent_and_edit_cleared() {
-    let storage = Storage::default();
-    let mut registry = ServerRegistry::load(storage.clone()).unwrap();
-    let id = registry.add(metadata("server-a")).unwrap();
-    assert!(!registry
-        .snapshot(id)
-        .unwrap()
-        .server()
-        .allows_grok_install("0.1.0"));
-    registry.set_grok_consent(id, Some("0.1.0".into())).unwrap();
-    // A distinct consent kind: granting Grok install never grants companion
-    // provisioning, and version binding stays exact.
-    assert!(!registry
-        .snapshot(id)
-        .unwrap()
-        .server()
-        .allows_provision("0.1.0"));
-    assert!(registry
-        .snapshot(id)
-        .unwrap()
-        .server()
-        .allows_grok_install("0.1.0"));
-    assert!(!registry
-        .snapshot(id)
-        .unwrap()
-        .server()
-        .allows_grok_install("0.2.0"));
-    // Owned live snapshots keep their own copy across registry changes.
-    let live = registry.snapshot(id).unwrap();
-    // Refusal is the absence of consent; it never converts into approval.
-    registry.set_grok_consent(id, None).unwrap();
-    assert!(live.server().allows_grok_install("0.1.0"));
-    assert!(!registry
-        .snapshot(id)
-        .unwrap()
-        .server()
-        .allows_grok_install("0.1.0"));
-    // Re-granting persists across restart under the same schema version.
-    registry.set_grok_consent(id, Some("0.1.0".into())).unwrap();
-    assert!(ServerRegistry::load(storage.clone())
-        .unwrap()
-        .snapshot(id)
-        .unwrap()
-        .server()
-        .allows_grok_install("0.1.0"));
-    // Every record edit clears both consent kinds for the retargeted authority.
-    registry.edit(id, metadata("server-b")).unwrap();
-    let cleared = ServerRegistry::load(storage).unwrap();
-    let snapshot = cleared.snapshot(id).unwrap();
-    let server = snapshot.server();
-    assert!(!server.allows_grok_install("0.1.0"));
-    assert!(!server.allows_provision("0.1.0"));
-}
-
-#[test]
-fn legacy_grok_field_absent_and_corrupt_grok_consent_preserve_originals() {
+fn retired_grok_consent_in_saved_records_is_ignored_and_never_written() {
     fn with_bytes(bytes: Vec<u8>) -> Storage {
         let storage = Storage::default();
         storage.0.borrow_mut().bytes = Some(bytes);
@@ -344,40 +289,56 @@ fn legacy_grok_field_absent_and_corrupt_grok_consent_preserve_originals() {
     let storage = Storage::default();
     let mut registry = ServerRegistry::load(storage.clone()).unwrap();
     let id = registry.add(metadata("server-a")).unwrap();
-    registry.set_grok_consent(id, Some("0.1.0".into())).unwrap();
+    registry.set_consent(id, Some("0.1.0".into())).unwrap();
     let bytes = storage.0.borrow().bytes.clone().unwrap();
-    let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    // A schema-v1 document written before the Grok consent kind loads with
-    // that consent absent.
-    let mut legacy = value.clone();
-    for server in legacy["servers"].as_array_mut().unwrap() {
-        server.as_object_mut().unwrap().remove("grok_consent");
+    let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        original["servers"][0].get("grok_consent").is_none(),
+        "a new record never persists the retired approval"
+    );
+
+    // Records written by earlier builds: an approval for the shipped version,
+    // for another version and a corrupt one behave exactly like none, and the
+    // record's other fields load unchanged.
+    for legacy in [
+        serde_json::json!({ "version": "0.1.0" }),
+        serde_json::json!({ "version": "0.0.1" }),
+        serde_json::json!({ "version": "" }),
+        serde_json::json!(null),
+    ] {
+        let mut value = original.clone();
+        value["servers"][0]["grok_consent"] = legacy.clone();
+        let restarted = ServerRegistry::load(with_bytes(serde_json::to_vec(&value).unwrap()))
+            .unwrap_or_else(|error| panic!("legacy {legacy} must load: {error:?}"));
+        let snapshot = restarted.snapshot(id).unwrap();
+        let server = snapshot.server();
+        assert_eq!(server.metadata(), &metadata("server-a"));
+        assert!(server.allows_provision("0.1.0"));
+        assert_eq!(restarted.servers().len(), 1);
     }
-    let legacy = serde_json::to_vec(&legacy).unwrap();
-    let restarted = ServerRegistry::load(with_bytes(legacy)).unwrap();
-    assert!(!restarted
-        .snapshot(id)
-        .unwrap()
-        .server()
-        .allows_grok_install("0.1.0"));
-    // A corrupt grok consent version is rejected without overwriting.
-    value["servers"][0]["grok_consent"] = serde_json::json!({ "version": "" });
-    let corrupt = serde_json::to_vec(&value).unwrap();
-    let keeper = with_bytes(corrupt.clone());
+
+    // A later write by this build drops the field and keeps the rest.
+    let mut value = original.clone();
+    value["servers"][0]["grok_consent"] = serde_json::json!({ "version": "0.1.0" });
+    let legacy_storage = with_bytes(serde_json::to_vec(&value).unwrap());
+    let mut restarted = ServerRegistry::load(legacy_storage.clone()).unwrap();
+    restarted.set_consent(id, None).unwrap();
+    restarted.set_consent(id, Some("0.1.0".into())).unwrap();
+    let rewritten: serde_json::Value =
+        serde_json::from_slice(&legacy_storage.0.borrow().bytes.clone().unwrap()).unwrap();
+    assert_eq!(rewritten, original, "only the retired field disappears");
+
+    // Unknown fields stay rejected under the closed schema, and the corrupt
+    // original is preserved without a write.
+    value["servers"][0]["made_up"] = serde_json::json!(1);
+    let unknown = serde_json::to_vec(&value).unwrap();
+    let keeper = with_bytes(unknown.clone());
     assert!(matches!(
         ServerRegistry::load(keeper.clone()),
         Err(RegistryError::Corrupt)
     ));
-    assert_eq!(keeper.0.borrow().bytes.clone(), Some(corrupt));
+    assert_eq!(keeper.0.borrow().bytes.clone(), Some(unknown));
     assert_eq!(keeper.0.borrow().writes, 0);
-    // Unknown fields stay rejected under the closed schema.
-    value["servers"][0]["made_up"] = serde_json::json!(1);
-    let unknown = serde_json::to_vec(&value).unwrap();
-    assert!(matches!(
-        ServerRegistry::load(with_bytes(unknown)),
-        Err(RegistryError::Corrupt)
-    ));
-    let _ = id;
 }
 
 #[test]
