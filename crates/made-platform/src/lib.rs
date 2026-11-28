@@ -3159,6 +3159,10 @@ pub use detach::{
 };
 pub use detach::{kill_child_and_group, kill_reaped_child_group, own_process_group};
 pub use file_replace::{create_replacement_file, finish_replacement_file};
+
+/// Path of the operating system's null device: reading it is empty and nothing
+/// can be created below it, so a hooks directory set to it holds no hook.
+pub const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 pub use open_url::{open_url, url_helper_file_name};
 pub use process::{process_parent, process_parent_map};
 pub use shell_integration::{

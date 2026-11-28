@@ -1149,3 +1149,844 @@ fn local_screen_reads_never_run_a_repository_fsmonitor_hook() {
     ));
     assert!(!marker.exists(), "the repository's fsmonitor hook ran");
 }
+
+// --- change diff reads (explorer-editing-and-git-actions, D1) -----------------
+
+#[cfg(unix)]
+mod diff_reads {
+    use super::*;
+    use made_app::worktree::{
+        DiffContent, DiffRequest, DiffSide, GitDiffRead, GitDiffReads, GitGate,
+    };
+    use made_explorer::root_switch::RootGeneration;
+    use std::time::Instant;
+
+    fn request(side: DiffSide, path: &str) -> DiffRequest {
+        DiffRequest {
+            side,
+            path: path.into(),
+            original: None,
+        }
+    }
+
+    fn gate(generation: u64, epoch: u64) -> GitGate {
+        GitGate {
+            generation: RootGeneration::new(generation),
+            epoch,
+        }
+    }
+
+    fn drain(
+        reads: &mut GitDiffReads,
+        current: GitGate,
+        wait: Duration,
+    ) -> Vec<made_app::worktree::GitDiffReply> {
+        let deadline = Instant::now() + wait;
+        let mut replies = Vec::new();
+        while Instant::now() < deadline {
+            replies.extend(reads.poll(current));
+            if !replies.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        replies
+    }
+
+    #[test]
+    fn the_diff_reads_are_read_only_allowlist_entries() {
+        let diffs = [
+            GitCommand::DiffStaged,
+            GitCommand::DiffWorkingTree,
+            GitCommand::DiffUntracked,
+        ];
+        assert_eq!(GitCommand::ALL.len(), 17);
+        assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
+        for command in diffs {
+            assert!(is_read_only_git_args(command.args()), "{}", command.label());
+            assert!(READ_ONLY_GIT_ARGUMENTS.contains(&command.args()));
+            assert!(command.args().contains(&"--no-ext-diff"));
+            assert!(command.args().contains(&"--no-textconv"));
+        }
+        // Nothing else that writes or converts is in the set.
+        for args in READ_ONLY_GIT_ARGUMENTS {
+            let verb = args[0];
+            assert!(
+                [
+                    "rev-parse",
+                    "worktree",
+                    "log",
+                    "status",
+                    "config",
+                    "diff",
+                    "for-each-ref",
+                    "symbolic-ref",
+                    "remote"
+                ]
+                .contains(&verb),
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["diff", "--ext-diff", "--"][..],
+            &["diff", "HEAD"],
+            &["show", "HEAD"],
+            &["apply", "--index", "p.patch"],
+            &["checkout", "--", "a.txt"],
+            &["restore", "--staged", "a.txt"],
+            &["add", "-N", "a.txt"],
+        ] {
+            assert!(!is_read_only_git_args(args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn diff_reads_run_off_the_ui_thread_tagged_with_the_root_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = fs::canonicalize({
+            let main = temp.path().join("main");
+            init_repo(&main);
+            fs::write(main.join("README.md"), "# changed\n").unwrap();
+            main
+        })
+        .unwrap();
+        // Diff reads take a second; everything else is the real git.
+        let slow_git = script_in(
+            temp.path(),
+            "slow-git",
+            "#!/bin/sh\ncase \"$*\" in *' diff '*) sleep 1 ;; esac\nexec git \"$@\"\n",
+        );
+        let mut reads = GitDiffReads::new(GitRunner::with_program(&slow_git));
+        let started = Instant::now();
+        reads.request(
+            gate(7, 0),
+            main.clone(),
+            request(DiffSide::WorkingTree, "README.md"),
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "requesting a diff blocked the caller"
+        );
+        assert!(
+            reads.poll(gate(7, 0)).is_empty(),
+            "the read is still running"
+        );
+        let replies = drain(&mut reads, gate(7, 0), Duration::from_secs(20));
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].generation, RootGeneration::new(7));
+        assert_eq!(replies[0].epoch, 0);
+        assert_eq!(
+            replies[0].request,
+            request(DiffSide::WorkingTree, "README.md")
+        );
+        let GitDiffRead::Ready(diff) = &replies[0].read else {
+            panic!("{:?}", replies[0].read);
+        };
+        assert!(matches!(&diff.content, DiffContent::Text(hunks) if hunks.len() == 1));
+    }
+
+    #[test]
+    fn replies_of_a_previous_root_or_connection_are_not_applied() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = fs::canonicalize({
+            let main = temp.path().join("main");
+            init_repo(&main);
+            fs::write(main.join("README.md"), "# changed\n").unwrap();
+            main
+        })
+        .unwrap();
+        let mut reads = GitDiffReads::new(runner());
+        let wait = Duration::from_millis(1500);
+
+        // The root changed (generation 8) while the diff of generation 7 ran.
+        reads.request(
+            gate(7, 0),
+            main.clone(),
+            request(DiffSide::WorkingTree, "README.md"),
+        );
+        assert!(drain(&mut reads, gate(8, 0), wait).is_empty());
+        // The connection changed (epoch 4) while the diff of epoch 3 ran.
+        reads.request(
+            gate(8, 3),
+            main.clone(),
+            request(DiffSide::WorkingTree, "README.md"),
+        );
+        assert!(drain(&mut reads, gate(8, 4), wait).is_empty());
+        // Closing the diff drops the read in flight.
+        reads.request(
+            gate(9, 0),
+            main.clone(),
+            request(DiffSide::WorkingTree, "README.md"),
+        );
+        reads.clear();
+        assert!(drain(&mut reads, gate(9, 0), wait).is_empty());
+        // A matching generation and epoch is applied.
+        reads.request(
+            gate(9, 0),
+            main.clone(),
+            request(DiffSide::WorkingTree, "README.md"),
+        );
+        assert_eq!(
+            drain(&mut reads, gate(9, 0), Duration::from_secs(20)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn only_the_newest_diff_request_is_answered() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = fs::canonicalize({
+            let main = temp.path().join("main");
+            init_repo(&main);
+            fs::write(main.join("README.md"), "# changed\n").unwrap();
+            fs::write(main.join("new.txt"), "new\n").unwrap();
+            main
+        })
+        .unwrap();
+        let log = temp.path().join("diffs.log");
+        let slow_git = script_in(
+            temp.path(),
+            "slow-git",
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *' diff '*) echo \"$*\" >> '{}'; sleep 0.4 ;; esac\nexec git \"$@\"\n",
+                log.display()
+            ),
+        );
+        let mut reads = GitDiffReads::new(GitRunner::with_program(&slow_git));
+        let current = gate(1, 0);
+        reads.request(
+            current,
+            main.clone(),
+            request(DiffSide::WorkingTree, "README.md"),
+        );
+        // Let the first read start, then click through two more rows.
+        std::thread::sleep(Duration::from_millis(150));
+        reads.request(
+            current,
+            main.clone(),
+            request(DiffSide::Staged, "README.md"),
+        );
+        reads.request(
+            current,
+            main.clone(),
+            request(DiffSide::Untracked, "new.txt"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut replies = Vec::new();
+        while replies.is_empty() && Instant::now() < deadline {
+            replies.extend(reads.poll(current));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(900));
+        replies.extend(reads.poll(current));
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0].request, request(DiffSide::Untracked, "new.txt"));
+        let logged = fs::read_to_string(&log).unwrap();
+        assert!(
+            !logged.contains("--cached"),
+            "the superseded staged read still ran: {logged}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_reads_issue_only_allowlisted_invocations() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = fs::canonicalize({
+            let main = temp.path().join("main");
+            init_repo(&main);
+            fs::write(main.join("README.md"), "# changed\n").unwrap();
+            fs::write(main.join("new.txt"), "new\n").unwrap();
+            main
+        })
+        .unwrap();
+        let log = temp.path().join("git-args.log");
+        let logging_git = script_in(
+            temp.path(),
+            "logging-git",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec git \"$@\"\n",
+                log.display()
+            ),
+        );
+        let runner = GitRunner::with_program(&logging_git);
+        for (side, path) in [
+            (DiffSide::Staged, "README.md"),
+            (DiffSide::WorkingTree, "README.md"),
+            (DiffSide::Untracked, "new.txt"),
+        ] {
+            assert!(matches!(
+                runner.read_diff(&main, &request(side, path)),
+                GitDiffRead::Ready(_)
+            ));
+        }
+        let logged = fs::read_to_string(&log).unwrap();
+        let mut diffs = 0;
+        for line in logged.lines() {
+            let (settings, rest) = line.split_once(" -C ").expect(line);
+            assert!(
+                settings.starts_with(
+                    "-c core.fsmonitor=false -c log.showSignature=false -c protocol.allow=never "
+                ),
+                "{line}"
+            );
+            let args = READ_ONLY_GIT_ARGUMENTS
+                .iter()
+                .find(|args| {
+                    rest.contains(&format!(" {} ", args.join(" ")))
+                        || rest.ends_with(&format!(" {}", args.join(" ")))
+                })
+                .unwrap_or_else(|| panic!("not a read-only git invocation: {line}"));
+            if args[0] == "diff" {
+                diffs += 1;
+                assert!(!line.contains("--ext-diff "), "{line}");
+            }
+        }
+        assert_eq!(diffs, 3, "{logged}");
+    }
+}
+
+// --- branch reads and writes (explorer-editing-and-git-actions, E1) ---------------
+
+#[cfg(unix)]
+mod branch_ops {
+    use super::*;
+    use made_app::worktree::{
+        is_branch_write_args, BranchBusy, BranchListRead, BranchOps, BranchOutcome, BranchReply,
+        BranchWrite, GitGate, BRANCH_WRITE_ARGUMENTS,
+    };
+    use made_explorer::root_switch::RootGeneration;
+    use std::time::Instant;
+
+    fn gate(generation: u64, epoch: u64) -> GitGate {
+        GitGate {
+            generation: RootGeneration::new(generation),
+            epoch,
+        }
+    }
+
+    fn repository(temp: &Path) -> PathBuf {
+        let main = temp.join("main");
+        init_repo(&main);
+        run_git(&main, &["branch", "feature"]);
+        run_git(&main, &["branch", "fix-b"]);
+        fs::canonicalize(main).unwrap()
+    }
+
+    fn drain(ops: &mut BranchOps, current: GitGate, wait: Duration) -> Vec<BranchReply> {
+        let deadline = Instant::now() + wait;
+        let mut replies = Vec::new();
+        while Instant::now() < deadline {
+            replies.extend(ops.poll(current));
+            if !replies.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        replies
+    }
+
+    fn switch(name: &str) -> BranchWrite {
+        BranchWrite::Switch { name: name.into() }
+    }
+
+    #[test]
+    fn the_only_writes_are_the_three_branch_operations() {
+        assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 4);
+        for args in BRANCH_WRITE_ARGUMENTS {
+            assert!(is_branch_write_args(args));
+            assert!(!is_read_only_git_args(args));
+            assert!(["switch", "branch"].contains(&args[0]));
+        }
+        for args in [
+            &["branch", "-D", "x"][..],
+            &["switch", "--force", "x"],
+            &["reset", "--hard"],
+            &["stash", "push"],
+            &["commit", "-m", "x"],
+        ] {
+            assert!(!is_branch_write_args(args), "{args:?}");
+            assert!(!is_read_only_git_args(args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn branch_reads_and_writes_run_off_the_ui_thread_with_one_write_at_a_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        // A switch takes a second; everything else is the real git.
+        let slow_git = script_in(
+            temp.path(),
+            "slow-git",
+            "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep 1 ;; esac\nexec git \"$@\"\n",
+        );
+        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
+        let current = gate(3, 0);
+        let started = Instant::now();
+        ops.request_list(current, main.clone());
+        assert_eq!(ops.write(current, main.clone(), switch("feature")), Ok(()));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "requesting blocked the caller"
+        );
+        assert!(ops.is_writing());
+        // No second write starts while one runs.
+        assert_eq!(
+            ops.write(current, main.clone(), switch("fix-b")),
+            Err(BranchBusy)
+        );
+        let mut replies = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while replies.len() < 2 && Instant::now() < deadline {
+            replies.extend(ops.poll(current));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!ops.is_writing());
+        let BranchReply::List {
+            generation,
+            epoch,
+            read,
+        } = &replies[0]
+        else {
+            panic!("{replies:?}");
+        };
+        assert_eq!((*generation, *epoch), (RootGeneration::new(3), 0));
+        let BranchListRead::Ready(list) = read else {
+            panic!("{read:?}");
+        };
+        assert_eq!(list.current.as_deref(), Some("main"));
+        let BranchReply::Write {
+            generation,
+            epoch,
+            write,
+            outcome,
+        } = &replies[1]
+        else {
+            panic!("{replies:?}");
+        };
+        assert_eq!((*generation, *epoch), (RootGeneration::new(3), 0));
+        assert_eq!(write, &switch("feature"));
+        assert_eq!(outcome, &BranchOutcome::Done);
+        assert_eq!(
+            run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "feature"
+        );
+        // The next write is accepted once the first finished.
+        assert_eq!(ops.write(current, main.clone(), switch("main")), Ok(()));
+        assert_eq!(drain(&mut ops, current, Duration::from_secs(20)).len(), 1);
+    }
+
+    #[test]
+    fn results_of_a_previous_root_or_connection_are_not_applied_but_the_write_is_not_rolled_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let mut ops = BranchOps::new(runner());
+        let wait = Duration::from_millis(1500);
+
+        // The root changed while the switch ran.
+        assert_eq!(
+            ops.write(gate(1, 0), main.clone(), switch("feature")),
+            Ok(())
+        );
+        assert!(drain(&mut ops, gate(2, 0), wait).is_empty());
+        assert_eq!(
+            run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "feature"
+        );
+        assert!(!ops.is_writing());
+        // The connection changed while it ran.
+        assert_eq!(ops.write(gate(2, 5), main.clone(), switch("main")), Ok(()));
+        assert!(drain(&mut ops, gate(2, 6), wait).is_empty());
+        assert_eq!(
+            run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "main"
+        );
+        // The same for list reads.
+        ops.request_list(gate(2, 6), main.clone());
+        assert!(drain(&mut ops, gate(3, 6), wait).is_empty());
+        // A matching gate is applied.
+        ops.request_list(gate(3, 6), main.clone());
+        let replies = drain(&mut ops, gate(3, 6), Duration::from_secs(20));
+        assert!(matches!(
+            replies.as_slice(),
+            [BranchReply::List {
+                read: BranchListRead::Ready(_),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_refusal_comes_back_as_git_s_message_and_changes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        run_git(&main, &["switch", "-q", "feature"]);
+        fs::write(main.join("README.md"), "feature\n").unwrap();
+        run_git(&main, &["commit", "-q", "-am", "feature"]);
+        run_git(&main, &["switch", "-q", "main"]);
+        fs::write(main.join("README.md"), "local edit\n").unwrap();
+        let mut ops = BranchOps::new(runner());
+        let current = gate(1, 0);
+        assert_eq!(ops.write(current, main.clone(), switch("feature")), Ok(()));
+        let replies = drain(&mut ops, current, Duration::from_secs(20));
+        let [BranchReply::Write {
+            outcome: BranchOutcome::Refused { message },
+            ..
+        }] = replies.as_slice()
+        else {
+            panic!("{replies:?}");
+        };
+        assert!(message.contains("README.md"), "{message}");
+        assert_eq!(
+            run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "main"
+        );
+        assert_eq!(
+            fs::read_to_string(main.join("README.md")).unwrap(),
+            "local edit\n"
+        );
+    }
+
+    #[test]
+    fn the_wrapper_issues_only_allowlisted_invocations() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let log = temp.path().join("git-args.log");
+        let logging_git = script_in(
+            temp.path(),
+            "logging-git",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec git \"$@\"\n",
+                log.display()
+            ),
+        );
+        let runner = GitRunner::with_program(&logging_git);
+        assert!(matches!(
+            runner.read_branches(&main),
+            BranchListRead::Ready(_)
+        ));
+        for write in [
+            BranchWrite::Create {
+                name: "topic".into(),
+            },
+            switch("main"),
+            BranchWrite::Delete {
+                name: "topic".into(),
+            },
+        ] {
+            assert_eq!(runner.write_branch(&main, &write), BranchOutcome::Done);
+        }
+        let logged = fs::read_to_string(&log).unwrap();
+        let (mut reads, mut writes) = (0, 0);
+        for line in logged.lines() {
+            let (_, rest) = line.split_once(" -C ").expect(line);
+            let is_read = READ_ONLY_GIT_ARGUMENTS
+                .iter()
+                .any(|args| rest.ends_with(&format!(" {}", args.join(" "))));
+            let is_write = BRANCH_WRITE_ARGUMENTS
+                .iter()
+                .any(|args| rest.contains(&format!(" {} ", args.join(" "))));
+            assert!(is_read || is_write, "not an allowlisted invocation: {line}");
+            if is_write {
+                writes += 1;
+                assert!(line.contains("-c core.hooksPath=/dev/null"), "{line}");
+            } else {
+                reads += 1;
+            }
+        }
+        assert!(reads >= 2 && writes == 3, "{logged}");
+    }
+}
+
+// --- review findings ---------------------------------------------------------------
+
+#[cfg(unix)]
+mod review_findings {
+    use super::*;
+    use made_app::worktree::{
+        BranchListRead, BranchOps, BranchOutcome, BranchReply, BranchWrite, DiffRequest, DiffSide,
+        GitDiffRead, GitDiffReads, GitGate, BRANCH_PENDING_AFTER,
+    };
+    use made_explorer::root_switch::RootGeneration;
+    use std::time::Instant;
+
+    fn gate(generation: u64, epoch: u64) -> GitGate {
+        GitGate {
+            generation: RootGeneration::new(generation),
+            epoch,
+        }
+    }
+
+    fn repository(temp: &Path) -> PathBuf {
+        let main = temp.join("main");
+        init_repo(&main);
+        run_git(&main, &["branch", "feature"]);
+        fs::canonicalize(main).unwrap()
+    }
+
+    fn slow_switch_git(temp: &Path, seconds: &str) -> PathBuf {
+        script_in(
+            temp,
+            "slow-switch-git",
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep {seconds} ;; esac\nexec git \"$@\"\n"
+            ),
+        )
+    }
+
+    fn switch(name: &str) -> BranchWrite {
+        BranchWrite::Switch { name: name.into() }
+    }
+
+    fn collect(ops: &mut BranchOps, current: GitGate, count: usize) -> Vec<BranchReply> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut replies = Vec::new();
+        while replies.len() < count && Instant::now() < deadline {
+            replies.extend(ops.poll(current));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        replies
+    }
+
+    #[test]
+    fn a_diff_worker_that_cannot_start_answers_unavailable_instead_of_loading_forever() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let mut reads = GitDiffReads::new(runner()).without_worker();
+        let current = gate(1, 0);
+        let request = DiffRequest {
+            side: DiffSide::WorkingTree,
+            path: "README.md".into(),
+            original: None,
+        };
+        reads.request(current, main, request.clone());
+        let replies = reads.poll(current);
+        assert_eq!(
+            replies.len(),
+            1,
+            "no answer for a worker that never started"
+        );
+        assert_eq!(replies[0].request, request);
+        assert!(matches!(replies[0].read, GitDiffRead::Unavailable { .. }));
+    }
+
+    #[test]
+    fn a_branch_worker_that_cannot_start_answers_unavailable_and_is_not_left_busy() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let mut ops = BranchOps::new(runner()).without_worker();
+        let current = gate(1, 0);
+        ops.request_list(current, main.clone());
+        assert!(matches!(
+            ops.poll(current).as_slice(),
+            [BranchReply::List {
+                read: BranchListRead::Unavailable { .. },
+                ..
+            }]
+        ));
+        assert_eq!(ops.write(current, main, switch("feature")), Ok(()));
+        assert!(!ops.is_writing());
+        assert!(matches!(
+            ops.poll(current).as_slice(),
+            [BranchReply::Write {
+                outcome: BranchOutcome::Unavailable { .. },
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_slow_write_is_reported_pending_and_its_result_still_arrives() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let slow_git = script_in(
+            temp.path(),
+            "slow-git",
+            "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep 1.5 ;; esac\nexec git \"$@\"\n",
+        );
+        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git))
+            .with_soft_deadline(Duration::from_millis(300));
+        let current = gate(2, 0);
+        assert_eq!(ops.write(current, main.clone(), switch("feature")), Ok(()));
+        let replies = collect(&mut ops, current, 2);
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [
+                    BranchReply::Pending { write, .. },
+                    BranchReply::Write { outcome: BranchOutcome::Done, .. },
+                ] if *write == switch("feature")
+            ),
+            "{replies:?}"
+        );
+        assert!(!ops.is_writing());
+        assert_eq!(
+            run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "feature"
+        );
+        assert!(!main.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn abandon_on_quit_kills_a_running_write_and_its_children() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let pid_file = temp.path().join("child.pid");
+        let slow_git = script_in(
+            temp.path(),
+            "slow-git",
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep 30 &\necho $! > '{}'\nwait ;; esac\nexec git \"$@\"\n",
+                pid_file.display()
+            ),
+        );
+        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
+        assert_eq!(ops.write(gate(1, 0), main, switch("feature")), Ok(()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pid_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+        let quitting = Instant::now();
+        ops.abandon_on_quit();
+        assert!(
+            quitting.elapsed() < Duration::from_secs(5),
+            "quitting waited for git"
+        );
+        // Dead (or a zombie waiting to be reaped) the moment quitting returns.
+        let state = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .unwrap_or_default();
+        assert!(
+            state.is_empty() || state.starts_with('Z'),
+            "the write's child was still running after quitting: {state:?}"
+        );
+    }
+
+    #[test]
+    fn dropping_the_operations_does_not_kill_a_running_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let slow_git = slow_switch_git(temp.path(), "1.2");
+        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
+        assert_eq!(
+            ops.write(gate(1, 0), main.clone(), switch("feature")),
+            Ok(())
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        drop(ops);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]) == "feature" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the write was killed when the operations were dropped"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!main.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn a_list_read_is_answered_while_a_write_is_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let slow_git = slow_switch_git(temp.path(), "2.5");
+        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
+        let current = gate(1, 0);
+        assert_eq!(ops.write(current, main.clone(), switch("feature")), Ok(()));
+        std::thread::sleep(Duration::from_millis(300));
+        ops.request_list(current, main);
+        let deadline = Instant::now() + Duration::from_millis(1800);
+        let mut replies = Vec::new();
+        while replies.is_empty() && Instant::now() < deadline {
+            replies.extend(ops.poll(current));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [BranchReply::List {
+                    read: BranchListRead::Ready(_),
+                    ..
+                }]
+            ),
+            "the list read waited behind the write: {replies:?}"
+        );
+        assert!(ops.is_writing(), "the write was already done");
+        assert_eq!(collect(&mut ops, current, 1).len(), 1);
+    }
+
+    #[test]
+    fn a_write_is_reported_pending_after_three_seconds_by_default() {
+        assert_eq!(BRANCH_PENDING_AFTER, Duration::from_secs(3));
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let slow_git = slow_switch_git(temp.path(), "3.6");
+        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
+        let current = gate(1, 0);
+        let started = Instant::now();
+        assert_eq!(ops.write(current, main, switch("feature")), Ok(()));
+        let replies = collect(&mut ops, current, 2);
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [
+                    BranchReply::Pending { .. },
+                    BranchReply::Write {
+                        outcome: BranchOutcome::Done,
+                        ..
+                    },
+                ]
+            ),
+            "{replies:?}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(3500));
+    }
+
+    /// A descendant that inherited git's pipes and outlives it must not hold
+    /// the worker: the list read returns, and the descendant is swept.
+    #[test]
+    fn a_descendant_holding_the_pipes_does_not_stall_the_worker() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let pid_file = temp.path().join("holder.pid");
+        let holding_git = script_in(
+            temp.path(),
+            "holding-git",
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *for-each-ref*) sleep 30 &\necho $! > '{}'\nexit 0 ;; esac\nexec git \"$@\"\n",
+                pid_file.display()
+            ),
+        );
+        let mut ops = BranchOps::new(GitRunner::with_program(&holding_git));
+        let current = gate(1, 0);
+        let started = Instant::now();
+        ops.request_list(current, main);
+        let replies = collect(&mut ops, current, 1);
+        assert_eq!(replies.len(), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "the read waited for the holder: {:?}",
+            started.elapsed()
+        );
+        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = Command::new("kill")
+                .args(["-0", &pid])
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the pipe holder survived");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
