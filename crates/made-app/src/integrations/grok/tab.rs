@@ -89,11 +89,10 @@ impl GrokTabState {
     /// Keep the diagnostics row for the next snapshot. `remote_hooks_ready` is
     /// whether the tab's remote Grok is running with its hooks ready.
     pub(crate) fn set_diagnostics(&mut self, row: GrokDiagnosticsRow, remote_hooks_ready: bool) {
-        // Consent authorizes Made's installer, not hooks a user installed.
-        // Keep transport, detection, install and not-running rows unchanged.
-        let hooks_ready = remote_hooks_ready
-            && (row == GrokDiagnosticsRow::REMOTE_HOOKS_NOT_APPROVED
-                || row == GrokDiagnosticsRow::REMOTE_INSTALL_PENDING);
+        // Hooks a user installed supply full activity before Made's own install
+        // has run. Keep transport, detection, install and not-running rows
+        // unchanged.
+        let hooks_ready = remote_hooks_ready && row == GrokDiagnosticsRow::REMOTE_INSTALL_PENDING;
         self.diagnostics = if hooks_ready {
             GrokDiagnosticsRow::READY
         } else {

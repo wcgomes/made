@@ -428,7 +428,7 @@ fn grok_plugin_install_command_runs_only_the_staged_companion_in_install_mode() 
             stdin_record.display()
         ),
     );
-    // The fixed SSH command itself must never invoke grok; the consented
+    // The fixed SSH command itself must never invoke grok; the automatic
     // companion install mode owns the official installer call.
     let tools = temp.path().join("tools");
     std::fs::create_dir_all(&tools).unwrap();

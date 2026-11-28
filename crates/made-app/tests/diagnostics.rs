@@ -913,7 +913,7 @@ fn remote_grok_rows_follow_the_owning_tab_tier_honestly() {
     use made_app::diagnostics::{remote_grok_row, RemoteGrokInstallOutcome};
 
     // Before the SSH session attaches, nothing remote may be claimed.
-    let row = remote_grok_row(false, false, None, true, None, false, true);
+    let row = remote_grok_row(false, false, None, true, None, true);
     assert_eq!(row.pill, made_app::diagnostics::DiagnosticsPill::Inactive);
     assert!(
         row.sentence.contains("not known yet"),
@@ -930,7 +930,6 @@ fn remote_grok_rows_follow_the_owning_tab_tier_honestly() {
         true,
         Some(RemoteGrokInstallOutcome::Succeeded),
         true,
-        true,
     );
     assert_eq!(row.pill, made_app::diagnostics::DiagnosticsPill::Degraded);
     assert!(
@@ -944,7 +943,7 @@ fn remote_grok_rows_follow_the_owning_tab_tier_honestly() {
         row.sentence
     );
     // The same transport failure with nothing running stays transport-shaped.
-    let row = remote_grok_row(true, false, None, true, None, false, false);
+    let row = remote_grok_row(true, false, None, true, None, false);
     assert!(
         row.sentence.contains("SSH transport is disconnected"),
         "{}",
@@ -952,7 +951,7 @@ fn remote_grok_rows_follow_the_owning_tab_tier_honestly() {
     );
 
     // Grok was not detected by this tab's own probe.
-    let row = remote_grok_row(false, true, None, false, None, false, true);
+    let row = remote_grok_row(false, true, None, false, None, true);
     assert_eq!(row.pill, made_app::diagnostics::DiagnosticsPill::Inactive);
     assert!(
         row.sentence.contains("not detected on this server"),
@@ -967,7 +966,6 @@ fn remote_grok_rows_follow_the_owning_tab_tier_honestly() {
         None,
         true,
         Some(RemoteGrokInstallOutcome::Running),
-        true,
         false,
     );
     assert!(
@@ -982,7 +980,7 @@ fn remote_grok_rows_follow_the_owning_tab_tier_honestly() {
         Some(RemoteGrokInstallOutcome::Succeeded),
         Some(RemoteGrokInstallOutcome::Failed { reason: None }),
     ] {
-        let row = remote_grok_row(false, true, None, true, install, true, false);
+        let row = remote_grok_row(false, true, None, true, install, false);
         assert!(
             row.sentence.contains("Grok Build is not running."),
             "install {install:?} with nothing open: {}",
@@ -990,9 +988,9 @@ fn remote_grok_rows_follow_the_owning_tab_tier_honestly() {
         );
     }
 
-    // Inventory tier without consent: the reason says the install was not
-    // approved, and never claims hook readiness.
-    let row = remote_grok_row(false, true, None, true, None, false, true);
+    // Inventory tier before the automatic install has run: the reason says
+    // so, never claims hook readiness and never mentions an approval.
+    let row = remote_grok_row(false, true, None, true, None, true);
     assert_eq!(row.pill, made_app::diagnostics::DiagnosticsPill::Degraded);
     assert!(
         row.sentence.contains("hooks are unavailable"),
@@ -1000,16 +998,13 @@ fn remote_grok_rows_follow_the_owning_tab_tier_honestly() {
         row.sentence
     );
     assert!(
-        row.sentence.contains("not approved"),
-        "the inventory reason names the missing approval: {}",
-        row.sentence
-    );
-
-    // Consent granted but the install has not run in this session.
-    let row = remote_grok_row(false, true, None, true, None, true, true);
-    assert!(
         row.sentence.contains("has not run on this server yet"),
         "{}",
+        row.sentence
+    );
+    assert!(
+        !row.sentence.to_lowercase().contains("approv"),
+        "no remote Grok state asks for or names an approval: {}",
         row.sentence
     );
 
@@ -1022,7 +1017,6 @@ fn remote_grok_rows_follow_the_owning_tab_tier_honestly() {
         Some(RemoteGrokInstallOutcome::Failed {
             reason: Some("install-failed"),
         }),
-        true,
         true,
     );
     assert!(
@@ -1043,31 +1037,150 @@ fn remote_grok_rows_follow_the_owning_tab_tier_honestly() {
             reason: Some("install-failed"),
         }),
     ] {
-        for consented in [false, true] {
-            for (detected, running) in [(false, false), (true, false), (true, true)] {
-                let row = remote_grok_row(false, detected, None, consented, install, running, true);
-                assert!(
-                    !row.sentence.to_lowercase().contains("python"),
-                    "{install:?}: {}",
-                    row.sentence
-                );
-            }
+        for (detected, running) in [(false, false), (true, false), (true, true)] {
+            let row = remote_grok_row(false, true, None, detected, install, running);
+            assert!(
+                !row.sentence.to_lowercase().contains("python"),
+                "{install:?}: {}",
+                row.sentence
+            );
         }
     }
 
-    // A successful install is ready while a session is open; it stays ready
-    // even after a withdrawal, because Made never uninstalls.
+    // A successful install is ready while a session is open and discloses
+    // that hooks apply only to sessions started after the install.
     let row = remote_grok_row(
         false,
         true,
         None,
         true,
         Some(RemoteGrokInstallOutcome::Succeeded),
-        false,
         true,
     );
     assert_eq!(row.pill, made_app::diagnostics::DiagnosticsPill::Ready);
-    assert_eq!(row.sentence, "Grok Build session follow is ready.");
+    assert!(
+        row.sentence
+            .starts_with("Grok Build session follow is ready."),
+        "{}",
+        row.sentence
+    );
+    assert!(
+        row.sentence
+            .contains("only to Grok sessions started after the install"),
+        "ready carries the after-install disclosure: {}",
+        row.sentence
+    );
+
+    // Installing carries the same disclosure; a failed install reports hooks
+    // unavailable with its reason and claims no readiness.
+    let installing = remote_grok_row(
+        false,
+        true,
+        None,
+        true,
+        Some(RemoteGrokInstallOutcome::Running),
+        true,
+    );
+    assert!(
+        installing
+            .sentence
+            .starts_with("Installing the Grok Build plugin."),
+        "{}",
+        installing.sentence
+    );
+    assert!(
+        installing
+            .sentence
+            .contains("only to Grok sessions started after the install"),
+        "installing carries the after-install disclosure: {}",
+        installing.sentence
+    );
+    let failed = remote_grok_row(
+        false,
+        true,
+        None,
+        true,
+        Some(RemoteGrokInstallOutcome::Failed {
+            reason: Some("install-failed"),
+        }),
+        true,
+    );
+    assert!(
+        failed.sentence.ends_with(" Reason: install-failed."),
+        "the failed row carries the bounded reason: {}",
+        failed.sentence
+    );
+    // Every bounded reason is carried; no reason adds no suffix.
+    for reason in [
+        "grok-missing",
+        "staged-plugin-missing",
+        "install-failed",
+        "timeout",
+        "lock-unavailable",
+        "lock-timeout",
+        "needs-interactive-auth",
+    ] {
+        let row = remote_grok_row(
+            false,
+            true,
+            None,
+            true,
+            Some(RemoteGrokInstallOutcome::Failed {
+                reason: Some(reason),
+            }),
+            true,
+        );
+        assert!(
+            row.sentence.contains(&format!(" Reason: {reason}.")),
+            "{reason}: {}",
+            row.sentence
+        );
+        // Only the interactive-auth reason adds the human clause, after the
+        // bounded token.
+        assert_eq!(
+            row.sentence.contains("non-interactive login"),
+            reason == "needs-interactive-auth",
+            "{reason}: {}",
+            row.sentence
+        );
+        if reason == "needs-interactive-auth" {
+            assert!(
+                row.sentence.ends_with("the password entered this session."),
+                "{}",
+                row.sentence
+            );
+        } else {
+            assert!(
+                row.sentence.ends_with(&format!(" Reason: {reason}.")),
+                "{reason}: {}",
+                row.sentence
+            );
+        }
+    }
+    let generic = remote_grok_row(
+        false,
+        true,
+        None,
+        true,
+        Some(RemoteGrokInstallOutcome::Failed { reason: None }),
+        true,
+    );
+    assert!(
+        generic.sentence.ends_with("failed on this server."),
+        "{}",
+        generic.sentence
+    );
+    assert_eq!(
+        failed.pill,
+        made_app::diagnostics::DiagnosticsPill::Degraded
+    );
+    assert!(
+        failed.sentence.contains("hooks are unavailable")
+            && failed.sentence.contains("the plugin install failed")
+            && !failed.sentence.contains("ready"),
+        "{}",
+        failed.sentence
+    );
 }
 
 #[test]
@@ -1105,7 +1218,6 @@ fn remote_grok_row_reaches_the_snapshot_and_copied_report() {
             reason: Some("install-failed"),
         }),
         true,
-        true,
     );
     view.set_remote_grok(report.clone());
     assert_eq!(view.row("grok status").unwrap().pill, report.pill);
@@ -1132,7 +1244,7 @@ fn remote_grok_failure_names_the_actual_failure_not_generic_transport() {
     // A vanished grok is an opening failure with its own sentence. It must not
     // be flattened into the generic transport row.
     let detail = "Grok was not detected on this server. Nothing ran locally.";
-    let row = remote_grok_row(true, false, Some(detail), false, None, false, false);
+    let row = remote_grok_row(true, false, Some(detail), false, None, false);
     assert_eq!(row.pill, made_app::diagnostics::DiagnosticsPill::Degraded);
     assert!(
         row.sentence
@@ -1148,7 +1260,7 @@ fn remote_grok_failure_names_the_actual_failure_not_generic_transport() {
 
     // Stage and companion failures use the same distinction.
     let detail = "A packaged companion file is missing. Made did not start a local shell.";
-    let row = remote_grok_row(true, false, Some(detail), true, None, false, false);
+    let row = remote_grok_row(true, false, Some(detail), true, None, false);
     assert!(
         row.sentence
             .contains("A packaged companion file is missing"),
@@ -1158,7 +1270,7 @@ fn remote_grok_failure_names_the_actual_failure_not_generic_transport() {
     assert!(!row.sentence.contains("SSH transport is disconnected"));
 
     // A later transport loss with no opening failure is still transport.
-    let row = remote_grok_row(true, false, None, true, None, false, false);
+    let row = remote_grok_row(true, false, None, true, None, false);
     assert!(
         row.sentence.contains("SSH transport is disconnected"),
         "{}",
@@ -1181,7 +1293,7 @@ fn remote_grok_failure_names_the_actual_failure_not_generic_transport() {
         "a real transport loss still reaches the copy: {text}"
     );
 
-    let row = remote_grok_row(true, false, Some(detail), true, None, false, false);
+    let row = remote_grok_row(true, false, Some(detail), true, None, false);
     view.set_remote_grok(row);
     let text = view.to_text();
     assert!(
@@ -1600,14 +1712,9 @@ mod copied_report_characterization {
                     reason: Some("install-failed"),
                 }),
                 true,
-                true,
             ),
-            RemoteGrok::NotDetected => {
-                remote_grok_row(false, true, None, false, None, false, false)
-            }
-            RemoteGrok::TransportDown => {
-                remote_grok_row(true, false, None, true, None, true, false)
-            }
+            RemoteGrok::NotDetected => remote_grok_row(false, true, None, false, None, false),
+            RemoteGrok::TransportDown => remote_grok_row(true, false, None, true, None, false),
         };
         view.set_remote_grok(report);
     }
@@ -1916,7 +2023,7 @@ recent log:\n";
                 RemoteGrok::InstallFailed,
                 (
                     "degraded",
-                    "Remote Grok Build session-status hooks are unavailable: the plugin install failed on this server.",
+                    "Remote Grok Build session-status hooks are unavailable: the plugin install failed on this server. Reason: install-failed.",
                 ),
             ),
             (

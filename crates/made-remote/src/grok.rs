@@ -1,9 +1,11 @@
-//! Bounded companion-side Grok Build ingestion and the consented installer.
+//! Bounded companion-side Grok Build ingestion and the automatic installer.
 //!
 //! Ingestion reads only the two Grok-native files named by SSH-10 under the
 //! remote user's existing Grok home (`$GROK_HOME`, else `~/.grok`):
 //! `active_sessions.json` about once a second, and `made-grok-status.jsonl`
-//! by append offset once — and only once — the consented install completed.
+//! by append offset once — and only once — a grok-made equal to or newer than
+//! the shipped one is installed, whether Made's automatic install or the user
+//! put it there.
 //! A row or event belongs to this tab only when its process id is the tab's
 //! managed PTY child or a live descendant of it. Hook lines carry the Grok
 //! parent pid the hook ran under, so owned events apply immediately, while
@@ -11,7 +13,8 @@
 //! There is no Grok-home write here, no host-style path canonicalization, and
 //! no other file access.
 //!
-//! The consented installer is a separate explicit mode: it needs no
+//! The automatic installer is a separate explicit mode the desktop starts after
+//! the companion is staged or verified: it needs no
 //! interpreter, compares dotted numeric `plugin.json` versions, skips equal or
 //! newer installs, and runs the official `grok plugin install <staged>
 //! --trust` exactly once per missing/older version under a private lock and a
@@ -61,7 +64,7 @@ const ANCESTRY_MAX_HOPS: usize = 32;
 const SESSION_HINTS_MAX: usize = 512;
 /// Bounded installer poll interval.
 const INSTALL_POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// Total consented-install bound, including the private-lock wait.
+/// Total install bound, including the private-lock wait.
 pub const INSTALL_BUDGET: Duration = Duration::from_secs(120);
 
 /// The complete shipped grok-made package the companion stages beside
@@ -913,7 +916,7 @@ fn cmp_dotted(left: &[u64], right: &[u64]) -> Ordering {
 
 // -------------------------------------------------------------- installer
 
-/// One bounded consented install attempt. Every input is resolved by the
+/// One bounded install attempt. Every input is resolved by the
 /// caller; the function never reads the process environment.
 pub struct InstallInputs {
     pub grok: Option<PathBuf>,
@@ -945,7 +948,7 @@ impl InstallReport {
     pub fn failed(&self) -> bool {
         self.outcome == InstallOutcome::Failed
     }
-    /// One bounded JSON line on stdout for the consent command's consumer.
+    /// One bounded JSON line on stdout for the install command's consumer.
     pub fn line(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{\"outcome\":\"failed\"}".to_owned())
     }
