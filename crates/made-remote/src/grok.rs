@@ -14,12 +14,12 @@
 //! no other file access.
 //!
 //! The automatic installer is a separate explicit mode the desktop starts after
-//! the companion is staged or verified: it needs no
-//! interpreter, compares dotted numeric `plugin.json` versions, skips equal or
-//! newer installs, and runs the official `grok plugin install <staged>
-//! --trust` exactly once per missing/older version under a private lock and a
-//! hard time bound. It never edits `config.toml` and never redirects
-//! `GROK_HOME`.
+//! the companion is staged or verified: it needs no interpreter, compares
+//! `plugin.json` versions by their dotted numeric core (a prerelease or build
+//! suffix is ignored), skips equal or newer installs, and runs the official
+//! `grok plugin install <staged> --trust` exactly once per missing/older
+//! version under a private lock and a hard time bound. It never edits
+//! `config.toml` and never redirects `GROK_HOME`.
 use crate::protocol::{
     GrokActivity, GrokEventKind, GrokSessionEvent, GrokSessionInfo, GrokSessionSnapshot, Operation,
     RemotePath, MAX_PATH_BYTES,
@@ -853,7 +853,8 @@ fn read_limited(path: &Path) -> Option<String> {
 }
 
 /// The shipped manifest must name grok-made and carry a dotted numeric
-/// version, exactly like the local installer comparison.
+/// core version (a prerelease or build suffix is ignored), exactly like the
+/// local installer comparison.
 fn manifest_version(path: &Path) -> Option<Vec<u64>> {
     let text = read_limited(path)?;
     if json_string(&text, "name").as_deref() != Some("grok-made") {
@@ -885,7 +886,9 @@ fn installed_grok_made_version(home: &Path) -> Option<Vec<u64>> {
 }
 
 fn parse_dotted_version(text: &str) -> Option<Vec<u64>> {
-    let text = text.trim();
+    // A pre-release or build suffix (the `0.0.0-dev` development placeholder)
+    // does not change the numeric core that orders versions.
+    let text = text.trim().split(['-', '+']).next()?;
     if text.is_empty() {
         return None;
     }
@@ -1046,5 +1049,21 @@ pub fn install_grok_plugin(inputs: InstallInputs) -> InstallReport {
                 return failed("install-failed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn a_suffixed_version_orders_by_its_numeric_core() {
+        assert_eq!(parse_dotted_version("0.0.0-dev").unwrap(), vec![0, 0, 0]);
+        assert_eq!(
+            parse_dotted_version("0.10.0-beta+7").unwrap(),
+            vec![0, 10, 0]
+        );
+        assert!(parse_dotted_version("-dev").is_none());
+        assert!(parse_dotted_version("beta").is_none());
     }
 }

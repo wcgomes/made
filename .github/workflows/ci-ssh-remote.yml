@@ -47,6 +47,13 @@ jobs:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The release stamps the tag's version (REL-02) before anything is built,
+      # so the companions and plugins carry it; other runs keep 0.0.0-dev.
+      - name: Stamp the tag's version
+        if: ${{ inputs.release }}
+        shell: bash
+        run: bash .github/scripts/stamp-release-version.sh
+
       - name: Cache the glibc 2.31 build
         if: ${{ !inputs.release }}
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -147,6 +154,13 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
 
+      # The release stamps the tag's version (REL-02) before anything is built,
+      # so the companions and plugins carry it; other runs keep 0.0.0-dev.
+      - name: Stamp the tag's version
+        if: ${{ inputs.release }}
+        shell: bash
+        run: bash .github/scripts/stamp-release-version.sh
+
       - name: Cache Cargo
         if: ${{ !inputs.release }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -191,6 +205,13 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-pc-windows-msvc
+
+      # The release stamps the tag's version (REL-02) before anything is built,
+      # so the companions and plugins carry it; other runs keep 0.0.0-dev.
+      - name: Stamp the tag's version
+        if: ${{ inputs.release }}
+        shell: bash
+        run: bash .github/scripts/stamp-release-version.sh
 
       - name: Cache Cargo
         if: ${{ !inputs.release }}

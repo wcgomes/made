@@ -1,6 +1,6 @@
 {
   "name": "opencode-made",
-  "version": "0.2.1",
+  "version": "0.0.0-dev",
   "private": true,
   "type": "module",
   "description": "App-owned OpenCode v2 TUI plugin that reports session tabs to Made's loopback bridge",
