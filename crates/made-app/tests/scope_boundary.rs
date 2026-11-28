@@ -404,3 +404,67 @@ fn the_git_sources_name_no_other_git_verb() {
         }
     }
 }
+
+/// Write forms of the verbs the read set uses, and verbs that touch the index,
+/// refs, notes, submodules or large-file state, stay out of every source and
+/// out of the allowlists; `spawn` takes a typed template, not argument text.
+#[test]
+fn no_write_form_of_a_read_verb_or_index_verb_exists() {
+    for command in GitCommand::ALL {
+        let args = command.args();
+        match args[0] {
+            // `symbolic-ref <name> <target>` writes; only the fixed read form.
+            "symbolic-ref" => assert_eq!(args, ["symbolic-ref", "--short", "-q", "HEAD"]),
+            // `remote add|remove|rename|set-url|update|prune` write or fetch.
+            "remote" => assert_eq!(args, ["remote"]),
+            "config" => {
+                assert!(args.contains(&"--get-regexp"), "{args:?}");
+                assert!(args.contains(&"--name-only"), "{args:?}");
+                for forbidden in [
+                    "--add",
+                    "--unset",
+                    "--unset-all",
+                    "--replace-all",
+                    "--edit",
+                    "--rename-section",
+                    "--remove-section",
+                    "--file",
+                    "--global",
+                ] {
+                    assert!(!args.contains(&forbidden), "{args:?}");
+                }
+            }
+            _ => {}
+        }
+    }
+    for (name, source) in GIT_SOURCES {
+        for verb in [
+            "update-index",
+            "read-tree",
+            "write-tree",
+            "submodule",
+            "lfs",
+            "notes",
+            "replace",
+            "maintenance",
+            "set-url",
+            "--unset",
+            "--unset-all",
+            "--add",
+            "--replace-all",
+            "--edit",
+        ] {
+            assert!(
+                !source.contains(&format!("\"{verb}\"")),
+                "{name} names {verb:?}"
+            );
+        }
+    }
+    // The runner takes a closed, typed template: no free argument text.
+    let git = GIT_SOURCES[0].1;
+    assert!(
+        !git.contains("pub(crate) args: &'static [&'static str]"),
+        "`Run` carries untyped argument text"
+    );
+    assert!(git.contains("pub(crate) template: Template"));
+}

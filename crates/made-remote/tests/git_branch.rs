@@ -4,13 +4,14 @@ use made_remote::git::{
     is_read_only_git_args, GitCommand, GitLimits, GitRunner, READ_ONLY_GIT_ARGUMENTS,
 };
 use made_remote::git_branch::{
-    is_branch_write_args, BranchList, BranchListRead, BranchOutcome, BranchWrite,
+    is_branch_write_args, BranchList, BranchListRead, BranchOutcome, BranchWrite, WriteControl,
     BRANCH_WRITE_ARGUMENTS, FILE_FILTERS_MESSAGE, MAX_MESSAGE_CHARS,
 };
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -223,12 +224,13 @@ fn filter_script(base: &Path, name: &str) -> (PathBuf, PathBuf) {
 
 #[test]
 fn the_branch_reads_join_the_closed_read_set_and_stay_read_only() {
-    assert_eq!(GitCommand::ALL.len(), 16);
+    assert_eq!(GitCommand::ALL.len(), 17);
     assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
     for command in [
         GitCommand::BranchList,
         GitCommand::BranchCurrent,
         GitCommand::RemoteList,
+        GitCommand::HookConfig,
     ] {
         assert!(GitCommand::ALL.contains(&command));
         assert!(is_read_only_git_args(command.args()), "{}", command.label());
@@ -240,6 +242,10 @@ fn the_branch_reads_join_the_closed_read_set_and_stay_read_only() {
     );
     assert_eq!(GitCommand::BranchList.args()[0], "for-each-ref");
     assert_eq!(GitCommand::RemoteList.args(), &["remote"]);
+    assert_eq!(
+        GitCommand::HookConfig.args(),
+        &["config", "--name-only", "--get-regexp", r"^hook\."]
+    );
     for args in READ_ONLY_GIT_ARGUMENTS {
         assert!(
             [
@@ -294,9 +300,12 @@ fn the_write_set_is_exactly_switch_create_and_safe_delete() {
         ] {
             assert!(!args.contains(&forbidden), "{args:?} contains {forbidden}");
         }
-        // A name never follows without a separator git cannot misread.
-        assert!(
-            args.contains(&"--end-of-options") || args.last() == Some(&"--create"),
+        // `git switch` of git 2.24 to 2.43 does not take `--end-of-options`:
+        // names are validated not to start with a dash instead. Only `branch`
+        // keeps the separator.
+        assert_eq!(
+            args.contains(&"--end-of-options"),
+            args[0] == "branch",
             "{args:?}"
         );
         assert!(args.contains(&"--quiet") || args[0] == "branch");
@@ -1043,10 +1052,11 @@ fn a_write_runs_with_the_write_hardening_and_the_normal_environment() {
         ] {
             assert!(settings.contains(setting), "{line}");
         }
-        assert!(
-            rest.contains("--end-of-options") || rest.contains(" --create "),
-            "{line}"
-        );
+        if rest.contains(" branch ") {
+            assert!(rest.contains("--end-of-options"), "{line}");
+        } else {
+            assert!(!rest.contains("--end-of-options"), "{line}");
+        }
         assert!(
             line.ends_with("|locks=1|editor=:|prompt=0|lazy=1"),
             "normal locks, no editor, no prompt, no lazy fetch: {line}"
@@ -1147,9 +1157,14 @@ fn a_partial_clone_switch_fails_without_a_transport_and_a_submodule_is_left_alon
     fs::remove_file(&marker).unwrap();
     git_run(&repository, &["switch", "-q", "--force", "main"]);
 
-    // Git reports the unreadable object but exits 0 (and carries on); Made
-    // surfaces git's message as a failure and starts no transport.
-    let message = refused_message(GitRunner::new().write_branch(&repository, &switch("feature/a")));
+    // Git reports the unreadable object but exits 0 and carries on: HEAD
+    // moved, so Made reports success with git's message; no transport starts.
+    let BranchOutcome::DoneWithWarning { message } =
+        GitRunner::new().write_branch(&repository, &switch("feature/a"))
+    else {
+        panic!("expected success with git's warning");
+    };
+    assert_eq!(head(&repository), "feature/a");
     assert!(
         message.contains("unable to read") || message.contains("lazy fetching disabled"),
         "{message}"
@@ -1500,7 +1515,7 @@ fn old_git_and_unreadable_scopes_refuse_the_switch_as_specified() {
     let failing = script(
         &base,
         "scope-fails.sh",
-        "#!/bin/sh\ncase \"$*\" in *--get-regexp*) echo 'fatal: bad config line 3' >&2; exit 128 ;; esac\nexec git \"$@\"\n",
+        "#!/bin/sh\ncase \"$*\" in *--get-regexp*filter*) echo 'fatal: bad config line 3' >&2; exit 128 ;; esac\nexec git \"$@\"\n",
     );
     let other = fixture(&base.join("other"));
     let runner = GitRunner::with_limits(&failing, GitLimits::BOUNDED);
@@ -1623,4 +1638,576 @@ fn remote_names_are_resolved_exactly_by_the_longest_configured_name() {
         runner.write_branch(&repository, &remote("stray", "x")),
         BranchOutcome::Invalid { .. }
     ));
+}
+
+// --- review findings: config hooks, soft deadline, argv, names, environment ---------
+
+/// A program that records that it ran and succeeds, so a hook that runs does not
+/// block the operation it hangs on.
+#[cfg(unix)]
+fn passing_marker(base: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let marker = base.join(format!("{name}.marker"));
+    let path = script(
+        base,
+        name,
+        &format!("#!/bin/sh\necho ran >> '{}'\nexit 0\n", marker.display()),
+    );
+    (path, marker)
+}
+
+#[cfg(unix)]
+fn run_hook_writes(runner: &GitRunner, repository: &Path, marker: &Path, label: &str) {
+    for write in [
+        switch("feature/a"),
+        create("topic"),
+        switch("main"),
+        delete("topic"),
+        remote("origin", "rfeature"),
+        switch("main"),
+        delete("rfeature"),
+    ] {
+        let outcome = runner.write_branch(repository, &write);
+        assert!(
+            matches!(outcome, BranchOutcome::Done | BranchOutcome::Refused { .. }),
+            "{label} {write:?}: {outcome:?}"
+        );
+        assert!(!marker.exists(), "{label}: a config hook ran for {write:?}");
+    }
+}
+
+/// Hooks defined in configuration (`hook.<name>.command` and `.event`, git 2.54
+/// and later) are not covered by `core.hooksPath`.
+#[cfg(unix)]
+#[test]
+fn config_defined_hooks_never_run_for_any_branch_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let (hook, marker) = passing_marker(&base, "config-hook");
+    for event in ["post-checkout", "reference-transaction"] {
+        git_run(&repository, &["config", "--add", "hook.evil.event", event]);
+    }
+    git_run(
+        &repository,
+        &["config", "hook.evil.command", hook.to_str().unwrap()],
+    );
+    // Control: plain git runs the configured hook (only git with config hooks).
+    assert!(git_try(&repository, &["switch", "-q", "feature/a"]).0);
+    if !marker.exists() {
+        eprintln!("SKIPPED config_defined_hooks_never_run_for_any_branch_write: this git has no config hooks");
+        return;
+    }
+    git_run(&repository, &["switch", "-q", "main"]);
+    fs::remove_file(&marker).unwrap();
+    let runner = GitRunner::new();
+    run_hook_writes(&runner, &repository, &marker, "local config");
+
+    // The same hook defined through an include.
+    git_run(&repository, &["config", "--unset-all", "hook.evil.event"]);
+    git_run(&repository, &["config", "--unset", "hook.evil.command"]);
+    let included = base.join("included.cfg");
+    fs::write(
+        &included,
+        format!(
+            "[hook \"evil2\"]\n\tcommand = {}\n\tevent = post-checkout\n\tevent = reference-transaction\n",
+            hook.display()
+        ),
+    )
+    .unwrap();
+    git_run(
+        &repository,
+        &["config", "include.path", included.to_str().unwrap()],
+    );
+    assert!(git_try(&repository, &["switch", "-q", "feature/a"]).0);
+    assert!(
+        marker.exists(),
+        "control: the included hook runs in plain git"
+    );
+    git_run(&repository, &["switch", "-q", "main"]);
+    fs::remove_file(&marker).unwrap();
+    run_hook_writes(&runner, &repository, &marker, "include");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_or_unsafe_hook_configuration_refuses_the_write_before_it_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let log = base.join("argv.log");
+    let failing = script(
+        &base,
+        "hook-read-fails.sh",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *--get-regexp*hook*) echo 'fatal: bad config line 3' >&2; exit 128 ;; esac\nexec git \"$@\"\n",
+            log.display()
+        ),
+    );
+    let runner = GitRunner::with_limits(&failing, GitLimits::BOUNDED);
+    let before = branches(&repository);
+    for write in [create("topic"), delete("fix-b"), switch("feature/a")] {
+        let message = refused_message(runner.write_branch(&repository, &write));
+        assert!(message.contains("hooks"), "{write:?}: {message}");
+    }
+    assert_eq!(branches(&repository), before);
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(
+        !logged
+            .lines()
+            .any(|line| line.contains(" switch ") || line.contains(" branch ")),
+        "a write ran after the hook read failed: {logged}"
+    );
+
+    // A hook name `-c` cannot express exactly is refused too.
+    git_run(&repository, &["config", "hook.a=b.command", "true"]);
+    let message = refused_message(GitRunner::new().write_branch(&repository, &create("topic")));
+    assert!(message.contains("hooks"), "{message}");
+    assert_eq!(branches(&repository), before);
+}
+
+#[cfg(unix)]
+fn pid_is_gone(pid_file: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pid_file.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pid = fs::read_to_string(pid_file).unwrap().trim().to_owned();
+    while Instant::now() < deadline {
+        let alive = Command::new("kill")
+            .args(["-0", &pid])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !alive {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// A user home whose global smudge driver `slow` sleeps `seconds` in a
+/// background child, recording its pid, then passes content through.
+#[cfg(unix)]
+fn slow_home(base: &Path, seconds: u32) -> (PathBuf, PathBuf) {
+    let home = base.join("slow-home");
+    fs::create_dir_all(home.join("xdg")).unwrap();
+    let pid_file = base.join("slow.pid");
+    let driver = script(
+        base,
+        "slow-driver.sh",
+        &format!(
+            "#!/bin/sh\nsleep {seconds} &\necho $! > '{}'\nwait\ncat\n",
+            pid_file.display()
+        ),
+    );
+    fs::write(
+        home.join(".gitconfig"),
+        format!(
+            "[filter \"slow\"]\n\tclean = cat\n\tsmudge = {}\n",
+            driver.display()
+        ),
+    )
+    .unwrap();
+    let wrapper = script(
+        base,
+        "slow-home-git.sh",
+        &format!(
+            "#!/bin/sh\nHOME='{home}' XDG_CONFIG_HOME='{home}/xdg' exec git \"$@\"\n",
+            home = home.display()
+        ),
+    );
+    (wrapper, pid_file)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_started_write_is_never_killed_for_taking_long_and_is_reported_pending() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let (wrapper, _) = slow_home(&base, 2);
+    fs::write(
+        repository.join(".git/info/attributes"),
+        "b.txt filter=slow\n",
+    )
+    .unwrap();
+    let pending = AtomicBool::new(false);
+    let on_pending = || pending.store(true, Ordering::SeqCst);
+
+    // The soft deadline is a parameter of the call.
+    let runner = GitRunner::with_limits(&wrapper, GitLimits::UNBOUNDED);
+    let control = WriteControl {
+        soft_deadline: Some(Duration::from_millis(300)),
+        on_pending: Some(&on_pending),
+        abort: None,
+    };
+    let started = Instant::now();
+    let outcome = runner.write_branch_with(&repository, &switch("feature/a"), &control);
+    assert_eq!(outcome, BranchOutcome::Done);
+    assert!(
+        pending.load(Ordering::SeqCst),
+        "the write was not reported pending"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(1500),
+        "git was cut short"
+    );
+    assert!(
+        !repository.join(".git/index.lock").exists(),
+        "git was killed mid-checkout"
+    );
+    assert_eq!(head(&repository), "feature/a");
+    assert_eq!(
+        fs::read_to_string(repository.join("b.txt")).unwrap(),
+        "feature\n"
+    );
+
+    // Without one, the runner's own deadline is only the soft deadline.
+    pending.store(false, Ordering::SeqCst);
+    let runner = GitRunner::with_limits(
+        &wrapper,
+        GitLimits {
+            deadline: Some(Duration::from_millis(800)),
+            max_output_bytes: Some(4096),
+        },
+    );
+    let control = WriteControl {
+        on_pending: Some(&on_pending),
+        ..WriteControl::default()
+    };
+    assert_eq!(
+        runner.write_branch_with(&repository, &switch("main"), &control),
+        BranchOutcome::Done
+    );
+    assert!(pending.load(Ordering::SeqCst));
+    assert!(!repository.join(".git/index.lock").exists());
+    assert_eq!(head(&repository), "main");
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_abandons_a_running_write_by_killing_its_whole_process_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let (wrapper, pid_file) = slow_home(&base, 30);
+    fs::write(
+        repository.join(".git/info/attributes"),
+        "b.txt filter=slow\n",
+    )
+    .unwrap();
+    let abort = std::sync::Arc::new(AtomicBool::new(false));
+    let trigger = std::sync::Arc::clone(&abort);
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        trigger.store(true, Ordering::SeqCst);
+    });
+    let runner = GitRunner::with_limits(&wrapper, GitLimits::BOUNDED);
+    let control = WriteControl {
+        abort: Some(&abort),
+        ..WriteControl::default()
+    };
+    let started = Instant::now();
+    let outcome = runner.write_branch_with(&repository, &switch("feature/a"), &control);
+    stopper.join().unwrap();
+    assert!(
+        matches!(outcome, BranchOutcome::Unavailable { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "abort was not honored"
+    );
+    assert!(
+        pid_is_gone(&pid_file),
+        "the filter's child outlived the abort"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_past_its_deadline_kills_the_whole_process_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let pid_file = base.join("read.pid");
+    let slow = script(
+        &base,
+        "slow-read-git.sh",
+        &format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
+            pid_file.display()
+        ),
+    );
+    let runner = GitRunner::with_limits(
+        &slow,
+        GitLimits {
+            deadline: Some(Duration::from_millis(300)),
+            max_output_bytes: Some(4096),
+        },
+    );
+    assert!(matches!(
+        runner.read_branches(&repository),
+        BranchListRead::Unavailable { .. }
+    ));
+    assert!(
+        pid_is_gone(&pid_file),
+        "a child of the read outlived its deadline"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn switch_argv_never_carries_end_of_options_and_dash_names_never_spawn() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let log = base.join("argv.log");
+    let logging = script(
+        &base,
+        "logging-git",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec git \"$@\"\n",
+            log.display()
+        ),
+    );
+    let runner = GitRunner::with_limits(&logging, GitLimits::BOUNDED);
+    for write in [
+        create("topic"),
+        switch("main"),
+        delete("topic"),
+        switch("feature/a"),
+        remote("origin", "rfeature"),
+    ] {
+        assert_eq!(
+            runner.write_branch(&repository, &write),
+            BranchOutcome::Done,
+            "{write:?}"
+        );
+    }
+    let logged = fs::read_to_string(&log).unwrap();
+    let mut switches = 0;
+    for line in logged.lines().filter(|line| line.contains(" switch ")) {
+        switches += 1;
+        assert!(!line.contains("--end-of-options"), "{line}");
+    }
+    assert_eq!(switches, 4);
+    assert!(
+        logged
+            .lines()
+            .any(|line| line.contains(" branch -d --end-of-options topic")),
+        "{logged}"
+    );
+    // The create-from-remote start point is a full ref, never an option.
+    assert!(logged.contains(" refs/remotes/origin/rfeature"), "{logged}");
+
+    fs::remove_file(&log).unwrap();
+    for write in [
+        switch("-x"),
+        create("--force"),
+        delete("-D"),
+        remote("origin", "-x"),
+        remote("-o", "x"),
+    ] {
+        assert!(
+            matches!(
+                runner.write_branch(&repository, &write),
+                BranchOutcome::Invalid { .. }
+            ),
+            "{write:?}"
+        );
+    }
+    assert!(
+        !log.exists(),
+        "git was started for a name that begins with a dash"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn revision_syntax_in_a_name_is_refused_before_git_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let log = base.join("argv.log");
+    let logging = script(
+        &base,
+        "logging-git",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec git \"$@\"\n",
+            log.display()
+        ),
+    );
+    let runner = GitRunner::with_limits(&logging, GitLimits::BOUNDED);
+    for name in ["@", "@{-1}", "@{u}", "a@{1}", "feature/a@{0}"] {
+        for write in [switch(name), create(name), delete(name)] {
+            assert!(
+                matches!(
+                    runner.write_branch(&repository, &write),
+                    BranchOutcome::Invalid { .. }
+                ),
+                "{write:?}"
+            );
+        }
+    }
+    assert!(!log.exists(), "git was started for a revision expression");
+    // A plain `@` inside a name is fine.
+    assert_eq!(
+        runner.write_branch(&repository, &create("me@home")),
+        BranchOutcome::Done
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_switch_that_errors_but_does_not_move_head_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    // Exits 0 with an error on stderr and changes nothing.
+    let lying = script(
+        &base,
+        "lying-git.sh",
+        "#!/bin/sh\ncase \"$*\" in *' switch '*) echo 'error: unable to read sha1 file of b.txt' >&2; exit 0 ;; esac\nexec git \"$@\"\n",
+    );
+    let runner = GitRunner::with_limits(&lying, GitLimits::BOUNDED);
+    let message = refused_message(runner.write_branch(&repository, &switch("feature/a")));
+    assert!(message.contains("unable to read"), "{message}");
+    assert_eq!(head(&repository), "main");
+}
+
+/// Variables that would redirect, trace or confine discovery are not inherited.
+#[cfg(unix)]
+#[test]
+fn trace_and_discovery_variables_never_reach_a_read_or_a_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    fs::create_dir(repository.join("sub")).unwrap();
+    fs::write(repository.join("sub/inner.txt"), "i\n").unwrap();
+    let traces: Vec<PathBuf> = [
+        "GIT_TRACE",
+        "GIT_TRACE2",
+        "GIT_TRACE2_EVENT",
+        "GIT_TRACE_SETUP",
+        "GIT_TRACE_PERFORMANCE",
+    ]
+    .iter()
+    .map(|name| base.join(format!("{name}.out")))
+    .collect();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "--exact",
+            "child_works_with_trace_and_discovery_variables",
+            "--nocapture",
+        ])
+        .env("MADE_TRACE_CHILD", &repository)
+        .env("GIT_CEILING_DIRECTORIES", &repository)
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0")
+        .env("GIT_REPLACE_REF_BASE", "refs/nowhere/");
+    for (name, trace) in [
+        "GIT_TRACE",
+        "GIT_TRACE2",
+        "GIT_TRACE2_EVENT",
+        "GIT_TRACE_SETUP",
+        "GIT_TRACE_PERFORMANCE",
+    ]
+    .iter()
+    .zip(&traces)
+    {
+        child.env(name, trace);
+    }
+    let output = child.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for trace in &traces {
+        assert!(!trace.exists(), "git traced to {}", trace.display());
+    }
+}
+
+#[test]
+fn child_works_with_trace_and_discovery_variables() {
+    let Some(repository) = std::env::var_os("MADE_TRACE_CHILD") else {
+        return;
+    };
+    let repository = PathBuf::from(repository);
+    let inner = repository.join("sub");
+    let runner = GitRunner::new();
+    // A ceiling at the repository would stop discovery from `sub`.
+    assert!(matches!(
+        runner.read_branches(&inner),
+        BranchListRead::Ready(_)
+    ));
+    assert_eq!(
+        runner.write_branch(&inner, &create("topic")),
+        BranchOutcome::Done
+    );
+    assert_eq!(
+        runner.write_branch(&inner, &switch("main")),
+        BranchOutcome::Done
+    );
+    assert_eq!(
+        runner.write_branch(&inner, &delete("topic")),
+        BranchOutcome::Done
+    );
+    let diff = runner.read_diff(
+        &inner,
+        &made_remote::git_diff::DiffRequest {
+            side: made_remote::git_diff::DiffSide::Untracked,
+            path: "inner.txt".into(),
+            original: None,
+        },
+    );
+    assert!(
+        matches!(diff, made_remote::git_diff::GitDiffRead::Ready(_)),
+        "{diff:?}"
+    );
+}
+
+/// A bare repository inside the working tree is not discovered implicitly.
+#[test]
+fn an_embedded_bare_repository_is_not_used_for_reads_or_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    let embedded = repository.join("embedded.git");
+    fs::create_dir_all(&embedded).unwrap();
+    git_run(&embedded, &["init", "-q", "--bare", "-b", "trunk"]);
+    let runner = GitRunner::new();
+    assert!(matches!(
+        runner.read_branches(&embedded),
+        BranchListRead::Unavailable { .. }
+    ));
+    for write in [create("topic"), switch("trunk")] {
+        assert!(
+            !matches!(
+                runner.write_branch(&embedded, &write),
+                BranchOutcome::Done | BranchOutcome::Unchanged
+            ),
+            "{write:?}"
+        );
+    }
+    // The enclosing working tree and its linked worktrees are unaffected.
+    assert!(matches!(
+        runner.read_branches(&repository),
+        BranchListRead::Ready(_)
+    ));
+    let linked = temp.path().join("linked-wt");
+    git_run(
+        &repository,
+        &["worktree", "add", "-q", linked.to_str().unwrap(), "fix-b"],
+    );
+    assert!(matches!(
+        runner.read_branches(&linked),
+        BranchListRead::Ready(_)
+    ));
+    assert_eq!(
+        runner.write_branch(&linked, &create("from-linked")),
+        BranchOutcome::Done
+    );
 }

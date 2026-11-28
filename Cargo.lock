@@ -1898,6 +1898,7 @@ version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
+ "libc",
  "made-bridge",
  "made-explorer",
  "made-platform",

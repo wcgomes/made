@@ -114,7 +114,7 @@ fn diff_reads_join_the_closed_read_set_as_read_only_entries() {
         GitCommand::DiffWorkingTree,
         GitCommand::DiffUntracked,
     ];
-    assert_eq!(GitCommand::ALL.len(), 16);
+    assert_eq!(GitCommand::ALL.len(), 17);
     assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
     for command in diffs {
         assert!(GitCommand::ALL.contains(&command));
@@ -1082,4 +1082,87 @@ fn the_parser_unquotes_renamed_paths_and_ignores_garbage() {
             "{garbage:?}"
         );
     }
+}
+
+// --- review findings: untracked targets and errors ---------------------------------
+
+#[cfg(unix)]
+#[test]
+fn an_untracked_diff_that_reports_an_error_is_unavailable_not_a_diff() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = init_repository(&base);
+    fs::write(repository.join("u.txt"), "u\n").unwrap();
+    // `diff --no-index` exits 1 for a difference, and also when it could not
+    // read a file: stdout may hold a partial diff, stderr says why.
+    let erroring = script(
+        &base,
+        "erroring-git.sh",
+        "#!/bin/sh\ncase \"$*\" in *--no-index*) echo 'diff --git a/u.txt b/u.txt'; echo 'error: open(\"u.txt\"): Permission denied' >&2; exit 1 ;; esac\nexec git \"$@\"\n",
+    );
+    let runner = GitRunner::with_limits(&erroring, GitLimits::BOUNDED);
+    assert!(matches!(
+        runner.read_diff(&repository, &request(DiffSide::Untracked, "u.txt")),
+        GitDiffRead::Unavailable { .. }
+    ));
+    // A real difference still reads.
+    assert!(matches!(
+        GitRunner::new().read_diff(&repository, &request(DiffSide::Untracked, "u.txt")),
+        GitDiffRead::Ready(_)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn untracked_targets_that_are_not_regular_files_or_symlinks_never_reach_git() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = init_repository(&base);
+    assert!(Command::new("mkfifo")
+        .arg(repository.join("pipe"))
+        .status()
+        .unwrap()
+        .success());
+    fs::create_dir(repository.join("folder")).unwrap();
+    std::os::unix::fs::symlink("a.txt", repository.join("link")).unwrap();
+    let log = base.join("argv.log");
+    let logging = script(
+        &base,
+        "logging-git",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec git \"$@\"\n",
+            log.display()
+        ),
+    );
+    // A FIFO would block git until the deadline.
+    let runner = GitRunner::with_limits(
+        &logging,
+        GitLimits {
+            deadline: Some(std::time::Duration::from_secs(4)),
+            max_output_bytes: Some(MAX_DIFF_BYTES),
+        },
+    );
+    for name in ["pipe", "folder", "missing.txt"] {
+        let started = std::time::Instant::now();
+        assert!(
+            matches!(
+                runner.read_diff(&repository, &request(DiffSide::Untracked, name)),
+                GitDiffRead::Unavailable { .. }
+            ),
+            "{name}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{name} was handed to git"
+        );
+    }
+    assert!(
+        !log.exists() || !fs::read_to_string(&log).unwrap().contains("--no-index"),
+        "git was started for a target that is not a file"
+    );
+    // A symlink is diffed as the link.
+    assert!(matches!(
+        runner.read_diff(&repository, &request(DiffSide::Untracked, "link")),
+        GitDiffRead::Ready(_)
+    ));
 }

@@ -1200,7 +1200,7 @@ mod diff_reads {
             GitCommand::DiffWorkingTree,
             GitCommand::DiffUntracked,
         ];
-        assert_eq!(GitCommand::ALL.len(), 16);
+        assert_eq!(GitCommand::ALL.len(), 17);
         assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
         for command in diffs {
             assert!(is_read_only_git_args(command.args()), "{}", command.label());
@@ -1695,5 +1695,164 @@ mod branch_ops {
             }
         }
         assert!(reads >= 2 && writes == 3, "{logged}");
+    }
+}
+
+// --- review findings ---------------------------------------------------------------
+
+#[cfg(unix)]
+mod review_findings {
+    use super::*;
+    use made_app::worktree::{
+        BranchListRead, BranchOps, BranchOutcome, BranchReply, BranchWrite, DiffRequest, DiffSide,
+        GitDiffRead, GitDiffReads, GitGate,
+    };
+    use made_explorer::root_switch::RootGeneration;
+    use std::time::Instant;
+
+    fn gate(generation: u64, epoch: u64) -> GitGate {
+        GitGate {
+            generation: RootGeneration::new(generation),
+            epoch,
+        }
+    }
+
+    fn repository(temp: &Path) -> PathBuf {
+        let main = temp.join("main");
+        init_repo(&main);
+        run_git(&main, &["branch", "feature"]);
+        fs::canonicalize(main).unwrap()
+    }
+
+    fn switch(name: &str) -> BranchWrite {
+        BranchWrite::Switch { name: name.into() }
+    }
+
+    fn collect(ops: &mut BranchOps, current: GitGate, count: usize) -> Vec<BranchReply> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut replies = Vec::new();
+        while replies.len() < count && Instant::now() < deadline {
+            replies.extend(ops.poll(current));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        replies
+    }
+
+    #[test]
+    fn a_diff_worker_that_cannot_start_answers_unavailable_instead_of_loading_forever() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let mut reads = GitDiffReads::new(runner()).without_worker();
+        let current = gate(1, 0);
+        let request = DiffRequest {
+            side: DiffSide::WorkingTree,
+            path: "README.md".into(),
+            original: None,
+        };
+        reads.request(current, main, request.clone());
+        let replies = reads.poll(current);
+        assert_eq!(
+            replies.len(),
+            1,
+            "no answer for a worker that never started"
+        );
+        assert_eq!(replies[0].request, request);
+        assert!(matches!(replies[0].read, GitDiffRead::Unavailable { .. }));
+    }
+
+    #[test]
+    fn a_branch_worker_that_cannot_start_answers_unavailable_and_is_not_left_busy() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let mut ops = BranchOps::new(runner()).without_worker();
+        let current = gate(1, 0);
+        ops.request_list(current, main.clone());
+        assert!(matches!(
+            ops.poll(current).as_slice(),
+            [BranchReply::List {
+                read: BranchListRead::Unavailable { .. },
+                ..
+            }]
+        ));
+        assert_eq!(ops.write(current, main, switch("feature")), Ok(()));
+        assert!(!ops.is_writing());
+        assert!(matches!(
+            ops.poll(current).as_slice(),
+            [BranchReply::Write {
+                outcome: BranchOutcome::Unavailable { .. },
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_slow_write_is_reported_pending_and_its_result_still_arrives() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let slow_git = script_in(
+            temp.path(),
+            "slow-git",
+            "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep 1.5 ;; esac\nexec git \"$@\"\n",
+        );
+        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git))
+            .with_soft_deadline(Duration::from_millis(300));
+        let current = gate(2, 0);
+        assert_eq!(ops.write(current, main.clone(), switch("feature")), Ok(()));
+        let replies = collect(&mut ops, current, 2);
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [
+                    BranchReply::Pending { write, .. },
+                    BranchReply::Write { outcome: BranchOutcome::Done, .. },
+                ] if *write == switch("feature")
+            ),
+            "{replies:?}"
+        );
+        assert!(!ops.is_writing());
+        assert_eq!(
+            run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "feature"
+        );
+        assert!(!main.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn dropping_the_operations_abandons_a_running_write_with_its_children() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let pid_file = temp.path().join("child.pid");
+        let slow_git = script_in(
+            temp.path(),
+            "slow-git",
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep 30 &\necho $! > '{}'\nwait ;; esac\nexec git \"$@\"\n",
+                pid_file.display()
+            ),
+        );
+        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
+        assert_eq!(ops.write(gate(1, 0), main, switch("feature")), Ok(()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pid_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+        drop(ops);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let alive = Command::new("kill")
+                .args(["-0", &pid])
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the write's child survived shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }

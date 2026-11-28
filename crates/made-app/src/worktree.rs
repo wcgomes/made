@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use made_explorer::root_switch::RootGeneration;
 
@@ -44,7 +45,7 @@ pub use made_remote::git::{
 
 pub use made_remote::git_branch::{
     is_branch_write_args, BranchList, BranchListRead, BranchOutcome, BranchWrite, LocalBranch,
-    RemoteBranch, BRANCH_WRITE_ARGUMENTS, FILE_FILTERS_MESSAGE, MAX_MESSAGE_CHARS,
+    RemoteBranch, WriteControl, BRANCH_WRITE_ARGUMENTS, FILE_FILTERS_MESSAGE, MAX_MESSAGE_CHARS,
 };
 pub use made_remote::git_diff::{
     DiffContent, DiffHunk, DiffLine, DiffLineKind, DiffRequest, DiffSide, DiffStatus, GitDiff,
@@ -185,6 +186,23 @@ impl GitRunner {
             };
         }
         self.inner.write_branch(directory, write)
+    }
+
+    /// [`Self::write_branch`] under `control`: a soft deadline after which
+    /// the running write is reported as pending (never killed), and an abort
+    /// flag for shutdown.
+    pub fn write_branch_with(
+        &self,
+        directory: &Path,
+        write: &BranchWrite,
+        control: &WriteControl<'_>,
+    ) -> BranchOutcome {
+        if directory.as_os_str().is_empty() {
+            return BranchOutcome::Unavailable {
+                reason: "the directory path is empty".to_owned(),
+            };
+        }
+        self.inner.write_branch_with(directory, write, control)
     }
 }
 
@@ -507,6 +525,7 @@ struct DiffJob {
 #[derive(Debug)]
 pub struct GitDiffReads {
     runner: GitRunner,
+    worker_fails: bool,
     next: u64,
     latest: Option<u64>,
     newest: Arc<AtomicU64>,
@@ -521,6 +540,7 @@ impl GitDiffReads {
         let (reply_sender, replies) = mpsc::channel();
         Self {
             runner,
+            worker_fails: false,
             next: 0,
             latest: None,
             newest: Arc::new(AtomicU64::new(0)),
@@ -528,6 +548,13 @@ impl GitDiffReads {
             replies,
             reply_sender,
         }
+    }
+
+    /// A worker that cannot start, for tests of the failure path.
+    #[doc(hidden)]
+    pub fn without_worker(mut self) -> Self {
+        self.worker_fails = true;
+        self
     }
 
     /// Read `request` for the explorer root `root` under `gate`,
@@ -538,7 +565,7 @@ impl GitDiffReads {
         let sequence = self.next;
         self.latest = Some(sequence);
         self.newest.store(sequence, Ordering::SeqCst);
-        if self.jobs.is_none() {
+        if self.jobs.is_none() && !self.worker_fails {
             let (jobs, queue) = mpsc::channel::<DiffJob>();
             let runner = self.runner.clone();
             let newest = Arc::clone(&self.newest);
@@ -567,13 +594,30 @@ impl GitDiffReads {
                 self.jobs = Some(jobs);
             }
         }
-        if let Some(jobs) = &self.jobs {
-            let _ = jobs.send(DiffJob {
-                sequence,
-                gate,
-                root,
-                request,
-            });
+        let job = DiffJob {
+            sequence,
+            gate,
+            root,
+            request,
+        };
+        // Without a worker nothing would ever answer, and the diff would load
+        // forever: answer that it is unavailable.
+        let unsent = match &self.jobs {
+            Some(jobs) => jobs.send(job).err().map(|failed| failed.0),
+            None => Some(job),
+        };
+        if let Some(job) = unsent {
+            let _ = self.reply_sender.send((
+                job.sequence,
+                GitDiffReply {
+                    generation: job.gate.generation,
+                    epoch: job.gate.epoch,
+                    request: job.request,
+                    read: GitDiffRead::Unavailable {
+                        reason: "the diff worker could not start".to_owned(),
+                    },
+                },
+            ));
         }
     }
 
@@ -616,6 +660,16 @@ pub enum BranchReply {
         /// What git returned.
         read: BranchListRead,
     },
+    /// A branch write is still running after its soft deadline; its result
+    /// follows when git finishes.
+    Pending {
+        /// Root generation the request was made under.
+        generation: RootGeneration,
+        /// Connection epoch the request was made under.
+        epoch: u64,
+        /// The write that is running.
+        write: BranchWrite,
+    },
     /// A branch write.
     Write {
         /// Root generation the request was made under.
@@ -633,6 +687,9 @@ impl BranchReply {
     const fn gate(&self) -> (RootGeneration, u64) {
         match self {
             Self::List {
+                generation, epoch, ..
+            }
+            | Self::Pending {
                 generation, epoch, ..
             }
             | Self::Write {
@@ -662,6 +719,11 @@ enum BranchJob {
 #[derive(Debug)]
 pub struct BranchOps {
     runner: GitRunner,
+    soft_deadline: Option<Duration>,
+    worker_fails: bool,
+    /// Set when the operations are dropped (the application is closing): a
+    /// running write is abandoned and its process group killed.
+    abort: Arc<AtomicBool>,
     writing: Arc<AtomicBool>,
     jobs: Option<Sender<BranchJob>>,
     replies: Receiver<BranchReply>,
@@ -674,11 +736,28 @@ impl BranchOps {
         let (reply_sender, replies) = mpsc::channel();
         Self {
             runner,
+            soft_deadline: None,
+            worker_fails: false,
+            abort: Arc::new(AtomicBool::new(false)),
             writing: Arc::new(AtomicBool::new(false)),
             jobs: None,
             replies,
             reply_sender,
         }
+    }
+
+    /// Report a write as pending after `soft_deadline` instead of the
+    /// runner's default; git is never killed for taking longer.
+    pub fn with_soft_deadline(mut self, soft_deadline: Duration) -> Self {
+        self.soft_deadline = Some(soft_deadline);
+        self
+    }
+
+    /// A worker that cannot start, for tests of the failure path.
+    #[doc(hidden)]
+    pub fn without_worker(mut self) -> Self {
+        self.worker_fails = true;
+        self
     }
 
     /// Read the branch list of the repository at `root` under `gate`.
@@ -716,10 +795,12 @@ impl BranchOps {
     }
 
     fn send(&mut self, job: BranchJob) {
-        if self.jobs.is_none() {
+        if self.jobs.is_none() && !self.worker_fails {
             let (jobs, queue) = mpsc::channel::<BranchJob>();
             let runner = self.runner.clone();
             let writing = Arc::clone(&self.writing);
+            let abort = Arc::clone(&self.abort);
+            let soft_deadline = self.soft_deadline;
             let sender = self.reply_sender.clone();
             let started = thread::Builder::new()
                 .name("made-git-branch".to_owned())
@@ -732,7 +813,19 @@ impl BranchOps {
                                 read: runner.read_branches(&root),
                             },
                             BranchJob::Write { gate, root, write } => {
-                                let outcome = runner.write_branch(&root, &write);
+                                let announce = || {
+                                    let _ = sender.send(BranchReply::Pending {
+                                        generation: gate.generation,
+                                        epoch: gate.epoch,
+                                        write: write.clone(),
+                                    });
+                                };
+                                let control = WriteControl {
+                                    soft_deadline,
+                                    on_pending: Some(&announce),
+                                    abort: Some(&abort),
+                                };
+                                let outcome = runner.write_branch_with(&root, &write, &control);
                                 writing.store(false, Ordering::SeqCst);
                                 BranchReply::Write {
                                     generation: gate.generation,
@@ -752,13 +845,43 @@ impl BranchOps {
                 self.jobs = Some(jobs);
             }
         }
-        match &self.jobs {
-            Some(jobs) => {
-                let _ = jobs.send(job);
-            }
-            // A worker that cannot start never answers; do not stay busy.
-            None => self.writing.store(false, Ordering::SeqCst),
+        // Without a worker nothing would ever answer, and the list would
+        // load, or the write stay busy, forever.
+        let unsent = match &self.jobs {
+            Some(jobs) => jobs.send(job).err().map(|failed| failed.0),
+            None => Some(job),
+        };
+        if let Some(job) = unsent {
+            let reply = match job {
+                BranchJob::List { gate, .. } => BranchReply::List {
+                    generation: gate.generation,
+                    epoch: gate.epoch,
+                    read: BranchListRead::Unavailable {
+                        reason: "the branch worker could not start".to_owned(),
+                    },
+                },
+                BranchJob::Write { gate, write, .. } => {
+                    self.writing.store(false, Ordering::SeqCst);
+                    BranchReply::Write {
+                        generation: gate.generation,
+                        epoch: gate.epoch,
+                        write,
+                        outcome: BranchOutcome::Unavailable {
+                            reason: "the branch worker could not start".to_owned(),
+                        },
+                    }
+                }
+            };
+            let _ = self.reply_sender.send(reply);
         }
+    }
+}
+
+impl Drop for BranchOps {
+    /// The application is closing: abandon a running write by killing git's
+    /// whole process group. This is the only way a started write ends early.
+    fn drop(&mut self) {
+        self.abort.store(true, Ordering::SeqCst);
     }
 }
 

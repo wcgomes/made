@@ -12,7 +12,7 @@ use std::{
 };
 
 use crate::{
-    git::{is_read_only_git_args, GitCommand, GitRunError, GitRunner, Run},
+    git::{reports_error, GitCommand, GitRunError, GitRunner, Run},
     sanitize::sanitize_display,
 };
 
@@ -183,8 +183,13 @@ impl GitRunner {
             DiffSide::WorkingTree => GitCommand::DiffWorkingTree,
             DiffSide::Untracked => GitCommand::DiffUntracked,
         };
-        if !is_read_only_git_args(command.args()) {
-            return unavailable(&GitRunError::Rejected.to_string());
+        // A FIFO or a device would block git, and a folder is not a file: only
+        // a regular file or a symlink (diffed as the link) is handed over.
+        if request.side == DiffSide::Untracked
+            && !std::fs::symlink_metadata(directory.join(&request.path))
+                .is_ok_and(|metadata| metadata.is_file() || metadata.file_type().is_symlink())
+        {
+            return unavailable("the path is not a file");
         }
         let limits = self.limits();
         let deadline = Some(Instant::now() + limits.deadline.unwrap_or(DEFAULT_DIFF_DEADLINE));
@@ -204,9 +209,12 @@ impl GitRunner {
             ),
             exit_one_is_output: request.side == DiffSide::Untracked,
             literal_pathspecs: true,
-            ..Run::read(command.args(), &operands, None)
+            ..Run::read(command, &operands, None)
         };
         match self.spawn(&run, &overrides, directory, true, deadline) {
+            // `diff --no-index` exits 1 for a difference and for a file it could
+            // not read: an error on stderr is not a diff.
+            Ok(output) if reports_error(&output.stderr) => unavailable(&output.stderr),
             Ok(output) => {
                 let text = String::from_utf8_lossy(&output.stdout);
                 GitDiffRead::Ready(parse_diff(&text, request.original.is_some()))

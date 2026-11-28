@@ -8,8 +8,8 @@ use std::{
     fmt, fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
-    sync::mpsc,
+    process::{Child, Command, Stdio},
+    sync::{atomic::AtomicBool, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -94,6 +94,9 @@ const BRANCH_CURRENT_ARGS: &[&str] = &["symbolic-ref", "--short", "-q", "HEAD"];
 // contacts no remote. Needed to split `refs/remotes/<remote>/<branch>` exactly,
 // because a remote name may contain `/`.
 const REMOTE_LIST_ARGS: &[&str] = &["remote"];
+// The names of configuration-defined hooks (`hook.<name>.command`, git 2.54 and
+// later). Reading configuration runs no program.
+const HOOK_CONFIG_ARGS: &[&str] = &["config", "--name-only", "--get-regexp", r"^hook\."];
 const FILTER_DRIVERS_UNSCOPED_ARGS: &[&str] = &[
     "config",
     "--name-only",
@@ -136,6 +139,9 @@ const HARDENED_CONFIG: &[&str] = &[
     "protocol.ftps.allow=never",
     "protocol.ext.allow=never",
     "protocol.fd.allow=never",
+    // A bare repository found inside a working tree (an embedded `*.git`
+    // folder) is not used unless it is named explicitly.
+    "safe.bareRepository=explicit",
 ];
 
 /// Inherited variables that would redirect a read to another repository,
@@ -159,12 +165,19 @@ const SCRUBBED_ENV: &[&str] = &[
     "GIT_DIFF_OPTS",
     "GIT_EXEC_PATH",
     "GIT_ATTR_SOURCE",
+    // Replacement refs, and discovery limits that would stop git from finding
+    // the repository the read or write is aimed at.
+    "GIT_REPLACE_REF_BASE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
     // Diff pathspecs are literal; a global pathspec mode would contradict that.
     "GIT_GLOB_PATHSPECS",
     "GIT_NOGLOB_PATHSPECS",
     "GIT_ICASE_PATHSPECS",
 ];
-const SCRUBBED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
+/// `GIT_TRACE`, `GIT_TRACE2*`, `GIT_TRACE_*` write to files or descriptors the
+/// environment names.
+const SCRUBBED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_TRACE"];
 
 /// Added to [`HARDENED_CONFIG`] for a write.
 ///
@@ -229,6 +242,7 @@ pub const READ_ONLY_GIT_ARGUMENTS: &[&[&str]] = &[
     BRANCH_LIST_ARGS,
     BRANCH_CURRENT_ARGS,
     REMOTE_LIST_ARGS,
+    HOOK_CONFIG_ARGS,
 ];
 
 /// Read-only git command surface.
@@ -289,11 +303,14 @@ pub enum GitCommand {
     BranchCurrent,
     /// `remote`: the configured remote names.
     RemoteList,
+    /// `config --name-only --get-regexp '^hook\.'`: the names of hooks defined
+    /// in configuration, each disabled by a branch write.
+    HookConfig,
 }
 
 impl GitCommand {
     /// Every command the module can run.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::ShowToplevel,
         Self::Branch,
         Self::GitDir,
@@ -310,6 +327,7 @@ impl GitCommand {
         Self::BranchList,
         Self::BranchCurrent,
         Self::RemoteList,
+        Self::HookConfig,
     ];
 
     /// Fixed argument vector for this command.
@@ -331,6 +349,7 @@ impl GitCommand {
             Self::BranchList => BRANCH_LIST_ARGS,
             Self::BranchCurrent => BRANCH_CURRENT_ARGS,
             Self::RemoteList => REMOTE_LIST_ARGS,
+            Self::HookConfig => HOOK_CONFIG_ARGS,
         }
     }
 
@@ -371,6 +390,7 @@ impl GitCommand {
             Self::BranchList => "branch-list",
             Self::BranchCurrent => "branch-current",
             Self::RemoteList => "remote-list",
+            Self::HookConfig => "hook-config",
         }
     }
 }
@@ -440,6 +460,11 @@ pub enum GitRunError {
     /// A configured filter driver could not be disabled, so status did not
     /// run.
     UnsafeFilter,
+    /// A configured hook could not be disabled, so the write did not run.
+    UnsafeHook,
+    /// The application shut down while the command ran; its process group was
+    /// killed.
+    Aborted,
 }
 
 impl GitRunError {
@@ -447,9 +472,12 @@ impl GitRunError {
     pub fn kind(&self) -> io::ErrorKind {
         match self {
             Self::Spawn(error) | Self::Io(error) => error.kind(),
-            Self::Failed { .. } | Self::OutputLimit | Self::Rejected | Self::UnsafeFilter => {
-                io::ErrorKind::Other
-            }
+            Self::Failed { .. }
+            | Self::OutputLimit
+            | Self::Rejected
+            | Self::UnsafeFilter
+            | Self::UnsafeHook
+            | Self::Aborted => io::ErrorKind::Other,
             Self::Deadline => io::ErrorKind::TimedOut,
         }
     }
@@ -489,6 +517,8 @@ impl fmt::Display for GitRunError {
             Self::UnsafeFilter => {
                 formatter.write_str("a configured git filter driver cannot be disabled")
             }
+            Self::UnsafeHook => formatter.write_str("a configured git hook cannot be disabled"),
+            Self::Aborted => formatter.write_str("git was stopped because Made is closing"),
         }
     }
 }
@@ -707,16 +737,13 @@ impl GitRunner {
         directory: &Path,
         use_current_dir: bool,
     ) -> Result<GitOutput, GitRunError> {
-        if !is_read_only_git_args(command.args()) {
-            return Err(GitRunError::Rejected);
-        }
         let deadline = self.limits.deadline.map(|limit| Instant::now() + limit);
         let overrides = if command.compares_working_tree() {
             self.filter_overrides(directory, use_current_dir, deadline)?
         } else {
             Vec::new()
         };
-        let run = Run::read(command.args(), &[], self.limits.max_output_bytes);
+        let run = Run::read(command, &[], self.limits.max_output_bytes);
         self.spawn(&run, &overrides, directory, use_current_dir, deadline)
     }
 
@@ -764,7 +791,7 @@ impl GitRunner {
         deadline: Option<Instant>,
     ) -> Result<BTreeSet<String>, GitRunError> {
         let read = |command: GitCommand| {
-            let run = Run::read(command.args(), &[], self.limits.max_output_bytes);
+            let run = Run::read(command, &[], self.limits.max_output_bytes);
             match self.spawn(&run, &[], directory, use_current_dir, deadline) {
                 Ok(output) => Ok(output.stdout),
                 // `git config --get-regexp` exits 1 when nothing matches.
@@ -813,9 +840,54 @@ impl GitRunner {
         Ok(drivers)
     }
 
-    /// Start one git process for a fixed template plus operands and collect
-    /// its bounded output. The caller owns the allowlist check: reads go
-    /// through [`Self::execute`], branch writes through `git_branch`.
+    /// `-c hook.<name>.enabled=false` for every hook defined in configuration
+    /// (git 2.54 and later run `hook.<name>.command` for `hook.<name>.event`,
+    /// which `core.hooksPath` does not cover), including those pulled in by an
+    /// include. Fails closed: a read that fails or a name `-c` cannot express
+    /// exactly is an error and the write does not run.
+    pub(crate) fn hook_overrides(
+        &self,
+        directory: &Path,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<String>, GitRunError> {
+        let run = Run::read(GitCommand::HookConfig, &[], self.limits.max_output_bytes);
+        let keys = match self.spawn(&run, &[], directory, false, deadline) {
+            Ok(output) => output.stdout,
+            // `git config --get-regexp` exits 1 when nothing matches.
+            Err(GitRunError::Failed {
+                code: Some(1),
+                stderr,
+            }) if stderr.is_empty() => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let keys = String::from_utf8(keys).map_err(|_| GitRunError::UnsafeHook)?;
+        let mut names = BTreeSet::new();
+        for key in keys.lines() {
+            let name = key
+                .strip_prefix("hook.")
+                .and_then(|rest| rest.rsplit_once('.'))
+                .map(|(name, _)| name)
+                .ok_or(GitRunError::UnsafeHook)?;
+            if name.is_empty() || name.contains('=') || name.chars().any(char::is_control) {
+                return Err(GitRunError::UnsafeHook);
+            }
+            names.insert(name.to_owned());
+        }
+        Ok(names
+            .into_iter()
+            .map(|name| format!("hook.{name}.enabled=false"))
+            .collect())
+    }
+
+    /// Start one git process for a typed template plus operands and collect
+    /// its bounded output. The template is a [`Template`], so only a command
+    /// of the closed read set or a branch write can run.
+    ///
+    /// Git runs in its own process group so that a deadline or an abort
+    /// reaches the programs it started (filters, transports) too. A read is
+    /// killed at its deadline. A write is not: at its deadline the run is
+    /// reported through [`Run::on_deadline`] and git is waited for, and only
+    /// [`Run::abort`] kills it.
     pub(crate) fn spawn(
         &self,
         run: &Run<'_>,
@@ -824,11 +896,13 @@ impl GitRunner {
         use_current_dir: bool,
         deadline: Option<Instant>,
     ) -> Result<GitOutput, GitRunError> {
+        let write = run.template.is_write();
+        let mut deadline = deadline;
         let mut process = Command::new(&self.program);
         for setting in HARDENED_CONFIG {
             process.arg("-c").arg(setting);
         }
-        if run.write {
+        if write {
             for setting in WRITE_CONFIG {
                 process.arg("-c").arg(setting);
             }
@@ -839,7 +913,7 @@ impl GitRunner {
         for name in SCRUBBED_ENV {
             process.env_remove(name);
         }
-        if run.write {
+        if write {
             for name in WRITE_SCRUBBED_ENV {
                 process.env_remove(name);
             }
@@ -856,7 +930,7 @@ impl GitRunner {
         process
             .arg("-C")
             .arg(directory)
-            .args(run.args)
+            .args(run.template.args())
             .args(run.operands)
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -865,7 +939,12 @@ impl GitRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if run.write {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            process.process_group(0);
+        }
+        if write {
             // Writes take git's normal locks and never open an editor.
             process
                 .env("GIT_OPTIONAL_LOCKS", "1")
@@ -935,7 +1014,14 @@ impl GitRunner {
         let mut error_output = None;
         let mut streams = 0;
         let mut status = None;
+        let mut reported = false;
         let result = loop {
+            if run
+                .abort
+                .is_some_and(|abort| abort.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                break Err(GitRunError::Aborted);
+            }
             match rx.try_recv() {
                 Ok((is_stdout, Ok(bytes))) => {
                     streams += 1;
@@ -973,13 +1059,24 @@ impl GitRunner {
                     };
                 }
             }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                break Err(GitRunError::Deadline);
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                if !write {
+                    break Err(GitRunError::Deadline);
+                }
+                // A started write is never killed for taking long: say so
+                // once, then wait for git.
+                if !reported {
+                    reported = true;
+                    if let Some(on_deadline) = run.on_deadline {
+                        on_deadline();
+                    }
+                }
+                deadline = None;
             }
             thread::sleep(Duration::from_millis(5));
         };
         if result.is_err() {
-            let _ = child.kill();
+            kill_process_group(&mut child);
         }
         let _ = child.wait();
         result
@@ -1157,18 +1254,40 @@ fn rejects_show_scope(error: &GitRunError) -> bool {
     )
 }
 
-/// One fixed process invocation: a template from a closed allowlist, the
-/// operands that follow it and how the process is bounded.
-pub(crate) struct Run<'a> {
-    /// A template from the read allowlist or the branch write set.
-    pub(crate) args: &'static [&'static str],
-    /// Operands appended after the template. Templates that take operands end
-    /// in `--` or `--end-of-options`, so git cannot read an operand as an
-    /// option.
-    pub(crate) operands: &'a [OsString],
+/// The closed set of commands a runner starts: a read of the read allowlist
+/// or one of the branch writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Template {
+    /// A command of the read-only set.
+    Read(GitCommand),
+    /// One of the three branch operations.
+    Write(crate::git_branch::BranchTemplate),
+}
+
+impl Template {
+    /// The fixed argument vector.
+    pub(crate) const fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Read(command) => command.args(),
+            Self::Write(template) => template.args(),
+        }
+    }
+
     /// A write: hooks, submodule recursion and editors are disabled and git's
     /// normal locks are taken.
-    pub(crate) write: bool,
+    pub(crate) const fn is_write(self) -> bool {
+        matches!(self, Self::Write(_))
+    }
+}
+
+/// One process invocation: a typed template, the operands that follow it and
+/// how the process is bounded and supervised.
+pub(crate) struct Run<'a> {
+    /// The command; nothing outside [`Template`] can be run.
+    pub(crate) template: Template,
+    /// Operands appended after the template. Read templates that take
+    /// operands end in `--`; write operands are validated names.
+    pub(crate) operands: &'a [OsString],
     /// Maximum bytes kept from stdout and stderr separately.
     pub(crate) max_output_bytes: Option<u64>,
     /// Keep the first `max_output_bytes` and drain the rest instead of
@@ -1179,25 +1298,51 @@ pub(crate) struct Run<'a> {
     pub(crate) exit_one_is_output: bool,
     /// Interpret operands as literal file names, never as pathspec patterns.
     pub(crate) literal_pathspecs: bool,
+    /// Called once when a write passes its deadline while git still runs.
+    pub(crate) on_deadline: Option<&'a dyn Fn()>,
+    /// Set on shutdown: the process group is killed and the run ends.
+    pub(crate) abort: Option<&'a AtomicBool>,
 }
 
 impl<'a> Run<'a> {
-    /// A read-only invocation of `args` with `operands`.
+    /// A read-only invocation of `command` with `operands`.
     pub(crate) fn read(
-        args: &'static [&'static str],
+        command: GitCommand,
         operands: &'a [OsString],
         max_output_bytes: Option<u64>,
     ) -> Self {
         Self {
-            args,
+            template: Template::Read(command),
             operands,
-            write: false,
             max_output_bytes,
             truncate_output: false,
             exit_one_is_output: false,
             literal_pathspecs: false,
+            on_deadline: None,
+            abort: None,
         }
     }
+}
+
+/// Kill git and every process it started: git runs in its own process group.
+fn kill_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: `kill` takes plain integers; a negative pid addresses the
+        // process group led by the child, which `spawn` created.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+}
+
+/// Whether git reported an error or a fatal condition on stderr, even on a
+/// run that exited successfully.
+pub(crate) fn reports_error(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|line| line.starts_with("error:") || line.starts_with("fatal:"))
 }
 
 pub(crate) struct GitOutput {
