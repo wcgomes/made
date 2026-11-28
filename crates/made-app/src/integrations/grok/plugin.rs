@@ -1,7 +1,8 @@
 //! Install the shipped `grok-made` package after PATH detection reports grok.
 //!
-//! The lookup itself stays metadata-only. This worker compares dotted numeric
-//! `plugin.json` versions and, when the installed copy is missing or older,
+//! The lookup itself stays metadata-only. This worker compares `plugin.json`
+//! versions by their dotted numeric core (a prerelease or build suffix is
+//! ignored) and, when the installed copy is missing or older,
 //! runs `grok plugin install <absolute shipped path> --trust`. It never edits
 //! `config.toml` and never runs from an explicit catalog.
 

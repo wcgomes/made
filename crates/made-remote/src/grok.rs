@@ -12,10 +12,10 @@
 //! no other file access.
 //!
 //! The consented installer is a separate explicit mode: it needs no
-//! interpreter, compares dotted numeric `plugin.json` versions, skips equal or
-//! newer installs, and runs the official `grok plugin install <staged>
-//! --trust` exactly once per missing/older version under a private lock and a
-//! hard time bound. It never edits `config.toml` and never redirects
+//! interpreter, compares `plugin.json` versions by their dotted numeric core
+//! (a prerelease or build suffix is ignored), skips equal or newer installs,
+//! and runs the official `grok plugin install <staged> --trust` exactly once
+//! per missing/older version under a private lock and a hard time bound. It never edits `config.toml` and never redirects
 //! `GROK_HOME`.
 use crate::protocol::{
     GrokActivity, GrokEventKind, GrokSessionEvent, GrokSessionInfo, GrokSessionSnapshot, Operation,
@@ -850,7 +850,8 @@ fn read_limited(path: &Path) -> Option<String> {
 }
 
 /// The shipped manifest must name grok-made and carry a dotted numeric
-/// version, exactly like the local installer comparison.
+/// core version (a prerelease or build suffix is ignored), exactly like the
+/// local installer comparison.
 fn manifest_version(path: &Path) -> Option<Vec<u64>> {
     let text = read_limited(path)?;
     if json_string(&text, "name").as_deref() != Some("grok-made") {
