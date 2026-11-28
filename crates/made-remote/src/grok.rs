@@ -15,8 +15,8 @@
 //! interpreter, compares `plugin.json` versions by their dotted numeric core
 //! (a prerelease or build suffix is ignored), skips equal or newer installs,
 //! and runs the official `grok plugin install <staged> --trust` exactly once
-//! per missing/older version under a private lock and a hard time bound. It never edits `config.toml` and never redirects
-//! `GROK_HOME`.
+//! per missing/older version under a private lock and a hard time bound. It
+//! never edits `config.toml` and never redirects `GROK_HOME`.
 use crate::protocol::{
     GrokActivity, GrokEventKind, GrokSessionEvent, GrokSessionInfo, GrokSessionSnapshot, Operation,
     RemotePath, MAX_PATH_BYTES,
