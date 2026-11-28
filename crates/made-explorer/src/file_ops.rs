@@ -350,6 +350,13 @@ impl FileOps {
         self.tagged(result)
     }
 
+    /// Resolves `entry` under the guard for a removal done elsewhere (the
+    /// permanent delete): the path to remove, the link itself for a symlink.
+    /// The root, a path outside it and a vanished entry are refused.
+    pub(crate) fn resolve_for_removal(&self, entry: &Path) -> Result<PathBuf, FileOpError> {
+        self.resolve_entry(entry).map(|source| source.path)
+    }
+
     fn tagged(&self, result: Result<FileOpDone, FileOpError>) -> FileOpOutcome {
         FileOpOutcome {
             generation: self.generation,

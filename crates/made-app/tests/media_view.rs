@@ -746,3 +746,69 @@ fn kinds_are_reported_for_the_header() {
     assert_eq!(open("sample.svg").kind(), Some(MediaKind::Svg));
     assert_eq!(open("truncated.png").kind(), None);
 }
+
+// --- cost per frame --------------------------------------------------------------
+
+#[test]
+fn the_source_mode_neither_rasterizes_nor_parses_per_keystroke() {
+    let mut view = open("sample.svg");
+    view.svg_mut().unwrap().set_mode(SvgMode::Source);
+    let ctx = egui::Context::default();
+    let original = view.svg().unwrap().source().to_owned();
+    for step in 0..5 {
+        // A keystroke: the source changes, and the frame paints.
+        view.sync_svg_source(&format!("{original}<!-- {step} -->"), false, None);
+        run_frame(&ctx, |ui| {
+            assert!(view.ui(ui).source_requested);
+        });
+    }
+    let svg = view.svg().unwrap();
+    assert_eq!(svg.render_count(), 0, "nothing was drawn");
+    assert_eq!(svg.size_parse_count(), 0, "nothing was parsed for a size");
+    assert!(
+        !view.meta_line().unwrap().contains('\u{d7}'),
+        "the size shows with the rendering"
+    );
+
+    // Back to the rendering: the size is read once for the revision.
+    view.svg_mut().unwrap().set_mode(SvgMode::Rendered);
+    for _ in 0..3 {
+        run_frame(&ctx, |ui| {
+            view.ui(ui);
+        });
+    }
+    assert!(view.meta_line().unwrap().contains('\u{d7}'));
+    assert_eq!(view.svg().unwrap().render_count(), 1);
+}
+
+#[test]
+fn the_rendered_mode_draws_once_per_revision_and_keeps_its_texture() {
+    let mut view = open("sample.svg");
+    let ctx = egui::Context::default();
+    for _ in 0..6 {
+        run_frame(&ctx, |ui| {
+            view.ui(ui);
+        });
+    }
+    assert_eq!(
+        view.svg().unwrap().render_count(),
+        1,
+        "six frames, one rasterization"
+    );
+    // An edit draws once more, however many frames follow.
+    let edited = view.svg().unwrap().source().replace("#cc2222", "#2222cc");
+    view.sync_svg_source(&edited, false, None);
+    for _ in 0..4 {
+        run_frame(&ctx, |ui| {
+            view.ui(ui);
+        });
+    }
+    assert_eq!(view.svg().unwrap().render_count(), 2);
+}
+
+#[test]
+fn an_svg_that_does_not_parse_has_no_size_and_no_drawing() {
+    let mut view = open("malformed.svg");
+    assert_eq!(view.svg_mut().unwrap().natural_size(), None);
+    assert!(!view.meta_line().unwrap().contains('\u{d7}'));
+}

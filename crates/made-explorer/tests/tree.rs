@@ -475,3 +475,34 @@ fn root_stays_canonical_even_with_dot_components() {
     assert_eq!(tree.root(), fs::canonicalize(&root).unwrap());
     assert_eq!(Path::new(tree.root()), fs::canonicalize(&root).unwrap());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_is_selected_as_the_link_and_not_as_its_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let outside = temp.path().canonicalize().unwrap().join("outside.txt");
+    fs::write(&outside, "outside").unwrap();
+    fs::write(root.join("real.txt"), "real").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("to-outside")).unwrap();
+    std::os::unix::fs::symlink(root.join("real.txt"), root.join("to-real")).unwrap();
+    let mut tree = TreeModel::new(&root, GENERATION).unwrap();
+    tree.expand_root().unwrap();
+
+    // The row of a link stays selected, whether it points outside the root or
+    // at another entry inside it.
+    for name in ["to-outside", "to-real"] {
+        tree.select(root.join(name)).unwrap();
+        assert_eq!(tree.selection(), Some(root.join(name).as_path()), "{name}");
+        assert!(
+            tree.rows()
+                .iter()
+                .any(|row| row.selected && row.name == name),
+            "the {name} row is selected"
+        );
+    }
+
+    // A link inside a symlinked folder that leaves the root is still refused.
+    std::os::unix::fs::symlink(temp.path(), root.join("escape")).unwrap();
+    assert!(tree.select(root.join("escape/outside.txt")).is_err());
+}

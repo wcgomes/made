@@ -15,6 +15,7 @@ pub mod cli;
 mod credential_cache;
 pub mod diagnostics;
 pub mod editor_view;
+pub mod explorer_file_ops;
 pub mod explorer_icons;
 pub mod explorer_view;
 pub mod integration_status;

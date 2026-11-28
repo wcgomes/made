@@ -199,6 +199,12 @@ pub struct SvgContent {
     revision: u64,
     rendered: Option<(u64, Result<SvgImage, String>)>,
     texture: Option<(u64, TextureHandle)>,
+    /// The size of the source for `revision`, from a parse that draws nothing.
+    size: Option<(u64, Option<(u32, u32)>)>,
+    /// How many times the source was rasterized.
+    renders: u64,
+    /// How many times the source was parsed only to read its size.
+    size_parses: u64,
 }
 
 impl std::fmt::Debug for SvgContent {
@@ -221,6 +227,9 @@ impl SvgContent {
             revision: 0,
             rendered: None,
             texture: None,
+            size: None,
+            renders: 0,
+            size_parses: 0,
         }
     }
 
@@ -277,6 +286,7 @@ impl SvgContent {
     pub fn render(&mut self) -> &Result<SvgImage, String> {
         let stale = !matches!(&self.rendered, Some((revision, _)) if *revision == self.revision);
         if stale {
+            self.renders += 1;
             self.rendered = Some((self.revision, render_svg(&self.source)));
         }
         &self
@@ -284,6 +294,39 @@ impl SvgContent {
             .as_ref()
             .unwrap_or_else(|| unreachable!("rendered was just filled"))
             .1
+    }
+
+    /// How many times the source was parsed only to read its size.
+    #[must_use]
+    pub const fn size_parse_count(&self) -> u64 {
+        self.size_parses
+    }
+
+    /// How many times the source was rasterized. Showing the source never does.
+    #[must_use]
+    pub const fn render_count(&self) -> u64 {
+        self.renders
+    }
+
+    /// The size the source declares, in pixels, without drawing anything: the
+    /// rendering when there is one for this revision, otherwise one parse,
+    /// kept for the revision. `None` when the source does not parse.
+    pub fn natural_size(&mut self) -> Option<(u32, u32)> {
+        if let Some((revision, Ok(image))) = &self.rendered {
+            if *revision == self.revision {
+                return Some((image.natural_width, image.natural_height));
+            }
+        }
+        if !matches!(&self.size, Some((revision, _)) if *revision == self.revision) {
+            self.size_parses += 1;
+            let size = usvg::Tree::from_str(&self.source, &isolated_options())
+                .ok()
+                .map(|tree| tree.size())
+                .filter(|size| size.width() >= 1.0 && size.height() >= 1.0)
+                .map(|size| (size.width().ceil() as u32, size.height().ceil() as u32));
+            self.size = Some((self.revision, size));
+        }
+        self.size.and_then(|(_, size)| size)
     }
 
     /// The reason the current source does not render, when it does not.
@@ -552,6 +595,31 @@ impl MediaView {
         };
     }
 
+    /// Follows the document editor that owns an SVG's source: the rendering
+    /// shows `text`, and the unsaved state is the editor's, so `clean` marks
+    /// the source as saved. `file_size` is the size of the file on disk, kept
+    /// for the meta line. Nothing changes for anything but an SVG.
+    pub fn sync_svg_source(&mut self, text: &str, clean: bool, file_size: Option<u64>) {
+        let Content::Svg(svg) = &mut self.content else {
+            return;
+        };
+        // Called every frame: compare before allocating or copying.
+        if svg.source() != text {
+            svg.set_source(text);
+        }
+        if clean && svg.is_dirty() {
+            svg.mark_saved();
+        }
+        if file_size.is_some() {
+            self.size = file_size;
+        }
+    }
+
+    /// Follows the file to a new path after the explorer renamed or moved it.
+    pub fn retarget(&mut self, path: impl Into<PathBuf>) {
+        self.path = path.into();
+    }
+
     /// The media kind, once known.
     #[must_use]
     pub fn kind(&self) -> Option<MediaKind> {
@@ -569,11 +637,10 @@ impl MediaView {
         let kind = self.kind()?;
         let dimensions = match &mut self.content {
             Content::Image(image) => Some((image.width, image.height)),
-            Content::Svg(svg) => svg
-                .render()
-                .as_ref()
-                .ok()
-                .map(|image| (image.natural_width, image.natural_height)),
+            // The size of a source being typed is not parsed per keystroke: it
+            // is shown with the rendering, not beside the editor.
+            Content::Svg(svg) if svg.mode == SvgMode::Source => None,
+            Content::Svg(svg) => svg.natural_size(),
             _ => None,
         };
         let mut parts = vec![kind.label().to_owned()];
@@ -699,10 +766,16 @@ impl MediaView {
         }
         let ctx = ui.ctx().clone();
         let revision = svg.revision;
-        match svg.render().clone() {
-            Err(message) => failure_ui(ui, &message),
-            Ok(image) => {
-                let stale = !matches!(&svg.texture, Some((seen, _)) if *seen == revision);
+        // Drawn once per revision: the rendering and its texture are kept, and
+        // nothing is copied while the source stays as it is.
+        svg.render();
+        let stale = !matches!(&svg.texture, Some((seen, _)) if *seen == revision);
+        let natural = match &svg.rendered {
+            Some((_, Err(message))) => {
+                failure_ui(ui, message);
+                return false;
+            }
+            Some((_, Ok(image))) => {
                 if stale {
                     let color = ColorImage::from_rgba_premultiplied(
                         [image.width as usize, image.height as usize],
@@ -711,14 +784,12 @@ impl MediaView {
                     let handle = ctx.load_texture("media-svg", color, TextureOptions::LINEAR);
                     svg.texture = Some((revision, handle));
                 }
-                if let Some((_, texture)) = &svg.texture {
-                    centered_texture(
-                        ui,
-                        texture,
-                        (image.natural_width as f32, image.natural_height as f32),
-                    );
-                }
+                (image.natural_width as f32, image.natural_height as f32)
             }
+            None => return false,
+        };
+        if let Some((_, texture)) = &svg.texture {
+            centered_texture(ui, texture, natural);
         }
         false
     }

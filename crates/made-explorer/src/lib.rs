@@ -18,9 +18,12 @@
 //! capped at 2 MiB and binary-guarded, highlighting is capped at
 //! [`highlight::HIGHLIGHT_SIZE_LIMIT`] so it stays off the hot path for large
 //! files. The workspace writes in this crate are [`save::save_file`], an
-//! explicit, all-or-nothing save of one document, and the guarded, explicit
-//! operations of [`file_ops`], all behind the owning root's guard; the preview
-//! loader, tree and watcher never write.
+//! explicit, all-or-nothing save of one document, the guarded, explicit
+//! create, rename and move operations of [`file_ops`], and the guarded
+//! permanent delete of [`permanent_delete`], which removes an entry and its
+//! contents and never follows a symlink. All of them act only behind the
+//! owning root's guard, on an explicit user action; the preview loader, tree
+//! and watcher never write.
 //!
 //! # Thread safety
 //!
@@ -41,6 +44,7 @@ pub mod file_ops;
 pub mod highlight;
 pub mod media;
 pub mod paths;
+pub mod permanent_delete;
 pub mod preview;
 pub mod preview_refresh;
 pub mod root_switch;
@@ -54,6 +58,9 @@ pub use file_ops::{
 };
 pub use highlight::HIGHLIGHT_SIZE_LIMIT;
 pub use paths::{PathError, PathGuard};
+pub use permanent_delete::{
+    PartialDelete, PermanentDelete, PermanentDeleteError, PermanentDeleteOutcome, Removed,
+};
 pub use preview::{Preview, PreviewKind, PreviewLoader, BINARY_SNIFF_LEN, PREVIEW_SIZE_LIMIT};
 pub use preview_refresh::{
     DocumentState, PreviewError, PreviewRefresh, PreviewRefreshEvent, PreviewRefresher,

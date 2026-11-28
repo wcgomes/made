@@ -7,11 +7,17 @@
 //! results and applies them through generation-checked model APIs.
 //!
 //! A text file the user can write opens as an editable document
-//! ([`crate::editor_view`]); everything else opens read-only or as a safe
-//! message. The only write is the explicit save of that document, through
-//! [`made_explorer::save`] under the guard of the root that owned the file when
-//! it was opened. [`PREVIEW_ACTIONS`] is the complete action set. File view
-//! shortcuts apply only while the file view is the visible left surface; the
+//! ([`crate::editor_view`]); an image or font opens in the media view
+//! ([`crate::media_view`]), read-only; an SVG opens rendered and its `Source`
+//! mode is that same document editor, so its unsaved state, Save and every
+//! unsaved-edit prompt are the document's in both modes. Everything else
+//! opens read-only or as a safe message. The writes are the explicit save of
+//! that document, through [`made_explorer::save`] under the guard of the root
+//! that owned the file when it was opened, and the explicit create, rename,
+//! move and delete of tree entries ([`crate::explorer_file_ops`]), under the
+//! guard of the tree's current root. [`PREVIEW_ACTIONS`] is the complete action
+//! set of the file view. File view shortcuts apply only while the file view is
+//! the visible left surface; the
 //! terminal keeps Ctrl+S as XOFF.
 
 use std::borrow::Cow;
@@ -29,6 +35,7 @@ use eframe::egui::{
 };
 use made_explorer::document::{Document, PreparedSave};
 use made_explorer::highlight::Highlighter;
+use made_explorer::media::{self, MediaKind, MediaLoader};
 use made_explorer::paths::{PathError, PathGuard};
 use made_explorer::preview::{Preview, PreviewKind, PreviewLoader};
 use made_explorer::preview_refresh::{
@@ -37,11 +44,13 @@ use made_explorer::preview_refresh::{
 use made_explorer::root_switch::RootGeneration;
 use made_explorer::save::{DiskState, FileSaver, FileVersion, SaveError, SavedFile};
 use made_explorer::tree::{DirListing, DirRequest, EntryKind, TreeModel, TreeRow};
-use made_explorer::watch::FsWatcher;
+use made_explorer::watch::{FsWatcher, WatchEvent, WatchEventKind};
 
 use crate::diagnostics::{DiagnosticLog, LogLevel};
 use crate::editor_view::{shared_highlighter, EditorParams, EditorView, GUTTER_WIDTH, ROW_HEIGHT};
+use crate::explorer_file_ops::{ExplorerFileOps, OpsEnv, OpsFrame, TreeEffect};
 use crate::explorer_icons;
+use crate::media_view::{MediaView, SvgMode};
 use crate::sanitize::sanitize_display;
 use crate::theme;
 use crate::unsaved::{Choice, Effect, Intent, Notice, NoticeAction, SaveOutcome, UnsavedEdits};
@@ -728,6 +737,16 @@ impl PreviewState {
         self.pending_request = Some(request);
     }
 
+    /// An image or a font: the media view owns what is shown, so there is no
+    /// text document to wait for.
+    fn begin_media(&mut self, path: &Path) {
+        self.path = Some(path.to_path_buf());
+        self.document = None;
+        self.loading = false;
+        self.error = None;
+        self.pending_request = None;
+    }
+
     fn begin_error(&mut self, path: PathBuf, error: impl Into<String>) {
         if self.path.as_deref() != Some(path.as_path()) {
             self.document = None;
@@ -770,6 +789,13 @@ struct FileSession {
     /// The file was open when the explorer changed root on its own, and stays
     /// open on its original path until the user closes or replaces it.
     retained: bool,
+    /// The media view of an image, font or SVG. An SVG's source is the
+    /// document in `editing`; the view follows it.
+    media: Option<MediaView>,
+    /// What the extension says the file is, when it is media.
+    media_kind: Option<MediaKind>,
+    /// A new SVG opens in its `Source` mode once its media view is ready.
+    open_in_source: bool,
 }
 
 impl FileSession {
@@ -791,7 +817,28 @@ impl FileSession {
             next_save: 0,
             disk_check_wanted: false,
             retained: false,
+            media: None,
+            media_kind: None,
+            open_in_source: false,
         }
+    }
+
+    /// Whether the text of the file is loaded as a document: everything but an
+    /// image or a font.
+    fn loads_text(&self) -> bool {
+        matches!(self.media_kind, None | Some(MediaKind::Svg))
+    }
+
+    /// Makes the media view of an SVG show the document the editor holds.
+    fn sync_svg(&mut self) {
+        let (Some(media), Some(editing)) = (self.media.as_mut(), self.editing.as_ref()) else {
+            return;
+        };
+        media.sync_svg_source(
+            editing.editor.text(),
+            !editing.editor.is_modified(),
+            Some(editing.version.size()),
+        );
     }
 
     fn is_dirty(&self) -> bool {
@@ -838,6 +885,12 @@ impl std::fmt::Debug for RetainedFileView {
             .field("dirty", &self.file.is_dirty())
             .finish_non_exhaustive()
     }
+}
+
+/// Whether deleting `path` (the file or a folder above it) would throw away the
+/// unsaved edits of `file`.
+fn session_loses_edits(file: Option<&FileSession>, path: &Path) -> bool {
+    file.is_some_and(|file| file.is_dirty() && file.unsaved.path().starts_with(path))
 }
 
 /// The text on the system clipboard, or nothing when it cannot be read.
@@ -1115,6 +1168,10 @@ pub struct ExplorerPane {
     git_status_failed: bool,
     git_status_loading: bool,
     git_selected: Option<PathBuf>,
+    /// Create, rename, delete and move: menu, inline field, dialog, drag, notice.
+    file_ops: ExplorerFileOps,
+    /// A file just created, which opens as text.
+    created_open: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ExplorerPane {
@@ -1173,6 +1230,8 @@ impl ExplorerPane {
             git_status_failed: false,
             git_status_loading: false,
             git_selected: None,
+            file_ops: ExplorerFileOps::default(),
+            created_open: None,
         };
         pane.install_root(root.as_ref());
         pane
@@ -1335,6 +1394,130 @@ impl ExplorerPane {
         }
     }
 
+    /// The create, rename, delete and move state of this tree.
+    pub fn file_ops(&self) -> &ExplorerFileOps {
+        &self.file_ops
+    }
+
+    /// The create, rename, delete and move state of this tree, mutably: the
+    /// recoverability determination and the trash are installed here.
+    pub fn file_ops_mut(&mut self) -> &mut ExplorerFileOps {
+        &mut self.file_ops
+    }
+
+    /// The workspace-scoped id the explorer's custom widgets are derived from.
+    pub fn ui_scope(&self) -> egui::Id {
+        self.ui_scope
+    }
+
+    /// Whether the tree shows the folder `dir` expanded.
+    pub fn is_dir_expanded(&self, dir: &Path) -> bool {
+        self.tree.as_ref().is_some_and(|tree| tree.is_expanded(dir))
+    }
+
+    /// Paths of the visible tree rows, in order.
+    pub fn visible_row_paths(&mut self) -> Vec<PathBuf> {
+        self.ensure_rows();
+        self.rows.iter().map(|row| row.path.clone()).collect()
+    }
+
+    /// What the file operations act in: this root, as of this generation.
+    fn ops_env(&self) -> Option<OpsEnv> {
+        let guard = self.tree.as_ref()?.path_guard().clone();
+        Some(OpsEnv {
+            guard,
+            generation: self.generation,
+        })
+    }
+
+    /// Applies what finished file operations mean for the tree, the selection
+    /// and the open document.
+    fn apply_file_op_effects(&mut self, log: &mut DiagnosticLog) {
+        for effect in self.file_ops.take_effects() {
+            match effect {
+                TreeEffect::ExpandFolder(dir) => {
+                    let expanded = self
+                        .tree
+                        .as_ref()
+                        .is_some_and(|tree| tree.is_expanded(&dir));
+                    if !expanded && self.root.as_deref() != Some(dir.as_path()) {
+                        self.toggle_dir(dir);
+                    }
+                }
+                TreeEffect::Created { path, kind } => {
+                    self.apply_tree_events(vec![WatchEvent::created(&path, self.generation)], log);
+                    self.apply_selection_path(&path);
+                    match kind {
+                        EntryKind::Directory => {
+                            if !self.pending_expand.contains(&path) {
+                                self.pending_expand.push(path.clone());
+                            }
+                            self.queue_load(path);
+                        }
+                        _ => {
+                            self.created_open = Some(path.clone());
+                            self.open_preview(path);
+                        }
+                    }
+                }
+                TreeEffect::Moved { from, to } => {
+                    self.apply_tree_events(
+                        vec![WatchEvent::renamed(&from, &to, self.generation)],
+                        log,
+                    );
+                    // The folders that were expanded below the moved entry keep
+                    // their expansion; their listings are read again at the
+                    // new path.
+                    let expanded: Vec<PathBuf> = self
+                        .tree
+                        .as_ref()
+                        .map(|tree| {
+                            tree.expanded_dirs()
+                                .filter(|dir| dir.starts_with(&to))
+                                .map(Path::to_path_buf)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for dir in expanded {
+                        self.queue_reload(dir);
+                    }
+                    self.apply_selection_path(&to);
+                    self.retarget_document(&from, &to);
+                }
+                TreeEffect::Deleted { path } => {
+                    self.apply_tree_events(vec![WatchEvent::deleted(&path, self.generation)], log);
+                    self.close_document_inside(&path);
+                }
+                TreeEffect::PartiallyDeleted { path } => {
+                    // Part of the entry is gone and part remains: read every
+                    // cached folder again rather than guess which.
+                    self.apply_tree_events(
+                        vec![WatchEvent::new(
+                            WatchEventKind::Rescan,
+                            &path,
+                            self.generation,
+                        )],
+                        log,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Closes the file view when it shows `deleted` or something inside it. A
+    /// document with unsaved edits was warned about at the confirmation, so its
+    /// edits go with the file.
+    fn close_document_inside(&mut self, deleted: &Path) {
+        let inside = self
+            .file
+            .as_ref()
+            .is_some_and(|file| file.unsaved.path().starts_with(deleted));
+        if inside {
+            self.discard_edits();
+            self.close_ready = true;
+        }
+    }
+
     fn install_root(&mut self, requested: &Path) {
         self.tree = None;
         self.watcher = None;
@@ -1347,6 +1530,7 @@ impl ExplorerPane {
         self.row_icons.clear();
         self.rows_dirty = true;
         self.pending_expand.clear();
+        self.file_ops.reset();
         if !self.keeps_file_view_across_root_change() {
             // A file view with unsaved edits, or one kept open across a root
             // change, is not the tree's to discard.
@@ -1546,6 +1730,9 @@ impl ExplorerPane {
     ///
     /// Replacing a document that has unsaved edits first asks the user.
     pub fn open_preview(&mut self, path: PathBuf) {
+        if self.created_open.as_deref() != Some(path.as_path()) {
+            self.created_open = None;
+        }
         self.preview_opened = true;
         self.focus_preview();
         if self.file.is_some() && self.preview.path.as_deref() == Some(path.as_path()) {
@@ -1579,13 +1766,28 @@ impl ExplorerPane {
         let canonical = refresher
             .current_path()
             .map_or_else(|| path.clone(), Path::to_path_buf);
-        self.file = Some(FileSession::new(
-            guard,
-            self.generation,
-            refresher,
-            canonical,
-        ));
-        self.request_preview(path, token, loader);
+        let mut session =
+            FileSession::new(guard.clone(), self.generation, refresher, canonical.clone());
+        // A file the user just created is empty text whatever its extension:
+        // an empty `.png` is not an image to decode. An empty SVG opens as its
+        // source.
+        let created = self.created_open.take().is_some_and(|new| new == path);
+        session.media_kind =
+            media::classify(&path).filter(|kind| !created || *kind == MediaKind::Svg);
+        session.open_in_source = created && session.media_kind == Some(MediaKind::Svg);
+        if session.media_kind.is_some() {
+            session.media = Some(MediaView::open(
+                MediaLoader::from_guard(guard, self.generation),
+                canonical,
+            ));
+        }
+        let loads_text = session.loads_text();
+        self.file = Some(session);
+        if loads_text {
+            self.request_preview(path, token, loader);
+        } else {
+            self.preview.begin_media(&path);
+        }
     }
 
     fn request_preview(&mut self, path: PathBuf, token: PreviewSelection, loader: PreviewLoader) {
@@ -1641,10 +1843,20 @@ impl ExplorerPane {
         let Some(path) = self.preview.path.clone() else {
             return;
         };
-        let Some(file) = self.file.as_ref() else {
+        let Some(file) = self.file.as_mut() else {
             return;
         };
         if file.is_dirty() {
+            return;
+        }
+        if file.editing.is_none() {
+            // An image, a font, or an SVG with no document: the media view
+            // reads the file again.
+            if let Some(media) = file.media.as_mut() {
+                media.refresh();
+            }
+        }
+        if !file.loads_text() {
             return;
         }
         let Some(token) = file.refresher.current_selection() else {
@@ -1839,6 +2051,9 @@ impl ExplorerPane {
         if let Some(editing) = file.editing.as_mut() {
             editing.editor.set_path(canonical.clone());
         }
+        if let Some(media) = file.media.as_mut() {
+            media.retarget(canonical.clone());
+        }
         self.preview.path = Some(canonical);
         true
     }
@@ -1846,9 +2061,7 @@ impl ExplorerPane {
     /// Whether deleting `path` (the file or a folder above it) would throw
     /// away unsaved edits.
     pub fn delete_loses_unsaved_edits(&self, path: &Path) -> bool {
-        self.file
-            .as_ref()
-            .is_some_and(|file| file.is_dirty() && file.unsaved.path().starts_with(path))
+        session_loses_edits(self.file.as_ref(), path)
     }
 
     /// Whether this pane's file view has to survive the explorer changing
@@ -1910,6 +2123,36 @@ impl ExplorerPane {
     /// Whether a read of the open file is in flight.
     pub fn preview_loading(&self) -> bool {
         self.preview.loading
+            || self
+                .file
+                .as_ref()
+                .and_then(|file| file.media.as_ref())
+                .is_some_and(|media| media.is_loading() || media.is_refreshing())
+    }
+
+    /// The media view of the open image, font or SVG.
+    pub fn media(&self) -> Option<&MediaView> {
+        self.file.as_ref().and_then(|file| file.media.as_ref())
+    }
+
+    /// The media view of the open image, font or SVG, mutably.
+    pub fn media_mut(&mut self) -> Option<&mut MediaView> {
+        self.file.as_mut().and_then(|file| file.media.as_mut())
+    }
+
+    /// The face the open SVG shows, when an SVG is open.
+    pub fn svg_mode(&self) -> Option<SvgMode> {
+        self.media()
+            .and_then(MediaView::svg)
+            .map(crate::media_view::SvgContent::mode)
+    }
+
+    /// Switches the open SVG between its rendering and its source. Nothing
+    /// changes for a file that is not an SVG, or for one with no source to edit.
+    pub fn set_svg_mode(&mut self, mode: SvgMode) {
+        if let Some(svg) = self.media_mut().and_then(MediaView::svg_mut) {
+            svg.set_mode(mode);
+        }
     }
 
     /// The edit text of the open document: LF line breaks, no byte-order mark.
@@ -2013,10 +2256,14 @@ impl ExplorerPane {
     /// Drain background results and watcher events. The UI thread never reads a
     /// directory or a preview file itself.
     pub fn tick(&mut self, log: &mut DiagnosticLog) {
+        self.file_ops.begin_frame();
         self.poll_watcher_install();
         self.retry_pending_tree_loads();
         self.poll_tree_results(log);
         self.poll_watch_events(log);
+        let env = self.ops_env();
+        self.file_ops.poll(env.as_ref());
+        self.apply_file_op_effects(log);
         self.poll_preview_events(log);
         self.poll_preview_results(log);
         if self
@@ -2028,6 +2275,17 @@ impl ExplorerPane {
         }
         if let Some(editing) = self.file.as_mut().and_then(|file| file.editing.as_mut()) {
             editing.editor.poll();
+        }
+        if let Some(file) = self.file.as_mut() {
+            if let Some(media) = file.media.as_mut() {
+                media.poll();
+                if file.open_in_source {
+                    if let Some(svg) = media.svg_mut() {
+                        svg.set_mode(SvgMode::Source);
+                        file.open_in_source = false;
+                    }
+                }
+            }
         }
     }
 
@@ -2142,6 +2400,11 @@ impl ExplorerPane {
             return;
         }
         self.fs_activity = true;
+        self.apply_tree_events(events, log);
+    }
+
+    /// Applies typed filesystem events to the tree and reloads what they touch.
+    fn apply_tree_events(&mut self, events: Vec<WatchEvent>, log: &mut DiagnosticLog) {
         let reload_dirs = {
             let Some(tree) = self.tree.as_mut() else {
                 return;
@@ -2189,6 +2452,14 @@ impl ExplorerPane {
         if file.is_dirty() {
             // The edits stay; find out whether the disk still matches them.
             self.request_disk_check();
+            return;
+        }
+        if file.editing.is_none() {
+            if let Some(media) = file.media.as_mut() {
+                media.refresh();
+            }
+        }
+        if !file.loads_text() {
             return;
         }
         let Some(token) = file.refresher.current_selection() else {
@@ -2432,8 +2703,12 @@ impl ExplorerPane {
         self.preview_card(ui, log, layout)
     }
 
-    fn explorer_card(&mut self, ui: &mut Ui, _log: &mut DiagnosticLog, layout: &theme::Layout) {
+    fn explorer_card(&mut self, ui: &mut Ui, log: &mut DiagnosticLog, layout: &theme::Layout) {
         let git_open = self.source_control_open();
+        let env = self.ops_env();
+        let session = self.file.as_ref();
+        let loses_unsaved = |path: &Path| session_loses_edits(session, path);
+        let root_path = self.root.clone();
         let show_icon = self.git_header.show_icon;
         let root_name = if git_open {
             None
@@ -2454,7 +2729,7 @@ impl ExplorerPane {
         let result = {
             let tree = if let Some(error) = self.root_error.as_ref() {
                 ExplorerTreeBody::Error(error.clone())
-            } else if self.rows.is_empty() {
+            } else if self.rows.is_empty() && !self.file_ops.is_creating() {
                 if self
                     .tree
                     .as_ref()
@@ -2492,15 +2767,37 @@ impl ExplorerPane {
                 scroll_to_selection,
                 retry_available: true,
             };
-            explorer_card_ui(
+            // Files only: the git view offers no file operations.
+            let mut frame = root_path
+                .as_deref()
+                .filter(|_| !git_open && self.root_error.is_none())
+                .map(|root| OpsFrame {
+                    ops: &mut self.file_ops,
+                    env: env.as_ref(),
+                    rows: &self.rows,
+                    root,
+                    loses_unsaved: &loses_unsaved,
+                    selection: self.tree.as_ref().and_then(TreeModel::selection),
+                    scope: self.ui_scope,
+                });
+            let result = explorer_card_ui(
                 ui,
                 &view,
                 self.ui_scope,
                 self.native_backdrop_applied,
                 layout,
-            )
+                frame.as_mut(),
+            );
+            if let Some(frame) = frame.as_mut() {
+                frame.overlays_ui(ui.ctx());
+            }
+            result
         };
+        if git_open {
+            self.file_ops.close_transient();
+        }
         self.apply_explorer_card_result(result);
+        self.apply_file_op_effects(log);
     }
 
     fn apply_explorer_card_result(&mut self, result: ExplorerCardResult) {
@@ -2606,24 +2903,30 @@ impl ExplorerPane {
         }
         let paste_source = Arc::clone(&self.paste_source);
         let paste = move || paste_source();
-        let (editor, file_size, read_only_label, interactive, notice) = match self.file.as_mut() {
-            Some(file) => {
-                let interactive = !file.unsaved.blocks_input();
-                let read_only = file.read_only_text;
-                let notice = file.unsaved.notice();
-                match file.editing.as_mut() {
-                    Some(editing) => (
-                        Some(&mut editing.editor),
-                        Some(editing.version.size()),
-                        false,
-                        interactive,
-                        notice,
-                    ),
-                    None => (None, None, read_only, interactive, notice),
+        if let Some(file) = self.file.as_mut() {
+            file.sync_svg();
+        }
+        let (editor, file_size, read_only_label, interactive, notice, media) =
+            match self.file.as_mut() {
+                Some(file) => {
+                    let interactive = !file.unsaved.blocks_input();
+                    let read_only = file.read_only_text;
+                    let notice = file.unsaved.notice();
+                    let media = file.media.as_mut();
+                    match file.editing.as_mut() {
+                        Some(editing) => (
+                            Some(&mut editing.editor),
+                            Some(editing.version.size()),
+                            false,
+                            interactive,
+                            notice,
+                            media,
+                        ),
+                        None => (None, None, read_only, interactive, notice, media),
+                    }
                 }
-            }
-            None => (None, None, false, true, None),
-        };
+                None => (None, None, false, true, None, None),
+            };
         let result = file_view_card_ui(
             ui,
             FileViewCard {
@@ -2642,6 +2945,7 @@ impl ExplorerPane {
                 interactive,
                 paste: &paste,
                 notice,
+                media,
             },
             layout,
         );
@@ -2778,6 +3082,7 @@ fn explorer_card_ui(
     scope: egui::Id,
     native_backdrop: bool,
     layout: &theme::Layout,
+    mut ops: Option<&mut OpsFrame<'_>>,
 ) -> ExplorerCardResult {
     let mut result = ExplorerCardResult::default();
     // Allocate the whole card so the resizable split panel does not
@@ -2909,29 +3214,24 @@ fn explorer_card_ui(
             git_body_ui(&mut body, git, scope, &mut result);
         }
     } else {
-        explorer_tree_body_ui(
-            &mut body,
-            &view.tree,
-            scope,
-            layout,
-            view.scroll_to_selection,
-            view.retry_available,
-            &mut result,
-        );
+        if let Some(frame) = ops.as_deref_mut() {
+            frame.ops.notice_ui(&mut body, scope);
+        }
+        explorer_tree_body_ui(&mut body, view, scope, layout, ops, &mut result);
     }
     result
 }
 
 fn explorer_tree_body_ui(
     ui: &mut Ui,
-    body: &ExplorerTreeBody<'_>,
+    view: &ExplorerCardView<'_>,
     scope: egui::Id,
     layout: &theme::Layout,
-    scroll_to_selection: bool,
-    retry_available: bool,
+    ops: Option<&mut OpsFrame<'_>>,
     result: &mut ExplorerCardResult,
 ) {
-    match body {
+    let retry_available = view.retry_available;
+    match &view.tree {
         ExplorerTreeBody::Error(message) => {
             egui::Frame::new()
                 .fill(theme::ERROR_TINT)
@@ -2963,7 +3263,7 @@ fn explorer_tree_body_ui(
             ui.label(theme::body("This folder is empty."));
         }
         ExplorerTreeBody::Rows(source) => {
-            explorer_tree_rows_ui(ui, *source, scope, scroll_to_selection, result);
+            explorer_tree_rows_ui(ui, *source, scope, view.scroll_to_selection, ops, result);
         }
     }
 }
@@ -2973,10 +3273,14 @@ fn explorer_tree_rows_ui(
     source: &dyn ExplorerRowSource,
     scope: egui::Id,
     scroll_to_selection: bool,
+    mut ops: Option<&mut OpsFrame<'_>>,
     result: &mut ExplorerCardResult,
 ) {
+    // A new file or folder gets an inline row of its own among the rows.
+    let slot = ops.as_deref().and_then(OpsFrame::inline_create_slot);
     let total = source.row_count();
-    if total == 0 {
+    let virtual_total = total + usize::from(slot.is_some());
+    if virtual_total == 0 {
         ui.add_space(6.0);
         ui.label(theme::body("This folder is empty."));
         return;
@@ -3001,9 +3305,24 @@ fn explorer_tree_rows_ui(
     if container.clicked() {
         container.request_focus();
     }
+    if let Some(frame) = ops.as_deref_mut() {
+        if container.secondary_clicked() {
+            let at = container
+                .interact_pointer_pos()
+                .unwrap_or(tree_rect.center());
+            frame.open_context_menu(None, at);
+        }
+        if frame.ops.take_restore_tree_focus() {
+            container.request_focus();
+        }
+    }
     // Keyboard/programmatic entry into the tree must have a visible cue.
     // Select the first visible row without activating it (no preview).
-    if container.has_focus() && selected_index.is_none() {
+    // A selection whose row is not listed yet (a new entry) is still a selection.
+    let selection_pending = ops
+        .as_deref()
+        .is_some_and(|frame| frame.selection.is_some());
+    if container.has_focus() && selected_index.is_none() && !selection_pending && total > 0 {
         effective_first = Some(0);
         action = Some(ExplorerRowAction::Select(0));
     }
@@ -3013,7 +3332,9 @@ fn explorer_tree_rows_ui(
     } else {
         None
     };
-    if container.has_focus() {
+    // A dialog or a menu owns the keyboard.
+    let keys_free = ops.as_deref().is_none_or(|frame| !frame.ops.blocks_tree());
+    if container.has_focus() && total > 0 && keys_free {
         let events = ui.ctx().input(|input| input.events.clone());
         let mut cursor = selected_index;
         for event in events {
@@ -3095,142 +3416,249 @@ fn explorer_tree_rows_ui(
                         action = Some(ExplorerRowAction::Activate(index));
                     }
                 }
+                // File operations act on the focused row.
+                egui::Key::F2 if modifiers.is_none() => {
+                    if let (Some(frame), Some(index)) = (ops.as_deref_mut(), cursor) {
+                        frame.start_rename(index);
+                    }
+                }
+                egui::Key::Delete if modifiers.is_none() => {
+                    if let (Some(frame), Some(index)) = (ops.as_deref_mut(), cursor) {
+                        frame.start_delete(index);
+                    }
+                }
+                egui::Key::Backspace if modifiers.mac_cmd => {
+                    if let (Some(frame), Some(index)) = (ops.as_deref_mut(), cursor) {
+                        frame.start_delete(index);
+                    }
+                }
+                egui::Key::F10 if modifiers.shift => {
+                    if let (Some(frame), Some(index)) = (ops.as_deref_mut(), cursor) {
+                        frame.start_keyboard_menu(index);
+                    }
+                }
+                egui::Key::Menu => {
+                    if let (Some(frame), Some(index)) = (ops.as_deref_mut(), cursor) {
+                        frame.start_keyboard_menu(index);
+                    }
+                }
                 _ => {}
             }
         }
     }
 
+    // While a drag is under way the folder it would land in is marked with
+    // the row fill, or the whole tree when it would land in the root.
+    let drop_folder =
+        ops.as_deref().and_then(
+            |frame| match frame.ops.drag().and_then(|drag| drag.verdict()) {
+                Some(crate::explorer_file_ops::DropVerdict::Target(folder)) => Some(folder.clone()),
+                _ => None,
+            },
+        );
+    if let (Some(folder), Some(frame)) = (&drop_folder, ops.as_deref()) {
+        if folder == frame.root {
+            ui.painter()
+                .rect_filled(tree_rect, CornerRadius::same(6), theme::BG_HOVER);
+        }
+    }
+
     let mut clicked = None;
+    let mut visible: Vec<(usize, egui::Rect)> = Vec::new();
     ui.spacing_mut().item_spacing.y = 0.0;
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show_rows(ui, 24.0, total, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for index in range {
-                let row = source.row(index);
-                let selected = row.selected || effective_first == Some(index);
+    let mut area = ScrollArea::vertical().auto_shrink([false, false]);
+    if let Some(offset) = ops
+        .as_deref_mut()
+        .and_then(|frame| frame.ops.scroll_target(frame.ops.scroll_offset()))
+    {
+        area = area.vertical_scroll_offset(offset);
+    }
+    let scrolled = area.show_rows(ui, 24.0, virtual_total, |ui, range| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for virtual_index in range {
+            let index = match slot {
+                Some((at, _)) if virtual_index == at => None,
+                Some((at, _)) if virtual_index > at => Some(virtual_index - 1),
+                _ => Some(virtual_index),
+            };
+            let Some(index) = index else {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
-                let response = ui.interact(rect, scope.with(("tree-row", index)), Sense::CLICK);
-                let fill = if selected {
-                    theme::BG_SELECTED
-                } else if response.hovered() {
-                    theme::BG_HOVER
-                } else {
-                    Color32::TRANSPARENT
-                };
-                let row_rect = rect.shrink2(egui::vec2(4.0, 0.0));
-                if fill != Color32::TRANSPARENT {
-                    ui.painter()
-                        .rect_filled(row_rect, CornerRadius::same(6), fill);
+                if let (Some(frame), Some((_, depth))) = (ops.as_deref_mut(), slot) {
+                    frame.inline_row_ui(ui, rect, depth);
+                    if frame.ops.inline_needs_reveal() {
+                        ui.scroll_to_rect(rect, None);
+                    }
                 }
+                continue;
+            };
+            let row = source.row(index);
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
+            if ops.as_deref().is_some_and(|frame| frame.is_renaming(index)) {
+                if let Some(frame) = ops.as_deref_mut() {
+                    frame.inline_row_ui(ui, rect, row.depth);
+                }
+                visible.push((index, rect));
+                continue;
+            }
+            // Rows are not Tab stops: the tree container is the one stop.
+            let sense = if ops.is_some() {
+                Sense::CLICK | Sense::DRAG
+            } else {
+                Sense::CLICK
+            };
+            let response = ui.interact(rect, scope.with(("tree-row", index)), sense);
+            let selected = row.selected || effective_first == Some(index);
+            let is_drop_folder = drop_folder.as_ref().is_some_and(|folder| {
+                ops.as_deref()
+                    .and_then(|frame| frame.rows.get(index))
+                    .is_some_and(|tree_row| &tree_row.path == folder)
+            });
+            let fill = if selected || is_drop_folder {
+                theme::BG_SELECTED
+            } else if response.hovered() {
+                theme::BG_HOVER
+            } else {
+                Color32::TRANSPARENT
+            };
+            let row_rect = rect.shrink2(egui::vec2(4.0, 0.0));
+            if fill != Color32::TRANSPARENT {
+                ui.painter()
+                    .rect_filled(row_rect, CornerRadius::same(6), fill);
+            }
 
-                let icon_slot_left = 8.0 + row.depth as f32 * 14.0;
-                let expanded = row.kind == EntryKind::Directory && row.expanded;
-                let color = if row.kind == EntryKind::Error {
-                    theme::ERROR
-                } else if selected || expanded {
-                    theme::TEXT_PRIMARY
-                } else {
-                    theme::TEXT_SECONDARY
-                };
-                let icon_color = if row.kind == EntryKind::Error {
-                    theme::ERROR
-                } else if selected || expanded {
-                    theme::TEXT_PRIMARY
-                } else {
-                    theme::TEXT_TERTIARY
-                };
-                let name = sanitize_display(&row.name, 200);
-                let text_left = rect.left() + 28.0 + row.depth as f32 * 14.0;
-                // A 6px dot sits 8px in from the row's right edge. Text stops
-                // before it so the label never covers the mark.
-                let dot_center = row
-                    .mark
-                    .as_ref()
-                    .map(|_| egui::pos2(rect.right() - 8.0 - 3.0, rect.center().y));
-                let text_right = dot_center
-                    .map(|center| center.x - 3.0 - 6.0)
-                    .unwrap_or(rect.right() - 6.0);
-                let width = (text_right - text_left).max(1.0);
-                theme::paint_ellipsized_centered(
-                    ui.painter(),
-                    text_left,
-                    rect.center().y,
-                    name,
-                    FontId::proportional(12.5),
-                    color,
-                    width,
-                );
-                // The label helper centers its galley on the row center, so
-                // the markers use that same optical center.
-                let marker_center = egui::pos2(rect.left() + icon_slot_left + 8.0, rect.center().y);
-                match row.kind {
-                    EntryKind::Directory | EntryKind::File => {
-                        if let Some(icon) = row.icon {
-                            paint_entry_icon(ui, marker_center, icon);
-                        }
-                    }
-                    EntryKind::Symlink => {
-                        ui.painter().text(
-                            marker_center,
-                            Align2::CENTER_CENTER,
-                            "@",
-                            FontId::monospace(10.0),
-                            icon_color,
-                        );
-                    }
-                    EntryKind::Other => {
-                        ui.painter().text(
-                            marker_center,
-                            Align2::CENTER_CENTER,
-                            "?",
-                            FontId::monospace(10.0),
-                            icon_color,
-                        );
-                    }
-                    EntryKind::Error => {
-                        ui.painter().text(
-                            marker_center,
-                            Align2::CENTER_CENTER,
-                            "!",
-                            FontId::monospace(10.0),
-                            icon_color,
-                        );
+            let icon_slot_left = 8.0 + row.depth as f32 * 14.0;
+            let expanded = row.kind == EntryKind::Directory && row.expanded;
+            let color = if row.kind == EntryKind::Error {
+                theme::ERROR
+            } else if selected || expanded {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            };
+            let icon_color = if row.kind == EntryKind::Error {
+                theme::ERROR
+            } else if selected || expanded {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_TERTIARY
+            };
+            let name = sanitize_display(&row.name, 200);
+            let text_left = rect.left() + 28.0 + row.depth as f32 * 14.0;
+            // A 6px dot sits 8px in from the row's right edge. Text stops
+            // before it so the label never covers the mark.
+            let dot_center = row
+                .mark
+                .as_ref()
+                .map(|_| egui::pos2(rect.right() - 8.0 - 3.0, rect.center().y));
+            let text_right = dot_center
+                .map(|center| center.x - 3.0 - 6.0)
+                .unwrap_or(rect.right() - 6.0);
+            let width = (text_right - text_left).max(1.0);
+            theme::paint_ellipsized_centered(
+                ui.painter(),
+                text_left,
+                rect.center().y,
+                name,
+                FontId::proportional(12.5),
+                color,
+                width,
+            );
+            // The label helper centers its galley on the row center, so
+            // the markers use that same optical center.
+            let marker_center = egui::pos2(rect.left() + icon_slot_left + 8.0, rect.center().y);
+            match row.kind {
+                EntryKind::Directory | EntryKind::File => {
+                    if let Some(icon) = row.icon {
+                        paint_entry_icon(ui, marker_center, icon);
                     }
                 }
-
-                let pointer_on_dot = if let (Some(mark), Some(center)) = (&row.mark, dot_center) {
-                    paint_status_dot(
-                        ui,
-                        scope.with(("tree-dot", index)),
-                        rect,
-                        center,
-                        mark.color(),
-                        &mark.tooltip(),
-                    )
-                } else {
-                    false
-                };
-                let path_tooltip = if let Some(error) = row.error {
-                    sanitize_display(error, 600)
-                } else {
-                    sanitize_display(&row.tooltip.text(), 600)
-                };
-                // The kind strip owns the tooltip while the pointer is in it.
-                let response = if pointer_on_dot {
-                    response
-                } else {
-                    response.on_hover_text(path_tooltip)
-                };
-                if scroll_to == Some(index) {
-                    response.scroll_to_me(Some(Align::Center));
+                EntryKind::Symlink => {
+                    ui.painter().text(
+                        marker_center,
+                        Align2::CENTER_CENTER,
+                        "@",
+                        FontId::monospace(10.0),
+                        icon_color,
+                    );
                 }
-                if response.clicked() {
-                    clicked = Some(ExplorerRowAction::Click(index));
+                EntryKind::Other => {
+                    ui.painter().text(
+                        marker_center,
+                        Align2::CENTER_CENTER,
+                        "?",
+                        FontId::monospace(10.0),
+                        icon_color,
+                    );
+                }
+                EntryKind::Error => {
+                    ui.painter().text(
+                        marker_center,
+                        Align2::CENTER_CENTER,
+                        "!",
+                        FontId::monospace(10.0),
+                        icon_color,
+                    );
                 }
             }
-        });
+
+            let pointer_on_dot = if let (Some(mark), Some(center)) = (&row.mark, dot_center) {
+                paint_status_dot(
+                    ui,
+                    scope.with(("tree-dot", index)),
+                    rect,
+                    center,
+                    mark.color(),
+                    &mark.tooltip(),
+                )
+            } else {
+                false
+            };
+            let path_tooltip = if let Some(error) = row.error {
+                sanitize_display(error, 600)
+            } else {
+                sanitize_display(&row.tooltip.text(), 600)
+            };
+            if let Some(frame) = ops.as_deref_mut() {
+                visible.push((index, rect));
+                if response.secondary_clicked() {
+                    let at = response.interact_pointer_pos().unwrap_or(rect.center());
+                    frame.open_context_menu(Some(index), at);
+                    clicked = Some(ExplorerRowAction::Select(index));
+                }
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    // Only the primary button drags, and only once the pointer
+                    // has moved: a press held still stays a click.
+                    let at = response.interact_pointer_pos().unwrap_or(rect.center());
+                    frame.start_drag(ui, index, at);
+                }
+                if response.drag_stopped_by(egui::PointerButton::Primary)
+                    && frame.ops.drag().is_none()
+                {
+                    // egui calls a press held for long a drag, not a click.
+                    clicked = Some(ExplorerRowAction::Click(index));
+                }
+                frame.anchor_keyboard_menu(index, rect);
+            }
+            // The kind strip owns the tooltip while the pointer is in it.
+            let response = if pointer_on_dot {
+                response
+            } else {
+                response.on_hover_text(path_tooltip)
+            };
+            if scroll_to == Some(index) {
+                response.scroll_to_me(Some(Align::Center));
+            }
+            if response.clicked() {
+                clicked = Some(ExplorerRowAction::Click(index));
+            }
+        }
+    });
+    if let Some(frame) = ops {
+        frame.ops.scroll_target(scrolled.state.clamped_offset().y);
+        frame.drag_frame(ui, tree_rect, &visible);
+    }
     if let Some(clicked) = clicked {
         ui.memory_mut(|memory| memory.request_focus(tree_id));
         result.row = Some(clicked);
@@ -3520,6 +3948,7 @@ pub(crate) fn preview_card_ui(
             interactive: true,
             paste: &paste,
             notice: None,
+            media: None,
         },
         layout,
     )
@@ -3541,6 +3970,9 @@ pub(crate) struct FileViewCard<'a> {
     pub(crate) paste: &'a dyn Fn() -> Option<String>,
     /// A state of the document that needs the user's attention.
     pub(crate) notice: Option<&'a Notice>,
+    /// The media view of an image, font or SVG. For an SVG, the editor above
+    /// is its `Source` mode.
+    pub(crate) media: Option<&'a mut MediaView>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3600,6 +4032,7 @@ pub(crate) fn file_view_card_ui(
         interactive,
         paste,
         notice,
+        media,
     } = card;
     let ids = all_ids.base;
     let editable = editor.is_some();
@@ -3795,7 +4228,12 @@ pub(crate) fn file_view_card_ui(
         );
         result.notice_action = notice_band_ui(ui, band_rect, notice, ids.focus, layout);
     }
-    let meta_height = if layout.hide_preview_meta { 0.0 } else { 18.0 };
+    // The media view paints its own meta line beside its controls.
+    let meta_height = if layout.hide_preview_meta || media.is_some() {
+        0.0
+    } else {
+        18.0
+    };
     let meta_rect = egui::Rect::from_min_size(
         egui::pos2(card_rect.left(), header_rect.bottom() + band_height),
         egui::vec2(card_rect.width(), meta_height),
@@ -3841,6 +4279,35 @@ pub(crate) fn file_view_card_ui(
             sanitize_display(error, 700),
         );
         body.add_space(4.0);
+    }
+    if let Some(media) = media {
+        let output = media.ui(&mut body);
+        if output.source_requested {
+            // The source of an SVG is the document: the editor when it can be
+            // edited, otherwise the read-only text or its safe message.
+            match (editor, state.document) {
+                (Some(editor), _) => {
+                    let rect = body.available_rect_before_wrap();
+                    editor.show(
+                        &mut body,
+                        &EditorParams {
+                            id: all_ids.editor,
+                            card_focus: ids.focus,
+                            rect,
+                            interactive,
+                            paste,
+                        },
+                    );
+                }
+                (None, Some(document)) => match file_view_mode(document, false) {
+                    FileViewMode::ReadOnly => preview_code_ui(&mut body, document),
+                    FileViewMode::Empty => preview_empty_card(&mut body, document, layout),
+                    _ => preview_state_card(&mut body, document, layout),
+                },
+                (None, None) => {}
+            }
+        }
+        return result;
     }
     let Some(document) = state.document else {
         return result;
@@ -4373,7 +4840,7 @@ fn paint_card_header(ui: &Ui, rect: egui::Rect, layout: &theme::Layout, fill: Co
 ///
 /// The image keeps the default white tint, so the upstream artwork is drawn
 /// exactly as shipped in every row state.
-fn paint_entry_icon(ui: &Ui, center: egui::Pos2, icon: explorer_icons::IconId) {
+pub(crate) fn paint_entry_icon(ui: &Ui, center: egui::Pos2, icon: explorer_icons::IconId) {
     let rect = egui::Rect::from_center_size(center, egui::Vec2::splat(ENTRY_ICON_SIZE));
     egui::Image::from_bytes(icon.uri(), icon.bytes()).paint_at(ui, rect);
 }
@@ -4829,7 +5296,7 @@ pub fn remote_explorer_ui(
         scroll_to_selection: false,
         retry_available: allow_root_retry,
     };
-    let result = explorer_card_ui(ui, &view, scope, native_backdrop, layout);
+    let result = explorer_card_ui(ui, &view, scope, native_backdrop, layout, None);
     let mut actions = Vec::new();
     if projection.mode == ExplorerMode::Git && !show_icon {
         actions.push(RemoteExplorerAction::SetMode(ExplorerMode::Files));

@@ -21,7 +21,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use made_platform::trash::{move_to_trash, TrashError};
+use made_platform::trash::{
+    move_to_trash, trash_dir_for, trash_usable_for, TrashError, TrashUsability,
+};
 
 /// Serializes tests that change process-wide state (the Linux data home).
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -110,6 +112,40 @@ fn trashing_never_falls_back_to_permanent_deletion() {
             "trash.rs must only ask the platform trash, never delete ({forbidden})"
         );
     }
+}
+
+#[test]
+fn asking_whether_the_trash_is_usable_has_no_side_effects() {
+    let (_temp, base) = canonical_temp();
+    let file = base.join("entry.txt");
+    fs::write(&file, "content").unwrap();
+    let before: Vec<_> = fs::read_dir(&base)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+
+    let usability = trash_usable_for(&file);
+    let _ = trash_dir_for(&file);
+
+    assert_eq!(fs::read(&file).unwrap(), b"content", "the entry stays");
+    let after: Vec<_> = fs::read_dir(&base)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(before, after, "nothing was created next to it");
+    if cfg!(windows) {
+        assert_eq!(usability, TrashUsability::Unknown);
+    }
+}
+
+#[test]
+fn an_entry_that_is_gone_has_an_unknown_trash() {
+    let (_temp, base) = canonical_temp();
+    assert_eq!(
+        trash_usable_for(&base.join("gone.txt")),
+        TrashUsability::Unknown
+    );
+    assert_eq!(trash_dir_for(&base.join("gone.txt")), None);
 }
 
 #[test]
@@ -426,6 +462,79 @@ mod macos_trash {
             .file_type()
             .is_symlink());
         assert_eq!(fs::read_link(&link).unwrap(), outside);
+    }
+
+    #[test]
+    fn the_probe_finds_the_volumes_own_trash_and_a_read_only_volume_unavailable() {
+        let _serial = serial();
+        let (_temp, base) = canonical_temp();
+        let Some(volume) = Volume::attach(&base, false) else {
+            eprintln!("skipped: cannot attach a disk image on this host");
+            return;
+        };
+        let file = volume.mount_point.join("probe.txt");
+        fs::write(&file, "x").unwrap();
+        assert_eq!(trash_usable_for(&file), TrashUsability::Usable);
+        assert_eq!(
+            trash_dir_for(&file),
+            Some(volume.trash_dir()),
+            "the volume's own trash, not the user's"
+        );
+        assert!(
+            !volume.trash_dir().exists() || fs::read_dir(volume.trash_dir()).unwrap().count() == 0,
+            "asking moved nothing"
+        );
+        drop(volume);
+
+        let Some(read_only) = Volume::attach(&base, true) else {
+            eprintln!("skipped: cannot attach a read-only disk image on this host");
+            return;
+        };
+        let seeded = read_only.mount_point.join("keep.txt");
+        assert_eq!(trash_usable_for(&seeded), TrashUsability::Unavailable);
+        assert_eq!(fs::read(&seeded).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_symlink_is_judged_by_the_volume_that_holds_it_not_by_its_target() {
+        let _serial = serial();
+        let (_temp, base) = canonical_temp();
+        let (writable_base, read_only_base) = (base.join("rw"), base.join("ro"));
+        fs::create_dir_all(&writable_base).unwrap();
+        fs::create_dir_all(&read_only_base).unwrap();
+        let Some(writable) = Volume::attach(&writable_base, false) else {
+            eprintln!("skipped: cannot attach a disk image on this host");
+            return;
+        };
+        let Some(read_only) = Volume::attach(&read_only_base, true) else {
+            eprintln!("skipped: cannot attach a read-only disk image on this host");
+            return;
+        };
+        let target = read_only.mount_point.join("keep.txt");
+        assert_eq!(trash_usable_for(&target), TrashUsability::Unavailable);
+
+        // A link on the writable volume to a file and to a folder on the
+        // read-only one: the link is what is trashed, and it can be.
+        let file_link = writable.mount_point.join("to-file");
+        let folder_link = writable.mount_point.join("to-folder");
+        std::os::unix::fs::symlink(&target, &file_link).unwrap();
+        std::os::unix::fs::symlink(read_only.mount_point.join("seed"), &folder_link).unwrap();
+        for link in [&file_link, &folder_link] {
+            let usability = trash_usable_for(link);
+            assert_ne!(usability, TrashUsability::Unavailable, "{}", link.display());
+            assert_eq!(usability, TrashUsability::Usable, "{}", link.display());
+            assert_eq!(
+                trash_dir_for(link),
+                Some(writable.trash_dir()),
+                "the writable volume's own trash"
+            );
+        }
+
+        // The other way round: a link on the read-only volume is not trashable.
+        assert_eq!(
+            trash_usable_for(&read_only.mount_point.join("keep.txt")),
+            TrashUsability::Unavailable
+        );
     }
 
     #[test]

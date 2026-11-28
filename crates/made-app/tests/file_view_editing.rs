@@ -8,7 +8,7 @@ mod support;
 use std::fs;
 use std::io::Write;
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Key, Modifiers};
@@ -17,15 +17,17 @@ use made_app::explorer_view::{
     document_text, preview_shortcut_action, PreviewAction, PreviewDocument, PreviewUiAction,
     PREVIEW_ACTIONS,
 };
-use made_app::unsaved::Notice;
+use made_app::media_view::SvgMode;
+use made_app::unsaved::{Choice, Intent, Notice};
 use made_app::Workbench;
 use made_explorer::highlight::Highlighter;
+use made_explorer::media::{FontFormat, ImageFormat, MediaKind};
 use made_explorer::preview::{PreviewLoader, PREVIEW_SIZE_LIMIT};
 use serde_json::{json, Value};
 use tungstenite::{Message, WebSocket};
 
 use file_view_harness::{
-    isolated, output_text, snapshot, workspace, AppHarness, PaneHarness, COMMAND,
+    isolated, output_text, pointer_button, snapshot, workspace, AppHarness, PaneHarness, COMMAND,
 };
 
 // ── Helpers only these tests use ────────────────────────────────────────────
@@ -1679,4 +1681,496 @@ fn a_save_cannot_reach_outside_the_root_through_dot_dot_or_separators() {
     assert_eq!(fs::read(&doc).unwrap(), b"inside\ntyped");
     assert!(!escape.exists(), "nothing was written outside the root");
     assert_eq!(fs::read(root.join("sub/keep.txt")).unwrap(), b"k\n");
+}
+
+// ── Media kinds in the file view dispatch (A2.8) ────────────────────────────
+
+fn media_fixture(name: &str) -> Vec<u8> {
+    fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("made-explorer")
+            .join("tests")
+            .join("fixtures")
+            .join("media")
+            .join(name),
+    )
+    .unwrap_or_else(|error| panic!("media fixture {name}: {error}"))
+}
+
+/// A workspace holding the named media fixtures, and a harness over it.
+fn media_pane(temp: &Path, names: &[&str]) -> (PathBuf, PaneHarness) {
+    let files: Vec<(&str, Vec<u8>)> = names
+        .iter()
+        .map(|name| (*name, media_fixture(name)))
+        .collect();
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, bytes)| (*name, bytes.as_slice()))
+        .collect();
+    let root = workspace(temp, "root", &files);
+    let harness = PaneHarness::new(&root, 900.0, 700.0);
+    (root, harness)
+}
+
+impl PaneHarness {
+    /// Open `path` and wait until its media (and, for an SVG, its document) is ready.
+    fn open_media(&mut self, path: &Path) {
+        self.pane.open_preview(path.to_path_buf());
+        self.pump_until(|harness| {
+            let ready = harness
+                .pane
+                .media()
+                .is_some_and(|media| !media.is_loading() && !media.is_refreshing());
+            let svg = harness
+                .pane
+                .media()
+                .is_some_and(|media| media.svg().is_some());
+            ready
+                && !harness.pane.preview_loading()
+                && (!svg || harness.pane.editor_text().is_some())
+        });
+        self.settle();
+    }
+
+    fn save_rendered(&self) -> bool {
+        self.has_widget(self.action_id(PreviewAction::Save))
+    }
+
+    fn editor_rendered(&self) -> bool {
+        self.has_widget(self.pane.editor_id())
+    }
+
+    fn indicator_rendered(&self) -> bool {
+        self.has_widget(self.pane.unsaved_indicator_id())
+    }
+
+    /// Click the toggle labelled `label` the way a pointer would.
+    fn click_toggle(&mut self, label: &str) {
+        let output = self.render();
+        let at = text_center(&output, label)
+            .unwrap_or_else(|| panic!("no {label:?} toggle painted:\n{}", output_text(&output)));
+        self.frame(vec![egui::Event::PointerMoved(at)]);
+        self.frame(vec![pointer_button(at, true)]);
+        self.frame(vec![pointer_button(at, false)]);
+        self.settle();
+    }
+}
+
+/// Center of the first painted text equal to `label`.
+fn text_center(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+    fn visit(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| visit(shape, label)),
+            _ => None,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| visit(&clipped.shape, label))
+}
+
+fn svg_text(fill: &str) -> String {
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"{fill}\"/></svg>"
+    )
+}
+
+// ── Raster images and fonts ─────────────────────────────────────────────────
+
+#[test]
+fn a_raster_image_opens_in_the_media_view_with_no_editor_and_no_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut harness) = media_pane(temp.path(), &["sample.png", "sample.jpg", "UPPER.PNG"]);
+    for (name, format) in [
+        ("sample.png", ImageFormat::Png),
+        ("sample.jpg", ImageFormat::Jpeg),
+        ("UPPER.PNG", ImageFormat::Png),
+    ] {
+        harness.open_media(&root.join(name));
+        let media = harness.pane.media().expect("the media view is open");
+        assert_eq!(media.kind(), Some(MediaKind::Image(format)), "{name}");
+        assert!(harness.pane.editor_text().is_none(), "{name}: no editor");
+        assert!(!harness.save_rendered(), "{name}: no Save control");
+        assert!(!harness.indicator_rendered(), "{name}: no unsaved dot");
+        assert!(!harness.pane.has_unsaved_edits());
+        let text = output_text(&harness.render());
+        assert!(
+            text.contains(MediaKind::Image(format).label()),
+            "{name}: meta line in\n{text}"
+        );
+    }
+}
+
+#[test]
+fn a_font_opens_in_the_media_view_with_no_editor_and_no_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut harness) = media_pane(temp.path(), &["sample.ttf", "sample.woff2"]);
+    for (name, format) in [
+        ("sample.ttf", FontFormat::Ttf),
+        ("sample.woff2", FontFormat::Woff2),
+    ] {
+        harness.open_media(&root.join(name));
+        let media = harness.pane.media().expect("the media view is open");
+        assert_eq!(media.kind(), Some(MediaKind::Font(format)), "{name}");
+        assert!(harness.pane.editor_text().is_none(), "{name}");
+        assert!(!harness.save_rendered(), "{name}: no Save control");
+        assert!(harness.pane.media().unwrap().font().is_some());
+    }
+}
+
+#[test]
+fn a_broken_image_shows_the_safe_message_and_no_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut harness) = media_pane(temp.path(), &["truncated.png", "text.jpg"]);
+    for name in ["truncated.png", "text.jpg"] {
+        harness.open_media(&root.join(name));
+        let media = harness.pane.media().unwrap();
+        assert!(media.failure().is_some(), "{name}");
+        assert!(!harness.save_rendered(), "{name}");
+        let text = output_text(&harness.render());
+        assert!(
+            text.contains(&media_message(&harness)),
+            "{name}: the safe message is painted"
+        );
+    }
+}
+
+fn media_message(harness: &PaneHarness) -> String {
+    harness
+        .pane
+        .media()
+        .and_then(|media| media.failure())
+        .map(|failure| failure.message.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn closing_an_image_never_asks_and_returns_to_the_terminal() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut harness) = media_pane(temp.path(), &["sample.png"]);
+    harness.open_media(&root.join("sample.png"));
+    harness.click_action(PreviewAction::Close);
+    harness.settle();
+    assert!(harness.pane.prompt_view().is_none());
+    assert_eq!(harness.closes, 1);
+    assert!(harness.pane.media().is_none(), "the view is gone");
+}
+
+#[test]
+fn an_image_view_follows_a_disk_change_within_a_second() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut harness) = media_pane(temp.path(), &["sample.gif"]);
+    let path = root.join("sample.gif");
+    harness.open_media(&path);
+    assert_eq!(harness.pane.media().unwrap().image().unwrap().width(), 32);
+    std::thread::sleep(Duration::from_millis(250));
+
+    let started = Instant::now();
+    fs::write(&path, media_fixture("animated.gif")).unwrap();
+    harness.pump_until(|harness| {
+        harness
+            .pane
+            .media()
+            .and_then(|media| media.image())
+            .is_some_and(|image| image.width() == 16)
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the new image shows within 1 s ({:?})",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn renaming_the_open_image_keeps_the_media_view_on_the_new_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut harness) = media_pane(temp.path(), &["sample.png"]);
+    let old = root.join("sample.png");
+    harness.open_media(&old);
+    let new = root.join("renamed.png");
+    fs::rename(&old, &new).unwrap();
+    assert!(harness.pane.retarget_document(&old, &new));
+    assert_eq!(harness.pane.media().unwrap().path(), new);
+    assert_eq!(harness.pane.preview_path(), Some(new.as_path()));
+}
+
+// ── SVG ─────────────────────────────────────────────────────────────────────
+
+#[test]
+fn an_svg_opens_rendered_with_the_document_behind_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut harness) = media_pane(temp.path(), &["sample.svg"]);
+    harness.open_media(&root.join("sample.svg"));
+    assert_eq!(harness.pane.svg_mode(), Some(SvgMode::Rendered));
+    assert!(!harness.editor_rendered(), "rendered mode shows no editor");
+    assert!(
+        harness.pane.editor_text().is_some(),
+        "the document is loaded"
+    );
+    let text = output_text(&harness.render());
+    assert!(text.contains("SVG"), "meta line in\n{text}");
+    assert!(
+        text.contains("Rendered") && text.contains("Source"),
+        "the toggle in\n{text}"
+    );
+}
+
+#[test]
+fn the_toggle_switches_between_the_rendering_and_the_editor() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut harness) = media_pane(temp.path(), &["sample.svg"]);
+    harness.open_media(&root.join("sample.svg"));
+
+    harness.click_toggle("Source");
+    assert_eq!(harness.pane.svg_mode(), Some(SvgMode::Source));
+    assert!(harness.editor_rendered(), "source mode is the editor");
+
+    harness.click_toggle("Rendered");
+    assert_eq!(harness.pane.svg_mode(), Some(SvgMode::Rendered));
+    assert!(!harness.editor_rendered());
+}
+
+#[test]
+fn editing_the_source_updates_the_rendering_and_leaves_the_disk_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(
+        temp.path(),
+        "root",
+        &[("a.svg", svg_text("#cc2222").as_bytes())],
+    );
+    let mut harness = PaneHarness::new(&root, 900.0, 700.0);
+    harness.open_media(&root.join("a.svg"));
+    harness.pane.set_svg_mode(SvgMode::Source);
+    harness.settle();
+    harness.focus_editor();
+    harness.select_all();
+    harness.type_text(&svg_text("#2222cc"));
+    harness.settle();
+
+    assert!(harness.pane.has_unsaved_edits());
+    harness.pane.set_svg_mode(SvgMode::Rendered);
+    harness.settle();
+    let media = harness.pane.media_mut().unwrap();
+    let svg = media.svg_mut().unwrap();
+    assert!(
+        svg.source().contains("#2222cc"),
+        "the rendering follows the edit"
+    );
+    let image = svg.render().as_ref().expect("edited source renders");
+    let at = ((image.height / 2) * image.width + image.width / 2) as usize * 4;
+    assert!(image.rgba[at + 2] > 150 && image.rgba[at] < 80, "blue");
+    assert_eq!(
+        fs::read_to_string(root.join("a.svg")).unwrap(),
+        svg_text("#cc2222"),
+        "disk unchanged until saved"
+    );
+}
+
+#[test]
+fn an_edited_svg_shows_the_indicator_and_save_in_both_modes_and_cmd_s_saves() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(
+        temp.path(),
+        "root",
+        &[("a.svg", svg_text("#cc2222").as_bytes())],
+    );
+    let mut harness = PaneHarness::new(&root, 900.0, 700.0);
+    harness.open_media(&root.join("a.svg"));
+    assert!(!harness.indicator_rendered(), "clean: no dot");
+
+    harness.pane.set_svg_mode(SvgMode::Source);
+    harness.settle();
+    harness.focus_editor();
+    harness.select_all();
+    harness.type_text(&svg_text("#2222cc"));
+    harness.settle();
+    assert!(harness.indicator_rendered(), "dot in source mode");
+    assert!(harness.save_rendered(), "Save in source mode");
+
+    harness.pane.set_svg_mode(SvgMode::Rendered);
+    harness.settle();
+    assert!(harness.indicator_rendered(), "dot in rendered mode");
+    assert!(harness.save_rendered(), "Save in rendered mode");
+    assert!(harness.pane.media().unwrap().has_unsaved_edits());
+
+    harness.save_shortcut();
+    harness.wait_saved();
+    harness.settle();
+    assert_eq!(
+        fs::read_to_string(root.join("a.svg")).unwrap(),
+        svg_text("#2222cc"),
+        "Cmd/Ctrl+S saved from the rendered mode"
+    );
+    assert!(!harness.indicator_rendered(), "saved: no dot");
+    assert!(!harness.pane.has_unsaved_edits());
+    assert!(!harness.pane.media().unwrap().has_unsaved_edits());
+}
+
+#[test]
+fn the_save_control_saves_an_svg_from_the_rendered_mode() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(
+        temp.path(),
+        "root",
+        &[("a.svg", svg_text("#cc2222").as_bytes())],
+    );
+    let mut harness = PaneHarness::new(&root, 900.0, 700.0);
+    harness.open_media(&root.join("a.svg"));
+    harness.pane.set_svg_mode(SvgMode::Source);
+    harness.settle();
+    harness.focus_editor();
+    harness.select_all();
+    harness.type_text(&svg_text("#22cc22"));
+    harness.pane.set_svg_mode(SvgMode::Rendered);
+    harness.settle();
+    harness.click_action(PreviewAction::Save);
+    harness.wait_saved();
+    assert_eq!(
+        fs::read_to_string(root.join("a.svg")).unwrap(),
+        svg_text("#22cc22")
+    );
+}
+
+#[test]
+fn closing_an_edited_svg_from_the_rendered_mode_asks_first() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(
+        temp.path(),
+        "root",
+        &[("a.svg", svg_text("#cc2222").as_bytes())],
+    );
+    let mut harness = PaneHarness::new(&root, 900.0, 700.0);
+    harness.open_media(&root.join("a.svg"));
+    harness.pane.set_svg_mode(SvgMode::Source);
+    harness.settle();
+    harness.focus_editor();
+    harness.select_all();
+    harness.type_text(&svg_text("#2222cc"));
+    harness.pane.set_svg_mode(SvgMode::Rendered);
+    harness.settle();
+
+    harness.click_action(PreviewAction::Close);
+    harness.settle();
+    let prompt = harness
+        .pane
+        .prompt_view()
+        .expect("the unsaved-edits prompt");
+    assert_eq!(prompt.intent, Intent::Close);
+    assert_eq!(harness.last_action, PreviewUiAction::None);
+    assert_eq!(harness.closes, 0, "nothing closed yet");
+
+    // Cancel keeps the view and the edits.
+    harness.pane.answer_prompt(Choice::Cancel);
+    harness.settle();
+    assert!(harness.pane.has_unsaved_edits());
+    assert!(harness.pane.media().is_some());
+}
+
+#[test]
+fn opening_another_file_over_an_edited_svg_asks_first() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(
+        temp.path(),
+        "root",
+        &[
+            ("a.svg", svg_text("#cc2222").as_bytes()),
+            ("b.txt", b"other"),
+        ],
+    );
+    let mut harness = PaneHarness::new(&root, 900.0, 700.0);
+    harness.open_media(&root.join("a.svg"));
+    harness.pane.set_svg_mode(SvgMode::Source);
+    harness.settle();
+    harness.focus_editor();
+    harness.type_text("<!-- edit -->");
+    harness.pane.set_svg_mode(SvgMode::Rendered);
+    harness.settle();
+
+    harness.pane.open_preview(root.join("b.txt"));
+    harness.settle();
+    let prompt = harness.pane.prompt_view().expect("the prompt");
+    assert_eq!(prompt.intent, Intent::OpenFile(root.join("b.txt")));
+}
+
+#[test]
+fn an_invalid_svg_says_so_rendered_and_shows_its_text_as_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut harness) = media_pane(temp.path(), &["malformed.svg"]);
+    harness.open_media(&root.join("malformed.svg"));
+    let text = output_text(&harness.render());
+    assert!(text.contains("could not be rendered"), "rendered:\n{text}");
+    harness.pane.set_svg_mode(SvgMode::Source);
+    harness.settle();
+    assert!(harness.editor_rendered(), "the source stays available");
+    assert!(harness
+        .pane
+        .editor_text()
+        .unwrap()
+        .contains("<rect width=\"4\""));
+}
+
+#[test]
+fn an_svg_above_the_text_limit_renders_with_no_source_and_no_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut source = String::from(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"#cc2222\"/><!--",
+    );
+    source.push_str(&"x".repeat(3 * 1024 * 1024));
+    source.push_str("--></svg>");
+    let root = workspace(temp.path(), "root", &[("big.svg", source.as_bytes())]);
+    let mut harness = PaneHarness::new(&root, 900.0, 700.0);
+    harness.pane.open_preview(root.join("big.svg"));
+    harness.pump_until(|harness| {
+        harness
+            .pane
+            .media()
+            .is_some_and(|media| !media.is_loading())
+            && !harness.pane.preview_loading()
+    });
+    harness.settle();
+    assert!(harness.pane.editor_text().is_none(), "no document to edit");
+    assert!(!harness.save_rendered());
+    let text = output_text(&harness.render());
+    assert!(
+        text.contains("Rendered") && !text.contains("Source"),
+        "{text}"
+    );
+    harness.pane.set_svg_mode(SvgMode::Source);
+    assert_eq!(harness.pane.svg_mode(), Some(SvgMode::Rendered));
+}
+
+#[test]
+fn a_clean_svg_follows_a_disk_change_in_the_rendering() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(
+        temp.path(),
+        "root",
+        &[("a.svg", svg_text("#cc2222").as_bytes())],
+    );
+    let mut harness = PaneHarness::new(&root, 900.0, 700.0);
+    harness.open_media(&root.join("a.svg"));
+    std::thread::sleep(Duration::from_millis(250));
+    fs::write(root.join("a.svg"), svg_text("#2222cc")).unwrap();
+    harness.pump_until(|harness| {
+        harness
+            .pane
+            .media()
+            .and_then(|media| media.svg())
+            .is_some_and(|svg| svg.source().contains("#2222cc"))
+    });
+}
+
+#[test]
+fn a_plain_text_file_still_opens_in_the_editor_with_no_media_view() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(temp.path(), "root", &[("a.txt", b"hello")]);
+    let mut harness = PaneHarness::new(&root, 900.0, 700.0);
+    harness.open(&root.join("a.txt"));
+    assert!(harness.pane.media().is_none());
+    assert!(harness.pane.editor_text().is_some());
 }

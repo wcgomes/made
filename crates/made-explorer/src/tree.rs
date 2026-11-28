@@ -664,10 +664,25 @@ impl TreeModel {
     /// Missing paths are allowed through [`PathGuard::resolve_for_create`] so a
     /// stale row can still open the preview's missing-file message. Paths outside
     /// the root are rejected.
+    ///
+    /// A symlink is selected as the link itself, at the path its row has, and
+    /// not as the path it resolves to, so the row of a link stays selected.
     pub fn select(&mut self, path: impl AsRef<Path>) -> Result<(), TreeError> {
-        let path = self.guard.resolve_for_create(path)?;
-        self.selection = Some(path);
+        let path = path.as_ref();
+        self.selection = Some(match self.link_path(path) {
+            Some(link) => link,
+            None => self.guard.resolve_for_create(path)?,
+        });
         Ok(())
+    }
+
+    /// `path` as the link it names, when it is a symlink whose folder resolves
+    /// inside the root.
+    fn link_path(&self, path: &Path) -> Option<PathBuf> {
+        let name = path.file_name()?;
+        let is_link = fs::symlink_metadata(path).ok()?.file_type().is_symlink();
+        let folder = self.guard.resolve_existing(path.parent()?).ok()?;
+        is_link.then(|| folder.join(name))
     }
 
     /// Clears the selection.
