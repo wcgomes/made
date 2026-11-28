@@ -17,7 +17,8 @@
 //! the workspace. Directory loads read exactly one directory, preview reads are
 //! capped at 2 MiB and binary-guarded, highlighting is capped at
 //! [`highlight::HIGHLIGHT_SIZE_LIMIT`] so it stays off the hot path for large
-//! files, and there is no write/save API anywhere in this crate.
+//! files, and the only writes are the guarded, explicit operations of
+//! [`file_ops`].
 //!
 //! # Thread safety
 //!
@@ -33,6 +34,7 @@
 //! Results carry the root generation they were started with. Apply loads and
 //! events through the model APIs so older work is rejected after a root switch.
 
+pub mod file_ops;
 pub mod highlight;
 pub mod paths;
 pub mod preview;
@@ -41,6 +43,9 @@ pub mod root_switch;
 pub mod tree;
 pub mod watch;
 
+pub use file_ops::{
+    validate_name, FileOpDone, FileOpError, FileOpOutcome, FileOps, NameError, NameRules,
+};
 pub use highlight::HIGHLIGHT_SIZE_LIMIT;
 pub use paths::{PathError, PathGuard};
 pub use preview::{Preview, PreviewKind, PreviewLoader, BINARY_SNIFF_LEN, PREVIEW_SIZE_LIMIT};
