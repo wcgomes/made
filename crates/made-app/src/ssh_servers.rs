@@ -887,6 +887,7 @@ pub fn parse_probe_report(bytes: &[u8]) -> Result<ProbeReport, ErrorCode> {
             file_ops: false,
             git_diff: false,
             git_branches: false,
+            git_discard: false,
         },
         claude: detected(claude),
     })

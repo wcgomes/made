@@ -7,8 +7,8 @@ It must consume v1 frames on stdin and emit only v1 frames on stdout.
 The claude-parity mode drives the same entry points with a fixture claude
 that fires the real staged native Claude Code hook (see its section below).
 
-The editing-parity mode drives the editing, media, file-operation, diff and
-branch operations of the real companion over the loopback SSH harness.
+The editing-parity mode drives the editing, media, file-operation, diff, branch
+and discard operations of the real companion over the loopback SSH harness.
 
 The grok-parity and grok-first-fail modes drive the real companion entry
 points (--probe, --stdio frontend, --supervisor, --install-grok-plugin) over
@@ -3273,7 +3273,7 @@ def editing_capabilities(h, fx, workspace):
     try:
         caps = tab.answer('Capabilities')[0]['data']['capabilities']
         flags = {name: caps.get(name) for name in
-                 ('editing', 'media', 'file_ops', 'git_diff', 'git_branches')}
+                 ('editing', 'media', 'file_ops', 'git_diff', 'git_branches', 'git_discard')}
         if flags != dict.fromkeys(flags, True):
             raise AssertionError(f'the companion did not advertise every operation: {flags}')
         tab.close()
@@ -3885,7 +3885,7 @@ def editing_older_companion(h, fx, workspace):
     process.stdin.write(encode(envelope(identity, 1, 'Capabilities')))
     process.stdin.flush()
     caps = receive(process.stdout.fileno())['operation']['data']['capabilities']
-    flags = ('editing', 'media', 'file_ops', 'git_diff', 'git_branches')
+    flags = ('editing', 'media', 'file_ops', 'git_diff', 'git_branches', 'git_discard')
     if any(caps.get(flag, False) for flag in flags):
         raise AssertionError(f'the stub advertised {caps}')
     # What a client that honors the absent flags sends: nothing new. What one
@@ -3901,6 +3901,640 @@ def editing_older_companion(h, fx, workspace):
            'every new capability flag, which the client reads as false, and drops the stream on ' \
            'an operation it cannot decode, which is why the client never sends one; the ' \
            'program-neutral reason texts are model-level (crates/made-app tests)'
+
+
+# ── Undo over SSH (git-discard-and-rich-preview D2.5) ─────────────────────────
+#
+# The client's sequence, frame by frame: record when the question opens, send
+# the recorded states back with the confirmed write, ask for its end, read its
+# answer. Paths travel as the exact bytes git reported, relative to the top
+# level, so every fixture below names its files in bytes.
+
+PART = 32 * 1024
+
+
+def git_b64(path):
+    return base64.b64encode(path if isinstance(path, bytes) else path.encode()).decode()
+
+
+class DiscardTab(EditTab):
+    """An editing tab that also runs the discard protocol."""
+
+    def __init__(self, h, fx, workspace, root=None, toplevel=None, **kwargs):
+        super().__init__(h, fx, workspace, **kwargs)
+        self.root = root or workspace
+        self.toplevel = toplevel or workspace
+        self.next_transfer = 0
+
+    def submit(self, verb, items, parts=None):
+        """The reply to the start of a whole request; `parts` counts them."""
+        body = b'' if verb == 'Check' else json.dumps(items, separators=(',', ':')).encode()
+        pieces = [body[at:at + PART] for at in range(0, len(body), PART)]
+        self.next_transfer += 1
+        transfer = self.next_transfer
+        self.answer('DiscardBegin', {
+            'transfer_id': transfer, 'verb': verb, 'root': rpath(self.root),
+            'toplevel': rpath(self.toplevel), 'paths': 0 if verb == 'Check' else len(items),
+            'parts': len(pieces), 'total': len(body)})
+        for part, piece in enumerate(pieces):
+            self.answer('DiscardChunk', {'transfer_id': transfer, 'part': part, 'data': b64(piece)})
+            if parts is not None:
+                parts(part)
+        return self.answer('DiscardStart', {'transfer_id': transfer})[0]['data']
+
+    def start(self, verb, items, parts=None):
+        started = self.submit(verb, items, parts)
+        if not started['fresh']:
+            raise AssertionError('another write was running')
+        return started['job_id']
+
+    def wait_job(self, job, timeout=60):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self.answer('DiscardStatus', {'job_id': job})[0]['data']['state']
+            if state == 'Unknown':
+                raise AssertionError('a running discard became unknown')
+            if state != 'Running':
+                return state['Finished']
+            time.sleep(0.05)
+        raise TimeoutError('the discard never finished')
+
+    def read_job(self, job, timeout=60, parts=None):
+        finished = self.wait_job(job, timeout)
+        body = b''
+        for part in range(finished['parts']):
+            reply = self.answer('DiscardRead', {'job_id': job, 'part': part})[0]['data']
+            body += base64.b64decode(reply['data'])
+            if parts is not None:
+                parts(part)
+        if len(body) != finished['total']:
+            raise AssertionError('the answer is not whole')
+        return json.loads(body)
+
+    def run(self, verb, items, timeout=60, parts=None):
+        return self.read_job(self.start(verb, items, parts), timeout, parts)
+
+    def record(self, paths, parts=None):
+        answer = self.run('Record', [{'p': git_b64(path)} for path in paths], parts=parts)
+        return answer['Recorded']['records']
+
+    def restore_items(self, rows):
+        records = self.record([path for path, _ in rows])
+        return [{'p': git_b64(path), 'l': letter, 'r': record}
+                for (path, letter), record in zip(rows, records)]
+
+    def delete_items(self, paths):
+        return [{'p': git_b64(path), 'r': record}
+                for path, record in zip(paths, self.record(paths))]
+
+    def unstage_items(self, rows):
+        items = []
+        for row in rows:
+            item = {'p': git_b64(row[0]), 'l': row[1]}
+            if len(row) > 2:
+                item['o'] = git_b64(row[2])
+            items.append(item)
+        return items
+
+    def outcomes(self, verb, items, timeout=60):
+        answer = self.run(verb, items, timeout)
+        kind = 'Deleted' if verb == 'Delete' else 'Written'
+        if kind not in answer:
+            raise AssertionError(f'{verb}: {answer}')
+        return [result['r'] for result in answer[kind]['results']]
+
+    def running(self):
+        return self.answer('WriteQuery')[0]['data']['running']
+
+
+def discard_tab(h, fx, workspace, **kwargs):
+    reason = supervisor_unavailable(h, fx, workspace)
+    if reason is not None:
+        raise SupervisorPreflightError(reason)
+    return DiscardTab(h, fx, workspace, **kwargs)
+
+
+def expect(actual, wanted, what):
+    if actual != wanted:
+        raise AssertionError(f'{what}: {actual!r}, not {wanted!r}')
+
+
+def skipped(reason):
+    return {'Skipped': reason}
+
+
+def porcelain(work):
+    out = run_git(work, '-c', 'core.hooksPath=/dev/null', 'status', '--porcelain', '-z',
+                  '--untracked-files=all').stdout
+    return sorted(line for line in out.split(b'\0') if line)
+
+
+def index_of(work, path):
+    return run_git(work, 'show', f':{path}').stdout
+
+
+def discard_repo(work, files, marker=None):
+    run_git(work, 'init', '-q', '-b', 'main')
+    for name in files:
+        path = work / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'{name}\n')
+    run_git(work, 'add', '-A')
+    run_git(work, 'commit', '-q', '--allow-empty', '-m', 'first')
+    if marker is not None:
+        marker.unlink(missing_ok=True)
+        for hook in ('post-checkout', 'post-index-change', 'reference-transaction'):
+            path = work / '.git' / 'hooks' / hook
+            path.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+            path.chmod(0o755)
+        run_git(work, 'config', 'hook.mark.command', f"touch '{marker}'")
+        run_git(work, 'config', 'hook.mark.event', 'post-index-change')
+
+
+def discard_sections(h, fx, workspace):
+    work = edit_dir(fx, 'discard')
+    marker = work.parent / 'discard-hook-marker'
+    discard_repo(work, ('changed', 'both', 'old', 'gone'), marker)
+    (work / 'changed').write_text('edited\n')
+    (work / 'both').write_text('staged\n')
+    quiet = ('-c', 'core.hooksPath=/dev/null', '-c', 'hook.mark.enabled=false')
+    run_git(work, *quiet, 'add', 'both')
+    (work / 'both').write_text('edited\n')
+    run_git(work, *quiet, 'mv', 'old', 'new')
+    (work / 'gone').unlink()
+    (work / 'dir').mkdir()
+    (work / 'dir' / 'untracked').write_text('x\n')
+    (work / 'link').symlink_to(work / 'changed')
+    marker.unlink(missing_ok=True)
+    tab = discard_tab(h, fx, work, git=True)
+    try:
+        expect(tab.run('Check', []), 'Allowed', 'the check')
+        expect(tab.run('Submodules', [{'p': git_b64('changed')}])['Submodules']['paths'], [],
+               'the submodules')
+        items = tab.restore_items([('changed', 'M'), ('gone', 'D')])
+        expect(tab.outcomes('Restore', items), ['Done', 'Done'], 'restore')
+        expect((work / 'changed').read_text(), 'changed\n', 'the restored file')
+        expect((work / 'gone').read_text(), 'gone\n', 'the recreated file')
+        expect(tab.outcomes('Unstage', tab.unstage_items([('both', 'M'), ('new', 'R', 'old')])),
+               ['Done', 'Done'], 'unstage')
+        expect((work / 'both').read_text(), 'edited\n', 'the working tree of an unstage')
+        expect(index_of(work, 'both'), b'both\n', 'the unstaged index')
+        expect(index_of(work, 'old'), b'old\n', 'the previous path of the rename')
+        deleted = tab.outcomes('Delete', tab.delete_items(['dir/untracked', 'link']))
+        expect(deleted, ['Deleted', 'Deleted'], 'deletion')
+        if not (work / 'dir').is_dir() or (work / 'link').is_symlink():
+            raise AssertionError('a folder went, or the link stayed')
+        expect((work / 'changed').read_text(), 'changed\n', 'the target of the deleted link')
+        if marker.exists():
+            raise AssertionError('a repository hook ran on the server')
+        # The repository's own filter refuses a restore, not an unstage.
+        run_git(work, 'config', 'filter.own.smudge', 'cat')
+        (work / 'changed').write_text('edited\n')
+        expect(tab.run('Check', []), {'Refused': 'FileFilters'}, 'the check with a filter')
+        expect(tab.run('Restore', tab.restore_items([('changed', 'M')])),
+               {'Refused': 'FileFilters'}, 'the restore with a filter')
+        expect((work / 'changed').read_text(), 'edited\n', 'the refused file')
+        tab.close()
+        return 'a modified and a deleted file restored, a partially staged file and a rename ' \
+               'unstaged, an untracked file and a link deleted as themselves; no hook ran and ' \
+               'a local filter refused a restore; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def discard_undo_all(h, fx, workspace):
+    work = edit_dir(fx, 'discard-all')
+    discard_repo(work, ('changed', 'part', 'kept'))
+    (work / 'changed').write_text('edited\n')
+    (work / 'part').write_text('staged\n')
+    run_git(work, 'add', 'part')
+    (work / 'part').write_text('edited\n')
+    (work / 'added').write_text('added\n')
+    run_git(work, 'add', 'added')
+    run_git(work, 'rm', '-q', '--cached', 'kept')
+    (work / 'new').write_text('new\n')
+    tab = discard_tab(h, fx, work, git=True)
+    try:
+        restore = tab.restore_items([('changed', 'M'), ('part', 'M')])
+        delete = tab.delete_items(['new'])
+        expect(tab.outcomes('Restore', restore), ['Done', 'Done'], 'restore')
+        rows = [('added', 'A'), ('kept', 'D'), ('part', 'M')]
+        expect(tab.outcomes('Unstage', tab.unstage_items(rows)), ['Done'] * 3, 'unstage')
+        expect(tab.outcomes('Delete', delete), ['Deleted'], 'deletion')
+        expect(porcelain(work), [b' M part', b'?? added'], 'what is left')
+        expect((work / 'part').read_text(), 'staged\n', 'staged content survives')
+        # A deletion that was confirmed for a path that is tracked by now.
+        items = tab.delete_items(['added'])
+        run_git(work, 'add', 'added')
+        expect(tab.outcomes('Delete', items), [skipped('NoLongerAsConfirmed')], 'a staged file')
+        if not (work / 'added').exists():
+            raise AssertionError('a tracked file was deleted')
+        tab.close()
+        return 'restore, unstage and deletion in that order left staged content in the working ' \
+               'tree, and a file that is tracked by now was kept; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def discard_in_the_way(h, fx, workspace):
+    work = edit_dir(fx, 'discard-way')
+    discard_repo(work, ('a', 'd/x', 'e/x'))
+    outside = edit_dir(fx, 'discard-way-outside')
+    (outside / 'x').write_text('outside\n')
+    (work / 'a').unlink()
+    (work / 'a').mkdir()
+    (work / 'a' / 'inside').write_text('kept\n')
+    shutil.rmtree(work / 'e')
+    (work / 'e').symlink_to(outside)
+    (work / 'd' / 'x').write_text('edited\n')
+    tab = discard_tab(h, fx, work, git=True)
+    try:
+        items = tab.restore_items([('a', 'D'), ('d/x', 'M'), ('e/x', 'D')])
+        got = tab.outcomes('Restore', items)
+        expect(got[1], 'Done', 'the plain one')
+        for outcome in (got[0], got[2]):
+            if 'Skipped' not in outcome:
+                raise AssertionError(f'something in the way was written over: {got}')
+        expect((work / 'a' / 'inside').read_text(), 'kept\n', 'the directory')
+        expect((outside / 'x').read_text(), 'outside\n', 'behind the link')
+        # An untracked file replaced by a directory, a FIFO or a link parent.
+        (work / 'u').write_text('x\n')
+        (work / 'p').mkdir()
+        (work / 'p' / 'y').write_text('x\n')
+        items = tab.delete_items(['p/y', 'u'])
+        (work / 'u').unlink()
+        os.mkfifo(work / 'u')
+        shutil.rmtree(work / 'p')
+        (outside / 'y').write_text('outside\n')
+        (work / 'p').symlink_to(outside)
+        for outcome in tab.outcomes('Delete', items):
+            if 'Skipped' not in outcome:
+                raise AssertionError(f'deleted: {outcome}')
+        if not (work / 'u').is_fifo() or not (outside / 'y').exists():
+            raise AssertionError('something else was deleted')
+        tab.close()
+        return 'a directory, a FIFO and a symlinked parent in the way were left alone, and so ' \
+               'was what lies behind the link; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def discard_missing_object(h, fx, workspace):
+    work = edit_dir(fx, 'discard-missing')
+    marker = work.parent / 'discard-transport-marker'
+    marker.unlink(missing_ok=True)
+    discard_repo(work, ('a', 'b'))
+    blob = run_git(work, 'rev-parse', ':a').stdout.decode().strip()
+    (work / 'a').write_text('edited\n')
+    (work / 'b').write_text('staged\n')
+    run_git(work, 'add', 'b')
+    (work / '.git' / 'objects' / blob[:2] / blob[2:]).unlink()
+    # A partial clone whose remote only a program of the repository could reach,
+    # under a name of its own and under the empty one.
+    helpers = work.parent / 'discard-helpers'
+    shutil.rmtree(helpers, ignore_errors=True)
+    helpers.mkdir()
+    for name in ('git-remote-evil', 'git-remote-'):
+        helper = helpers / name
+        helper.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n")
+        helper.chmod(0o755)
+    run_git(work, 'config', 'core.repositoryFormatVersion', '1')
+    run_git(work, 'config', 'extensions.partialClone', 'origin')
+    run_git(work, 'config', 'remote.origin.promisor', 'true')
+    run_git(work, 'config', 'protocol.allow', 'always')
+    run_git(work, 'config', 'protocol.evil.allow', 'always')
+    tab = discard_tab(h, fx, work, extra={'PATH': f'{helpers}:{GIT_PATH}'})
+    try:
+        for url in ('evil::x', '::x'):
+            run_git(work, 'config', 'remote.origin.url', url)
+            got = tab.outcomes('Restore', tab.restore_items([('a', 'M')]))
+            if got[0] not in (skipped('MissingContent'), skipped('UnknownContent')):
+                raise AssertionError(f'{url}: {got}')
+            expect((work / 'a').read_text(), 'edited\n', 'the file without content')
+            tab.run('Unstage', tab.unstage_items([('b', 'M')]))
+            if marker.exists():
+                raise AssertionError(f'a transport helper ran for {url}')
+        tab.close()
+        return 'a restore whose content is not there wrote nothing and neither a custom nor an ' \
+               'empty-named transport helper of the repository ran; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def discard_changed_since(h, fx, workspace):
+    work = edit_dir(fx, 'discard-since')
+    discard_repo(work, ('a', 'b'))
+    (work / 'a').write_text('edited\n')
+    (work / 'b').write_text('edited\n')
+    (work / 'n').write_text('x\n')
+    tab = discard_tab(h, fx, work, git=True)
+    try:
+        items = tab.restore_items([('a', 'M'), ('b', 'M')])
+        untracked = tab.delete_items(['n'])
+        (work / 'a').write_text('newer\n')
+        (work / 'n').write_text('y\n')
+        expect(tab.outcomes('Restore', items), [skipped('ChangedSinceAsked'), 'Done'], 'restore')
+        expect(tab.outcomes('Delete', untracked), [skipped('ChangedSinceAsked')], 'deletion')
+        expect((work / 'a').read_text(), 'newer\n', 'the rewritten file')
+        expect((work / 'n').read_text(), 'y\n', 'the rewritten untracked file')
+        # What was recorded for one path is nothing for another.
+        (work / 'b').write_text('edited\n')
+        swapped = tab.restore_items([('a', 'M')])
+        swapped[0]['p'] = git_b64('b')
+        expect(tab.outcomes('Restore', swapped), [skipped('ChangedSinceAsked')], 'a foreign record')
+        expect((work / 'b').read_text(), 'edited\n', 'its file')
+        tab.close()
+        return 'files rewritten while the question was open were kept, and a record of another ' \
+               'path counts for nothing; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def discard_root_bounds(h, fx, workspace):
+    top = edit_dir(fx, 'discard-root')
+    discard_repo(top, ('sub/a', 'sub/old', 'b'))
+    root = top / 'sub'
+    (root / 'a').write_text('edited\n')
+    (top / 'b').write_text('edited\n')
+    run_git(top, 'mv', 'sub/old', 'moved-out')
+    tab = discard_tab(h, fx, root, root=root, toplevel=top, git=True)
+    try:
+        answer = tab.run('Record', [{'p': git_b64('sub/a')}, {'p': git_b64('b')}])
+        if 'Invalid' not in answer.get('Refused', {}):
+            raise AssertionError(f'a path outside the root: {answer}')
+        expect(tab.outcomes('Unstage', tab.unstage_items([('sub/old', 'D')])),
+               [skipped('OutsideRoot')], 'a rename across the root')
+        expect(tab.outcomes('Restore', tab.restore_items([('sub/a', 'M')])), ['Done'], 'inside')
+        expect((top / 'b').read_text(), 'edited\n', 'outside')
+        # Another root than the tab's, and another repository than the one asked.
+        tab.root = top
+        code = tab.answer('DiscardBegin', {
+            'transfer_id': 900, 'verb': 'Check', 'root': rpath(top), 'toplevel': rpath(top),
+            'paths': 0, 'parts': 0, 'total': 0}, expect='Error')
+        if code not in ('Stale', 'InvalidRequest'):
+            raise AssertionError(f'another root: {code}')
+        tab.root = root
+        (root / 'a').write_text('edited\n')
+        items = tab.restore_items([('sub/a', 'M')])
+        run_git(root, 'init', '-q', '-b', 'main')
+        answer = tab.run('Restore', items)
+        if 'Invalid' not in answer.get('Refused', {}):
+            raise AssertionError(f'another repository: {answer}')
+        expect((root / 'a').read_text(), 'edited\n', 'the held step')
+        tab.close()
+        return 'a path outside the root refused the whole request, a rename across it was ' \
+               'skipped, and another root or repository was refused; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def discard_names(h, fx, workspace):
+    work = edit_dir(fx, 'discard-names')
+    run_git(work, 'init', '-q', '-b', 'main')
+    base = os.fsencode(str(work)) + b'/'
+    names = [b'a\\b', b'a/b', b'*', b':(top)x', b'-n', b' s p ', b'two\nlines']
+    notes = []
+    for raw in (b'n\xfe', b'n\xff'):
+        try:
+            with open(base + raw, 'wb'):
+                pass
+            names.append(raw)
+        except OSError:
+            notes = ['names that are not text: refused by this filesystem']
+    os.makedirs(base + b'a', exist_ok=True)
+    for name in names:
+        with open(base + name, 'wb') as file:
+            file.write(b'first\n')
+    run_git(work, 'add', '-A')
+    run_git(work, 'commit', '-q', '-m', 'first')
+    tab = discard_tab(h, fx, work, git=True)
+    try:
+        for chosen in names:
+            for name in names:
+                with open(base + name, 'wb') as file:
+                    file.write(b'edited\n')
+            expect(tab.outcomes('Restore', tab.restore_items([(chosen, 'M')])), ['Done'],
+                   f'{chosen!r}')
+            for name in names:
+                with open(base + name, 'rb') as file:
+                    wanted = b'first\n' if name == chosen else b'edited\n'
+                    expect(file.read(), wanted, f'{name!r} beside {chosen!r}')
+        # A name that differs from its entry only by case.
+        probe = work / 'case-probe'
+        probe.write_text('x')
+        folds = (work / 'CASE-PROBE').exists()
+        probe.unlink()
+        if folds:
+            (work / 'Cased').write_text('one\n')
+            run_git(work, 'add', 'Cased')
+            run_git(work, 'commit', '-q', '-m', 'cased')
+            os.rename(work / 'Cased', work / 'cASED')
+            (work / 'cASED').write_text('edited\n')
+            got = tab.outcomes('Restore', tab.restore_items([('Cased', 'M')]))
+            expect(got, [skipped('NameNotExact')], 'a name that differs by case')
+            expect((work / 'cASED').read_text(), 'edited\n', 'its file')
+        else:
+            notes.append('names that differ only by case: not on this filesystem')
+        tab.close()
+        return f'{len(names)} names, among them {b"a" + bytes([92]) + b"b"!r} beside a/b and ' \
+               'pathspec magic, each reached exactly its own file' + \
+               (f' ({"; ".join(notes)})' if notes else '') + '; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+def slow_discard_dir(fx, pattern, label):
+    """A git whose matching writes leave `started` behind and wait for
+    `release`."""
+    directory = pathlib.Path(os.path.realpath(fx.root)) / 'editing' / f'slow-{label}'
+    shutil.rmtree(directory, ignore_errors=True)
+    directory.mkdir(parents=True)
+    script = directory / 'git'
+    script.write_text(
+        '#!/bin/sh\ncase "$*" in %s) touch \'%s\'; n=0; while [ ! -e \'%s\' ] && [ $n -lt 600 ]; '
+        'do sleep 0.1; n=$((n+1)); done ;; esac\nexec /usr/bin/git "$@"\n'
+        % (pattern, directory / 'started', directory / 'release'))
+    script.chmod(0o755)
+    return directory
+
+
+def wait_for(path, timeout=20):
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError(f'{path.name} never appeared')
+        time.sleep(0.05)
+
+
+RESTORE_PATTERN = "*' restore --worktree '*"
+
+
+def discard_connection_loss(h, fx, workspace):
+    work = edit_dir(fx, 'discard-loss')
+    discard_repo(work, ('a', 's'))
+    (work / 'a').write_text('edited\n')
+    (work / 's').write_text('staged\n')
+    run_git(work, 'add', 's')
+    (work / 'n').write_text('x\n')
+    slow = slow_discard_dir(fx, RESTORE_PATTERN, 'loss')
+    extra = {'PATH': f'{slow}:{GIT_PATH}'}
+    tab = discard_tab(h, fx, work, extra=extra)
+    resumed = None
+    try:
+        items = tab.restore_items([('a', 'M')])
+        delete = tab.delete_items(['n'])
+        tab.start('Restore', items)
+        wait_for(slow / 'started')
+        tab.kill_transport()
+        resumed = DiscardTab(h, fx, work, extra=extra, identity=tab.identity,
+                             epoch=tab.identity['epoch'] + 1, mode='Attach')
+        running = resumed.running()
+        if not running or running['kind'] != 'Restore':
+            raise AssertionError(f'the write is not reported as running: {running}')
+        if resumed.submit('Delete', delete)['fresh']:
+            raise AssertionError('a second write started')
+        started = resumed.answer('BranchWriteStart', {'write': {'Create': {'name': 'x'}}})
+        if started[0]['data']['fresh']:
+            raise AssertionError('a branch write started beside a discard')
+        time.sleep(11)
+        if resumed.running() is None:
+            raise AssertionError('git was killed at a time limit')
+        (slow / 'release').write_text('')
+        deadline = time.monotonic() + 30
+        while resumed.running() is not None:
+            if time.monotonic() > deadline:
+                raise TimeoutError('the write never ended')
+            time.sleep(0.1)
+        expect((work / 'a').read_text(), 'a\n', 'the write that outlived the connection')
+        expect(porcelain(work), [b'?? n', b'M  s'], 'no later step')
+        expect(resumed.outcomes('Delete', resumed.delete_items(['n'])), ['Deleted'],
+               'after it ended')
+        resumed.close()
+        return 'a restore that outlived the connection by more than 10 s was reported as ' \
+               'running, kept the write gate for discards and branch writes, finished, and no ' \
+               'later step ran; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(resumed)
+        close_quietly(tab)
+
+
+def closed_reply(tab):
+    tab.send('Close')
+    closed = tab.wait('Closed', timeout=10)
+    tab.opened = False
+    return closed
+
+
+def discard_close(h, fx, workspace):
+    work = edit_dir(fx, 'discard-close')
+    discard_repo(work, ('a', 's'))
+    (work / 'a').write_text('edited\n')
+    (work / 's').write_text('staged\n')
+    run_git(work, 'add', 's')
+    slow = slow_discard_dir(fx, RESTORE_PATTERN, 'close')
+    tab = discard_tab(h, fx, work, extra={'PATH': f'{slow}:{GIT_PATH}'})
+    many = None
+    try:
+        tab.start('Restore', tab.restore_items([('a', 'M')]))
+        wait_for(slow / 'started')
+        if not closed_reply(tab).get('write_continues'):
+            raise AssertionError('the close did not say that git continues')
+        (slow / 'release').write_text('')
+        deadline = time.monotonic() + 20
+        while (work / 'a').read_text() != 'a\n':
+            if time.monotonic() > deadline:
+                raise TimeoutError('git did not finish after the close')
+            time.sleep(0.1)
+        expect(porcelain(work), [b'M  s'], 'no later step')
+
+        files = edit_dir(fx, 'discard-close-many')
+        discard_repo(files, ('keep',))
+        names = [f'u/{at:05}' for at in range(4000)]
+        (files / 'u').mkdir()
+        for name in names:
+            (files / name).write_text('x\n')
+        many = discard_tab(h, fx, files, git=True)
+        items = many.delete_items(names)
+        many.start('Delete', items)
+        deadline = time.monotonic() + 30
+        while (files / names[0]).exists():
+            if time.monotonic() > deadline:
+                raise TimeoutError('nothing was deleted')
+            time.sleep(0.005)
+        if closed_reply(many).get('write_continues'):
+            raise AssertionError('the close said that a deletion continues')
+        time.sleep(1)
+        left = len(list((files / 'u').iterdir()))
+        time.sleep(1)
+        expect(len(list((files / 'u').iterdir())), left, 'files after the close')
+        if not 0 < left < len(names):
+            raise AssertionError(f'the deletion did not stop between two files: {left} left')
+        gone = len(names) - left
+        for name in names[gone:]:
+            expect((files / name).read_text(), 'x\n', name)
+        return f'closing the tab let a running restore finish and said so, and stopped a ' \
+               f'deletion after {gone} of {len(names)} files with the rest untouched (quitting ' \
+               'sends the same close); ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(many)
+        close_quietly(tab)
+
+
+def discard_typing(h, fx, workspace):
+    work = edit_dir(fx, 'discard-typing')
+    names = [f'd{at // 500:02}/file-{at:05}.txt' for at in range(10_000)]
+    discard_repo(work, names)
+    for name in names:
+        (work / name).write_text('edited\n')
+    tab = discard_tab(h, fx, work, git=True)
+    try:
+        tab.collect_terminal()
+        typed = {}
+        worst = [0.0]
+
+        def look():
+            text = tab.terminal.decode('utf-8', 'replace')
+            for mark, began in list(typed.items()):
+                if f'<{mark}>' in text:
+                    worst[0] = max(worst[0], time.monotonic() - began)
+                    del typed[mark]
+
+        count = [0]
+
+        def type_one(part):
+            look()
+            if part % 20 == 0 and not typed:
+                count[0] += 1
+                typed[count[0]] = time.monotonic()
+                tab.type(f"printf '<%s>\\n' {count[0]}\r")
+
+        records = tab.record(names, parts=type_one)
+        items = [{'p': git_b64(name), 'l': 'M', 'r': record}
+                 for name, record in zip(names, records)]
+        answer = tab.run('Restore', items, timeout=600, parts=type_one)
+        results = [result['r'] for result in answer['Written']['results']]
+        expect(results, ['Done'] * len(names), 'the restores')
+        deadline = time.monotonic() + 10
+        while typed and time.monotonic() < deadline:
+            tab.answer('Capabilities')
+            look()
+        if typed or count[0] < 10:
+            raise AssertionError(f'typed {count[0]}, unanswered {sorted(typed)}')
+        if worst[0] > 2:
+            raise AssertionError(f'a typed line was echoed after {worst[0]:.2f} s')
+        expect(porcelain(work), [], 'the working tree')
+        tab.close()
+        return f'{len(names)} paths were recorded and restored while {count[0]} typed lines ' \
+               f'reached the remote shell and came back within {worst[0]:.2f} s; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
+DISCARD_UNVERIFIED = (
+    'discard: a bind-mounted folder, the lease end during a write (24 h in the real companion; '
+    'crates/made-remote tests shorten it), and the quit of the real application (the same Close '
+    'frame) did not run here',
+)
 
 
 # Combinations this mode does not execute. They are recorded, not passed: SSH-09
@@ -3934,6 +4568,16 @@ EDITING_SCENARIOS = (
     ('slow-branch-switch', editing_slow_switch),
     ('connection-loss-mid-operation', editing_connection_loss),
     ('older-companion', editing_older_companion),
+    ('discard-each-section', discard_sections),
+    ('discard-undo-all', discard_undo_all),
+    ('discard-something-in-the-way', discard_in_the_way),
+    ('discard-missing-object-and-transports', discard_missing_object),
+    ('discard-changed-since-asked', discard_changed_since),
+    ('discard-root-and-repository', discard_root_bounds),
+    ('discard-exact-names', discard_names),
+    ('discard-connection-loss', discard_connection_loss),
+    ('discard-close', discard_close),
+    ('discard-typing-during-a-large-undo-all', discard_typing),
 )
 
 
@@ -3959,7 +4603,7 @@ def run_editing_scenarios(harness, fixture, workspace, only):
         counts[status] = counts.get(status, 0) + 1
     tally = ', '.join(f'{key}={value}' for key, value in sorted(counts.items())) or 'none ran'
     print(f'SUMMARY editing/editing-parity: {tally}')
-    for line in EDITING_UNVERIFIED:
+    for line in EDITING_UNVERIFIED + DISCARD_UNVERIFIED:
         print(f'UNVERIFIED {line}')
     return 0 if counts.get('pass') and not counts.get('fail') else 2
 

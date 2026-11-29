@@ -511,6 +511,26 @@ impl Filesystem {
         }
     }
 
+    /// Delete one untracked file or link for good, right after its check
+    /// allowed it. One step that descends into nothing: whatever took the
+    /// file's place since is at most one file or link of the same folder, never
+    /// a folder. Its folder must be a real folder of the root, reached through
+    /// no link.
+    pub fn delete_untracked(&self, path: &Path) -> Result<(), FileFailure> {
+        let parent = path.parent().ok_or(FileFailure::OutsideRoot)?;
+        match self.guard.resolve_existing(parent) {
+            Ok(canonical) if canonical == parent => {}
+            Err(PathError::NotFound { .. }) => return Err(FileFailure::SourceMissing),
+            _ => return Err(FileFailure::OutsideRoot),
+        }
+        std::fs::remove_file(path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => FileFailure::SourceMissing,
+            std::io::ErrorKind::PermissionDenied => FileFailure::PermissionDenied,
+            std::io::ErrorKind::ReadOnlyFilesystem => FileFailure::ReadOnlyFilesystem,
+            _ => FileFailure::Io,
+        })
+    }
+
     /// One file's change diff as git printed it, read with the hardened
     /// runner. The client parses the text, so the diff means the same on both
     /// sides. Paths must lie in the root and reach the file through no

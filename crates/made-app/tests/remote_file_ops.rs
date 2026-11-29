@@ -153,6 +153,7 @@ impl Remote {
             file_ops: true,
             git_diff: true,
             git_branches: true,
+            git_discard: true,
         }
     }
 
@@ -223,6 +224,7 @@ impl Remote {
                         ops,
                         loses_unsaved: &move |_| loses,
                     }),
+                    discards: None,
                 },
             );
         });
@@ -341,6 +343,11 @@ impl Remote {
     }
 
     fn dialog_action(&mut self, action: &str) {
+        // Longer than the delete action waits before it acts.
+        for _ in 0..6 {
+            self.time += 0.1;
+            self.settle();
+        }
         let at = self.widget_center(dialog_action_id(scope(), action));
         self.click_at(at, egui::PointerButton::Primary);
     }

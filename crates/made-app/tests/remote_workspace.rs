@@ -1,4 +1,7 @@
 //! Pure controller/fake-transport evidence; not real SSH/TUI acceptance.
+mod in_child;
+mod isolated_home;
+
 use made_app::remote_workspace::*;
 use made_remote::protocol::{
     AuthorityId, Chunk, ClaudeActivity, ClaudeBackgroundEntry, ClaudeListingResult,
@@ -2997,6 +3000,9 @@ mod remote_launch {
 
     #[test]
     fn a_remote_launch_refuses_local_targets_and_unknown_servers_and_starts_nothing() {
+        if crate::isolated_home::isolated("remote_launch::a_remote_launch_refuses_local_targets_and_unknown_servers_and_starts_nothing") {
+            return;
+        }
         let mut model =
             AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
         let directory = RemotePath::new(b"/srv/app".to_vec()).unwrap();
@@ -3073,6 +3079,7 @@ mod editing {
             file_ops: true,
             git_diff: true,
             git_branches: true,
+            git_discard: true,
         });
     }
 
@@ -4539,5 +4546,3104 @@ mod editing {
                 },
             },
         );
+    }
+}
+
+// ── Fonts and SVGs the server sent (git-discard-and-rich-preview, G6) ────────
+
+mod drawn_media {
+    use super::*;
+    use eframe::egui;
+    use made_app::isolated_render::set_program;
+    use made_app::remote_file_view::RemoteFileView;
+    use made_remote::protocol::{MediaState, MAX_CHUNK_BYTES};
+    use std::time::{Duration, Instant};
+
+    /// Reads `name` with `bytes` from the server and shows it, painted until it
+    /// is drawn or refused. Returns the texts of the last frame and the title
+    /// of a font.
+    fn shown(
+        workspace: &mut RemoteWorkspace,
+        name: &str,
+        bytes: &[u8],
+    ) -> (Vec<String>, Option<String>) {
+        let path = path(name);
+        workspace.read_media(path.clone()).unwrap();
+        let request = workspace.next_command().expect("a request was queued");
+        let size = bytes.len() as u64;
+        let mut result = None;
+        let chunks: Vec<&[u8]> = bytes.chunks(MAX_CHUNK_BYTES).collect();
+        for (at, chunk) in chunks.iter().enumerate() {
+            result = workspace
+                .accept(reply(
+                    &request,
+                    Operation::MediaResult {
+                        path: path.clone(),
+                        state: MediaState::Loaded,
+                        size,
+                        offset: (at * MAX_CHUNK_BYTES) as u64,
+                        data: Chunk::new(chunk.to_vec()).unwrap(),
+                        done: at + 1 == chunks.len(),
+                    },
+                ))
+                .unwrap();
+        }
+        let Some(RemoteResult::Media {
+            state, size, bytes, ..
+        }) = result
+        else {
+            panic!("media result")
+        };
+        let mut file = RemoteFileView::new(path);
+        file.apply_media(state, size, bytes);
+        let ctx = egui::Context::default();
+        let started = Instant::now();
+        loop {
+            file.poll();
+            let (_, media) = file.parts();
+            let media = media.expect("a media view");
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                media.ui(ui);
+            });
+            output.textures_delta.clear();
+            let texts: Vec<String> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let waits = |text: &String| text.contains("Loading") || text.contains("Rendering");
+            if !texts.is_empty() && !texts.iter().any(waits) {
+                return (texts, media.font().map(|font| font.title()));
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "{texts:?}");
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../made-explorer/tests/fixtures/media");
+        std::fs::read(media.join(name)).unwrap()
+    }
+
+    #[test]
+    fn fonts_and_svgs_of_a_server_are_drawn_by_a_process_and_hostile_ones_only_fail() {
+        if in_child::in_child(
+            "drawn_media::fonts_and_svgs_of_a_server_are_drawn_by_a_process_and_hostile_ones_only_fail",
+        ) {
+            return;
+        }
+        set_program(env!("CARGO_BIN_EXE_made-app").into());
+        let mut workspace = model(1);
+        workspace.set_features(RemoteFeatures {
+            media: true,
+            ..RemoteFeatures::default()
+        });
+        let (_, title) = shown(&mut workspace, "/project/a.woff2", &fixture("sample.woff2"));
+        assert_eq!(title.as_deref(), Some("Made Sample Regular"));
+        let (texts, _) = shown(&mut workspace, "/project/a.svg", &fixture("sample.svg"));
+        assert!(
+            texts.iter().any(|text| text.contains("64\u{d7}48")),
+            "{texts:?}"
+        );
+
+        // A font cut short, and an SVG that nests without end.
+        let font = fixture("sample.ttf");
+        let cut = &font[..font.len() / 2];
+        let (texts, _) = shown(&mut workspace, "/project/b.ttf", cut);
+        let size = cut.len().to_string();
+        assert!(texts.iter().any(|text| text.contains(&size)), "{texts:?}");
+        let deep = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\">{}{}</svg>",
+            "<g>".repeat(100_000),
+            "</g>".repeat(100_000)
+        );
+        let (texts, _) = shown(&mut workspace, "/project/b.svg", deep.as_bytes());
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("could not be rendered")),
+            "{texts:?}"
+        );
+        // The workspace goes on.
+        let (_, title) = shown(&mut workspace, "/project/c.otf", &fixture("sample.otf"));
+        assert_eq!(title.as_deref(), Some("Made Sample Regular"));
+        assert!(workspace.load_directory(path("/project")).is_ok());
+        assert!(workspace.next_command().is_some());
+    }
+}
+
+// ── Undo over SSH, the client (D2.1) ─────────────────────────────────────────
+
+mod discard {
+    use super::*;
+    use made_app::discard_support::RemoteDiscards;
+    use made_app::git_discard_view::{RowView, Section, BUSY_MESSAGE, CANNOT_UNDO};
+    use made_app::remote_discard::{DiscardPlace, LOST_BEFORE_START, LOST_UNKNOWN, OTHER_PLACE};
+    use made_app::worktree::{RecordedState, DISCARD_FILE_FILTERS_MESSAGE};
+    use made_remote::git::COPY_LETTER;
+    use made_remote::git_branch::BranchWrite;
+    use made_remote::protocol::{
+        discard_part, discard_parts, DeletedWire, DiscardAnswer, DiscardItem, DiscardItems,
+        DiscardJobState, DiscardProgress, DiscardRecord, DiscardRefusal, DiscardVerb, FileFailure,
+        GitPath, OutcomeWire, PathAnswer, RunningWrite, SkipWire, WriteKind, DISCARD_PART_BYTES,
+        MAX_DISCARD_BYTES, RPC_BOUND,
+    };
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    fn git_path(bytes: &[u8]) -> GitPath {
+        GitPath::new(bytes).unwrap()
+    }
+
+    /// A record of `path`, distinct for each path.
+    fn record_of(path: &GitPath) -> DiscardRecord {
+        let hash = path.as_bytes().iter().fold(7_u64, |hash, byte| {
+            hash.wrapping_mul(1_099_511_628_211)
+                .wrapping_add(u64::from(*byte))
+        });
+        let seal = git_path(format!("{hash:016x}").as_bytes());
+        serde_json::from_value(serde_json::json!({
+            "s": RecordedState::unreadable(),
+            "k": String::from(seal),
+        }))
+        .unwrap()
+    }
+
+    fn answers<T: Clone>(items: &DiscardItems, result: T) -> Vec<PathAnswer<T>> {
+        items
+            .0
+            .iter()
+            .map(|item| PathAnswer {
+                path: item.path.clone(),
+                result: result.clone(),
+            })
+            .collect()
+    }
+
+    /// What a server answers when everything is done as asked.
+    fn done(verb: DiscardVerb, items: &DiscardItems) -> DiscardAnswer {
+        match verb {
+            DiscardVerb::Check => DiscardAnswer::Allowed,
+            DiscardVerb::Submodules => DiscardAnswer::Submodules { paths: vec![] },
+            DiscardVerb::Record => DiscardAnswer::Recorded {
+                records: items.0.iter().map(|item| record_of(&item.path)).collect(),
+            },
+            DiscardVerb::Restore | DiscardVerb::Unstage => DiscardAnswer::Written {
+                results: answers(items, OutcomeWire::Done),
+                message: None,
+            },
+            DiscardVerb::Delete => DiscardAnswer::Deleted {
+                results: answers(items, DeletedWire::Deleted),
+            },
+        }
+    }
+
+    type Transfer = (u64, DiscardVerb, u32, DiscardProgress);
+    type Answer = dyn FnMut(DiscardVerb, &DiscardItems) -> DiscardAnswer;
+    /// `Some(None)` leaves an operation unanswered.
+    type Meddle = dyn FnMut(&Operation) -> Option<Option<Operation>>;
+
+    /// The server's side of the discard protocol, as strict as the real one:
+    /// one request and one answer at a time, numbered parts, one write.
+    struct Server {
+        toplevel: RemotePath,
+        status: Vec<u8>,
+        transfer: Option<Transfer>,
+        jobs: BTreeMap<u64, (DiscardVerb, DiscardItems, Option<Vec<u8>>)>,
+        reading: Option<(u64, u32)>,
+        next_job: u64,
+        /// A write that no job of this client is.
+        running: Option<RunningWrite>,
+        /// Jobs of these verbs do not end.
+        held: Vec<DiscardVerb>,
+        answer: Box<Answer>,
+        /// Refuse an operation, or leave it unanswered.
+        meddle: Box<Meddle>,
+        /// Everything that was asked of a job, and each whole request.
+        log: Vec<Operation>,
+        requests: Vec<(DiscardVerb, DiscardItems)>,
+    }
+
+    impl Server {
+        fn new(status: &[u8]) -> Self {
+            Self {
+                toplevel: path("/project"),
+                status: status.to_vec(),
+                transfer: None,
+                jobs: BTreeMap::new(),
+                reading: None,
+                next_job: 100,
+                running: None,
+                held: Vec::new(),
+                answer: Box::new(done),
+                meddle: Box::new(|_| None),
+                log: Vec::new(),
+                requests: Vec::new(),
+            }
+        }
+
+        /// What the connection or the root takes with it.
+        fn leave(&mut self) {
+            self.transfer = None;
+            self.reading = None;
+            self.jobs.retain(|_, (verb, _, _)| verb.write().is_some());
+        }
+
+        fn finish(&mut self) {
+            self.held.clear();
+            for (verb, items, answer) in self.jobs.values_mut() {
+                if answer.is_none() {
+                    *answer = Some((self.answer)(*verb, items).encode().unwrap());
+                }
+            }
+        }
+
+        fn writing(&self) -> Option<RunningWrite> {
+            self.running.or_else(|| {
+                self.jobs
+                    .iter()
+                    .find(|(_, (verb, _, answer))| verb.write().is_some() && answer.is_none())
+                    .map(|(id, (verb, _, _))| RunningWrite {
+                        write_id: *id,
+                        kind: verb.write().unwrap(),
+                    })
+            })
+        }
+
+        fn refuse(code: ErrorCode) -> Operation {
+            Operation::Error { code }
+        }
+
+        fn handle(&mut self, request: &Operation, root: &RemotePath) -> Option<Operation> {
+            if let Some(reply) = (self.meddle)(request) {
+                return reply;
+            }
+            Some(match request {
+                Operation::DiscardBegin {
+                    transfer_id,
+                    verb,
+                    root: at,
+                    paths,
+                    parts,
+                    total,
+                    ..
+                } => {
+                    assert_eq!(at, root, "a discard is asked for the tab's root only");
+                    if self.transfer.is_some() {
+                        return Some(Self::refuse(ErrorCode::Limit));
+                    }
+                    let progress = DiscardProgress::new(*parts, *total, MAX_DISCARD_BYTES).unwrap();
+                    self.transfer = Some((*transfer_id, *verb, *paths, progress));
+                    Operation::Ack
+                }
+                Operation::DiscardChunk {
+                    transfer_id,
+                    part,
+                    data,
+                } => match self.transfer.as_mut() {
+                    Some((id, _, _, progress)) if id == transfer_id => {
+                        progress.append(*part, data).unwrap();
+                        Operation::Ack
+                    }
+                    _ => Self::refuse(ErrorCode::InvalidRequest),
+                },
+                Operation::DiscardAbort { transfer_id } => {
+                    self.transfer.take_if(|(id, ..)| id == transfer_id);
+                    Operation::Ack
+                }
+                Operation::DiscardStart { transfer_id } => {
+                    let Some((_, verb, paths, progress)) =
+                        self.transfer.take_if(|(id, ..)| id == transfer_id)
+                    else {
+                        return Some(Self::refuse(ErrorCode::InvalidRequest));
+                    };
+                    let items = DiscardItems::decode(verb, paths, &progress.finish().unwrap())
+                        .expect("a request the server understands");
+                    if verb.write().is_some() {
+                        if let Some(running) = self.writing() {
+                            return Some(Operation::DiscardStarted {
+                                job_id: running.write_id,
+                                fresh: false,
+                            });
+                        }
+                    }
+                    self.next_job += 1;
+                    let answer = (!self.held.contains(&verb))
+                        .then(|| (self.answer)(verb, &items).encode().unwrap());
+                    self.requests.push((verb, items.clone()));
+                    self.jobs.insert(self.next_job, (verb, items, answer));
+                    Operation::DiscardStarted {
+                        job_id: self.next_job,
+                        fresh: true,
+                    }
+                }
+                Operation::DiscardStatus { job_id } => Operation::DiscardState {
+                    job_id: *job_id,
+                    state: match self.jobs.get(job_id) {
+                        Some((_, _, Some(answer))) => DiscardJobState::Finished {
+                            parts: discard_parts(answer.len() as u64),
+                            total: answer.len() as u64,
+                        },
+                        Some((_, _, None)) => DiscardJobState::Running,
+                        None => DiscardJobState::Unknown,
+                    },
+                },
+                Operation::DiscardRead { job_id, part } => {
+                    if self.reading.is_some_and(|(job, _)| job != *job_id) {
+                        return Some(Self::refuse(ErrorCode::Limit));
+                    }
+                    let next = self.reading.take().map_or(0, |(_, next)| next);
+                    let Some((_, _, Some(answer))) = self.jobs.get(job_id) else {
+                        return Some(Self::refuse(ErrorCode::InvalidRequest));
+                    };
+                    assert_eq!(*part, next, "parts are read in order");
+                    let data = discard_part(answer, *part).unwrap();
+                    if part + 1 == discard_parts(answer.len() as u64) {
+                        self.jobs.remove(job_id);
+                    } else {
+                        self.reading = Some((*job_id, part + 1));
+                    }
+                    Operation::DiscardPart {
+                        job_id: *job_id,
+                        part: *part,
+                        data,
+                    }
+                }
+                Operation::DiscardCancel { job_id } => {
+                    if self
+                        .jobs
+                        .get(job_id)
+                        .is_some_and(|(verb, _, _)| verb.write().is_some())
+                    {
+                        return Some(Self::refuse(ErrorCode::InvalidRequest));
+                    }
+                    self.jobs.remove(job_id);
+                    self.reading.take_if(|(job, _)| job == job_id);
+                    Operation::Ack
+                }
+                Operation::WriteQuery => Operation::WriteRunning {
+                    running: self.writing(),
+                },
+                other => panic!("not a discard operation: {other:?}"),
+            })
+        }
+    }
+
+    /// One SSH tab with the server it talks to.
+    struct Tab {
+        ws: RemoteWorkspace,
+        undo: RemoteDiscards,
+        server: Server,
+        now: Instant,
+        unsaved: Option<RemotePath>,
+        /// Requests of a discard that went out, with the root generation.
+        sent: Vec<WireEnvelope>,
+    }
+
+    fn all(git_discard: bool) -> RemoteFeatures {
+        RemoteFeatures {
+            editing: true,
+            media: true,
+            file_ops: true,
+            git_diff: true,
+            git_branches: true,
+            git_discard,
+        }
+    }
+
+    impl Tab {
+        fn attached(status: &[u8], git_discard: bool) -> Self {
+            let mut ws = model(1);
+            ws.set_features(all(git_discard));
+            ws.begin_resnapshot().unwrap();
+            let mut tab = Self {
+                ws,
+                undo: RemoteDiscards::default(),
+                server: Server::new(status),
+                now: Instant::now(),
+                unsaved: None,
+                sent: Vec::new(),
+            };
+            tab.settle();
+            assert!(!tab.ws.resnapshot_pending());
+            tab
+        }
+
+        fn new(status: &[u8]) -> Self {
+            Self::attached(status, true)
+        }
+
+        fn is_discard(operation: &Operation) -> bool {
+            matches!(
+                operation,
+                Operation::DiscardBegin { .. }
+                    | Operation::DiscardChunk { .. }
+                    | Operation::DiscardStart { .. }
+                    | Operation::DiscardAbort { .. }
+                    | Operation::DiscardStatus { .. }
+                    | Operation::DiscardRead { .. }
+                    | Operation::DiscardCancel { .. }
+                    | Operation::WriteQuery
+            )
+        }
+
+        /// The reply to `request`, or `None` when the server says nothing.
+        fn answer(&mut self, request: &WireEnvelope) -> Option<Operation> {
+            if Self::is_discard(&request.operation) {
+                self.server.log.push(request.operation.clone());
+                let root = self.ws.root().clone();
+                return self.server.handle(&request.operation, &root);
+            }
+            Some(match &request.operation {
+                Operation::RootValidate { path } => Operation::RootResult {
+                    requested: path.clone(),
+                    path: path.clone(),
+                    generation: request.identity.generation,
+                },
+                Operation::RootSelect { path } => {
+                    self.server.leave();
+                    Operation::RootResult {
+                        requested: path.clone(),
+                        path: path.clone(),
+                        generation: request.identity.generation + 1,
+                    }
+                }
+                Operation::List { path } => Operation::Listed {
+                    path: path.clone(),
+                    entries: vec![],
+                    truncated: false,
+                    done: true,
+                },
+                Operation::Watch { path } => Operation::Changed { path: path.clone() },
+                Operation::SessionState | Operation::GrokState => Operation::Error {
+                    code: ErrorCode::Unavailable,
+                },
+                Operation::BranchWriteStart { .. } => Operation::BranchWriteStarted {
+                    write_id: 9,
+                    fresh: true,
+                },
+                Operation::Cancel { .. } => return None,
+                other => panic!("unexpected {other:?}"),
+            })
+        }
+
+        /// One tick of the tab, in which the server answers everything.
+        fn turn(&mut self) {
+            self.undo
+                .sync(&mut self.ws, self.unsaved.as_ref(), self.now);
+            while let Some(request) = self.ws.next_command() {
+                let operation = request.operation.clone();
+                if let Operation::GitRead { command } = &operation {
+                    self.serve_git(&request, *command);
+                    continue;
+                }
+                if Self::is_discard(&operation) {
+                    self.sent.push(request.clone());
+                }
+                if let Some(answer) = self.answer(&request) {
+                    let _ = self.ws.accept(reply(&request, answer));
+                }
+            }
+            self.now += Duration::from_millis(100);
+        }
+
+        fn serve_git(&mut self, request: &WireEnvelope, command: GitRead) {
+            let toplevel = [self.server.toplevel.as_bytes(), b"\n"].concat();
+            let data: &[u8] = match command {
+                GitRead::ShowToplevel => &toplevel,
+                GitRead::Branch => b"main\n",
+                GitRead::GitDir | GitRead::CommonDir => b"/project/.git\n",
+                GitRead::WorktreeList => b"",
+                GitRead::CommitId => b"12345678\n",
+                GitRead::CommitSubject => b"Subject\n",
+                GitRead::Status => &self.server.status,
+            };
+            let mut parts: Vec<&[u8]> = data.chunks(DISCARD_PART_BYTES).collect();
+            if parts.is_empty() {
+                parts.push(b"");
+            }
+            let mut offset = 0;
+            let last = parts.len() - 1;
+            for (at, part) in parts.into_iter().enumerate() {
+                self.ws
+                    .accept(reply(
+                        request,
+                        Operation::GitResult {
+                            command,
+                            offset,
+                            data: Chunk::new(part.to_vec()).unwrap(),
+                            done: at == last,
+                        },
+                    ))
+                    .unwrap();
+                offset += part.len() as u64;
+            }
+        }
+
+        fn turns(&mut self, count: usize) {
+            for _ in 0..count {
+                self.turn();
+            }
+        }
+
+        /// Until nothing more happens by itself.
+        fn settle(&mut self) {
+            self.turns(30);
+        }
+
+        fn row(&self, section: Section, name: &[u8]) -> RowView {
+            let at = RemotePath::new([b"/project/", name].concat()).unwrap();
+            self.undo
+                .rows()
+                .iter()
+                .find(|row| row.is_server_row(section.title(), &at))
+                .unwrap_or_else(|| panic!("no {section:?} row {name:?}"))
+                .clone()
+        }
+
+        fn ask(&mut self, section: Section, name: &[u8]) {
+            let row = self.row(section, name);
+            assert!(self.undo.model_mut().ask(&row), "not asked: {name:?}");
+        }
+
+        /// Undo one row: ask, wait for the recording, confirm.
+        fn undo(&mut self, section: Section, name: &[u8]) {
+            self.ask(section, name);
+            self.settle();
+            assert!(self.undo.model_mut().confirm(), "not confirmed: {name:?}");
+            self.settle();
+        }
+
+        fn open_all(&mut self) {
+            let rows = self.undo.rows().to_vec();
+            assert!(self.undo.model_mut().open_undo_all(&rows));
+        }
+
+        fn undo_all(&mut self) {
+            self.open_all();
+            self.settle();
+            assert!(
+                self.undo.model_mut().confirm_undo_all(),
+                "{:?}",
+                self.undo.model().dialog()
+            );
+        }
+
+        fn lines(&self) -> String {
+            self.undo
+                .model()
+                .result()
+                .map(|result| result.lines().join("\n"))
+                .unwrap_or_default()
+        }
+
+        fn writes(&self) -> Vec<(DiscardVerb, Vec<Vec<u8>>)> {
+            self.server
+                .requests
+                .iter()
+                .filter(|(verb, _)| verb.write().is_some())
+                .map(|(verb, items)| {
+                    let named = items
+                        .0
+                        .iter()
+                        .map(|item| item.path.as_bytes().to_vec())
+                        .collect();
+                    (*verb, named)
+                })
+                .collect()
+        }
+
+        fn drop_connection(&mut self) {
+            self.ws.disconnect();
+            self.server.leave();
+        }
+
+        fn reconnect(&mut self) {
+            let epoch = self.ws.identity().epoch + 1;
+            self.ws.reattach(epoch).unwrap();
+            self.ws.set_features(all(true));
+        }
+
+        fn select(&mut self, root: &str) {
+            self.ws.select_root(path(root)).unwrap();
+        }
+
+        /// Run until a job of `verb` is at work on the server.
+        fn until_running(&mut self, verb: DiscardVerb) {
+            for _ in 0..100 {
+                if self
+                    .server
+                    .jobs
+                    .values()
+                    .any(|(of, _, answer)| *of == verb && answer.is_none())
+                {
+                    return;
+                }
+                self.turn();
+            }
+            panic!("{verb:?} never started");
+        }
+    }
+
+    const MIXED: &[u8] = b"M  staged\0MM both\0 M changed\0?? new\0UU merge\0";
+
+    /// Scenario `Remote discard` (client half): each section is asked, recorded,
+    /// confirmed and written on the server with the record sent back unchanged.
+    #[test]
+    fn each_row_is_recorded_when_asked_and_written_with_what_was_recorded() {
+        let mut tab = Tab::new(MIXED);
+        tab.ask(Section::Changes, b"changed");
+        assert!(!tab.undo.model().inline().unwrap().can_confirm);
+        assert!(!tab.undo.model_mut().confirm(), "before the recording");
+        tab.settle();
+        assert!(tab.undo.model().inline().unwrap().can_confirm);
+        assert!(tab
+            .undo
+            .model()
+            .inline()
+            .unwrap()
+            .confirm_tooltip
+            .contains(CANNOT_UNDO));
+        assert!(tab.writes().is_empty(), "nothing is written unconfirmed");
+        tab.settle();
+        assert!(tab.undo.model_mut().confirm());
+        tab.settle();
+        let (verb, items) = tab.server.requests.last().unwrap().clone();
+        assert_eq!(verb, DiscardVerb::Restore);
+        assert_eq!(
+            items.0,
+            [DiscardItem {
+                path: git_path(b"changed"),
+                original: None,
+                letter: Some('M'),
+                record: Some(record_of(&git_path(b"changed"))),
+            }]
+        );
+        assert!(!tab.undo.model().is_busy());
+        assert!(tab.undo.model().result().unwrap().is_complete());
+        assert_eq!(
+            tab.ws.projection().git_view.as_ref().unwrap().freshness,
+            Freshness::Stale,
+            "what was written is read again"
+        );
+
+        tab.undo(Section::Staged, b"both");
+        let (verb, items) = tab.server.requests.last().unwrap().clone();
+        assert_eq!(verb, DiscardVerb::Unstage);
+        assert_eq!(items.0[0].record, None, "an unstage records nothing");
+        assert_eq!(items.0[0].letter, Some('M'));
+
+        tab.ask(Section::Untracked, b"new");
+        assert_eq!(
+            tab.undo.model().inline().unwrap().question.text(),
+            "Delete new permanently?"
+        );
+        tab.settle();
+        assert!(tab.undo.model_mut().confirm());
+        tab.settle();
+        let (verb, items) = tab.server.requests.last().unwrap().clone();
+        assert_eq!(verb, DiscardVerb::Delete);
+        assert_eq!(items.0[0].record, Some(record_of(&git_path(b"new"))));
+        assert_eq!(tab.writes().len(), 3, "each confirmed write once");
+        for request in &tab.sent {
+            assert_eq!(request.identity.generation, tab.ws.identity().generation);
+        }
+    }
+
+    /// A question that closes, or is asked again, drops what was recorded for it.
+    #[test]
+    fn a_closed_question_drops_its_recording_and_a_late_answer_changes_nothing() {
+        let mut tab = Tab::new(b" M a\0 M b\0");
+        tab.server.held = vec![DiscardVerb::Record];
+        tab.ask(Section::Changes, b"a");
+        tab.until_running(DiscardVerb::Record);
+        tab.undo.model_mut().cancel();
+        tab.ask(Section::Changes, b"b");
+        tab.turns(5);
+        assert!(
+            tab.server
+                .log
+                .iter()
+                .any(|operation| matches!(operation, Operation::DiscardCancel { .. })),
+            "the server drops the first recording"
+        );
+        let recording: Vec<_> = tab
+            .server
+            .jobs
+            .values()
+            .map(|(_, items, _)| items.0[0].path.clone())
+            .collect();
+        assert_eq!(recording, [git_path(b"b")]);
+        assert!(!tab.undo.model().inline().unwrap().can_confirm);
+        tab.server.finish();
+        tab.settle();
+        assert!(tab.undo.model().inline().unwrap().can_confirm);
+        assert!(tab.undo.model_mut().confirm());
+        tab.settle();
+        assert_eq!(tab.writes(), [(DiscardVerb::Restore, vec![b"b".to_vec()])]);
+
+        // Closed while its request is still being sent.
+        let mut tab = Tab::new(b" M a\0");
+        tab.server.meddle = Box::new(|operation| {
+            matches!(operation, Operation::DiscardChunk { .. }).then_some(None)
+        });
+        tab.ask(Section::Changes, b"a");
+        tab.turn();
+        tab.undo.model_mut().cancel();
+        tab.server.meddle = Box::new(|_| None);
+        tab.settle();
+        assert!(tab.server.transfer.is_none(), "it was aborted");
+        tab.undo(Section::Changes, b"a");
+        assert_eq!(tab.writes().len(), 1);
+
+        // Closed while its start is not acknowledged: cancelled once it is.
+        let mut tab = Tab::new(b" M a\0");
+        tab.server.held = vec![DiscardVerb::Record];
+        tab.ask(Section::Changes, b"a");
+        let mut start = None;
+        for _ in 0..10 {
+            tab.undo.sync(&mut tab.ws, None, tab.now);
+            while let Some(request) = tab.ws.next_command() {
+                if matches!(request.operation, Operation::DiscardStart { .. }) {
+                    start = Some(request);
+                    break;
+                }
+                let answer = tab.answer(&request).unwrap();
+                tab.ws.accept(reply(&request, answer)).unwrap();
+            }
+            if start.is_some() {
+                break;
+            }
+        }
+        let start = start.expect("a start");
+        tab.undo.model_mut().cancel();
+        tab.turn();
+        let answer = tab.answer(&start).unwrap();
+        tab.ws.accept(reply(&start, answer)).unwrap();
+        tab.settle();
+        assert!(tab.server.jobs.is_empty(), "nothing is left recording");
+    }
+
+    /// A write past the RPC bound is still running, never failed or unknown.
+    #[test]
+    fn a_write_past_the_rpc_bound_is_shown_as_still_running_and_its_result_is_delivered() {
+        let mut tab = Tab::new(MIXED);
+        tab.server.held = vec![DiscardVerb::Restore];
+        tab.ask(Section::Changes, b"changed");
+        tab.settle();
+        assert!(tab.undo.model_mut().confirm());
+        tab.until_running(DiscardVerb::Restore);
+        let began = tab.now;
+        while tab.now < began + RPC_BOUND * 3 {
+            tab.turn();
+            let _ = tab.ws.expire(tab.now);
+        }
+        assert!(tab.undo.model().is_busy());
+        assert!(tab.undo.model().is_still_running());
+        assert!(tab.undo.model().result().is_none());
+        assert_eq!(tab.ws.connection(), ConnectionState::Connected);
+        let asked = tab
+            .server
+            .log
+            .iter()
+            .filter(|operation| matches!(operation, Operation::DiscardStatus { .. }))
+            .count();
+        assert!(asked < 45, "asked at most once a second: {asked}");
+
+        // A status that nobody answered is asked again.
+        let silent = tab.now + RPC_BOUND * 2;
+        tab.server.meddle = Box::new(|operation| {
+            matches!(operation, Operation::DiscardStatus { .. }).then_some(None)
+        });
+        while tab.now < silent {
+            tab.turn();
+            let _ = tab.ws.expire(tab.now);
+        }
+        assert!(tab.undo.model().is_busy());
+        tab.server.meddle = Box::new(|_| None);
+        tab.server.finish();
+        let ended = tab.now + RPC_BOUND * 2;
+        while tab.now < ended && tab.undo.model().is_busy() {
+            tab.turn();
+            let _ = tab.ws.expire(tab.now);
+        }
+        assert!(tab.undo.model().result().unwrap().is_complete());
+        assert_eq!(tab.writes().len(), 1);
+    }
+
+    /// Scenario `Connection lost during a discard`.
+    #[test]
+    fn a_lost_connection_leaves_unfinished_steps_unknown_and_nothing_is_retried() {
+        let mut tab = Tab::new(MIXED);
+        tab.server.held = vec![DiscardVerb::Unstage];
+        tab.undo_all();
+        tab.until_running(DiscardVerb::Unstage);
+        tab.drop_connection();
+        tab.turns(3);
+        assert!(!tab.undo.model().is_busy());
+        let lines = tab.lines();
+        for expected in [
+            "Changes: 2 done",
+            "Staged Changes: 2 unknown",
+            "Untracked: 1 unknown",
+            LOST_UNKNOWN,
+        ] {
+            assert!(lines.contains(expected), "{expected}: {lines}");
+        }
+        assert!(tab.undo.rows().is_empty(), "nothing is offered meanwhile");
+        let written = tab.writes();
+        assert_eq!(written.len(), 2);
+
+        // The write outlived the connection: the controls stay disabled until
+        // it ends, and then the changes are read again.
+        tab.reconnect();
+        tab.settle();
+        assert_eq!(tab.writes(), written, "nothing was sent again");
+        assert!(tab.lines().contains(LOST_UNKNOWN), "the result stays");
+        assert!(!tab.undo.rows().is_empty());
+        assert!(tab.ws.writes_elsewhere());
+        let row = tab.row(Section::Staged, b"staged");
+        assert!(!tab.undo.model_mut().ask(&row));
+        let rows = tab.undo.rows().to_vec();
+        assert!(!tab.undo.model_mut().open_undo_all(&rows));
+        assert_eq!(
+            tab.ws
+                .start_branch_write(BranchWrite::Create { name: "x".into() }),
+            Err(ActionError::Busy)
+        );
+        tab.server.status = b" M staged\0".to_vec();
+        tab.server.finish();
+        tab.settle();
+        let _ = tab.ws.reconcile();
+        tab.settle();
+        assert!(!tab.ws.writes_elsewhere());
+        assert_eq!(
+            tab.undo.rows().len(),
+            1,
+            "the view shows what the server read"
+        );
+        let row = tab.row(Section::Changes, b"staged");
+        assert!(tab.undo.model_mut().ask(&row), "enabled again");
+        assert_eq!(tab.writes(), written);
+    }
+
+    /// Scenario `Remote transfer limits` (the second case): a transfer that was
+    /// cut off is reported as not done.
+    #[test]
+    fn a_connection_lost_before_the_start_is_reported_as_not_done() {
+        let mut tab = Tab::new(MIXED);
+        tab.undo_all();
+        tab.server.meddle = Box::new(|operation| {
+            matches!(operation, Operation::DiscardChunk { .. }).then_some(None)
+        });
+        tab.turns(3);
+        assert!(tab.undo.model().is_busy());
+        tab.drop_connection();
+        tab.turn();
+        let lines = tab.lines();
+        assert!(lines.contains(LOST_BEFORE_START), "{lines}");
+        assert!(lines.contains("Changes: not attempted"), "{lines}");
+        assert!(lines.contains("Untracked: not attempted"), "{lines}");
+        assert!(!lines.contains("unknown"), "{lines}");
+        tab.server.meddle = Box::new(|_| None);
+        tab.reconnect();
+        tab.settle();
+        assert!(tab.writes().is_empty(), "nothing was written or retried");
+        assert!(!tab.ws.writes_elsewhere());
+    }
+
+    /// Scenario: a lost connection while recording offers no write.
+    #[test]
+    fn a_connection_lost_while_recording_offers_no_write() {
+        let mut tab = Tab::new(MIXED);
+        tab.server.held = vec![DiscardVerb::Record];
+        tab.ask(Section::Untracked, b"new");
+        tab.until_running(DiscardVerb::Record);
+        tab.drop_connection();
+        tab.turn();
+        assert!(tab.undo.model().inline().is_none());
+        assert!(!tab.undo.model_mut().confirm());
+
+        let mut tab = Tab::new(MIXED);
+        tab.server.held = vec![DiscardVerb::Record];
+        tab.open_all();
+        tab.until_running(DiscardVerb::Record);
+        tab.drop_connection();
+        tab.turn();
+        assert!(!tab.undo.model().dialog_open());
+        assert!(!tab.undo.model_mut().confirm_undo_all());
+        tab.reconnect();
+        tab.settle();
+        assert!(tab.writes().is_empty());
+    }
+
+    /// A recording the server refuses is told, and offers no write.
+    #[test]
+    fn a_recording_the_server_refuses_is_told_and_offers_no_write() {
+        let mut tab = Tab::new(MIXED);
+        tab.server.answer = Box::new(|verb, items| match verb {
+            DiscardVerb::Record => DiscardAnswer::Refused(DiscardRefusal::Unavailable {
+                reason: "no git".into(),
+            }),
+            _ => done(verb, items),
+        });
+        tab.ask(Section::Untracked, b"new");
+        tab.settle();
+        assert!(tab.undo.model().inline().is_none());
+        assert!(tab.lines().contains("no git"), "{}", tab.lines());
+        tab.open_all();
+        tab.settle();
+        let dialog = tab.undo.model().dialog().unwrap();
+        assert_eq!(dialog.refusal.as_deref(), Some("no git"));
+        assert!(dialog.cancel_only);
+        assert!(!tab.undo.model_mut().confirm_undo_all());
+        assert!(tab.writes().is_empty());
+    }
+
+    /// A start nobody acknowledged may have started: unknown, never repeated,
+    /// and the gate is kept until the server says that nothing runs.
+    #[test]
+    fn a_start_that_is_not_acknowledged_is_unknown_and_never_repeated() {
+        let mut tab = Tab::new(MIXED);
+        tab.ask(Section::Untracked, b"new");
+        tab.settle();
+        assert!(tab.undo.model_mut().confirm());
+        tab.server.meddle = Box::new(|operation| {
+            matches!(operation, Operation::DiscardStart { .. }).then_some(None)
+        });
+        tab.turns(3);
+        tab.server.running = Some(RunningWrite {
+            write_id: 7,
+            kind: WriteKind::Delete,
+        });
+        let until = tab.now + RPC_BOUND + Duration::from_secs(1);
+        while tab.now < until {
+            tab.turn();
+            let _ = tab.ws.expire(tab.now);
+        }
+        assert!(
+            tab.lines().contains("Untracked: 1 unknown"),
+            "{}",
+            tab.lines()
+        );
+        assert!(tab.ws.writes_elsewhere());
+        tab.server.meddle = Box::new(|_| None);
+        tab.settle();
+        assert!(tab.ws.writes_elsewhere(), "the server says it runs");
+        tab.server.running = None;
+        tab.settle();
+        assert!(!tab.ws.writes_elsewhere());
+        let starts = tab
+            .sent
+            .iter()
+            .filter(|request| matches!(request.operation, Operation::DiscardStart { .. }))
+            .count();
+        // The submodule lookup, the recording and the one write.
+        assert_eq!(starts, 3);
+    }
+
+    impl Tab {
+        /// One confirmed deletion whose start the server leaves unanswered.
+        fn start_unanswered(&mut self) {
+            self.ask(Section::Untracked, b"new");
+            self.settle();
+            assert!(self.undo.model_mut().confirm());
+            self.server.meddle = Box::new(|operation| {
+                matches!(
+                    operation,
+                    Operation::DiscardStart { .. } | Operation::WriteQuery
+                )
+                .then_some(None)
+            });
+            self.turns(3);
+            assert!(self.undo.model().is_busy());
+        }
+
+        /// Read what is stale and let `time` pass, with its time limits.
+        fn pass(&mut self, time: Duration) {
+            let until = self.now + time;
+            while self.now < until {
+                self.turn();
+                let _ = self.ws.expire(self.now);
+                let _ = self.ws.reconcile();
+            }
+        }
+    }
+
+    /// A start that is on its way when the connection goes may have started.
+    #[test]
+    fn a_connection_lost_before_the_start_is_acknowledged_is_unknown() {
+        let mut tab = Tab::new(MIXED);
+        tab.start_unanswered();
+        tab.drop_connection();
+        tab.turn();
+        let lines = tab.lines();
+        assert!(lines.contains("Untracked: 1 unknown"), "{lines}");
+        assert!(lines.contains(LOST_UNKNOWN), "{lines}");
+        assert!(!lines.contains(LOST_BEFORE_START), "{lines}");
+        tab.server.meddle = Box::new(|_| None);
+        tab.reconnect();
+        assert!(tab.ws.writes_elsewhere(), "until the server said otherwise");
+        tab.settle();
+        assert!(!tab.ws.writes_elsewhere());
+        assert!(tab.writes().is_empty(), "nothing was sent again");
+
+        // Nor does another place drop it as one that was not started.
+        let mut tab = Tab::new(MIXED);
+        tab.start_unanswered();
+        tab.server.toplevel = path("/");
+        tab.ws.refresh_git().unwrap();
+        tab.turns(2);
+        assert!(tab.undo.model().is_busy());
+        tab.select("/project/sub");
+        assert!(tab.ws.writes_elsewhere());
+    }
+
+    /// Only the server's own refusal says that nothing was started: an answer
+    /// that it was too slow, or lost something, does not.
+    #[test]
+    fn a_start_answered_with_a_time_limit_or_a_loss_is_unknown() {
+        for code in [
+            ErrorCode::Timeout,
+            ErrorCode::SessionLost,
+            ErrorCode::Cancelled,
+        ] {
+            let mut tab = Tab::new(MIXED);
+            tab.ask(Section::Untracked, b"new");
+            tab.settle();
+            assert!(tab.undo.model_mut().confirm());
+            tab.server.meddle = Box::new(move |operation| match operation {
+                Operation::DiscardStart { .. } => Some(Some(Operation::Error { code })),
+                Operation::WriteQuery => Some(None),
+                _ => None,
+            });
+            tab.turns(5);
+            let lines = tab.lines();
+            assert!(lines.contains("Untracked: 1 unknown"), "{code:?}: {lines}");
+            assert!(tab.ws.writes_elsewhere(), "{code:?}");
+        }
+    }
+
+    /// A write that ended before it was first asked about changed something:
+    /// what is shown is read again then too.
+    #[test]
+    fn a_write_that_ends_before_it_is_asked_about_is_read_again() {
+        // After a start nobody acknowledged.
+        let mut tab = Tab::new(MIXED);
+        tab.start_unanswered();
+        tab.pass(RPC_BOUND + Duration::from_secs(1));
+        assert!(tab.lines().contains("unknown"), "{}", tab.lines());
+        assert!(tab.ws.writes_elsewhere());
+        assert_eq!(
+            tab.ws.projection().git_view.as_ref().unwrap().freshness,
+            Freshness::Current,
+            "read before the write ended"
+        );
+        let shown = tab.undo.rows().len();
+        tab.server.status = b"M  staged\0".to_vec();
+        tab.server.meddle = Box::new(|_| None);
+        tab.pass(RPC_BOUND * 2);
+        assert!(!tab.ws.writes_elsewhere());
+        assert_ne!(shown, 1);
+        assert_eq!(tab.undo.rows().len(), 1, "after a start");
+
+        // After a reconnect.
+        let mut tab = Tab::new(MIXED);
+        tab.start_unanswered();
+        tab.drop_connection();
+        tab.reconnect();
+        tab.settle();
+        let _ = tab.ws.reconcile();
+        tab.settle();
+        assert!(tab.ws.writes_elsewhere());
+        assert_eq!(tab.undo.rows().len(), shown, "read before it ended");
+        tab.server.status = b"M  staged\0".to_vec();
+        tab.server.meddle = Box::new(|_| None);
+        tab.pass(RPC_BOUND * 2);
+        assert!(!tab.ws.writes_elsewhere());
+        assert_eq!(tab.undo.rows().len(), 1, "after a reconnect");
+    }
+
+    /// `start_discard` checks for itself, whatever the git view offers.
+    #[test]
+    fn a_discard_for_a_root_that_is_being_left_is_not_started() {
+        let mut tab = Tab::new(MIXED);
+        let place = tab.ws.discard_place().unwrap();
+        tab.select("/project/sub");
+        assert_eq!(tab.ws.root(), &place.root, "still the root");
+        assert!(matches!(
+            tab.ws
+                .start_discard(DiscardVerb::Check, DiscardItems::default(), place),
+            Err(ActionError::Rejected(_))
+        ));
+    }
+
+    fn unstage(name: &[u8]) -> DiscardItems {
+        DiscardItems(vec![DiscardItem {
+            letter: Some('M'),
+            ..DiscardItem::path(git_path(name))
+        }])
+    }
+
+    #[test]
+    fn a_second_discard_beside_one_of_this_client_is_not_started() {
+        let mut tab = Tab::new(MIXED);
+        let place = tab.ws.discard_place().unwrap();
+        tab.server.held = vec![DiscardVerb::Unstage];
+        tab.ws
+            .start_discard(DiscardVerb::Unstage, unstage(b"staged"), place.clone())
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                tab.ws
+                    .start_discard(DiscardVerb::Unstage, unstage(b"both"), place.clone()),
+                Err(ActionError::Busy)
+            );
+            tab.until_running(DiscardVerb::Unstage);
+        }
+        assert!(
+            tab.ws
+                .start_discard(DiscardVerb::Check, DiscardItems::default(), place)
+                .is_ok(),
+            "what writes nothing is asked beside it"
+        );
+    }
+
+    #[test]
+    fn a_discard_beside_a_write_elsewhere_is_not_started() {
+        let mut tab = Tab::new(MIXED);
+        tab.drop_connection();
+        tab.server.running = Some(RunningWrite {
+            write_id: 3,
+            kind: WriteKind::Branch,
+        });
+        tab.reconnect();
+        tab.settle();
+        assert!(!tab.ws.branch_writing());
+        let place = tab.ws.discard_place().unwrap();
+        assert_eq!(
+            tab.ws
+                .start_discard(DiscardVerb::Unstage, unstage(b"staged"), place),
+            Err(ActionError::Busy)
+        );
+    }
+
+    /// A folder that was asked for and not taken leaves what the discard that
+    /// ran has to say, also once the tab is back at its own folder.
+    #[test]
+    fn a_refused_root_keeps_the_result_of_the_discard_that_ran() {
+        let mut tab = Tab::new(MIXED);
+        tab.server.held = vec![DiscardVerb::Restore];
+        tab.undo_all();
+        tab.until_running(DiscardVerb::Restore);
+        tab.ws.select_root(path("/project/sub")).unwrap();
+        tab.turn_refusing_roots();
+        assert!(!tab.undo.model().is_busy());
+        let lines = tab.lines();
+        assert!(lines.contains("Changes: 2 unknown"), "{lines}");
+        assert!(tab.ws.writes_elsewhere(), "the write still runs");
+        assert!(!tab.undo.model().dialog_open());
+
+        tab.select("/project");
+        tab.settle();
+        assert_eq!(tab.ws.root(), &path("/project"));
+        assert!(!tab.undo.rows().is_empty());
+        assert_eq!(tab.lines(), lines, "it is that folder's");
+        assert!(tab.undo.model().surface(&|_| false).notice.is_some());
+        tab.server.finish();
+        tab.settle();
+        assert!(!tab.ws.writes_elsewhere());
+        assert_eq!(tab.writes().len(), 1, "no later step was started");
+
+        // Another folder drops it.
+        tab.select("/project/sub");
+        tab.settle();
+        assert!(tab.undo.model().result().is_none());
+    }
+
+    /// The same folder selected anew closes what was asked before, also when it
+    /// was never seen without it.
+    #[test]
+    fn a_question_does_not_outlive_a_root_that_is_selected_anew() {
+        let mut tab = Tab::new(MIXED);
+        tab.ask(Section::Untracked, b"new");
+        tab.settle();
+        assert!(tab.undo.model().inline().unwrap().can_confirm);
+        tab.select("/project");
+        while let Some(request) = tab.ws.next_command() {
+            if let Operation::GitRead { command } = request.operation {
+                tab.serve_git(&request, command);
+            } else if let Some(answer) = tab.answer(&request) {
+                let _ = tab.ws.accept(reply(&request, answer));
+            }
+        }
+        assert!(tab.ws.discard_place().is_some(), "the view is back");
+        tab.turn();
+        assert!(tab.undo.model().inline().is_none());
+        assert!(!tab.undo.model_mut().confirm());
+    }
+
+    impl Tab {
+        /// A tick in which the server takes no new root.
+        fn turn_refusing_roots(&mut self) {
+            self.undo.sync(&mut self.ws, None, self.now);
+            while let Some(request) = self.ws.next_command() {
+                if matches!(request.operation, Operation::RootSelect { .. }) {
+                    let refusal = Operation::Error {
+                        code: ErrorCode::Unavailable,
+                    };
+                    self.ws.accept(reply(&request, refusal)).unwrap();
+                }
+            }
+            self.undo.sync(&mut self.ws, None, self.now);
+        }
+    }
+
+    /// What the server refused to start was not started.
+    #[test]
+    fn a_start_the_server_refuses_is_not_done() {
+        for (code, reason) in [
+            (ErrorCode::Stale, OTHER_PLACE),
+            (ErrorCode::InvalidRequest, "nothing of it was done"),
+            // A write is never sent again, whatever the reason.
+            (ErrorCode::Limit, "nothing of it was done"),
+        ] {
+            let mut tab = Tab::new(MIXED);
+            tab.ask(Section::Untracked, b"new");
+            tab.settle();
+            assert!(tab.undo.model_mut().confirm());
+            tab.server.meddle = Box::new(move |operation| {
+                matches!(operation, Operation::DiscardStart { .. })
+                    .then_some(Some(Operation::Error { code }))
+            });
+            tab.settle();
+            let lines = tab.lines();
+            assert!(lines.contains(reason), "{code:?}: {lines}");
+            assert!(lines.contains("not attempted"), "{code:?}: {lines}");
+            assert!(!tab.ws.writes_elsewhere());
+        }
+    }
+
+    /// A write is never cancelled, and a reconnect asks anew what writes.
+    #[test]
+    fn a_write_cannot_be_cancelled_and_every_connection_is_asked_what_writes() {
+        let mut tab = Tab::new(MIXED);
+        let place = tab.ws.discard_place().unwrap();
+        tab.server.held = vec![DiscardVerb::Unstage];
+        let items = DiscardItems(vec![DiscardItem {
+            letter: Some('M'),
+            ..DiscardItem::path(git_path(b"staged"))
+        }]);
+        let job = tab
+            .ws
+            .start_discard(DiscardVerb::Unstage, items, place)
+            .unwrap();
+        tab.ws.cancel_discard(job);
+        tab.until_running(DiscardVerb::Unstage);
+        tab.ws.cancel_discard(job);
+        tab.turns(3);
+        assert!(!tab
+            .server
+            .log
+            .iter()
+            .any(|operation| matches!(operation, Operation::DiscardCancel { .. })));
+
+        let mut tab = Tab::new(MIXED);
+        tab.drop_connection();
+        tab.server.running = Some(RunningWrite {
+            write_id: 3,
+            kind: WriteKind::Restore,
+        });
+        tab.reconnect();
+        tab.settle();
+        assert!(tab.ws.writes_elsewhere(), "not started by this client");
+        tab.server.running = None;
+        tab.settle();
+        assert!(!tab.ws.writes_elsewhere());
+    }
+
+    /// A part nobody acknowledged: the rest is not sent, the server drops what it
+    /// has, and nothing was done.
+    #[test]
+    fn a_part_that_is_not_acknowledged_ends_the_transfer_with_nothing_done() {
+        let mut tab = Tab::new(MIXED);
+        tab.ask(Section::Untracked, b"new");
+        tab.settle();
+        assert!(tab.undo.model_mut().confirm());
+        tab.server.meddle = Box::new(|operation| {
+            matches!(operation, Operation::DiscardChunk { .. }).then_some(None)
+        });
+        tab.turns(2);
+        let _ = tab.ws.expire(Instant::now() + RPC_BOUND * 2);
+        tab.server.meddle = Box::new(|_| None);
+        tab.settle();
+        assert!(tab
+            .server
+            .log
+            .iter()
+            .any(|operation| matches!(operation, Operation::DiscardAbort { .. })));
+        assert!(tab.server.transfer.is_none());
+        assert!(tab.lines().contains("not attempted"), "{}", tab.lines());
+        assert!(tab.writes().is_empty());
+        assert!(!tab.ws.writes_elsewhere());
+        tab.undo(Section::Untracked, b"new");
+        assert_eq!(tab.writes().len(), 1, "asked again, it is done");
+    }
+
+    /// The tab's own write is never taken for another one.
+    #[test]
+    fn the_query_is_not_asked_while_this_client_writes() {
+        let mut tab = Tab::new(MIXED);
+        tab.drop_connection();
+        // The query of this connection is lost: it is due while the write runs.
+        tab.server.meddle =
+            Box::new(|operation| matches!(operation, Operation::WriteQuery).then_some(None));
+        tab.reconnect();
+        tab.settle();
+        tab.server.held = vec![DiscardVerb::Restore];
+        tab.undo_all();
+        tab.until_running(DiscardVerb::Restore);
+        tab.server.meddle = Box::new(|_| None);
+        let until = tab.now + RPC_BOUND * 2;
+        while tab.now < until {
+            tab.turn();
+            let _ = tab.ws.expire(tab.now);
+        }
+        assert!(!tab.ws.writes_elsewhere());
+        tab.server.finish();
+        tab.settle();
+        assert!(
+            tab.undo.model().result().unwrap().is_complete(),
+            "{}",
+            tab.lines()
+        );
+        assert_eq!(tab.writes().len(), 3);
+    }
+
+    /// The server had no room: what writes nothing is asked for again.
+    #[test]
+    fn a_recording_without_room_is_asked_for_again() {
+        let mut tab = Tab::new(MIXED);
+        let mut refusals = 2;
+        tab.server.meddle = Box::new(move |operation| {
+            if matches!(operation, Operation::DiscardStart { .. }) && refusals > 0 {
+                refusals -= 1;
+                return Some(Some(Operation::Error {
+                    code: ErrorCode::Limit,
+                }));
+            }
+            None
+        });
+        // The real server has used the transfer up by then.
+        tab.ask(Section::Changes, b"changed");
+        for _ in 0..40 {
+            if tab.server.transfer.is_some()
+                && tab.sent.last().is_some_and(|request| {
+                    matches!(request.operation, Operation::DiscardStart { .. })
+                })
+            {
+                tab.server.transfer = None;
+            }
+            tab.turn();
+        }
+        assert!(tab.undo.model().inline().unwrap().can_confirm);
+    }
+
+    /// Scenario `Server write still running after a reconnect`, the query: only
+    /// after the resnapshot, and only where the helper knows it.
+    #[test]
+    fn what_writes_is_asked_after_the_resnapshot_and_only_of_a_helper_that_knows() {
+        let mut ws = model(1);
+        ws.set_features(all(true));
+        ws.begin_resnapshot().unwrap();
+        let mut now = Instant::now();
+        let mut queried_at = None;
+        let mut undo = RemoteDiscards::default();
+        let mut answered = 0;
+        for _ in 0..40 {
+            undo.sync(&mut ws, None, now);
+            now += Duration::from_millis(100);
+            let Some(request) = ws.next_command() else {
+                continue;
+            };
+            let answer = match &request.operation {
+                Operation::WriteQuery => {
+                    assert!(!ws.resnapshot_pending(), "asked before the resnapshot");
+                    queried_at.get_or_insert(answered);
+                    Operation::WriteRunning { running: None }
+                }
+                Operation::RootValidate { path } => Operation::RootResult {
+                    requested: path.clone(),
+                    path: path.clone(),
+                    generation: request.identity.generation,
+                },
+                Operation::List { path } => Operation::Listed {
+                    path: path.clone(),
+                    entries: vec![],
+                    truncated: false,
+                    done: true,
+                },
+                Operation::Watch { path } => Operation::Changed { path: path.clone() },
+                _ => Operation::Error {
+                    code: ErrorCode::Unavailable,
+                },
+            };
+            ws.accept(reply(&request, answer)).unwrap();
+            answered += 1;
+        }
+        assert!(queried_at.is_some_and(|at| at > 8), "{queried_at:?}");
+
+        let mut tab = Tab::attached(MIXED, false);
+        tab.reconnect_old();
+        tab.settle();
+        assert!(tab.sent.is_empty(), "{:?}", tab.server.log);
+    }
+
+    impl Tab {
+        fn reconnect_old(&mut self) {
+            self.drop_connection();
+            let epoch = self.ws.identity().epoch + 1;
+            self.ws.reattach(epoch).unwrap();
+            self.ws.set_features(all(false));
+        }
+    }
+
+    /// Scenario `Older companion without branch support`.
+    #[test]
+    fn an_older_helper_is_asked_nothing_and_undo_says_why_it_cannot_be_used() {
+        let mut tab = Tab::attached(MIXED, false);
+        assert!(!tab.undo.rows().is_empty(), "the git view still works");
+        assert!(!tab.undo.model().is_available());
+        assert!(tab.undo.model().undo_all_shown(), "Undo is shown");
+        let row = tab.row(Section::Changes, b"changed");
+        assert!(row.offers_undo());
+        assert!(!tab.undo.model_mut().ask(&row));
+        let rows = tab.undo.rows().to_vec();
+        assert!(!tab.undo.model_mut().open_undo_all(&rows));
+        tab.settle();
+        assert!(tab.sent.is_empty());
+        let place = DiscardPlace {
+            root: path("/project"),
+            toplevel: path("/project"),
+        };
+        assert_eq!(
+            tab.ws
+                .start_discard(DiscardVerb::Check, DiscardItems::default(), place),
+            Err(ActionError::NeedsUpdatedHelper)
+        );
+        // Until the helper said what it can do, nothing is shown.
+        let mut ws = model(1);
+        ws.refresh_git().unwrap();
+        accept_git(&mut ws, Ok(b" M a\0"));
+        let mut undo = RemoteDiscards::default();
+        undo.sync(&mut ws, None, Instant::now());
+        assert!(undo.rows().is_empty());
+        assert!(ws.next_command().is_none());
+    }
+
+    /// A copy is listed with its own letter, never as a rename or a conflict.
+    #[test]
+    fn a_copy_of_the_server_is_listed_with_the_copy_letter() {
+        let mut tab = Tab::new(b"C  copy\0from\0R  new\0old\0UU both\0R  in\0../out\0");
+        let view = tab.ws.projection().git_view.clone().unwrap();
+        let letter = |name: &str| {
+            view.groups
+                .iter()
+                .flat_map(|group| &group.rows)
+                .find(|row| row.path.as_bytes().ends_with(name.as_bytes()))
+                .map(|row| (row.letter, row.kind))
+                .unwrap()
+        };
+        use made_remote::git::ChangeKind::{Conflict, Renamed};
+        assert_eq!(letter("/copy"), (COPY_LETTER, Renamed));
+        assert_eq!(letter("/new"), ('R', Renamed));
+        assert_eq!(letter("/both"), ('C', Conflict));
+        tab.undo(Section::Staged, b"copy");
+        let (verb, items) = tab.server.requests.last().unwrap().clone();
+        assert_eq!(verb, DiscardVerb::Unstage);
+        assert_eq!(items.0[0].letter, Some(COPY_LETTER));
+        assert_eq!(items.0[0].original, Some(git_path(b"from")));
+        let outside = tab.row(Section::Staged, b"in");
+        assert!(!outside.offers_undo(), "its previous path is outside");
+    }
+
+    /// Scenario `Undo all on an SSH workspace states permanence`.
+    #[test]
+    fn the_dialog_states_what_is_deleted_on_the_server_and_cancel_changes_nothing() {
+        let mut tab = Tab::new(b" M a\0?? n\0?? o\0");
+        tab.open_all();
+        tab.settle();
+        let dialog = tab.undo.model().dialog().unwrap().clone();
+        assert!(dialog.can_confirm);
+        assert!(dialog
+            .lines
+            .contains(&"Untracked: 2 files deleted permanently on the server".to_owned()));
+        assert!(dialog
+            .warnings
+            .contains(&"Discarded changes cannot be recovered.".to_owned()));
+        tab.undo.model_mut().cancel_undo_all();
+        tab.settle();
+        assert!(tab.writes().is_empty());
+
+        tab.undo_all();
+        tab.settle();
+        assert_eq!(
+            tab.writes(),
+            [
+                (DiscardVerb::Restore, vec![b"a".to_vec()]),
+                (DiscardVerb::Delete, vec![b"n".to_vec(), b"o".to_vec()]),
+            ]
+        );
+        assert!(tab.undo.model().result().unwrap().is_complete());
+    }
+
+    /// Requests and answers of any size go in numbered parts, one request at a
+    /// time; nothing in between waits for more than one of them.
+    #[test]
+    fn a_large_undo_all_goes_in_parts_one_at_a_time() {
+        let mut status = Vec::new();
+        for at in 0..10_000 {
+            status.extend_from_slice(format!(" M dir/file-{at:05}.txt\0").as_bytes());
+            if at % 10 == 0 {
+                status.extend_from_slice(format!("?? new/file-{at:05}.txt\0").as_bytes());
+            }
+        }
+        let mut tab = Tab::new(&status);
+        for _ in 0..20 {
+            tab.settle();
+        }
+        assert_eq!(tab.undo.rows().len(), 11_000);
+        tab.open_all();
+        let mut most = 0;
+        for _ in 0..4000 {
+            tab.undo.sync(&mut tab.ws, None, tab.now);
+            let mut frames = Vec::new();
+            while let Some(request) = tab.ws.next_command() {
+                frames.push(request);
+            }
+            most = most.max(tab.ws.pending_count());
+            let data: usize = frames
+                .iter()
+                .filter_map(|request| match &request.operation {
+                    Operation::DiscardChunk { data, .. } => Some(data.as_bytes().len()),
+                    _ => None,
+                })
+                .sum();
+            assert!(data <= DISCARD_PART_BYTES, "more than one part at a time");
+            for request in frames {
+                let answer = tab.answer(&request).unwrap();
+                tab.ws.accept(reply(&request, answer)).unwrap();
+            }
+            tab.now += Duration::from_millis(100);
+            if tab
+                .undo
+                .model()
+                .dialog()
+                .is_some_and(|dialog| dialog.can_confirm)
+            {
+                break;
+            }
+        }
+        assert!(most <= 4, "requests in flight at once: {most}");
+        assert!(tab.undo.model_mut().confirm_undo_all());
+        for _ in 0..4000 {
+            tab.turn();
+            if !tab.undo.model().is_busy() {
+                break;
+            }
+        }
+        assert!(tab.undo.model().result().unwrap().is_complete());
+        let written = tab.writes();
+        assert_eq!(written[0].1.len(), 10_000);
+        assert_eq!(written[1].1.len(), 1_000);
+        for request in &tab.sent {
+            if let Operation::DiscardChunk { data, .. } = &request.operation {
+                assert!(data.as_bytes().len() <= DISCARD_PART_BYTES);
+            }
+        }
+    }
+
+    /// A part that is late, repeated, of another job or out of order is not
+    /// taken, and its write is unknown, never done.
+    #[test]
+    fn foreign_late_and_disordered_parts_are_dropped() {
+        let parts_of = |meddle: fn(u64, u32, Vec<u8>) -> Operation| {
+            let mut tab = Tab::new(MIXED);
+            tab.ask(Section::Untracked, b"new");
+            tab.settle();
+            assert!(tab.undo.model_mut().confirm());
+            let mut bent = false;
+            for _ in 0..60 {
+                tab.undo.sync(&mut tab.ws, None, tab.now);
+                while let Some(request) = tab.ws.next_command() {
+                    if let Operation::GitRead { command } = request.operation {
+                        tab.serve_git(&request, command);
+                        continue;
+                    }
+                    let answer = match tab.answer(&request).unwrap() {
+                        Operation::DiscardPart { job_id, part, data } => {
+                            bent = true;
+                            meddle(job_id, part, data.as_bytes().to_vec())
+                        }
+                        other => other,
+                    };
+                    let _ = tab.ws.accept(reply(&request, answer));
+                }
+                tab.now += Duration::from_millis(200);
+            }
+            assert!(bent);
+            let reads = tab
+                .server
+                .log
+                .iter()
+                .rev()
+                .take_while(|operation| !matches!(operation, Operation::DiscardStart { .. }))
+                .filter(|operation| matches!(operation, Operation::DiscardRead { .. }))
+                .count();
+            assert_eq!(reads, 1, "a part that cannot be used ends the reading");
+            tab.lines()
+        };
+        let unknown = [
+            parts_of(|job_id, part, data| Operation::DiscardPart {
+                job_id: job_id + 1,
+                part,
+                data: Chunk::new(data).unwrap(),
+            }),
+            parts_of(|job_id, part, data| Operation::DiscardPart {
+                job_id,
+                part: part + 1,
+                data: Chunk::new(data).unwrap(),
+            }),
+            parts_of(|job_id, part, mut data| {
+                data.pop();
+                Operation::DiscardPart {
+                    job_id,
+                    part,
+                    data: Chunk::new(data).unwrap(),
+                }
+            }),
+            parts_of(|job_id, part, data| Operation::DiscardPart {
+                job_id,
+                part,
+                data: Chunk::new(vec![b' '; data.len()]).unwrap(),
+            }),
+            parts_of(|_, _, _| Operation::Ack),
+        ];
+        for lines in unknown {
+            assert!(lines.contains("Untracked: 1 unknown"), "{lines}");
+        }
+    }
+
+    /// An answer that names other paths than were asked is none.
+    #[test]
+    fn an_answer_of_another_request_is_not_applied() {
+        let mut tab = Tab::new(b"?? a\0?? b\0");
+        tab.server.answer = Box::new(|verb, items| {
+            if verb == DiscardVerb::Delete {
+                let mut other = items.clone();
+                other.0[0].path = git_path(b"b");
+                return done(verb, &other);
+            }
+            done(verb, items)
+        });
+        tab.undo(Section::Untracked, b"a");
+        assert!(tab.lines().contains("unknown"), "{}", tab.lines());
+        assert!(!tab.undo.model().result().unwrap().is_complete());
+    }
+
+    /// Nothing that answers an earlier root, connection or tab is applied.
+    #[test]
+    fn a_reply_of_another_root_epoch_or_tab_is_never_applied() {
+        let mut tab = Tab::new(b"?? a\0");
+        let mut other = Tab::new(b"?? a\0");
+        tab.server.held = vec![DiscardVerb::Delete];
+        tab.ask(Section::Untracked, b"a");
+        tab.settle();
+        assert!(tab.undo.model_mut().confirm());
+        tab.until_running(DiscardVerb::Delete);
+        // Hold the next status and answer it late.
+        let mut status = None;
+        for _ in 0..40 {
+            tab.undo.sync(&mut tab.ws, None, tab.now);
+            while let Some(request) = tab.ws.next_command() {
+                if matches!(request.operation, Operation::DiscardStatus { .. }) {
+                    status = Some(request);
+                }
+            }
+            tab.now += Duration::from_millis(200);
+            if status.is_some() {
+                break;
+            }
+        }
+        let status = status.expect("a status");
+        let Operation::DiscardStatus { job_id } = status.operation else {
+            unreachable!()
+        };
+        let finished = Operation::DiscardState {
+            job_id,
+            state: DiscardJobState::Finished { parts: 1, total: 2 },
+        };
+        assert!(
+            other.ws.accept(reply(&status, finished.clone())).is_err(),
+            "another tab"
+        );
+        tab.drop_connection();
+        tab.reconnect();
+        assert!(
+            tab.ws.accept(reply(&status, finished.clone())).is_err(),
+            "another connection"
+        );
+        let mut disguised = reply(&status, finished);
+        disguised.identity.epoch = tab.ws.identity().epoch;
+        let _ = tab.ws.accept(disguised);
+        tab.turns(3);
+        assert!(tab.lines().contains("unknown"), "{}", tab.lines());
+        assert!(!tab.undo.model().is_busy());
+        other.settle();
+        assert!(other.writes().is_empty());
+    }
+
+    /// Scenario `Write gate after a root change` over SSH.
+    #[test]
+    fn a_write_that_outlives_a_root_change_keeps_the_gate_and_is_not_applied() {
+        let mut tab = Tab::new(MIXED);
+        tab.server.held = vec![DiscardVerb::Restore];
+        tab.undo_all();
+        tab.until_running(DiscardVerb::Restore);
+        tab.select("/project/sub");
+        tab.server.status = b" M sub/x\0?? sub/y\0".to_vec();
+        tab.settle();
+        assert_eq!(tab.ws.root(), &path("/project/sub"));
+        assert!(
+            !tab.undo.model().is_busy(),
+            "the old run is not this root's"
+        );
+        assert!(tab.undo.model().result().is_none());
+        assert!(tab.ws.writes_elsewhere(), "the write still runs");
+        let row = tab
+            .undo
+            .rows()
+            .iter()
+            .find(|row| row.section == Section::Untracked)
+            .unwrap()
+            .clone();
+        assert!(!tab.undo.model_mut().ask(&row));
+        assert_eq!(
+            tab.ws
+                .start_branch_write(BranchWrite::Create { name: "x".into() }),
+            Err(ActionError::Busy)
+        );
+        assert_eq!(tab.writes().len(), 1, "no later step was started");
+        tab.server.finish();
+        tab.settle();
+        assert!(!tab.ws.writes_elsewhere());
+        assert!(tab.undo.model().result().is_none());
+        assert!(tab.undo.model_mut().ask(&row));
+        tab.settle();
+        assert_eq!(tab.writes().len(), 1, "the old run is over for good");
+    }
+
+    /// Scenario `Held confirmed step of another repository` over SSH: the step
+    /// waits behind another request, and the tab shows another root, or another
+    /// repository, by the time it could be sent.
+    #[test]
+    fn a_held_confirmed_step_is_dropped_when_the_tab_shows_another_place() {
+        for other_root in [true, false] {
+            let mut tab = Tab::new(b"M  a\0 M b\0");
+            tab.ask(Section::Staged, b"a");
+            tab.settle();
+            // A lookup is being sent: the write waits for it.
+            tab.server.status = b"M  a\0 M b\0 M c\0".to_vec();
+            tab.ws.refresh_git().unwrap();
+            tab.server.meddle = Box::new(|operation| {
+                matches!(operation, Operation::DiscardChunk { .. }).then_some(None)
+            });
+            tab.turns(2);
+            assert!(tab.undo.model_mut().confirm());
+            tab.turn();
+            assert!(tab.undo.model().is_busy());
+            if other_root {
+                tab.select("/project/sub");
+            } else {
+                tab.server.toplevel = path("/");
+                tab.ws.refresh_git().unwrap();
+            }
+            tab.server.meddle = Box::new(|_| None);
+            tab.settle();
+            let _ = tab.ws.expire(tab.now + RPC_BOUND * 2);
+            tab.settle();
+            assert!(tab.writes().is_empty(), "written in another place");
+            assert!(!tab.undo.model().is_busy());
+            if !other_root {
+                assert!(tab.lines().contains(OTHER_PLACE), "{}", tab.lines());
+            }
+        }
+
+        // A later step of an Undo all, taken after the repository changed.
+        let mut tab = Tab::new(b"M  a\0 M b\0");
+        tab.server.held = vec![DiscardVerb::Restore];
+        tab.undo_all();
+        tab.until_running(DiscardVerb::Restore);
+        tab.server.toplevel = path("/");
+        tab.server.status = b"M  project/a\0".to_vec();
+        tab.ws.refresh_git().unwrap();
+        tab.turns(3);
+        tab.server.finish();
+        tab.settle();
+        let lines = tab.lines();
+        assert!(lines.contains(OTHER_PLACE), "{lines}");
+        assert!(lines.contains("Staged Changes: not attempted"), "{lines}");
+        assert_eq!(tab.writes().len(), 1);
+    }
+
+    /// A branch write and a discard exclude each other, as locally.
+    #[test]
+    fn a_branch_write_and_a_discard_exclude_each_other() {
+        let mut tab = Tab::new(MIXED);
+        tab.ws
+            .start_branch_write(BranchWrite::Create { name: "x".into() })
+            .unwrap();
+        tab.turns(2);
+        let row = tab.row(Section::Staged, b"staged");
+        assert!(!tab.undo.model_mut().ask(&row));
+        let place = tab.ws.discard_place().unwrap();
+        let items = DiscardItems(vec![DiscardItem {
+            letter: Some('M'),
+            ..DiscardItem::path(git_path(b"staged"))
+        }]);
+        assert_eq!(
+            tab.ws.start_discard(DiscardVerb::Unstage, items, place),
+            Err(ActionError::Busy)
+        );
+
+        let mut tab = Tab::new(MIXED);
+        tab.server.held = vec![DiscardVerb::Unstage];
+        tab.ask(Section::Staged, b"staged");
+        tab.settle();
+        assert!(tab.undo.model_mut().confirm());
+        // Already while its request is on its way.
+        tab.turn();
+        assert_eq!(
+            tab.ws
+                .start_branch_write(BranchWrite::Create { name: "x".into() }),
+            Err(ActionError::Busy)
+        );
+        tab.until_running(DiscardVerb::Unstage);
+        assert_eq!(
+            tab.ws
+                .start_branch_write(BranchWrite::Create { name: "x".into() }),
+            Err(ActionError::Busy)
+        );
+        tab.server.finish();
+        tab.settle();
+        assert!(tab
+            .ws
+            .start_branch_write(BranchWrite::Create { name: "x".into() })
+            .is_ok());
+
+        // A branch write whose connection is lost may still run after it.
+        let mut tab = Tab::new(MIXED);
+        tab.ws
+            .start_branch_write(BranchWrite::Create { name: "x".into() })
+            .unwrap();
+        tab.turn();
+        tab.drop_connection();
+        tab.ws.clear_branch_write();
+        tab.server.running = Some(RunningWrite {
+            write_id: 9,
+            kind: WriteKind::Branch,
+        });
+        tab.reconnect();
+        assert!(tab.ws.writes_elsewhere(), "until the server said otherwise");
+        tab.settle();
+        let row = tab.row(Section::Staged, b"staged");
+        assert!(!tab.undo.model_mut().ask(&row));
+        tab.server.running = None;
+        tab.settle();
+        assert!(tab.undo.model_mut().ask(&row));
+    }
+
+    /// Another write of the server was first: nothing was started, and the gate
+    /// is kept until it ends.
+    #[test]
+    fn a_write_the_server_has_no_slot_for_is_not_started_and_keeps_the_gate() {
+        let mut tab = Tab::new(MIXED);
+        tab.ask(Section::Staged, b"staged");
+        tab.settle();
+        tab.server.running = Some(RunningWrite {
+            write_id: 9,
+            kind: WriteKind::Branch,
+        });
+        assert!(tab.undo.model_mut().confirm());
+        tab.settle();
+        let lines = tab.lines();
+        assert!(lines.contains(BUSY_MESSAGE), "{lines}");
+        assert!(lines.contains("not attempted"), "{lines}");
+        assert!(tab.writes().is_empty());
+        assert!(tab.ws.writes_elsewhere());
+        tab.server.running = None;
+        tab.settle();
+        assert!(!tab.ws.writes_elsewhere());
+    }
+
+    /// The restore refusal and the submodules are shown as locally.
+    #[test]
+    fn the_refusal_and_the_submodules_of_the_server_are_shown_as_locally() {
+        let mut tab = Tab::new(b" M sub\0 M a\0M  sub\0");
+        tab.server.answer = Box::new(|verb, items| match verb {
+            DiscardVerb::Check => DiscardAnswer::Refused(DiscardRefusal::FileFilters),
+            DiscardVerb::Submodules => DiscardAnswer::Submodules {
+                paths: vec![git_path(b"sub")],
+            },
+            _ => done(verb, items),
+        });
+        // As for a tab that opens now.
+        tab.drop_connection();
+        tab.reconnect();
+        tab.server.held = vec![DiscardVerb::Submodules];
+        tab.until_running(DiscardVerb::Submodules);
+        assert!(
+            !tab.row(Section::Changes, b"a").offers_undo(),
+            "any may be a submodule until the server said which are"
+        );
+        let rows = tab.undo.rows().to_vec();
+        assert!(
+            !tab.undo.model_mut().open_undo_all(&rows),
+            "an Undo all now would leave them out"
+        );
+        assert!(tab.row(Section::Staged, b"sub").offers_undo());
+        tab.server.finish();
+        tab.settle();
+        assert!(tab.row(Section::Changes, b"a").offers_undo());
+        assert!(!tab.row(Section::Changes, b"sub").offers_undo());
+        assert!(tab.row(Section::Staged, b"sub").offers_undo());
+        let asked = |tab: &Tab| {
+            tab.server
+                .requests
+                .iter()
+                .filter(|(verb, _)| *verb == DiscardVerb::Submodules)
+                .map(|(_, items)| items.0.len())
+                .collect::<Vec<_>>()
+        };
+        let before = asked(&tab).len();
+        // The same changes again: only what may have changed is asked about.
+        tab.server.status = b" M sub\0 M a\0 M b\0M  sub\0".to_vec();
+        tab.ws.refresh_git().unwrap();
+        tab.settle();
+        assert_eq!(asked(&tab)[before..], [2], "the submodule and the new row");
+        assert!(tab.row(Section::Changes, b"b").offers_undo());
+
+        tab.open_all();
+        tab.settle();
+        let dialog = tab.undo.model().dialog().unwrap();
+        assert_eq!(
+            dialog.refusal.as_deref(),
+            Some(DISCARD_FILE_FILTERS_MESSAGE)
+        );
+        assert!(dialog.cancel_only && !dialog.can_confirm);
+        assert!(!tab.undo.model_mut().confirm_undo_all());
+        tab.undo.model_mut().cancel_undo_all();
+
+        // A lookup that fails says nothing: nothing is offered.
+        let mut tab = Tab::attached(b" M a\0", false);
+        tab.server.answer = Box::new(|verb, items| match verb {
+            DiscardVerb::Submodules => DiscardAnswer::Refused(DiscardRefusal::Refused {
+                message: "no".into(),
+            }),
+            _ => done(verb, items),
+        });
+        tab.ws.set_features(all(true));
+        tab.ws.refresh_git().unwrap();
+        tab.settle();
+        assert!(!tab.row(Section::Changes, b"a").offers_undo());
+        // Until it can say.
+        tab.server.answer = Box::new(done);
+        tab.settle();
+        assert!(tab.row(Section::Changes, b"a").offers_undo());
+    }
+
+    /// Scenario `Skipped restore keeps its staged change` on an SSH host.
+    #[test]
+    fn a_path_whose_restore_was_skipped_keeps_its_staged_change() {
+        let mut tab = Tab::new(b"MM a\0MM b\0RM new\0old\0");
+        tab.server.answer = Box::new(|verb, items| {
+            if verb != DiscardVerb::Restore {
+                return done(verb, items);
+            }
+            DiscardAnswer::Written {
+                results: items
+                    .0
+                    .iter()
+                    .map(|item| PathAnswer {
+                        path: item.path.clone(),
+                        result: if item.path.as_bytes() == b"b" {
+                            OutcomeWire::Done
+                        } else {
+                            OutcomeWire::Skipped(SkipWire::MissingContent)
+                        },
+                    })
+                    .collect(),
+                message: None,
+            }
+        });
+        tab.undo_all();
+        tab.settle();
+        assert_eq!(tab.writes()[1], (DiscardVerb::Unstage, vec![b"b".to_vec()]));
+        let lines = tab.lines();
+        assert!(lines.contains("Changes: 1 done, 2 skipped"), "{lines}");
+        assert!(
+            lines.contains("Staged Changes: 1 done, 2 skipped"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("Its unstage was skipped because its restore was skipped."),
+            "{lines}"
+        );
+    }
+
+    /// What a write answers is told per row and per section, as locally.
+    #[test]
+    fn the_outcomes_of_the_server_are_told_as_locally() {
+        let refuse = |refusal: DiscardRefusal, verb: DiscardVerb| {
+            let mut tab = Tab::new(MIXED);
+            tab.server.answer = Box::new(move |of, items| {
+                if of == verb {
+                    DiscardAnswer::Refused(refusal.clone())
+                } else {
+                    done(of, items)
+                }
+            });
+            tab.undo_all();
+            tab.settle();
+            assert!(!tab.undo.model().is_busy());
+            (tab.lines(), tab.writes().len())
+        };
+        let (lines, writes) = refuse(DiscardRefusal::FileFilters, DiscardVerb::Restore);
+        assert!(lines.contains(DISCARD_FILE_FILTERS_MESSAGE), "{lines}");
+        assert!(lines.contains("Changes: 2 not done"), "{lines}");
+        assert!(lines.contains("Untracked: not attempted"), "{lines}");
+        assert_eq!(writes, 1);
+        let (lines, _) = refuse(
+            DiscardRefusal::Invalid {
+                reason: "another repository".into(),
+            },
+            DiscardVerb::Delete,
+        );
+        assert!(lines.contains("Untracked: 1 not done"), "{lines}");
+        assert!(lines.contains("another repository"), "{lines}");
+        let (lines, _) = refuse(
+            DiscardRefusal::Unknown {
+                reason: "it failed".into(),
+            },
+            DiscardVerb::Delete,
+        );
+        assert!(lines.contains("Untracked: 1 unknown"), "{lines}");
+
+        let mut tab = Tab::new(b"?? a\0?? b\0?? c\0?? d\0");
+        tab.server.answer = Box::new(|verb, items| {
+            if verb != DiscardVerb::Delete {
+                return done(verb, items);
+            }
+            let outcomes = [
+                DeletedWire::Deleted,
+                DeletedWire::Skipped(SkipWire::ChangedSinceAsked),
+                DeletedWire::Failed(FileFailure::PermissionDenied),
+                DeletedWire::NotAttempted,
+            ];
+            DiscardAnswer::Deleted {
+                results: items
+                    .0
+                    .iter()
+                    .zip(outcomes)
+                    .map(|(item, result)| PathAnswer {
+                        path: item.path.clone(),
+                        result,
+                    })
+                    .collect(),
+            }
+        });
+        tab.undo_all();
+        tab.settle();
+        let lines = tab.lines();
+        assert!(
+            lines.contains("Untracked: 1 done, 1 skipped, 1 not done, 1 not attempted"),
+            "{lines}"
+        );
+        assert!(lines.contains("Not deleted:"), "{lines}");
+    }
+
+    /// A git message of a hostile server is bounded and free of controls.
+    #[test]
+    fn the_message_of_the_server_is_shown_sanitized() {
+        let mut tab = Tab::new(MIXED);
+        tab.server.answer = Box::new(|verb, items| match done(verb, items) {
+            DiscardAnswer::Written { results, .. } => DiscardAnswer::Written {
+                results,
+                message: Some(format!("war\u{1b}[2Jning\u{202e} {}", "x".repeat(3000))),
+            },
+            other => other,
+        });
+        tab.undo(Section::Changes, b"changed");
+        let shown = tab.undo.model().surface(&|_| true);
+        let text = &shown.rows[0].1;
+        assert!(text.contains("ning"), "{text}");
+        assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'));
+        assert!(text.chars().count() < 700, "{}", text.len());
+    }
+
+    /// Rows of a server are told apart by their exact bytes through the whole
+    /// client, whatever this machine makes of a backslash or of other bytes.
+    #[test]
+    fn names_are_carried_byte_for_byte_from_the_status_to_the_write_and_back() {
+        let mut tab = Tab::new(b" M a/b\0 M a\\b\0?? n\xfe\0?? n\xff\0?? N\xff\0");
+        assert_eq!(tab.undo.rows().len(), 5);
+        for (section, name) in [
+            (Section::Changes, &b"a\\b"[..]),
+            (Section::Changes, b"a/b"),
+            (Section::Untracked, b"n\xff"),
+            (Section::Untracked, b"n\xfe"),
+            (Section::Untracked, b"N\xff"),
+        ] {
+            tab.ask(section, name);
+            tab.settle();
+            let (verb, items) = tab.server.requests.last().unwrap().clone();
+            assert_eq!(verb, DiscardVerb::Record);
+            assert_eq!(items.0.len(), 1);
+            assert_eq!(items.0[0].path, git_path(name));
+            assert!(tab.undo.model_mut().confirm());
+            tab.settle();
+            let (_, items) = tab.server.requests.last().unwrap().clone();
+            assert_eq!(items.0[0].path, git_path(name));
+            assert_eq!(items.0[0].record, Some(record_of(&git_path(name))));
+        }
+        tab.undo_all();
+        tab.settle();
+        let written = tab.writes();
+        assert_eq!(
+            written[written.len() - 2].1,
+            [b"a/b".to_vec(), b"a\\b".to_vec()]
+        );
+        assert_eq!(
+            written[written.len() - 1].1,
+            [b"N\xff".to_vec(), b"n\xfe".to_vec(), b"n\xff".to_vec()]
+        );
+        // The file open with unsaved edits is the one with those bytes.
+        for (open, marked) in [(&b"/project/a\\b"[..], true), (b"/project/a/b", false)] {
+            tab.unsaved = Some(RemotePath::new(open).unwrap());
+            tab.turn();
+            tab.ask(Section::Changes, b"a\\b");
+            assert_eq!(tab.undo.model().inline().unwrap().unsaved, marked);
+            tab.undo.model_mut().cancel();
+        }
+    }
+
+    /// A tab that shows a folder of the repository names paths by the top
+    /// level, and one at the root of the filesystem too.
+    #[test]
+    fn paths_are_relative_to_the_top_level_the_server_reports() {
+        let mut tab = Tab::new(b" M inside\0");
+        tab.server.toplevel = path("/");
+        tab.server.status = b" M project/inside\0 M other\0".to_vec();
+        tab.ws.refresh_git().unwrap();
+        tab.settle();
+        assert_eq!(tab.undo.rows().len(), 1, "only what lies in the root");
+        tab.undo(Section::Changes, b"inside");
+        assert_eq!(
+            tab.writes(),
+            [(DiscardVerb::Restore, vec![b"project/inside".to_vec()])]
+        );
+        let begin = tab
+            .server
+            .log
+            .iter()
+            .rev()
+            .find_map(|operation| match operation {
+                Operation::DiscardBegin { root, toplevel, .. } => Some((root, toplevel)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(begin, (&path("/project"), &path("/")));
+    }
+
+    /// A request beyond a bound is refused before anything is sent.
+    #[test]
+    fn a_request_beyond_a_bound_is_not_sent() {
+        let mut tab = Tab::new(MIXED);
+        tab.settle();
+        let sent = tab.sent.len();
+        let place = tab.ws.discard_place().unwrap();
+        let many = DiscardItems(
+            (0..=made_remote::protocol::MAX_DISCARD_PATHS)
+                .map(|at| DiscardItem::path(git_path(format!("f{at}").as_bytes())))
+                .collect(),
+        );
+        assert!(matches!(
+            tab.ws.start_discard(DiscardVerb::Record, many, place),
+            Err(ActionError::Rejected(_))
+        ));
+        tab.settle();
+        assert_eq!(tab.sent.len(), sent);
+        // Nor is one for another root than the tab's.
+        let elsewhere = DiscardPlace {
+            root: path("/project/sub"),
+            toplevel: path("/project"),
+        };
+        assert!(tab
+            .ws
+            .start_discard(DiscardVerb::Check, DiscardItems::default(), elsewhere)
+            .is_err());
+    }
+
+    /// Closing the tab starts no later step.
+    #[test]
+    fn a_closing_tab_starts_no_later_step() {
+        let mut tab = Tab::new(MIXED);
+        tab.server.held = vec![DiscardVerb::Restore];
+        tab.undo_all();
+        tab.until_running(DiscardVerb::Restore);
+        tab.ws.begin_close().unwrap();
+        tab.server.finish();
+        tab.undo.sync(&mut tab.ws, None, tab.now);
+        let mut closes = 0;
+        while let Some(request) = tab.ws.next_command() {
+            assert!(
+                matches!(
+                    request.operation,
+                    Operation::Close | Operation::Cancel { .. }
+                ),
+                "{:?}",
+                request.operation
+            );
+            closes += usize::from(matches!(request.operation, Operation::Close));
+        }
+        assert_eq!(closes, 1);
+        assert_eq!(tab.writes().len(), 1);
+    }
+
+    /// Undo is painted for the row it belongs to, or not at all: a view that
+    /// changed since Undo last saw it never gives a row the Undo of another.
+    #[test]
+    fn a_row_that_changed_places_never_gets_the_undo_of_another() {
+        use eframe::egui;
+        use made_app::explorer_view::{
+            remote_explorer_ui_with, RemoteExplorerCache, RemoteExplorerExtras,
+            RemoteExplorerOptions,
+        };
+        use made_app::git_discard_view::DiscardIds;
+        let mut tab = Tab::new(b" M a\0 M b\0");
+        tab.ws.set_mode(ExplorerMode::Git);
+        let scope = egui::Id::unique("git");
+        let ids = DiscardIds::new(scope);
+        let refs = [b"a", b"b"].map(|name| tab.row(Section::Changes, name).row_ref());
+        let ctx = egui::Context::default();
+        made_app::theme::install(&ctx);
+        let layout = made_app::theme::Layout::for_window(900.0, 600.0);
+        let mut cache = RemoteExplorerCache::default();
+        let mut time = 1.0;
+        let mut paint = |tab: &mut Tab, events: Vec<egui::Event>| {
+            time += 0.1;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                remote_explorer_ui_with(
+                    ui,
+                    &path("/project"),
+                    tab.ws.projection(),
+                    &layout,
+                    RemoteExplorerOptions {
+                        scope,
+                        native_backdrop: false,
+                        allow_root_retry: true,
+                    },
+                    &mut cache,
+                    RemoteExplorerExtras {
+                        discards: Some(&mut tab.undo),
+                        ..Default::default()
+                    },
+                );
+            });
+            output.textures_delta.clear();
+        };
+        let first_row = || {
+            ctx.read_response(scope.with((Section::Changes.title(), 0_usize)))
+                .unwrap()
+                .rect
+                .center()
+        };
+        paint(&mut tab, vec![]);
+        let at = first_row();
+        paint(&mut tab, vec![egui::Event::PointerMoved(at)]);
+        paint(&mut tab, vec![]);
+        assert!(ctx.read_response(ids.undo(&refs[0])).is_some(), "control");
+
+        // The view lists only `b` now, in the place of `a`.
+        tab.server.status = b" M b\0".to_vec();
+        tab.ws.refresh_git().unwrap();
+        while let Some(request) = tab.ws.next_command() {
+            if let Operation::GitRead { command } = request.operation {
+                tab.serve_git(&request, command);
+            }
+        }
+        paint(&mut tab, vec![]);
+        paint(&mut tab, vec![egui::Event::PointerMoved(at)]);
+        paint(&mut tab, vec![]);
+        for row in &refs {
+            assert!(
+                ctx.read_response(ids.undo(row)).is_none(),
+                "Undo of a row that is not there, or not known"
+            );
+        }
+        tab.settle();
+        paint(&mut tab, vec![]);
+        paint(&mut tab, vec![]);
+        assert!(
+            ctx.read_response(ids.undo(&refs[1])).is_some(),
+            "of its own"
+        );
+        assert!(ctx.read_response(ids.undo(&refs[0])).is_none());
+    }
+
+    /// Nothing of this machine can be touched by the client of a remote Undo:
+    /// it has no files, no processes, no paths and no trash to ask.
+    #[test]
+    fn the_client_of_a_remote_undo_has_no_host_access() {
+        let source = include_str!("../src/remote_discard.rs");
+        for forbidden in ["std::fs", "std::process", "std::path", "GitRunner", "trash"] {
+            assert!(!source.contains(forbidden), "{forbidden}");
+        }
+        let support = include_str!("../src/discard_support.rs");
+        let remote = support
+            .split_once("// --- an SSH tab ---")
+            .expect("the part of an SSH tab")
+            .1;
+        for forbidden in [
+            "std::fs",
+            "GitRunner",
+            "SupportOps",
+            "Remover",
+            "TrashProbe",
+            "PathBuf",
+            "Path::new",
+            "thread::",
+        ] {
+            assert!(!remote.contains(forbidden), "{forbidden}");
+        }
+        // And a question about a server's row asks nothing local.
+        let mut tab = Tab::new(MIXED);
+        tab.ask(Section::Untracked, b"new");
+        assert!(tab.undo.model_mut().take_effect().is_none());
+        tab.undo.model_mut().cancel();
+        tab.open_all();
+        assert!(tab.undo.model_mut().take_effect().is_none());
+        tab.settle();
+        assert!(tab.undo.model_mut().confirm_undo_all());
+        assert!(tab.undo.model_mut().next_step().is_none());
+        assert!(tab.undo.model_mut().take_effect().is_none());
+    }
+}
+
+// ── Undo over SSH against the real server side ───────────────────────────────
+
+/// The client of a remote Undo driven against a real supervisor, its real git
+/// and a real working tree, over a loopback socket in place of SSH.
+#[cfg(unix)]
+mod discard_on_a_server {
+    use super::*;
+    use made_app::discard_support::RemoteDiscards;
+    use made_app::git_discard_view::Section;
+    use made_app::remote_discard::{LOST_UNKNOWN, OTHER_PLACE};
+    use made_remote::git::{GitLimits, GitRunner};
+    use made_remote::git_branch::BranchWrite;
+    use made_remote::protocol::LaunchTarget;
+    use made_remote::supervisor::{
+        capability_bytes, read_envelope, write_envelope, ChildLaunch, Endpoint, Supervisor,
+    };
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io::Write;
+    use std::net::{Shutdown, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::mpsc::{self, Receiver};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// Request ids of the workspace start above those of the attachment.
+    const OFFSET: u64 = 1000;
+
+    fn run(directory: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args([
+                "-c",
+                "user.name=Made Test",
+                "-c",
+                "user.email=made@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn status(directory: &Path) -> Vec<String> {
+        let mut lines: Vec<String> = run(
+            directory,
+            &["status", "--porcelain", "-z", "--untracked-files=all"],
+        )
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect();
+        lines.sort();
+        lines
+    }
+
+    fn write(directory: &Path, file: &str, content: &str) {
+        let path = directory.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn read(directory: &Path, file: &str) -> String {
+        fs::read_to_string(directory.join(file)).unwrap()
+    }
+
+    fn wire(path: &Path) -> RemotePath {
+        RemotePath::new(path.as_os_str().as_encoded_bytes()).unwrap()
+    }
+
+    /// A repository with `files` committed, whose hooks leave a marker behind.
+    fn repository(directory: &Path, files: &[&str]) -> PathBuf {
+        fs::create_dir_all(directory).unwrap();
+        run(directory, &["init", "-q", "-b", "main"]);
+        for file in files {
+            write(directory, file, &format!("{file}\n"));
+        }
+        run(directory, &["add", "-A"]);
+        run(directory, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let marker = directory.parent().unwrap().join("hook-ran");
+        for hook in ["post-checkout", "post-index-change", "pre-commit"] {
+            let file = directory.join(".git/hooks").join(hook);
+            fs::write(&file, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        marker
+    }
+
+    struct Tab {
+        ws: RemoteWorkspace,
+        undo: RemoteDiscards,
+        stream: TcpStream,
+        frames: Receiver<WireEnvelope>,
+        endpoint: Endpoint,
+        identity: Identity,
+        root: PathBuf,
+        /// The server said that something writes.
+        told_running: bool,
+        /// Anything the client asked to be written, in order.
+        verbs: Vec<made_remote::protocol::DiscardVerb>,
+        supervisor: Option<thread::JoinHandle<Result<(), ErrorCode>>>,
+        _temp: tempfile::TempDir,
+    }
+
+    fn connect(
+        endpoint: &Endpoint,
+        identity: &Identity,
+        first: Operation,
+    ) -> (TcpStream, Receiver<WireEnvelope>) {
+        let mut stream = TcpStream::connect(endpoint.addr).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream
+            .write_all(&capability_bytes(identity).unwrap())
+            .unwrap();
+        stream.write_all(&identity.authority.0).unwrap();
+        stream.write_all(&identity.epoch.to_be_bytes()).unwrap();
+        write_envelope(&mut stream, &WireEnvelope::new(identity.clone(), 1, first)).unwrap();
+        let mut reader = stream.try_clone().unwrap();
+        let (sender, frames) = mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(frame) = read_envelope(&mut reader) {
+                if sender.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        (stream, frames)
+    }
+
+    impl Tab {
+        fn open(
+            prepare: impl FnOnce(&Path),
+            tune: impl FnOnce(&Path, Supervisor) -> Supervisor,
+        ) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(temp.path()).unwrap();
+            let root = base.join("work");
+            fs::create_dir_all(&root).unwrap();
+            prepare(&root);
+            let runtime = base.join("remote/runtime/sha256-0123456789abcdef");
+            made_platform::ensure_private_directory(&runtime).unwrap();
+            let identity = Identity {
+                authority: AuthorityId([1; 16]),
+                tab: TabCapability::random().unwrap(),
+                epoch: 1,
+                generation: 1,
+            };
+            let open = Operation::Open {
+                directory: wire(&root),
+                target: LaunchTarget::Shell,
+                rows: 24,
+                cols: 80,
+            };
+            let supervisor = Supervisor::create(
+                &WireEnvelope::new(identity.clone(), 1, open.clone()),
+                runtime.clone(),
+                &base,
+                &std::env::current_exe().unwrap(),
+                ChildLaunch {
+                    program: "/bin/sh".into(),
+                    args: vec![],
+                    cwd: root.clone(),
+                    env: [
+                        ("HOME", base.as_os_str()),
+                        ("PATH", "/usr/bin:/bin".as_ref()),
+                    ]
+                    .map(|(name, value)| (OsString::from(name), value.to_owned()))
+                    .to_vec(),
+                },
+                None,
+            )
+            .unwrap();
+            let supervisor = tune(&base, supervisor);
+            let supervisor = thread::spawn(move || supervisor.run());
+            let limit = Instant::now() + Duration::from_secs(15);
+            let endpoint: Endpoint = loop {
+                assert!(Instant::now() < limit, "no endpoint");
+                if let Ok(bytes) = fs::read(runtime.join("endpoint.json")) {
+                    break serde_json::from_slice(&bytes).unwrap();
+                }
+                thread::sleep(Duration::from_millis(20));
+            };
+            let (stream, frames) = connect(&endpoint, &identity, open);
+            let ws = RemoteWorkspace::new(identity.clone(), wire(&root)).unwrap();
+            let mut tab = Self {
+                ws,
+                undo: RemoteDiscards::default(),
+                stream,
+                frames,
+                endpoint,
+                identity,
+                root,
+                told_running: false,
+                verbs: Vec::new(),
+                supervisor: Some(supervisor),
+                _temp: temp,
+            };
+            tab.attached();
+            tab
+        }
+
+        fn plain(prepare: impl FnOnce(&Path)) -> Self {
+            Self::open(prepare, |_, supervisor| supervisor)
+        }
+
+        fn attached(&mut self) {
+            let limit = Instant::now() + Duration::from_secs(15);
+            loop {
+                let frame = self
+                    .frames
+                    .recv_timeout(limit.saturating_duration_since(Instant::now()))
+                    .expect("attached");
+                if matches!(frame.operation, Operation::Attached) {
+                    break;
+                }
+            }
+            self.ws.set_features(RemoteFeatures {
+                editing: true,
+                media: true,
+                file_ops: true,
+                git_diff: true,
+                git_branches: true,
+                git_discard: true,
+            });
+            if !self.ws.resnapshot_pending() {
+                self.ws.begin_resnapshot().unwrap();
+            }
+            self.until("the resnapshot", |tab| {
+                !tab.ws.resnapshot_pending() && tab.ws.projection().git_view.is_some()
+            });
+        }
+
+        /// One tick: what the tab sends goes out, what came is applied.
+        fn turn(&mut self) {
+            let now = Instant::now();
+            while let Ok(frame) = self.frames.try_recv() {
+                if frame.request_id <= OFFSET {
+                    continue;
+                }
+                let mut frame = frame;
+                frame.request_id -= OFFSET;
+                let told = matches!(
+                    frame.operation,
+                    Operation::WriteRunning { running: Some(_) }
+                );
+                self.told_running |= self.ws.accept(frame).is_ok() && told;
+            }
+            self.undo.sync(&mut self.ws, None, now);
+            while let Some(request) = self.ws.next_command() {
+                if let Operation::DiscardBegin { verb, .. } = &request.operation {
+                    if verb.write().is_some() {
+                        self.verbs.push(*verb);
+                    }
+                }
+                let mut request = request;
+                request.request_id += OFFSET;
+                write_envelope(&mut self.stream, &request).unwrap();
+            }
+            let _ = self.ws.expire(now);
+            self.ws.poll_branch_write(now);
+            let _ = self.ws.reconcile();
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        fn until(&mut self, what: &str, mut condition: impl FnMut(&mut Self) -> bool) {
+            let limit = Instant::now() + Duration::from_secs(30);
+            while !condition(self) {
+                assert!(
+                    Instant::now() < limit,
+                    "timed out: {what}: {:?}",
+                    self.undo.model().result().map(|result| result.lines())
+                );
+                self.turn();
+            }
+        }
+
+        /// Until the git view shows these rows, read from the server again.
+        fn shows(&mut self, expected: &[(Section, &[u8])]) {
+            self.until("the rows", |tab| {
+                let _ = tab.ws.refresh_git_if_idle();
+                let rows = tab.undo.rows();
+                rows.len() == expected.len()
+                    && expected.iter().all(|(section, name)| {
+                        let at = [tab.root.as_os_str().as_encoded_bytes(), b"/", name].concat();
+                        let at = RemotePath::new(at).unwrap();
+                        rows.iter()
+                            .any(|row| row.is_server_row(section.title(), &at))
+                    })
+            });
+        }
+
+        fn undo(&mut self, section: Section, name: &[u8]) {
+            self.ask(section, name);
+            assert!(self.undo.model_mut().confirm());
+            self.finished();
+        }
+
+        fn ask(&mut self, section: Section, name: &[u8]) {
+            let at = [self.root.as_os_str().as_encoded_bytes(), b"/", name].concat();
+            let at = RemotePath::new(at).unwrap();
+            self.until("the row", |tab| {
+                tab.undo
+                    .rows()
+                    .iter()
+                    .any(|row| row.is_server_row(section.title(), &at) && row.offers_undo())
+            });
+            let row = self
+                .undo
+                .rows()
+                .iter()
+                .find(|row| row.is_server_row(section.title(), &at))
+                .unwrap()
+                .clone();
+            self.until("the recording", |tab| match tab.undo.model().inline() {
+                Some(inline) => inline.can_confirm,
+                None => {
+                    let _ = tab.undo.model_mut().ask(&row);
+                    false
+                }
+            });
+        }
+
+        fn open_all(&mut self) {
+            self.until("Undo all", |tab| {
+                let rows = tab.undo.rows().to_vec();
+                tab.undo.model_mut().open_undo_all(&rows)
+            });
+            self.until("the dialog", |tab| {
+                tab.undo
+                    .model()
+                    .dialog()
+                    .is_some_and(|dialog| !dialog.pending)
+            });
+        }
+
+        fn undo_all(&mut self) {
+            self.open_all();
+            assert!(
+                self.undo.model_mut().confirm_undo_all(),
+                "{:?}",
+                self.undo.model().dialog()
+            );
+        }
+
+        fn finished(&mut self) {
+            self.until("the end of the discard", |tab| !tab.undo.model().is_busy());
+        }
+
+        fn lines(&self) -> String {
+            self.undo
+                .model()
+                .result()
+                .map(|result| result.lines().join("\n"))
+                .unwrap_or_default()
+        }
+
+        fn drop_connection(&mut self) {
+            let _ = self.stream.shutdown(Shutdown::Both);
+            self.ws.disconnect();
+            self.undo.sync(&mut self.ws, None, Instant::now());
+        }
+
+        fn reconnect(&mut self) {
+            let epoch = self.ws.identity().epoch + 1;
+            let identity = Identity {
+                epoch,
+                generation: self.ws.identity().generation,
+                ..self.identity.clone()
+            };
+            let (stream, frames) = connect(
+                &self.endpoint,
+                &identity,
+                Operation::Attach { rows: 24, cols: 80 },
+            );
+            self.stream = stream;
+            self.frames = frames;
+            self.ws.reattach(epoch).unwrap();
+            self.attached();
+        }
+
+        fn close(mut self) {
+            self.ws.begin_close().unwrap();
+            self.until("the close", |tab| {
+                tab.ws.close_state() != CloseState::Waiting
+            });
+            let supervisor = self.supervisor.take().unwrap();
+            assert_eq!(supervisor.join().unwrap(), Ok(()));
+        }
+    }
+
+    /// A git whose writes that match `pattern` leave `started` behind and wait
+    /// for `release`.
+    fn slow(base: &Path, pattern: &str) -> GitRunner {
+        let script = base.join("slow-git.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in {pattern}) touch '{}'; n=0; while [ ! -e '{}' ] && [ $n -lt 400 ]; do sleep 0.1; n=$((n+1)); done ;; esac\nexec git \"$@\"\n",
+                base.join("started").display(),
+                base.join("release").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        GitRunner::with_limits(script, GitLimits::BOUNDED)
+    }
+
+    /// Scenario `Remote discard`.
+    #[test]
+    fn every_section_is_undone_on_the_server_and_no_hook_runs() {
+        if isolated_home::isolated(
+            "discard_on_a_server::every_section_is_undone_on_the_server_and_no_hook_runs",
+        ) {
+            return;
+        }
+        let mut marker = PathBuf::new();
+        let mut tab = Tab::plain(|root| {
+            marker = repository(root, &["changed", "both", "old", "gone", "keep"]);
+            write(root, "changed", "edited\n");
+            write(root, "both", "staged\n");
+            run(root, &["add", "both"]);
+            write(root, "both", "edited\n");
+            run(root, &["mv", "old", "new"]);
+            fs::remove_file(root.join("gone")).unwrap();
+            write(root, "dir/untracked", "x\n");
+        });
+        let root = tab.root.clone();
+        tab.undo(Section::Changes, b"changed");
+        assert_eq!(read(&root, "changed"), "changed\n");
+        tab.undo(Section::Changes, b"gone");
+        assert_eq!(read(&root, "gone"), "gone\n");
+        tab.undo(Section::Changes, b"both");
+        assert_eq!(read(&root, "both"), "staged\n");
+        assert_eq!(run(&root, &["show", ":both"]), "staged\n");
+        tab.undo(Section::Staged, b"both");
+        assert_eq!(read(&root, "both"), "staged\n");
+        assert_eq!(run(&root, &["show", ":both"]), "both\n");
+        tab.undo(Section::Staged, b"new");
+        assert_eq!(read(&root, "new"), "old\n");
+        assert_eq!(run(&root, &["show", ":old"]), "old\n");
+        tab.undo(Section::Untracked, b"dir/untracked");
+        assert!(!root.join("dir/untracked").exists());
+        assert!(root.join("dir").is_dir(), "folders left empty are kept");
+        assert!(tab.undo.model().result().unwrap().is_complete());
+        assert!(!marker.exists(), "a hook ran");
+        tab.shows(&[
+            (Section::Changes, b"both"),
+            (Section::Changes, b"old"),
+            (Section::Untracked, b"new"),
+        ]);
+        tab.undo_all();
+        tab.finished();
+        assert!(
+            tab.undo.model().result().unwrap().is_complete(),
+            "{}",
+            tab.lines()
+        );
+        assert!(status(&root).is_empty(), "{:?}", status(&root));
+        assert!(!marker.exists(), "a hook ran");
+        tab.close();
+    }
+
+    /// `a\b` and `a/b` are two files of the server: each question, each write
+    /// and each result is the one of its own bytes.
+    #[test]
+    fn a_backslash_in_a_name_reaches_exactly_its_own_file() {
+        if isolated_home::isolated(
+            "discard_on_a_server::a_backslash_in_a_name_reaches_exactly_its_own_file",
+        ) {
+            return;
+        }
+        let mut tab = Tab::plain(|root| {
+            repository(root, &["a/b", "a\\b"]);
+            write(root, "a/b", "edited\n");
+            write(root, "a\\b", "edited\n");
+            write(root, "n/x", "x\n");
+            write(root, "n\\x", "x\n");
+        });
+        let root = tab.root.clone();
+        tab.undo(Section::Changes, b"a\\b");
+        assert_eq!(read(&root, "a\\b"), "a\\b\n");
+        assert_eq!(read(&root, "a/b"), "edited\n");
+        tab.undo(Section::Untracked, b"n/x");
+        assert!(!root.join("n/x").exists());
+        assert!(root.join("n\\x").exists());
+        tab.undo(Section::Untracked, b"n\\x");
+        assert!(!root.join("n\\x").exists());
+        assert_eq!(read(&root, "a/b"), "edited\n");
+        tab.close();
+    }
+
+    /// What changed while the question was open is kept, and so is everything
+    /// while the question is cancelled.
+    #[test]
+    fn a_file_rewritten_while_the_question_is_open_is_kept() {
+        if isolated_home::isolated(
+            "discard_on_a_server::a_file_rewritten_while_the_question_is_open_is_kept",
+        ) {
+            return;
+        }
+        let mut tab = Tab::plain(|root| {
+            repository(root, &["a"]);
+            write(root, "a", "edited\n");
+            write(root, "n", "x\n");
+        });
+        let root = tab.root.clone();
+        tab.ask(Section::Changes, b"a");
+        tab.undo.model_mut().cancel();
+        tab.ask(Section::Changes, b"a");
+        write(&root, "a", "newer\n");
+        assert!(tab.undo.model_mut().confirm());
+        tab.finished();
+        assert_eq!(read(&root, "a"), "newer\n");
+        assert!(
+            tab.lines().contains("changed since you asked"),
+            "{}",
+            tab.lines()
+        );
+        tab.open_all();
+        write(&root, "n", "newer\n");
+        assert!(tab.undo.model_mut().confirm_undo_all());
+        tab.finished();
+        assert_eq!(read(&root, "n"), "newer\n");
+        assert_eq!(read(&root, "a"), "a\n", "recorded anew, as it is now");
+        assert!(
+            tab.lines().contains("Untracked: 1 skipped"),
+            "{}",
+            tab.lines()
+        );
+        tab.close();
+    }
+
+    /// The repository's own filters refuse a restore, not an unstage.
+    #[test]
+    fn a_filter_of_the_repository_refuses_the_restore_and_writes_nothing() {
+        if isolated_home::isolated(
+            "discard_on_a_server::a_filter_of_the_repository_refuses_the_restore_and_writes_nothing",
+        ) {
+            return;
+        }
+        let mut tab = Tab::plain(|root| {
+            repository(root, &["a"]);
+            run(root, &["config", "filter.own.smudge", "cat"]);
+            write(root, "a", "edited\n");
+        });
+        let root = tab.root.clone();
+        tab.undo(Section::Changes, b"a");
+        let lines = tab.lines();
+        assert!(
+            lines.contains(made_app::worktree::DISCARD_FILE_FILTERS_MESSAGE),
+            "{lines}"
+        );
+        assert_eq!(read(&root, "a"), "edited\n");
+        tab.open_all();
+        assert!(tab.undo.model().dialog().unwrap().cancel_only);
+        tab.close();
+    }
+
+    /// Scenario `Connection lost during a discard` and `Server write still
+    /// running after a reconnect`.
+    #[test]
+    fn a_write_that_outlives_the_connection_is_unknown_keeps_the_gate_and_shows_its_effect() {
+        if isolated_home::isolated("discard_on_a_server::a_write_that_outlives_the_connection_is_unknown_keeps_the_gate_and_shows_its_effect") {
+            return;
+        }
+        let mut tab = Tab::open(
+            |root| {
+                repository(root, &["a", "s"]);
+                write(root, "a", "edited\n");
+                write(root, "s", "staged\n");
+                run(root, &["add", "s"]);
+                write(root, "n", "x\n");
+            },
+            |base, supervisor| supervisor.with_git_runner(slow(base, "*' restore --worktree '*")),
+        );
+        let root = tab.root.clone();
+        let started = root.parent().unwrap().join("started");
+        tab.undo_all();
+        tab.until("git's start", |_| started.exists());
+        tab.drop_connection();
+        assert!(!tab.undo.model().is_busy());
+        let lines = tab.lines();
+        assert!(lines.contains(LOST_UNKNOWN), "{lines}");
+        for section in ["Changes", "Staged Changes", "Untracked"] {
+            assert!(lines.contains(&format!("{section}: 1 unknown")), "{lines}");
+        }
+        tab.reconnect();
+        tab.until("the query", |tab| tab.ws.writes_elsewhere());
+        let rows = tab.undo.rows().to_vec();
+        assert!(!rows.is_empty());
+        assert!(!tab.undo.model_mut().open_undo_all(&rows));
+        tab.until("the server's word", |tab| tab.told_running);
+        assert!(tab.ws.writes_elsewhere());
+        assert_eq!(
+            tab.ws
+                .start_branch_write(BranchWrite::Create { name: "x".into() }),
+            Err(ActionError::Busy)
+        );
+        fs::write(root.parent().unwrap().join("release"), "").unwrap();
+        tab.until("the end of the write", |tab| !tab.ws.writes_elsewhere());
+        assert_eq!(read(&root, "a"), "a\n", "it finished");
+        assert_eq!(read(&root, "n"), "x\n", "no later step was started");
+        assert_eq!(status(&root), ["?? n", "M  s"]);
+        tab.shows(&[(Section::Staged, b"s"), (Section::Untracked, b"n")]);
+        assert_eq!(tab.verbs.len(), 1, "nothing was sent again");
+        tab.undo(Section::Untracked, b"n");
+        assert!(!root.join("n").exists(), "the controls work again");
+        tab.close();
+    }
+
+    /// Scenario `Write gate after a root change`, on the server.
+    #[test]
+    fn a_write_of_the_old_root_keeps_the_gate_of_the_new_one() {
+        if isolated_home::isolated(
+            "discard_on_a_server::a_write_of_the_old_root_keeps_the_gate_of_the_new_one",
+        ) {
+            return;
+        }
+        let mut tab = Tab::open(
+            |root| {
+                repository(root, &["a", "sub/b"]);
+                write(root, "a", "edited\n");
+                write(root, "sub/b", "edited\n");
+                write(root, "sub/n", "x\n");
+            },
+            |base, supervisor| supervisor.with_git_runner(slow(base, "*' restore --worktree '*")),
+        );
+        let root = tab.root.clone();
+        let started = root.parent().unwrap().join("started");
+        tab.undo_all();
+        tab.until("git's start", |_| started.exists());
+        tab.ws.select_root(wire(&root.join("sub"))).unwrap();
+        tab.until("the new root", |tab| {
+            tab.ws.root() == &wire(&tab.root.join("sub")) && !tab.undo.rows().is_empty()
+        });
+        assert!(tab.ws.writes_elsewhere());
+        let rows = tab.undo.rows().to_vec();
+        assert!(!tab.undo.model_mut().open_undo_all(&rows));
+        fs::write(root.parent().unwrap().join("release"), "").unwrap();
+        tab.until("the end of the write", |tab| !tab.ws.writes_elsewhere());
+        assert!(tab.undo.model().result().is_none(), "{}", tab.lines());
+        assert_eq!(read(&root, "sub/n"), "x\n", "no later step was started");
+        assert_eq!(read(&root, "sub/b"), "sub/b\n");
+        assert_eq!(tab.verbs.len(), 1);
+        tab.close();
+    }
+
+    /// Scenario `Held confirmed step of another repository`: the working tree of
+    /// the root became another between two steps; the server refuses, and so
+    /// does the client once it shows it.
+    #[test]
+    fn a_step_of_another_repository_is_never_written() {
+        if isolated_home::isolated(
+            "discard_on_a_server::a_step_of_another_repository_is_never_written",
+        ) {
+            return;
+        }
+        let mut tab = Tab::plain(|root| {
+            repository(root, &["sub/a"]);
+            write(root, "sub/a", "edited\n");
+        });
+        let root = tab.root.clone();
+        tab.ws.select_root(wire(&root.join("sub"))).unwrap();
+        tab.until("the root", |tab| {
+            tab.ws.root() == &wire(&tab.root.join("sub")) && !tab.undo.rows().is_empty()
+        });
+        tab.root = root.join("sub");
+        tab.ask(Section::Changes, b"a");
+        // The folder becomes a repository of its own.
+        run(&root.join("sub"), &["init", "-q", "-b", "main"]);
+        assert!(tab.undo.model_mut().confirm());
+        tab.finished();
+        assert_eq!(read(&root, "sub/a"), "edited\n");
+        let lines = tab.lines();
+        assert!(
+            lines.contains(OTHER_PLACE) || lines.contains("no longer the repository"),
+            "{lines}"
+        );
+        tab.close();
     }
 }

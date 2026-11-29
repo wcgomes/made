@@ -2,6 +2,13 @@
 //! The PTY spawn case is Unix-only; Windows remotes are unsupported and that
 //! test is not treated as a pass there.
 #[cfg(unix)]
+#[path = "../../made-app/tests/isolated_home/mod.rs"]
+mod isolated_home;
+
+#[cfg(unix)]
+use isolated_home::isolated;
+
+#[cfg(unix)]
 use made_platform::PtySize;
 #[cfg(unix)]
 use made_remote::supervisor::NativeSession;
@@ -216,6 +223,9 @@ fn process_session(pid: u32) -> Option<String> {
 #[test]
 #[cfg(unix)]
 fn attached_reader_survives_idle_reads_and_close_confirms_over_a_real_socket() {
+    if isolated("attached_reader_survives_idle_reads_and_close_confirms_over_a_real_socket") {
+        return;
+    }
     use made_remote::supervisor::{
         capability_bytes, read_envelope, write_envelope, ChildLaunch, Endpoint, Supervisor,
     };
@@ -397,7 +407,7 @@ mod live {
 
         /// Like [`Self::start_with_env`], with `prepare` run on the workspace
         /// before the supervisor starts and `git` replacing the runner the
-        /// supervisor uses for every read and branch write.
+        /// supervisor uses for every read and write.
         pub fn start_custom(
             args: &[&str],
             claude_spool: bool,
@@ -405,6 +415,29 @@ mod live {
             extra: &[(&str, &str)],
             prepare: impl FnOnce(&Path),
             git: Option<made_remote::git::GitRunner>,
+        ) -> (Self, TcpStream) {
+            Self::start_tuned(
+                args,
+                claude_spool,
+                plant,
+                extra,
+                prepare,
+                |supervisor| match git {
+                    Some(git) => supervisor.with_git_runner(git),
+                    None => supervisor,
+                },
+            )
+        }
+
+        /// Like [`Self::start_custom`], with `tune` applied to the supervisor
+        /// before it runs.
+        pub fn start_tuned(
+            args: &[&str],
+            claude_spool: bool,
+            plant: impl FnOnce(&Path),
+            extra: &[(&str, &str)],
+            prepare: impl FnOnce(&Path),
+            tune: impl FnOnce(Supervisor) -> Supervisor,
         ) -> (Self, TcpStream) {
             let temp = tempfile::tempdir().unwrap();
             let workspace = std::fs::canonicalize(temp.path()).unwrap().join("work");
@@ -459,10 +492,7 @@ mod live {
                 None,
             )
             .expect("supervisor create");
-            let supervisor = match git {
-                Some(git) => supervisor.with_git_runner(git),
-                None => supervisor,
-            };
+            let supervisor = tune(supervisor);
             let runner = thread::spawn(move || supervisor.run());
             let limit = deadline();
             let endpoint: Endpoint = loop {
@@ -547,8 +577,30 @@ mod live {
             self.close_reporting(stream);
         }
 
+        /// Whether the supervisor has not ended.
+        pub fn is_running(&self) -> bool {
+            self.runner
+                .as_ref()
+                .is_some_and(|runner| !runner.is_finished())
+        }
+
+        /// Wait for the supervisor to end by itself.
+        pub fn ended(&mut self) {
+            let _ = self.result();
+        }
+
+        /// What the supervisor ended with.
+        pub fn result(&mut self) -> Option<Result<(), ErrorCode>> {
+            self.runner.take().and_then(|runner| runner.join().ok())
+        }
+
         /// Close the tab and return what the supervisor answered.
-        pub fn close_reporting(mut self, mut stream: TcpStream) -> Operation {
+        pub fn close_reporting(mut self, stream: TcpStream) -> Operation {
+            self.close_held(stream)
+        }
+
+        /// Like [`Self::close_reporting`], and the workspace stays.
+        pub fn close_held(&mut self, mut stream: TcpStream) -> Operation {
             write_envelope(
                 &mut stream,
                 &WireEnvelope::new(self.identity.clone(), 9_999, Operation::Close),
@@ -558,9 +610,7 @@ mod live {
                 matches!(operation, Operation::Closed { .. }).then(|| operation.clone())
             });
             drop(stream);
-            if let Some(runner) = self.runner.take() {
-                let _ = runner.join();
-            }
+            self.ended();
             closed
         }
     }
@@ -673,6 +723,9 @@ mod live {
 #[test]
 #[cfg(unix)]
 fn shell_cwd_follows_cd_into_a_path_with_spaces_and_non_ascii() {
+    if isolated("shell_cwd_follows_cd_into_a_path_with_spaces_and_non_ascii") {
+        return;
+    }
     let (session, mut stream) = live::Session::start(&["--noprofile", "--norc"]);
     let target = session.workspace.join("dir com espaço").join("ação 日本");
     std::fs::create_dir_all(&target).unwrap();
@@ -695,6 +748,9 @@ fn shell_cwd_follows_cd_into_a_path_with_spaces_and_non_ascii() {
 #[test]
 #[cfg(unix)]
 fn non_ascii_input_reaches_a_remote_shell_that_started_without_a_locale() {
+    if isolated("non_ascii_input_reaches_a_remote_shell_that_started_without_a_locale") {
+        return;
+    }
     let installed = made_remote::supervisor::installed_locales();
     if !installed.iter().any(|name| {
         let name = name.to_ascii_lowercase();
@@ -720,6 +776,9 @@ fn non_ascii_input_reaches_a_remote_shell_that_started_without_a_locale() {
 #[test]
 #[cfg(unix)]
 fn reattach_makes_a_full_screen_child_repaint() {
+    if isolated("reattach_makes_a_full_screen_child_repaint") {
+        return;
+    }
     let script = "printf '\\033[?1049h\\033[31mred\\033[0m'; \
                   trap 'echo \"WINCH $(stty size)\"' WINCH; echo ready; \
                   while :; do sleep 0.02; done";
@@ -825,6 +884,9 @@ fn utf8_locale_selection_trusts_only_what_the_server_lists() {
 #[test]
 #[cfg(unix)]
 fn reattach_restores_the_shell_cwd_the_client_forgot() {
+    if isolated("reattach_restores_the_shell_cwd_the_client_forgot") {
+        return;
+    }
     let (mut session, mut stream) = live::Session::start(&["--noprofile", "--norc"]);
     let target = session.workspace.join("depois do cd");
     std::fs::create_dir_all(&target).unwrap();
@@ -934,6 +996,9 @@ fn the_helper_start_sweep_removes_only_spools_whose_supervisor_is_gone() {
 #[test]
 #[cfg(unix)]
 fn a_bound_spool_lives_with_the_managed_session_and_goes_with_its_teardown() {
+    if isolated("a_bound_spool_lives_with_the_managed_session_and_goes_with_its_teardown") {
+        return;
+    }
     let (session, mut stream) =
         live::Session::start_with(&["--noprofile", "--norc"], true, |runtime_root| {
             let stale = runtime_root.join("stale/claude/0-supervisor");
@@ -976,6 +1041,10 @@ fn a_bound_spool_lives_with_the_managed_session_and_goes_with_its_teardown() {
 #[test]
 #[cfg(unix)]
 fn claude_state_follows_the_completing_resnapshot_and_reattach_gets_a_fresh_snapshot() {
+    if isolated("claude_state_follows_the_completing_resnapshot_and_reattach_gets_a_fresh_snapshot")
+    {
+        return;
+    }
     let (mut session, mut stream) =
         live::Session::start_with(&["--noprofile", "--norc"], true, |_| {});
     let mut wire = Vec::new();
@@ -1049,6 +1118,9 @@ fn claude_state_follows_the_completing_resnapshot_and_reattach_gets_a_fresh_snap
 #[test]
 #[cfg(unix)]
 fn browser_reaches_the_attached_client_and_is_dropped_while_detached() {
+    if isolated("browser_reaches_the_attached_client_and_is_dropped_while_detached") {
+        return;
+    }
     use made_platform::open_url::{BROWSER_ENV, ORIGINAL_BROWSER_ENV, URL_SOCKET_ENV};
     let (mut session, mut stream) = live::Session::start_with_env(
         &["--noprofile", "--norc"],
@@ -1303,6 +1375,9 @@ mod editing {
 
     #[test]
     fn the_new_operations_are_tab_and_generation_scoped_and_capabilities_advertise_them() {
+        if crate::isolated_home::isolated("editing::the_new_operations_are_tab_and_generation_scoped_and_capabilities_advertise_them") {
+            return;
+        }
         let (session, mut stream) = live::Session::start_custom(
             &["--noprofile", "--norc"],
             false,
@@ -1317,6 +1392,8 @@ mod editing {
         };
         assert!(capabilities.editing && capabilities.media && capabilities.file_ops);
         assert!(capabilities.git_diff && capabilities.git_branches);
+        assert!(capabilities.git_discard);
+        assert_eq!(capabilities.helper_version, env!("CARGO_PKG_VERSION"));
         // Served for the current generation.
         let ok = session.ask(
             &mut stream,
@@ -1396,6 +1473,9 @@ mod editing {
     #[test]
     fn saves_and_file_operations_come_only_from_client_requests_and_are_never_replayed_after_reattach(
     ) {
+        if crate::isolated_home::isolated("editing::saves_and_file_operations_come_only_from_client_requests_and_are_never_replayed_after_reattach") {
+            return;
+        }
         let (mut session, mut stream) = live::Session::start_custom(
             &["--noprofile", "--norc"],
             false,
@@ -1564,6 +1644,9 @@ mod editing {
 
     #[test]
     fn large_media_reads_stream_in_order_under_backpressure_and_over_cap_files_send_no_bytes() {
+        if crate::isolated_home::isolated("editing::large_media_reads_stream_in_order_under_backpressure_and_over_cap_files_send_no_bytes") {
+            return;
+        }
         let (session, mut stream) = live::Session::start_custom(
             &["--noprofile", "--norc"],
             false,
@@ -1627,6 +1710,9 @@ mod editing {
 
     #[test]
     fn diff_branch_and_recoverability_run_hardened_on_the_server_and_no_hook_marker_is_written() {
+        if crate::isolated_home::isolated("editing::diff_branch_and_recoverability_run_hardened_on_the_server_and_no_hook_marker_is_written") {
+            return;
+        }
         let marker_slot = std::sync::Arc::new(std::sync::Mutex::new(PathBuf::new()));
         let slot = std::sync::Arc::clone(&marker_slot);
         let (session, mut stream) = live::Session::start_custom(
@@ -1799,6 +1885,9 @@ mod editing {
 
     #[test]
     fn a_slow_branch_write_is_never_killed_outlasts_the_git_deadline_and_completes_to_the_client() {
+        if crate::isolated_home::isolated("editing::a_slow_branch_write_is_never_killed_outlasts_the_git_deadline_and_completes_to_the_client") {
+            return;
+        }
         let base = tempfile::tempdir().unwrap();
         let runner = slow_switch_git(base.path(), 11);
         let (session, mut stream) = live::Session::start_custom(
@@ -1880,6 +1969,11 @@ mod editing {
 
     #[test]
     fn slow_diff_branch_and_delete_reads_never_stall_the_supervisor_loop() {
+        if crate::isolated_home::isolated(
+            "editing::slow_diff_branch_and_delete_reads_never_stall_the_supervisor_loop",
+        ) {
+            return;
+        }
         type Make = fn(&live::Session) -> Operation;
         let cases: [(&str, Make); 3] = [
             ("*' diff '*", |session| Operation::DiffRead {
@@ -1938,6 +2032,11 @@ mod editing {
 
     #[test]
     fn repeated_diff_reads_of_one_file_do_not_crowd_out_a_delete_check() {
+        if crate::isolated_home::isolated(
+            "editing::repeated_diff_reads_of_one_file_do_not_crowd_out_a_delete_check",
+        ) {
+            return;
+        }
         let base = tempfile::tempdir().unwrap();
         let runner = slow_git(base.path(), "*' diff '*", 2);
         let (session, mut stream) = live::Session::start_custom(
@@ -2010,6 +2109,11 @@ mod editing {
 
     #[test]
     fn a_cancelled_request_still_queued_is_never_run_or_answered() {
+        if crate::isolated_home::isolated(
+            "editing::a_cancelled_request_still_queued_is_never_run_or_answered",
+        ) {
+            return;
+        }
         let base = tempfile::tempdir().unwrap();
         let runner = slow_git(base.path(), "*ls-files*", 2);
         let (session, mut stream) = live::Session::start_custom(
@@ -2055,6 +2159,11 @@ mod editing {
 
     #[test]
     fn closing_the_tab_leaves_a_running_branch_write_to_finish_under_the_lease() {
+        if crate::isolated_home::isolated(
+            "editing::closing_the_tab_leaves_a_running_branch_write_to_finish_under_the_lease",
+        ) {
+            return;
+        }
         let base = tempfile::tempdir().unwrap();
         // A switch that takes three seconds and records how git ended.
         let finished = base.path().join("git-finished");
@@ -2119,6 +2228,11 @@ mod editing {
 
     #[test]
     fn a_repository_conversion_never_runs_for_a_remote_diff_read() {
+        if crate::isolated_home::isolated(
+            "editing::a_repository_conversion_never_runs_for_a_remote_diff_read",
+        ) {
+            return;
+        }
         let marker_slot = std::sync::Arc::new(std::sync::Mutex::new(PathBuf::new()));
         let slot = std::sync::Arc::clone(&marker_slot);
         let (session, mut stream) = live::Session::start_custom(
@@ -2191,6 +2305,9 @@ mod editing {
     #[test]
     fn a_branch_write_keeps_running_when_the_client_detaches_and_its_outcome_is_there_at_the_next_attach(
     ) {
+        if crate::isolated_home::isolated("editing::a_branch_write_keeps_running_when_the_client_detaches_and_its_outcome_is_there_at_the_next_attach") {
+            return;
+        }
         let base = tempfile::tempdir().unwrap();
         let runner = slow_switch_git(base.path(), 3);
         let (mut session, mut stream) = live::Session::start_custom(
@@ -2228,13 +2345,12 @@ mod editing {
         live::frames_until(&mut stream, |op| {
             matches!(op, Operation::Attached).then_some(())
         });
+        // Git moves `HEAD` before it ends, so the write may still run here.
         assert_eq!(
-            status(&session, &mut stream, 2, write_id),
-            WriteState::Finished {
-                outcome: BranchOutcome::Done
-            }
+            wait_finished(&session, &mut stream, 2, write_id, Duration::from_secs(20)),
+            BranchOutcome::Done
         );
-        let list = session.ask(&mut stream, 3, Operation::BranchRead);
+        let list = session.ask(&mut stream, 1000, Operation::BranchRead);
         let mut bytes = Vec::new();
         for frame in &list {
             if let Operation::BranchListResult { data, .. } = frame {
@@ -2249,5 +2365,2783 @@ mod editing {
         assert_eq!(branches.current.as_deref(), Some("unmerged"));
         assert_eq!(head(&workspace), "unmerged");
         session.close(stream);
+    }
+}
+
+#[cfg(unix)]
+mod discard {
+    //! Discards on the server, end to end over a real socket.
+    use super::*;
+    use made_remote::{
+        discard_server::WorkPoint,
+        git::{GitLimits, GitRunner},
+        git_branch::{BranchWrite, WriteControl},
+        git_discard::DiscardOutcome,
+        supervisor::{write_envelope, Supervisor},
+    };
+    use std::{
+        ffi::OsStr,
+        fs,
+        net::TcpStream,
+        os::unix::{ffi::OsStrExt, fs::PermissionsExt, net::UnixListener},
+        path::{Path, PathBuf},
+        process::Command,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    const FRESH: bool = true;
+
+    fn run(directory: &Path, args: &[&str]) -> Vec<u8> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args([
+                "-c",
+                "user.name=Made Test",
+                "-c",
+                "user.email=made@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "protocol.file.allow=always",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    fn status(directory: &Path) -> String {
+        String::from_utf8_lossy(&run(
+            directory,
+            &["status", "--porcelain", "-z", "--untracked-files=all"],
+        ))
+        .replace('\0', "\n")
+    }
+
+    /// A repository with `files` committed, each holding its own name.
+    fn repository(directory: &Path, files: &[&str]) {
+        fs::create_dir_all(directory).unwrap();
+        run(directory, &["init", "-q", "-b", "main"]);
+        for file in files {
+            write(directory, file, &format!("{file}\n"));
+        }
+        run(directory, &["add", "-A"]);
+        run(directory, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    }
+
+    fn write(directory: &Path, file: &str, content: &str) {
+        let path = directory.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn read(directory: &Path, file: &str) -> String {
+        fs::read_to_string(directory.join(file)).unwrap()
+    }
+
+    /// A `git` that runs `before` (shell, with the arguments in `$*`) first.
+    fn wrapped(base: &Path, before: &str) -> GitRunner {
+        let script = base.join("wrapped-git.sh");
+        fs::write(&script, format!("#!/bin/sh\n{before}\nexec git \"$@\"\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        GitRunner::with_limits(script, GitLimits::BOUNDED)
+    }
+
+    /// A `git` whose writes match `pattern` first leave `started` behind and
+    /// then take `seconds`.
+    fn slow(base: &Path, pattern: &str, seconds: u32) -> GitRunner {
+        wrapped(
+            base,
+            &format!(
+                "case \"$*\" in {pattern}) touch '{}'; sleep {seconds} ;; esac",
+                base.join("started").display()
+            ),
+        )
+    }
+
+    const RESTORE: &str = "*' restore --worktree '*";
+    const UNSTAGE: &str = "*' restore --staged '*";
+
+    fn until(what: &str, mut condition: impl FnMut() -> bool) {
+        let limit = Instant::now() + Duration::from_secs(30);
+        while !condition() {
+            assert!(Instant::now() < limit, "timed out: {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wire(path: &Path) -> RemotePath {
+        RemotePath::new(path.as_os_str().as_bytes()).unwrap()
+    }
+
+    fn git_path(path: impl AsRef<[u8]>) -> GitPath {
+        GitPath::new(path.as_ref()).unwrap()
+    }
+
+    fn paths<P: AsRef<[u8]>>(paths: &[P]) -> DiscardItems {
+        DiscardItems(
+            paths
+                .iter()
+                .map(|path| DiscardItem::path(git_path(path)))
+                .collect(),
+        )
+    }
+
+    fn lettered(rows: &[(&str, char)]) -> DiscardItems {
+        DiscardItems(
+            rows.iter()
+                .map(|(path, letter)| DiscardItem {
+                    letter: Some(*letter),
+                    ..DiscardItem::path(git_path(path))
+                })
+                .collect(),
+        )
+    }
+
+    /// One tab of a client: a real supervisor, and what the client sends.
+    struct Peer {
+        session: live::Session,
+        stream: TcpStream,
+        next: u64,
+        root: PathBuf,
+        toplevel: PathBuf,
+        generation: u64,
+        epoch: u64,
+        _base: tempfile::TempDir,
+    }
+
+    impl Peer {
+        fn start(
+            prepare: impl FnOnce(&Path),
+            tune: impl FnOnce(&Path, Supervisor) -> Supervisor,
+        ) -> Self {
+            let base = tempfile::tempdir().unwrap();
+            let (session, stream) = live::Session::start_tuned(
+                &["--noprofile", "--norc"],
+                false,
+                |_| {},
+                &[],
+                prepare,
+                |supervisor| tune(base.path(), supervisor),
+            );
+            Self {
+                root: session.workspace.clone(),
+                toplevel: session.workspace.clone(),
+                generation: session.identity().generation,
+                epoch: 1,
+                session,
+                stream,
+                next: 10,
+                _base: base,
+            }
+        }
+
+        fn plain(prepare: impl FnOnce(&Path)) -> Self {
+            Self::start(prepare, |_, supervisor| supervisor)
+        }
+
+        fn base(&self) -> PathBuf {
+            self._base.path().to_path_buf()
+        }
+
+        fn identity(&self) -> Identity {
+            Identity {
+                generation: self.generation,
+                epoch: self.epoch,
+                ..self.session.identity()
+            }
+        }
+
+        fn send_as(&mut self, identity: Identity, operation: Operation) -> u64 {
+            self.next += 1;
+            write_envelope(
+                &mut self.stream,
+                &WireEnvelope::new(identity, self.next, operation),
+            )
+            .unwrap();
+            self.next
+        }
+
+        fn ask(&mut self, operation: Operation) -> Operation {
+            let identity = self.identity();
+            let id = self.send_as(identity, operation);
+            live::reply_to(&mut self.stream, id).pop().unwrap()
+        }
+
+        fn begin(
+            &self,
+            transfer_id: u64,
+            verb: DiscardVerb,
+            items: &DiscardItems,
+            bytes: &[u8],
+        ) -> Operation {
+            discard_begin(
+                transfer_id,
+                verb,
+                wire(&self.root),
+                wire(&self.toplevel),
+                items,
+                bytes,
+            )
+            .unwrap()
+        }
+
+        /// Send a whole request; the reply to its start.
+        fn submit(&mut self, verb: DiscardVerb, items: &DiscardItems) -> Operation {
+            let bytes = items.encode(verb).unwrap();
+            let transfer_id = self.next + 1000;
+            let begin = self.begin(transfer_id, verb, items, &bytes);
+            match self.ask(begin) {
+                Operation::Ack => {}
+                refused => return refused,
+            }
+            for part in 0..discard_parts(bytes.len() as u64) {
+                let chunk = Operation::DiscardChunk {
+                    transfer_id,
+                    part,
+                    data: discard_part(&bytes, part).unwrap(),
+                };
+                assert_eq!(self.ask(chunk), Operation::Ack);
+            }
+            self.ask(Operation::DiscardStart { transfer_id })
+        }
+
+        fn start_job(&mut self, verb: DiscardVerb, items: &DiscardItems) -> u64 {
+            match self.submit(verb, items) {
+                Operation::DiscardStarted {
+                    job_id,
+                    fresh: FRESH,
+                } => job_id,
+                other => panic!("not started: {other:?} {:?}", error_of(&other)),
+            }
+        }
+
+        fn state(&mut self, job_id: u64) -> DiscardJobState {
+            match self.ask(Operation::DiscardStatus { job_id }) {
+                Operation::DiscardState { job_id: id, state } if id == job_id => state,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn part(&mut self, job_id: u64, part: u32) -> Result<Chunk, ErrorCode> {
+            match self.ask(Operation::DiscardRead { job_id, part }) {
+                Operation::DiscardPart { data, .. } => Ok(data),
+                Operation::Error { code } => Err(code),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn wait(&mut self, job_id: u64) -> (u32, u64) {
+            let limit = Instant::now() + Duration::from_secs(90);
+            loop {
+                match self.state(job_id) {
+                    DiscardJobState::Finished { parts, total } => return (parts, total),
+                    DiscardJobState::Running => {}
+                    DiscardJobState::Unknown => panic!("a running job became unknown"),
+                }
+                assert!(Instant::now() < limit, "the job never finished");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn finish(
+            &mut self,
+            job_id: u64,
+            verb: DiscardVerb,
+            items: &DiscardItems,
+        ) -> DiscardAnswer {
+            let (parts, total) = self.wait(job_id);
+            let mut progress =
+                DiscardProgress::new(parts, total, MAX_DISCARD_ANSWER_BYTES).unwrap();
+            for part in 0..parts {
+                let data = self.part(job_id, part).unwrap();
+                progress.append(part, &data).unwrap();
+            }
+            let answer = DiscardAnswer::decode(verb, items, &progress.finish().unwrap()).unwrap();
+            assert_eq!(
+                self.state(job_id),
+                DiscardJobState::Unknown,
+                "an answer is dropped once it was read whole"
+            );
+            answer
+        }
+
+        fn run(&mut self, verb: DiscardVerb, items: &DiscardItems) -> DiscardAnswer {
+            let job = self.start_job(verb, items);
+            self.finish(job, verb, items)
+        }
+
+        /// `items` with what the server records of each path now.
+        fn recorded(&mut self, items: &DiscardItems) -> DiscardItems {
+            let bare = DiscardItems(
+                items
+                    .0
+                    .iter()
+                    .map(|item| DiscardItem::path(item.path.clone()))
+                    .collect(),
+            );
+            let DiscardAnswer::Recorded { records } = self.run(DiscardVerb::Record, &bare) else {
+                panic!("not recorded")
+            };
+            DiscardItems(
+                items
+                    .0
+                    .iter()
+                    .zip(records)
+                    .map(|(item, record)| DiscardItem {
+                        record: Some(record),
+                        ..item.clone()
+                    })
+                    .collect(),
+            )
+        }
+
+        fn write(&mut self, verb: DiscardVerb, items: &DiscardItems) -> Vec<OutcomeWire> {
+            match self.run(verb, items) {
+                DiscardAnswer::Written { results, .. } => {
+                    results.into_iter().map(|result| result.result).collect()
+                }
+                other => panic!("not written: {other:?}"),
+            }
+        }
+
+        fn delete(&mut self, items: &DiscardItems) -> Vec<DeletedWire> {
+            match self.run(DiscardVerb::Delete, items) {
+                DiscardAnswer::Deleted { results } => {
+                    results.into_iter().map(|result| result.result).collect()
+                }
+                other => panic!("not deleted: {other:?}"),
+            }
+        }
+
+        fn running(&mut self) -> Option<RunningWrite> {
+            match self.ask(Operation::WriteQuery) {
+                Operation::WriteRunning { running } => running,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn drop_connection(&mut self) {
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        }
+
+        fn reattach(&mut self) {
+            self.epoch += 1;
+            self.stream = self.session.reattach(self.epoch, 24, 80);
+            live::frames_until(&mut self.stream, |operation| {
+                matches!(operation, Operation::Attached).then_some(())
+            });
+        }
+
+        fn select(&mut self, root: &Path) {
+            let selected = self.ask(Operation::RootSelect { path: wire(root) });
+            let Operation::RootResult { generation, .. } = selected else {
+                panic!("{selected:?}")
+            };
+            self.generation = generation;
+            self.root = root.to_path_buf();
+        }
+
+        fn branch(&mut self, name: &str) -> (u64, bool) {
+            match self.ask(Operation::BranchWriteStart {
+                write: BranchWrite::Create { name: name.into() },
+            }) {
+                Operation::BranchWriteStarted { write_id, fresh } => (write_id, fresh),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn close(&mut self) -> Operation {
+            self.session.close_held(self.stream.try_clone().unwrap())
+        }
+    }
+
+    fn error_of(operation: &Operation) -> Option<ErrorCode> {
+        match operation {
+            Operation::Error { code } => Some(*code),
+            _ => None,
+        }
+    }
+
+    fn invalid(answer: &DiscardAnswer) -> bool {
+        matches!(
+            answer,
+            DiscardAnswer::Refused(DiscardRefusal::Invalid { .. })
+        )
+    }
+
+    #[test]
+    fn ten_thousand_paths_are_asked_and_answered_in_parts_while_the_terminal_answers() {
+        if crate::isolated_home::isolated("discard::ten_thousand_paths_are_asked_and_answered_in_parts_while_the_terminal_answers") {
+            return;
+        }
+        let names: Vec<String> = (0..10_000)
+            .map(|n| format!("folder-{:02}/a file with a rather long name {n}", n % 40))
+            .collect();
+        let all = names.clone();
+        let mut peer = Peer::plain(move |workspace| {
+            repository(workspace, &["kept.txt"]);
+            for name in &all {
+                write(workspace, name, name);
+            }
+            run(workspace, &["add", "-A"]);
+        });
+        let items = peer.recorded(&paths(&names));
+        assert!(items.0.iter().all(|item| item.record.is_some()));
+        let mut rows = DiscardItems(
+            names
+                .iter()
+                .map(|name| DiscardItem {
+                    letter: Some('A'),
+                    ..DiscardItem::path(git_path(name))
+                })
+                .collect(),
+        );
+        // One that is not as confirmed: its result says so, in its place.
+        rows.0[777].letter = Some('M');
+        assert!(rows.encode(DiscardVerb::Unstage).unwrap().len() > MAX_FRAME_BYTES);
+        let (bytes, transfer_id) = (rows.encode(DiscardVerb::Unstage).unwrap(), 5);
+        let begin = peer.begin(transfer_id, DiscardVerb::Unstage, &rows, &bytes);
+        assert_eq!(peer.ask(begin), Operation::Ack);
+        for part in 0..discard_parts(bytes.len() as u64) {
+            let chunk = Operation::DiscardChunk {
+                transfer_id,
+                part,
+                data: discard_part(&bytes, part).unwrap(),
+            };
+            assert_eq!(peer.ask(chunk), Operation::Ack);
+        }
+        let Operation::DiscardStarted { job_id, fresh } =
+            peer.ask(Operation::DiscardStart { transfer_id })
+        else {
+            panic!("not started")
+        };
+        assert!(fresh);
+        assert_eq!(peer.ask(Operation::Heartbeat), Operation::Ack);
+        let DiscardAnswer::Written { results, .. } =
+            peer.finish(job_id, DiscardVerb::Unstage, &rows)
+        else {
+            panic!("not written")
+        };
+        for (at, result) in results.iter().enumerate() {
+            assert_eq!(result.path.as_bytes(), names[at].as_bytes());
+            assert_eq!(
+                result.result,
+                if at == 777 {
+                    OutcomeWire::Skipped(SkipWire::NoLongerAsConfirmed)
+                } else {
+                    OutcomeWire::Done
+                }
+            );
+        }
+        let staged = run(&peer.root, &["diff", "--cached", "--name-only", "-z"]);
+        assert_eq!(staged, format!("{}\0", names[777]).into_bytes());
+        assert!(peer.root.join(&names[0]).exists());
+        peer.close();
+    }
+
+    #[test]
+    fn discards_run_on_the_server_per_section_with_hooks_off_and_filters_refused() {
+        if crate::isolated_home::isolated(
+            "discard::discards_run_on_the_server_per_section_with_hooks_off_and_filters_refused",
+        ) {
+            return;
+        }
+        let marker = tempfile::tempdir().unwrap();
+        let hook = marker.path().join("ran");
+        let hook_for = hook.clone();
+        let mut peer = Peer::plain(move |workspace| {
+            repository(workspace, &["m.txt", "p.txt", "old.txt", "second/f"]);
+            write(workspace, "m.txt", "edited\n");
+            write(workspace, "p.txt", "staged\n");
+            run(workspace, &["add", "p.txt"]);
+            write(workspace, "p.txt", "staged and edited\n");
+            run(workspace, &["mv", "old.txt", "new.txt"]);
+            write(workspace, "u.txt", "untracked\n");
+            for hook in [
+                "post-checkout",
+                "post-index-change",
+                "reference-transaction",
+            ] {
+                let path = workspace.join(".git/hooks").join(hook);
+                fs::write(
+                    &path,
+                    format!("#!/bin/sh\ntouch '{}'\n", hook_for.display()),
+                )
+                .unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        });
+        let root = peer.root.clone();
+        let _ = fs::remove_file(&hook);
+        assert_eq!(
+            peer.run(DiscardVerb::Check, &DiscardItems::default()),
+            DiscardAnswer::Allowed
+        );
+        let rows = peer.recorded(&lettered(&[("m.txt", 'M'), ("p.txt", 'M')]));
+        assert_eq!(
+            peer.write(DiscardVerb::Restore, &rows),
+            [OutcomeWire::Done, OutcomeWire::Done]
+        );
+        assert_eq!(read(&root, "m.txt"), "m.txt\n");
+        assert_eq!(read(&root, "p.txt"), "staged\n");
+        let renamed = DiscardItem {
+            original: Some(git_path("old.txt")),
+            letter: Some('R'),
+            ..DiscardItem::path(git_path("new.txt"))
+        };
+        let mut rows = lettered(&[("p.txt", 'M')]);
+        rows.0.push(renamed);
+        assert_eq!(
+            peer.write(DiscardVerb::Unstage, &rows),
+            [OutcomeWire::Done, OutcomeWire::Done]
+        );
+        assert_eq!(read(&root, "p.txt"), "staged\n");
+        let rows = peer.recorded(&paths(&["u.txt"]));
+        assert_eq!(peer.delete(&rows), [DeletedWire::Deleted]);
+        assert!(!root.join("u.txt").exists());
+        assert!(!hook.exists(), "a hook ran");
+        let left = status(&root);
+        assert_eq!(left, " D old.txt\n M p.txt\n?? new.txt\n");
+        // A repository that defines its own filter refuses a restore whole.
+        run(&root, &["config", "filter.own.smudge", "touch ran; cat"]);
+        write(&root, "m.txt", "edited again\n");
+        let rows = peer.recorded(&lettered(&[("m.txt", 'M')]));
+        for verb in [DiscardVerb::Check, DiscardVerb::Restore] {
+            let items = if verb == DiscardVerb::Check {
+                DiscardItems::default()
+            } else {
+                rows.clone()
+            };
+            assert_eq!(
+                peer.run(verb, &items),
+                DiscardAnswer::Refused(DiscardRefusal::FileFilters)
+            );
+        }
+        assert_eq!(read(&root, "m.txt"), "edited again\n");
+        peer.close();
+    }
+
+    #[test]
+    fn the_restore_refusal_and_the_submodules_are_the_cores_answers() {
+        if crate::isolated_home::isolated(
+            "discard::the_restore_refusal_and_the_submodules_are_the_cores_answers",
+        ) {
+            return;
+        }
+        let mut peer = Peer::plain(|workspace| {
+            let other = workspace.parent().unwrap().join("other");
+            repository(&other, &["x"]);
+            repository(workspace, &["a.txt", "b/c.txt"]);
+            run(
+                workspace,
+                &["submodule", "add", "-q", other.to_str().unwrap(), "b/sub"],
+            );
+        });
+        let root = peer.root.clone();
+        let core = GitRunner::new();
+        let asked = paths(&["a.txt", "b/sub", "b/c.txt", "absent"]);
+        let native: Vec<PathBuf> = ["a.txt", "b/sub", "b/c.txt", "absent"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let found = core.submodules_among(&root, &native).unwrap();
+        assert_eq!(found, [PathBuf::from("b/sub")], "control");
+        assert_eq!(
+            peer.run(DiscardVerb::Submodules, &asked),
+            DiscardAnswer::Submodules {
+                paths: vec![git_path("b/sub")]
+            }
+        );
+        let same = |peer: &mut Peer| {
+            let answer = peer.run(DiscardVerb::Check, &DiscardItems::default());
+            let control = WriteControl::default();
+            match (core.restore_refusal(&root, &control), answer) {
+                (None, DiscardAnswer::Allowed) => None,
+                (Some(expected), DiscardAnswer::Refused(refusal)) => {
+                    let got = DiscardOutcome::from(refusal);
+                    assert_eq!(got, expected);
+                    Some(got)
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(same(&mut peer), None);
+        run(&root, &["config", "filter.own.clean", "cat"]);
+        assert_eq!(same(&mut peer), Some(DiscardOutcome::FileFilters));
+        run(&root, &["config", "--unset", "filter.own.clean"]);
+        run(&root, &["config", "hook.bad=name.command", "true"]);
+        assert!(matches!(
+            same(&mut peer),
+            Some(DiscardOutcome::Refused { .. })
+        ));
+        peer.close();
+    }
+
+    #[test]
+    fn recording_past_the_rpc_bound_is_polled_and_holds_up_nothing() {
+        if crate::isolated_home::isolated(
+            "discard::recording_past_the_rpc_bound_is_polled_and_holds_up_nothing",
+        ) {
+            return;
+        }
+        let slowed = Arc::new(AtomicBool::new(false));
+        let probed = Arc::clone(&slowed);
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["a.txt"]);
+                write(workspace, "a.txt", "edited\n");
+            },
+            move |_, supervisor| {
+                supervisor.with_work_probe(move |point| {
+                    if point == WorkPoint::Recording && !probed.swap(true, Ordering::SeqCst) {
+                        thread::sleep(RPC_BOUND + Duration::from_millis(500));
+                    }
+                })
+            },
+        );
+        let items = paths(&["a.txt"]);
+        let began = Instant::now();
+        let job = peer.start_job(DiscardVerb::Record, &items);
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "acknowledged at once"
+        );
+        assert_eq!(peer.ask(Operation::Heartbeat), Operation::Ack);
+        // A recording is no write: one starts and ends meanwhile.
+        assert_eq!(peer.running(), None);
+        assert!(peer.branch("meanwhile").1);
+        until("the branch write", || peer.running().is_none());
+        assert_eq!(peer.state(job), DiscardJobState::Running);
+        assert!(began.elapsed() < RPC_BOUND);
+        assert!(matches!(
+            peer.finish(job, DiscardVerb::Record, &items),
+            DiscardAnswer::Recorded { records } if records.len() == 1
+        ));
+        assert!(began.elapsed() > RPC_BOUND);
+        peer.close();
+    }
+
+    #[test]
+    fn a_write_past_every_deadline_and_a_reconnect_runs_on_is_reported_and_keeps_the_gate() {
+        if crate::isolated_home::isolated("discard::a_write_past_every_deadline_and_a_reconnect_runs_on_is_reported_and_keeps_the_gate") {
+            return;
+        }
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["a.txt", "b.txt"]);
+                write(workspace, "a.txt", "edited\n");
+                write(workspace, "b.txt", "edited\n");
+                run(workspace, &["branch", "other"]);
+            },
+            // Past the 9 s deadline of git's reads and the 10 s RPC bound.
+            |base, supervisor| supervisor.with_git_runner(slow(base, RESTORE, 11)),
+        );
+        let root = peer.root.clone();
+        let rows = peer.recorded(&lettered(&[("a.txt", 'M')]));
+        let more = peer.recorded(&lettered(&[("b.txt", 'M')]));
+        let began = Instant::now();
+        let job = peer.start_job(DiscardVerb::Restore, &rows);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        let started = peer.base().join("started");
+        until("git's start", || started.exists());
+        let running = Some(RunningWrite {
+            write_id: job,
+            kind: WriteKind::Restore,
+        });
+        assert_eq!(peer.running(), running);
+        peer.drop_connection();
+        thread::sleep(Duration::from_millis(300));
+        peer.epoch += 1;
+        peer.stream = peer.session.reattach(peer.epoch, 24, 80);
+        // Everything up to the end of the resnapshot and what follows unasked:
+        // nothing of the discard is pushed or replayed.
+        let limit = Instant::now() + Duration::from_secs(2);
+        let mut resnapshot = false;
+        while Instant::now() < limit {
+            let Ok(frame) = made_remote::supervisor::read_envelope(&mut peer.stream) else {
+                continue;
+            };
+            assert!(
+                !matches!(
+                    frame.operation,
+                    Operation::DiscardStarted { .. }
+                        | Operation::DiscardState { .. }
+                        | Operation::DiscardPart { .. }
+                        | Operation::WriteRunning { .. }
+                        | Operation::BranchWriteState { .. }
+                ),
+                "pushed unasked"
+            );
+            resnapshot |= matches!(
+                frame.operation,
+                Operation::TerminalOutput { done: true, .. }
+            );
+        }
+        assert!(resnapshot);
+        // The client asks, and the gate is kept for every write.
+        assert_eq!(peer.running(), running);
+        assert_eq!(
+            peer.submit(DiscardVerb::Restore, &more),
+            Operation::DiscardStarted {
+                job_id: job,
+                fresh: false
+            }
+        );
+        assert_eq!(peer.branch("second"), (job, false));
+        assert_eq!(peer.state(job), DiscardJobState::Running);
+        assert_eq!(
+            peer.ask(Operation::BranchWriteStatus { write_id: job }),
+            Operation::BranchWriteState {
+                write_id: job,
+                state: WriteState::Running
+            }
+        );
+        assert_eq!(read(&root, "a.txt"), "edited\n");
+        assert!(matches!(
+            peer.finish(job, DiscardVerb::Restore, &rows),
+            DiscardAnswer::Written { results, .. } if results[0].result == OutcomeWire::Done
+        ));
+        assert!(began.elapsed() > RPC_BOUND, "never killed");
+        assert_eq!(read(&root, "a.txt"), "a.txt\n");
+        assert_eq!(
+            read(&root, "b.txt"),
+            "edited\n",
+            "nothing started meanwhile"
+        );
+        assert_eq!(peer.running(), None);
+        // What the dropped connection recorded is still its own file's record:
+        // it travels with the client, not with the connection.
+        assert_eq!(peer.write(DiscardVerb::Restore, &more), [OutcomeWire::Done]);
+        assert!(peer.branch("third").1);
+        peer.close();
+    }
+
+    #[test]
+    fn a_branch_write_and_a_discard_exclude_each_other_across_a_root_change() {
+        if crate::isolated_home::isolated(
+            "discard::a_branch_write_and_a_discard_exclude_each_other_across_a_root_change",
+        ) {
+            return;
+        }
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["a.txt", "sub/b.txt"]);
+                write(workspace, "a.txt", "edited\n");
+                write(workspace, "sub/b.txt", "edited\n");
+            },
+            |base, supervisor| {
+                supervisor.with_git_runner(slow(base, "*' switch '*|*' restore --worktree '*", 3))
+            },
+        );
+        let root = peer.root.clone();
+        let started = peer.base().join("started");
+        let rows = peer.recorded(&lettered(&[("sub/b.txt", 'M')]));
+        // A branch write runs: no discard starts, whatever the root.
+        let (branch, fresh) = peer.branch("one");
+        assert!(fresh);
+        until("git's start", || started.exists());
+        let busy = Operation::DiscardStarted {
+            job_id: branch,
+            fresh: false,
+        };
+        assert_eq!(peer.submit(DiscardVerb::Restore, &rows), busy);
+        assert_eq!(peer.state(branch), DiscardJobState::Running);
+        peer.select(&root.join("sub"));
+        assert_eq!(peer.submit(DiscardVerb::Restore, &rows), busy);
+        assert_eq!(
+            peer.submit(DiscardVerb::Delete, &{
+                let mut rows = rows.clone();
+                rows.0[0].letter = None;
+                rows
+            }),
+            busy
+        );
+        assert_eq!(read(&root, "sub/b.txt"), "edited\n");
+        until("the branch write", || peer.running().is_none());
+        assert_eq!(peer.state(branch), DiscardJobState::Unknown);
+        // A discard of this root runs: after another root change its write
+        // still holds the tab, and its state is still known.
+        fs::remove_file(&started).unwrap();
+        let job = peer.start_job(DiscardVerb::Restore, &rows);
+        until("git's start", || started.exists());
+        peer.select(&root);
+        assert_eq!(peer.branch("two"), (job, false));
+        assert_eq!(peer.state(job), DiscardJobState::Running);
+        assert!(matches!(
+            peer.finish(job, DiscardVerb::Restore, &rows),
+            DiscardAnswer::Written { results, .. } if results[0].result == OutcomeWire::Done
+        ));
+        assert_eq!(read(&root, "sub/b.txt"), "sub/b.txt\n");
+        assert_eq!(read(&root, "a.txt"), "edited\n");
+        assert!(peer.branch("two").1);
+        peer.close();
+    }
+
+    #[test]
+    fn a_held_step_of_another_root_or_repository_is_refused() {
+        if crate::isolated_home::isolated(
+            "discard::a_held_step_of_another_root_or_repository_is_refused",
+        ) {
+            return;
+        }
+        let mut peer = Peer::plain(|workspace| {
+            repository(workspace, &["a.txt", "sub/a.txt"]);
+            write(workspace, "a.txt", "edited\n");
+            write(workspace, "sub/a.txt", "edited\n");
+        });
+        let root = peer.root.clone();
+        let rows = peer.recorded(&lettered(&[("a.txt", 'M')]));
+        // The tab moved on; the step still names the root it was confirmed for.
+        peer.select(&root.join("sub"));
+        peer.root = root.clone();
+        assert_eq!(
+            error_of(&peer.submit(DiscardVerb::Restore, &rows)),
+            Some(ErrorCode::Stale)
+        );
+        // The same folder became another repository.
+        peer.select(&root.join("sub"));
+        run(&root.join("sub"), &["init", "-q"]);
+        for verb in [DiscardVerb::Check, DiscardVerb::Record] {
+            let items = if verb == DiscardVerb::Check {
+                DiscardItems::default()
+            } else {
+                paths(&["sub/a.txt"])
+            };
+            assert!(invalid(&peer.run(verb, &items)), "{verb:?}");
+        }
+        assert!(invalid(
+            &peer.run(DiscardVerb::Unstage, &lettered(&[("sub/a.txt", 'M')]))
+        ));
+        // A repository this tab never showed.
+        peer.select(&root);
+        peer.toplevel = root.parent().unwrap().to_path_buf();
+        assert!(invalid(&peer.run(DiscardVerb::Restore, &rows)));
+        assert_eq!(read(&root, "a.txt"), "edited\n");
+        assert_eq!(read(&root, "sub/a.txt"), "edited\n");
+        peer.close();
+    }
+
+    #[test]
+    fn a_request_that_names_a_path_outside_the_root_is_refused_whole() {
+        if crate::isolated_home::isolated(
+            "discard::a_request_that_names_a_path_outside_the_root_is_refused_whole",
+        ) {
+            return;
+        }
+        let mut peer = Peer::plain(|workspace| {
+            repository(workspace, &["out.txt", "sub/in.txt", "subway/x"]);
+            write(workspace, "out.txt", "edited\n");
+            write(workspace, "sub/in.txt", "edited\n");
+            write(workspace, "subway/x", "edited\n");
+            write(workspace, "new.txt", "new\n");
+            write(workspace, "sub/new.txt", "new\n");
+            std::os::unix::fs::symlink(workspace.join("subway"), workspace.join("sub/link"))
+                .unwrap();
+        });
+        let root = peer.root.clone();
+        // Recorded while it was inside, then the root narrowed.
+        let restore = peer.recorded(&lettered(&[("sub/in.txt", 'M'), ("out.txt", 'M')]));
+        let sibling = peer.recorded(&lettered(&[("subway/x", 'M')]));
+        let delete = peer.recorded(&paths(&["sub/new.txt", "new.txt"]));
+        let before = status(&root);
+        peer.select(&root.join("sub"));
+        for (verb, items) in [
+            (DiscardVerb::Restore, restore.clone()),
+            (DiscardVerb::Restore, sibling),
+            (
+                DiscardVerb::Unstage,
+                lettered(&[("sub/in.txt", 'M'), ("out.txt", 'M')]),
+            ),
+            (DiscardVerb::Delete, delete.clone()),
+            (DiscardVerb::Record, paths(&["sub/in.txt", "out.txt"])),
+            (DiscardVerb::Submodules, paths(&["sub/in.txt", "out.txt"])),
+            // A name that only begins like the root.
+            (DiscardVerb::Record, paths(&["subway/x"])),
+            (DiscardVerb::Submodules, paths(&["subway/x"])),
+        ] {
+            assert!(invalid(&peer.run(verb, &items)), "{verb:?}");
+        }
+        let renamed = DiscardItems(vec![DiscardItem {
+            original: Some(git_path("out.txt")),
+            letter: Some('R'),
+            ..DiscardItem::path(git_path("sub/in.txt"))
+        }]);
+        assert!(invalid(&peer.run(DiscardVerb::Unstage, &renamed)));
+        assert_eq!(status(&root), before, "nothing was written or deleted");
+        assert_eq!(read(&root, "sub/in.txt"), "edited\n");
+        assert!(root.join("sub/new.txt").exists());
+        // A link inside the root that leads out of it is never read through.
+        let through = peer.recorded(&lettered(&[("sub/link/x", 'M')]));
+        assert_eq!(
+            peer.write(DiscardVerb::Restore, &through),
+            [OutcomeWire::Skipped(SkipWire::NoLongerAsConfirmed)]
+        );
+        // What lies inside is done, with the same records.
+        let inside = DiscardItems(vec![restore.0[0].clone()]);
+        assert_eq!(
+            peer.write(DiscardVerb::Restore, &inside),
+            [OutcomeWire::Done]
+        );
+        let inside = DiscardItems(vec![delete.0[0].clone()]);
+        assert_eq!(peer.delete(&inside), [DeletedWire::Deleted]);
+        assert_eq!(read(&root, "out.txt"), "edited\n");
+        peer.close();
+    }
+
+    #[test]
+    fn another_tab_epoch_or_generation_is_refused_for_every_discard_request() {
+        if crate::isolated_home::isolated(
+            "discard::another_tab_epoch_or_generation_is_refused_for_every_discard_request",
+        ) {
+            return;
+        }
+        let mut peer = Peer::plain(|workspace| {
+            repository(workspace, &["a.txt"]);
+            write(workspace, "a.txt", "edited\n");
+        });
+        let root = peer.root.clone();
+        let rows = peer.recorded(&lettered(&[("a.txt", 'M')]));
+        let bytes = rows.encode(DiscardVerb::Restore).unwrap();
+        let begin = peer.begin(1, DiscardVerb::Restore, &rows, &bytes);
+        let chunk = Operation::DiscardChunk {
+            transfer_id: 1,
+            part: 0,
+            data: discard_part(&bytes, 0).unwrap(),
+        };
+        let start = Operation::DiscardStart { transfer_id: 1 };
+        let own = peer.identity();
+        let foreign = [
+            Identity {
+                epoch: own.epoch + 1,
+                ..own.clone()
+            },
+            Identity {
+                tab: TabCapability::random().unwrap(),
+                ..own.clone()
+            },
+            Identity {
+                authority: AuthorityId([9; 16]),
+                ..own.clone()
+            },
+        ];
+        let later = Identity {
+            generation: own.generation + 1,
+            ..own.clone()
+        };
+        let stale = Operation::Error {
+            code: ErrorCode::Stale,
+        };
+        let everything = [
+            begin.clone(),
+            chunk.clone(),
+            start.clone(),
+            Operation::DiscardAbort { transfer_id: 1 },
+            Operation::DiscardStatus { job_id: 1 },
+            Operation::DiscardRead { job_id: 1, part: 0 },
+            Operation::DiscardCancel { job_id: 1 },
+            Operation::WriteQuery,
+        ];
+        let mut refused = |identity: &Identity, operation: &Operation| {
+            let id = peer.send_as(identity.clone(), operation.clone());
+            assert_eq!(
+                live::reply_to(&mut peer.stream, id),
+                std::slice::from_ref(&stale)
+            );
+        };
+        for operation in &everything {
+            for identity in &foreign {
+                refused(identity, operation);
+            }
+        }
+        for operation in &everything[..3] {
+            refused(&later, operation);
+        }
+        // A write belongs to the repository: its state is known under any root.
+        for operation in &everything[3..] {
+            let id = peer.send_as(later.clone(), operation.clone());
+            assert_ne!(
+                live::reply_to(&mut peer.stream, id),
+                std::slice::from_ref(&stale)
+            );
+        }
+        // A transfer begun under one root is not finished under the next.
+        assert_eq!(peer.ask(begin), Operation::Ack);
+        assert_eq!(peer.ask(chunk), Operation::Ack);
+        let same = peer.root.clone();
+        peer.select(&same);
+        assert_eq!(error_of(&peer.ask(start)), Some(ErrorCode::InvalidRequest));
+        assert_eq!(peer.running(), None);
+        assert_eq!(read(&root, "a.txt"), "edited\n");
+        peer.close();
+    }
+
+    #[test]
+    fn an_unfinished_reordered_or_abandoned_transfer_starts_nothing() {
+        if crate::isolated_home::isolated(
+            "discard::an_unfinished_reordered_or_abandoned_transfer_starts_nothing",
+        ) {
+            return;
+        }
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["a.txt", "keep.txt"]);
+                write(workspace, "a.txt", "edited\n");
+                for n in 0..1500 {
+                    write(workspace, &format!("untracked file number {n:05}"), "x");
+                }
+            },
+            |_, supervisor| supervisor.with_waits(DETACHED_LEASE, Duration::from_millis(700)),
+        );
+        let root = peer.root.clone();
+        let names: Vec<String> = (0..1500)
+            .map(|n| format!("untracked file number {n:05}"))
+            .collect();
+        let items = peer.recorded(&paths(&names));
+        let bytes = items.encode(DiscardVerb::Delete).unwrap();
+        let parts = discard_parts(bytes.len() as u64);
+        assert!(parts >= 3);
+        let chunk = |transfer_id, part| Operation::DiscardChunk {
+            transfer_id,
+            part,
+            data: discard_part(&bytes, part).unwrap(),
+        };
+        let start = |transfer_id| Operation::DiscardStart { transfer_id };
+        let invalid = Some(ErrorCode::InvalidRequest);
+        // Each way to send it wrong; none of them starts anything, and a wrong
+        // part ends its transfer.
+        let wrong: [&[u32]; 4] = [&[1], &[0, 0], &[0, 2], &[0, 1]];
+        for (at, sent) in wrong.iter().enumerate() {
+            let id = 10 + at as u64;
+            let begin = peer.begin(id, DiscardVerb::Delete, &items, &bytes);
+            assert_eq!(peer.ask(begin), Operation::Ack);
+            let (last, before) = sent.split_last().unwrap();
+            for part in before {
+                assert_eq!(peer.ask(chunk(id, *part)), Operation::Ack);
+            }
+            let reply = peer.ask(chunk(id, *last));
+            if at == 3 {
+                // In order, but not whole.
+                assert_eq!(reply, Operation::Ack);
+            } else {
+                assert_eq!(error_of(&reply), invalid, "{sent:?}");
+                assert_eq!(error_of(&peer.ask(chunk(id, *last))), invalid);
+            }
+            assert_eq!(error_of(&peer.ask(start(id))), invalid, "{sent:?}");
+        }
+        // Oversized: more than it stated.
+        let begin = discard_begin(
+            20,
+            DiscardVerb::Delete,
+            wire(&root),
+            wire(&root),
+            &items,
+            &bytes[..bytes.len() - 1],
+        )
+        .unwrap();
+        assert_eq!(peer.ask(begin), Operation::Ack);
+        for part in 0..parts - 1 {
+            assert_eq!(peer.ask(chunk(20, part)), Operation::Ack);
+        }
+        assert_eq!(error_of(&peer.ask(chunk(20, parts - 1))), invalid);
+        assert_eq!(error_of(&peer.ask(start(20))), invalid);
+        // One unfinished transfer at a time; another id does not touch it.
+        let begin = peer.begin(30, DiscardVerb::Delete, &items, &bytes);
+        assert_eq!(peer.ask(begin), Operation::Ack);
+        let second = peer.begin(31, DiscardVerb::Delete, &items, &bytes);
+        assert_eq!(error_of(&peer.ask(second.clone())), Some(ErrorCode::Limit));
+        assert_eq!(error_of(&peer.ask(chunk(31, 0))), invalid);
+        assert_eq!(error_of(&peer.ask(start(31))), invalid);
+        assert_eq!(
+            peer.ask(Operation::DiscardAbort { transfer_id: 31 }),
+            Operation::Ack
+        );
+        assert_eq!(peer.ask(chunk(30, 0)), Operation::Ack);
+        assert_eq!(
+            peer.ask(Operation::DiscardAbort { transfer_id: 30 }),
+            Operation::Ack
+        );
+        assert_eq!(error_of(&peer.ask(chunk(30, 1))), invalid);
+        // Without a part for too long.
+        assert_eq!(peer.ask(second), Operation::Ack);
+        assert_eq!(peer.ask(chunk(31, 0)), Operation::Ack);
+        thread::sleep(Duration::from_millis(900));
+        assert_eq!(error_of(&peer.ask(chunk(31, 1))), invalid);
+        assert_eq!(error_of(&peer.ask(start(31))), invalid);
+        // Cut off with its connection, before its last part and after it.
+        for sent in [parts - 1, parts] {
+            let id = 40 + u64::from(sent);
+            let begin = peer.begin(id, DiscardVerb::Delete, &items, &bytes);
+            assert_eq!(peer.ask(begin), Operation::Ack);
+            for part in 0..sent {
+                assert_eq!(peer.ask(chunk(id, part)), Operation::Ack);
+            }
+            peer.drop_connection();
+            peer.reattach();
+            if sent < parts {
+                assert_eq!(error_of(&peer.ask(chunk(id, sent))), invalid);
+            }
+            assert_eq!(error_of(&peer.ask(start(id))), invalid);
+        }
+        // Whole bytes that are not the request they say they are.
+        for broken in [
+            bytes[..bytes.len() - 1].to_vec(),
+            b"[]".to_vec(),
+            vec![b'['; 9],
+        ] {
+            let begin = discard_begin(
+                50,
+                DiscardVerb::Delete,
+                wire(&root),
+                wire(&root),
+                &items,
+                &broken,
+            )
+            .unwrap();
+            assert_eq!(peer.ask(begin), Operation::Ack);
+            for part in 0..discard_parts(broken.len() as u64) {
+                let chunk = Operation::DiscardChunk {
+                    transfer_id: 50,
+                    part,
+                    data: discard_part(&broken, part).unwrap(),
+                };
+                assert_eq!(peer.ask(chunk), Operation::Ack);
+            }
+            let Operation::DiscardStarted {
+                job_id,
+                fresh: FRESH,
+            } = peer.ask(start(50))
+            else {
+                panic!("not acknowledged")
+            };
+            assert!(matches!(
+                peer.finish(job_id, DiscardVerb::Delete, &items),
+                DiscardAnswer::Refused(DiscardRefusal::Invalid { .. })
+            ));
+        }
+        assert_eq!(peer.running(), None);
+        for name in &names {
+            assert!(root.join(name).exists(), "{name}");
+        }
+        assert_eq!(read(&root, "a.txt"), "edited\n");
+        peer.close();
+    }
+
+    #[test]
+    fn transfers_recordings_and_lookups_are_bounded_per_tab() {
+        if crate::isolated_home::isolated(
+            "discard::transfers_recordings_and_lookups_are_bounded_per_tab",
+        ) {
+            return;
+        }
+        let hold = Arc::new(AtomicBool::new(true));
+        let held = Arc::clone(&hold);
+        let reached = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&reached);
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["a.txt"]);
+                write(workspace, "a.txt", "edited\n");
+            },
+            move |base, supervisor| {
+                supervisor
+                    .with_git_runner(wrapped(
+                        base,
+                        &format!(
+                            "case \"$*\" in *ls-files*) while [ -e '{}' ]; do sleep 0.05; done ;; esac",
+                            base.join("hold").display()
+                        ),
+                    ))
+                    .with_work_probe(move |point| {
+                        if point == WorkPoint::Recording {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                        }
+                        while point == WorkPoint::Recording && held.load(Ordering::SeqCst) {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    })
+            },
+        );
+        let limit = Some(ErrorCode::Limit);
+        let items = paths(&["a.txt"]);
+        fs::write(peer.base().join("hold"), "").unwrap();
+        let recordings: Vec<u64> = (0..MAX_DISCARD_RECORDINGS)
+            .map(|_| peer.start_job(DiscardVerb::Record, &items))
+            .collect();
+        assert_eq!(error_of(&peer.submit(DiscardVerb::Record, &items)), limit);
+        // Lookups and checks have a bound of their own.
+        let lookups: Vec<u64> = (0..MAX_DISCARD_LOOKUPS)
+            .map(|_| peer.start_job(DiscardVerb::Submodules, &items))
+            .collect();
+        assert_eq!(
+            error_of(&peer.submit(DiscardVerb::Check, &DiscardItems::default())),
+            limit
+        );
+        assert_eq!(peer.ask(Operation::Heartbeat), Operation::Ack);
+        until("the recordings", || {
+            reached.load(Ordering::SeqCst) == recordings.len()
+        });
+        // One that is no longer wanted makes room once its thread has ended.
+        assert_eq!(
+            peer.ask(Operation::DiscardCancel {
+                job_id: recordings[0]
+            }),
+            Operation::Ack
+        );
+        assert_eq!(peer.state(recordings[0]), DiscardJobState::Unknown);
+        assert_eq!(error_of(&peer.submit(DiscardVerb::Record, &items)), limit);
+        hold.store(false, Ordering::SeqCst);
+        let next = peer.start_job_when_free(DiscardVerb::Record, &items);
+        fs::remove_file(peer.base().join("hold")).unwrap();
+        for job in lookups {
+            peer.finish(job, DiscardVerb::Submodules, &items);
+        }
+        // One answer is read at a time; another waits for its end.
+        for job in [recordings[1], recordings[2], next] {
+            peer.wait(job);
+        }
+        peer.finish(recordings[1], DiscardVerb::Record, &items);
+        // A dropped connection takes every recording with it.
+        peer.drop_connection();
+        peer.reattach();
+        for job in [recordings[2], recordings[3], next] {
+            assert_eq!(peer.state(job), DiscardJobState::Unknown);
+            assert_eq!(peer.part(job, 0), Err(ErrorCode::InvalidRequest));
+        }
+        // Everything buffered counts, the unfinished transfer included: two
+        // thirds of the bound do not fit twice.
+        let most = MAX_DISCARD_BYTES / 3 * 2;
+        let begin = |transfer_id| Operation::DiscardBegin {
+            transfer_id,
+            verb: DiscardVerb::Record,
+            root: wire(&peer.root),
+            toplevel: wire(&peer.root),
+            paths: 1,
+            parts: MAX_DISCARD_PARTS,
+            total: most,
+        };
+        let (first, second) = (begin(1), begin(2));
+        assert_eq!(peer.ask(first), Operation::Ack);
+        assert_eq!(error_of(&peer.ask(second.clone())), limit);
+        assert_eq!(
+            peer.ask(Operation::DiscardAbort { transfer_id: 1 }),
+            Operation::Ack
+        );
+        assert_eq!(peer.ask(second), Operation::Ack);
+        // A stated size no transfer has ends the connection that stated it.
+        let over = WireEnvelope::new(
+            peer.identity(),
+            9000,
+            Operation::DiscardBegin {
+                transfer_id: 3,
+                verb: DiscardVerb::Record,
+                root: wire(&peer.root),
+                toplevel: wire(&peer.root),
+                paths: MAX_DISCARD_PATHS + 1,
+                parts: 1,
+                total: 10,
+            },
+        );
+        assert!(write_envelope(&mut peer.stream, &over).is_err());
+        let raw = serde_json::to_vec(&over).unwrap();
+        use std::io::Write;
+        peer.stream
+            .write_all(&(raw.len() as u32).to_be_bytes())
+            .unwrap();
+        peer.stream.write_all(&raw).unwrap();
+        peer.reattach();
+        assert_eq!(peer.ask(Operation::Heartbeat), Operation::Ack);
+        peer.close();
+    }
+
+    impl Peer {
+        fn start_job_when_free(&mut self, verb: DiscardVerb, items: &DiscardItems) -> u64 {
+            let limit = Instant::now() + Duration::from_secs(20);
+            loop {
+                match self.submit(verb, items) {
+                    Operation::DiscardStarted { job_id, .. } => return job_id,
+                    Operation::Error {
+                        code: ErrorCode::Limit,
+                    } if Instant::now() < limit => thread::sleep(Duration::from_millis(50)),
+                    other => panic!("{:?}", error_of(&other)),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_is_read_once_in_order_one_at_a_time_and_dropped_when_left() {
+        if crate::isolated_home::isolated(
+            "discard::an_answer_is_read_once_in_order_one_at_a_time_and_dropped_when_left",
+        ) {
+            return;
+        }
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["a.txt"]);
+                for n in 0..400 {
+                    write(workspace, &format!("f{n}"), "x");
+                }
+            },
+            |_, supervisor| supervisor.with_waits(DETACHED_LEASE, Duration::from_millis(1500)),
+        );
+        let names: Vec<String> = (0..400).map(|n| format!("f{n}")).collect();
+        let items = paths(&names);
+        let invalid = Err(ErrorCode::InvalidRequest);
+        let one = peer.start_job(DiscardVerb::Record, &items);
+        assert!(peer.wait(one).0 >= 3);
+        let two = peer.start_job(DiscardVerb::Record, &items);
+        peer.wait(two);
+        assert_eq!(peer.part(one, 1), invalid, "a gap");
+        assert!(peer.part(one, 0).is_ok());
+        assert_eq!(peer.part(two, 0), Err(ErrorCode::Limit), "one at a time");
+        assert_eq!(peer.part(one, 0), invalid, "a repeat ends the transfer");
+        // Begun again it is whole; so is the other.
+        for job in [one, two] {
+            assert!(matches!(
+                peer.finish(job, DiscardVerb::Record, &items),
+                DiscardAnswer::Recorded { records } if records.len() == 400
+            ));
+            assert_eq!(peer.part(job, 0), invalid, "read once");
+        }
+        // Left in the middle.
+        let left = peer.start_job(DiscardVerb::Record, &items);
+        peer.wait(left);
+        assert!(peer.part(left, 0).is_ok());
+        thread::sleep(Duration::from_millis(1800));
+        assert_eq!(peer.part(left, 1), invalid);
+        assert_eq!(peer.state(left), DiscardJobState::Unknown);
+        // An answer that does not exist yet, or never will.
+        assert_eq!(peer.part(987, 0), invalid);
+        // A write is never cancelled.
+        let rows = peer.recorded(&paths(&["f1"]));
+        let job = peer.start_job(DiscardVerb::Delete, &rows);
+        assert_eq!(
+            error_of(&peer.ask(Operation::DiscardCancel { job_id: job })),
+            Some(ErrorCode::InvalidRequest)
+        );
+        assert!(matches!(
+            peer.finish(job, DiscardVerb::Delete, &rows),
+            DiscardAnswer::Deleted { .. }
+        ));
+        peer.close();
+    }
+
+    #[test]
+    fn recorded_states_are_made_and_checked_on_the_server_for_one_path_and_tab() {
+        if crate::isolated_home::isolated(
+            "discard::recorded_states_are_made_and_checked_on_the_server_for_one_path_and_tab",
+        ) {
+            return;
+        }
+        let prepare = |workspace: &Path| {
+            repository(
+                workspace,
+                &["a.txt", "b.txt", "gone.txt", "gone2.txt", "mode.txt"],
+            );
+            for file in ["a.txt", "b.txt", "mode.txt"] {
+                write(workspace, file, "edited\n");
+            }
+            for file in ["gone.txt", "gone2.txt"] {
+                fs::remove_file(workspace.join(file)).unwrap();
+            }
+            write(workspace, "u1", "same");
+            write(workspace, "u2", "same");
+        };
+        let mut peer = Peer::plain(prepare);
+        let root = peer.root.clone();
+        let changed = OutcomeWire::Skipped(SkipWire::ChangedSinceAsked);
+        let rows = lettered(&[("a.txt", 'M'), ("b.txt", 'M')]);
+        let good = peer.recorded(&rows);
+        // Without a record the request is refused whole.
+        for verb in [DiscardVerb::Restore, DiscardVerb::Delete] {
+            let mut items = if verb == DiscardVerb::Restore {
+                good.clone()
+            } else {
+                peer.recorded(&paths(&["u1", "u2"]))
+            };
+            items.0[1].record = None;
+            assert!(items.encode(verb).is_err());
+            let bytes = serde_json::to_vec(&items).unwrap();
+            let begin = peer.begin(1, verb, &items, &bytes);
+            assert_eq!(peer.ask(begin), Operation::Ack);
+            let chunk = Operation::DiscardChunk {
+                transfer_id: 1,
+                part: 0,
+                data: discard_part(&bytes, 0).unwrap(),
+            };
+            assert_eq!(peer.ask(chunk), Operation::Ack);
+            let Operation::DiscardStarted { job_id, .. } =
+                peer.ask(Operation::DiscardStart { transfer_id: 1 })
+            else {
+                panic!("not acknowledged")
+            };
+            let answer = peer.finish(job_id, verb, &items);
+            assert!(invalid(&answer), "{answer:?}");
+        }
+        // The record of another path, also of one that is absent like it.
+        let mut swapped = good.clone();
+        swapped.0[0].record = good.0[1].record.clone();
+        assert_eq!(
+            peer.write(DiscardVerb::Restore, &swapped),
+            [changed, OutcomeWire::Done]
+        );
+        assert_eq!(read(&root, "a.txt"), "edited\n");
+        assert_eq!(read(&root, "b.txt"), "b.txt\n");
+        let absent = peer.recorded(&lettered(&[("gone.txt", 'D'), ("gone2.txt", 'D')]));
+        let mut swapped = absent.clone();
+        swapped.0[0].record = absent.0[1].record.clone();
+        assert_eq!(
+            peer.write(
+                DiscardVerb::Restore,
+                &DiscardItems(vec![swapped.0[0].clone()])
+            ),
+            [changed]
+        );
+        assert!(!root.join("gone.txt").exists());
+        assert_eq!(
+            peer.write(
+                DiscardVerb::Restore,
+                &DiscardItems(vec![absent.0[0].clone()])
+            ),
+            [OutcomeWire::Done]
+        );
+        // A record that was altered.
+        let json = serde_json::to_string(&DiscardItems(vec![good.0[0].clone()])).unwrap();
+        let altered = json.replace("\"size\":7", "\"size\":8");
+        assert_ne!(json, altered);
+        let altered: DiscardItems = serde_json::from_str(&altered).unwrap();
+        assert_eq!(peer.write(DiscardVerb::Restore, &altered), [changed]);
+        // A record of another machine: another supervisor on the same files.
+        let other = {
+            let mut other = Peer::plain(|_| {});
+            let (workspace, root) = (other.root.clone(), root.clone());
+            other.select(&root);
+            other.toplevel = root.clone();
+            let items = other.recorded(&DiscardItems(vec![rows.0[0].clone()]));
+            let files = other.recorded(&paths(&["u1"]));
+            other.select(&workspace);
+            other.close();
+            (items, files)
+        };
+        assert_eq!(peer.write(DiscardVerb::Restore, &other.0), [changed]);
+        assert_eq!(
+            peer.delete(&other.1),
+            [DeletedWire::Skipped(SkipWire::ChangedSinceAsked)]
+        );
+        assert_eq!(read(&root, "a.txt"), "edited\n");
+        // A file rewritten, or whose permissions changed, since it was asked.
+        let asked = peer.recorded(&lettered(&[("a.txt", 'M'), ("mode.txt", 'M')]));
+        let files = peer.recorded(&paths(&["u1", "u2"]));
+        write(&root, "a.txt", "EDITED\n");
+        fs::set_permissions(root.join("mode.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+        write(&root, "u1", "SAME");
+        assert_eq!(peer.write(DiscardVerb::Restore, &asked), [changed, changed]);
+        assert_eq!(
+            peer.delete(&files),
+            [
+                DeletedWire::Skipped(SkipWire::ChangedSinceAsked),
+                DeletedWire::Deleted
+            ]
+        );
+        assert_eq!(read(&root, "a.txt"), "EDITED\n");
+        assert_eq!(read(&root, "u1"), "SAME");
+        // Asked again, it acts on what is there now.
+        let again = peer.recorded(&lettered(&[("a.txt", 'M')]));
+        assert_eq!(
+            peer.write(DiscardVerb::Restore, &again),
+            [OutcomeWire::Done]
+        );
+        peer.close();
+    }
+
+    #[test]
+    fn names_that_are_not_text_reach_git_byte_for_byte() {
+        if crate::isolated_home::isolated(
+            "discard::names_that_are_not_text_reach_git_byte_for_byte",
+        ) {
+            return;
+        }
+        let first: &[u8] = b"dir/same-\xff";
+        let second: &[u8] = b"dir/same-\xfe";
+        let mut peer = Peer::plain(move |workspace| {
+            repository(workspace, &["a.txt"]);
+            // Only in the index: not every filesystem holds such names.
+            let id = run(workspace, &["rev-parse", "HEAD:a.txt"]);
+            let id = String::from_utf8(id).unwrap();
+            let mut list = Vec::new();
+            for name in [first, second] {
+                list.extend_from_slice(format!("100644 {}\t", id.trim()).as_bytes());
+                list.extend_from_slice(name);
+                list.push(0);
+            }
+            let input = workspace.parent().unwrap().join("index-info");
+            fs::write(&input, &list).unwrap();
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(workspace)
+                .args(["update-index", "-z", "--index-info"])
+                .stdin(fs::File::open(&input).unwrap())
+                .status()
+                .unwrap()
+                .success());
+        });
+        let root = peer.root.clone();
+        let rows = DiscardItems(vec![DiscardItem {
+            letter: Some('A'),
+            ..DiscardItem::path(git_path(first))
+        }]);
+        assert_eq!(peer.write(DiscardVerb::Unstage, &rows), [OutcomeWire::Done]);
+        let staged = run(&root, &["diff", "--cached", "--name-only", "-z"]);
+        assert_eq!(staged, [second, b"\0"].concat());
+        peer.close();
+    }
+
+    #[test]
+    fn untracked_deletions_are_permanent_link_safe_and_checked_right_before_each_file() {
+        if crate::isolated_home::isolated("discard::untracked_deletions_are_permanent_link_safe_and_checked_right_before_each_file") {
+            return;
+        }
+        let swap = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+        let target = Arc::clone(&swap);
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["tracked.txt"]);
+                for file in [
+                    "plain",
+                    "folder/last",
+                    "became-folder",
+                    "became-repository",
+                    "became-fifo",
+                    "became-staged",
+                    "became-ignored",
+                    "swapped-late",
+                ] {
+                    write(workspace, file, "x");
+                }
+                let outside = workspace.parent().unwrap().join("outside");
+                write(&outside, "kept", "kept");
+                std::os::unix::fs::symlink(&outside, workspace.join("link")).unwrap();
+            },
+            move |_, supervisor| {
+                supervisor.with_work_probe(move |point| {
+                    // Right before the last file is reached a folder with
+                    // content takes its place.
+                    if point == WorkPoint::Deleting(8) {
+                        if let Some(root) = target.lock().unwrap().as_ref() {
+                            fs::remove_file(root.join("swapped-late")).unwrap();
+                            write(root, "swapped-late/inner", "kept");
+                        }
+                    }
+                })
+            },
+        );
+        let root = peer.root.clone();
+        *swap.lock().unwrap() = Some(root.clone());
+        let items = peer.recorded(&paths(&[
+            "plain",
+            "folder/last",
+            "became-folder",
+            "became-repository",
+            "became-fifo",
+            "became-staged",
+            "became-ignored",
+            "link",
+            "swapped-late",
+        ]));
+        for file in ["became-folder", "became-repository", "became-fifo"] {
+            fs::remove_file(root.join(file)).unwrap();
+        }
+        write(&root, "became-folder/inner", "kept");
+        repository(&root.join("became-repository"), &["inner"]);
+        assert!(Command::new("mkfifo")
+            .arg(root.join("became-fifo"))
+            .status()
+            .unwrap()
+            .success());
+        run(&root, &["add", "became-staged"]);
+        fs::write(root.join(".git/info/exclude"), "became-ignored\n").unwrap();
+        let results = peer.delete(&items);
+        assert_eq!(results[0], DeletedWire::Deleted);
+        assert_eq!(results[1], DeletedWire::Deleted);
+        for (at, result) in results.iter().enumerate().take(7).skip(2) {
+            assert!(
+                matches!(result, DeletedWire::Skipped(_)),
+                "{at}: {result:?}"
+            );
+        }
+        assert_eq!(results[7], DeletedWire::Deleted);
+        assert!(matches!(results[8], DeletedWire::Skipped(_)));
+        assert!(!root.join("plain").exists());
+        assert!(root.join("folder").is_dir(), "an emptied folder is kept");
+        assert_eq!(read(&root, "became-folder/inner"), "kept");
+        assert!(root.join("became-repository/.git").exists());
+        assert!(root.join("became-fifo").symlink_metadata().is_ok());
+        assert!(root.join("became-staged").exists());
+        assert!(root.join("became-ignored").exists());
+        assert_eq!(read(&root, "swapped-late/inner"), "kept");
+        assert!(root.join("link").symlink_metadata().is_err());
+        let outside = root.parent().unwrap().join("outside");
+        assert_eq!(read(&outside, "kept"), "kept", "a link is the link");
+        peer.close();
+    }
+
+    #[test]
+    fn untracked_groups_are_read_once_again_when_they_expire_and_skipped_when_unread() {
+        if crate::isolated_home::isolated("discard::untracked_groups_are_read_once_again_when_they_expire_and_skipped_when_unread") {
+            return;
+        }
+        let names: Vec<String> = (0..150).map(|n| format!("u{n:03}")).collect();
+        let all = names.clone();
+        let place = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+        let probe_place = Arc::clone(&place);
+        let mut peer = Peer::start(
+            move |workspace| {
+                repository(workspace, &["a.txt"]);
+                for name in &all {
+                    write(workspace, name, "x");
+                }
+            },
+            move |base, supervisor| {
+                let log = base.join("reads");
+                let fail = base.join("fail");
+                supervisor
+                    .with_git_runner(wrapped(
+                        base,
+                        &format!(
+                            "case \"$*\" in *' status '*) echo status >> '{}'; [ -e '{}' ] && exit 3 ;; esac",
+                            log.display(),
+                            fail.display()
+                        ),
+                    ))
+                    .with_work_probe(move |point| {
+                        let place = probe_place.lock().unwrap();
+                        let Some(root) = place.as_ref() else { return };
+                        match point {
+                            // After the second group was read, and then past its
+                            // life: what is staged meanwhile is seen.
+                            WorkPoint::Deleting(70) => {
+                                thread::sleep(Duration::from_millis(3_200));
+                                run(root, &["add", "u071"]);
+                            }
+                            WorkPoint::Deleting(128) => fs::write(&fail, "").unwrap(),
+                            _ => {}
+                        }
+                    })
+            },
+        );
+        let root = peer.root.clone();
+        let items = peer.recorded(&paths(&names));
+        *place.lock().unwrap() = Some(root.clone());
+        let log = peer.base().join("reads");
+        let _ = fs::remove_file(&log);
+        let results = peer.delete(&items);
+        for (at, result) in results.iter().enumerate() {
+            let expected = match at {
+                71 => DeletedWire::Skipped(SkipWire::NoLongerAsConfirmed),
+                128.. => DeletedWire::Skipped(SkipWire::StateUnread),
+                _ => DeletedWire::Deleted,
+            };
+            assert_eq!(*result, expected, "{at}");
+            assert_eq!(
+                root.join(&names[at]).exists(),
+                expected != DeletedWire::Deleted
+            );
+        }
+        // Once per group, once more for the expired one, and one failed read.
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 4);
+        peer.close();
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_written_refuses_and_leftover_lists_go_at_the_start() {
+        if crate::isolated_home::isolated(
+            "discard::a_list_that_cannot_be_written_refuses_and_leftover_lists_go_at_the_start",
+        ) {
+            return;
+        }
+        let lists = made_platform::AppPaths::resolve(&made_platform::PathsInputs::from_env(
+            made_platform::PlatformFamily::current(),
+        ))
+        .unwrap()
+        .temp_dir
+        .join("git-lists");
+        fs::create_dir_all(&lists).unwrap();
+        let leftover = lists.join(format!("made-input-{}", "0f".repeat(16)));
+        fs::write(&leftover, "ab").unwrap();
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["abc", "ab/f"]);
+                write(workspace, "abc", "edited\n");
+                write(workspace, "ab/f", "edited\n");
+            },
+            |base, supervisor| {
+                let file = base.join("not-a-folder");
+                fs::write(&file, "").unwrap();
+                supervisor.with_git_runner(slow(base, RESTORE, 0).with_list_directory(file))
+            },
+        );
+        assert!(!leftover.exists(), "removed at companion start");
+        let root = peer.root.clone();
+        let rows = peer.recorded(&lettered(&[("abc", 'M')]));
+        assert!(matches!(
+            peer.run(DiscardVerb::Restore, &rows),
+            DiscardAnswer::Refused(DiscardRefusal::Refused { .. })
+        ));
+        assert!(!peer.base().join("started").exists(), "git was not started");
+        assert_eq!(read(&root, "abc"), "edited\n");
+        assert_eq!(read(&root, "ab/f"), "edited\n");
+        peer.close();
+    }
+
+    #[test]
+    fn a_transport_the_repository_allows_never_runs_on_the_server() {
+        if crate::isolated_home::isolated(
+            "discard::a_transport_the_repository_allows_never_runs_on_the_server",
+        ) {
+            return;
+        }
+        let mut peer = Peer::start(
+            |workspace| {
+                let source = workspace.parent().unwrap().join("source");
+                repository(&source, &["f", "h"]);
+                run(&source, &["config", "uploadpack.allowFilter", "true"]);
+                fs::remove_dir(workspace).unwrap();
+                run(
+                    workspace.parent().unwrap(),
+                    &[
+                        "clone",
+                        "-q",
+                        "--no-checkout",
+                        "--filter=blob:none",
+                        &format!("file://{}", source.display()),
+                        "work",
+                    ],
+                );
+                run(workspace, &["read-tree", "HEAD"]);
+                write(workspace, "f", "edited\n");
+                write(workspace, "h", "staged\n");
+                run(workspace, &["add", "h"]);
+                write(workspace, "h", "edited\n");
+                run(workspace, &["config", "remote.origin.url", "x"]);
+                run(workspace, &["config", "remote.origin.vcs", "evil"]);
+                run(workspace, &["config", "protocol.evil.allow", "always"]);
+            },
+            |base, supervisor| {
+                let helper = base.join("git-remote-evil");
+                fs::write(
+                    &helper,
+                    format!(
+                        "#!/bin/sh\ntouch '{}'\nexit 1\n",
+                        base.join("ran").display()
+                    ),
+                )
+                .unwrap();
+                fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+                // As a git before 2.45, which ignores the variable.
+                supervisor.with_git_runner(wrapped(
+                    base,
+                    &format!(
+                        "PATH='{}':\"$PATH\"; export PATH; unset GIT_NO_LAZY_FETCH",
+                        base.display()
+                    ),
+                ))
+            },
+        );
+        let root = peer.root.clone();
+        let rows = peer.recorded(&lettered(&[("f", 'M'), ("h", 'M')]));
+        let results = peer.write(DiscardVerb::Restore, &rows);
+        assert!(matches!(
+            results[0],
+            OutcomeWire::Skipped(SkipWire::MissingContent | SkipWire::UnknownContent)
+        ));
+        assert_eq!(read(&root, "f"), "edited\n");
+        peer.run(DiscardVerb::Unstage, &lettered(&[("h", 'M')]));
+        assert!(!peer.base().join("ran").exists(), "a transport ran");
+        peer.close();
+    }
+
+    #[test]
+    fn closing_during_a_git_write_lets_it_finish_and_says_so() {
+        if crate::isolated_home::isolated(
+            "discard::closing_during_a_git_write_lets_it_finish_and_says_so",
+        ) {
+            return;
+        }
+        // More files than one git process restores.
+        let names: Vec<String> = (0..150).map(|n| format!("f{n:03}")).collect();
+        let all = names.clone();
+        let mut peer = Peer::start(
+            move |workspace| {
+                let files: Vec<&str> = all.iter().map(String::as_str).collect();
+                repository(workspace, &files);
+                for file in files {
+                    write(workspace, file, "edited\n");
+                }
+                write(workspace, "untracked", "kept");
+            },
+            |base, supervisor| supervisor.with_git_runner(slow(base, RESTORE, 1)),
+        );
+        let (root, runtime) = (peer.root.clone(), peer.session.runtime.clone());
+        let rows: Vec<(&str, char)> = names.iter().map(|name| (name.as_str(), 'M')).collect();
+        let rows = peer.recorded(&lettered(&rows));
+        peer.start_job(DiscardVerb::Restore, &rows);
+        let started = peer.base().join("started");
+        until("git's start", || started.exists());
+        assert_eq!(
+            peer.close(),
+            Operation::Closed {
+                confirmed: true,
+                write_continues: true
+            }
+        );
+        for name in &names {
+            assert_eq!(read(&root, name), format!("{name}\n"));
+        }
+        // The later steps are the client's to start: none did.
+        assert_eq!(read(&root, "untracked"), "kept");
+        assert!(!runtime.exists());
+    }
+
+    #[test]
+    fn closing_during_an_unstage_lets_it_finish_and_says_so() {
+        if crate::isolated_home::isolated(
+            "discard::closing_during_an_unstage_lets_it_finish_and_says_so",
+        ) {
+            return;
+        }
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["a.txt"]);
+                write(workspace, "a.txt", "staged\n");
+                run(workspace, &["add", "a.txt"]);
+            },
+            |base, supervisor| supervisor.with_git_runner(slow(base, UNSTAGE, 2)),
+        );
+        let root = peer.root.clone();
+        peer.start_job(DiscardVerb::Unstage, &lettered(&[("a.txt", 'M')]));
+        let started = peer.base().join("started");
+        until("git's start", || started.exists());
+        assert!(matches!(
+            peer.close(),
+            Operation::Closed {
+                write_continues: true,
+                ..
+            }
+        ));
+        assert_eq!(status(&root), " M a.txt\n");
+        assert_eq!(read(&root, "a.txt"), "staged\n");
+    }
+
+    #[test]
+    fn closing_during_a_deletion_stops_it_between_two_files() {
+        if crate::isolated_home::isolated(
+            "discard::closing_during_a_deletion_stops_it_between_two_files",
+        ) {
+            return;
+        }
+        let names: Vec<String> = (0..100).map(|n| format!("u{n:03}")).collect();
+        let all = names.clone();
+        let reached = Arc::new(AtomicUsize::new(0));
+        let go = Arc::new(AtomicBool::new(false));
+        let (seen, gate) = (Arc::clone(&reached), Arc::clone(&go));
+        let mut peer = Peer::start(
+            move |workspace| {
+                repository(workspace, &["a.txt"]);
+                for name in &all {
+                    write(workspace, name, name);
+                }
+            },
+            move |_, supervisor| {
+                supervisor.with_work_probe(move |point| {
+                    if let WorkPoint::Deleting(at) = point {
+                        seen.store(at, Ordering::SeqCst);
+                        while at == 70 && !gate.load(Ordering::SeqCst) {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                })
+            },
+        );
+        let (root, runtime) = (peer.root.clone(), peer.session.runtime.clone());
+        let items = peer.recorded(&paths(&names));
+        let job = peer.start_job(DiscardVerb::Delete, &items);
+        until("the 70th file", || reached.load(Ordering::SeqCst) == 70);
+        assert_eq!(
+            peer.running(),
+            Some(RunningWrite {
+                write_id: job,
+                kind: WriteKind::Delete
+            })
+        );
+        // Released only once the close was answered: what answered it did not
+        // wait for the file.
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            go.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(
+            peer.close(),
+            Operation::Closed {
+                confirmed: true,
+                write_continues: false
+            }
+        );
+        release.join().unwrap();
+        for (at, name) in names.iter().enumerate() {
+            assert_eq!(root.join(name).exists(), at >= 70, "{name}");
+        }
+        for name in &names[70..] {
+            assert_eq!(read(&root, name), *name);
+        }
+        assert!(!runtime.exists());
+    }
+
+    #[test]
+    fn closing_while_a_group_of_untracked_files_is_read_deletes_no_more() {
+        if crate::isolated_home::isolated(
+            "discard::closing_while_a_group_of_untracked_files_is_read_deletes_no_more",
+        ) {
+            return;
+        }
+        let names: Vec<String> = (0..10).map(|n| format!("u{n}")).collect();
+        let all = names.clone();
+        let mut peer = Peer::start(
+            move |workspace| {
+                repository(workspace, &["a.txt"]);
+                for name in &all {
+                    write(workspace, name, name);
+                }
+            },
+            |base, supervisor| supervisor.with_git_runner(slow(base, "*' status '*", 6)),
+        );
+        let root = peer.root.clone();
+        let items = peer.recorded(&paths(&names));
+        peer.start_job(DiscardVerb::Delete, &items);
+        let started = peer.base().join("started");
+        until("git's start", || started.exists());
+        let began = Instant::now();
+        assert!(matches!(
+            peer.close(),
+            Operation::Closed {
+                write_continues: false,
+                ..
+            }
+        ));
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "the read is stopped with it"
+        );
+        for name in &names {
+            assert!(root.join(name).exists());
+        }
+    }
+
+    #[test]
+    fn a_dropped_connection_leaves_a_deletion_running_under_the_lease() {
+        if crate::isolated_home::isolated(
+            "discard::a_dropped_connection_leaves_a_deletion_running_under_the_lease",
+        ) {
+            return;
+        }
+        let names: Vec<String> = (0..80).map(|n| format!("u{n:03}")).collect();
+        let all = names.clone();
+        let reached = Arc::new(AtomicUsize::new(0));
+        let go = Arc::new(AtomicBool::new(false));
+        let (seen, gate) = (Arc::clone(&reached), Arc::clone(&go));
+        let mut peer = Peer::start(
+            move |workspace| {
+                repository(workspace, &["a.txt"]);
+                for name in &all {
+                    write(workspace, name, name);
+                }
+            },
+            move |_, supervisor| {
+                supervisor.with_work_probe(move |point| {
+                    if let WorkPoint::Deleting(at) = point {
+                        seen.store(at, Ordering::SeqCst);
+                        while at == 40 && !gate.load(Ordering::SeqCst) {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                })
+            },
+        );
+        let root = peer.root.clone();
+        let items = peer.recorded(&paths(&names));
+        let job = peer.start_job(DiscardVerb::Delete, &items);
+        until("the 40th file", || reached.load(Ordering::SeqCst) == 40);
+        peer.drop_connection();
+        thread::sleep(Duration::from_millis(300));
+        go.store(true, Ordering::SeqCst);
+        until("the last file", || !root.join("u079").exists());
+        peer.reattach();
+        // Its result is still there, and nothing of it ran twice.
+        let (parts, _) = peer.wait(job);
+        assert_eq!(parts, 1);
+        assert_eq!(peer.running(), None);
+        for name in &names {
+            assert!(!root.join(name).exists());
+        }
+        assert_eq!(read(&root, "a.txt"), "a.txt\n");
+        peer.close();
+    }
+
+    #[test]
+    fn the_lease_end_stops_git_and_its_children_and_no_later_group_starts() {
+        if crate::isolated_home::isolated(
+            "discard::the_lease_end_stops_git_and_its_children_and_no_later_group_starts",
+        ) {
+            return;
+        }
+        let names: Vec<String> = (0..130).map(|n| format!("f{n:03}")).collect();
+        let all = names.clone();
+        let mut peer = Peer::start(
+            move |workspace| {
+                let files: Vec<&str> = all.iter().map(String::as_str).collect();
+                repository(workspace, &files);
+                for file in files {
+                    write(workspace, file, "edited\n");
+                }
+            },
+            |base, supervisor| {
+                // A git that waits behind a child of its own.
+                let git = wrapped(
+                    base,
+                    &format!(
+                        "case \"$*\" in {RESTORE}) echo $$ >> '{0}'; sleep 60 & echo $! >> '{0}'; wait ;; esac",
+                        base.join("pids").display()
+                    ),
+                );
+                supervisor
+                    .with_git_runner(git)
+                    .with_waits(Duration::from_secs(12), DISCARD_IDLE)
+            },
+        );
+        let (root, runtime) = (peer.root.clone(), peer.session.runtime.clone());
+        let rows: Vec<(&str, char)> = names.iter().map(|name| (name.as_str(), 'M')).collect();
+        let rows = peer.recorded(&lettered(&rows));
+        peer.start_job(DiscardVerb::Restore, &rows);
+        let pids = peer.base().join("pids");
+        let running = || -> Vec<u32> {
+            fs::read_to_string(&pids)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.parse().ok())
+                .collect()
+        };
+        until("git and its child", || running().len() == 2);
+        peer.drop_connection();
+        let began = Instant::now();
+        peer.session.ended();
+        assert!(began.elapsed() < Duration::from_secs(25));
+        let found = running();
+        assert_eq!(found.len(), 2, "no later group started");
+        until("git's end", || {
+            found.iter().all(|pid| !super::process_alive(*pid))
+        });
+        for name in &names {
+            assert_eq!(read(&root, name), "edited\n");
+        }
+        assert!(!runtime.exists());
+        assert!(!root.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn a_large_transfer_and_a_slow_write_delay_neither_keys_nor_output_nor_heartbeats() {
+        if crate::isolated_home::isolated("discard::a_large_transfer_and_a_slow_write_delay_neither_keys_nor_output_nor_heartbeats") {
+            return;
+        }
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["a.txt"]);
+                write(workspace, "a.txt", "edited\n");
+            },
+            |base, supervisor| supervisor.with_git_runner(slow(base, RESTORE, 12)),
+        );
+        live::prompt_until(&mut peer.stream, &mut Vec::new());
+        let rows = peer.recorded(&lettered(&[("a.txt", 'M')]));
+        let write_job = peer.start_job(DiscardVerb::Restore, &rows);
+        // 40,000 paths, several megabytes each way.
+        let names: Vec<String> = (0..40_000)
+            .map(|n| format!("an/absent/folder/with a long enough name {n:07}"))
+            .collect();
+        let items = paths(&names);
+        let bytes = items.encode(DiscardVerb::Record).unwrap();
+        assert!(bytes.len() > 2 * 1024 * 1024);
+        let begin = peer.begin(1, DiscardVerb::Record, &items, &bytes);
+        assert_eq!(peer.ask(begin), Operation::Ack);
+        let parts = discard_parts(bytes.len() as u64);
+        let worst = std::cell::Cell::new(Duration::ZERO);
+        let key = |peer: &mut Peer, n: u32| {
+            let began = Instant::now();
+            let identity = peer.identity();
+            let text = format!("echo k$(({n}+1000000))\n");
+            let data = Chunk::new(text.into_bytes()).unwrap();
+            peer.send_as(identity, Operation::TerminalInput { data });
+            live::output_until(
+                &mut peer.stream,
+                &mut Vec::new(),
+                &format!("k{}", n + 1_000_000),
+            );
+            worst.set(worst.get().max(began.elapsed()));
+        };
+        for part in 0..parts {
+            let chunk = Operation::DiscardChunk {
+                transfer_id: 1,
+                part,
+                data: discard_part(&bytes, part).unwrap(),
+            };
+            assert_eq!(peer.ask(chunk), Operation::Ack);
+            if part % 12 == 0 {
+                key(&mut peer, part);
+            }
+        }
+        let Operation::DiscardStarted { job_id, .. } =
+            peer.ask(Operation::DiscardStart { transfer_id: 1 })
+        else {
+            panic!("not started")
+        };
+        while peer.state(job_id) == DiscardJobState::Running {
+            key(&mut peer, 5000);
+        }
+        let (parts, total) = peer.wait(job_id);
+        let mut progress = DiscardProgress::new(parts, total, MAX_DISCARD_ANSWER_BYTES).unwrap();
+        for part in 0..parts {
+            let data = peer.part(job_id, part).unwrap();
+            progress.append(part, &data).unwrap();
+            if part % 12 == 0 {
+                key(&mut peer, 6000 + part);
+                let began = Instant::now();
+                assert_eq!(peer.ask(Operation::Heartbeat), Operation::Ack);
+                worst.set(worst.get().max(began.elapsed()));
+            }
+        }
+        assert!(matches!(
+            DiscardAnswer::decode(DiscardVerb::Record, &items, &progress.finish().unwrap()),
+            Ok(DiscardAnswer::Recorded { records }) if records.len() == 40_000
+        ));
+        assert_eq!(peer.state(write_job), DiscardJobState::Running);
+        assert!(
+            worst.get() < Duration::from_millis(1_500),
+            "a key waited {worst:?}"
+        );
+        peer.finish(write_job, DiscardVerb::Restore, &rows);
+        peer.close();
+    }
+
+    #[test]
+    fn a_worker_that_fails_releases_the_gate_and_reports_an_unknown_outcome() {
+        if crate::isolated_home::isolated(
+            "discard::a_worker_that_fails_releases_the_gate_and_reports_an_unknown_outcome",
+        ) {
+            return;
+        }
+        let failing = Arc::new(std::sync::Mutex::new(None::<WorkPoint>));
+        let probe = Arc::clone(&failing);
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["a.txt", "b.txt"]);
+                write(workspace, "a.txt", "edited\n");
+                write(workspace, "b.txt", "edited\n");
+                write(workspace, "u", "x");
+                write(workspace, "v", "x");
+            },
+            move |_, supervisor| {
+                supervisor.with_work_probe(move |point| {
+                    assert!(*probe.lock().unwrap_or_else(|p| p.into_inner()) != Some(point));
+                })
+            },
+        );
+        let root = peer.root.clone();
+        let set = |point| *failing.lock().unwrap_or_else(|p| p.into_inner()) = point;
+        let unknown = |answer: &DiscardAnswer| {
+            matches!(
+                answer,
+                DiscardAnswer::Refused(DiscardRefusal::Unknown { .. })
+            )
+        };
+        let rows = peer.recorded(&lettered(&[("a.txt", 'M')]));
+        let files = peer.recorded(&paths(&["u", "v"]));
+        set(Some(WorkPoint::BeforeWrite(WriteKind::Restore)));
+        assert!(unknown(&peer.run(DiscardVerb::Restore, &rows)));
+        assert_eq!(peer.running(), None);
+        assert_eq!(read(&root, "a.txt"), "edited\n");
+        set(Some(WorkPoint::AfterWrite(WriteKind::Restore)));
+        assert!(unknown(&peer.run(DiscardVerb::Restore, &rows)));
+        assert_eq!(read(&root, "a.txt"), "a.txt\n", "what was written stays");
+        set(Some(WorkPoint::Deleting(1)));
+        assert!(unknown(&peer.run(DiscardVerb::Delete, &files)));
+        assert!(!root.join("u").exists() && root.join("v").exists());
+        set(Some(WorkPoint::Recording));
+        assert!(unknown(&peer.run(DiscardVerb::Record, &paths(&["a.txt"]))));
+        set(Some(WorkPoint::BeforeWrite(WriteKind::Branch)));
+        let (branch, fresh) = peer.branch("one");
+        assert!(fresh);
+        until("the failed branch write", || peer.running().is_none());
+        assert!(matches!(
+            peer.ask(Operation::BranchWriteStatus { write_id: branch }),
+            Operation::BranchWriteState {
+                state: WriteState::Finished { .. },
+                ..
+            }
+        ));
+        // Afterwards both kinds of write start again.
+        set(None);
+        assert!(peer.branch("two").1);
+        until("the branch write", || peer.running().is_none());
+        let rows = peer.recorded(&lettered(&[("b.txt", 'M')]));
+        assert_eq!(peer.write(DiscardVerb::Restore, &rows), [OutcomeWire::Done]);
+        peer.close();
+    }
+
+    #[test]
+    fn a_status_that_cannot_be_read_whole_refuses_every_discard_on_the_server() {
+        if crate::isolated_home::isolated(
+            "discard::a_status_that_cannot_be_read_whole_refuses_every_discard_on_the_server",
+        ) {
+            return;
+        }
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["a.txt"]);
+                write(workspace, "a.txt", "edited\n");
+                write(workspace, "s.txt", "staged\n");
+                run(workspace, &["add", "s.txt"]);
+                write(workspace, "u", "x");
+            },
+            |base, supervisor| {
+                supervisor.with_git_runner(wrapped(
+                    base,
+                    "case \"$*\" in *' status '*) printf 'M  cut'; exit 0 ;; esac",
+                ))
+            },
+        );
+        let root = peer.root.clone();
+        let rows = peer.recorded(&lettered(&[("a.txt", 'M')]));
+        let files = peer.recorded(&paths(&["u"]));
+        for (verb, items) in [
+            (DiscardVerb::Restore, &rows),
+            (DiscardVerb::Unstage, &lettered(&[("s.txt", 'A')])),
+            (DiscardVerb::Check, &DiscardItems::default()),
+        ] {
+            assert!(
+                matches!(
+                    peer.run(verb, items),
+                    DiscardAnswer::Refused(DiscardRefusal::Refused { .. })
+                ),
+                "{verb:?}"
+            );
+        }
+        assert_eq!(
+            peer.delete(&files),
+            [DeletedWire::Skipped(SkipWire::StateUnread)]
+        );
+        assert_eq!(read(&root, "a.txt"), "edited\n");
+        assert!(root.join("u").exists());
+        assert!(status(&root).contains("A  s.txt"));
+        peer.close();
+    }
+
+    #[test]
+    fn a_restore_in_the_place_of_something_else_is_skipped_on_the_server() {
+        if crate::isolated_home::isolated(
+            "discard::a_restore_in_the_place_of_something_else_is_skipped_on_the_server",
+        ) {
+            return;
+        }
+        let mut peer = Peer::plain(|workspace| {
+            repository(workspace, &["folder", "socket", "parent/f", "ok"]);
+            for file in ["folder", "socket", "parent/f"] {
+                fs::remove_file(workspace.join(file)).unwrap();
+            }
+            write(workspace, "folder/inner", "kept");
+            fs::remove_dir(workspace.join("parent")).unwrap();
+            let outside = workspace.parent().unwrap().join("outside");
+            fs::create_dir(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, workspace.join("parent")).unwrap();
+            write(workspace, "ok", "edited\n");
+        });
+        let root = peer.root.clone();
+        let _socket = std::env::set_current_dir(&root)
+            .and_then(|()| UnixListener::bind("socket"))
+            .unwrap();
+        let rows = peer.recorded(&lettered(&[
+            ("folder", 'D'),
+            ("socket", 'D'),
+            ("parent/f", 'D'),
+            ("ok", 'M'),
+        ]));
+        let results = peer.write(DiscardVerb::Restore, &rows);
+        for result in &results[..3] {
+            assert!(matches!(result, OutcomeWire::Skipped(_)), "{results:?}");
+        }
+        assert_eq!(results[3], OutcomeWire::Done);
+        assert_eq!(read(&root, "folder/inner"), "kept");
+        assert!(!root.parent().unwrap().join("outside/f").exists());
+        assert!(root.join("socket").symlink_metadata().is_ok());
+        assert_eq!(
+            fs::read_link(root.join("parent")).unwrap().file_name(),
+            Some(OsStr::from_bytes(b"outside"))
+        );
+        peer.close();
+    }
+
+    #[test]
+    fn a_seal_holds_for_one_state_and_one_working_tree() {
+        if crate::isolated_home::isolated(
+            "discard::a_seal_holds_for_one_state_and_one_working_tree",
+        ) {
+            return;
+        }
+        let mut peer = Peer::plain(|workspace| {
+            for name in ["one", "two"] {
+                let place = workspace.join(name);
+                repository(&place, &["a.txt", "gone.txt"]);
+                write(&place, "a.txt", "edited\n");
+                fs::remove_file(place.join("gone.txt")).unwrap();
+            }
+        });
+        let work = peer.root.clone();
+        let changed = [OutcomeWire::Skipped(SkipWire::ChangedSinceAsked)];
+        let show = |peer: &mut Peer, name: &str| {
+            peer.select(&work.join(name));
+            peer.toplevel = work.join(name);
+        };
+        show(&mut peer, "one");
+        let root = peer.root.clone();
+        // The state of the file as it is now, under the seal of what it was.
+        let asked = peer.recorded(&lettered(&[("a.txt", 'M')]));
+        write(&root, "a.txt", "written meanwhile\n");
+        let now = peer.recorded(&lettered(&[("a.txt", 'M')]));
+        let json = |items: &DiscardItems| serde_json::to_value(items).unwrap();
+        let mut forged = json(&asked);
+        forged[0]["r"]["s"] = json(&now)[0]["r"]["s"].clone();
+        let forged: DiscardItems = serde_json::from_value(forged).unwrap();
+        assert_eq!(peer.write(DiscardVerb::Restore, &forged), changed);
+        assert_eq!(read(&root, "a.txt"), "written meanwhile\n");
+        // A file that is absent under the same name in another working tree.
+        let absent = peer.recorded(&lettered(&[("gone.txt", 'D')]));
+        show(&mut peer, "two");
+        assert_eq!(peer.write(DiscardVerb::Restore, &absent), changed);
+        assert!(!work.join("two/gone.txt").exists());
+        show(&mut peer, "one");
+        assert_eq!(
+            peer.write(DiscardVerb::Restore, &absent),
+            [OutcomeWire::Done]
+        );
+        peer.close();
+    }
+
+    #[test]
+    fn a_root_that_was_replaced_by_a_link_is_refused() {
+        if crate::isolated_home::isolated("discard::a_root_that_was_replaced_by_a_link_is_refused")
+        {
+            return;
+        }
+        let mut peer = Peer::plain(|workspace| {
+            repository(workspace, &["sub/a.txt", "other/a.txt"]);
+            write(workspace, "other/a.txt", "edited\n");
+            write(workspace, "sub/a.txt", "edited\n");
+        });
+        let top = peer.root.clone();
+        let rows = peer.recorded(&lettered(&[("other/a.txt", 'M')]));
+        peer.select(&top.join("sub"));
+        // The root now leads to another folder of the same working tree.
+        fs::rename(top.join("sub"), top.join("moved")).unwrap();
+        std::os::unix::fs::symlink(top.join("other"), top.join("sub")).unwrap();
+        for (verb, items) in [
+            (DiscardVerb::Check, DiscardItems::default()),
+            (DiscardVerb::Record, paths(&["other/a.txt"])),
+            (DiscardVerb::Record, paths(&["sub/a.txt"])),
+            (DiscardVerb::Restore, rows),
+        ] {
+            assert!(invalid(&peer.run(verb, &items)), "{verb:?}");
+        }
+        assert_eq!(read(&top, "other/a.txt"), "edited\n");
+        peer.close();
+    }
+
+    #[test]
+    fn what_idles_is_dropped_by_itself_and_what_runs_or_was_written_is_not() {
+        if crate::isolated_home::isolated(
+            "discard::what_idles_is_dropped_by_itself_and_what_runs_or_was_written_is_not",
+        ) {
+            return;
+        }
+        let idle = Duration::from_millis(700);
+        let past = idle * 2;
+        let slow_recording = Arc::new(AtomicBool::new(false));
+        let slow = Arc::clone(&slow_recording);
+        let held = Arc::new(std::sync::Mutex::new(Arc::default()));
+        let kept = Arc::clone(&held);
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["a.txt"]);
+                write(workspace, "a.txt", "edited\n");
+                for n in 0..400 {
+                    write(workspace, &format!("f{n}"), "x");
+                }
+            },
+            move |_, supervisor| {
+                *kept.lock().unwrap() = supervisor.discard_bytes_held();
+                supervisor
+                    .with_waits(DETACHED_LEASE, idle)
+                    .with_work_probe(move |point| {
+                        if point == WorkPoint::Recording && slow.swap(false, Ordering::SeqCst) {
+                            thread::sleep(past);
+                        }
+                    })
+            },
+        );
+        let held: Arc<std::sync::atomic::AtomicU64> = held.lock().unwrap().clone();
+        let names: Vec<String> = (0..400).map(|n| format!("f{n}")).collect();
+        let items = paths(&names);
+        // A running job is kept without a word from the client.
+        slow_recording.store(true, Ordering::SeqCst);
+        let running = peer.start_job(DiscardVerb::Record, &items);
+        thread::sleep(past - Duration::from_millis(300));
+        assert_eq!(peer.state(running), DiscardJobState::Running);
+        peer.finish(running, DiscardVerb::Record, &items);
+        // A write's answer waits for its client.
+        let rows = peer.recorded(&lettered(&[("a.txt", 'M')]));
+        let job = peer.start_job(DiscardVerb::Restore, &rows);
+        peer.wait(job);
+        thread::sleep(past);
+        assert!(matches!(
+            peer.finish(job, DiscardVerb::Restore, &rows),
+            DiscardAnswer::Written { results, .. } if results[0].result == OutcomeWire::Done
+        ));
+        // A half read answer does not keep the others from being read, even
+        // while the client still asks about it.
+        let one = peer.start_job(DiscardVerb::Record, &items);
+        let two = peer.start_job(DiscardVerb::Record, &items);
+        peer.wait(one);
+        peer.wait(two);
+        assert!(peer.part(one, 0).is_ok());
+        assert_eq!(peer.part(two, 0), Err(ErrorCode::Limit));
+        let limit = Instant::now() + past;
+        while Instant::now() < limit {
+            peer.state(one);
+            peer.state(two);
+            thread::sleep(Duration::from_millis(50));
+        }
+        peer.finish(two, DiscardVerb::Record, &items);
+        assert_eq!(peer.part(one, 1), Err(ErrorCode::InvalidRequest));
+        // An abandoned transfer gives back what it held, unasked.
+        assert_eq!(held.load(Ordering::SeqCst), 0);
+        let bytes = items.encode(DiscardVerb::Record).unwrap();
+        let begin = peer.begin(1, DiscardVerb::Record, &items, &bytes);
+        assert_eq!(peer.ask(begin), Operation::Ack);
+        assert_eq!(held.load(Ordering::SeqCst), bytes.len() as u64);
+        until("the transfer's end", || held.load(Ordering::SeqCst) == 0);
+        peer.close();
+    }
+
+    #[test]
+    fn the_bytes_of_a_running_job_count_until_it_ends() {
+        if crate::isolated_home::isolated("discard::the_bytes_of_a_running_job_count_until_it_ends")
+        {
+            return;
+        }
+        let hold = Arc::new(AtomicBool::new(true));
+        let held = Arc::clone(&hold);
+        let mut peer = Peer::start(
+            |workspace| repository(workspace, &["a.txt"]),
+            move |_, supervisor| {
+                supervisor.with_work_probe(move |point| {
+                    while point == WorkPoint::Recording && held.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                })
+            },
+        );
+        let items = DiscardItems(
+            (0..9_000)
+                .map(|n| DiscardItem::path(git_path(format!("{n:04000}"))))
+                .collect(),
+        );
+        let bytes = items.encode(DiscardVerb::Record).unwrap();
+        assert!(bytes.len() as u64 > MAX_DISCARD_BYTES / 2);
+        let pieces: Vec<&[u8]> = bytes.chunks(MAX_CHUNK_BYTES).collect();
+        let begin = |peer: &Peer, transfer_id, total: u64, parts| Operation::DiscardBegin {
+            transfer_id,
+            verb: DiscardVerb::Record,
+            root: wire(&peer.root),
+            toplevel: wire(&peer.root),
+            paths: 9_000,
+            parts,
+            total,
+        };
+        let first = begin(&peer, 1, bytes.len() as u64, pieces.len() as u32);
+        assert_eq!(peer.ask(first), Operation::Ack);
+        for (part, piece) in pieces.iter().enumerate() {
+            let chunk = Operation::DiscardChunk {
+                transfer_id: 1,
+                part: part as u32,
+                data: Chunk::new(piece.to_vec()).unwrap(),
+            };
+            assert_eq!(peer.ask(chunk), Operation::Ack);
+        }
+        let Operation::DiscardStarted { job_id, .. } =
+            peer.ask(Operation::DiscardStart { transfer_id: 1 })
+        else {
+            panic!("not started")
+        };
+        let second = begin(&peer, 2, bytes.len() as u64, pieces.len() as u32);
+        assert_eq!(error_of(&peer.ask(second.clone())), Some(ErrorCode::Limit));
+        // Also after its client dropped it: its thread still holds them.
+        assert_eq!(
+            peer.ask(Operation::DiscardCancel { job_id }),
+            Operation::Ack
+        );
+        assert_eq!(error_of(&peer.ask(second.clone())), Some(ErrorCode::Limit));
+        hold.store(false, Ordering::SeqCst);
+        until("the bytes", || peer.ask(second.clone()) == Operation::Ack);
+        peer.close();
+    }
+
+    #[test]
+    fn the_supervisor_ends_only_after_its_worker() {
+        if crate::isolated_home::isolated("discard::the_supervisor_ends_only_after_its_worker") {
+            return;
+        }
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (seen, gate) = (Arc::clone(&reached), Arc::clone(&release));
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["a.txt"]);
+                write(workspace, "a.txt", "edited\n");
+            },
+            move |_, supervisor| {
+                supervisor
+                    .with_waits(Duration::from_secs(6), DISCARD_IDLE)
+                    .with_work_probe(move |point| {
+                        if point == WorkPoint::AfterWrite(WriteKind::Restore) {
+                            seen.store(true, Ordering::SeqCst);
+                            while !gate.load(Ordering::SeqCst) {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                    })
+            },
+        );
+        let rows = peer.recorded(&lettered(&[("a.txt", 'M')]));
+        peer.start_job(DiscardVerb::Restore, &rows);
+        until("the end of the write", || reached.load(Ordering::SeqCst));
+        let shell = peer.shell_pid();
+        peer.drop_connection();
+        // The lease has ended once the child is gone; the worker has not.
+        until("the lease end", || !super::process_alive(shell));
+        thread::sleep(Duration::from_millis(1_000));
+        assert!(peer.session.is_running(), "ended under its worker");
+        assert!(peer.session.runtime.exists());
+        release.store(true, Ordering::SeqCst);
+        until("the end", || !peer.session.is_running());
+        assert!(!peer.session.runtime.exists());
+    }
+
+    #[test]
+    fn a_close_stops_a_slow_lookup_and_git_with_it() {
+        if crate::isolated_home::isolated("discard::a_close_stops_a_slow_lookup_and_git_with_it") {
+            return;
+        }
+        // So many that the whole index is read instead of asking for each.
+        let many: Vec<String> = (0..5000).map(|at| format!("absent/{at}")).collect();
+        // The read of the working tree, and the lookup in the index.
+        for (pattern, verb, items, lease) in [
+            (
+                "*--show-toplevel*",
+                DiscardVerb::Check,
+                DiscardItems::default(),
+                false,
+            ),
+            (
+                "*--show-toplevel*",
+                DiscardVerb::Record,
+                paths(&["a.txt"]),
+                true,
+            ),
+            (
+                "*ls-files*absent/*",
+                DiscardVerb::Submodules,
+                paths(&["absent/0"]),
+                false,
+            ),
+            // Only the read of the whole index ends without a path.
+            ("*ls-files*--", DiscardVerb::Submodules, paths(&many), false),
+            (
+                "*ls-files*",
+                DiscardVerb::Check,
+                DiscardItems::default(),
+                true,
+            ),
+        ] {
+            let mut peer = Peer::start(
+                |workspace| repository(workspace, &["a.txt"]),
+                |base, supervisor| {
+                    let git = wrapped(
+                        base,
+                        &format!(
+                            "case \"$*\" in {pattern}) echo $$ > '{}'; sleep 30 ;; esac",
+                            base.join("pid").display()
+                        ),
+                    );
+                    let term = if lease {
+                        Duration::from_secs(3)
+                    } else {
+                        DETACHED_LEASE
+                    };
+                    supervisor
+                        .with_git_runner(git)
+                        .with_waits(term, DISCARD_IDLE)
+                },
+            );
+            peer.start_job(verb, &items);
+            let file = peer.base().join("pid");
+            let pid = || {
+                fs::read_to_string(&file)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok())
+            };
+            until("git's start", || pid().is_some());
+            let began = Instant::now();
+            if lease {
+                peer.session.ended();
+            } else {
+                peer.close();
+            }
+            let allowed = if lease { 5 } else { 2 };
+            assert!(
+                began.elapsed() < Duration::from_secs(allowed),
+                "{pattern} {verb:?}: {:?}",
+                began.elapsed()
+            );
+            assert!(!super::process_alive(pid().unwrap()), "{pattern} {verb:?}");
+        }
+    }
+
+    #[test]
+    fn a_close_stops_a_deletion_and_not_a_restore_that_reads_its_working_tree() {
+        if crate::isolated_home::isolated(
+            "discard::a_close_stops_a_deletion_and_not_a_restore_that_reads_its_working_tree",
+        ) {
+            return;
+        }
+        for verb in [DiscardVerb::Delete, DiscardVerb::Restore] {
+            let mut peer = Peer::start(
+                |workspace| {
+                    repository(workspace, &["a.txt"]);
+                    write(workspace, "a.txt", "edited\n");
+                    write(workspace, "u", "x");
+                },
+                |base, supervisor| {
+                    supervisor.with_git_runner(wrapped(
+                        base,
+                        &format!(
+                            "case \"$*\" in *--show-toplevel*) [ -e '{0}/slow' ] && {{ touch '{0}/started'; sleep 3; }} ;; esac",
+                            base.display()
+                        ),
+                    ))
+                },
+            );
+            let root = peer.root.clone();
+            let items = if verb == DiscardVerb::Delete {
+                peer.recorded(&paths(&["u"]))
+            } else {
+                peer.recorded(&lettered(&[("a.txt", 'M')]))
+            };
+            fs::write(peer.base().join("slow"), "").unwrap();
+            peer.start_job(verb, &items);
+            let started = peer.base().join("started");
+            until("git's start", || started.exists());
+            let began = Instant::now();
+            peer.close();
+            if verb == DiscardVerb::Delete {
+                assert!(began.elapsed() < Duration::from_secs(2));
+                assert!(root.join("u").exists());
+            } else {
+                assert_eq!(read(&root, "a.txt"), "a.txt\n");
+            }
+        }
+    }
+
+    #[test]
+    fn a_listener_that_fails_ends_the_tab_like_any_other_end() {
+        if crate::isolated_home::isolated(
+            "discard::a_listener_that_fails_ends_the_tab_like_any_other_end",
+        ) {
+            return;
+        }
+        let fails = Arc::new(std::sync::Mutex::new(None));
+        let failing = Arc::clone(&fails);
+        let mut peer = Peer::start(
+            |workspace| {
+                repository(workspace, &["a.txt"]);
+                write(workspace, "a.txt", "edited\n");
+            },
+            move |base, supervisor| {
+                supervisor
+                    .with_git_runner(wrapped(
+                        base,
+                        &format!(
+                            "case \"$*\" in {RESTORE}) echo $$ > '{}'; sleep 30 ;; esac",
+                            base.join("pid").display()
+                        ),
+                    ))
+                    .with_accept_failure(failing)
+            },
+        );
+        let rows = peer.recorded(&lettered(&[("a.txt", 'M')]));
+        peer.start_job(DiscardVerb::Restore, &rows);
+        let file = peer.base().join("pid");
+        until("git's start", || file.exists());
+        let shell = peer.shell_pid();
+        let runtime = peer.session.runtime.clone();
+        // What a client that gave up, or a signal, leaves behind ends nothing.
+        use std::io::ErrorKind;
+        for kind in [ErrorKind::Interrupted, ErrorKind::ConnectionAborted] {
+            *fails.lock().unwrap() = Some(kind);
+            thread::sleep(Duration::from_millis(100));
+            assert!(peer.session.is_running(), "{kind:?} ended the tab");
+        }
+        *fails.lock().unwrap() = Some(ErrorKind::Other);
+        assert_eq!(peer.session.result(), Some(Err(ErrorCode::Io)));
+        let pid = fs::read_to_string(&file).unwrap().trim().parse().unwrap();
+        assert!(!super::process_alive(pid), "git outlived the supervisor");
+        until("the child's end", || !super::process_alive(shell));
+        assert!(!runtime.exists());
+        assert_eq!(read(&peer.root, "a.txt"), "edited\n");
+    }
+
+    impl Peer {
+        /// The process of the tab's shell.
+        fn shell_pid(&mut self) -> u32 {
+            let identity = self.identity();
+            let data = Chunk::new(b"echo pid=$$=\n".to_vec()).unwrap();
+            self.send_as(identity, Operation::TerminalInput { data });
+            let mut seen = Vec::new();
+            live::frames_until(&mut self.stream, |operation| {
+                if let Operation::TerminalOutput { data, .. } = operation {
+                    seen.extend_from_slice(data.as_bytes());
+                }
+                String::from_utf8_lossy(&seen)
+                    .split("pid=")
+                    .filter_map(|rest| rest.split_once('=').and_then(|(n, _)| n.parse().ok()))
+                    .next()
+            })
+        }
     }
 }

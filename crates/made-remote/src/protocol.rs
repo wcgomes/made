@@ -1,4 +1,5 @@
 //! Versioned, authority-bound SSH stdio protocol. No host path conversion API.
+pub use crate::discard_protocol::*;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
@@ -314,6 +315,10 @@ pub struct Capabilities {
     /// Reading the branch list and the closed set of branch writes.
     #[serde(default)]
     pub git_branches: bool,
+    /// The discards of `Git view discard actions`, with the running-write
+    /// query. A client sends none of their operations without it.
+    #[serde(default)]
+    pub git_discard: bool,
 }
 
 /// Bounded Grok activity vocabulary shared by snapshots and events; mirrors the
@@ -992,6 +997,66 @@ pub enum Operation {
         write_id: u64,
         state: WriteState,
     },
+    /// Begin the one request transfer of a discard: `total` bytes in `parts`
+    /// parts follow in `DiscardChunk` frames, and the work starts on
+    /// `DiscardStart`. `root` is the tab's root and `toplevel` the top level of
+    /// the working tree the paths are relative to: the request is refused when
+    /// the tab shows another by then.
+    DiscardBegin {
+        transfer_id: u64,
+        verb: DiscardVerb,
+        root: RemotePath,
+        toplevel: RemotePath,
+        paths: u32,
+        parts: u32,
+        total: u64,
+    },
+    DiscardChunk {
+        transfer_id: u64,
+        part: u32,
+        data: Chunk,
+    },
+    /// Start the job of a whole transfer. Acknowledged at once; the client asks
+    /// for its end with `DiscardStatus`.
+    DiscardStart {
+        transfer_id: u64,
+    },
+    DiscardStarted {
+        job_id: u64,
+        /// False when another write is still running, whose id this is: nothing
+        /// was started.
+        fresh: bool,
+    },
+    DiscardAbort {
+        transfer_id: u64,
+    },
+    DiscardStatus {
+        job_id: u64,
+    },
+    DiscardState {
+        job_id: u64,
+        state: DiscardJobState,
+    },
+    /// Read the next part of a finished job's answer, one frame per request.
+    DiscardRead {
+        job_id: u64,
+        part: u32,
+    },
+    DiscardPart {
+        job_id: u64,
+        part: u32,
+        data: Chunk,
+    },
+    /// Drop a check, lookup or recording that is no longer wanted. A write is
+    /// never cancelled.
+    DiscardCancel {
+        job_id: u64,
+    },
+    /// Which write runs on the server now, asked after the resnapshot.
+    WriteQuery,
+    WriteRunning {
+        running: Option<RunningWrite>,
+    },
     /// Keep the root the tab just left (or holds now) for a document that
     /// stays open under it, until `ReleaseRoot`. One root at a time: a new
     /// one replaces the old.
@@ -1216,6 +1281,57 @@ impl Operation {
                 state: WriteState::Finished { outcome },
                 ..
             } if !branch_outcome_bounded(outcome) => return Err(ProtocolError::Limit),
+            Self::DiscardBegin { transfer_id: 0, .. }
+            | Self::DiscardChunk { transfer_id: 0, .. }
+            | Self::DiscardStart { transfer_id: 0 }
+            | Self::DiscardAbort { transfer_id: 0 }
+            | Self::DiscardStarted { job_id: 0, .. }
+            | Self::DiscardStatus { job_id: 0 }
+            | Self::DiscardState { job_id: 0, .. }
+            | Self::DiscardRead { job_id: 0, .. }
+            | Self::DiscardPart { job_id: 0, .. }
+            | Self::DiscardCancel { job_id: 0 }
+            | Self::WriteRunning {
+                running: Some(RunningWrite { write_id: 0, .. }),
+            } => return Err(ProtocolError::Identity),
+            Self::DiscardBegin {
+                verb,
+                root,
+                toplevel,
+                paths,
+                parts,
+                total,
+                ..
+            } => {
+                if *paths > MAX_DISCARD_PATHS || !transfer_fits(*parts, *total, MAX_DISCARD_BYTES) {
+                    return Err(ProtocolError::Limit);
+                }
+                // Only the check names no path, and every path takes bytes.
+                if (*verb == DiscardVerb::Check) != (*paths == 0) || (*paths == 0) != (*total == 0)
+                {
+                    return Err(ProtocolError::Malformed);
+                }
+                if !root.is_within(toplevel) {
+                    return Err(ProtocolError::Path);
+                }
+            }
+            Self::DiscardChunk { part, data, .. } | Self::DiscardPart { part, data, .. } => {
+                if *part >= MAX_DISCARD_PARTS {
+                    return Err(ProtocolError::Limit);
+                }
+                if data.0.is_empty() {
+                    return Err(ProtocolError::Malformed);
+                }
+            }
+            Self::DiscardRead { part, .. } if *part >= MAX_DISCARD_PARTS => {
+                return Err(ProtocolError::Limit)
+            }
+            Self::DiscardState {
+                state: DiscardJobState::Finished { parts, total },
+                ..
+            } if *parts == 0 || !transfer_fits(*parts, *total, MAX_DISCARD_ANSWER_BYTES) => {
+                return Err(ProtocolError::Limit)
+            }
             Self::GitResult { offset, data, .. }
                 if offset
                     .checked_add(data.0.len() as u64)
@@ -1381,9 +1497,25 @@ impl WireEnvelope {
                     return Err(ProtocolError::Path);
                 }
             }
+            // A discard is asked for the tab's current root, never beneath it or
+            // above it.
+            DiscardBegin {
+                root: discard_root, ..
+            } => {
+                if discard_root != root {
+                    return Err(ProtocolError::Path);
+                }
+            }
             SaveChunk { .. }
             | SaveCommit { .. }
             | SaveAbort { .. }
+            | DiscardChunk { .. }
+            | DiscardStart { .. }
+            | DiscardAbort { .. }
+            | DiscardStatus { .. }
+            | DiscardRead { .. }
+            | DiscardCancel { .. }
+            | WriteQuery
             | BranchRead
             | BranchWriteStart { .. }
             | BranchWriteStatus { .. }
@@ -1467,10 +1599,24 @@ impl WireEnvelope {
                 SaveBegin { .. }
                 | SaveChunk { .. }
                 | SaveAbort { .. }
+                | DiscardBegin { .. }
+                | DiscardChunk { .. }
+                | DiscardAbort { .. }
+                | DiscardCancel { .. }
                 | RetainRoot { .. }
                 | ReleaseRoot,
                 Ack,
             ) => true,
+            (DiscardStart { .. }, DiscardStarted { .. }) | (WriteQuery, WriteRunning { .. }) => {
+                true
+            }
+            (DiscardStatus { job_id: a }, DiscardState { job_id: b, .. }) => a == b,
+            (
+                DiscardRead { job_id: a, part: c },
+                DiscardPart {
+                    job_id: b, part: d, ..
+                },
+            ) => a == b && c == d,
             (SaveCommit { save_id: a }, SaveResult { save_id: b, .. }) => a == b,
             (FileCreate { .. } | FileRename { .. } | FileMove { .. }, FileOpResult { .. })
             | (DeletePermanent { .. }, DeleteResult { .. })
@@ -1669,6 +1815,14 @@ impl ReplyProgress {
                 | BranchRead
                 | BranchWriteStart { .. }
                 | BranchWriteStatus { .. }
+                | DiscardBegin { .. }
+                | DiscardChunk { .. }
+                | DiscardStart { .. }
+                | DiscardAbort { .. }
+                | DiscardStatus { .. }
+                | DiscardRead { .. }
+                | DiscardCancel { .. }
+                | WriteQuery
                 | RetainRoot { .. }
                 | ReleaseRoot
         ) {

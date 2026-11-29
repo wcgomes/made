@@ -538,6 +538,7 @@ mod tests {
             file_ops: true,
             git_diff: true,
             git_branches: true,
+            git_discard: true,
         });
         workspace
     }

@@ -121,6 +121,7 @@ fn capabilities() -> io::Result<Capabilities> {
         file_ops: true,
         git_diff: true,
         git_branches: true,
+        git_discard: true,
     })
 }
 fn run() -> io::Result<()> {

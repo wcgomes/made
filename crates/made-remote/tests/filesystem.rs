@@ -1,5 +1,8 @@
 //! Unix path and private-root operations. Windows remotes are unsupported.
 #![cfg(unix)]
+#[path = "../../made-app/tests/isolated_home/mod.rs"]
+mod isolated_home;
+
 use made_remote::{
     filesystem::{remote, Filesystem},
     protocol::*,
@@ -2350,6 +2353,9 @@ mod editing {
 
     #[test]
     fn replies_for_entries_under_an_in_root_symlinked_folder_name_the_requested_paths() {
+        if crate::isolated_home::isolated("editing::replies_for_entries_under_an_in_root_symlinked_folder_name_the_requested_paths") {
+            return;
+        }
         let (_temp, _base, root_wire) = temp_root();
         let root = native(&root_wire).unwrap();
         fs::create_dir(root.join("sub")).unwrap();
@@ -2523,6 +2529,11 @@ mod editing {
 
     #[test]
     fn a_permanent_delete_removes_symlinks_as_links_and_never_follows_them() {
+        if crate::isolated_home::isolated(
+            "editing::a_permanent_delete_removes_symlinks_as_links_and_never_follows_them",
+        ) {
+            return;
+        }
         let (_temp, base, root_wire) = temp_root();
         let root = native(&root_wire).unwrap();
         let outside = base.join("outside");
@@ -2577,7 +2588,64 @@ mod editing {
     }
 
     #[test]
+    fn an_untracked_file_is_removed_alone_whatever_took_its_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("folder/inner")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("folder/file"), "f").unwrap();
+        fs::write(root.join("folder/inner/kept"), "kept").unwrap();
+        fs::write(outside.join("kept"), "kept").unwrap();
+        symlink(&outside, root.join("way")).unwrap();
+        symlink(root.join("folder/inner"), root.join("within")).unwrap();
+        symlink(outside.join("kept"), root.join("link")).unwrap();
+        let service = Filesystem::new(&remote(&root).unwrap(), 1).unwrap();
+        assert_eq!(service.delete_untracked(&root.join("folder/file")), Ok(()));
+        assert!(!root.join("folder/file").exists());
+        // A folder is never descended into, also when it is empty.
+        assert!(service.delete_untracked(&root.join("folder")).is_err());
+        fs::create_dir(root.join("empty")).unwrap();
+        assert!(service.delete_untracked(&root.join("empty")).is_err());
+        assert!(root.join("empty").is_dir());
+        assert!(service.delete_untracked(&root).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("folder/inner/kept")).unwrap(),
+            "kept"
+        );
+        // Nothing is reached through a link, and nothing outside the root.
+        for path in [
+            root.join("way/kept"),
+            root.join("within/kept"),
+            outside.join("kept"),
+            root.join("folder/../../outside/kept"),
+        ] {
+            assert_eq!(
+                service.delete_untracked(&path),
+                Err(FileFailure::OutsideRoot),
+                "{path:?}"
+            );
+        }
+        assert_eq!(service.delete_untracked(&root.join("link")), Ok(()));
+        assert!(outside.join("kept").exists(), "a link is the link");
+        assert_eq!(
+            service.delete_untracked(&root.join("gone")),
+            Err(FileFailure::SourceMissing)
+        );
+        assert_eq!(
+            service.delete_untracked(&root.join("gone/below")),
+            Err(FileFailure::SourceMissing)
+        );
+    }
+
+    #[test]
     fn a_deletion_that_fails_partway_reports_that_part_of_the_entry_remains() {
+        if crate::isolated_home::isolated(
+            "editing::a_deletion_that_fails_partway_reports_that_part_of_the_entry_remains",
+        ) {
+            return;
+        }
         let (_temp, _base, root_wire) = temp_root();
         let root = native(&root_wire).unwrap();
         fs::create_dir_all(root.join("tree/locked")).unwrap();
@@ -2664,6 +2732,11 @@ mod editing {
 
     #[test]
     fn recoverability_is_decided_on_the_server_by_hardened_reads_and_writes_nothing() {
+        if crate::isolated_home::isolated(
+            "editing::recoverability_is_decided_on_the_server_by_hardened_reads_and_writes_nothing",
+        ) {
+            return;
+        }
         let (_temp, base, _) = temp_root();
         let repository = repository(&base);
         let wire = remote(&repository).unwrap();
@@ -2748,6 +2821,9 @@ mod editing {
 
     #[test]
     fn a_checked_delete_is_repeated_and_aborts_when_the_entry_is_no_longer_recoverable() {
+        if crate::isolated_home::isolated("editing::a_checked_delete_is_repeated_and_aborts_when_the_entry_is_no_longer_recoverable") {
+            return;
+        }
         let (_temp, base, _) = temp_root();
         let repository = repository(&base);
         let service = Filesystem::new(&remote(&repository).unwrap(), 1).unwrap();
@@ -2808,6 +2884,11 @@ mod editing {
 
     #[test]
     fn diff_reads_send_git_s_text_and_refuse_paths_that_leave_the_root() {
+        if crate::isolated_home::isolated(
+            "editing::diff_reads_send_git_s_text_and_refuse_paths_that_leave_the_root",
+        ) {
+            return;
+        }
         let (_temp, base, _) = temp_root();
         let repository = repository(&base);
         let service = Filesystem::new(&remote(&repository).unwrap(), 1).unwrap();
@@ -2876,6 +2957,11 @@ mod editing {
 
     #[test]
     fn the_branch_list_is_the_hardened_read_serialized_for_the_wire() {
+        if crate::isolated_home::isolated(
+            "editing::the_branch_list_is_the_hardened_read_serialized_for_the_wire",
+        ) {
+            return;
+        }
         let (_temp, base, _) = temp_root();
         let repository = repository(&base);
         git_in(&repository, &["branch", "feature/x"]);

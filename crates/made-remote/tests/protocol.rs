@@ -1892,6 +1892,7 @@ fn capability_flags_for_the_new_operations_default_to_false_for_an_older_compani
     assert!(!legacy.file_ops);
     assert!(!legacy.git_diff);
     assert!(!legacy.git_branches);
+    assert!(!legacy.git_discard);
     // The protocol stays at major 1: the additions are not a new version.
     assert_eq!(PROTOCOL_MAJOR, 1);
     let current: Capabilities = serde_json::from_str(
@@ -2786,5 +2787,851 @@ fn a_kept_root_is_declared_and_released_by_acknowledged_requests() {
         let original = request(operation);
         let bytes = encode(&original).unwrap();
         assert_eq!(FrameDecoder::new().push(&bytes).unwrap().1, Some(original));
+    }
+}
+
+mod discard {
+    //! Discards on the server: what travels, in which parts, and its bounds.
+    use super::*;
+    use made_remote::git_discard::{
+        record_states, DiscardOutcome, FileAfter, PathOutcome, RecordedState, SkipReason,
+    };
+
+    fn git_path(bytes: &[u8]) -> GitPath {
+        GitPath::new(bytes).unwrap()
+    }
+
+    fn record(state: &RecordedState) -> DiscardRecord {
+        serde_json::from_value(serde_json::json!({
+            "s": serde_json::to_value(state).unwrap(),
+            "k": "AAAAAAAAAAAAAAAAAAAAAA==",
+        }))
+        .unwrap()
+    }
+
+    /// The record of a real file, with content.
+    fn file_record() -> DiscardRecord {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a"), "content").unwrap();
+        record(&record_states(temp.path(), &["a".into()])[0])
+    }
+
+    fn begin(verb: DiscardVerb, paths: u32, parts: u32, total: u64) -> Operation {
+        Operation::DiscardBegin {
+            transfer_id: 1,
+            verb,
+            root: path("/repo/root"),
+            toplevel: path("/repo"),
+            paths,
+            parts,
+            total,
+        }
+    }
+
+    /// Move `bytes` in parts through encoded frames, as a connection does.
+    fn transferred(bytes: &[u8], cap: u64) -> Vec<u8> {
+        let parts = discard_parts(bytes.len() as u64);
+        let mut progress = DiscardProgress::new(parts, bytes.len() as u64, cap).unwrap();
+        for part in 0..parts {
+            let sent = request(Operation::DiscardChunk {
+                transfer_id: 1,
+                part,
+                data: discard_part(bytes, part).unwrap(),
+            });
+            let frame = encode(&sent).unwrap();
+            assert!(frame.len() <= MAX_FRAME_BYTES + 4);
+            let Some(WireEnvelope {
+                operation: Operation::DiscardChunk { part, data, .. },
+                ..
+            }) = FrameDecoder::new().push(&frame).unwrap().1
+            else {
+                panic!("a chunk")
+            };
+            assert!(!progress.is_complete(), "whole before its last part");
+            progress.append(part, &data).unwrap();
+        }
+        assert!(discard_part(bytes, parts).is_none());
+        progress.finish().unwrap()
+    }
+
+    #[test]
+    fn any_number_of_exact_paths_travels_in_parts_below_the_frame_bound_both_ways() {
+        let seal = file_record();
+        let items = DiscardItems(
+            (0..10_000_u32)
+                .map(|n| DiscardItem {
+                    path: git_path(
+                        &[b"dir/\xff\xfe-".as_slice(), n.to_string().as_bytes()].concat(),
+                    ),
+                    original: None,
+                    letter: Some('M'),
+                    record: Some(seal.clone()),
+                })
+                .collect(),
+        );
+        let bytes = items.encode(DiscardVerb::Restore).unwrap();
+        assert!(bytes.len() > MAX_FRAME_BYTES, "more than one frame holds");
+        let whole = transferred(&bytes, MAX_DISCARD_BYTES);
+        let back = DiscardItems::decode(DiscardVerb::Restore, 10_000, &whole).unwrap();
+        assert!(back == items, "every name came back byte for byte");
+        let answer = DiscardAnswer::Written {
+            results: items
+                .0
+                .iter()
+                .map(|item| PathAnswer {
+                    path: item.path.clone(),
+                    result: OutcomeWire::Skipped(SkipWire::ChangedSinceAsked),
+                })
+                .collect(),
+            message: Some("warning: external filter failed".into()),
+        };
+        let bytes = answer.encode().unwrap();
+        assert!(bytes.len() > MAX_FRAME_BYTES);
+        let whole = transferred(&bytes, MAX_DISCARD_ANSWER_BYTES);
+        assert!(DiscardAnswer::decode(DiscardVerb::Restore, &items, &whole).unwrap() == answer);
+    }
+
+    #[test]
+    fn gaps_repeats_too_many_oversized_empty_and_unfinished_parts_are_rejected() {
+        let three = || DiscardProgress::new(3, 30, MAX_DISCARD_BYTES).unwrap();
+        let ten = chunk(&[b'x'; 10]);
+        // In order, complete only after the last one.
+        let mut whole = three();
+        for part in 0..3 {
+            assert!(!whole.is_complete());
+            assert_eq!(whole.next_part(), part);
+            whole.append(part, &ten).unwrap();
+        }
+        assert_eq!(whole.append(3, &ten), Err(ProtocolError::Transfer));
+        assert_eq!(whole.finish().unwrap().len(), 30);
+        // A gap, a first part that is not the first, a repeat.
+        assert_eq!(three().append(1, &ten), Err(ProtocolError::Transfer));
+        let mut gap = three();
+        gap.append(0, &ten).unwrap();
+        assert_eq!(gap.append(2, &ten), Err(ProtocolError::Transfer));
+        let mut repeat = three();
+        repeat.append(0, &ten).unwrap();
+        assert_eq!(repeat.append(0, &ten), Err(ProtocolError::Transfer));
+        // Nothing in it, more than stated, and more than is left for the rest.
+        assert_eq!(three().append(0, &chunk(b"")), Err(ProtocolError::Transfer));
+        assert_eq!(
+            three().append(0, &chunk(&[b'x'; 31])),
+            Err(ProtocolError::Transfer)
+        );
+        assert_eq!(
+            three().append(0, &chunk(&[b'x'; 29])),
+            Err(ProtocolError::Transfer),
+            "two more parts cannot share one byte"
+        );
+        // The last part ends exactly where it was stated to end.
+        let mut short = three();
+        short.append(0, &ten).unwrap();
+        short.append(1, &ten).unwrap();
+        assert_eq!(
+            short.append(2, &chunk(&[b'x'; 9])),
+            Err(ProtocolError::Transfer)
+        );
+        let mut unfinished = three();
+        unfinished.append(0, &ten).unwrap();
+        assert_eq!(unfinished.finish(), Err(ProtocolError::Transfer));
+        assert_eq!(
+            DiscardProgress::new(2, 30, MAX_DISCARD_BYTES)
+                .unwrap()
+                .finish(),
+            Err(ProtocolError::Transfer)
+        );
+        // Sizes no transfer can have.
+        for (parts, total) in [
+            (0, 1),
+            (2, 1),
+            (1, MAX_CHUNK_BYTES as u64 + 1),
+            (MAX_DISCARD_PARTS + 1, MAX_DISCARD_BYTES),
+            (MAX_DISCARD_PARTS, MAX_DISCARD_BYTES + 1),
+        ] {
+            assert_eq!(
+                DiscardProgress::new(parts, total, MAX_DISCARD_BYTES).err(),
+                Some(ProtocolError::Limit),
+                "{parts} parts of {total} bytes"
+            );
+        }
+        // One part is one chunk at most, whatever its transfer.
+        assert!(Chunk::new(vec![0; MAX_CHUNK_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn every_bound_of_a_discard_request_is_refused_before_anything_is_sent() {
+        assert_eq!(MAX_DISCARD_PATHS, 100_000);
+        assert_eq!(MAX_DISCARD_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MAX_DISCARD_RECORDINGS, 4);
+        assert_eq!(DISCARD_IDLE, std::time::Duration::from_secs(30));
+        let item = |n: u32| DiscardItem::path(git_path(format!("f{n}").as_bytes()));
+        // One path too many.
+        let many = DiscardItems((0..=MAX_DISCARD_PATHS).map(item).collect());
+        assert_eq!(many.encode(DiscardVerb::Record), Err(ProtocolError::Limit));
+        // Too many bytes for their paths.
+        let long = DiscardItems(
+            (0..20_000_u32)
+                .map(|n| DiscardItem::path(git_path(format!("{n:04095}").as_bytes())))
+                .collect(),
+        );
+        assert_eq!(long.encode(DiscardVerb::Record), Err(ProtocolError::Limit));
+        // As many as are promised, with everything a restore carries.
+        let seal = file_record();
+        let most = DiscardItems(
+            (0..MAX_DISCARD_PATHS)
+                .map(|n| DiscardItem {
+                    path: git_path(format!("{n:0235}").as_bytes()),
+                    original: None,
+                    letter: Some('M'),
+                    record: Some(seal.clone()),
+                })
+                .collect(),
+        );
+        let bytes = most.encode(DiscardVerb::Restore).unwrap();
+        assert!(bytes.len() as u64 <= MAX_DISCARD_BYTES);
+        assert!(discard_parts(bytes.len() as u64) <= MAX_DISCARD_PARTS);
+        discard_begin(
+            1,
+            DiscardVerb::Restore,
+            path("/r"),
+            path("/r"),
+            &most,
+            &bytes,
+        )
+        .unwrap();
+        // The frames that state a size, whoever sends them.
+        for (operation, refusal) in [
+            (
+                begin(DiscardVerb::Record, MAX_DISCARD_PATHS + 1, 1, 10),
+                ProtocolError::Limit,
+            ),
+            (
+                begin(DiscardVerb::Record, 1, 1025, MAX_DISCARD_BYTES + 1),
+                ProtocolError::Limit,
+            ),
+            (
+                begin(DiscardVerb::Record, 1, MAX_DISCARD_PARTS + 1, 100_000),
+                ProtocolError::Limit,
+            ),
+            (
+                begin(DiscardVerb::Record, 1, 1, MAX_CHUNK_BYTES as u64 + 1),
+                ProtocolError::Limit,
+            ),
+            (
+                begin(DiscardVerb::Record, 0, 0, 0),
+                ProtocolError::Malformed,
+            ),
+            (
+                begin(DiscardVerb::Check, 1, 1, 10),
+                ProtocolError::Malformed,
+            ),
+            (
+                begin(DiscardVerb::Record, 0, 1, 10),
+                ProtocolError::Malformed,
+            ),
+            (
+                Operation::DiscardChunk {
+                    transfer_id: 1,
+                    part: MAX_DISCARD_PARTS,
+                    data: chunk(b"x"),
+                },
+                ProtocolError::Limit,
+            ),
+            (
+                Operation::DiscardChunk {
+                    transfer_id: 1,
+                    part: 0,
+                    data: chunk(b""),
+                },
+                ProtocolError::Malformed,
+            ),
+            (
+                Operation::DiscardRead {
+                    job_id: 1,
+                    part: MAX_DISCARD_PARTS,
+                },
+                ProtocolError::Limit,
+            ),
+            (
+                Operation::DiscardState {
+                    job_id: 1,
+                    state: DiscardJobState::Finished {
+                        parts: MAX_DISCARD_PARTS,
+                        total: MAX_DISCARD_ANSWER_BYTES + 1,
+                    },
+                },
+                ProtocolError::Limit,
+            ),
+            (
+                Operation::DiscardState {
+                    job_id: 1,
+                    state: DiscardJobState::Finished { parts: 0, total: 0 },
+                },
+                ProtocolError::Limit,
+            ),
+        ] {
+            assert_eq!(request(operation.clone()).validate(), Err(refusal));
+            assert!(encode(&request(operation)).is_err());
+        }
+        begin(DiscardVerb::Check, 0, 0, 0).validate().unwrap();
+    }
+
+    #[test]
+    fn a_hostile_list_is_refused_at_its_first_element_too_many() {
+        // A fraction of the byte bound, yet more elements than any request or
+        // answer has.
+        let count = MAX_DISCARD_PATHS as usize + 1;
+        let items = format!("[{}]", vec![r#"{"p":"YQ=="}"#; count].join(","));
+        assert_eq!(
+            DiscardItems::decode(DiscardVerb::Record, u32::MAX, items.as_bytes()),
+            Err(ProtocolError::Malformed)
+        );
+        let asked = DiscardItems(vec![DiscardItem::path(git_path(b"a"))]);
+        for (verb, list, element) in [
+            (
+                DiscardVerb::Submodules,
+                "Submodules\":{\"paths",
+                r#""YQ==""#,
+            ),
+            (
+                DiscardVerb::Delete,
+                "Deleted\":{\"results",
+                r#"{"p":"YQ==","r":"Deleted"}"#,
+            ),
+        ] {
+            let answer = format!("{{\"{list}\":[{}]}}}}", vec![element; count].join(","));
+            assert_eq!(
+                DiscardAnswer::decode(verb, &asked, answer.as_bytes()),
+                Err(ProtocolError::Malformed)
+            );
+        }
+        // A path named twice.
+        let twice = DiscardItems(vec![asked.0[0].clone(), asked.0[0].clone()]);
+        assert_eq!(
+            twice.encode(DiscardVerb::Record),
+            Err(ProtocolError::Malformed)
+        );
+        let wire = serde_json::to_vec(&twice).unwrap();
+        assert_eq!(
+            DiscardItems::decode(DiscardVerb::Record, 2, &wire),
+            Err(ProtocolError::Malformed)
+        );
+        // A count that is not the stated one, and bytes cut in the middle.
+        let one = asked.encode(DiscardVerb::Record).unwrap();
+        for paths in [0, 2] {
+            assert_eq!(
+                DiscardItems::decode(DiscardVerb::Record, paths, &one),
+                Err(ProtocolError::Malformed)
+            );
+        }
+        assert_eq!(
+            DiscardItems::decode(DiscardVerb::Record, 1, &one[..one.len() - 1]),
+            Err(ProtocolError::Malformed)
+        );
+    }
+
+    #[test]
+    fn git_paths_are_exact_bytes_with_one_spelling_below_the_top_level() {
+        for refused in [
+            b"".as_slice(),
+            b"/absolute",
+            b"a/",
+            b"a//b",
+            b"./a",
+            b"a/.",
+            b"../a",
+            b"a/../b",
+            b"..",
+            b"nul\0",
+        ] {
+            assert_eq!(
+                GitPath::new(refused),
+                Err(ProtocolError::Path),
+                "{refused:?}"
+            );
+            use base64::Engine;
+            let wire = format!(
+                "\"{}\"",
+                base64::engine::general_purpose::STANDARD.encode(refused)
+            );
+            assert!(serde_json::from_str::<GitPath>(&wire).is_err());
+        }
+        assert!(GitPath::new(vec![b'a'; MAX_PATH_BYTES + 1]).is_err());
+        assert!(
+            serde_json::from_str::<GitPath>(&format!("\"{}\"", "YWFh".repeat(MAX_PATH_BYTES)))
+                .is_err()
+        );
+        for exact in [
+            b"bad-\xff".as_slice(),
+            b"bad-\xfe",
+            b"new\nline",
+            b"-option",
+            b":(exclude)*.txt",
+            b" space ",
+            b"a\\b",
+            "e\u{301}".as_bytes(),
+        ] {
+            let path = git_path(exact);
+            let back: GitPath =
+                serde_json::from_slice(&serde_json::to_vec(&path).unwrap()).unwrap();
+            assert_eq!(back.as_bytes(), exact);
+            assert!(!format!("{path:?}").contains("bad"));
+        }
+    }
+
+    #[test]
+    fn an_item_has_exactly_what_its_verb_needs() {
+        let plain = DiscardItem::path(git_path(b"a"));
+        let sealed = file_record();
+        let restore = DiscardItem {
+            letter: Some('M'),
+            record: Some(sealed.clone()),
+            ..plain.clone()
+        };
+        let unstage = DiscardItem {
+            letter: Some('R'),
+            original: Some(git_path(b"b")),
+            ..plain.clone()
+        };
+        let delete = DiscardItem {
+            record: Some(sealed),
+            ..plain.clone()
+        };
+        let verbs = [
+            DiscardVerb::Submodules,
+            DiscardVerb::Record,
+            DiscardVerb::Restore,
+            DiscardVerb::Unstage,
+            DiscardVerb::Delete,
+        ];
+        for (item, fits) in [
+            (&plain, [true, true, false, false, false]),
+            (&restore, [false, false, true, false, false]),
+            (&unstage, [false, false, false, true, false]),
+            (&delete, [false, false, false, false, true]),
+        ] {
+            let items = DiscardItems(vec![item.clone()]);
+            let wire = serde_json::to_vec(&items).unwrap();
+            for (verb, fits) in verbs.into_iter().zip(fits) {
+                assert_eq!(items.encode(verb).is_ok(), fits, "{item:?} {verb:?}");
+                assert_eq!(
+                    DiscardItems::decode(verb, 1, &wire).is_ok(),
+                    fits,
+                    "a missing or foreign record is refused where it is used: {verb:?}"
+                );
+            }
+            assert!(items.encode(DiscardVerb::Check).is_err());
+        }
+        assert!(DiscardItems::default()
+            .encode(DiscardVerb::Restore)
+            .is_err());
+        assert!(DiscardItems::default()
+            .encode(DiscardVerb::Check)
+            .unwrap()
+            .is_empty());
+        // The record is opaque: it says nothing of itself, and one that was
+        // altered into another shape does not decode.
+        assert_eq!(format!("{:?}", file_record()), "DiscardRecord(<opaque>)");
+        for broken in [
+            r#"{"s":"Absent","k":""}"#,
+            r#"{"s":"Absent","k":"AAAA"}"#,
+            r#"{"s":"Whole","k":"AAAAAAAAAAAAAAAAAAAAAA=="}"#,
+            r#"{"s":"Absent"}"#,
+            r#"{"s":"Absent","k":"AAAAAAAAAAAAAAAAAAAAAA==","x":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<DiscardRecord>(broken).is_err(),
+                "{broken}"
+            );
+        }
+    }
+
+    #[test]
+    fn results_carry_every_reason_outcome_and_warning_and_answer_only_their_request() {
+        use SkipReason::*;
+        for reason in [
+            NoLongerAsConfirmed,
+            OutsideRoot,
+            Flagged,
+            Unmerged,
+            Submodule,
+            IntentToAdd,
+            NotInIndex,
+            OtherEntries,
+            FoldedName,
+            NameNotExact,
+            SameFile,
+            NotPlainFile,
+            BlockedParent,
+            OtherDevice,
+            GitFolder,
+            MisreadName,
+            ChangedSinceAsked,
+            Unreadable,
+            StateUnread,
+            MissingContent,
+            UnknownContent,
+        ] {
+            let wire = serde_json::to_vec(&SkipWire::from(reason)).unwrap();
+            let back: SkipWire = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(SkipReason::from(back), reason);
+        }
+        for outcome in [
+            PathOutcome::Done,
+            PathOutcome::StillChanged,
+            PathOutcome::Skipped(StateUnread),
+            PathOutcome::NotDone,
+            PathOutcome::Incomplete {
+                file: FileAfter::Removed,
+                staged_readable: true,
+            },
+            PathOutcome::Incomplete {
+                file: FileAfter::Emptied,
+                staged_readable: false,
+            },
+            PathOutcome::Incomplete {
+                file: FileAfter::Changed,
+                staged_readable: true,
+            },
+            PathOutcome::NotAttempted,
+            PathOutcome::Unknown,
+        ] {
+            let wire = serde_json::to_vec(&OutcomeWire::from(outcome)).unwrap();
+            let back: OutcomeWire = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(PathOutcome::from(back), outcome);
+        }
+        assert_eq!(
+            DiscardOutcome::from(DiscardRefusal::FileFilters),
+            DiscardOutcome::FileFilters
+        );
+        let asked = DiscardItems(vec![
+            DiscardItem::path(git_path(b"a")),
+            DiscardItem::path(git_path(b"b")),
+        ]);
+        let answer = |verb, answer: &DiscardAnswer| {
+            DiscardAnswer::decode(verb, &asked, &answer.encode().unwrap())
+        };
+        let written = |paths: &[&[u8]], message: Option<String>| DiscardAnswer::Written {
+            results: paths
+                .iter()
+                .map(|path| PathAnswer {
+                    path: git_path(path),
+                    result: OutcomeWire::Done,
+                })
+                .collect(),
+            message,
+        };
+        let good = written(&[b"a", b"b"], Some("warning".into()));
+        assert_eq!(answer(DiscardVerb::Unstage, &good).unwrap(), good);
+        let refused = Err(ProtocolError::UnexpectedResponse);
+        // Other paths, another order, too few, too many, too long a message,
+        // and the answer of another verb.
+        for foreign in [
+            written(&[b"a", b"c"], None),
+            written(&[b"b", b"a"], None),
+            written(&[b"a"], None),
+            written(&[b"a", b"b", b"b"], None),
+            written(&[b"a", b"b"], Some("x".repeat(MAX_WIRE_TEXT_BYTES + 1))),
+            DiscardAnswer::Allowed,
+            DiscardAnswer::Recorded { records: vec![] },
+            DiscardAnswer::Refused(DiscardRefusal::Refused {
+                message: "x".repeat(MAX_WIRE_TEXT_BYTES + 1),
+            }),
+        ] {
+            assert_eq!(answer(DiscardVerb::Restore, &foreign), refused);
+        }
+        assert_eq!(answer(DiscardVerb::Delete, &good), refused);
+        assert_eq!(
+            answer(
+                DiscardVerb::Record,
+                &DiscardAnswer::Recorded {
+                    records: vec![file_record()]
+                }
+            ),
+            refused
+        );
+        assert_eq!(
+            answer(
+                DiscardVerb::Submodules,
+                &DiscardAnswer::Submodules {
+                    paths: vec![git_path(b"c")]
+                }
+            ),
+            refused
+        );
+        let deleted = DiscardAnswer::Deleted {
+            results: vec![
+                PathAnswer {
+                    path: git_path(b"a"),
+                    result: DeletedWire::Failed(FileFailure::PermissionDenied),
+                },
+                PathAnswer {
+                    path: git_path(b"b"),
+                    result: DeletedWire::NotAttempted,
+                },
+            ],
+        };
+        assert_eq!(answer(DiscardVerb::Delete, &deleted).unwrap(), deleted);
+    }
+
+    #[test]
+    fn each_discard_request_has_its_own_reply_and_is_bound_to_its_tab_root_and_ids() {
+        let root = path("/repo/root");
+        let pairs: Vec<(Operation, Operation, Operation)> = vec![
+            (
+                begin(DiscardVerb::Record, 1, 1, 10),
+                Operation::Ack,
+                Operation::WriteRunning { running: None },
+            ),
+            (
+                Operation::DiscardChunk {
+                    transfer_id: 1,
+                    part: 0,
+                    data: chunk(b"x"),
+                },
+                Operation::Ack,
+                Operation::Attached,
+            ),
+            (
+                Operation::DiscardAbort { transfer_id: 1 },
+                Operation::Ack,
+                Operation::Attached,
+            ),
+            (
+                Operation::DiscardStart { transfer_id: 1 },
+                Operation::DiscardStarted {
+                    job_id: 4,
+                    fresh: true,
+                },
+                Operation::Ack,
+            ),
+            (
+                Operation::DiscardStatus { job_id: 4 },
+                Operation::DiscardState {
+                    job_id: 4,
+                    state: DiscardJobState::Running,
+                },
+                Operation::DiscardState {
+                    job_id: 5,
+                    state: DiscardJobState::Running,
+                },
+            ),
+            (
+                Operation::DiscardRead { job_id: 4, part: 2 },
+                Operation::DiscardPart {
+                    job_id: 4,
+                    part: 2,
+                    data: chunk(b"x"),
+                },
+                Operation::DiscardPart {
+                    job_id: 4,
+                    part: 3,
+                    data: chunk(b"x"),
+                },
+            ),
+            (
+                Operation::DiscardRead { job_id: 4, part: 2 },
+                Operation::Error {
+                    code: ErrorCode::InvalidRequest,
+                },
+                Operation::DiscardPart {
+                    job_id: 5,
+                    part: 2,
+                    data: chunk(b"x"),
+                },
+            ),
+            (
+                Operation::DiscardCancel { job_id: 4 },
+                Operation::Ack,
+                Operation::Attached,
+            ),
+            (
+                Operation::WriteQuery,
+                Operation::WriteRunning {
+                    running: Some(RunningWrite {
+                        write_id: 4,
+                        kind: WriteKind::Delete,
+                    }),
+                },
+                Operation::Ack,
+            ),
+        ];
+        for (asked, reply, wrong) in pairs {
+            let asked = request(asked);
+            asked.validate_request(&root, None).unwrap();
+            let good = response(&asked, reply);
+            let mut progress = ReplyProgress::new(asked.clone()).unwrap();
+            progress.accept(&good).unwrap();
+            progress.finish().unwrap();
+            assert_eq!(
+                response(&asked, wrong).validate_reply(&asked),
+                Err(ProtocolError::UnexpectedResponse)
+            );
+            for change in [
+                |frame: &mut WireEnvelope| frame.identity.epoch += 1,
+                |frame: &mut WireEnvelope| frame.identity.generation += 1,
+                |frame: &mut WireEnvelope| {
+                    frame.identity.tab = TabCapability::random().unwrap();
+                },
+                |frame: &mut WireEnvelope| frame.identity.authority = AuthorityId([9; 16]),
+                |frame: &mut WireEnvelope| frame.request_id += 1,
+            ] {
+                let mut other = good.clone();
+                change(&mut other);
+                assert_eq!(other.validate_reply(&asked), Err(ProtocolError::Identity));
+            }
+            let back = FrameDecoder::new()
+                .push(&encode(&asked).unwrap())
+                .unwrap()
+                .1;
+            assert_eq!(back, Some(asked.clone()));
+            let back = FrameDecoder::new().push(&encode(&good).unwrap()).unwrap().1;
+            assert_eq!(back, Some(good.clone()));
+            // A reply is never a request.
+            assert!(good.validate_request(&root, None).is_err());
+            assert!(ReplyProgress::new(good).is_err());
+        }
+        // Only for exactly the tab's root, inside the named working tree.
+        let asked = request(begin(DiscardVerb::Record, 1, 1, 10));
+        for other in ["/repo", "/repo/root/below", "/repo/other"] {
+            assert_eq!(
+                asked.validate_request(&path(other), None),
+                Err(ProtocolError::Path)
+            );
+        }
+        let outside = request(Operation::DiscardBegin {
+            transfer_id: 1,
+            verb: DiscardVerb::Check,
+            root: path("/repo"),
+            toplevel: path("/repo/root"),
+            paths: 0,
+            parts: 0,
+            total: 0,
+        });
+        assert_eq!(outside.validate(), Err(ProtocolError::Path));
+        // No id is ever zero.
+        for zero in [
+            Operation::DiscardBegin {
+                transfer_id: 0,
+                verb: DiscardVerb::Check,
+                root: path("/repo"),
+                toplevel: path("/repo"),
+                paths: 0,
+                parts: 0,
+                total: 0,
+            },
+            Operation::DiscardChunk {
+                transfer_id: 0,
+                part: 0,
+                data: chunk(b"x"),
+            },
+            Operation::DiscardStart { transfer_id: 0 },
+            Operation::DiscardAbort { transfer_id: 0 },
+            Operation::DiscardStarted {
+                job_id: 0,
+                fresh: true,
+            },
+            Operation::DiscardStatus { job_id: 0 },
+            Operation::DiscardState {
+                job_id: 0,
+                state: DiscardJobState::Unknown,
+            },
+            Operation::DiscardRead { job_id: 0, part: 0 },
+            Operation::DiscardPart {
+                job_id: 0,
+                part: 0,
+                data: chunk(b"x"),
+            },
+            Operation::DiscardCancel { job_id: 0 },
+            Operation::WriteRunning {
+                running: Some(RunningWrite {
+                    write_id: 0,
+                    kind: WriteKind::Branch,
+                }),
+            },
+        ] {
+            assert_eq!(request(zero).validate(), Err(ProtocolError::Identity));
+        }
+        // Closed shapes.
+        for raw in [
+            r#"{"op":"DiscardStart","data":{"transfer_id":1,"force":true}}"#,
+            r#"{"op":"DiscardBegin","data":{"transfer_id":1,"verb":"Clean","root":[47],"toplevel":[47],"paths":1,"parts":1,"total":9}}"#,
+            r#"{"op":"DiscardCancel","data":{"job_id":1,"kill":true}}"#,
+        ] {
+            assert!(serde_json::from_str::<Operation>(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn no_discard_frame_reaches_an_older_peer_unasked() {
+        // An older companion states no discards.
+        let legacy = r#"{"target":"LinuxX64","tmux":false,"opencode":false,"shell_cwd":true,"helper_version":"0.2.0","editing":true,"media":true,"file_ops":true,"git_diff":true,"git_branches":true}"#;
+        let capabilities: Capabilities = serde_json::from_str(legacy).unwrap();
+        assert!(!capabilities.git_discard);
+        let stated = legacy.replace('}', r#","git_discard":true}"#);
+        let capabilities: Capabilities = serde_json::from_str(&stated).unwrap();
+        assert!(capabilities.git_discard);
+        // The frames an older peer already exchanges about writes keep their
+        // shapes, whichever write holds the tab.
+        for (operation, wire) in [
+            (
+                Operation::Closed {
+                    confirmed: true,
+                    write_continues: true,
+                },
+                r#"{"op":"Closed","data":{"confirmed":true,"write_continues":true}}"#,
+            ),
+            (
+                Operation::BranchWriteStarted {
+                    write_id: 3,
+                    fresh: false,
+                },
+                r#"{"op":"BranchWriteStarted","data":{"write_id":3,"fresh":false}}"#,
+            ),
+            (
+                Operation::BranchWriteState {
+                    write_id: 3,
+                    state: WriteState::Running,
+                },
+                r#"{"op":"BranchWriteState","data":{"write_id":3,"state":"Running"}}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&operation).unwrap(), wire);
+        }
+        // The server's discard frames answer discard requests only, so a client
+        // that never sends one, as without the flag, never receives one.
+        let replies = [
+            Operation::DiscardStarted {
+                job_id: 1,
+                fresh: true,
+            },
+            Operation::DiscardState {
+                job_id: 1,
+                state: DiscardJobState::Unknown,
+            },
+            Operation::DiscardPart {
+                job_id: 1,
+                part: 0,
+                data: chunk(b"x"),
+            },
+            Operation::WriteRunning { running: None },
+        ];
+        for asked in [
+            Operation::Attach { rows: 1, cols: 1 },
+            Operation::Heartbeat,
+            Operation::Close,
+            Operation::BranchWriteStatus { write_id: 1 },
+            Operation::GitRead {
+                command: GitRead::Status,
+            },
+        ] {
+            let asked = request(asked);
+            for reply in &replies {
+                assert_eq!(
+                    response(&asked, reply.clone()).validate_reply(&asked),
+                    Err(ProtocolError::UnexpectedResponse)
+                );
+            }
+        }
     }
 }

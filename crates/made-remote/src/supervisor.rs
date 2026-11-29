@@ -22,6 +22,7 @@
 use crate::{
     claude::{self, ClaudeSpool, ClaudeTracker, ListingWorker},
     clipboard::Uploads,
+    discard_server::{Begin, Discards, WorkPoint, WorkProbe, WriteGate},
     filesystem::{Filesystem, PendingSave, Saves},
     git::GitRunner,
     git_branch::{BranchOutcome, BranchWrite, WriteControl},
@@ -45,7 +46,7 @@ use std::{
     net::{Shutdown, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
         Arc, Mutex,
     },
@@ -116,16 +117,20 @@ fn url_open_launch(
 #[derive(Debug)]
 pub struct Lease {
     renewed: Instant,
+    term: Duration,
 }
 impl Lease {
     pub fn new(now: Instant) -> Self {
-        Self { renewed: now }
+        Self {
+            renewed: now,
+            term: DETACHED_LEASE,
+        }
     }
     pub fn renew(&mut self, now: Instant) {
         self.renewed = now;
     }
     pub fn expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.renewed) >= DETACHED_LEASE
+        now.saturating_duration_since(self.renewed) >= self.term
     }
 }
 
@@ -586,6 +591,7 @@ fn is_data(operation: &Operation) -> bool {
             | Operation::MediaResult { .. }
             | Operation::DiffResult { .. }
             | Operation::BranchListResult { .. }
+            | Operation::DiscardPart { .. }
             | Operation::ClaudeSnapshot { .. }
             | Operation::ClaudeEvent { .. }
             | Operation::ClaudeListing { .. }
@@ -694,15 +700,6 @@ fn run_heavy(
     })
 }
 
-/// Branch writes of one tab. Git runs on its own thread to completion whatever
-/// the connection does; the attached client asks for the outcome by id.
-#[derive(Default)]
-struct BranchWrites {
-    next: u64,
-    running: Option<u64>,
-    last: Option<(u64, BranchOutcome)>,
-}
-
 /// Heartbeat, terminal I/O, and close are not filesystem-generation scoped.
 pub fn generation_exempt(operation: &Operation) -> bool {
     matches!(
@@ -725,6 +722,11 @@ pub fn generation_exempt(operation: &Operation) -> bool {
             // The write belongs to the repository, not to a root generation: a
             // root change must not make a running write look unknown.
             | Operation::BranchWriteStatus { .. }
+            | Operation::DiscardStatus { .. }
+            | Operation::DiscardRead { .. }
+            | Operation::DiscardAbort { .. }
+            | Operation::DiscardCancel { .. }
+            | Operation::WriteQuery
     )
 }
 
@@ -741,12 +743,19 @@ pub struct Supervisor {
     filesystem: Filesystem,
     uploads: Uploads,
     saves: Saves,
-    /// The hardened git runner of every read and branch write of this tab.
+    /// The hardened git runner of every read and write of this tab.
     git: GitRunner,
-    branch_writes: Arc<Mutex<BranchWrites>>,
+    /// The one write of this tab. Git runs on its own thread to completion
+    /// whatever the connection does; the attached client asks for the outcome
+    /// by id.
+    writes: WriteGate,
+    discards: Discards,
     /// Set when the supervisor ends: git's process group is then stopped, the
     /// only way a started write ends early.
-    branch_abort: Arc<AtomicBool>,
+    write_abort: Arc<AtomicBool>,
+    probe: WorkProbe,
+    /// Set by a test: how the listener fails from then on.
+    accept_fails: Option<AcceptFailure>,
     heavy: HeavyWork,
     integration: Option<Integration>,
     grok: GrokTracker,
@@ -780,6 +789,15 @@ pub struct Supervisor {
     redraw: Option<RedrawNudge>,
     closed: bool,
 }
+
+/// How the listener is made to fail, for tests.
+#[doc(hidden)]
+pub type AcceptFailure = Arc<Mutex<Option<io::ErrorKind>>>;
+
+/// How long the end of the supervisor waits for its workers to stop git. A
+/// worker looks for the end many times a second; only a filesystem that does
+/// not answer makes it wait.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Delay between the transient and the real window size of a redraw nudge.
 /// Back-to-back resizes can be coalesced into one signal whose size matches
@@ -924,8 +942,11 @@ impl Supervisor {
             uploads,
             saves: Saves::default(),
             git: GitRunner::new(),
-            branch_writes: Arc::default(),
-            branch_abort: Arc::default(),
+            writes: WriteGate::default(),
+            discards: Discards::new()?,
+            write_abort: Arc::default(),
+            probe: WorkProbe::default(),
+            accept_fails: None,
             heavy: HeavyWork::default(),
             integration,
             grok: grok_tracker,
@@ -956,11 +977,43 @@ impl Supervisor {
         })
     }
 
-    /// Use `runner` for every read and branch write of this tab instead of the
-    /// `git` found on `PATH`.
+    /// Use `runner` for every read and write of this tab instead of the `git`
+    /// found on `PATH`.
     #[must_use]
     pub fn with_git_runner(mut self, runner: GitRunner) -> Self {
         self.git = runner;
+        self
+    }
+
+    /// Call `probe` where a worker may be interfered with, for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_work_probe(mut self, probe: impl Fn(WorkPoint) + Send + Sync + 'static) -> Self {
+        self.probe = WorkProbe::new(probe);
+        self.discards.set_probe(self.probe.clone());
+        self
+    }
+
+    /// Fail the listener while `fails` holds a kind, for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_accept_failure(mut self, fails: AcceptFailure) -> Self {
+        self.accept_fails = Some(fails);
+        self
+    }
+
+    /// The request bytes of this tab's discards held now, for tests.
+    #[doc(hidden)]
+    pub fn discard_bytes_held(&self) -> Arc<AtomicU64> {
+        self.discards.bytes_held()
+    }
+
+    /// Other waits than the fixed ones, for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_waits(mut self, lease: Duration, discard_idle: Duration) -> Self {
+        self.lease.term = lease;
+        self.discards.set_idle(discard_idle);
         self
     }
 
@@ -1088,9 +1141,10 @@ impl Supervisor {
 
     fn detach_frontend(&mut self) {
         // Whatever the dropped connection began is gone with it: a half-sent
-        // save is never completed afterwards, and a started branch write keeps
-        // running under the lease.
+        // save or discard is never completed afterwards, and a started write
+        // keeps running under the lease.
         self.saves.abort_all();
+        self.discards.leave();
         if let Some(attachment) = self.attachment.take() {
             let _ = attachment.stream.shutdown(Shutdown::Both);
             drop(attachment);
@@ -1109,18 +1163,22 @@ impl Supervisor {
         publish_private(&self.runtime, "endpoint.json", &endpoint)?;
         let (authenticated, ready) = mpsc::sync_channel(8);
         let pending = Arc::new(AtomicUsize::new(0));
-        loop {
-            // A closed tab still owns a branch write git has started: the
-            // supervisor stays, with no client, until git finishes or the
-            // lease ends, and only then removes the runtime directory.
-            let draining = self.closed && self.branch_write_running();
+        let ended = loop {
+            // A closed tab still owns the write it started: the supervisor
+            // stays, with no client, until git finishes, a deletion has stopped
+            // between two files, or the lease ends, and only then removes the
+            // runtime directory.
+            let draining = self.closed && self.write_running();
             if self.lease.expired(Instant::now()) || (self.closed && !draining) {
-                self.detach_frontend();
-                self.branch_abort.store(true, Ordering::SeqCst);
-                let _ = self.session.terminate();
-                break;
+                break Ok(());
             }
-            if let Some(stream) = listener.accept().map_err(io_error)? {
+            let accepted = match self.accept(&listener) {
+                Ok(accepted) => accepted,
+                // No client can come back. The tab ends as any other end of
+                // it, with whatever it started.
+                Err(error) => break Err(error),
+            };
+            if let Some(stream) = accepted {
                 if pending.load(Ordering::Relaxed) < 8 {
                     pending.fetch_add(1, Ordering::Relaxed);
                     let listener = Arc::clone(&listener);
@@ -1170,8 +1228,8 @@ impl Supervisor {
                     if close {
                         thread::sleep(Duration::from_millis(20));
                         self.detach_frontend();
-                        if !self.branch_write_running() {
-                            break;
+                        if !self.write_running() {
+                            break Ok(());
                         }
                     }
                 }
@@ -1179,12 +1237,53 @@ impl Supervisor {
             self.poll_heavy();
             self.poll_events();
             thread::sleep(Duration::from_millis(1));
-        }
+        };
+        self.detach_frontend();
+        self.stop_work();
+        let _ = self.session.terminate();
+        self.await_work();
         if let Some(integration) = &self.integration {
             let _ = integration.verify_config();
         }
         let _ = fs::remove_dir_all(&self.runtime);
-        Ok(())
+        ended
+    }
+
+    fn accept(&self, listener: &RpcListener) -> Result<Option<TcpStream>, ErrorCode> {
+        let failure = self
+            .accept_fails
+            .as_ref()
+            .and_then(|fails| fails.lock().ok().and_then(|kind| *kind));
+        let accepted = failure.map_or_else(|| listener.accept(), |kind| Err(kind.into()));
+        match accepted {
+            // A client that gave up before it was accepted, or a signal: the
+            // next one can still come.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                Ok(None)
+            }
+            accepted => accepted.map_err(io_error),
+        }
+    }
+
+    /// The supervisor ends: tell every worker to stop git and its children,
+    /// before anything else is waited for.
+    fn stop_work(&self) {
+        self.write_abort.store(true, Ordering::SeqCst);
+        self.discards.stop_deletion();
+    }
+
+    /// Wait until every worker has stopped, because the process that would
+    /// stop git ends next.
+    fn await_work(&self) {
+        let limit = Instant::now() + STOP_GRACE;
+        while (self.write_running() || self.discards.working()) && Instant::now() < limit {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn accept_request(&self, request: &WireEnvelope) -> bool {
@@ -1292,6 +1391,7 @@ impl Supervisor {
                     file_ops: true,
                     git_diff: true,
                     git_branches: true,
+                    git_discard: true,
                 },
             },
             Heartbeat => {
@@ -1300,9 +1400,10 @@ impl Supervisor {
             }
             Close => {
                 self.closed = true;
+                self.discards.stop_deletion();
                 Closed {
                     confirmed: self.session.terminate(),
-                    write_continues: self.branch_write_running(),
+                    write_continues: self.writes.continues_after_close(),
                 }
             }
             RootValidate { path } => self.filesystem.validate_root(path)?,
@@ -1310,6 +1411,7 @@ impl Supervisor {
                 let result = self.filesystem.select(path)?;
                 self.uploads.pending_abort_all();
                 self.saves.abort_all();
+                self.discards.leave();
                 self.identity.generation = self.filesystem.generation();
                 if let Some(attachment) = &mut self.attachment {
                     attachment.identity.generation = self.identity.generation;
@@ -1396,7 +1498,69 @@ impl Supervisor {
             BranchWriteStart { write } => self.start_branch_write(write),
             BranchWriteStatus { write_id } => BranchWriteState {
                 write_id: *write_id,
-                state: self.branch_write_state(*write_id),
+                state: self.writes.branch_state(*write_id),
+            },
+            DiscardBegin {
+                transfer_id,
+                verb,
+                root,
+                toplevel,
+                paths,
+                parts,
+                total,
+            } => {
+                let current = crate::filesystem::remote(self.filesystem.root())?;
+                self.discards.begin(
+                    &Begin {
+                        transfer_id: *transfer_id,
+                        verb: *verb,
+                        root,
+                        toplevel,
+                        paths: *paths,
+                        parts: *parts,
+                        total: *total,
+                    },
+                    &current,
+                    Instant::now(),
+                )?;
+                Ack
+            }
+            DiscardChunk {
+                transfer_id,
+                part,
+                data,
+            } => {
+                self.discards
+                    .chunk(*transfer_id, *part, data, Instant::now())?;
+                Ack
+            }
+            DiscardAbort { transfer_id } => {
+                self.discards.abort_transfer(*transfer_id);
+                Ack
+            }
+            DiscardStart { transfer_id } => self.discards.start(
+                *transfer_id,
+                self.filesystem.worker_view(),
+                self.git.clone(),
+                &self.writes,
+                &self.write_abort,
+                Instant::now(),
+            )?,
+            DiscardStatus { job_id } => DiscardState {
+                job_id: *job_id,
+                state: self.discards.state(*job_id, &self.writes, Instant::now()),
+            },
+            DiscardRead { job_id, part } => DiscardPart {
+                job_id: *job_id,
+                part: *part,
+                data: self.discards.read(*job_id, *part, Instant::now())?,
+            },
+            DiscardCancel { job_id } => {
+                self.discards.cancel(*job_id)?;
+                Ack
+            }
+            WriteQuery => WriteRunning {
+                running: self.writes.running(),
             },
             GitRead { command } => {
                 let bytes = GitRunner::new()
@@ -1570,70 +1734,59 @@ impl Supervisor {
         }
     }
 
-    fn branch_write_running(&self) -> bool {
-        self.branch_writes
-            .lock()
-            .is_ok_and(|writes| writes.running.is_some())
+    fn write_running(&self) -> bool {
+        self.writes.running().is_some()
     }
 
     /// Start one branch write on its own thread and acknowledge at once. Git
     /// is never held to a time limit and keeps running when the client
     /// detaches; only the end of the supervisor stops it. A second write while
-    /// one runs starts nothing.
+    /// one runs, a discard included, starts nothing.
     fn start_branch_write(&mut self, write: &BranchWrite) -> Operation {
-        let Ok(mut writes) = self.branch_writes.lock() else {
-            return Operation::Error {
-                code: ErrorCode::Unavailable,
-            };
+        let slot = match self.writes.start(WriteKind::Branch) {
+            Ok(slot) => slot,
+            Err(running) => {
+                return Operation::BranchWriteStarted {
+                    write_id: running,
+                    fresh: false,
+                }
+            }
         };
-        if let Some(running) = writes.running {
-            return Operation::BranchWriteStarted {
-                write_id: running,
-                fresh: false,
-            };
-        }
-        writes.next += 1;
-        let id = writes.next;
-        writes.running = Some(id);
-        drop(writes);
-        let shared = Arc::clone(&self.branch_writes);
+        let id = slot.id();
         let runner = self.git.clone();
-        let abort = Arc::clone(&self.branch_abort);
+        let abort = Arc::clone(&self.write_abort);
         let root = self.filesystem.root().to_path_buf();
         let write = write.clone();
-        thread::spawn(move || {
-            let outcome = runner.write_branch_with(
-                &root,
-                &write,
-                &WriteControl {
-                    soft_deadline: None,
-                    on_pending: None,
-                    abort: Some(&abort),
-                },
-            );
-            if let Ok(mut writes) = shared.lock() {
-                writes.running = None;
-                writes.last = Some((id, outcome));
-            }
-        });
-        Operation::BranchWriteStarted {
-            write_id: id,
-            fresh: true,
-        }
-    }
-
-    fn branch_write_state(&self, id: u64) -> WriteState {
-        let Ok(writes) = self.branch_writes.lock() else {
-            return WriteState::Unknown;
-        };
-        if writes.running == Some(id) {
-            return WriteState::Running;
-        }
-        match &writes.last {
-            Some((last, outcome)) if *last == id => WriteState::Finished {
-                outcome: outcome.clone(),
+        let probe = self.probe.clone();
+        let started = thread::Builder::new()
+            .name("made-branch-write".to_owned())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    probe.at(WorkPoint::BeforeWrite(WriteKind::Branch));
+                    runner.write_branch_with(
+                        &root,
+                        &write,
+                        &WriteControl {
+                            soft_deadline: None,
+                            on_pending: None,
+                            abort: Some(&abort),
+                        },
+                    )
+                }))
+                .unwrap_or_else(|_| BranchOutcome::Unavailable {
+                    reason: "Something failed on the server; the branch is unknown until it is read again."
+                        .to_owned(),
+                });
+                slot.finish_branch(outcome);
+            });
+        match started {
+            Ok(_) => Operation::BranchWriteStarted {
+                write_id: id,
+                fresh: true,
             },
-            _ => WriteState::Unknown,
+            Err(_) => Operation::Error {
+                code: ErrorCode::Unavailable,
+            },
         }
     }
 
@@ -1721,6 +1874,7 @@ impl Supervisor {
     }
 
     fn poll_events(&mut self) {
+        self.discards.expire(Instant::now());
         self.step_redraw_nudge();
         self.poll_url_requests();
         let previous_cwd = self.shell_cwd.clone();

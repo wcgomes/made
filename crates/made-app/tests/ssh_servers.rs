@@ -53,6 +53,7 @@ fn capabilities() -> Capabilities {
         file_ops: false,
         git_diff: false,
         git_branches: false,
+        git_discard: false,
     }
 }
 

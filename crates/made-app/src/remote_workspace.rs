@@ -12,16 +12,18 @@ use made_remote::{
     git_diff::{parse_diff, DiffSide, GitDiffRead},
     protocol::{
         decode_structured, Capabilities, Chunk, ClaudeListingResult, ClaudeSessionSnapshot,
-        DeleteWire, DiffState, DirectoryEntry, ErrorCode, FileFailure, FileOpReply, FileOpWire,
-        FileVersionWire, GitRead, GrokEventKind, GrokSessionEvent, GrokSessionInfo,
-        GrokSessionSnapshot, Identity, MediaState, Operation, OwningRoot, PreviewKind,
-        ProtocolError, RemotePath, ReplyProgress, SaveFailure, SaveWire, WireEnvelope, WriteState,
-        CLOSE_TIMEOUT, MAX_BRANCH_WIRE_BYTES, MAX_CHUNK_BYTES, MAX_IN_FLIGHT, MAX_QUEUED_CHUNKS,
-        MAX_TREE_DEPTH, MAX_TREE_ROWS, MAX_WIRE_TEXT_BYTES, RPC_BOUND, RPC_TIMEOUT,
-        WRITE_POLL_INTERVAL,
+        DeleteWire, DiffState, DirectoryEntry, DiscardItems, DiscardVerb, ErrorCode, FileFailure,
+        FileOpReply, FileOpWire, FileVersionWire, GitRead, GrokEventKind, GrokSessionEvent,
+        GrokSessionInfo, GrokSessionSnapshot, Identity, MediaState, Operation, OwningRoot,
+        PreviewKind, ProtocolError, RemotePath, ReplyProgress, SaveFailure, SaveWire, WireEnvelope,
+        WriteState, CLOSE_TIMEOUT, MAX_BRANCH_WIRE_BYTES, MAX_CHUNK_BYTES, MAX_IN_FLIGHT,
+        MAX_QUEUED_CHUNKS, MAX_TREE_DEPTH, MAX_TREE_ROWS, MAX_WIRE_TEXT_BYTES, RPC_BOUND,
+        RPC_TIMEOUT, WRITE_POLL_INTERVAL,
     },
     sanitize::sanitize_display,
 };
+
+use crate::remote_discard::{DiscardEvent, DiscardJobs, DiscardPlace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootSource {
@@ -95,6 +97,8 @@ pub struct RemoteGitView {
     pub subject: Option<String>,
     pub linked_worktree: bool,
     pub worktree_name: Option<String>,
+    /// The top level of the working tree the rows were listed for.
+    pub toplevel: Option<RemotePath>,
     pub groups: Vec<RemoteGitGroup>,
     pub freshness: Freshness,
     pub folder_marks: HashMap<RemotePath, Vec<made_remote::git::ChangeKind>>,
@@ -159,6 +163,8 @@ pub struct RemoteFeatures {
     pub git_diff: bool,
     /// Reading the branch list and the branch writes.
     pub git_branches: bool,
+    /// Discards, with the running-write query.
+    pub git_discard: bool,
 }
 
 impl RemoteFeatures {
@@ -169,6 +175,7 @@ impl RemoteFeatures {
             file_ops: capabilities.file_ops,
             git_diff: capabilities.git_diff,
             git_branches: capabilities.git_branches,
+            git_discard: capabilities.git_discard,
         }
     }
 }
@@ -513,9 +520,24 @@ const SAVE_WINDOW: usize = 4;
 fn rpc_bound(operation: &Operation) -> Option<std::time::Duration> {
     match operation {
         Operation::Close => Some(CLOSE_TIMEOUT),
-        operation if action_kind(operation).is_some() => Some(RPC_BOUND),
+        operation if action_kind(operation).is_some() || is_discard(operation) => Some(RPC_BOUND),
         _ => Some(RPC_TIMEOUT),
     }
+}
+
+/// Whether an operation belongs to a discard job or asks what writes.
+const fn is_discard(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::DiscardBegin { .. }
+            | Operation::DiscardChunk { .. }
+            | Operation::DiscardStart { .. }
+            | Operation::DiscardAbort { .. }
+            | Operation::DiscardStatus { .. }
+            | Operation::DiscardRead { .. }
+            | Operation::DiscardCancel { .. }
+            | Operation::WriteQuery
+    )
 }
 
 /// Connection health is independent of optional OpenCode integration health.
@@ -684,6 +706,8 @@ pub struct RemoteWorkspace {
     /// The file the full-left file view shows, whose content (document or
     /// media bytes) is read again whenever its preview is.
     open_file: Option<RemotePath>,
+    /// The discard jobs and what writes on the server besides.
+    discards: DiscardJobs,
 }
 
 /// How long a transiently failed Claude Code directory waits before it is
@@ -736,6 +760,7 @@ impl RemoteWorkspace {
             branch_poll: None,
             branch_polled: None,
             open_file: None,
+            discards: DiscardJobs::default(),
             shell: None,
             selection: None,
             shell_report: None,
@@ -847,7 +872,8 @@ impl RemoteWorkspace {
                 | Operation::BranchWriteStatus { .. }
                 | Operation::RetainRoot { .. }
                 | Operation::ReleaseRoot
-        ) {
+        ) && !is_discard(&operation)
+        {
             return Err(ProtocolError::UnexpectedResponse);
         }
         let id = self.next_request;
@@ -1227,13 +1253,7 @@ impl RemoteWorkspace {
     /// git runs to completion there and the result comes back by status reads.
     pub fn start_branch_write(&mut self, write: BranchWrite) -> Result<u64, ActionError> {
         self.gate(|features| features.git_branches)?;
-        if matches!(
-            self.projection
-                .branch_write
-                .as_ref()
-                .map(|view| &view.phase),
-            Some(BranchWritePhase::Starting | BranchWritePhase::Running { .. })
-        ) {
+        if self.branch_writing() || self.discards.writing() || self.discards.runs_elsewhere() {
             return Err(ActionError::Busy);
         }
         let id = self.enqueue_action(Operation::BranchWriteStart {
@@ -1288,6 +1308,115 @@ impl RemoteWorkspace {
         }
     }
 
+    /// Where a discard of this tab would act now, once its changes are known.
+    pub fn discard_place(&self) -> Option<DiscardPlace> {
+        let toplevel = self.projection.git_view.as_ref()?.toplevel.clone()?;
+        self.root.is_within(&toplevel).then(|| DiscardPlace {
+            root: self.root.clone(),
+            toplevel,
+        })
+    }
+
+    /// Whether the helper runs discards; `None` until it said what it can do.
+    pub fn discards_supported(&self) -> Option<bool> {
+        self.features.map(|features| features.git_discard)
+    }
+
+    /// Queue one discard job at `place`, which must be this tab's root. One
+    /// write at a time, a branch write included.
+    ///
+    /// # Errors
+    ///
+    /// Not connected, an older helper, another root, another write, or a
+    /// request beyond a bound: nothing is sent.
+    pub fn start_discard(
+        &mut self,
+        verb: DiscardVerb,
+        items: DiscardItems,
+        place: DiscardPlace,
+    ) -> Result<u64, ActionError> {
+        self.gate(|features| features.git_discard)?;
+        if place.root != self.root || self.projection.requested_root.is_some() {
+            return Err(ActionError::Rejected(ProtocolError::Path));
+        }
+        if verb.write().is_some()
+            && (self.discards.writing() || self.branch_writing() || self.writes_elsewhere())
+        {
+            return Err(ActionError::Busy);
+        }
+        Ok(self.discards.start(verb, items, place)?)
+    }
+
+    /// Drop a discard job that writes nothing. A write is never cancelled.
+    pub fn cancel_discard(&mut self, job: u64) {
+        self.discards.cancel(job);
+    }
+
+    /// The tab shows `place` now: a confirmed write that waits and was meant for
+    /// another place is dropped.
+    pub fn drop_held_discards(&mut self, place: &DiscardPlace) {
+        self.discards.drop_held(place);
+    }
+
+    /// The discard jobs that ended, once each.
+    pub fn take_discard_events(&mut self) -> Vec<DiscardEvent> {
+        self.discards.take_events()
+    }
+
+    /// Whether parts of a discard are on their way, which goes as fast as the
+    /// tab is ticked.
+    pub fn moves_discard(&self) -> bool {
+        self.discards.moving()
+    }
+
+    /// Whether a branch write of this tab is on its way or running.
+    pub fn branch_writing(&self) -> bool {
+        matches!(
+            self.projection
+                .branch_write
+                .as_ref()
+                .map(|view| &view.phase),
+            Some(BranchWritePhase::Starting | BranchWritePhase::Running { .. })
+        )
+    }
+
+    /// Whether something that no request of this connection follows writes on
+    /// the server, or may: a write that outlived a reconnect or a root change,
+    /// or one of another client. Only a helper that can be asked says so.
+    pub fn writes_elsewhere(&self) -> bool {
+        self.connection == ConnectionState::Connected
+            && self.discards_supported() == Some(true)
+            && self.discards.writes_elsewhere()
+    }
+
+    /// Send what the discard jobs need next, and ask what writes on the server
+    /// while that is not known. Call on every tick.
+    pub fn pump_discards(&mut self, now: Instant) {
+        if self.connection != ConnectionState::Connected
+            || self.close_state != CloseState::Open
+            || self.follow_request.is_some()
+            || self.discards_supported() != Some(true)
+        {
+            return;
+        }
+        // The running-write query follows the resnapshot; a branch write of
+        // this tab is followed by its own status.
+        let query = !self.resnapshot && !self.branch_writing();
+        let mut discards = std::mem::take(&mut self.discards);
+        discards.pump(now, query, |operation| {
+            self.enqueue(operation, None, Purpose::User).ok()
+        });
+        self.discards = discards;
+        if self.discards.take_ended() {
+            let _ = self.note_written();
+        }
+    }
+
+    /// A write on the server ended: what it may have changed is read again.
+    pub fn note_written(&mut self) -> Result<(), ProtocolError> {
+        self.mark_changed(&self.root.clone())
+    }
+
     /// Actions that ended without a result of their own (connection lost, out
     /// of time, a reply that could not be trusted), once each.
     pub fn take_lost(&mut self) -> Vec<ActionFailure> {
@@ -1336,6 +1465,8 @@ impl RemoteWorkspace {
                     Some(BranchWritePhase::Starting)
                 );
                 if starting {
+                    // What was not acknowledged may have started.
+                    self.discards.ask_what_writes();
                     // Refused, or not acknowledged within the RPC bound: the
                     // row is never left starting. The branches are read again
                     // to show what happened.
@@ -1402,6 +1533,7 @@ impl RemoteWorkspace {
                 BranchWritePhase::Starting | BranchWritePhase::Running { .. }
             ) {
                 view.phase = BranchWritePhase::Unknown;
+                self.discards.ask_what_writes();
                 lost.push(ActionFailure {
                     kind: ActionKind::BranchWrite,
                     code,
@@ -1490,6 +1622,8 @@ impl RemoteWorkspace {
             // Poisoned streams are discarded, including any accumulated content.
             let operation = pending.request.operation.clone();
             self.pending.remove(&reply.request_id);
+            self.discards
+                .no_reply(reply.request_id, ErrorCode::Unavailable, Instant::now());
             // A reply that cannot be trusted ends the action it answered, in
             // the safe direction: a delete is then the permanent confirmation.
             if let Some(failure) = action_failure(&operation, ErrorCode::Unavailable) {
@@ -1501,6 +1635,13 @@ impl RemoteWorkspace {
         let purpose = pending.purpose;
         let original = pending.request.operation.clone();
         let reply_id = reply.request_id;
+        if is_discard(&original) {
+            self.pending.remove(&reply_id);
+            self.discards
+                .reply(reply_id, &reply.operation, Instant::now());
+            self.pump_discards(Instant::now());
+            return Ok(None);
+        }
         if matches!(reply.operation, Operation::Ack) {
             self.pending.remove(&reply.request_id);
             self.advance_save(&original);
@@ -1696,6 +1837,7 @@ impl RemoteWorkspace {
                 } else {
                     // Another operation holds the server's one write slot:
                     // this one was not started, and the row says so.
+                    self.discards.ask_what_writes();
                     BranchWritePhase::Busy
                 }))
             }
@@ -1895,6 +2037,7 @@ impl RemoteWorkspace {
     /// Discard all pending requests; no input, focus or upload is replayed.
     pub fn disconnect(&mut self) {
         self.lose_actions(ErrorCode::SessionLost);
+        self.discards.abandon(true);
         self.connection = ConnectionState::Disconnected;
         self.integration = IntegrationState::Unknown;
         self.pending.clear();
@@ -1973,6 +2116,7 @@ impl RemoteWorkspace {
     /// Post-attach transport loss uses `disconnect` and keeps prior rows.
     pub fn project_unavailable(&mut self, code: made_remote::protocol::ErrorCode) {
         self.lose_actions(ErrorCode::SessionLost);
+        self.discards.abandon(true);
         self.connection = ConnectionState::Disconnected;
         self.integration = IntegrationState::Unknown;
         self.projection.root_state = Freshness::Unavailable(code);
@@ -2110,10 +2254,12 @@ impl RemoteWorkspace {
         }
         self.saves.clear();
         self.branch_poll = None;
+        self.discards.abandon(false);
         // A start whose acknowledgement was just dropped is not left
         // starting; a write the server runs stays followed.
         if let Some(view) = &mut self.projection.branch_write {
             if view.phase == BranchWritePhase::Starting {
+                self.discards.ask_what_writes();
                 view.phase = BranchWritePhase::Finished(BranchOutcome::Unavailable {
                     reason: "The folder changed before the server acknowledged the branch operation; the branches are read again to show what happened.".to_owned(),
                 });
@@ -2152,6 +2298,10 @@ impl RemoteWorkspace {
                 let operation = pending.request.operation.clone();
                 let purpose = pending.purpose;
                 self.cancel_request(*id)?;
+                if is_discard(&operation) {
+                    self.discards.no_reply(*id, ErrorCode::Timeout, now);
+                    continue;
+                }
                 // An action of the editing surface names what timed out.
                 let result = match action_failure(&operation, ErrorCode::Timeout) {
                     Some(failure) => {
@@ -3270,6 +3420,7 @@ impl RemoteWorkspace {
                 .as_ref()
                 .and_then(|p| p.as_bytes().rsplit(|b| *b == b'/').next())
                 .map(|s| String::from_utf8_lossy(s).into_owned()),
+            toplevel: top,
             folder_marks: remote_folder_marks(&groups, &self.root)?,
             groups,
             freshness,
@@ -3406,7 +3557,9 @@ fn remote_git_groups(
             b'A' => Some(('A', ChangeKind::New)),
             b'M' | b'T' => Some(('M', ChangeKind::Modified)),
             b'D' => Some(('D', ChangeKind::Deleted)),
-            b'R' | b'C' => Some(('R', ChangeKind::Renamed)),
+            b'R' => Some(('R', ChangeKind::Renamed)),
+            // Not `C`, which is the conflict letter.
+            b'C' => Some((made_remote::git::COPY_LETTER, ChangeKind::Renamed)),
             _ => None,
         }
     }
@@ -4171,8 +4324,7 @@ impl RemoteBrowse {
                 if self.current_git(generation).is_none() {
                     return;
                 }
-                let records =
-                    made_remote::git::parse_porcelain_v1_z(&String::from_utf8_lossy(&pending.data));
+                let records = made_remote::git::parse_porcelain_v1_z(&pending.data);
                 events.push(BrowseEvent::Counts {
                     generation,
                     path,
