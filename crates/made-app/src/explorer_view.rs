@@ -35,6 +35,7 @@ use eframe::egui::{
 };
 use made_explorer::document::{Document, PreparedSave};
 use made_explorer::highlight::Highlighter;
+use made_explorer::markup::links::Resolution;
 use made_explorer::media::{self, MediaKind, MediaLoader};
 use made_explorer::paths::{PathError, PathGuard};
 use made_explorer::preview::{Preview, PreviewKind, PreviewLoader};
@@ -54,7 +55,12 @@ use crate::diff_view::{
 use crate::editor_view::{shared_highlighter, EditorParams, EditorView, GUTTER_WIDTH, ROW_HEIGHT};
 use crate::explorer_file_ops::{ExplorerFileOps, OpsEnv, OpsFrame, TreeEffect};
 use crate::explorer_icons;
+use crate::file_view_label::{mode_label, FileViewState};
+use crate::git_discard_view::{self, DiscardIds, Discards, Place, RowView, Slot};
 use crate::media_view::{MediaView, SvgMode};
+use crate::rendered_images::{root_reader, DocumentImages, ImageService};
+use crate::rendered_view::pool::Pool;
+use crate::rendered_view::{DocMode, LinkActivation, MarkupKind, RenderedParams, RenderedView};
 use crate::sanitize::sanitize_display;
 use crate::theme;
 use crate::unsaved::{Choice, Effect, Intent, Notice, NoticeAction, SaveOutcome, UnsavedEdits};
@@ -335,7 +341,7 @@ impl PreviewDocument {
 /// Blend a syntax color toward the primary text color until it reaches AA
 /// contrast against the preview card. This runs once when a document is built
 /// on the worker thread, never per frame.
-fn ensure_preview_contrast(color: [u8; 3], background: [u8; 3]) -> [u8; 3] {
+pub(crate) fn ensure_preview_contrast(color: [u8; 3], background: [u8; 3]) -> [u8; 3] {
     const MIN_RATIO: f32 = 4.5;
     let target = [
         theme::TEXT_PRIMARY.r(),
@@ -810,6 +816,24 @@ struct FileSession {
     media_kind: Option<MediaKind>,
     /// A new SVG opens in its `Source` mode once its media view is ready.
     open_in_source: bool,
+    /// The rendered face of a Markdown or HTML file, with the face shown.
+    markup: Option<MarkupSession>,
+}
+
+/// A relative link of a document being resolved on a worker.
+struct LinkLookup {
+    /// The file view the link is in.
+    serial: u64,
+    fragment: Option<String>,
+    result: Receiver<Resolution>,
+}
+
+/// The rendered face of the open Markdown or HTML file.
+struct MarkupSession {
+    view: RenderedView,
+    mode: DocMode,
+    /// The read-only text was handed to the view; a reload clears it.
+    read_only_fed: bool,
 }
 
 impl FileSession {
@@ -834,6 +858,36 @@ impl FileSession {
             media: None,
             media_kind: None,
             open_in_source: false,
+            markup: None,
+        }
+    }
+
+    /// Makes the rendered view show the document: the editor's text, unsaved
+    /// edits included, or the read-only text once per load.
+    fn sync_markup(&mut self, document: Option<&PreviewDocument>) {
+        let Some(markup) = self.markup.as_mut() else {
+            return;
+        };
+        if let Some(editing) = self.editing.as_ref() {
+            markup
+                .view
+                .set_source(editing.editor.text(), self.generation);
+        } else if let Some(document) = document.filter(|document| document.is_text()) {
+            if !markup.read_only_fed {
+                let text = document
+                    .lines
+                    .iter()
+                    .map(|line| {
+                        line.spans
+                            .iter()
+                            .map(|span| span.text.as_str())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                markup.view.set_source(&text, self.generation);
+                markup.read_only_fed = true;
+            }
         }
     }
 
@@ -1001,6 +1055,7 @@ struct ExplorerCardResult {
     retry: bool,
     head: Option<HeadControl>,
     branch_notice_dismissed: bool,
+    discard_notice_dismissed: bool,
 }
 
 /// A tooltip source for a tree row. Local rows keep their path borrowed; remote
@@ -1075,6 +1130,18 @@ struct GitRowView {
     icon: Option<explorer_icons::IconId>,
     tooltip: String,
     original: Option<String>,
+    /// The row's place in the discard rows, when Undo is offered at all.
+    undo: Option<usize>,
+}
+
+/// What painting the git view needs of Undo: its state, the rows it sees and
+/// the ids of its controls.
+struct DiscardFrame<'a> {
+    state: &'a mut Discards,
+    rows: &'a [RowView],
+    ids: DiscardIds,
+    /// Another write of the tab runs.
+    gate_busy: bool,
 }
 
 struct GitGroupView {
@@ -1115,6 +1182,8 @@ struct ExplorerCardView<'a> {
     branch_ids: Option<BranchIds>,
     /// A refusal of a branch write that arrived while the list was closed.
     branch_notice: Option<String>,
+    /// What a discard did, when its row is not shown to carry it.
+    discard_notice: Option<String>,
 }
 
 /// Branch and worktree facts the explorer header needs. Made never invents a branch.
@@ -1206,6 +1275,24 @@ pub struct ExplorerPane {
     file_ops: ExplorerFileOps,
     /// A file just created, which opens as text.
     created_open: Option<PathBuf>,
+    /// A conflicted file opened from `Merge Changes`, which opens as source.
+    conflicted_open: Option<PathBuf>,
+    /// A web link the user activated, waiting for the pane's confirmation card.
+    web_link: Option<String>,
+    /// A card over the file view owns the keyboard.
+    modal_card: bool,
+    /// Why a link was not opened, waiting to be shown.
+    link_notice: Option<String>,
+    /// A heading to scroll to once the file a link opened is shown.
+    pending_anchor: Option<(PathBuf, String)>,
+    /// A relative link being resolved on a worker.
+    link_lookup: Option<LinkLookup>,
+    /// Resolves one link at a time; of those that wait, only the newest.
+    link_pool: Arc<Pool>,
+    /// A folder was revealed and the explorer should show it.
+    reveal_requested: bool,
+    /// Changes whenever something else shows in the file view.
+    view_serial: u64,
     /// The diff of a changed file, shown in place of a file view.
     diff: Option<DiffView>,
     /// A diff read the workbench has not taken yet.
@@ -1224,6 +1311,18 @@ pub struct ExplorerPane {
     diff_dirty_at: Option<Instant>,
     /// The branch list popup of the head line.
     branches: BranchSwitcher,
+    /// Undo in the git view: the inline question, the dialog and the result.
+    discards: Discards,
+    /// What the git view lists, as the discard actions see it, in the order
+    /// of the status groups.
+    discard_rows: Vec<RowView>,
+    /// The submodules of the working tree.
+    submodules: std::collections::BTreeSet<PathBuf>,
+    /// Undo is offered: the explorer root's place in its working tree is known.
+    discard_ready: bool,
+    /// Another write of the tab runs, so no Undo starts and no branch action
+    /// acts.
+    write_busy: bool,
 }
 
 impl std::fmt::Debug for ExplorerPane {
@@ -1284,6 +1383,15 @@ impl ExplorerPane {
             git_selected: None,
             file_ops: ExplorerFileOps::default(),
             created_open: None,
+            conflicted_open: None,
+            web_link: None,
+            modal_card: false,
+            link_notice: None,
+            pending_anchor: None,
+            link_lookup: None,
+            link_pool: Arc::new(Pool::new("made-link-lookup", 1)),
+            reveal_requested: false,
+            view_serial: 0,
             diff: None,
             pending_diff: None,
             diff_entry: None,
@@ -1292,6 +1400,17 @@ impl ExplorerPane {
             diff_reread: false,
             diff_dirty_at: None,
             branches: BranchSwitcher::new(),
+            discards: Discards::new(
+                Place::Local,
+                matches!(
+                    made_platform::PlatformFamily::current(),
+                    made_platform::PlatformFamily::Windows
+                ),
+            ),
+            discard_rows: Vec::new(),
+            submodules: std::collections::BTreeSet::new(),
+            discard_ready: false,
+            write_busy: false,
         };
         pane.install_root(root.as_ref());
         pane
@@ -1591,6 +1710,7 @@ impl ExplorerPane {
         self.rows_dirty = true;
         self.pending_expand.clear();
         self.file_ops.reset();
+        self.discards.abandon();
         if !self.keeps_file_view_across_root_change() {
             // A file view with unsaved edits, or one kept open across a root
             // change, is not the tree's to discard.
@@ -1793,14 +1913,29 @@ impl ExplorerPane {
         if self.created_open.as_deref() != Some(path.as_path()) {
             self.created_open = None;
         }
+        if self.conflicted_open.as_deref() != Some(path.as_path()) {
+            self.conflicted_open = None;
+        }
+        self.pending_anchor = None;
         self.preview_opened = true;
         self.focus_preview();
         if self.file.is_some() && self.preview.path.as_deref() == Some(path.as_path()) {
-            // The same file again: reload it unless it has unsaved edits.
+            // The same file again: reload it unless it has unsaved edits. A
+            // conflicted file shows its markers.
+            if self.conflicted_open.take().is_some() {
+                self.set_doc_mode(DocMode::Source);
+            }
             self.refresh_preview();
             return;
         }
         self.request_intent(Intent::OpenFile(path));
+    }
+
+    /// Open a conflicted file from `Merge Changes`: a Markdown or HTML file
+    /// opens in `Source`, where its conflict markers are.
+    pub fn open_conflicted_preview(&mut self, path: PathBuf) {
+        self.conflicted_open = Some(path.clone());
+        self.open_preview(path);
     }
 
     /// Open the diff of the git view row `row` of the section `title`. A row
@@ -1812,7 +1947,7 @@ impl ExplorerPane {
             return;
         }
         if title == GROUP_MERGE {
-            self.open_preview(row.path.clone());
+            self.open_conflicted_preview(row.path.clone());
             return;
         }
         let side = match title {
@@ -1836,6 +1971,7 @@ impl ExplorerPane {
 
     /// Replace the file view with the diff of `target`.
     fn start_diff(&mut self, target: DiffTarget) {
+        self.view_serial += 1;
         self.focus_preview();
         self.file = None;
         self.preview = PreviewState::default();
@@ -1946,6 +2082,7 @@ impl ExplorerPane {
 
     /// Replace the file view with a new one for `path`.
     fn start_file_view(&mut self, path: PathBuf) {
+        self.view_serial += 1;
         self.focus_preview();
         self.diff = None;
         self.pending_diff = None;
@@ -1983,6 +2120,25 @@ impl ExplorerPane {
                 MediaLoader::from_guard(guard, self.generation),
                 canonical,
             ));
+        }
+        let conflicted = self.conflicted_open.take().is_some_and(|open| open == path);
+        if session.media_kind.is_none() {
+            if let Some(kind) = MarkupKind::of_path(&path) {
+                let mut view = RenderedView::new(kind);
+                view.set_images(DocumentImages::new(
+                    ImageService::shared(),
+                    root_reader(session.owner.clone(), session.unsaved.path().to_path_buf()),
+                ));
+                session.markup = Some(MarkupSession {
+                    view,
+                    mode: if created || conflicted {
+                        DocMode::Source
+                    } else {
+                        DocMode::Rendered
+                    },
+                    read_only_fed: false,
+                });
+            }
         }
         let loads_text = session.loads_text();
         self.file = Some(session);
@@ -2049,6 +2205,9 @@ impl ExplorerPane {
         let Some(file) = self.file.as_mut() else {
             return;
         };
+        if let Some(markup) = file.markup.as_mut() {
+            markup.view.refresh_images();
+        }
         if file.is_dirty() {
             return;
         }
@@ -2070,6 +2229,10 @@ impl ExplorerPane {
     }
 
     pub fn clear_preview(&mut self) {
+        self.view_serial += 1;
+        self.pending_anchor = None;
+        self.link_lookup = None;
+        self.conflicted_open = None;
         self.diff = None;
         self.pending_diff = None;
         self.diff_entry = None;
@@ -2137,6 +2300,11 @@ impl ExplorerPane {
 
     /// The user answered the unsaved-changes dialog.
     pub fn answer_prompt(&mut self, choice: Choice) {
+        if choice == Choice::Cancel {
+            // What was about to open does not: neither does how it would.
+            self.conflicted_open = None;
+            self.pending_anchor = None;
+        }
         let effect = match self.file.as_mut() {
             Some(file) => file.unsaved().choose(choice),
             None => Effect::None,
@@ -2264,6 +2432,11 @@ impl ExplorerPane {
         if let Some(media) = file.media.as_mut() {
             media.retarget(canonical.clone());
         }
+        if let Some(markup) = file.markup.as_mut() {
+            markup
+                .view
+                .set_image_reader(root_reader(file.owner.clone(), canonical.clone()));
+        }
         self.preview.path = Some(canonical);
         true
     }
@@ -2363,6 +2536,170 @@ impl ExplorerPane {
         if let Some(svg) = self.media_mut().and_then(MediaView::svg_mut) {
             svg.set_mode(mode);
         }
+    }
+
+    /// The face the open Markdown or HTML document shows. `None` for any other
+    /// file, and for a Markdown or HTML file that shows a safe message instead
+    /// of its text (binary, too large, unreadable, empty).
+    pub fn doc_mode(&self) -> Option<DocMode> {
+        let file = self.file.as_ref()?;
+        let markup = file.markup.as_ref()?;
+        let document = self.preview.document.as_ref()?;
+        matches!(
+            file_view_mode(document, file.editing.is_some()),
+            FileViewMode::Editable | FileViewMode::ReadOnly
+        )
+        .then_some(markup.mode)
+    }
+
+    /// Switches the open Markdown or HTML document between its rendering and
+    /// its source. Nothing changes for any other file.
+    pub fn set_doc_mode(&mut self, mode: DocMode) {
+        if let Some(markup) = self.file.as_mut().and_then(|file| file.markup.as_mut()) {
+            markup.mode = mode;
+        }
+    }
+
+    /// The rendered view of the open Markdown or HTML file.
+    pub fn rendered_view(&self) -> Option<&RenderedView> {
+        self.file
+            .as_ref()
+            .and_then(|file| file.markup.as_ref())
+            .map(|markup| &markup.view)
+    }
+
+    /// A dialog over the file view owns the keyboard: nothing in the file view
+    /// acts on keys or links while it shows.
+    pub fn set_modal_card(&mut self, open: bool) {
+        self.modal_card = open;
+    }
+
+    /// The web link the user activated in the rendered view, if one waits for
+    /// the pane's confirmation card.
+    pub fn take_web_link_request(&mut self) -> Option<String> {
+        self.web_link.take()
+    }
+
+    /// Why a link of the rendered view was not opened, if it waits to be shown.
+    pub fn take_link_notice(&mut self) -> Option<String> {
+        self.link_notice.take()
+    }
+
+    /// Acts on a link activated in the rendered view: a web link waits for the
+    /// confirmation card, a relative one opens its file or reveals its folder
+    /// under the guard of the root that owns the document, and anything else
+    /// leaves a notice.
+    fn follow_link(&mut self, link: LinkActivation) {
+        match link {
+            LinkActivation::Web(url) => self.web_link = Some(url),
+            LinkActivation::Notice(message) => self.link_notice = Some(message),
+            LinkActivation::File(target) => {
+                let Some(file) = self.file.as_ref() else {
+                    return;
+                };
+                let guard = file.owner.clone();
+                let document = file.unsaved.path().to_path_buf();
+                let fragment = target.fragment.clone().filter(|name| !name.is_empty());
+                let (sender, result) = mpsc::sync_channel(1);
+                let started = Pool::submit(&self.link_pool, 0, move || {
+                    let resolution =
+                        made_explorer::markup::links::resolve_file(&guard, &document, &target);
+                    // The link may have been replaced by another one.
+                    drop(sender.send(resolution));
+                });
+                if started {
+                    self.link_lookup = Some(LinkLookup {
+                        serial: self.view_serial,
+                        fragment,
+                        result,
+                    });
+                } else {
+                    self.link_notice = Some("The linked file could not be read.".to_owned());
+                }
+            }
+        }
+    }
+
+    /// Whether a relative link is still being resolved.
+    pub fn link_pending(&self) -> bool {
+        self.link_lookup.is_some()
+    }
+
+    /// Acts on a resolved relative link, if its document is still shown.
+    fn poll_link_lookup(&mut self) {
+        let Some(lookup) = self.link_lookup.take() else {
+            return;
+        };
+        if lookup.serial != self.view_serial {
+            return;
+        }
+        let resolution = match lookup.result.try_recv() {
+            Ok(resolution) => resolution,
+            Err(mpsc::TryRecvError::Empty) => {
+                self.link_lookup = Some(lookup);
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Resolution::Unreadable,
+        };
+        match resolution {
+            Resolution::File(path) => {
+                let anchor = lookup.fragment.map(|name| (path.clone(), name));
+                self.open_preview(path);
+                self.pending_anchor = anchor;
+            }
+            Resolution::Folder(path) => self.reveal_folder(&path),
+            Resolution::OutsideRoot => {
+                self.link_notice =
+                    Some("This link points outside the workspace and was not opened.".to_owned());
+            }
+            Resolution::Missing => {
+                self.link_notice = Some("The linked file does not exist.".to_owned());
+            }
+            Resolution::Unreadable => {
+                self.link_notice = Some("The linked file could not be read.".to_owned());
+            }
+        }
+    }
+
+    /// Whether a link revealed a folder the explorer should show.
+    pub fn take_reveal_request(&mut self) -> bool {
+        std::mem::take(&mut self.reveal_requested)
+    }
+
+    /// Names what the file view shows: it changes when another file or a diff
+    /// takes its place, or it is cleared.
+    pub fn file_view_serial(&self) -> u64 {
+        self.view_serial
+    }
+
+    /// Expands the folders above `folder` and selects it in the tree, which
+    /// shows in place of the git view.
+    fn reveal_folder(&mut self, folder: &Path) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        self.reveal_requested = true;
+        self.source_control_open = false;
+        self.branches.close();
+        let mut chain = Vec::new();
+        let mut current = folder.parent();
+        while let Some(dir) = current {
+            if dir == root || !dir.starts_with(&root) {
+                break;
+            }
+            chain.push(dir.to_path_buf());
+            current = dir.parent();
+        }
+        for dir in chain.into_iter().rev() {
+            let expanded = self
+                .tree
+                .as_ref()
+                .is_some_and(|tree| tree.is_expanded(&dir));
+            if !expanded {
+                self.toggle_dir(dir);
+            }
+        }
+        self.apply_selection_path(folder);
     }
 
     /// The edit text of the open document: LF line breaks, no byte-order mark.
@@ -2839,6 +3176,9 @@ impl ExplorerPane {
         }
         // A clean document has nothing a disk change could endanger.
         file.unsaved().discarded();
+        if let Some(markup) = file.markup.as_mut() {
+            markup.read_only_fed = false;
+        }
         self.preview.document = Some(display);
     }
 
@@ -2895,12 +3235,142 @@ impl ExplorerPane {
         if !chrome.header.show_icon {
             self.source_control_open = false;
             self.branches.close();
+            self.discards.cancel();
         }
         self.git_header = chrome.header;
         self.git_status = chrome.status;
         self.git_status_failed = chrome.failed;
         self.git_status_loading = chrome.loading;
+        self.refresh_discard_rows();
         self.follow_status_with_diff(chrome.serial);
+    }
+
+    /// The rows Undo sees, from the status the git view lists.
+    fn refresh_discard_rows(&mut self) {
+        self.discard_rows = match (&self.git_status, self.discard_ready) {
+            (Some(status), true) => RowView::rows_of(status, &self.submodules),
+            _ => Vec::new(),
+        };
+        self.discards.set_rows(&self.discard_rows);
+    }
+
+    /// The absolute paths of the working tree's submodules, which offer no
+    /// Undo in "Changes". Set before the status they belong to.
+    pub fn set_submodules(&mut self, submodules: std::collections::BTreeSet<PathBuf>) {
+        if self.submodules != submodules {
+            self.submodules = submodules;
+            self.refresh_discard_rows();
+        }
+    }
+
+    /// Undo in the git view, driven by the workbench.
+    pub fn discards_mut(&mut self) -> &mut Discards {
+        &mut self.discards
+    }
+
+    /// Undo in the git view.
+    pub const fn discards(&self) -> &Discards {
+        &self.discards
+    }
+
+    /// The ids of the discard controls.
+    pub fn discard_ids(&self) -> DiscardIds {
+        DiscardIds::new(self.ui_scope)
+    }
+
+    /// Offer Undo, or stop offering it: `place` is the top level of the working
+    /// tree and the explorer root relative to it (empty when they are the
+    /// same), or `None` when that cannot be told.
+    pub fn set_discard_root(&mut self, place: Option<(&Path, PathBuf)>) {
+        let ready = place.is_some();
+        if let Some((toplevel, root)) = place {
+            self.discards.set_toplevel(toplevel);
+            self.discards.set_root(root);
+        }
+        if ready != self.discard_ready {
+            self.discard_ready = ready;
+            self.refresh_discard_rows();
+        }
+    }
+
+    /// Whether Undo is offered.
+    pub const fn discards_ready(&self) -> bool {
+        self.discard_ready
+    }
+
+    /// The rows Undo sees.
+    pub fn discard_rows(&self) -> &[RowView] {
+        &self.discard_rows
+    }
+
+    /// What really writes for the tab now, whatever root it was started under:
+    /// while a branch write runs (or is asked for) or a discard does, nothing
+    /// else starts. The discard of this root counts too, also between two of
+    /// its steps.
+    pub fn set_write_busy(&mut self, branch_running: bool, discard_running: bool) {
+        let own = self.discards.is_busy();
+        self.write_busy = branch_running || (discard_running && !own);
+        self.discards.set_busy_elsewhere(self.write_busy);
+        self.branches.set_shared_busy(own || discard_running);
+    }
+
+    /// The trash this root's operations use and the question whether it can
+    /// take a file, for the removal of untracked files.
+    pub fn untracked_remover(&self) -> Option<crate::discard_support::Remover> {
+        use crate::explorer_file_ops::{delete_path_permanently, trash_path, RemovedOne};
+        use crate::git_discard_view::{Mode, UntrackedOutcome};
+        let env = self.ops_env()?;
+        let rules = self.file_ops.name_rules();
+        let trash = self.file_ops.trash_fn();
+        Some(Arc::new(move |path: &Path, mode: Mode| {
+            let removed = match mode {
+                Mode::Trash => trash_path(&env, rules, &trash, path),
+                Mode::Permanent => delete_path_permanently(&env, path),
+            };
+            match removed {
+                RemovedOne::Trashed => UntrackedOutcome::Trashed,
+                RemovedOne::Deleted => UntrackedOutcome::Deleted,
+                RemovedOne::TrashUnavailable => UntrackedOutcome::TrashUnavailable,
+                RemovedOne::NotPlain => {
+                    UntrackedOutcome::Skipped(crate::worktree::SkipReason::NotPlainFile)
+                }
+                RemovedOne::Failed(reason) => UntrackedOutcome::Failed(reason),
+            }
+        }))
+    }
+
+    /// Whether the trash can take a file, as this root's operations ask it.
+    pub fn trash_probe(&self) -> crate::discard_support::TrashProbe {
+        let usability = self.file_ops.trash_usability_fn();
+        Arc::new(move |path: &Path| {
+            !matches!(
+                usability(path),
+                made_platform::trash::TrashUsability::Unavailable
+            )
+        })
+    }
+
+    /// Paint the Undo all dialog over `body` and apply what the user chose.
+    /// Returns whether it was painted.
+    pub fn discard_dialog_ui(
+        &mut self,
+        ui: &mut Ui,
+        body: egui::Rect,
+        layout: &theme::Layout,
+    ) -> bool {
+        if !self.discards.dialog_open() {
+            return false;
+        }
+        let ids = self.discard_ids();
+        let painted = self.discards.dialog_ui(ui, body, layout, &ids);
+        match painted.choice {
+            Some(git_discard_view::DialogChoice::UndoAll) => {
+                self.discards.confirm_undo_all();
+            }
+            Some(git_discard_view::DialogChoice::Cancel) => self.discards.cancel_undo_all(),
+            None => {}
+        }
+        true
     }
 
     /// An open diff follows the status: a change that is gone from it means `No
@@ -3053,8 +3523,27 @@ impl ExplorerPane {
                     self.git_status.as_ref(),
                     self.git_selected.as_deref(),
                     self.git_status_failed,
+                    self.discard_rows.len(),
                 )
             });
+            let discard_notice = if git_open && self.discard_ready {
+                let rows = &self.discard_rows;
+                self.discards
+                    .surface(&|row| rows.iter().any(|candidate| candidate.row_ref() == *row))
+                    .notice
+            } else {
+                None
+            };
+            if git_open && self.discard_ready {
+                let unsaved = self
+                    .file
+                    .as_ref()
+                    .filter(|file| file.is_dirty())
+                    .map(|file| file.unsaved.path().to_path_buf())
+                    .into_iter()
+                    .collect();
+                self.discards.set_unsaved(unsaved);
+            }
             let view = ExplorerCardView {
                 git_open,
                 show_icon,
@@ -3069,7 +3558,14 @@ impl ExplorerPane {
                 retry_available: true,
                 branch_ids: git_open.then(|| BranchIds::new(self.ui_scope)),
                 branch_notice: self.branches.notice().map(str::to_owned),
+                discard_notice,
             };
+            let mut discard = (git_open && self.discard_ready).then(|| DiscardFrame {
+                state: &mut self.discards,
+                rows: &self.discard_rows,
+                ids: DiscardIds::new(self.ui_scope),
+                gate_busy: self.write_busy,
+            });
             // Files only: the git view offers no file operations.
             let mut frame = root_path
                 .as_deref()
@@ -3090,6 +3586,7 @@ impl ExplorerPane {
                 self.native_backdrop_applied,
                 layout,
                 frame.as_mut(),
+                discard.as_mut(),
             );
             if let Some(frame) = frame.as_mut() {
                 frame.overlays_ui(ui.ctx());
@@ -3102,10 +3599,14 @@ impl ExplorerPane {
         if result.branch_notice_dismissed {
             self.branches.dismiss_notice();
         }
+        if result.discard_notice_dismissed {
+            self.discards.dismiss_result();
+        }
         match result.head.filter(|_| git_open) {
             Some(head) => {
                 if head.activated {
-                    self.branches.toggle();
+                    let pointer = ui.input(|input| input.pointer.any_click());
+                    self.branches.toggle_from(pointer);
                 }
                 if self.branches.is_open() {
                     let ids = BranchIds::new(self.ui_scope);
@@ -3125,6 +3626,7 @@ impl ExplorerPane {
                 ExplorerViewKind::Files => {
                     self.source_control_open = false;
                     self.branches.close();
+                    self.discards.cancel();
                 }
                 ExplorerViewKind::Git => {
                     self.source_control_open = true;
@@ -3233,14 +3735,44 @@ impl ExplorerPane {
         let paste = move || paste_source();
         if let Some(file) = self.file.as_mut() {
             file.sync_svg();
+            file.sync_markup(self.preview.document.as_ref());
         }
-        let (editor, file_size, read_only_label, interactive, notice, media) =
+        self.poll_link_lookup();
+        if self.link_lookup.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        if let Some((path, name)) = self.pending_anchor.clone() {
+            let ready = self.file.as_mut().is_some_and(|file| {
+                file.unsaved.path() == path.as_path()
+                    && file.markup.as_mut().is_some_and(|markup| {
+                        markup.mode == DocMode::Rendered
+                            && markup.view.document().is_some_and(|document| {
+                                document.is_current(markup.view.current_key())
+                            })
+                            && {
+                                markup.view.scroll_to_anchor(&name);
+                                true
+                            }
+                    })
+            });
+            if ready {
+                self.pending_anchor = None;
+            }
+        }
+        let mut link_out = None;
+        let (editor, file_size, read_only_label, interactive, notice, media, markup) =
             match self.file.as_mut() {
                 Some(file) => {
-                    let interactive = !file.unsaved.blocks_input();
+                    let interactive = !file.unsaved.blocks_input() && !self.modal_card;
                     let read_only = file.read_only_text;
                     let notice = file.unsaved.notice();
                     let media = file.media.as_mut();
+                    let markup = file.markup.as_mut().map(|markup| MarkupParts {
+                        view: &mut markup.view,
+                        mode: &mut markup.mode,
+                        link: &mut link_out,
+                    });
                     match file.editing.as_mut() {
                         Some(editing) => (
                             Some(&mut editing.editor),
@@ -3249,11 +3781,12 @@ impl ExplorerPane {
                             interactive,
                             notice,
                             media,
+                            markup,
                         ),
-                        None => (None, None, read_only, interactive, notice, media),
+                        None => (None, None, read_only, interactive, notice, media, markup),
                     }
                 }
-                None => (None, None, false, true, None, None),
+                None => (None, None, false, true, None, None, None),
             };
         let result = file_view_card_ui(
             ui,
@@ -3274,9 +3807,13 @@ impl ExplorerPane {
                 paste: &paste,
                 notice,
                 media,
+                markup,
             },
             layout,
         );
+        if let Some(link) = link_out {
+            self.follow_link(link);
+        }
         self.preview_focus_pending = false;
         self.editor_focused = ui.ctx().memory(|memory| memory.has_focus(ids.editor));
         if result.copy_path {
@@ -3437,8 +3974,10 @@ fn local_git_body(
     status: Option<&GitStatusSnapshot>,
     selected: Option<&Path>,
     failed: bool,
+    discard_rows: usize,
 ) -> GitBodyView {
     let mut groups = Vec::new();
+    let mut next = 0;
     if let Some(status) = status {
         for group in &status.groups {
             if group.rows.is_empty() {
@@ -3448,6 +3987,8 @@ fn local_git_body(
                 .rows
                 .iter()
                 .map(|row| {
+                    let undo = (next < discard_rows).then_some(next);
+                    next += 1;
                     let entry_kind = if row.is_directory {
                         EntryKind::Directory
                     } else {
@@ -3468,6 +4009,7 @@ fn local_git_body(
                             .original_relative
                             .as_ref()
                             .map(|path| path.display().to_string()),
+                        undo,
                     }
                 })
                 .collect();
@@ -3492,6 +4034,7 @@ fn explorer_card_ui(
     native_backdrop: bool,
     layout: &theme::Layout,
     mut ops: Option<&mut OpsFrame<'_>>,
+    mut discard: Option<&mut DiscardFrame<'_>>,
 ) -> ExplorerCardResult {
     let mut result = ExplorerCardResult::default();
     // Allocate the whole card so the resizable split panel does not
@@ -3509,7 +4052,19 @@ fn explorer_card_ui(
     let icon_extent = theme::icon_action_extent(24.0);
     // The name stops before the gap and both 24×24 icons. A character
     // estimate cannot do that: wide glyphs would paint into the icons.
-    let icon_reserve = header_icon_reserve(icon_extent, spacing, show_icon);
+    // `Undo all changes` sits before the view icons while a row offers Undo,
+    // and the head line stops before it as it does before them.
+    let undo_all = show_icon
+        && view.git_open
+        && discard
+            .as_deref()
+            .is_some_and(|frame| frame.state.undo_all_shown());
+    let undo_all_reserve = if undo_all {
+        icon_extent + HEADER_ICON_GAP
+    } else {
+        0.0
+    };
+    let icon_reserve = header_icon_reserve(icon_extent, spacing, show_icon) + undo_all_reserve;
     let left_rect = egui::Rect::from_min_max(
         content.min,
         egui::pos2(
@@ -3563,6 +4118,7 @@ fn explorer_card_ui(
             spacing,
             icon_extent,
             show_icon,
+            undo_all_reserve,
         );
         if name_width >= 1.0 {
             let name_left = left.min_rect().right() + spacing;
@@ -3606,6 +4162,30 @@ fn explorer_card_ui(
             result.switch = Some(switch);
         }
     }
+    if undo_all {
+        if let Some(frame) = discard.as_deref_mut() {
+            let extent = icon_extent;
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    content.right() - extent * 3.0 - HEADER_ICON_GAP * 2.0,
+                    content.top(),
+                ),
+                egui::vec2(extent, content.height()),
+            );
+            let mut undo_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::right_to_left(Align::Center)),
+            );
+            frame.state.undo_all_ui(
+                &mut undo_ui,
+                &frame.ids,
+                extent,
+                theme::explorer_header_glass(native_backdrop),
+                frame.gate_busy,
+            );
+        }
+    }
     theme::paint_card_border(ui, card_rect, layout);
 
     let body_rect = egui::Rect::from_min_max(
@@ -3633,9 +4213,12 @@ fn explorer_card_ui(
     if let (Some(ids), Some(text)) = (view.branch_ids.as_ref(), view.branch_notice.as_deref()) {
         result.branch_notice_dismissed = branch_switcher::notice_ui(&mut body, ids, text);
     }
+    if let (Some(frame), Some(text)) = (discard.as_deref(), view.discard_notice.as_deref()) {
+        result.discard_notice_dismissed = git_discard_view::notice_ui(&mut body, &frame.ids, text);
+    }
     if git_open {
         if let Some(git) = &view.git {
-            git_body_ui(&mut body, git, scope, &mut result);
+            git_body_ui(&mut body, git, scope, &mut result, discard);
         }
     } else {
         if let Some(frame) = ops.as_deref_mut() {
@@ -4297,7 +4880,13 @@ fn explorer_header_icons_ui(
     None
 }
 
-fn git_body_ui(ui: &mut Ui, body: &GitBodyView, scope: egui::Id, result: &mut ExplorerCardResult) {
+fn git_body_ui(
+    ui: &mut Ui,
+    body: &GitBodyView,
+    scope: egui::Id,
+    result: &mut ExplorerCardResult,
+    mut discard: Option<&mut DiscardFrame<'_>>,
+) {
     if !body.has_status {
         let message = if body.failed {
             "Git status unavailable"
@@ -4335,7 +4924,12 @@ fn git_body_ui(ui: &mut Ui, body: &GitBodyView, scope: egui::Id, result: &mut Ex
                         .color(theme::TEXT_TERTIARY),
                 );
                 for (row_index, row) in group.rows.iter().enumerate() {
-                    if git_row_ui(ui, scope.with((group.title, row_index)), row) {
+                    if git_row_ui(
+                        ui,
+                        scope.with((group.title, row_index)),
+                        row,
+                        discard.as_deref_mut(),
+                    ) {
                         clicked = Some((group_index, row_index));
                     }
                 }
@@ -4346,12 +4940,29 @@ fn git_body_ui(ui: &mut Ui, body: &GitBodyView, scope: egui::Id, result: &mut Ex
     }
 }
 
-fn git_row_ui(ui: &mut Ui, id: egui::Id, row: &GitRowView) -> bool {
+fn git_row_ui(
+    ui: &mut Ui,
+    id: egui::Id,
+    row: &GitRowView,
+    discard: Option<&mut DiscardFrame<'_>>,
+) -> bool {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
-    let response = ui.interact(rect, id, Sense::CLICK);
-    let fill = if row.selected {
+    let undo = discard.zip(row.undo);
+    // Read before the row's widget registers: Tab takes focus off the row
+    // there, and Undo must exist for Tab to reach it.
+    let keyboard = undo.as_ref().is_some_and(|(frame, at)| {
+        Discards::keyboard_in_row(ui.ctx(), &frame.ids, &frame.rows[*at].row_ref(), id)
+    });
+    // Focusable: Undo is reached by Tab from its row, and Enter opens the row.
+    let response = ui.interact(rect, id, Sense::click());
+    let pointer_in_row = ui
+        .ctx()
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|position| rect.contains(position));
+    // Keyboard focus on a row is its inset fill, never a ring.
+    let fill = if row.selected || response.has_focus() {
         theme::BG_SELECTED
-    } else if response.hovered() {
+    } else if response.hovered() || pointer_in_row {
         theme::BG_HOVER
     } else {
         Color32::TRANSPARENT
@@ -4367,22 +4978,12 @@ fn git_row_ui(ui: &mut Ui, id: egui::Id, row: &GitRowView) -> bool {
     let dot_center = egui::pos2(rect.right() - 8.0 - 3.0, rect.center().y);
     let relative = sanitize_display(&row.name, 240);
     let text_left = rect.left() + 28.0;
-    let text_right = dot_center.x - 3.0 - 6.0;
-    let width = (text_right - text_left).max(1.0);
+    let mut text_right = dot_center.x - 3.0 - 6.0;
     let name_color = if row.selected {
         theme::TEXT_PRIMARY
     } else {
         theme::TEXT_SECONDARY
     };
-    theme::paint_ellipsized_centered(
-        ui.painter(),
-        text_left,
-        rect.center().y,
-        relative,
-        FontId::proportional(12.5),
-        name_color,
-        width,
-    );
     let pointer_on_dot = paint_status_dot(
         ui,
         id.with("status-dot"),
@@ -4391,6 +4992,40 @@ fn git_row_ui(ui: &mut Ui, id: egui::Id, row: &GitRowView) -> bool {
         change_kind_color(row.kind),
         row.kind.label(),
     );
+    // After the dot's hit strip, so the buttons are the topmost widgets there.
+    let mut replaced = false;
+    let mut on_controls = false;
+    if let Some((frame, at)) = undo {
+        let slot = Slot {
+            rect,
+            text_left,
+            controls_right: text_right,
+            row_id: id,
+            keyboard,
+            gate_busy: frame.gate_busy,
+        };
+        let paint = frame.state.row_ui(ui, &frame.ids, &frame.rows[at], &slot);
+        text_right = paint.text_right;
+        replaced = paint.replaced;
+        // The buttons carry their own tooltips; the row's would cover them.
+        on_controls = paint.left < slot.controls_right
+            && ui
+                .ctx()
+                .input(|input| input.pointer.hover_pos())
+                .is_some_and(|position| rect.contains(position) && position.x >= paint.left);
+    }
+    if !replaced {
+        let width = (text_right - text_left).max(1.0);
+        theme::paint_ellipsized_centered(
+            ui.painter(),
+            text_left,
+            rect.center().y,
+            relative,
+            FontId::proportional(12.5),
+            name_color,
+            width,
+        );
+    }
     let mut tooltip = sanitize_display(&row.tooltip, 600);
     if let Some(original) = &row.original {
         tooltip = format!(
@@ -4398,8 +5033,9 @@ fn git_row_ui(ui: &mut Ui, id: egui::Id, row: &GitRowView) -> bool {
             sanitize_display(original, 400)
         );
     }
-    let clicked = response.clicked();
-    if !pointer_on_dot {
+    let clicked = response.clicked()
+        || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+    if !pointer_on_dot && !on_controls {
         response.on_hover_text(tooltip);
     }
     clicked
@@ -4431,6 +5067,7 @@ pub(crate) fn preview_card_ui(
             paste: &paste,
             notice: None,
             media: None,
+            markup: None,
         },
         layout,
     )
@@ -4455,6 +5092,16 @@ pub(crate) struct FileViewCard<'a> {
     /// The media view of an image, font or SVG. For an SVG, the editor above
     /// is its `Source` mode.
     pub(crate) media: Option<&'a mut MediaView>,
+    /// The rendered face of a Markdown or HTML file, with its toggle.
+    pub(crate) markup: Option<MarkupParts<'a>>,
+}
+
+/// What the file view card needs to show a Markdown or HTML file.
+pub(crate) struct MarkupParts<'a> {
+    pub(crate) view: &'a mut RenderedView,
+    pub(crate) mode: &'a mut DocMode,
+    /// Where the card leaves the link the user activated.
+    pub(crate) link: &'a mut Option<LinkActivation>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4515,10 +5162,28 @@ pub(crate) fn file_view_card_ui(
         paste,
         notice,
         media,
+        mut markup,
     } = card;
     let ids = all_ids.base;
     let editable = editor.is_some();
     let unsaved = editor.as_ref().is_some_and(|editor| editor.is_modified());
+    // Markdown and HTML show a rendered face while the file shows its text.
+    let markup_mode = markup.as_ref().and_then(|parts| {
+        let document = state.document?;
+        (!state.loading
+            && matches!(
+                file_view_mode(document, editable),
+                FileViewMode::Editable | FileViewMode::ReadOnly
+            ))
+        .then_some(*parts.mode)
+    });
+    let label_state = file_view_label_state(
+        editable,
+        media.as_deref(),
+        state.document,
+        state.loading,
+        markup_mode,
+    );
     let mut result = PreviewCardResult::default();
     let card_rect = ui.available_rect_before_wrap();
     theme::paint_card(ui.painter(), card_rect, layout, theme::BG_CARD);
@@ -4535,8 +5200,12 @@ pub(crate) fn file_view_card_ui(
         focus_response.request_focus();
     }
     if interactive {
-        let in_view =
-            ui.memory(|memory| memory.has_focus(ids.focus) || memory.has_focus(all_ids.editor));
+        let rendered_focus = markup.as_ref().map(|parts| parts.view.focus_id());
+        let in_view = ui.memory(|memory| {
+            memory.has_focus(ids.focus)
+                || memory.has_focus(all_ids.editor)
+                || rendered_focus.is_some_and(|id| memory.has_focus(id))
+        });
         for action in take_shortcut_actions(ui.ctx(), in_view) {
             match action {
                 PreviewAction::Save => result.save |= editable && unsaved,
@@ -4665,7 +5334,7 @@ pub(crate) fn file_view_card_ui(
             .max_rect(left_rect)
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
-    theme::section_label(&mut left, "PREVIEW");
+    theme::section_label(&mut left, mode_label(label_state));
     if let Some(name) = state.path_name {
         // Keep room for the unsaved-changes dot after the name.
         let dot_room = if unsaved { 16.0 } else { 0.0 };
@@ -4794,6 +5463,25 @@ pub(crate) fn file_view_card_ui(
     let Some(document) = state.document else {
         return result;
     };
+    if let (Some(parts), Some(mode)) = (markup.as_mut(), markup_mode) {
+        body.horizontal(|ui| {
+            for (face, label) in [(DocMode::Rendered, "Rendered"), (DocMode::Source, "Source")] {
+                if theme::ghost_button(ui, label, mode == face, 24.0).clicked() {
+                    *parts.mode = face;
+                }
+            }
+        });
+        if *parts.mode == DocMode::Rendered {
+            let produced = parts.view.ui(&mut body, &RenderedParams { interactive });
+            if produced.link.is_some() {
+                *parts.link = produced.link;
+            }
+            if produced.escape {
+                body.memory_mut(|memory| memory.request_focus(ids.focus));
+            }
+            return result;
+        }
+    }
     match file_view_mode(document, editor.is_some()) {
         FileViewMode::Message => preview_state_card(&mut body, document, layout),
         FileViewMode::Editable => {
@@ -4815,6 +5503,37 @@ pub(crate) fn file_view_card_ui(
         FileViewMode::ReadOnly => preview_code_ui(&mut body, document),
     }
     result
+}
+
+/// The state of the file view body, for its header label.
+fn file_view_label_state(
+    editing: bool,
+    media: Option<&MediaView>,
+    document: Option<&PreviewDocument>,
+    loading: bool,
+    markup_mode: Option<DocMode>,
+) -> FileViewState {
+    match markup_mode {
+        Some(DocMode::Rendered) => return FileViewState::Rendered,
+        Some(DocMode::Source) => return FileViewState::Source { editing },
+        None => {}
+    }
+    if let Some(media) = media {
+        return match media.svg().map(crate::media_view::SvgContent::mode) {
+            Some(SvgMode::Rendered) => FileViewState::Rendered,
+            Some(SvgMode::Source) => FileViewState::Source { editing },
+            None => FileViewState::Media,
+        };
+    }
+    match document {
+        None => FileViewState::Loading,
+        Some(_) if loading => FileViewState::Loading,
+        Some(document) => match file_view_mode(document, editing) {
+            FileViewMode::Editable => FileViewState::Text { editing: true },
+            FileViewMode::Message => FileViewState::Message,
+            FileViewMode::ReadOnly | FileViewMode::Empty => FileViewState::Text { editing: false },
+        },
+    }
 }
 
 /// What the body of the file view shows. Every arm of the file view body
@@ -5000,8 +5719,9 @@ fn root_name_width(
     spacing: f32,
     icon_extent: f32,
     show_icon: bool,
+    extra_reserve: f32,
 ) -> f32 {
-    let reserve = header_icon_reserve(icon_extent, spacing, show_icon);
+    let reserve = header_icon_reserve(icon_extent, spacing, show_icon) + extra_reserve;
     let name_left = label_right + spacing;
     let name_right = content_right - reserve;
     (name_right - name_left).max(0.0)
@@ -5674,11 +6394,13 @@ impl RemoteExplorerCache {
 }
 
 /// What a remote explorer frame offers beyond the tree: the branch list of
-/// the head line and the file operations.
+/// the head line, the file operations and Undo.
 #[derive(Default)]
 pub struct RemoteExplorerExtras<'a> {
     pub branches: Option<&'a mut BranchSwitcher>,
     pub file_ops: Option<RemoteOpsContext<'a>>,
+    /// Undo in the git view, answered by the server.
+    pub discards: Option<&'a mut crate::discard_support::RemoteDiscards>,
 }
 
 /// What the remote explorer needs to offer file operations in one frame.
@@ -5758,7 +6480,11 @@ pub fn remote_explorer_ui_with(
     extras: RemoteExplorerExtras<'_>,
 ) -> Vec<RemoteExplorerAction> {
     use crate::remote_workspace::{ExplorerMode, Freshness};
-    let RemoteExplorerExtras { branches, file_ops } = extras;
+    let RemoteExplorerExtras {
+        branches,
+        file_ops,
+        discards,
+    } = extras;
     let card_width = ui.available_width();
 
     let scope = options.scope;
@@ -5860,7 +6586,29 @@ pub fn remote_explorer_ui_with(
             }
         }
     };
-    let git = git_open.then(|| remote_git_body(root, git_view, projection.git_selected.as_ref()));
+    let mut discards = discards.map(crate::discard_support::RemoteDiscards::parts_mut);
+    let discard_rows = discards.as_ref().map_or(&[][..], |(_, rows)| *rows);
+    let git = git_open.then(|| {
+        remote_git_body(
+            root,
+            git_view,
+            projection.git_selected.as_ref(),
+            discard_rows,
+        )
+    });
+    let discard_notice = discards
+        .as_ref()
+        .filter(|_| git_open)
+        .and_then(|(state, rows)| {
+            state
+                .surface(&|row| rows.iter().any(|candidate| candidate.row_ref() == *row))
+                .notice
+        });
+    if !git_open {
+        if let Some((state, _)) = discards.as_mut() {
+            state.cancel();
+        }
+    }
     let view = ExplorerCardView {
         git_open,
         show_icon,
@@ -5880,6 +6628,7 @@ pub fn remote_explorer_ui_with(
         branch_notice: branches
             .as_ref()
             .and_then(|branches| branches.notice().map(str::to_owned)),
+        discard_notice,
     };
     let ops_root = crate::explorer_file_ops::remote_display_path(header_root);
     let ops_selection = projection
@@ -5909,12 +6658,35 @@ pub fn remote_explorer_ui_with(
                 selection: ops_selection.as_deref(),
                 scope,
             });
-        let result = explorer_card_ui(ui, &view, scope, native_backdrop, layout, frame.as_mut());
+        let mut discard =
+            discards
+                .as_mut()
+                .filter(|_| git_open)
+                .map(|(state, rows)| DiscardFrame {
+                    state,
+                    rows,
+                    ids: DiscardIds::new(scope),
+                    gate_busy: false,
+                });
+        let result = explorer_card_ui(
+            ui,
+            &view,
+            scope,
+            native_backdrop,
+            layout,
+            frame.as_mut(),
+            discard.as_mut(),
+        );
         if let Some(frame) = frame.as_mut() {
             frame.overlays_ui(ui.ctx());
         }
         result
     };
+    if result.discard_notice_dismissed {
+        if let Some((state, _)) = discards.as_mut() {
+            state.dismiss_result();
+        }
+    }
     if let Some(branches) = branches {
         if result.branch_notice_dismissed {
             branches.dismiss_notice();
@@ -5922,7 +6694,8 @@ pub fn remote_explorer_ui_with(
         match result.head.filter(|_| git_open) {
             Some(head) => {
                 if head.activated {
-                    branches.toggle();
+                    let pointer = ui.input(|input| input.pointer.any_click());
+                    branches.toggle_from(pointer);
                 }
                 if branches.is_open() {
                     let width = (card_width - 16.0).clamp(180.0, 320.0);
@@ -6205,6 +6978,7 @@ fn remote_git_body(
     root: &made_remote::protocol::RemotePath,
     git_view: Option<&crate::remote_workspace::RemoteGitView>,
     selected: Option<&made_remote::protocol::RemotePath>,
+    discard_rows: &[RowView],
 ) -> GitBodyView {
     use crate::remote_workspace::Freshness;
     let Some(git) = git_view else {
@@ -6216,6 +6990,7 @@ fn remote_git_body(
         };
     };
     let mut groups = Vec::new();
+    let mut next = 0;
     for group in &git.groups {
         if group.rows.is_empty() {
             continue;
@@ -6224,6 +6999,12 @@ fn remote_git_body(
             .rows
             .iter()
             .map(|row| {
+                // The discard row of exactly this row, or none.
+                let undo = discard_rows
+                    .get(next)
+                    .is_some_and(|discard| discard.is_server_row(group.title, &row.path))
+                    .then_some(next);
+                next += 1;
                 let name = remote_relative_text(root, &row.path);
                 let name = if name.is_empty() {
                     remote_file_name(&row.path)
@@ -6245,6 +7026,7 @@ fn remote_git_body(
                         .original
                         .as_ref()
                         .map(|path| remote_relative_text(root, path)),
+                    undo,
                 }
             })
             .collect();
@@ -6419,11 +7201,11 @@ mod tests {
 
     #[test]
     fn root_name_width_stops_before_the_icon_and_its_gap() {
-        let width = root_name_width(80.0, 200.0, 8.0, 24.0, true);
+        let width = root_name_width(80.0, 200.0, 8.0, 24.0, true, 0.0);
         assert_eq!(width, 200.0 - 52.0 - 8.0 - 80.0 - 8.0);
         assert!(width + 80.0 + 8.0 <= 200.0 - 52.0 - 8.0);
-        assert_eq!(root_name_width(80.0, 200.0, 8.0, 24.0, false), 112.0);
-        assert_eq!(root_name_width(190.0, 200.0, 8.0, 24.0, true), 0.0);
+        assert_eq!(root_name_width(80.0, 200.0, 8.0, 24.0, false, 0.0), 112.0);
+        assert_eq!(root_name_width(190.0, 200.0, 8.0, 24.0, true, 0.0), 0.0);
     }
 
     #[test]
@@ -6702,6 +7484,9 @@ mod tests {
 
     #[test]
     fn attached_linked_worktree_header_uses_the_folder_name_not_the_branch() {
+        if crate::isolated_home::isolated("explorer_view::tests::attached_linked_worktree_header_uses_the_folder_name_not_the_branch") {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = temp.path().join("main");
         let linked = temp.path().join("checkout-dir");
@@ -8019,6 +8804,9 @@ mod tests {
 
     #[test]
     fn new_file_rows_show_a_success_dot_including_inside_an_untracked_directory() {
+        if crate::isolated_home::isolated("explorer_view::tests::new_file_rows_show_a_success_dot_including_inside_an_untracked_directory") {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let run_git = |args: &[&str]| {
@@ -8924,7 +9712,7 @@ mod tests {
         });
         output.textures_delta.clear();
         let text = output_text(&output);
-        assert!(text.contains("PREVIEW"));
+        assert!(text.contains("EDITOR"));
         assert!(text.contains("Save"));
         assert!(!text.contains("read-only"));
         assert!(text.contains("Close"));
@@ -9445,6 +10233,7 @@ mod tests {
             subject: None,
             linked_worktree: false,
             worktree_name: Some("PlantSuite".to_owned()),
+            toplevel: None,
             groups: vec![crate::remote_workspace::RemoteGitGroup {
                 title: crate::worktree::GROUP_CHANGES,
                 rows: vec![crate::remote_workspace::RemoteGitRow {
@@ -9569,6 +10358,7 @@ mod tests {
             subject: None,
             linked_worktree: false,
             worktree_name: Some("PlantSuite".to_owned()),
+            toplevel: None,
             groups: Vec::new(),
             freshness: Freshness::Unavailable(made_remote::protocol::ErrorCode::Unavailable),
             folder_marks: std::collections::HashMap::new(),
@@ -9588,6 +10378,7 @@ mod tests {
             subject: None,
             linked_worktree: false,
             worktree_name: Some("PlantSuite".to_owned()),
+            toplevel: None,
             groups: vec![RemoteGitGroup {
                 title: crate::worktree::GROUP_CHANGES,
                 rows: vec![RemoteGitRow {
@@ -9618,6 +10409,7 @@ mod tests {
             subject: None,
             linked_worktree: false,
             worktree_name: Some("PlantSuite".to_owned()),
+            toplevel: None,
             groups: Vec::new(),
             freshness: Freshness::Unavailable(made_remote::protocol::ErrorCode::Unavailable),
             folder_marks: std::collections::HashMap::new(),
@@ -9779,6 +10571,23 @@ mod tests {
     }
 
     /// A pane with `name` open and loaded, ready for typing.
+    #[test]
+    fn revealing_a_folder_leaves_the_git_view_and_asks_for_the_explorer() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("docs/images")).unwrap();
+        let mut pane = ExplorerPane::new(temp.path(), RootGeneration::INITIAL);
+        let mut log = DiagnosticLog::new();
+        wait_for_root(&mut pane, &mut log);
+        pane.git_header.show_icon = true;
+        pane.source_control_open = true;
+        assert!(pane.source_control_open());
+        let root = pane.root.clone().unwrap();
+        pane.reveal_folder(&root.join("docs/images"));
+        assert!(!pane.source_control_open(), "the file tree shows");
+        assert!(pane.take_reveal_request());
+        assert!(!pane.take_reveal_request(), "once");
+    }
+
     fn pane_with_open_file(
         temp: &Path,
         name: &str,

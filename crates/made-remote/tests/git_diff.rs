@@ -1,5 +1,10 @@
 //! Hardened change diff reads with real temporary repositories.
 
+#[path = "../../made-app/tests/isolated_home/mod.rs"]
+mod isolated_home;
+
+use isolated_home::isolated;
+
 use made_remote::git::{
     is_read_only_git_args, GitCommand, GitLimits, GitRunner, READ_ONLY_GIT_ARGUMENTS,
 };
@@ -114,7 +119,7 @@ fn diff_reads_join_the_closed_read_set_as_read_only_entries() {
         GitCommand::DiffWorkingTree,
         GitCommand::DiffUntracked,
     ];
-    assert_eq!(GitCommand::ALL.len(), 20);
+    assert_eq!(GitCommand::ALL.len(), 24);
     assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
     for command in diffs {
         assert!(GitCommand::ALL.contains(&command));
@@ -183,9 +188,16 @@ fn diff_reads_join_the_closed_read_set_as_read_only_entries() {
                 "for-each-ref",
                 "symbolic-ref",
                 "remote",
-                "ls-files"
+                "ls-files",
+                "restore",
+                "cat-file"
             ]
             .contains(&args[0]),
+            "{args:?}"
+        );
+        // The only `restore` of the read set prints usage and changes nothing.
+        assert!(
+            args[0] != "restore" || *args == ["restore", "-h"],
             "{args:?}"
         );
         for verb in ["add", "commit", "checkout", "switch", "reset", "branch"] {
@@ -198,6 +210,9 @@ fn diff_reads_join_the_closed_read_set_as_read_only_entries() {
 
 #[test]
 fn staged_and_unstaged_changes_each_show_only_their_side() {
+    if isolated("staged_and_unstaged_changes_each_show_only_their_side") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     fs::write(
@@ -237,6 +252,9 @@ fn staged_and_unstaged_changes_each_show_only_their_side() {
 
 #[test]
 fn hunks_carry_context_line_numbers_and_the_no_newline_marker() {
+    if isolated("hunks_carry_context_line_numbers_and_the_no_newline_marker") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     fs::write(
@@ -286,6 +304,9 @@ fn hunks_carry_context_line_numbers_and_the_no_newline_marker() {
 
 #[test]
 fn an_untracked_file_is_entirely_added() {
+    if isolated("an_untracked_file_is_entirely_added") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     fs::write(repository.join("new.txt"), "one\ntwo\nthree\n").unwrap();
@@ -305,6 +326,9 @@ fn an_untracked_file_is_entirely_added() {
 
 #[test]
 fn an_empty_untracked_file_is_added_without_hunks() {
+    if isolated("an_empty_untracked_file_is_added_without_hunks") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     fs::write(repository.join("empty.txt"), "").unwrap();
@@ -316,6 +340,9 @@ fn an_empty_untracked_file_is_added_without_hunks() {
 
 #[test]
 fn a_deleted_file_is_entirely_removed_staged_or_not() {
+    if isolated("a_deleted_file_is_entirely_removed_staged_or_not") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     fs::remove_file(repository.join("run.sh")).unwrap();
@@ -338,6 +365,9 @@ fn a_deleted_file_is_entirely_removed_staged_or_not() {
 
 #[test]
 fn a_staged_rename_shows_both_paths_and_the_content_difference() {
+    if isolated("a_staged_rename_shows_both_paths_and_the_content_difference") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     git_run(&repository, &["mv", "run.sh", "go.sh"]);
@@ -365,6 +395,9 @@ fn a_staged_rename_shows_both_paths_and_the_content_difference() {
 
 #[test]
 fn a_pure_rename_has_both_paths_and_no_hunks() {
+    if isolated("a_pure_rename_has_both_paths_and_no_hunks") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     fs::create_dir(repository.join("dir")).unwrap();
@@ -389,6 +422,9 @@ fn a_pure_rename_has_both_paths_and_no_hunks() {
 
 #[test]
 fn a_change_that_no_longer_exists_reads_as_no_changes() {
+    if isolated("a_change_that_no_longer_exists_reads_as_no_changes") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     let diff =
@@ -398,6 +434,9 @@ fn a_change_that_no_longer_exists_reads_as_no_changes() {
 
 #[test]
 fn a_repository_without_commits_diffs_staged_files_as_added() {
+    if isolated("a_repository_without_commits_diffs_staged_files_as_added") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = temp.path().join("fresh");
     fs::create_dir_all(&repository).unwrap();
@@ -412,6 +451,9 @@ fn a_repository_without_commits_diffs_staged_files_as_added() {
 
 #[test]
 fn a_subdirectory_root_reads_paths_relative_to_it() {
+    if isolated("a_subdirectory_root_reads_paths_relative_to_it") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     fs::create_dir(repository.join("sub")).unwrap();
@@ -428,6 +470,9 @@ fn a_subdirectory_root_reads_paths_relative_to_it() {
 
 #[test]
 fn paths_are_literal_and_never_read_as_options_or_patterns() {
+    if isolated("paths_are_literal_and_never_read_as_options_or_patterns") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     fs::write(repository.join("-dash.txt"), "d\n").unwrap();
@@ -458,6 +503,9 @@ fn paths_are_literal_and_never_read_as_options_or_patterns() {
 
 #[test]
 fn a_binary_change_keeps_no_content() {
+    if isolated("a_binary_change_keeps_no_content") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     fs::write(repository.join("bin.dat"), [0u8, 1, 2, 255]).unwrap();
@@ -476,6 +524,9 @@ fn a_binary_change_keeps_no_content() {
 #[cfg(unix)]
 #[test]
 fn a_mode_only_change_states_the_old_and_new_mode() {
+    if isolated("a_mode_only_change_states_the_old_and_new_mode") {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
@@ -529,6 +580,9 @@ fn submodule_repository(base: &Path) -> (PathBuf, PathBuf, String, String) {
 #[cfg(unix)]
 #[test]
 fn a_submodule_change_shows_the_previous_and_new_commit_ids() {
+    if isolated("a_submodule_change_shows_the_previous_and_new_commit_ids") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let (outer, submodule, old, new) = submodule_repository(&base);
@@ -556,6 +610,9 @@ fn a_submodule_change_shows_the_previous_and_new_commit_ids() {
 
 #[test]
 fn a_diff_over_two_mebibytes_is_too_large() {
+    if isolated("a_diff_over_two_mebibytes_is_too_large") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
@@ -581,6 +638,9 @@ fn a_diff_over_two_mebibytes_is_too_large() {
 #[cfg(unix)]
 #[test]
 fn a_slow_or_failing_git_makes_the_diff_unavailable() {
+    if isolated("a_slow_or_failing_git_makes_the_diff_unavailable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = init_repository(&base);
@@ -681,6 +741,9 @@ impl Hostile {
 #[cfg(unix)]
 #[test]
 fn no_external_diff_textconv_or_clean_filter_ever_runs() {
+    if isolated("no_external_diff_textconv_or_clean_filter_ever_runs") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let hostile = hostile(&base);
@@ -742,6 +805,9 @@ fn no_external_diff_textconv_or_clean_filter_ever_runs() {
 #[cfg(unix)]
 #[test]
 fn inherited_git_variables_do_not_reach_the_diff() {
+    if isolated("inherited_git_variables_do_not_reach_the_diff") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = init_repository(&base);
@@ -792,6 +858,7 @@ fn child_reads_a_diff_with_hostile_environment() {
     let Some(repository) = std::env::var_os("MADE_DIFF_CHILD") else {
         return;
     };
+    isolated_home::private_home::require();
     let repository = PathBuf::from(repository);
     let diff =
         ready(GitRunner::new().read_diff(&repository, &request(DiffSide::WorkingTree, "a.txt")));
@@ -819,6 +886,9 @@ fn touch(repository: &Path, name: &str, stamp: &str) {
 #[cfg(unix)]
 #[test]
 fn a_local_scope_clean_filter_is_not_run_for_working_tree_diffs() {
+    if isolated("a_local_scope_clean_filter_is_not_run_for_working_tree_diffs") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = init_repository(&base);
@@ -867,6 +937,9 @@ fn a_local_scope_clean_filter_is_not_run_for_working_tree_diffs() {
 #[cfg(unix)]
 #[test]
 fn a_global_filter_driver_keeps_running_for_working_tree_diffs() {
+    if isolated("a_global_filter_driver_keeps_running_for_working_tree_diffs") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let home = base.join("home");
@@ -930,6 +1003,9 @@ fn a_global_filter_driver_keeps_running_for_working_tree_diffs() {
 #[cfg(unix)]
 #[test]
 fn old_git_neutralizes_every_driver_and_unreadable_scopes_fail_closed() {
+    if isolated("old_git_neutralizes_every_driver_and_unreadable_scopes_fail_closed") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = init_repository(&base);
@@ -1007,6 +1083,9 @@ fn old_git_neutralizes_every_driver_and_unreadable_scopes_fail_closed() {
 #[cfg(unix)]
 #[test]
 fn a_diff_never_runs_a_repository_fsmonitor_or_enters_a_submodule() {
+    if isolated("a_diff_never_runs_a_repository_fsmonitor_or_enters_a_submodule") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let (outer, submodule, _, _) = submodule_repository(&base);
@@ -1093,6 +1172,9 @@ fn the_parser_unquotes_renamed_paths_and_ignores_garbage() {
 #[cfg(unix)]
 #[test]
 fn an_untracked_diff_that_reports_an_error_is_unavailable_not_a_diff() {
+    if isolated("an_untracked_diff_that_reports_an_error_is_unavailable_not_a_diff") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = init_repository(&base);
@@ -1119,6 +1201,9 @@ fn an_untracked_diff_that_reports_an_error_is_unavailable_not_a_diff() {
 #[cfg(unix)]
 #[test]
 fn untracked_targets_that_are_not_regular_files_or_symlinks_never_reach_git() {
+    if isolated("untracked_targets_that_are_not_regular_files_or_symlinks_never_reach_git") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = init_repository(&base);
@@ -1173,6 +1258,9 @@ fn untracked_targets_that_are_not_regular_files_or_symlinks_never_reach_git() {
 
 #[test]
 fn an_untracked_file_that_vanished_is_no_changes() {
+    if isolated("an_untracked_file_that_vanished_is_no_changes") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     fs::write(repository.join("gone.txt"), "g\n").unwrap();

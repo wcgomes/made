@@ -1,6 +1,7 @@
 //! Branch list and the closed set of hardened branch writes.
 //!
-//! The only git writes Made performs are the three here: switch, create
+//! The branch writes Made performs are the three here (the discard writes live
+//! in [`crate::git_discard`]): switch, create
 //! (optionally from a remote-tracking branch, with its upstream) and safe
 //! delete. Each is a fixed template of [`BRANCH_WRITE_ARGUMENTS`] followed by
 //! a branch name validated not to start with a dash, run by the same hardened
@@ -27,15 +28,15 @@ pub const MAX_MESSAGE_CHARS: usize = 1024;
 
 /// How long a write runs before it is reported as still running, on a runner
 /// that sets no deadline and a call that sets no soft deadline.
-const DEFAULT_WRITE_DEADLINE: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_WRITE_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Wall-clock bound for the branch-list read on a runner that sets no
 /// deadline.
-const DEFAULT_READ_DEADLINE: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_READ_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Output kept from a write, per stream. A write that prints more is not
 /// killed halfway; the rest is discarded.
-const WRITE_OUTPUT_LIMIT: u64 = 64 * 1024;
+pub(crate) const WRITE_OUTPUT_LIMIT: u64 = 64 * 1024;
 
 /// Why a switch was refused because of repository-defined file filters.
 pub const FILE_FILTERS_MESSAGE: &str = "This repository defines its own file filters, so Made will not switch branches here. You can switch in the terminal.";
@@ -264,7 +265,7 @@ impl GitRunner {
         BranchListRead::Ready(parse_branches(&list.stdout, current, &remote_names))
     }
 
-    fn read_fixed(
+    pub(crate) fn read_fixed(
         &self,
         command: GitCommand,
         directory: &Path,
@@ -528,6 +529,9 @@ impl GitRunner {
             ),
             truncate_output: true,
             exit_one_is_output: false,
+            exit_usage_is_output: false,
+            any_exit_is_output: false,
+            stdin: None,
             literal_pathspecs: false,
             on_deadline: control.on_pending,
             abort: control.abort,
@@ -565,10 +569,10 @@ impl GitRunner {
 }
 
 /// Why a write was refused because configured hooks could not be disabled.
-const HOOKS_MESSAGE: &str = "Made could not make sure that the hooks this repository configures stay disabled, so it changed nothing. You can run the operation in the terminal.";
+pub(crate) const HOOKS_MESSAGE: &str = "Made could not make sure that the hooks this repository configures stay disabled, so it changed nothing. You can run the operation in the terminal.";
 
 /// Whether the application is quitting.
-fn quitting(control: &WriteControl<'_>) -> bool {
+pub(crate) fn quitting(control: &WriteControl<'_>) -> bool {
     control
         .abort
         .is_some_and(|abort| abort.load(std::sync::atomic::Ordering::SeqCst))
@@ -594,7 +598,7 @@ fn unavailable_list(error: &GitRunError) -> BranchListRead {
 }
 
 /// Git's text for display: whitespace collapsed, controls removed, bounded.
-fn bounded(text: &str) -> String {
+pub(crate) fn bounded(text: &str) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     sanitize_display(&collapsed, MAX_MESSAGE_CHARS)
 }

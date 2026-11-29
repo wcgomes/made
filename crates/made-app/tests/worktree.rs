@@ -1,5 +1,9 @@
 //! Read-only worktree metadata tests with real temporary git repositories.
 
+mod isolated_home;
+
+use isolated_home::isolated;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,6 +56,9 @@ fn runner() -> GitRunner {
 
 #[test]
 fn a_branch_with_no_commit_yet_is_the_known_head_line() {
+    if isolated("a_branch_with_no_commit_yet_is_the_known_head_line") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let fresh = temp.path().join("fresh");
     fs::create_dir_all(&fresh).unwrap();
@@ -67,6 +74,10 @@ fn a_branch_with_no_commit_yet_is_the_known_head_line() {
 #[cfg(unix)]
 #[test]
 fn a_branch_read_that_fails_for_another_reason_never_falls_back_to_the_symbolic_ref() {
+    if isolated("a_branch_read_that_fails_for_another_reason_never_falls_back_to_the_symbolic_ref")
+    {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = temp.path().join("repo");
     init_repo(&repository);
@@ -101,6 +112,9 @@ fn a_branch_read_that_fails_for_another_reason_never_falls_back_to_the_symbolic_
 
 #[test]
 fn main_checkout_metadata_has_branch_and_toplevel() {
+    if isolated("main_checkout_metadata_has_branch_and_toplevel") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
     init_repo(&main);
@@ -122,6 +136,9 @@ fn main_checkout_metadata_has_branch_and_toplevel() {
 
 #[test]
 fn linked_worktree_is_classified_from_read_only_git_commands() {
+    if isolated("linked_worktree_is_classified_from_read_only_git_commands") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
     let linked = temp.path().join("linked");
@@ -153,6 +170,9 @@ fn linked_worktree_is_classified_from_read_only_git_commands() {
 
 #[test]
 fn a_subdirectory_resolves_to_its_worktree_root() {
+    if isolated("a_subdirectory_resolves_to_its_worktree_root") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
     init_repo(&main);
@@ -169,6 +189,9 @@ fn a_subdirectory_resolves_to_its_worktree_root() {
 
 #[test]
 fn non_git_directory_is_unknown_without_an_error() {
+    if isolated("non_git_directory_is_unknown_without_an_error") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let plain = temp.path().join("plain");
     fs::create_dir_all(&plain).unwrap();
@@ -185,6 +208,9 @@ fn non_git_directory_is_unknown_without_an_error() {
 
 #[test]
 fn missing_git_binary_is_unavailable_without_blocking() {
+    if isolated("missing_git_binary_is_unavailable_without_blocking") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let plain = temp.path().join("plain");
     fs::create_dir_all(&plain).unwrap();
@@ -202,6 +228,9 @@ fn missing_git_binary_is_unavailable_without_blocking() {
 
 #[test]
 fn the_git_binary_can_be_overridden_by_environment() {
+    if isolated("the_git_binary_can_be_overridden_by_environment") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let plain = temp.path().join("plain");
     fs::create_dir_all(&plain).unwrap();
@@ -264,6 +293,9 @@ fn git_argument_allowlist_contains_only_read_commands() {
 
 #[test]
 fn detached_head_is_reported_without_a_branch_name() {
+    if isolated("detached_head_is_reported_without_a_branch_name") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
     init_repo(&main);
@@ -278,6 +310,9 @@ fn detached_head_is_reported_without_a_branch_name() {
 
 #[test]
 fn detached_metadata_reads_an_eight_character_id_and_subject() {
+    if isolated("detached_metadata_reads_an_eight_character_id_and_subject") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
     init_repo(&main);
@@ -301,6 +336,9 @@ fn detached_metadata_reads_an_eight_character_id_and_subject() {
 
 #[test]
 fn empty_commit_subject_is_read_as_empty() {
+    if isolated("empty_commit_subject_is_read_as_empty") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
     init_repo(&main);
@@ -338,6 +376,9 @@ fn row_letters(snapshot: &made_app::worktree::GitStatusSnapshot, name: &str) -> 
 
 #[test]
 fn status_of_a_temp_repo_groups_changes_and_hides_ignored_files() {
+    if isolated("status_of_a_temp_repo_groups_changes_and_hides_ignored_files") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
     init_repo(&main);
@@ -388,6 +429,11 @@ fn status_of_a_temp_repo_groups_changes_and_hides_ignored_files() {
 
 #[test]
 fn new_files_in_tracked_and_untracked_directories_are_marked_and_ignored_paths_are_not() {
+    if isolated(
+        "new_files_in_tracked_and_untracked_directories_are_marked_and_ignored_paths_are_not",
+    ) {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
     init_repo(&main);
@@ -464,6 +510,9 @@ fn new_files_in_tracked_and_untracked_directories_are_marked_and_ignored_paths_a
 
 #[test]
 fn subdirectory_status_uses_cwd_and_pathspec_dot() {
+    if isolated("subdirectory_status_uses_cwd_and_pathspec_dot") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
     init_repo(&main);
@@ -504,6 +553,9 @@ fn subdirectory_status_uses_cwd_and_pathspec_dot() {
 
 #[test]
 fn conflicted_merge_is_grouped_as_merge_changes() {
+    if isolated("conflicted_merge_is_grouped_as_merge_changes") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
     init_repo(&main);
@@ -543,6 +595,9 @@ fn conflicted_merge_is_grouped_as_merge_changes() {
 
 #[test]
 fn missing_directory_is_unknown_and_never_panics() {
+    if isolated("missing_directory_is_unknown_and_never_panics") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let missing: PathBuf = temp.path().join("missing");
     let metadata = runner().read_metadata(&missing);
@@ -566,6 +621,9 @@ fn script_in(directory: &Path, name: &str, body: &str) -> PathBuf {
 #[cfg(unix)]
 #[test]
 fn spawn_and_git_failures_keep_their_os_stderr_and_exit_details() {
+    if isolated("spawn_and_git_failures_keep_their_os_stderr_and_exit_details") {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir().unwrap();
@@ -615,6 +673,9 @@ fn spawn_and_git_failures_keep_their_os_stderr_and_exit_details() {
 #[cfg(unix)]
 #[test]
 fn local_runner_keeps_unbounded_output_and_deadline_behavior() {
+    if isolated("local_runner_keeps_unbounded_output_and_deadline_behavior") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let large = script_in(
         temp.path(),
@@ -715,6 +776,9 @@ fn head_commit(directory: &Path) -> String {
 
 #[test]
 fn repository_root_lists_main_first_then_linked_worktrees() {
+    if isolated("repository_root_lists_main_first_then_linked_worktrees") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let (main, feature, fix) = repository_with_worktrees(&temp);
     let state = runner().read_open_workspace_target(&main);
@@ -754,6 +818,9 @@ fn repository_root_lists_main_first_then_linked_worktrees() {
 
 #[test]
 fn a_linked_worktree_root_reads_the_same_list_as_the_main_root() {
+    if isolated("a_linked_worktree_root_reads_the_same_list_as_the_main_root") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let (main, feature, _) = repository_with_worktrees(&temp);
     let from_main = runner().read_open_workspace_target(&main);
@@ -771,6 +838,9 @@ fn a_linked_worktree_root_reads_the_same_list_as_the_main_root() {
 
 #[test]
 fn subdirectory_single_worktree_and_non_repository_targets() {
+    if isolated("subdirectory_single_worktree_and_non_repository_targets") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let (main, _, _) = repository_with_worktrees(&temp);
     // A subdirectory reports its working tree's top level, not itself.
@@ -803,6 +873,9 @@ fn subdirectory_single_worktree_and_non_repository_targets() {
 
 #[test]
 fn a_deleted_linked_worktree_is_missing() {
+    if isolated("a_deleted_linked_worktree_is_missing") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let (main, feature, _) = repository_with_worktrees(&temp);
     fs::remove_dir_all(&feature).unwrap();
@@ -817,6 +890,9 @@ fn a_deleted_linked_worktree_is_missing() {
 
 #[test]
 fn change_counts_cover_the_whole_working_tree_with_the_grouped_classification() {
+    if isolated("change_counts_cover_the_whole_working_tree_with_the_grouped_classification") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let (main, feature, _) = repository_with_worktrees(&temp);
     fs::write(main.join(".gitignore"), "*.log\n").unwrap();
@@ -884,6 +960,9 @@ fn collect(reads: &mut WorktreeReads, counts: usize) -> Vec<WorktreeReadUpdate> 
 
 #[test]
 fn off_thread_reads_count_every_listed_worktree_or_only_the_toplevel() {
+    if isolated("off_thread_reads_count_every_listed_worktree_or_only_the_toplevel") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let (main, feature, fix) = repository_with_worktrees(&temp);
     let mut reads = WorktreeReads::new(runner());
@@ -918,6 +997,9 @@ fn off_thread_reads_count_every_listed_worktree_or_only_the_toplevel() {
 #[cfg(unix)]
 #[test]
 fn stale_generations_are_discarded() {
+    if isolated("stale_generations_are_discarded") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let (main, _, _) = repository_with_worktrees(&temp);
     let plain = temp.path().join("plain");
@@ -953,6 +1035,9 @@ fn stale_generations_are_discarded() {
 #[cfg(unix)]
 #[test]
 fn the_screen_reads_issue_only_read_only_git_arguments() {
+    if isolated("the_screen_reads_issue_only_read_only_git_arguments") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let (main, feature, _) = repository_with_worktrees(&temp);
     let log = temp.path().join("git-args.log");
@@ -1046,6 +1131,9 @@ fn read_into(model: &mut made_app::open_workspace::OpenWorkspace, reads: &mut Wo
 
 #[test]
 fn the_screen_preselects_the_navigated_working_tree_from_real_reads() {
+    if isolated("the_screen_preselects_the_navigated_working_tree_from_real_reads") {
+        return;
+    }
     use made_app::open_workspace::OpenWorkspace;
 
     let temp = tempfile::tempdir().unwrap();
@@ -1104,6 +1192,9 @@ fn the_screen_preselects_the_navigated_working_tree_from_real_reads() {
 #[cfg(unix)]
 #[test]
 fn rapid_target_changes_run_one_git_process_at_a_time() {
+    if isolated("rapid_target_changes_run_one_git_process_at_a_time") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let log = temp.path().join("runs.log");
     // Every read takes a while and logs when it starts and ends.
@@ -1169,6 +1260,9 @@ fn rapid_target_changes_run_one_git_process_at_a_time() {
 #[cfg(unix)]
 #[test]
 fn local_screen_reads_never_run_a_repository_fsmonitor_hook() {
+    if isolated("local_screen_reads_never_run_a_repository_fsmonitor_hook") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("repo");
     init_repo(&main);
@@ -1249,7 +1343,7 @@ mod diff_reads {
             GitCommand::DiffWorkingTree,
             GitCommand::DiffUntracked,
         ];
-        assert_eq!(GitCommand::ALL.len(), 20);
+        assert_eq!(GitCommand::ALL.len(), 24);
         assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
         for command in diffs {
             assert!(is_read_only_git_args(command.args()), "{}", command.label());
@@ -1271,9 +1365,19 @@ mod diff_reads {
                     "for-each-ref",
                     "symbolic-ref",
                     "remote",
-                    "ls-files"
+                    "ls-files",
+                    "restore",
+                    "cat-file"
                 ]
                 .contains(&verb),
+                "{args:?}"
+            );
+            // The only `restore` of the read set prints usage and changes nothing.
+            assert!(verb != "restore" || *args == ["restore", "-h"], "{args:?}");
+            // The object reads print types or one raw file content.
+            assert!(
+                verb != "cat-file"
+                    || [&["cat-file", "--batch-check"][..], &["cat-file", "blob"]].contains(args),
                 "{args:?}"
             );
         }
@@ -1292,6 +1396,11 @@ mod diff_reads {
 
     #[test]
     fn diff_reads_run_off_the_ui_thread_tagged_with_the_root_generation() {
+        if crate::isolated_home::isolated(
+            "diff_reads::diff_reads_run_off_the_ui_thread_tagged_with_the_root_generation",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = fs::canonicalize({
             let main = temp.path().join("main");
@@ -1337,6 +1446,11 @@ mod diff_reads {
 
     #[test]
     fn replies_of_a_previous_root_or_connection_are_not_applied() {
+        if crate::isolated_home::isolated(
+            "diff_reads::replies_of_a_previous_root_or_connection_are_not_applied",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = fs::canonicalize({
             let main = temp.path().join("main");
@@ -1384,6 +1498,9 @@ mod diff_reads {
 
     #[test]
     fn only_the_newest_diff_request_is_answered() {
+        if crate::isolated_home::isolated("diff_reads::only_the_newest_diff_request_is_answered") {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = fs::canonicalize({
             let main = temp.path().join("main");
@@ -1441,6 +1558,11 @@ mod diff_reads {
     #[cfg(unix)]
     #[test]
     fn diff_reads_issue_only_allowlisted_invocations() {
+        if crate::isolated_home::isolated(
+            "diff_reads::diff_reads_issue_only_allowlisted_invocations",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = fs::canonicalize({
             let main = temp.path().join("main");
@@ -1499,6 +1621,10 @@ mod diff_reads {
 #[cfg(unix)]
 #[test]
 fn the_recoverability_wrapper_issues_only_allowlisted_reads_and_answers_for_the_link() {
+    if isolated("the_recoverability_wrapper_issues_only_allowlisted_reads_and_answers_for_the_link")
+    {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let main = fs::canonicalize({
         let main = temp.path().join("main");
@@ -1615,6 +1741,11 @@ mod branch_ops {
 
     #[test]
     fn branch_reads_and_writes_run_off_the_ui_thread_with_one_write_at_a_time() {
+        if crate::isolated_home::isolated(
+            "branch_ops::branch_reads_and_writes_run_off_the_ui_thread_with_one_write_at_a_time",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
         // A switch takes a second; everything else is the real git.
@@ -1681,6 +1812,9 @@ mod branch_ops {
 
     #[test]
     fn results_of_a_previous_root_or_connection_are_not_applied_but_the_write_is_not_rolled_back() {
+        if crate::isolated_home::isolated("branch_ops::results_of_a_previous_root_or_connection_are_not_applied_but_the_write_is_not_rolled_back") {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
         let mut ops = BranchOps::new(runner());
@@ -1721,6 +1855,11 @@ mod branch_ops {
 
     #[test]
     fn a_refusal_comes_back_as_git_s_message_and_changes_nothing() {
+        if crate::isolated_home::isolated(
+            "branch_ops::a_refusal_comes_back_as_git_s_message_and_changes_nothing",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
         run_git(&main, &["switch", "-q", "feature"]);
@@ -1752,6 +1891,11 @@ mod branch_ops {
 
     #[test]
     fn the_wrapper_issues_only_allowlisted_invocations() {
+        if crate::isolated_home::isolated(
+            "branch_ops::the_wrapper_issues_only_allowlisted_invocations",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
         let log = temp.path().join("git-args.log");
@@ -1853,6 +1997,9 @@ mod review_findings {
 
     #[test]
     fn a_diff_worker_that_cannot_start_answers_unavailable_instead_of_loading_forever() {
+        if crate::isolated_home::isolated("review_findings::a_diff_worker_that_cannot_start_answers_unavailable_instead_of_loading_forever") {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
         let mut reads = GitDiffReads::new(runner()).without_worker();
@@ -1875,6 +2022,9 @@ mod review_findings {
 
     #[test]
     fn a_branch_worker_that_cannot_start_answers_unavailable_and_is_not_left_busy() {
+        if crate::isolated_home::isolated("review_findings::a_branch_worker_that_cannot_start_answers_unavailable_and_is_not_left_busy") {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
         let mut ops = BranchOps::new(runner()).without_worker();
@@ -1900,6 +2050,11 @@ mod review_findings {
 
     #[test]
     fn a_slow_write_is_reported_pending_and_its_result_still_arrives() {
+        if crate::isolated_home::isolated(
+            "review_findings::a_slow_write_is_reported_pending_and_its_result_still_arrives",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
         let slow_git = script_in(
@@ -1932,6 +2087,11 @@ mod review_findings {
 
     #[test]
     fn abandon_on_quit_kills_a_running_write_and_its_children() {
+        if crate::isolated_home::isolated(
+            "review_findings::abandon_on_quit_kills_a_running_write_and_its_children",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
         let pid_file = temp.path().join("child.pid");
@@ -1970,6 +2130,11 @@ mod review_findings {
 
     #[test]
     fn dropping_the_operations_does_not_kill_a_running_write() {
+        if crate::isolated_home::isolated(
+            "review_findings::dropping_the_operations_does_not_kill_a_running_write",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
         let slow_git = slow_switch_git(temp.path(), "1.2");
@@ -1996,6 +2161,11 @@ mod review_findings {
 
     #[test]
     fn a_list_read_is_answered_while_a_write_is_running() {
+        if crate::isolated_home::isolated(
+            "review_findings::a_list_read_is_answered_while_a_write_is_running",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
         let slow_git = slow_switch_git(temp.path(), "2.5");
@@ -2026,6 +2196,11 @@ mod review_findings {
 
     #[test]
     fn a_write_is_reported_pending_after_three_seconds_by_default() {
+        if crate::isolated_home::isolated(
+            "review_findings::a_write_is_reported_pending_after_three_seconds_by_default",
+        ) {
+            return;
+        }
         assert_eq!(BRANCH_PENDING_AFTER, Duration::from_secs(3));
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
@@ -2055,6 +2230,11 @@ mod review_findings {
     /// the worker: the list read returns, and the descendant is swept.
     #[test]
     fn a_descendant_holding_the_pipes_does_not_stall_the_worker() {
+        if crate::isolated_home::isolated(
+            "review_findings::a_descendant_holding_the_pipes_does_not_stall_the_worker",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
         let pid_file = temp.path().join("holder.pid");
@@ -2091,5 +2271,718 @@ mod review_findings {
             assert!(Instant::now() < deadline, "the pipe holder survived");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+// --- discard writes (git-discard-and-rich-preview, B1) -----------------------------
+
+#[cfg(unix)]
+mod discard_ops {
+    use super::*;
+    use made_app::worktree::{
+        is_discard_write_args, record_states, DiscardBusy, DiscardKind, DiscardOps, DiscardOutcome,
+        DiscardPoint, DiscardReply, DiscardReport, DiscardRequest, DiscardTarget, GitGate,
+        PathOutcome, PathResult, RecordedState, DISCARD_PENDING_AFTER, DISCARD_WRITE_ARGUMENTS,
+    };
+    use made_explorer::root_switch::RootGeneration;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::Instant;
+
+    /// A runner of `program` that prepares its lists below the test's folder.
+    fn runner_at(temp: &Path, program: impl Into<std::ffi::OsString>) -> GitRunner {
+        GitRunner::with_program(program).with_list_directory(temp.join("lists"))
+    }
+
+    fn gate(generation: u64, epoch: u64) -> GitGate {
+        GitGate {
+            generation: RootGeneration::new(generation),
+            epoch,
+        }
+    }
+
+    /// A repository whose `README.md` has an unstaged edit.
+    fn repository(temp: &Path) -> PathBuf {
+        let main = temp.join("main");
+        init_repo(&main);
+        fs::write(main.join("README.md"), "edited\n").unwrap();
+        fs::canonicalize(main).unwrap()
+    }
+
+    /// The restore of `README.md` in `main`, asked now.
+    fn restore_readme(main: &Path) -> DiscardRequest {
+        DiscardRequest {
+            kind: DiscardKind::Restore,
+            root: PathBuf::new(),
+            targets: vec![DiscardTarget {
+                path: "README.md".into(),
+                original: None,
+                letter: 'M',
+                state: record_states(main, &["README.md".into()]).pop(),
+            }],
+        }
+    }
+
+    fn done() -> DiscardOutcome {
+        DiscardOutcome::Finished(DiscardReport {
+            paths: vec![PathResult {
+                path: "README.md".into(),
+                outcome: PathOutcome::Done,
+            }],
+            message: None,
+        })
+    }
+
+    /// Replies until `count` arrived or twenty seconds passed.
+    fn collect(ops: &mut DiscardOps, current: GitGate, count: usize) -> Vec<DiscardReply> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut replies = Vec::new();
+        while replies.len() < count && Instant::now() < deadline {
+            replies.extend(ops.poll(current));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        replies
+    }
+
+    /// A git that holds every discard write for `seconds`.
+    fn slow_restore_git(temp: &Path, seconds: &str) -> PathBuf {
+        script_in(
+            temp,
+            "slow-restore-git",
+            &format!("#!/bin/sh\ncase \"$*\" in *' restore --'*) sleep {seconds} ;; esac\nexec git \"$@\"\n"),
+        )
+    }
+
+    #[test]
+    fn the_only_discard_writes_are_the_eight_restore_vectors() {
+        assert_eq!(DISCARD_WRITE_ARGUMENTS.len(), 8);
+        for args in DISCARD_WRITE_ARGUMENTS {
+            assert!(is_discard_write_args(args));
+            assert!(!is_read_only_git_args(args));
+            assert_eq!(args[0], "restore");
+        }
+        for args in [
+            &["restore", "--source=HEAD", "--"][..],
+            &["reset", "--hard"],
+            &["checkout", "--", "x"],
+            &["clean", "-fd"],
+            &["rm", "--cached", "x"],
+            &["stash", "push"],
+        ] {
+            assert!(!is_discard_write_args(args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn discards_run_off_the_ui_thread_with_one_write_at_a_time() {
+        if crate::isolated_home::isolated(
+            "discard_ops::discards_run_off_the_ui_thread_with_one_write_at_a_time",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let slow_git = slow_restore_git(temp.path(), "1");
+        let mut ops = DiscardOps::new(runner_at(temp.path(), &slow_git));
+        let current = gate(3, 0);
+        let asked = restore_readme(&main);
+        let started = Instant::now();
+        assert_eq!(ops.write(current, main.clone(), asked.clone()), Ok(()));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "requesting blocked the caller"
+        );
+        assert!(ops.is_writing());
+        // No second write starts while one runs.
+        assert_eq!(
+            ops.write(current, main.clone(), restore_readme(&main)),
+            Err(DiscardBusy)
+        );
+        let replies = collect(&mut ops, current, 1);
+        assert!(!ops.is_writing());
+        let [DiscardReply::Write {
+            generation,
+            epoch,
+            request,
+            outcome,
+        }] = replies.as_slice()
+        else {
+            panic!("{replies:?}");
+        };
+        assert_eq!((*generation, *epoch), (RootGeneration::new(3), 0));
+        assert_eq!(request, &asked);
+        assert_eq!(outcome, &done());
+        assert_eq!(
+            fs::read_to_string(main.join("README.md")).unwrap(),
+            "# fixture\n"
+        );
+        // The next write is accepted once the first finished.
+        fs::write(main.join("README.md"), "edited again\n").unwrap();
+        assert_eq!(
+            ops.write(current, main.clone(), restore_readme(&main)),
+            Ok(())
+        );
+        assert_eq!(collect(&mut ops, current, 1).len(), 1);
+        assert_eq!(
+            fs::read_to_string(main.join("README.md")).unwrap(),
+            "# fixture\n"
+        );
+    }
+
+    #[test]
+    fn results_of_a_previous_root_or_connection_are_not_applied_but_the_discard_is_not_rolled_back()
+    {
+        if crate::isolated_home::isolated("discard_ops::results_of_a_previous_root_or_connection_are_not_applied_but_the_discard_is_not_rolled_back") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let mut ops = DiscardOps::new(runner_at(temp.path(), "git"));
+        let wait = Duration::from_millis(1500);
+        let drain = |ops: &mut DiscardOps, current: GitGate| {
+            let deadline = Instant::now() + wait;
+            let mut replies = Vec::new();
+            while Instant::now() < deadline {
+                replies.extend(ops.poll(current));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            replies
+        };
+
+        // The root changed while the discard ran.
+        assert_eq!(
+            ops.write(gate(1, 0), main.clone(), restore_readme(&main)),
+            Ok(())
+        );
+        assert!(drain(&mut ops, gate(2, 0)).is_empty());
+        assert_eq!(
+            fs::read_to_string(main.join("README.md")).unwrap(),
+            "# fixture\n"
+        );
+        assert!(!ops.is_writing());
+        // The connection changed while it ran.
+        fs::write(main.join("README.md"), "edited\n").unwrap();
+        assert_eq!(
+            ops.write(gate(2, 5), main.clone(), restore_readme(&main)),
+            Ok(())
+        );
+        assert!(drain(&mut ops, gate(2, 6)).is_empty());
+        assert_eq!(
+            fs::read_to_string(main.join("README.md")).unwrap(),
+            "# fixture\n"
+        );
+        // A matching gate is applied.
+        fs::write(main.join("README.md"), "edited\n").unwrap();
+        assert_eq!(
+            ops.write(gate(3, 6), main.clone(), restore_readme(&main)),
+            Ok(())
+        );
+        let replies = collect(&mut ops, gate(3, 6), 1);
+        assert!(matches!(
+            replies.as_slice(),
+            [DiscardReply::Write {
+                outcome: DiscardOutcome::Finished(_),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_refusal_comes_back_as_git_s_message_and_changes_nothing() {
+        if crate::isolated_home::isolated(
+            "discard_ops::a_refusal_comes_back_as_git_s_message_and_changes_nothing",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        fs::write(main.join(".git/index.lock"), "").unwrap();
+        let mut ops = DiscardOps::new(runner_at(temp.path(), "git"));
+        let current = gate(1, 0);
+        assert_eq!(
+            ops.write(current, main.clone(), restore_readme(&main)),
+            Ok(())
+        );
+        let replies = collect(&mut ops, current, 1);
+        let [DiscardReply::Write {
+            outcome: DiscardOutcome::Finished(report),
+            ..
+        }] = replies.as_slice()
+        else {
+            panic!("{replies:?}");
+        };
+        assert!(report.failed(), "{report:?}");
+        assert!(report.message.as_ref().unwrap().contains("index.lock"));
+        assert_eq!(
+            fs::read_to_string(main.join("README.md")).unwrap(),
+            "edited\n"
+        );
+        assert!(!ops.is_writing());
+    }
+
+    #[test]
+    fn a_worker_that_cannot_start_answers_unavailable_and_is_not_left_busy() {
+        if crate::isolated_home::isolated(
+            "discard_ops::a_worker_that_cannot_start_answers_unavailable_and_is_not_left_busy",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let mut ops = DiscardOps::new(runner_at(temp.path(), "git")).without_worker();
+        let current = gate(1, 0);
+        assert_eq!(
+            ops.write(current, main.clone(), restore_readme(&main)),
+            Ok(())
+        );
+        assert!(!ops.is_writing());
+        assert!(matches!(
+            ops.poll(current).as_slice(),
+            [DiscardReply::Write {
+                outcome: DiscardOutcome::Unavailable { .. },
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_slow_discard_is_reported_pending_and_its_result_still_arrives() {
+        if crate::isolated_home::isolated(
+            "discard_ops::a_slow_discard_is_reported_pending_and_its_result_still_arrives",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let slow_git = slow_restore_git(temp.path(), "1.5");
+        let mut ops = DiscardOps::new(runner_at(temp.path(), &slow_git))
+            .with_soft_deadline(Duration::from_millis(300));
+        let current = gate(2, 0);
+        let asked = restore_readme(&main);
+        assert_eq!(ops.write(current, main.clone(), asked.clone()), Ok(()));
+        let replies = collect(&mut ops, current, 2);
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [
+                    DiscardReply::Pending { request, .. },
+                    DiscardReply::Write { outcome: DiscardOutcome::Finished(_), .. },
+                ] if *request == asked
+            ),
+            "{replies:?}"
+        );
+        assert!(!ops.is_writing());
+        assert_eq!(
+            fs::read_to_string(main.join("README.md")).unwrap(),
+            "# fixture\n"
+        );
+        assert!(!main.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn a_discard_is_reported_pending_after_three_seconds_by_default() {
+        assert_eq!(DISCARD_PENDING_AFTER, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn abandon_on_quit_kills_a_running_discard_and_its_children() {
+        if crate::isolated_home::isolated(
+            "discard_ops::abandon_on_quit_kills_a_running_discard_and_its_children",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let pid_file = temp.path().join("child.pid");
+        let slow_git = script_in(
+            temp.path(),
+            "slow-git",
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *' restore --'*) sleep 30 &\necho $! > '{}'\nwait ;; esac\nexec git \"$@\"\n",
+                pid_file.display()
+            ),
+        );
+        let mut ops = DiscardOps::new(runner_at(temp.path(), &slow_git));
+        assert_eq!(
+            ops.write(gate(1, 0), main.clone(), restore_readme(&main)),
+            Ok(())
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pid_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+        let quitting = Instant::now();
+        ops.abandon_on_quit();
+        assert!(
+            quitting.elapsed() < Duration::from_secs(5),
+            "quitting waited for git"
+        );
+        // Dead (or a zombie waiting to be reaped) the moment quitting returns.
+        let state = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .unwrap_or_default();
+        assert!(
+            state.is_empty() || state.starts_with('Z'),
+            "the write's child was still running after quitting: {state:?}"
+        );
+    }
+
+    #[test]
+    fn dropping_the_operations_does_not_kill_a_running_discard() {
+        if crate::isolated_home::isolated(
+            "discard_ops::dropping_the_operations_does_not_kill_a_running_discard",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let slow_git = slow_restore_git(temp.path(), "1.2");
+        let mut ops = DiscardOps::new(runner_at(temp.path(), &slow_git));
+        assert_eq!(
+            ops.write(gate(1, 0), main.clone(), restore_readme(&main)),
+            Ok(())
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        drop(ops);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if fs::read_to_string(main.join("README.md")).unwrap() == "# fixture\n" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the write was killed when the operations were dropped"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!main.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn the_wrapper_issues_only_allowlisted_invocations() {
+        if crate::isolated_home::isolated(
+            "discard_ops::the_wrapper_issues_only_allowlisted_invocations",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let log = temp.path().join("git-args.log");
+        let logging_git = script_in(
+            temp.path(),
+            "logging-git",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec git \"$@\"\n",
+                log.display()
+            ),
+        );
+        let runner = runner_at(temp.path(), &logging_git);
+        assert_eq!(runner.write_discard(&main, &restore_readme(&main)), done());
+        fs::write(main.join("README.md"), "staged\n").unwrap();
+        run_git(&main, &["add", "README.md"]);
+        let mut unstage = restore_readme(&main);
+        unstage.kind = DiscardKind::Unstage;
+        unstage.targets[0].state = None;
+        assert_eq!(runner.write_discard(&main, &unstage), done());
+        // An empty directory is refused before git runs.
+        assert!(matches!(
+            runner.write_discard(Path::new(""), &restore_readme(&main)),
+            DiscardOutcome::Unavailable { .. }
+        ));
+        let logged = fs::read_to_string(&log).unwrap();
+        let (mut reads, mut writes) = (0, 0);
+        for line in logged.lines() {
+            let (_, rest) = line.split_once(" -C ").expect(line);
+            let is_read = READ_ONLY_GIT_ARGUMENTS
+                .iter()
+                .any(|args| rest.ends_with(&format!(" {}", args.join(" "))));
+            let is_write = DISCARD_WRITE_ARGUMENTS
+                .iter()
+                .any(|args| rest.contains(&format!(" {}", args.join(" "))));
+            assert!(is_read || is_write, "not an allowlisted invocation: {line}");
+            if is_write {
+                writes += 1;
+                assert!(line.contains("-c core.hooksPath=/dev/null"), "{line}");
+            } else {
+                reads += 1;
+            }
+        }
+        assert!(reads >= 4 && writes == 2, "{logged}");
+    }
+
+    /// Operations whose worker panics the first time it reaches `point`.
+    fn panicking(runner: GitRunner, point: DiscardPoint) -> DiscardOps {
+        let first = AtomicBool::new(true);
+        DiscardOps::new(runner).with_probe(move |at| {
+            if at == point && first.swap(false, Ordering::SeqCst) {
+                panic!("injected at {point:?}");
+            }
+        })
+    }
+
+    #[test]
+    fn a_panic_before_during_or_after_git_is_an_unknown_outcome_and_the_next_discard_runs() {
+        if crate::isolated_home::isolated("discard_ops::a_panic_before_during_or_after_git_is_an_unknown_outcome_and_the_next_discard_runs") {
+            return;
+        }
+        for point in [
+            DiscardPoint::BeforeWrite,
+            DiscardPoint::DuringWrite,
+            DiscardPoint::AfterWrite,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let main = repository(temp.path());
+            let ended = temp.path().join("ended");
+            let slow = script_in(
+                temp.path(),
+                "slow-git",
+                &format!(
+                    "#!/bin/sh\ncase \"$*\" in *' restore --worktree'*) sleep 1; git \"$@\"; code=$?; : > '{}'; exit $code ;; esac\nexec git \"$@\"\n",
+                    ended.display()
+                ),
+            );
+            let mut ops = panicking(runner_at(temp.path(), &slow), point)
+                .with_soft_deadline(Duration::from_millis(200));
+            let current = gate(1, 0);
+            assert_eq!(
+                ops.write(current, main.clone(), restore_readme(&main)),
+                Ok(())
+            );
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut replies = Vec::new();
+            loop {
+                // The flag is never free while git of this discard runs.
+                let free = !ops.is_writing();
+                if free && point != DiscardPoint::BeforeWrite {
+                    assert!(ended.exists(), "{point:?}: released while git runs");
+                }
+                replies.extend(ops.poll(current));
+                if free
+                    && replies
+                        .iter()
+                        .any(|r| matches!(r, DiscardReply::Write { .. }))
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{point:?}: {replies:?}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                matches!(
+                    replies.last(),
+                    Some(DiscardReply::Write {
+                        outcome: DiscardOutcome::Unknown { .. },
+                        ..
+                    })
+                ),
+                "{point:?}: {replies:?}"
+            );
+            // Git was not killed.
+            let text = fs::read_to_string(main.join("README.md")).unwrap();
+            let written = point != DiscardPoint::BeforeWrite;
+            assert_eq!(text == "# fixture\n", written, "{point:?}");
+            assert!(!main.join(".git/index.lock").exists());
+
+            // The worker still works.
+            fs::write(main.join("README.md"), "edited again\n").unwrap();
+            assert_eq!(
+                ops.write(current, main.clone(), restore_readme(&main)),
+                Ok(())
+            );
+            let replies = collect(&mut ops, current, 2);
+            assert!(
+                replies
+                    .iter()
+                    .any(|reply| matches!(reply, DiscardReply::Write { outcome, .. } if *outcome == done())),
+                "{point:?}: {replies:?}"
+            );
+            assert!(!ops.is_writing());
+        }
+    }
+
+    #[test]
+    fn quitting_stops_the_git_of_a_discard_whose_worker_panicked() {
+        if crate::isolated_home::isolated(
+            "discard_ops::quitting_stops_the_git_of_a_discard_whose_worker_panicked",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let pid_file = temp.path().join("child.pid");
+        let slow = script_in(
+            temp.path(),
+            "slow-git",
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *' restore --worktree'*) sleep 30 &\necho $! > '{}'\nwait ;; esac\nexec git \"$@\"\n",
+                pid_file.display()
+            ),
+        );
+        let mut ops = panicking(runner_at(temp.path(), &slow), DiscardPoint::DuringWrite)
+            .with_soft_deadline(Duration::from_millis(100));
+        let request = restore_readme(&main);
+        assert_eq!(ops.write(gate(1, 0), main, request), Ok(()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pid_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(ops.is_writing(), "git still runs");
+        let quitting = Instant::now();
+        ops.abandon_on_quit();
+        assert!(quitting.elapsed() < Duration::from_secs(2));
+        assert!(!ops.is_writing());
+    }
+
+    #[test]
+    fn states_are_recorded_off_the_ui_thread_without_taking_the_write_flag() {
+        if crate::isolated_home::isolated(
+            "discard_ops::states_are_recorded_off_the_ui_thread_without_taking_the_write_flag",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let hold = Arc::new(AtomicBool::new(true));
+        let held = Arc::clone(&hold);
+        let mut ops = DiscardOps::new(runner_at(temp.path(), "git")).with_probe(move |at| {
+            while at == DiscardPoint::Recording && held.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let current = gate(4, 2);
+        let asked = Instant::now();
+        let question = ops.record(
+            current,
+            main.clone(),
+            vec!["README.md".into(), "absent".into()],
+        );
+        assert!(asked.elapsed() < Duration::from_millis(300));
+        assert!(!ops.is_writing());
+        // A write runs while states are recorded.
+        let request = restore_readme(&main);
+        assert_eq!(ops.write(current, main.clone(), request), Ok(()));
+        let replies = collect(&mut ops, current, 1);
+        assert!(matches!(replies.as_slice(), [DiscardReply::Write { .. }]));
+        hold.store(false, Ordering::SeqCst);
+        let replies = collect(&mut ops, current, 1);
+        let [DiscardReply::Recorded {
+            generation,
+            epoch,
+            question: answered,
+            states,
+        }] = replies.as_slice()
+        else {
+            panic!("{replies:?}");
+        };
+        assert_eq!((*generation, *epoch), (RootGeneration::new(4), 2));
+        assert_eq!(*answered, question);
+        assert_eq!(
+            *states,
+            record_states(&main, &["README.md".into(), "absent".into()])
+        );
+        assert!(states.iter().all(|state| !state.is_unreadable()));
+    }
+
+    #[test]
+    fn states_for_a_previous_root_or_a_closed_question_are_dropped() {
+        if crate::isolated_home::isolated(
+            "discard_ops::states_for_a_previous_root_or_a_closed_question_are_dropped",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let mut ops = DiscardOps::new(runner_at(temp.path(), "git"));
+        let settle = |ops: &mut DiscardOps, current: GitGate| {
+            let deadline = Instant::now() + Duration::from_millis(600);
+            let mut replies = Vec::new();
+            while Instant::now() < deadline {
+                replies.extend(ops.poll(current));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            replies
+        };
+        let paths = || vec![PathBuf::from("README.md")];
+        ops.record(gate(1, 0), main.clone(), paths());
+        assert!(settle(&mut ops, gate(2, 0)).is_empty());
+        ops.record(gate(2, 0), main.clone(), paths());
+        assert!(settle(&mut ops, gate(2, 1)).is_empty());
+        let closed = ops.record(gate(2, 1), main.clone(), paths());
+        ops.close_question(closed);
+        let kept = ops.record(gate(2, 1), main.clone(), paths());
+        let replies = settle(&mut ops, gate(2, 1));
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [DiscardReply::Recorded { question, .. }] if *question == kept
+            ),
+            "{replies:?}"
+        );
+    }
+
+    #[test]
+    fn a_panic_while_recording_reports_every_state_as_unreadable() {
+        if crate::isolated_home::isolated(
+            "discard_ops::a_panic_while_recording_reports_every_state_as_unreadable",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let mut ops = panicking(runner_at(temp.path(), "git"), DiscardPoint::Recording);
+        let current = gate(1, 0);
+        for panics in [true, false] {
+            ops.record(
+                current,
+                main.clone(),
+                vec!["README.md".into(), "absent".into()],
+            );
+            let replies = collect(&mut ops, current, 1);
+            let [DiscardReply::Recorded { states, .. }] = replies.as_slice() else {
+                panic!("{replies:?}");
+            };
+            assert_eq!(states.len(), 2);
+            assert!(states.iter().all(|state| state.is_unreadable() == panics));
+        }
+        assert!(!ops.is_writing());
+        // Without a thread to record on, nothing waits forever either.
+        let mut ops = DiscardOps::new(runner_at(temp.path(), "git")).without_worker();
+        ops.record(current, main, vec!["README.md".into()]);
+        assert!(matches!(
+            ops.poll(current).as_slice(),
+            [DiscardReply::Recorded { states, .. }]
+                if states.iter().all(RecordedState::is_unreadable)
+        ));
+    }
+
+    #[test]
+    fn the_explorer_root_reaches_the_discard() {
+        if crate::isolated_home::isolated("discard_ops::the_explorer_root_reaches_the_discard") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let main = repository(temp.path());
+        let mut ops = DiscardOps::new(runner_at(temp.path(), "git"));
+        let current = gate(1, 0);
+        let mut request = restore_readme(&main);
+        request.root = "sub".into();
+        assert_eq!(ops.write(current, main.clone(), request), Ok(()));
+        assert!(matches!(
+            collect(&mut ops, current, 1).as_slice(),
+            [DiscardReply::Write {
+                outcome: DiscardOutcome::Invalid { .. },
+                ..
+            }]
+        ));
+        assert_eq!(
+            fs::read_to_string(main.join("README.md")).unwrap(),
+            "edited\n"
+        );
     }
 }

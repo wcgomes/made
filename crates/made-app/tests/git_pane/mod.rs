@@ -131,6 +131,9 @@ impl GitPane {
             pane.watcher_error()
         );
         let root = pane.root().expect("root").to_path_buf();
+        // The explorer root is the top level of these repositories: the
+        // discard actions are offered once the git view lists rows.
+        pane.set_discard_root(Some((&root, PathBuf::new())));
         let mut pane = Self {
             h: View {
                 ctx,
@@ -254,6 +257,10 @@ impl GitPane {
             ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
                 h.pane.tree_ui(ui, &mut h.log, &h.layout);
             });
+            // The Undo all dialog covers the whole pane, as the workspace
+            // hosts it.
+            let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(h.width, h.height));
+            h.pane.discard_dialog_ui(ui, whole, &h.layout);
         });
         output.textures_delta.clear();
         output
@@ -277,9 +284,14 @@ impl GitPane {
         }
     }
 
-    /// Click the widget `id`, which must have been painted.
+    /// Click the widget `id`, which must have been painted, after it has been
+    /// seen for longer than any confirming action waits before it acts.
     pub fn click(&mut self, id: egui::Id) {
         self.settle();
+        for _ in 0..6 {
+            self.time += 0.1;
+            self.settle();
+        }
         let position = self.h.response(id).rect.center();
         self.frame(vec![egui::Event::PointerMoved(position)]);
         self.frame(vec![pointer_button(position, true)]);

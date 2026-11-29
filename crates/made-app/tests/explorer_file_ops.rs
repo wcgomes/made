@@ -206,6 +206,10 @@ impl Tree {
     }
 
     fn press(&mut self, key: Key) {
+        for _ in 0..6 {
+            self.time += 0.1;
+            self.render();
+        }
         self.key_with(key, Modifiers::NONE);
     }
 
@@ -290,8 +294,14 @@ impl Tree {
         self.ctx.memory(|memory| memory.has_focus(id))
     }
 
+    /// Click `id` after it has been seen for longer than a delete action waits
+    /// before it acts.
     fn click_widget(&mut self, id: egui::Id) {
         self.settle();
+        for _ in 0..6 {
+            self.time += 0.1;
+            self.render();
+        }
         let at = self
             .widget(id)
             .unwrap_or_else(|| panic!("widget {id:?} was not painted"))
@@ -1711,6 +1721,99 @@ fn renaming_a_file_and_then_moving_its_folder_keeps_the_edits_and_saves_at_the_n
     );
 }
 
+/// A PNG of one color.
+fn png(side: u32) -> Vec<u8> {
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(side, side).unwrap();
+    pixmap.fill(resvg::tiny_skia::Color::BLACK);
+    pixmap.encode_png().unwrap()
+}
+
+#[test]
+fn the_images_and_links_of_a_moved_document_are_those_of_its_new_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = canonical_workspace(
+        temp.path(),
+        &[
+            (
+                "docs/guide.md",
+                "![logo](img/logo.png)\n\n[next](next.md)\n",
+            ),
+            ("docs/next.md", "docs"),
+            ("guides/next.md", "guides"),
+            ("empty/keep.txt", "k"),
+        ],
+        &[],
+    );
+    for (folder, side) in [("docs", 10), ("guides", 20)] {
+        fs::create_dir_all(root.join(folder).join("img")).unwrap();
+        fs::write(root.join(folder).join("img/logo.png"), png(side)).unwrap();
+    }
+    let mut tree = Tree::new(&root);
+    tree.expand(&root.join("docs"));
+    tree.pane.open_preview(root.join("docs/guide.md"));
+    let shown = |tree: &Tree| -> Option<Vec<f32>> {
+        let view = tree.pane.rendered_view()?;
+        let images = view.images()?;
+        (!images.is_loading() && view.document().is_some()).then(|| {
+            view.painted_images()
+                .iter()
+                .filter(|image| matches!(image.look, made_app::rendered_view::ImageLook::Shown(_)))
+                .map(|image| image.rect.width())
+                .collect()
+        })
+    };
+    tree.pump_until(|tree| shown(tree) == Some(vec![10.0]));
+
+    // Moved to a folder with another logo.
+    tree.drag(
+        &root.join("docs/guide.md"),
+        DragTo::Row(root.join("guides")),
+    );
+    tree.pump_until(|tree| {
+        root.join("guides/guide.md").is_file() && shown(tree) == Some(vec![20.0])
+    });
+
+    // Its parent folder renamed, with the logo in it: still shown.
+    tree.idle();
+    tree.select_by_keyboard(&root.join("guides"));
+    tree.press(Key::F2);
+    tree.settle();
+    tree.name_and_enter("manual");
+    tree.pump_until(|tree| {
+        root.join("manual/guide.md").is_file() && shown(tree) == Some(vec![20.0])
+    });
+    // A link is one of the new folder.
+    let link = tree
+        .pane
+        .rendered_view()
+        .unwrap()
+        .hits()
+        .iter()
+        .find(|hit| &*hit.raw == "next.md")
+        .expect("the link")
+        .rect
+        .center();
+    tree.click_at(link, egui::PointerButton::Primary);
+    tree.pump_until(|tree| tree.pane.preview_path() == Some(root.join("manual/next.md").as_path()));
+
+    // And moved where there is no logo: the alternative text.
+    tree.pane.open_preview(root.join("manual/guide.md"));
+    tree.pump_until(|tree| shown(tree) == Some(vec![20.0]));
+    tree.expand(&root.join("manual"));
+    tree.drag(
+        &root.join("manual/guide.md"),
+        DragTo::Row(root.join("empty")),
+    );
+    tree.pump_until(|tree| {
+        root.join("empty/guide.md").is_file() && shown(tree) == Some(Vec::new())
+    });
+    let images = tree.pane.rendered_view().unwrap().images().unwrap();
+    assert_eq!(
+        images.failures(),
+        [made_app::rendered_images::ImageFailure::Missing]
+    );
+}
+
 #[test]
 fn a_created_file_opens_through_the_unsaved_edits_prompt() {
     let temp = tempfile::tempdir().unwrap();
@@ -2923,4 +3026,264 @@ fn a_full_queue_keeps_the_stage_and_says_so() {
     let notice = ops.notice().expect("a notice").to_owned();
     assert!(notice.contains("busy"), "{notice}");
     release.send(()).unwrap();
+}
+
+// ── Delete: a click or a key meant for something else ───────────────────────
+
+impl Tree {
+    /// A click at a place, in the frames a hand needs for it and no more.
+    fn quick_click(&mut self, pos: Pos2) {
+        self.move_to(pos);
+        self.button(egui::PointerButton::Primary, true);
+        self.button(egui::PointerButton::Primary, false);
+    }
+
+    fn enter(&mut self, pressed: bool, repeat: bool) {
+        self.frame(vec![egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+
+    fn pass_time(&mut self) {
+        for _ in 0..40 {
+            self.render();
+        }
+    }
+}
+
+/// `Cancel` keeps its place while the dialog finds out what the delete does,
+/// so a click on its way to Cancel never lands on the delete action.
+#[test]
+fn cancel_keeps_its_place_when_the_delete_action_appears() {
+    for answer in [TrashUsability::Usable, TrashUsability::Unavailable] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = canonical_workspace(temp.path(), &[("a.txt", "a")], &[]);
+        let mut tree = Tree::new(&root);
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let ops = tree.pane.file_ops_mut();
+        ops.set_trash_usability(Arc::new(move |_| {
+            let _ = gate.lock().unwrap().recv();
+            answer
+        }));
+        ops.set_trash(folder_trash(&temp.path().join("bin")));
+        ops.set_recoverability_probe(Arc::new(|_| Recoverability::NotRecoverable));
+        tree.select_by_keyboard(&root.join("a.txt"));
+        tree.press(Key::Delete);
+        tree.wait_for_stage(DeleteStage::Probing);
+        let cancel = dialog_action_id(tree.scope(), "cancel");
+        let place = tree.widget(cancel).unwrap().rect;
+        let aim = place.center();
+        tree.move_to(aim);
+        release.send(()).unwrap();
+        let shown = if answer == TrashUsability::Usable {
+            DeleteStage::Trash
+        } else {
+            DeleteStage::Permanent
+        };
+        tree.pump_until(|tree| tree.dialog_stage() == Some(shown));
+        tree.settle();
+        let now = tree.widget(cancel).unwrap().rect;
+        assert_eq!(now, place, "Cancel keeps its place ({answer:?})");
+        tree.quick_click(aim);
+        tree.idle();
+        assert_eq!(tree.dialog_stage(), None, "the click cancels ({answer:?})");
+        assert!(root.join("a.txt").is_file(), "{answer:?}");
+    }
+}
+
+/// The delete action waits whenever the dialog changes what it asks: the rest
+/// of a double click, a held key and an early Enter confirm nothing.
+#[test]
+fn a_changed_delete_question_waits_before_it_acts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = canonical_workspace(temp.path(), &[("a.txt", "a")], &[]);
+    let mut tree = Tree::new(&root);
+    let ops = tree.pane.file_ops_mut();
+    ops.set_trash_usability(usability(TrashUsability::Usable));
+    ops.set_trash(unavailable_trash());
+    ops.set_recoverability_probe(Arc::new(|_| Recoverability::NotRecoverable));
+    let confirm = dialog_action_id(tree.scope(), "confirm");
+
+    // An early Enter, and a held one, on the action the focus starts on.
+    tree.select_by_keyboard(&root.join("a.txt"));
+    tree.press(Key::Delete);
+    tree.pump_until(|tree| tree.dialog_stage() == Some(DeleteStage::Trash));
+    tree.render();
+    tree.enter(true, false);
+    assert_eq!(tree.dialog_stage(), Some(DeleteStage::Trash), "early Enter");
+    for _ in 0..40 {
+        tree.enter(true, true);
+    }
+    assert_eq!(tree.dialog_stage(), Some(DeleteStage::Trash), "held Enter");
+    tree.enter(false, false);
+
+    // A double click on `Move to Trash`, whose question turns permanent.
+    tree.pass_time();
+    let aim = tree.widget(confirm).unwrap().rect.center();
+    tree.quick_click(aim);
+    tree.pump_until(|tree| tree.dialog_stage() == Some(DeleteStage::Permanent));
+    for _ in 0..4 {
+        tree.quick_click(aim);
+    }
+    assert_eq!(
+        tree.dialog_stage(),
+        Some(DeleteStage::Permanent),
+        "the second click does nothing"
+    );
+    assert!(root.join("a.txt").is_file());
+
+    // Later it acts.
+    tree.pass_time();
+    let aim = tree.widget(confirm).unwrap().rect.center();
+    tree.quick_click(aim);
+    tree.pump_until(|tree| tree.dialog_stage().is_none());
+    assert!(!root.join("a.txt").exists());
+}
+
+/// A folder that takes the place of the file while it is being deleted is kept
+/// with everything in it: the deletion of one file is never recursive.
+#[test]
+fn the_permanent_deletion_of_one_file_never_removes_a_folder_that_takes_its_place() {
+    use made_app::explorer_file_ops::delete_path_permanently;
+    let temp = tempfile::tempdir().unwrap();
+    let root = canonical_workspace(temp.path(), &[("slot/file", "a")], &["spare"]);
+    fs::write(root.join("spare/precious"), "precious").unwrap();
+    let env = env_for(&root);
+    let target = root.join("slot/file");
+    let (parked, spare) = (root.join("parked"), root.join("spare"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let swapper = {
+        let (stop, target, parked, spare) = (
+            Arc::clone(&stop),
+            target.clone(),
+            parked.clone(),
+            spare.clone(),
+        );
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                if fs::rename(&target, &parked).is_err() {
+                    fs::write(&parked, "a").unwrap();
+                }
+                fs::rename(&spare, &target).unwrap();
+                std::thread::yield_now();
+                fs::rename(&target, &spare).unwrap();
+                fs::rename(&parked, &target).unwrap();
+            }
+        })
+    };
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut intact = true;
+    while intact && Instant::now() < deadline {
+        let _ = delete_path_permanently(&env, &target);
+        intact = !swapper.is_finished();
+    }
+    stop.store(true, Ordering::SeqCst);
+    let swapped = swapper.join();
+    assert!(swapped.is_ok(), "the folder was removed");
+    let found = [&spare, &target].map(|place| place.join("precious").is_file());
+    assert!(found.contains(&true), "the folder kept what is in it");
+}
+
+/// The key that opens the dialog, held or pressed again at once, confirms
+/// nothing and does not close it; Escape and Cancel close it at once.
+#[test]
+fn the_key_that_opens_the_delete_dialog_answers_nothing_in_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = canonical_workspace(temp.path(), &[("a.txt", "a")], &[]);
+    let mut tree = Tree::new(&root);
+    tree.pane
+        .file_ops_mut()
+        .set_trash(folder_trash(&temp.path().join("bin")));
+    // Enter on the menu's Delete item.
+    tree.select_by_keyboard(&root.join("a.txt"));
+    tree.key_with(Key::F10, Modifiers::SHIFT);
+    tree.settle();
+    let item = menu_item_id(tree.scope(), MenuItem::Delete);
+    tree.ctx.memory_mut(|memory| memory.request_focus(item));
+    tree.settle();
+    tree.enter(true, false);
+    assert!(tree.dialog_stage().is_some(), "it opened");
+    for _ in 0..40 {
+        tree.enter(true, true);
+    }
+    tree.enter(false, false);
+    assert!(
+        matches!(
+            tree.dialog_stage(),
+            Some(DeleteStage::Probing | DeleteStage::Trash)
+        ),
+        "a held Enter answers nothing: {:?}",
+        tree.dialog_stage()
+    );
+    tree.frame(vec![egui::Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert_eq!(tree.dialog_stage(), None, "Escape closes it at once");
+
+    // The Delete key, held and pressed again.
+    tree.settle();
+    tree.select_by_keyboard(&root.join("a.txt"));
+    for repeat in [false, true, true] {
+        tree.frame(vec![egui::Event::Key {
+            key: Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    tree.pump_until(|tree| tree.dialog_stage() == Some(DeleteStage::Trash));
+    tree.press(Key::Delete);
+    assert_eq!(tree.dialog_stage(), Some(DeleteStage::Trash));
+    let cancel = dialog_action_id(tree.scope(), "cancel");
+    let aim = tree.widget(cancel).unwrap().rect.center();
+    tree.quick_click(aim);
+    assert_eq!(tree.dialog_stage(), None, "Cancel closes it at once");
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "a");
+}
+
+/// A press that began before the delete action acts does not confirm, and
+/// hovering, focusing and pressing do not restart its delay.
+#[test]
+fn an_early_press_on_the_delete_action_confirms_nothing_and_does_not_restart_its_delay() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = canonical_workspace(temp.path(), &[("a.txt", "a")], &[]);
+    let mut tree = Tree::new(&root);
+    let bin = temp.path().join("bin");
+    let ops = tree.pane.file_ops_mut();
+    ops.set_trash_usability(usability(TrashUsability::Usable));
+    ops.set_trash(folder_trash(&bin));
+    tree.select_by_keyboard(&root.join("a.txt"));
+    tree.press(Key::Delete);
+    tree.pump_until(|tree| tree.dialog_stage() == Some(DeleteStage::Trash));
+    let confirm = dialog_action_id(tree.scope(), "confirm");
+    tree.settle();
+    let aim = tree.widget(confirm).unwrap().rect.center();
+    for _ in 0..3 {
+        tree.quick_click(aim);
+        tree.move_to(aim - egui::vec2(0.0, 40.0));
+        tree.ctx.memory_mut(|memory| memory.request_focus(confirm));
+        tree.render();
+    }
+    tree.move_to(aim);
+    tree.button(egui::PointerButton::Primary, true);
+    for _ in 0..20 {
+        tree.render();
+    }
+    tree.button(egui::PointerButton::Primary, false);
+    assert_eq!(tree.dialog_stage(), Some(DeleteStage::Trash));
+    assert!(root.join("a.txt").is_file(), "a press from before");
+    // The half second is over since the question appeared, whatever happened.
+    tree.quick_click(aim);
+    tree.pump_until(|tree| tree.dialog_stage().is_none());
+    assert!(bin.join("a.txt").is_file());
 }

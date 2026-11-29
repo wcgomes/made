@@ -5,6 +5,7 @@
 
 mod app_harness;
 mod git_repo;
+mod private_home;
 mod support;
 
 use std::fs;
@@ -90,6 +91,11 @@ fn stage(app: &AppHarness, id: WorkspaceId) -> Option<DeleteStage> {
 fn wait_for_stage(app: &mut AppHarness, id: WorkspaceId, wanted: DeleteStage) {
     app.pump_until(|app| stage(app, id) == Some(wanted));
     app.settle();
+    // Longer than the delete action waits before it acts.
+    for _ in 0..6 {
+        app.time += 0.1;
+        app.render();
+    }
 }
 
 /// Select `path` with the keyboard and start its delete up to the first

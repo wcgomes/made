@@ -1,3 +1,8 @@
+#[path = "../../made-app/tests/isolated_home/mod.rs"]
+mod isolated_home;
+
+use isolated_home::isolated;
+
 use made_remote::git::*;
 use std::{
     fs, io,
@@ -42,6 +47,9 @@ fn init_repository(directory: &Path) {
 }
 #[test]
 fn arbitrary_made_git_bin_is_not_a_program_selector() {
+    if isolated("arbitrary_made_git_bin_is_not_a_program_selector") {
+        return;
+    }
     let runner = GitRunner::from_env_value(Some("/tmp/not-git-at-all".into()));
     let program = runner.program().to_string_lossy();
     let name = Path::new(program.as_ref())
@@ -115,7 +123,7 @@ fn every_command_keeps_its_exact_argv_vector() {
 
 #[test]
 fn closed_allowlist_and_existing_group_api_are_preserved() {
-    assert_eq!(GitCommand::ALL.len(), 20);
+    assert_eq!(GitCommand::ALL.len(), 24);
     for command in GitCommand::ALL {
         assert!(is_read_only_git_args(command.args()));
     }
@@ -142,6 +150,9 @@ fn closed_allowlist_and_existing_group_api_are_preserved() {
 }
 #[test]
 fn metadata_reports_branch_linked_worktree_and_detached_head() {
+    if isolated("metadata_reports_branch_linked_worktree_and_detached_head") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = temp.path().join("repo");
     init_repository(&repository);
@@ -190,6 +201,9 @@ fn metadata_reports_branch_linked_worktree_and_detached_head() {
 
 #[test]
 fn real_repository_status_never_mutates_index() {
+    if isolated("real_repository_status_never_mutates_index") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     assert!(Command::new("git")
         .arg("init")
@@ -211,6 +225,9 @@ fn real_repository_status_never_mutates_index() {
 
 #[test]
 fn status_filters_ignored_and_outside_rows_and_keeps_partial_staging() {
+    if isolated("status_filters_ignored_and_outside_rows_and_keeps_partial_staging") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = temp.path().join("repo");
     init_repository(&repository);
@@ -319,6 +336,9 @@ fn err_retrying_busy<T: std::fmt::Debug>(call: impl Fn() -> io::Result<T>) -> io
 #[cfg(unix)]
 #[test]
 fn runner_bounds_output_and_time_and_reports_failures_honestly() {
+    if isolated("runner_bounds_output_and_time_and_reports_failures_honestly") {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir().unwrap();
@@ -403,6 +423,9 @@ fn runner_bounds_output_and_time_and_reports_failures_honestly() {
 
 #[test]
 fn missing_root_stays_unknown_instead_of_becoming_a_spawn_failure() {
+    if isolated("missing_root_stays_unknown_instead_of_becoming_a_spawn_failure") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let missing = temp.path().join("missing-root");
 
@@ -527,6 +550,9 @@ fn worktree_list_parser_skips_bare_entries_and_tolerates_garbage() {
 
 #[test]
 fn real_worktree_list_reads_identically_from_main_and_linked_roots() {
+    if isolated("real_worktree_list_reads_identically_from_main_and_linked_roots") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = temp.path().join("repo");
     init_repository(&repository);
@@ -586,6 +612,9 @@ fn hostile_repository(base: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
 #[cfg(unix)]
 #[test]
 fn repository_configured_commands_never_run_during_reads() {
+    if isolated("repository_configured_commands_never_run_during_reads") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let (repository, marker) = hostile_repository(&base);
@@ -624,6 +653,9 @@ fn repository_configured_commands_never_run_during_reads() {
 #[cfg(unix)]
 #[test]
 fn submodule_worktrees_are_not_entered_but_their_commit_changes_show() {
+    if isolated("submodule_worktrees_are_not_entered_but_their_commit_changes_show") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let (inner, marker) = hostile_repository(&base);
@@ -729,6 +761,9 @@ fn marker_script(base: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
 #[cfg(unix)]
 #[test]
 fn a_partial_clone_never_fetches_through_a_repository_transport_command() {
+    if isolated("a_partial_clone_never_fetches_through_a_repository_transport_command") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let (script, marker) = marker_script(&base);
@@ -789,6 +824,9 @@ fn touch_unchanged(repository: &Path, stamp: &str) {
 #[cfg(unix)]
 #[test]
 fn filter_drivers_never_run_and_status_still_succeeds() {
+    if isolated("filter_drivers_never_run_and_status_still_succeeds") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let (script, marker) = marker_script(&base);
@@ -839,6 +877,9 @@ fn filter_drivers_never_run_and_status_still_succeeds() {
 #[cfg(unix)]
 #[test]
 fn a_filter_driver_that_cannot_be_neutralized_fails_status_closed() {
+    if isolated("a_filter_driver_that_cannot_be_neutralized_fails_status_closed") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let (script, marker) = marker_script(&base);
@@ -999,6 +1040,9 @@ fn touch_filtered(repository: &Path, stamp: &str) {
 #[cfg(unix)]
 #[test]
 fn user_global_filter_drivers_keep_working_for_status() {
+    if isolated("user_global_filter_drivers_keep_working_for_status") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let trusted = trusted_home(&base);
@@ -1018,6 +1062,9 @@ fn user_global_filter_drivers_keep_working_for_status() {
 #[cfg(unix)]
 #[test]
 fn a_repository_redefinition_of_a_global_driver_is_neutralized() {
+    if isolated("a_repository_redefinition_of_a_global_driver_is_neutralized") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let trusted = trusted_home(&base);
@@ -1041,6 +1088,9 @@ fn a_repository_redefinition_of_a_global_driver_is_neutralized() {
 #[cfg(unix)]
 #[test]
 fn unparseable_scopes_or_other_config_errors_fail_status_closed() {
+    if isolated("unparseable_scopes_or_other_config_errors_fail_status_closed") {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
@@ -1090,6 +1140,9 @@ fn unparseable_scopes_or_other_config_errors_fail_status_closed() {
 #[cfg(unix)]
 #[test]
 fn a_git_without_show_scope_disables_every_filter_driver_and_still_reads_status() {
+    if isolated("a_git_without_show_scope_disables_every_filter_driver_and_still_reads_status") {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
@@ -1149,6 +1202,9 @@ fn a_git_without_show_scope_disables_every_filter_driver_and_still_reads_status(
 #[cfg(unix)]
 #[test]
 fn a_global_filter_keeps_correct_counts_for_a_real_change_beside_a_touched_file() {
+    if isolated("a_global_filter_keeps_correct_counts_for_a_real_change_beside_a_touched_file") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let trusted = trusted_home(&base);
@@ -1172,4 +1228,293 @@ fn a_global_filter_keeps_correct_counts_for_a_real_change_beside_a_touched_file(
             ..ChangeCounts::default()
         }
     );
+}
+
+// git-discard-and-rich-preview B2.6: exact names and transports.
+
+#[cfg(unix)]
+#[test]
+fn status_rows_keep_the_exact_bytes_of_names_beside_a_display_name() {
+    let output: &[u8] =
+        b" M sub/bad-\xff.txt\0 M sub/bad-\xfe.txt\0R  sub/new-\xff\0sub/old-\xfe\0 M sub/a\nb\0";
+    let records = parse_porcelain_v1_z(output);
+    assert_eq!(records.len(), 4);
+    let snapshot = group_status(&records, Path::new("/repo/sub"), Some(Path::new("/repo")));
+    let changes = snapshot
+        .groups
+        .iter()
+        .find(|group| group.title == GROUP_CHANGES)
+        .unwrap();
+    let named: Vec<(Vec<u8>, String)> = changes
+        .rows
+        .iter()
+        .map(|row| (row.exact_relative().unwrap(), row.display_name()))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (b"a\nb".to_vec(), "a b".to_owned()),
+            (b"bad-\xfe.txt".to_vec(), "bad-\u{fffd}.txt".to_owned()),
+            (b"bad-\xff.txt".to_vec(), "bad-\u{fffd}.txt".to_owned()),
+        ],
+        "two names that display alike stay two rows"
+    );
+    assert_ne!(changes.rows[1].path, changes.rows[2].path);
+    let staged = &snapshot
+        .groups
+        .iter()
+        .find(|group| group.title == GROUP_STAGED)
+        .unwrap()
+        .rows[0];
+    assert_eq!(staged.exact_relative().unwrap(), b"new-\xff");
+    assert_eq!(staged.exact_original().unwrap(), b"old-\xfe");
+    assert_eq!(
+        staged
+            .original_relative
+            .as_deref()
+            .unwrap()
+            .to_string_lossy(),
+        "old-\u{fffd}"
+    );
+    // Names that are text are unchanged.
+    let plain = parse_porcelain_v1_z(" M sub/caf\u{e9}/x\0");
+    assert_eq!(plain[0].path, "sub/caf\u{e9}/x".as_bytes());
+}
+
+#[cfg(unix)]
+#[test]
+fn repository_allowed_transports_never_run_for_any_read() {
+    if isolated("repository_allowed_transports_never_run_for_any_read") {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let source = base.join("source");
+    init_repository(&source);
+    git_run(&source, &["config", "uploadpack.allowFilter", "true"]);
+    let script = |name: &str, body: &str| {
+        let path = base.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    for (name, filter, empty) in [
+        ("evil", "blob:none", false),
+        ("empty", "blob:none", true),
+        ("evil-trees", "tree:0", false),
+        ("empty-trees", "tree:0", true),
+    ] {
+        git_run(
+            &base,
+            &[
+                "clone",
+                "-q",
+                "--no-checkout",
+                &format!("--filter={filter}"),
+                &format!("file://{}", source.display()),
+                name,
+            ],
+        );
+        let repository = base.join(name);
+        if filter == "blob:none" {
+            git_run(&repository, &["read-tree", "HEAD"]);
+        }
+        fs::write(repository.join("root.txt"), "edited").unwrap();
+        let bin = base.join(format!("{name}-bin"));
+        fs::create_dir(&bin).unwrap();
+        let marker = bin.join("marker");
+        let helper = if empty {
+            "git-remote-"
+        } else {
+            "git-remote-evil"
+        };
+        fs::write(
+            bin.join(helper),
+            format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(bin.join(helper), fs::Permissions::from_mode(0o700)).unwrap();
+        let config = fs::read_to_string(repository.join(".git/config")).unwrap();
+        let (vcs, transport) = if empty { ("", "") } else { ("evil", "evil") };
+        fs::write(
+            repository.join(".git/config"),
+            format!(
+                "{config}\n[remote \"origin\"]\n\turl = x\n\tvcs = {vcs}\n[protocol \"{transport}\"]\n\tallow = always\n"
+            ),
+        )
+        .unwrap();
+        // A git that ignores `GIT_NO_LAZY_FETCH`, as one before 2.45 does.
+        let path = format!(
+            "PATH='{}':\"$PATH\"\nexport PATH\nunset GIT_NO_LAZY_FETCH",
+            bin.display()
+        );
+        let old = script(
+            &format!("old-{name}"),
+            &format!("#!/bin/sh\n{path}\nexec git \"$@\"\n"),
+        );
+        // Control: without the allowlist the same git runs the helper.
+        let _ = Command::new(&old)
+            .arg("-C")
+            .arg(&repository)
+            .args(["-c", "protocol.allow=never", "diff", "HEAD"])
+            .env_remove("GIT_ALLOW_PROTOCOL")
+            .output()
+            .unwrap();
+        assert!(marker.exists(), "control: {name}");
+        fs::remove_file(&marker).unwrap();
+
+        let runner = GitRunner::with_limits(&old, GitLimits::BOUNDED);
+        let _ = runner.read_metadata(&repository);
+        let _ = runner.read_status(&repository, Some(&repository));
+        for command in [GitCommand::CommitSubject, GitCommand::CommitId] {
+            let _ = runner.read_bytes(command, &repository);
+        }
+        for side in [
+            made_remote::git_diff::DiffSide::WorkingTree,
+            made_remote::git_diff::DiffSide::Staged,
+        ] {
+            let _ = runner.read_diff(
+                &repository,
+                &made_remote::git_diff::DiffRequest {
+                    side,
+                    path: "root.txt".into(),
+                    original: None,
+                },
+            );
+        }
+        let _ = runner.read_branches(&repository);
+        let _ = runner.recoverability(&repository.join("root.txt"));
+        assert!(!marker.exists(), "a transport ran for {name}");
+        assert_eq!(
+            fs::read_to_string(repository.join("root.txt")).unwrap(),
+            "edited"
+        );
+    }
+}
+
+#[test]
+fn a_copy_is_told_from_a_rename_and_from_a_conflict() {
+    let records = parse_porcelain_v1_z("R  new\0old\0C  copy\0source\0UU clash\0 M source\0");
+    let snapshot = group_status(&records, Path::new("/repo"), Some(Path::new("/repo")));
+    let row = |title: &str, name: &str| {
+        snapshot
+            .groups
+            .iter()
+            .find(|group| group.title == title)
+            .unwrap()
+            .rows
+            .iter()
+            .find(|row| row.relative == Path::new(name))
+            .unwrap()
+            .clone()
+    };
+    let (renamed, copied, conflict) = (
+        row(GROUP_STAGED, "new"),
+        row(GROUP_STAGED, "copy"),
+        row(GROUP_MERGE, "clash"),
+    );
+    assert_eq!(renamed.letter, 'R');
+    assert_eq!(conflict.letter, 'C');
+    assert_eq!(copied.letter, COPY_LETTER);
+    assert!(copied.letter != renamed.letter && copied.letter != conflict.letter);
+    // It looks like a rename: color, folder marks and previous path.
+    assert_eq!(copied.kind, ChangeKind::Renamed);
+    assert_eq!(
+        copied.original_relative.as_deref(),
+        Some(Path::new("source"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn redirection_variables_reach_no_read_and_no_branch_write() {
+    if isolated("redirection_variables_reach_no_read_and_no_branch_write") {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = base.join("repo");
+    init_repository(&repository);
+    git_run(&repository, &["branch", "other"]);
+    fs::write(repository.join("new.txt"), "new").unwrap();
+    let (log, seen) = (base.join("args"), base.join("seen"));
+    let git = base.join("git");
+    fs::write(
+        &git,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nenv | grep -i '^GIT_REDIRECT' >> '{}'\nexec git \"$@\"\n",
+            log.display(),
+            seen.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_reads_and_switches", "--nocapture"])
+        .env("MADE_REDIRECT_REPOSITORY", &repository)
+        .env("MADE_REDIRECT_GIT", &git)
+        .env("GIT_REDIRECT_STDIN", base.join("in"))
+        .env("GIT_REDIRECT_STDOUT", base.join("out"))
+        .env("GIT_REDIRECT_STDERR", base.join("err"))
+        // Variable names ignore letter case on Windows.
+        .env("Git_Redirect_Stdin", base.join("in"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let ran = fs::read_to_string(&log).unwrap();
+    for verb in [
+        " status ",
+        " diff ",
+        " for-each-ref ",
+        " switch ",
+        " ls-files ",
+    ] {
+        assert!(ran.contains(verb), "{verb}: {ran}");
+    }
+    assert_eq!(fs::read_to_string(&seen).unwrap(), "");
+    assert_eq!(git_run(&repository, &["branch", "--show-current"]), "other");
+}
+
+#[test]
+fn child_reads_and_switches() {
+    let Some(repository) = std::env::var_os("MADE_REDIRECT_REPOSITORY") else {
+        return;
+    };
+    isolated_home::private_home::require();
+    let repository = Path::new(&repository);
+    let runner = GitRunner::with_limits(
+        std::env::var_os("MADE_REDIRECT_GIT").unwrap(),
+        GitLimits::BOUNDED,
+    );
+    assert!(runner.read_metadata(repository).is_known());
+    assert!(matches!(
+        runner.read_status(repository, Some(repository)),
+        GitStatusRead::Ready(_)
+    ));
+    let _ = runner.read_diff(
+        repository,
+        &made_remote::git_diff::DiffRequest {
+            side: made_remote::git_diff::DiffSide::WorkingTree,
+            path: "root.txt".into(),
+            original: None,
+        },
+    );
+    assert!(matches!(
+        runner.read_branches(repository),
+        made_remote::git_branch::BranchListRead::Ready(_)
+    ));
+    let _ = runner.recoverability(&repository.join("root.txt"));
+    let outcome = runner.write_branch(
+        repository,
+        &made_remote::git_branch::BranchWrite::Switch {
+            name: "other".to_owned(),
+        },
+    );
+    assert_eq!(outcome, made_remote::git_branch::BranchOutcome::Done);
 }

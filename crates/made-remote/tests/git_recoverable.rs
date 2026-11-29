@@ -1,6 +1,11 @@
 //! The read-only determination of whether git can restore a permanent
 //! deletion (C5), with real temporary repositories.
 
+#[path = "../../made-app/tests/isolated_home/mod.rs"]
+mod isolated_home;
+
+use isolated_home::isolated;
+
 use made_remote::git::{
     is_read_only_git_args, GitCommand, GitLimits, GitRunner, READ_ONLY_GIT_ARGUMENTS,
 };
@@ -85,7 +90,7 @@ fn script(base: &Path, name: &str, body: &str) -> PathBuf {
 
 #[test]
 fn the_recoverability_reads_join_the_closed_read_set_as_read_only_entries() {
-    assert_eq!(GitCommand::ALL.len(), 20);
+    assert_eq!(GitCommand::ALL.len(), 24);
     assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
     for command in [GitCommand::RecoverFiles, GitCommand::RecoverStatus] {
         assert!(GitCommand::ALL.contains(&command));
@@ -145,6 +150,9 @@ fn the_recoverability_reads_join_the_closed_read_set_as_read_only_entries() {
 
 #[test]
 fn a_tracked_unmodified_file_folder_and_symlink_are_recoverable() {
+    if isolated("a_tracked_unmodified_file_folder_and_symlink_are_recoverable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
 
@@ -159,6 +167,9 @@ fn a_tracked_unmodified_file_folder_and_symlink_are_recoverable() {
 
 #[test]
 fn untracked_ignored_modified_staged_and_conflicted_entries_are_not_recoverable() {
+    if isolated("untracked_ignored_modified_staged_and_conflicted_entries_are_not_recoverable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
 
@@ -180,6 +191,9 @@ fn untracked_ignored_modified_staged_and_conflicted_entries_are_not_recoverable(
 
 #[test]
 fn a_conflicted_entry_is_not_recoverable() {
+    if isolated("a_conflicted_entry_is_not_recoverable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
     git_run(&repository, &["checkout", "-q", "-b", "other"]);
@@ -204,6 +218,11 @@ fn a_conflicted_entry_is_not_recoverable() {
 
 #[test]
 fn an_assume_unchanged_or_skip_worktree_file_whose_content_differs_is_not_recoverable() {
+    if isolated(
+        "an_assume_unchanged_or_skip_worktree_file_whose_content_differs_is_not_recoverable",
+    ) {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
     git_run(
@@ -234,6 +253,9 @@ fn an_assume_unchanged_or_skip_worktree_file_whose_content_differs_is_not_recove
 
 #[test]
 fn a_flagged_file_whose_content_matches_is_still_not_recoverable() {
+    if isolated("a_flagged_file_whose_content_matches_is_still_not_recoverable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
     git_run(
@@ -248,6 +270,10 @@ fn a_flagged_file_whose_content_matches_is_still_not_recoverable() {
 
 #[test]
 fn a_folder_with_an_untracked_or_ignored_file_or_an_empty_folder_is_not_recoverable() {
+    if isolated("a_folder_with_an_untracked_or_ignored_file_or_an_empty_folder_is_not_recoverable")
+    {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
     assert!(recoverable(&repository.join("tracked")));
@@ -277,6 +303,9 @@ fn a_folder_with_an_untracked_or_ignored_file_or_an_empty_folder_is_not_recovera
 
 #[test]
 fn an_empty_folder_and_a_folder_holding_only_an_empty_folder_are_not_recoverable() {
+    if isolated("an_empty_folder_and_a_folder_holding_only_an_empty_folder_are_not_recoverable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
     fs::create_dir(repository.join("empty")).unwrap();
@@ -290,6 +319,9 @@ fn an_empty_folder_and_a_folder_holding_only_an_empty_folder_are_not_recoverable
 
 #[test]
 fn an_entry_outside_every_working_tree_is_not_recoverable() {
+    if isolated("an_entry_outside_every_working_tree_is_not_recoverable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let plain = fs::canonicalize(temp.path()).unwrap().join("plain");
     write(&plain.join("file.txt"), "f\n");
@@ -302,6 +334,9 @@ fn an_entry_outside_every_working_tree_is_not_recoverable() {
 
 #[test]
 fn git_missing_is_not_recoverable() {
+    if isolated("git_missing_is_not_recoverable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
     let missing = temp.path().join("no-such-git");
@@ -314,6 +349,9 @@ fn git_missing_is_not_recoverable() {
 #[cfg(unix)]
 #[test]
 fn a_failed_or_timed_out_read_is_not_recoverable() {
+    if isolated("a_failed_or_timed_out_read_is_not_recoverable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = repository(&base);
@@ -370,6 +408,9 @@ fn a_failed_or_timed_out_read_is_not_recoverable() {
 #[cfg(unix)]
 #[test]
 fn a_filter_scope_that_cannot_be_read_refuses_the_determination() {
+    if isolated("a_filter_scope_that_cannot_be_read_refuses_the_determination") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = repository(&base);
@@ -397,6 +438,9 @@ fn a_filter_scope_that_cannot_be_read_refuses_the_determination() {
 #[cfg(unix)]
 #[test]
 fn a_repository_defined_filter_cannot_make_the_determination_run_it() {
+    if isolated("a_repository_defined_filter_cannot_make_the_determination_run_it") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = repository(&base);
@@ -457,6 +501,9 @@ fn with_submodule(base: &Path) -> PathBuf {
 
 #[test]
 fn submodule_content_is_never_recoverable() {
+    if isolated("submodule_content_is_never_recoverable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = with_submodule(temp.path());
 
@@ -473,6 +520,9 @@ fn submodule_content_is_never_recoverable() {
 
 #[test]
 fn a_nested_repository_is_not_recoverable_from_the_one_around_it() {
+    if isolated("a_nested_repository_is_not_recoverable_from_the_one_around_it") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
     let nested = repository.join("tracked/nested");
@@ -493,6 +543,9 @@ fn a_nested_repository_is_not_recoverable_from_the_one_around_it() {
 
 #[test]
 fn anything_named_dot_git_at_or_under_the_entry_is_never_recoverable() {
+    if isolated("anything_named_dot_git_at_or_under_the_entry_is_never_recoverable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
     // Git never lists a `.git`, so status cannot say it would be removed.
@@ -538,6 +591,9 @@ fn anything_named_dot_git_at_or_under_the_entry_is_never_recoverable() {
 
 #[test]
 fn an_entry_inside_a_submodule_whose_git_is_a_folder_is_not_recoverable() {
+    if isolated("an_entry_inside_a_submodule_whose_git_is_a_folder_is_not_recoverable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
     let sub = repository.join("sub");
@@ -560,6 +616,9 @@ fn an_entry_inside_a_submodule_whose_git_is_a_folder_is_not_recoverable() {
 #[cfg(unix)]
 #[test]
 fn a_repository_that_ignores_file_modes_cannot_hide_a_mode_change() {
+    if isolated("a_repository_that_ignores_file_modes_cannot_hide_a_mode_change") {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
@@ -578,6 +637,9 @@ fn a_repository_that_ignores_file_modes_cannot_hide_a_mode_change() {
 #[cfg(unix)]
 #[test]
 fn a_symlink_is_judged_as_the_link_and_never_by_its_target() {
+    if isolated("a_symlink_is_judged_as_the_link_and_never_by_its_target") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = repository(&base);
@@ -621,6 +683,9 @@ fn a_symlink_is_judged_as_the_link_and_never_by_its_target() {
 #[cfg(unix)]
 #[test]
 fn the_reads_carry_the_hardening_of_every_read_and_no_write_runs() {
+    if isolated("the_reads_carry_the_hardening_of_every_read_and_no_write_runs") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = repository(&base);
@@ -685,6 +750,9 @@ fn the_reads_carry_the_hardening_of_every_read_and_no_write_runs() {
 /// The determination in a child whose environment would redirect git.
 #[test]
 fn inherited_git_variables_do_not_reach_the_determination() {
+    if isolated("inherited_git_variables_do_not_reach_the_determination") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
     let nowhere = temp.path().join("nowhere");
@@ -717,6 +785,7 @@ fn child_determines_with_a_hostile_environment() {
     let Some(repository) = std::env::var_os("MADE_RECOVER_CHILD") else {
         return;
     };
+    isolated_home::private_home::require();
     let repository = PathBuf::from(repository);
     assert!(recoverable(&repository.join("tracked")));
     write(&repository.join("tracked/star*.txt"), "s\n");
@@ -730,6 +799,9 @@ fn child_determines_with_a_hostile_environment() {
 #[cfg(unix)]
 #[test]
 fn a_hostile_repository_cannot_make_the_determination_run_a_program() {
+    if isolated("a_hostile_repository_cannot_make_the_determination_run_a_program") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = repository(&base);
@@ -751,6 +823,9 @@ fn a_hostile_repository_cannot_make_the_determination_run_a_program() {
 
 #[test]
 fn the_determination_changes_nothing_in_the_repository() {
+    if isolated("the_determination_changes_nothing_in_the_repository") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
     write(&repository.join("tracked/a.txt"), "dirty\n");
@@ -775,6 +850,9 @@ fn the_determination_changes_nothing_in_the_repository() {
 
 #[test]
 fn the_answer_names_why_an_entry_is_not_recoverable() {
+    if isolated("the_answer_names_why_an_entry_is_not_recoverable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = repository(temp.path());
     write(&repository.join("untracked.txt"), "u\n");

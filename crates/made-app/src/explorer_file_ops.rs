@@ -64,6 +64,7 @@ use made_platform::trash::{move_to_trash, trash_usable_for, TrashError, TrashUsa
 use made_platform::PlatformFamily;
 
 use crate::explorer_icons;
+use crate::git_discard_view::{fresh_press, Arming, BUTTON_PADDING};
 use crate::sanitize::sanitize_display;
 use crate::theme;
 
@@ -242,6 +243,86 @@ pub fn reason_text(error: &FileOpError) -> String {
         FileOpError::Trash { reason } => sanitize_display(reason, 200),
         FileOpError::Io { source, .. } => io_reason(source),
     }
+}
+
+/// How the removal of one path went, for the Undo of an untracked file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemovedOne {
+    /// The path is in the trash.
+    Trashed,
+    /// The trash cannot take it; nothing was removed.
+    TrashUnavailable,
+    /// The path was deleted permanently (a symlink as the link).
+    Deleted,
+    /// What is there is not a file or a link any more; nothing was removed.
+    NotPlain,
+    /// Nothing was removed, or what was removed is not known, for this reason.
+    Failed(String),
+}
+
+/// Moves one path to the trash through the guarded operations of the
+/// explorer: a symlink is the link, a path outside the root is refused. Unlike
+/// the delete dialog it asks git nothing; the caller has decided that the path
+/// is an untracked file. A folder in its place is left alone.
+#[must_use]
+pub fn trash_path(env: &OpsEnv, rules: NameRules, trash: &TrashFn, entry: &Path) -> RemovedOne {
+    if is_folder(entry) {
+        return RemovedOne::NotPlain;
+    }
+    let mut unavailable = false;
+    let ops = FileOps::new(env.guard.clone(), env.generation, rules);
+    let outcome = ops.delete_with(entry, |path| {
+        trash(path).map_err(|error| {
+            unavailable = matches!(error, TrashError::Unavailable { .. });
+            error.to_string()
+        })
+    });
+    match outcome.result {
+        Ok(_) => RemovedOne::Trashed,
+        Err(_) if unavailable => RemovedOne::TrashUnavailable,
+        Err(error) => RemovedOne::Failed(reason_text(&error)),
+    }
+}
+
+/// Deletes one path permanently after the guarded resolution of the explorer: a
+/// path outside the root is refused and a symlink is removed as the link. It
+/// asks git nothing. A folder in its place is left alone with all that is in
+/// it, also one that takes the place at the last moment: nothing here removes
+/// more than one file or link.
+#[must_use]
+pub fn delete_path_permanently(env: &OpsEnv, entry: &Path) -> RemovedOne {
+    let mut folder = false;
+    let mut failure = None;
+    let ops = FileOps::new(env.guard.clone(), env.generation, NameRules::Posix);
+    let outcome = ops.delete_with(entry, |path| {
+        remove_one(path).inspect_err(|error| {
+            folder = is_folder(path);
+            failure = Some(io_reason(error));
+        })
+    });
+    match (outcome.result, failure) {
+        (Ok(_), _) => RemovedOne::Deleted,
+        (Err(_), _) if folder => RemovedOne::NotPlain,
+        (Err(_), Some(reason)) => RemovedOne::Failed(reason),
+        (Err(error), None) => RemovedOne::Failed(reason_text(&error)),
+    }
+}
+
+/// Removes one file or link, never a folder. A link to a folder is a folder
+/// entry on some filesystems and is removed with the folder call there, which
+/// refuses a folder that holds anything.
+fn remove_one(path: &Path) -> std::io::Result<()> {
+    let link = std::fs::symlink_metadata(path)?.file_type().is_symlink();
+    let windows = matches!(PlatformFamily::current(), PlatformFamily::Windows);
+    match std::fs::remove_file(path) {
+        Err(first) if link && windows => std::fs::remove_dir(path).map_err(|_| first),
+        other => other,
+    }
+}
+
+/// Whether `path` is a folder itself, not a link to one.
+fn is_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
 }
 
 /// The words of an I/O failure.
@@ -437,6 +518,8 @@ pub struct DeleteDialog {
     probe_started: Option<Instant>,
     /// The stage the keyboard focus was last placed for.
     focused_for: Option<DeleteStage>,
+    /// Whether the delete action has been seen for long enough to act.
+    arming: Arming,
     /// The job whose result is awaited.
     token: Option<u64>,
 }
@@ -479,7 +562,7 @@ impl DeleteDialog {
                 ));
                 (
                     format!("Move {quoted} to the {bin}?"),
-                    Some("Move to Trash"),
+                    Some(DELETE_ACTIONS[0]),
                 )
             }
             DeleteStage::Probing => {
@@ -493,7 +576,7 @@ impl DeleteDialog {
             }
             DeleteStage::Ordinary => {
                 lines.push(format!("{quoted} will be deleted."));
-                (format!("Delete {quoted}?"), Some("Delete"))
+                (format!("Delete {quoted}?"), Some(DELETE_ACTIONS[1]))
             }
             DeleteStage::Permanent => {
                 lines.push(format!(
@@ -501,7 +584,7 @@ impl DeleteDialog {
                 ));
                 (
                     format!("Delete {quoted} permanently?"),
-                    Some("Delete Permanently"),
+                    Some(DELETE_ACTIONS[2]),
                 )
             }
         };
@@ -533,6 +616,27 @@ pub struct DialogText {
     pub lines: Vec<String>,
     /// The label of the delete action, or `None` while none is offered.
     pub confirm: Option<&'static str>,
+}
+
+/// The labels a delete action can have.
+const DELETE_ACTIONS: [&str; 3] = ["Move to Trash", "Delete", "Delete Permanently"];
+
+/// The width of the widest delete action.
+fn delete_action_width(ui: &Ui) -> f32 {
+    DELETE_ACTIONS
+        .iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap(
+                    (*label).to_owned(),
+                    FontId::proportional(theme::BUTTON_SIZE),
+                    theme::TEXT_PRIMARY,
+                )
+                .size()
+                .x
+        })
+        .fold(0.0, f32::max)
+        + BUTTON_PADDING
 }
 
 /// The name of the platform's trash.
@@ -1140,6 +1244,24 @@ impl ExplorerFileOps {
         self.trash = trash;
     }
 
+    /// The trash this state moves entries to.
+    #[must_use]
+    pub fn trash_fn(&self) -> TrashFn {
+        Arc::clone(&self.trash)
+    }
+
+    /// The question whether the trash can take an entry.
+    #[must_use]
+    pub fn trash_usability_fn(&self) -> TrashUsabilityFn {
+        Arc::clone(&self.usability)
+    }
+
+    /// The name rules of this root's filesystem.
+    #[must_use]
+    pub const fn name_rules(&self) -> NameRules {
+        self.rules
+    }
+
     /// Drops every open menu, field, dialog, drag and notice: the root changed.
     pub fn reset(&mut self) {
         self.menu = None;
@@ -1404,6 +1526,7 @@ impl ExplorerFileOps {
                 loses_unsaved_edits,
                 stage: DeleteStage::Determining,
                 focused_for: None,
+                arming: Arming::default(),
                 token: None,
                 probe_started: None,
             });
@@ -1418,6 +1541,7 @@ impl ExplorerFileOps {
             loses_unsaved_edits,
             stage: DeleteStage::Probing,
             focused_for: None,
+            arming: Arming::default(),
             token: Some(probe),
             probe_started: Some(Instant::now()),
         });
@@ -2585,11 +2709,13 @@ impl ExplorerFileOps {
 
     /// Paints the delete confirmation and carries out the answer.
     pub(crate) fn dialog_ui(&mut self, ctx: &egui::Context, scope: egui::Id, env: Option<&OpsEnv>) {
-        let Some(dialog) = self.dialog.as_ref() else {
+        let Some(dialog) = self.dialog.as_mut() else {
             return;
         };
         let text = dialog.text();
         let stage = dialog.stage;
+        let offered = text.confirm.is_some();
+        let arming = &mut dialog.arming;
         // The focus is placed again whenever the dialog changes what it offers.
         let refocus = dialog.focused_for != Some(stage);
         let ids = [
@@ -2608,11 +2734,16 @@ impl ExplorerFileOps {
             for line in &text.lines {
                 ui.add(egui::Label::new(theme::micro(line.clone())).wrap());
             }
+            // The spinner's place is kept when it goes, so nothing below moves.
+            let (spinner, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
             if matches!(
                 stage,
                 DeleteStage::Probing | DeleteStage::Determining | DeleteStage::Working
             ) {
-                ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));
+                ui.put(
+                    spinner,
+                    egui::Spinner::new().size(12.0).color(theme::ACCENT),
+                );
             }
             // The keyboard stays in the dialog. A permanent deletion starts on
             // Cancel; the others on the action they offer.
@@ -2629,13 +2760,32 @@ impl ExplorerFileOps {
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |row| {
                 row.spacing_mut().item_spacing.x = 8.0;
+                // The delete action has one place, as wide as the widest of
+                // them and empty while none is offered, so that `Cancel`
+                // beside it never moves and nothing appears under a pointer
+                // that was on it.
+                let width = delete_action_width(row);
+                let (slot, _) = row.allocate_exact_size(egui::vec2(width, 26.0), Sense::hover());
+                let acts = arming.paint(row, &(&text.title, &text.lines), slot, offered);
                 if let Some(label) = text.confirm {
+                    let mut place = row.new_child(
+                        UiBuilder::new()
+                            .max_rect(slot)
+                            .layout(egui::Layout::right_to_left(Align::Center)),
+                    );
                     let action = if stage == DeleteStage::Permanent {
-                        theme::secondary_action(row, ids[0], label, 26.0, true, theme::BG_CARD)
+                        theme::secondary_action(
+                            &mut place,
+                            ids[0],
+                            label,
+                            26.0,
+                            acts,
+                            theme::BG_CARD,
+                        )
                     } else {
-                        theme::primary_action(row, ids[0], label, 26.0, true, theme::BG_CARD)
+                        theme::primary_action(&mut place, ids[0], label, 26.0, acts, theme::BG_CARD)
                     };
-                    confirm = action.activated;
+                    confirm = arming.confirms(&action.response);
                 }
                 // While a delete runs the dialog can still be closed; the
                 // delete goes on and its result is a notice.
@@ -2645,7 +2795,7 @@ impl ExplorerFileOps {
                     "Cancel"
                 };
                 let action = theme::ghost_action(row, ids[1], label, false, 26.0, theme::BG_CARD);
-                cancel = action.activated;
+                cancel = fresh_press(&action.response).is_some();
             });
         });
         if modal.should_close() {

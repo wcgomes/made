@@ -1,6 +1,7 @@
 //! Shared Git observer: the closed read-only command set and the hardened
 //! runner. The only writes are the fixed branch operations of
-//! [`crate::git_branch`], run by the same runner; there is no arbitrary argv
+//! [`crate::git_branch`] and the fixed discard operations of
+//! [`crate::git_discard`], run by the same runner; there is no arbitrary argv
 //! entry point.
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,8 +9,8 @@ use std::{
     fmt, fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{atomic::AtomicBool, mpsc},
+    process::{Child, Command, Stdio},
+    sync::{atomic::AtomicBool, mpsc, Mutex, OnceLock, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -117,6 +118,20 @@ const RECOVER_STATUS_ARGS: &[&str] = &[
 // The superproject's working tree when the current one is a submodule's, and
 // nothing when it is not. Reads only.
 const SUPERPROJECT_ARGS: &[&str] = &["rev-parse", "--show-superproject-working-tree"];
+// The repository's object format (`sha1` or `sha256`), which picks the empty
+// tree of an unborn unstage. Git before 2.29 does not know the option and
+// prints it back as an argument with exit status 0. Reads only.
+const OBJECT_FORMAT_ARGS: &[&str] = &["rev-parse", "--show-object-format"];
+// Usage text of `restore`, which lists `--pathspec-from-file` when git has it
+// (git 2.25 and later). Prints usage and exits 129 without touching the
+// repository. Reads only.
+const RESTORE_USAGE_ARGS: &[&str] = &["restore", "-h"];
+// Whether objects are present, and of which type and size, one name per line on
+// standard input. Prints no content, applies no conversion and fetches nothing.
+const OBJECT_CHECK_ARGS: &[&str] = &["cat-file", "--batch-check"];
+// The raw content of one file object, whose validated id follows: read only to
+// tell whether it can be read, its output is not used.
+const OBJECT_CONTENT_ARGS: &[&str] = &["cat-file", "blob"];
 const FILTER_DRIVERS_UNSCOPED_ARGS: &[&str] = &[
     "config",
     "--name-only",
@@ -196,8 +211,32 @@ const SCRUBBED_ENV: &[&str] = &[
     "GIT_ICASE_PATHSPECS",
 ];
 /// `GIT_TRACE`, `GIT_TRACE2*`, `GIT_TRACE_*` write to files or descriptors the
-/// environment names.
-const SCRUBBED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_TRACE"];
+/// environment names; `GIT_REDIRECT_*` replaces the standard handles of Git for
+/// Windows, on which the path and object lists of a discard travel.
+const SCRUBBED_ENV_PREFIXES: &[&str] = &[
+    "GIT_CONFIG_KEY_",
+    "GIT_CONFIG_VALUE_",
+    "GIT_TRACE",
+    "GIT_REDIRECT_",
+];
+
+/// The value of `GIT_ALLOW_PROTOCOL` of every process: one transport name that
+/// does not exist and that no repository can predict, so git refuses every
+/// transport, including one the repository's own configuration allows. Letters
+/// and digits only (a `:` would separate names), 128 bits from the operating
+/// system, new at each start. An empty value would allow a transport whose name
+/// is empty, and a fixed one a transport the repository names like it.
+fn allowed_protocol() -> Result<&'static str, GitRunError> {
+    static NAME: OnceLock<String> = OnceLock::new();
+    if let Some(name) = NAME.get() {
+        return Ok(name);
+    }
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random)
+        .map_err(|error| GitRunError::Spawn(io::Error::other(error.to_string())))?;
+    let name = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(NAME.get_or_init(|| name))
+}
 
 /// Added to [`HARDENED_CONFIG`] for a write.
 ///
@@ -208,6 +247,12 @@ const SCRUBBED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_",
 /// - `submodule.recurse=false`: a switch never fetches or checks out a
 ///   submodule.
 pub(crate) const WRITE_CONFIG: &[&str] = &["submodule.recurse=false"];
+
+/// Added to [`HARDENED_CONFIG`] for every process of a discard, reads included:
+/// git refuses names that NTFS or HFS+ would read as its own files, whatever
+/// the repository configures, because either filesystem may be behind the
+/// working tree on any platform.
+const DISCARD_CONFIG: &[&str] = &["core.protectNTFS=true", "core.protectHFS=true"];
 
 /// How long the pipes of git may stay open after git exited before what is
 /// left of its process group is killed.
@@ -268,6 +313,10 @@ pub const READ_ONLY_GIT_ARGUMENTS: &[&[&str]] = &[
     RECOVER_FILES_ARGS,
     RECOVER_STATUS_ARGS,
     SUPERPROJECT_ARGS,
+    OBJECT_FORMAT_ARGS,
+    RESTORE_USAGE_ARGS,
+    OBJECT_CHECK_ARGS,
+    OBJECT_CONTENT_ARGS,
 ];
 
 /// Read-only git command surface.
@@ -342,11 +391,23 @@ pub enum GitCommand {
     /// `rev-parse --show-superproject-working-tree`: the superproject of a
     /// submodule's working tree, empty outside a submodule.
     SuperprojectRoot,
+    /// `rev-parse --show-object-format`: `sha1` or `sha256`; a git before
+    /// 2.29 echoes the option back. Reads only.
+    ObjectFormat,
+    /// `restore -h`: the usage text, probed for `--pathspec-from-file`. It
+    /// exits 129 and changes nothing.
+    RestoreUsage,
+    /// `cat-file --batch-check`: the type of each object named on standard
+    /// input, or that it is missing.
+    ObjectCheck,
+    /// `cat-file blob`: the raw content of the one file object whose validated
+    /// id follows.
+    ObjectContent,
 }
 
 impl GitCommand {
     /// Every command the module can run.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 24] = [
         Self::ShowToplevel,
         Self::Branch,
         Self::GitDir,
@@ -367,6 +428,10 @@ impl GitCommand {
         Self::RecoverFiles,
         Self::RecoverStatus,
         Self::SuperprojectRoot,
+        Self::ObjectFormat,
+        Self::RestoreUsage,
+        Self::ObjectCheck,
+        Self::ObjectContent,
     ];
 
     /// Fixed argument vector for this command.
@@ -392,6 +457,10 @@ impl GitCommand {
             Self::RecoverFiles => RECOVER_FILES_ARGS,
             Self::RecoverStatus => RECOVER_STATUS_ARGS,
             Self::SuperprojectRoot => SUPERPROJECT_ARGS,
+            Self::ObjectFormat => OBJECT_FORMAT_ARGS,
+            Self::RestoreUsage => RESTORE_USAGE_ARGS,
+            Self::ObjectCheck => OBJECT_CHECK_ARGS,
+            Self::ObjectContent => OBJECT_CONTENT_ARGS,
         }
     }
 
@@ -440,6 +509,10 @@ impl GitCommand {
             Self::RecoverFiles => "recover-files",
             Self::RecoverStatus => "recover-status",
             Self::SuperprojectRoot => "superproject-root",
+            Self::ObjectFormat => "object-format",
+            Self::RestoreUsage => "restore-usage",
+            Self::ObjectCheck => "object-check",
+            Self::ObjectContent => "object-content",
         }
     }
 }
@@ -699,6 +772,13 @@ impl WorktreeMetadata {
 pub struct GitRunner {
     program: OsString,
     limits: GitLimits,
+    /// Where the lists of a discard are prepared; `None` when no app-owned
+    /// directory can be determined.
+    list_directory: Option<PathBuf>,
+    /// Every process is one of a discard: see [`DISCARD_CONFIG`].
+    discard: bool,
+    /// Names are judged as Windows resolves them.
+    windows_names: bool,
 }
 
 impl Default for GitRunner {
@@ -751,7 +831,56 @@ impl GitRunner {
                 program
             },
             limits,
+            list_directory: default_list_directory()
+                .inspect(|directory| remove_leftover_lists(directory)),
+            discard: false,
+            windows_names: made_platform::NAMES_RESOLVE_AS_ON_WINDOWS,
         }
+    }
+
+    /// The same runner for the processes of one discard.
+    pub(crate) fn for_discard(&self) -> Self {
+        Self {
+            discard: true,
+            ..self.clone()
+        }
+    }
+
+    /// The same runner judging names as Windows resolves them, for tests.
+    #[doc(hidden)]
+    pub fn with_windows_names(self) -> Self {
+        Self {
+            windows_names: true,
+            ..self
+        }
+    }
+
+    /// Whether some name of `git_path` means something else on this host.
+    pub(crate) fn misreads(&self, git_path: &[u8]) -> bool {
+        self.windows_names
+            && git_path
+                .split(|byte| *byte == b'/')
+                .any(made_platform::means_something_else_on_windows)
+    }
+
+    /// The same runner preparing the path and object lists of a discard in
+    /// `directory`, which must be app-owned. Lists that an earlier process left
+    /// there are removed.
+    pub fn with_list_directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        let directory = directory.into();
+        remove_leftover_lists(&directory);
+        self.list_directory = Some(directory);
+        self
+    }
+
+    /// `content`, complete, as the standard input of a git process: see
+    /// [`made_platform::private_input_file`].
+    pub(crate) fn list_input(&self, content: &[u8]) -> io::Result<fs::File> {
+        let directory = self
+            .list_directory
+            .as_deref()
+            .ok_or_else(|| io::Error::other("no app-owned directory is available"))?;
+        made_platform::private_input_file(directory, content)
     }
 
     /// Configured git executable.
@@ -814,17 +943,12 @@ impl GitRunner {
         use_current_dir: bool,
         deadline: Option<Instant>,
     ) -> Result<Vec<String>, GitRunError> {
-        Ok(self
-            .repository_filter_drivers(directory, use_current_dir, deadline, None)?
-            .into_iter()
-            .flat_map(|name| {
-                [
-                    format!("filter.{name}.clean="),
-                    format!("filter.{name}.process="),
-                    format!("filter.{name}.required=false"),
-                ]
-            })
-            .collect())
+        Ok(driver_overrides(self.repository_filter_drivers(
+            directory,
+            use_current_dir,
+            deadline,
+            None,
+        )?))
     }
 
     /// Names of the filter drivers a repository controls: those with a key
@@ -939,7 +1063,7 @@ impl GitRunner {
 
     /// Start one git process for a typed template plus operands and collect
     /// its bounded output. The template is a [`Template`], so only a command
-    /// of the closed read set or a branch write can run.
+    /// of the closed read set, a branch write or a discard write can run.
     ///
     /// Git runs in its own process group so that a deadline or an abort
     /// reaches the programs it started (filters, transports) too. A read is
@@ -956,9 +1080,15 @@ impl GitRunner {
     ) -> Result<GitOutput, GitRunError> {
         let write = run.template.is_write();
         let mut deadline = deadline;
+        let protocol = allowed_protocol()?;
         let mut process = Command::new(&self.program);
         for setting in HARDENED_CONFIG {
             process.arg("-c").arg(setting);
+        }
+        if self.discard {
+            for setting in DISCARD_CONFIG {
+                process.arg("-c").arg(setting);
+            }
         }
         if write {
             process
@@ -980,11 +1110,16 @@ impl GitRunner {
             }
         }
         for (name, _) in std::env::vars_os() {
-            if name.to_str().is_some_and(|name| {
-                SCRUBBED_ENV_PREFIXES
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
-            }) {
+            // Names of variables differ by letter case only on some hosts.
+            if name
+                .to_str()
+                .map(str::to_ascii_uppercase)
+                .is_some_and(|name| {
+                    SCRUBBED_ENV_PREFIXES
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                })
+            {
                 process.env_remove(name);
             }
         }
@@ -994,10 +1129,14 @@ impl GitRunner {
             .args(run.template.args())
             .args(run.operands)
             .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", protocol)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_PAGER", "cat")
             .env("LC_ALL", "C")
-            .stdin(Stdio::null())
+            .stdin(match run.stdin {
+                Some(input) => Stdio::from(input.try_clone().map_err(GitRunError::Io)?),
+                None => Stdio::null(),
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // Git leads its own process group so a kill reaches the programs it
@@ -1018,7 +1157,12 @@ impl GitRunner {
         if use_current_dir {
             process.current_dir(directory);
         }
-        let mut child = process.spawn().map_err(GitRunError::Spawn)?;
+        let mut child = StartedGit {
+            child: process.spawn().map_err(GitRunError::Spawn)?,
+            write,
+            abort: run.abort,
+        };
+        let child = &mut child.child;
         let stdout = child
             .stdout
             .take()
@@ -1146,7 +1290,11 @@ impl GitRunner {
                     if incomplete {
                         stderr.push_str(" (output incomplete)");
                     }
-                    break if exit.success() || (run.exit_one_is_output && exit.code() == Some(1)) {
+                    break if exit.success()
+                        || (run.exit_one_is_output && exit.code() == Some(1))
+                        || (run.exit_usage_is_output && exit.code() == Some(129))
+                        || run.any_exit_is_output
+                    {
                         Ok(GitOutput {
                             stdout: output.unwrap_or_default(),
                             stderr,
@@ -1191,7 +1339,7 @@ impl GitRunner {
         };
         if stop {
             if status.is_none() {
-                made_platform::kill_child_and_group(&mut child);
+                made_platform::kill_child_and_group(child);
             } else if streams < 2 {
                 made_platform::kill_reaped_child_group(pid);
             }
@@ -1356,7 +1504,7 @@ impl GitRunner {
             toplevel.map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
         match self.execute(GitCommand::Status, &directory, true) {
             Ok(output) => GitStatusRead::Ready(group_status(
-                &parse_porcelain_v1_z(&String::from_utf8_lossy(&output.stdout)),
+                &parse_porcelain_v1_z(&output.stdout),
                 &directory,
                 toplevel.as_deref(),
             )),
@@ -1376,12 +1524,27 @@ impl GitRunner {
 /// Whether `rev-parse --abbrev-ref HEAD` failed because the branch has no
 /// commit yet: git exits 128 saying `HEAD` is an unknown revision. A timeout, a
 /// spawn failure or any other failure is not that.
-fn is_unborn_head(error: &GitRunError) -> bool {
+pub(crate) fn is_unborn_head(error: &GitRunError) -> bool {
     matches!(
         error,
         GitRunError::Failed { code: Some(128), stderr }
             if stderr.contains("ambiguous argument 'HEAD'") || stderr.contains("unknown revision")
     )
+}
+
+/// `-c` settings that disable the filter drivers `drivers`: no clean or
+/// process command runs and a driver that was required is not.
+pub(crate) fn driver_overrides(drivers: BTreeSet<String>) -> Vec<String> {
+    drivers
+        .into_iter()
+        .flat_map(|name| {
+            [
+                format!("filter.{name}.clean="),
+                format!("filter.{name}.process="),
+                format!("filter.{name}.required=false"),
+            ]
+        })
+        .collect()
 }
 
 /// Whether `git config` refused `--show-scope` as an unknown option, as
@@ -1395,14 +1558,16 @@ fn rejects_show_scope(error: &GitRunError) -> bool {
     )
 }
 
-/// The closed set of commands a runner starts: a read of the read allowlist
-/// or one of the branch writes.
+/// The closed set of commands a runner starts: a read of the read allowlist,
+/// one of the branch writes or one of the discard writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Template {
     /// A command of the read-only set.
     Read(GitCommand),
-    /// One of the three branch operations.
+    /// One of the branch operations.
     Write(crate::git_branch::BranchTemplate),
+    /// One of the discard operations: restore working-tree files or unstage.
+    Discard(crate::git_discard::DiscardTemplate),
 }
 
 impl Template {
@@ -1411,13 +1576,14 @@ impl Template {
         match self {
             Self::Read(command) => command.args(),
             Self::Write(template) => template.args(),
+            Self::Discard(template) => template.args(),
         }
     }
 
     /// A write: hooks, submodule recursion and editors are disabled and git's
     /// normal locks are taken.
     pub(crate) const fn is_write(self) -> bool {
-        matches!(self, Self::Write(_))
+        matches!(self, Self::Write(_) | Self::Discard(_))
     }
 }
 
@@ -1437,6 +1603,13 @@ pub(crate) struct Run<'a> {
     /// Treat exit code 1 with output as success, as `diff --no-index` does
     /// when the files differ.
     pub(crate) exit_one_is_output: bool,
+    /// Treat exit code 129 (usage) with output as success, as `-h` exits.
+    pub(crate) exit_usage_is_output: bool,
+    /// Treat every exit code as success: the caller judges the output itself.
+    pub(crate) any_exit_is_output: bool,
+    /// Git's standard input, a complete file ([`GitRunner::list_input`]) read
+    /// from where it stands; `None` leaves it empty.
+    pub(crate) stdin: Option<&'a fs::File>,
     /// Interpret operands as literal file names, never as pathspec patterns.
     pub(crate) literal_pathspecs: bool,
     /// Called once when a write passes its deadline while git still runs.
@@ -1458,10 +1631,66 @@ impl<'a> Run<'a> {
             max_output_bytes,
             truncate_output: false,
             exit_one_is_output: false,
+            exit_usage_is_output: false,
+            any_exit_is_output: false,
+            stdin: None,
             literal_pathspecs: false,
             on_deadline: None,
             abort: None,
         }
+    }
+}
+
+/// A git that was started. Dropped on the way out of [`GitRunner::spawn`], also
+/// when the caller's callback panics: a write is waited for and never killed,
+/// so nothing that outlives this value runs beside it; a read is stopped.
+struct StartedGit<'a> {
+    child: Child,
+    write: bool,
+    abort: Option<&'a AtomicBool>,
+}
+
+impl Drop for StartedGit<'_> {
+    fn drop(&mut self) {
+        // Every ordinary way out has reaped git already or killed it.
+        while let Ok(None) = self.child.try_wait() {
+            let quitting = self
+                .abort
+                .is_some_and(|abort| abort.load(std::sync::atomic::Ordering::SeqCst));
+            if quitting || !self.write {
+                made_platform::kill_child_and_group(&mut self.child);
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// The app-owned directory for the lists of a discard.
+fn default_list_directory() -> Option<PathBuf> {
+    static DIRECTORY: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIRECTORY
+        .get_or_init(|| {
+            made_platform::AppPaths::resolve(&made_platform::PathsInputs::from_env(
+                made_platform::PlatformFamily::current(),
+            ))
+            .ok()
+            .map(|paths| paths.temp_dir.join("git-lists"))
+        })
+        .clone()
+}
+
+/// Remove, once per process and directory, the lists that a process which
+/// ended abruptly left in `directory`.
+fn remove_leftover_lists(directory: &Path) {
+    static DONE: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+    let first = DONE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(directory.to_path_buf());
+    if first {
+        made_platform::remove_leftover_private_inputs(directory);
     }
 }
 
@@ -1693,6 +1922,9 @@ impl ChangeCounts {
     }
 }
 
+/// Row letter of a copy. `C` is a conflict.
+pub const COPY_LETTER: char = 'P';
+
 /// Kind of change used by folder dots and row color.
 ///
 /// Declaration order is the tooltip order for a mixed folder.
@@ -1704,7 +1936,7 @@ pub enum ChangeKind {
     Modified,
     /// Deletion.
     Deleted,
-    /// Rename, or a git copy (no separate letter).
+    /// Rename, or a git copy, told apart by the row letter.
     Renamed,
     /// Unmerged path.
     Conflict,
@@ -1729,10 +1961,10 @@ pub struct PorcelainRecord {
     pub index: char,
     /// Worktree status (`Y`).
     pub worktree: char,
-    /// Path without a trailing slash.
-    pub path: String,
-    /// Original path for a rename or copy.
-    pub original: Option<String>,
+    /// Path without a trailing slash, byte for byte.
+    pub path: Vec<u8>,
+    /// Original path for a rename or copy, byte for byte.
+    pub original: Option<Vec<u8>>,
     /// `true` when porcelain reported a directory (`path/`).
     pub is_directory: bool,
 }
@@ -1740,13 +1972,16 @@ pub struct PorcelainRecord {
 /// One row in a source-control group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitStatusRow {
-    /// `U`, `A`, `M`, `D`, `R`, or `C`.
+    /// `U`, `A`, `M`, `D`, `R`, [`COPY_LETTER`] for a copy, or `C` for a
+    /// conflict.
     pub letter: char,
     /// Semantic kind for color. The letter is the non-color cue.
     pub kind: ChangeKind,
-    /// Absolute path under the explorer root.
+    /// Absolute path under the explorer root: the row's identity, with the
+    /// exact name git reported.
     pub path: PathBuf,
-    /// Path relative to the explorer root, for display.
+    /// Path relative to the explorer root, with the same exact name; shown
+    /// through [`Self::display_name`].
     pub relative: PathBuf,
     /// Directory entries select only; they do not open a preview.
     pub is_directory: bool,
@@ -1759,6 +1994,48 @@ impl GitStatusRow {
     pub const fn opens_preview(&self) -> bool {
         !self.is_directory
     }
+
+    /// The relative path as text that is safe to show. Two rows may show the
+    /// same text; only [`Self::exact_relative`] tells them apart.
+    pub fn display_name(&self) -> String {
+        crate::sanitize::sanitize_display(&self.relative.to_string_lossy(), usize::MAX)
+    }
+
+    /// The exact bytes of the relative path as git reported them, with `/`
+    /// between components; `None` when this host's names cannot carry them, so
+    /// that nothing may be done to the row by name.
+    pub fn exact_relative(&self) -> Option<Vec<u8>> {
+        exact_bytes(&self.relative)
+    }
+
+    /// [`Self::exact_relative`] of the previous path of a rename or copy.
+    pub fn exact_original(&self) -> Option<Vec<u8>> {
+        self.original_relative.as_deref().and_then(exact_bytes)
+    }
+}
+
+/// The bytes git uses for `path`, or `None` for a name that stands in for one
+/// the host cannot hold.
+fn exact_bytes(path: &Path) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            return None;
+        };
+        // Where names are text, a name git reported in other bytes was decoded
+        // with the replacement character.
+        let part = made_platform::os_str_to_bytes(part)
+            .filter(|part| made_platform::NAMES_ARE_BYTES || !holds_replacement(part))?;
+        if !bytes.is_empty() {
+            bytes.push(b'/');
+        }
+        bytes.extend_from_slice(&part);
+    }
+    Some(bytes)
+}
+
+fn holds_replacement(text: &[u8]) -> bool {
+    text.windows(3).any(|three| three == "\u{fffd}".as_bytes())
 }
 
 /// One non-empty source-control section.
@@ -1830,12 +2107,13 @@ pub enum GitStatusRead {
 /// Parse `git status --porcelain=v1 -z` output.
 ///
 /// Rename and copy records are `XY new\0old\0`. Ignored (`!!`) records are
-/// dropped. A trailing slash marks a directory entry.
-pub fn parse_porcelain_v1_z(text: &str) -> Vec<PorcelainRecord> {
+/// dropped. A trailing slash marks a directory entry. Paths keep their exact
+/// bytes, so names that differ only in bytes that are not valid text stay
+/// separate records.
+pub fn parse_porcelain_v1_z(output: impl AsRef<[u8]>) -> Vec<PorcelainRecord> {
     let mut records = Vec::new();
-    let mut parts = text.split('\0');
-    while let Some(record) = parts.next() {
-        let b = record.as_bytes();
+    let mut parts = output.as_ref().split(|byte| *byte == 0);
+    while let Some(b) = parts.next() {
         if b.len() < 4 || b[2] != b' ' || !b[..2].is_ascii() {
             continue;
         }
@@ -1844,17 +2122,17 @@ pub fn parse_porcelain_v1_z(text: &str) -> Vec<PorcelainRecord> {
         if index == '!' || worktree == '!' {
             continue;
         }
-        let mut path = record[3..].to_owned();
+        let mut path = b[3..].to_vec();
         let original = if matches!(index, 'R' | 'C') || matches!(worktree, 'R' | 'C') {
-            parts.next().filter(|s| !s.is_empty()).map(str::to_owned)
+            parts.next().filter(|s| !s.is_empty()).map(<[u8]>::to_vec)
         } else {
             None
         };
-        let is_directory = path.ends_with('/');
+        let is_directory = path.ends_with(b"/");
         if is_directory {
             path.pop();
         }
-        if path.is_empty() || path_escapes(&path) {
+        if path.is_empty() || path_escapes(&shown_path(&path)) {
             continue;
         }
         records.push(PorcelainRecord {
@@ -1867,16 +2145,24 @@ pub fn parse_porcelain_v1_z(text: &str) -> Vec<PorcelainRecord> {
     }
     records
 }
-fn path_escapes(path: &str) -> bool {
-    Path::new(path).components().any(|c| {
+/// The path git named by `bytes`: exactly that name where the host's names can
+/// hold it, otherwise a readable stand-in that names no file.
+fn shown_path(bytes: &[u8]) -> PathBuf {
+    made_platform::os_string_from_bytes(bytes)
+        .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned().into())
+        .into()
+}
+fn path_escapes(path: &Path) -> bool {
+    path.components().any(|c| {
         matches!(
             c,
             Component::ParentDir | Component::RootDir | Component::Prefix(_)
         )
     })
 }
-fn resolve(root: &Path, top: Option<&Path>, raw: &str) -> Option<(PathBuf, PathBuf)> {
-    if raw.is_empty() || path_escapes(raw) {
+fn resolve(root: &Path, top: Option<&Path>, raw: &[u8]) -> Option<(PathBuf, PathBuf)> {
+    let raw = shown_path(raw);
+    if raw.as_os_str().is_empty() || path_escapes(&raw) {
         return None;
     }
     let absolute = top.unwrap_or(root).join(raw);
@@ -1892,7 +2178,8 @@ fn side(code: char) -> Option<(char, ChangeKind)> {
         'A' => Some(('A', ChangeKind::New)),
         'M' | 'T' => Some(('M', ChangeKind::Modified)),
         'D' => Some(('D', ChangeKind::Deleted)),
-        'R' | 'C' => Some(('R', ChangeKind::Renamed)),
+        'R' => Some(('R', ChangeKind::Renamed)),
+        'C' => Some((COPY_LETTER, ChangeKind::Renamed)),
         _ => None,
     }
 }

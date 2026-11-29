@@ -29,10 +29,12 @@ use crate::diagnostics::{
     Diagnostics, DiagnosticsSnapshot, LogEntry, LogLevel, WorkspaceDiagnostics, DEFAULT_LOG_FILE,
     MAX_LOG_FILE_BYTES,
 };
+use crate::discard_support::SupportOps;
 use crate::explorer_file_ops::Recoverability;
 use crate::explorer_view::{
     ExplorerGitChrome, ExplorerPane, GitHeader, PreviewDocument, PreviewUiAction,
 };
+use crate::git_discard_view::{Effect, Step, Ticket, BUSY_MESSAGE};
 use crate::integration_status::{IntegrationState, IntegrationStatus};
 use crate::integrations::{
     apply_contributions, session_bridge, session_token, AppState, DiagnosticsDecl, EnvContribution,
@@ -49,8 +51,9 @@ use crate::theme::EXPLORER_DEFAULT_WIDTH_WIDE;
 use crate::tui::TerminalTarget;
 use crate::workspace::{fallback_terminal_cwd, LaunchPlan, WorkspaceError};
 use crate::worktree::{
-    BranchOps, GitDiffReads, GitGate, GitRunner, GitStatusRead, GitStatusSnapshot, MetadataStatus,
-    WorktreeMetadata,
+    BranchOps, DiscardKind, DiscardOps, DiscardQuestion, DiscardReply, GitDiffReads, GitGate,
+    GitRunner, GitStatusRead, GitStatusSnapshot, MetadataStatus, WorktreeMetadata,
+    DISCARD_PENDING_AFTER,
 };
 use crate::{APP_NAME, APP_VERSION};
 
@@ -679,6 +682,20 @@ pub struct Workbench {
     branch_ops: BranchOps,
     /// A branch write was running at the last tick.
     branch_writing: bool,
+    /// Off-thread discard writes and the recording of file states.
+    discard_ops: DiscardOps,
+    /// What else Undo runs off the UI thread: the removal of untracked files,
+    /// the trash probe and the restore checks.
+    support_ops: SupportOps,
+    /// The recording each open question of the git view waits for.
+    discard_questions: std::collections::HashMap<Ticket, DiscardQuestion>,
+    /// The root generation and start of the step that runs.
+    discard_step: Option<(RootGeneration, Instant)>,
+    /// A discard was running at the last tick.
+    discard_running: bool,
+    /// The explorer root relative to its working tree, by the two paths it was
+    /// derived from.
+    discard_root: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
     shell_capability: Option<made_platform::ShellCwdCapability>,
     shell_root_worker: ShellRootWorker,
     shell_root_unavailable: Option<ShellRootUnavailable>,
@@ -694,6 +711,8 @@ pub struct Workbench {
     visible: bool,
     left_surface: LeftSurface,
     explorer_visible: bool,
+    /// The document a pending document link card belongs to.
+    document_card_serial: u64,
     explorer_width: f32,
     sessions_visible: bool,
     /// Whether the About card is revealing its diagnostics detail.
@@ -749,6 +768,8 @@ pub struct Workbench {
     remote_branch_pending: bool,
     /// The root generation the running branch write was started under.
     remote_branch_generation: u64,
+    /// Undo in the remote git view.
+    remote_discards: crate::discard_support::RemoteDiscards,
     remote_explorer_cache: crate::explorer_view::RemoteExplorerCache,
     pub(crate) remote_preview_focus_pending: bool,
     /// The pane's URL request endpoint, launch token and confirmation card.
@@ -1040,6 +1061,12 @@ impl Workbench {
             git_diff: GitDiffReads::new(GitRunner::from_env()),
             branch_ops: BranchOps::new(GitRunner::from_env()),
             branch_writing: false,
+            discard_ops: DiscardOps::new(GitRunner::from_env()),
+            support_ops: SupportOps::new(GitRunner::from_env()),
+            discard_questions: std::collections::HashMap::new(),
+            discard_step: None,
+            discard_running: false,
+            discard_root: None,
             shell_capability: None,
             shell_root_worker: ShellRootWorker::start(),
             shell_root_unavailable: None,
@@ -1057,6 +1084,7 @@ impl Workbench {
             visible: true,
             left_surface: LeftSurface::Terminal,
             explorer_visible: true,
+            document_card_serial: 0,
             explorer_width: EXPLORER_DEFAULT_WIDTH_WIDE,
             sessions_visible: false,
             about_diagnostics_visible: false,
@@ -1091,6 +1119,7 @@ impl Workbench {
             remote_branch_started: None,
             remote_branch_pending: false,
             remote_branch_generation: 0,
+            remote_discards: crate::discard_support::RemoteDiscards::default(),
             remote_explorer_cache: crate::explorer_view::RemoteExplorerCache::default(),
             remote_preview_focus_pending: false,
             url_open: crate::url_open::PaneUrlOpen::default(),
@@ -1888,6 +1917,8 @@ impl Workbench {
     /// Explorer again.
     pub fn close_preview(&mut self) {
         self.set_left_surface(LeftSurface::Terminal);
+        // A pending document link card goes with the file view.
+        self.url_open.prompt_mut().close_document();
         if let Some(explorer) = self.explorer.as_mut() {
             explorer.clear_preview();
         }
@@ -2243,7 +2274,120 @@ impl Workbench {
     /// Copy returns the text for the UI to put on the clipboard. Nothing else
     /// ever opens a URL.
     pub fn act_on_url_card(&mut self, action: crate::url_open::UrlCardAction) -> Option<String> {
-        match self.url_open.prompt_mut().act(action, Instant::now())? {
+        let effect = self.url_open.prompt_mut().act(action, Instant::now())?;
+        self.apply_url_effect(effect)
+    }
+
+    /// The pane's document-origin card, which covers the file view.
+    pub fn document_url_card(&self) -> Option<&crate::url_open::UrlCard> {
+        self.url_open
+            .prompt()
+            .card_of(crate::url_open::CardSurface::Document)
+    }
+
+    /// Whether the document card takes keyboard focus now: once, when it
+    /// appears.
+    pub(crate) fn take_document_card_focus(&mut self) -> bool {
+        self.url_open.prompt_mut().take_document_focus()
+    }
+
+    /// A dialog shows over the document card and owns the keyboard.
+    pub(crate) fn cover_document_card(&mut self) {
+        self.url_open.prompt_mut().cover_document();
+    }
+
+    /// A dialog shows in place of the document card.
+    pub(crate) fn hide_document_card(&mut self) {
+        self.url_open.prompt_mut().hide_document();
+    }
+
+    /// Drop the document card when its document is not in the file view any
+    /// more. `serial` names the document there now.
+    pub(crate) fn sync_document_card(&mut self, serial: u64) {
+        if std::mem::replace(&mut self.document_card_serial, serial) != serial {
+            self.url_open.prompt_mut().close_document();
+        }
+    }
+
+    /// The document card about to be painted; its first paint arms Open.
+    pub(crate) fn document_url_card_painted(
+        &mut self,
+        now: Instant,
+    ) -> Option<crate::url_open::UrlCard> {
+        self.url_open
+            .prompt_mut()
+            .mark_painted_of(crate::url_open::CardSurface::Document, now)
+            .cloned()
+    }
+
+    /// Record whether this frame's document card shows the whole host.
+    pub(crate) fn set_document_card_reviewable(&mut self, reviewable: bool) {
+        self.url_open.prompt_mut().set_reviewable_of(
+            crate::url_open::CardSurface::Document,
+            reviewable,
+            Instant::now(),
+        );
+    }
+
+    /// The action keyboard focus is on in the document card.
+    pub fn document_card_focus(&self) -> Option<crate::url_open::UrlCardAction> {
+        self.url_open.prompt().document_focus()
+    }
+
+    /// Tab or Shift+Tab inside the document card.
+    pub(crate) fn move_document_card_focus(&mut self, reverse: bool) {
+        self.url_open.prompt_mut().move_document_focus(reverse);
+    }
+
+    /// Enter or Space inside the document card. Returns text to copy.
+    pub(crate) fn activate_document_card_focus(&mut self) -> Option<String> {
+        let effect = self
+            .url_open
+            .prompt_mut()
+            .activate_document_focus(Instant::now())?;
+        self.apply_url_effect(effect)
+    }
+
+    /// Apply a pointer action of the document card. Returns text to copy.
+    pub fn act_on_document_card(
+        &mut self,
+        action: crate::url_open::UrlCardAction,
+    ) -> Option<String> {
+        let effect = self.url_open.prompt_mut().act_on(
+            crate::url_open::CardSurface::Document,
+            action,
+            Instant::now(),
+        )?;
+        self.apply_url_effect(effect)
+    }
+
+    /// Escape inside the document card.
+    pub(crate) fn escape_document_card(&mut self) {
+        self.url_open.prompt_mut().escape_document(Instant::now());
+    }
+
+    /// Offer a web link the user activated in a rendered document. A URL the
+    /// card cannot show safely is refused with a notice.
+    pub fn offer_document_url(&mut self, url: &str) {
+        let url = match made_platform::open_url::validate_url(url) {
+            Ok(url) => url,
+            Err(rejection) => {
+                self.set_notice(crate::url_open::rejection_notice(url, rejection));
+                return;
+            }
+        };
+        let origin = if self.is_remote() {
+            crate::url_open::UrlOrigin::Remote(self.remote_label().unwrap_or_default())
+        } else {
+            crate::url_open::UrlOrigin::Local
+        };
+        if self.url_open.offer_document(url, origin, Instant::now()) {
+            self.note_url_card();
+        }
+    }
+
+    fn apply_url_effect(&mut self, effect: crate::url_open::UrlEffect) -> Option<String> {
+        match effect {
             crate::url_open::UrlEffect::Open(url) => {
                 if made_platform::open_url(&url).is_err() {
                     self.diag
@@ -3031,6 +3175,7 @@ impl Workbench {
             &mut self.remote_explorer_cache,
             crate::explorer_view::RemoteExplorerExtras {
                 branches: Some(&mut self.remote_branches),
+                discards: Some(&mut self.remote_discards),
                 file_ops: Some(crate::explorer_view::RemoteOpsContext {
                     ops: &mut self.remote_file_ops,
                     loses_unsaved: &loses_unsaved,
@@ -3211,6 +3356,7 @@ impl Workbench {
                     paste: &paste,
                     notice: notice.as_ref(),
                     media,
+                    markup: None,
                 },
                 layout,
             )
@@ -3475,6 +3621,51 @@ impl Workbench {
                     }
                 }
             }
+        }
+    }
+
+    /// Run what Undo in the git view asked for on the server, and show what
+    /// came back. One write at a time in a tab, whatever root it was started
+    /// under: a branch write and a discard exclude each other.
+    fn sync_remote_discards(&mut self, now: Instant) {
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        let unsaved = self
+            .remote_file
+            .as_ref()
+            .filter(|file| file.is_dirty())
+            .map(|file| file.path().clone());
+        self.remote_discards
+            .sync(&mut remote.workspace, unsaved.as_ref(), now);
+        self.remote_branches.set_shared_busy(
+            self.remote_discards.model().is_busy() || remote.workspace.writes_elsewhere(),
+        );
+    }
+
+    /// Paint the Undo all dialog of an SSH workspace over `body` and apply what
+    /// the user chose.
+    pub(crate) fn remote_discard_dialog_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        body: egui::Rect,
+        layout: &crate::theme::Layout,
+        scope: egui::Id,
+    ) {
+        use crate::git_discard_view::{DialogChoice, DiscardIds};
+        let model = self.remote_discards.model_mut();
+        if !model.dialog_open() {
+            return;
+        }
+        match model
+            .dialog_ui(ui, body, layout, &DiscardIds::new(scope))
+            .choice
+        {
+            Some(DialogChoice::UndoAll) => {
+                model.confirm_undo_all();
+            }
+            Some(DialogChoice::Cancel) => model.cancel_undo_all(),
+            None => {}
         }
     }
 
@@ -4000,6 +4191,7 @@ impl Workbench {
         }
         self.pump_remote_client();
         self.process_remote_file();
+        self.sync_remote_discards(Instant::now());
         self.sync_remote_branches();
         self.sync_remote_sessions();
         // BEGIN remote-path (AIA-02)
@@ -4038,6 +4230,7 @@ impl Workbench {
                 remote.prompt.is_some()
                     || remote.holding_input
                     || remote.upload.is_some()
+                    || remote.workspace.moves_discard()
                     || matches!(
                         remote.phase,
                         RemotePhase::Connecting
@@ -5464,6 +5657,11 @@ impl Workbench {
         if self.pump_git_diff() {
             active = true;
         }
+        // Discards before branches: when both asked in one frame, the discard
+        // holds the write gate and the branch write is told it is busy.
+        if self.pump_discards(now) {
+            active = true;
+        }
         if self.pump_branches(now) {
             active = true;
         }
@@ -6215,6 +6413,7 @@ impl Workbench {
                 GitStatusRead::Ready(snapshot) => {
                     let count: usize = snapshot.groups.iter().map(|group| group.rows.len()).sum();
                     self.git_status.snapshot = Some(snapshot);
+                    self.git_status.submodules = result.submodules;
                     self.git_status.failed = false;
                     self.diag
                         .log_mut()
@@ -6285,6 +6484,7 @@ impl Workbench {
             directory_name: metadata.and_then(|metadata| metadata.directory_name.clone()),
         };
         let loading = self.git_status.loading && self.git_status.snapshot.is_none();
+        explorer.set_submodules(self.git_status.submodules.clone());
         explorer.apply_git_chrome(ExplorerGitChrome {
             header,
             status: self.git_status.snapshot.clone(),
@@ -6312,7 +6512,14 @@ impl Workbench {
                     match request {
                         BranchRequest::List => self.branch_ops.request_list(gate, root.clone()),
                         BranchRequest::Write(write) => {
-                            if self.branch_ops.write(gate, root.clone(), write).is_err() {
+                            // One write at a time in a tab: a discard that
+                            // really runs holds the gate too, also one of a
+                            // root that was replaced.
+                            if explorer.discards().is_busy()
+                                || self.discard_ops.is_writing()
+                                || self.support_ops.is_removing()
+                                || self.branch_ops.write(gate, root.clone(), write).is_err()
+                            {
                                 explorer.branch_write_busy();
                             }
                         }
@@ -6341,6 +6548,217 @@ impl Workbench {
         }
         self.branch_writing = writing;
         active
+    }
+
+    /// Run what the git view's Undo asked for, off the UI thread, and hand it
+    /// the answers of the current root: record the state of the files a
+    /// question is about, probe the trash, check that a restore is allowed,
+    /// and run the steps of a confirmed discard one after the other. The write
+    /// gate is shared with the branch writes; a result for a replaced root is
+    /// dropped and the state is read again after every discard.
+    fn pump_discards(&mut self, now: Instant) -> bool {
+        let Some(explorer) = self.explorer.as_mut() else {
+            return false;
+        };
+        let (Some(root), generation) = (
+            explorer.root().map(Path::to_path_buf),
+            explorer.generation(),
+        ) else {
+            return false;
+        };
+        let toplevel = self
+            .worktree
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.toplevel.clone());
+        let relative = discard_root(&mut self.discard_root, &root, toplevel.as_deref());
+        explorer.set_discard_root(toplevel.as_deref().zip(relative));
+        let writing = self.discard_ops.is_writing() || self.support_ops.is_removing();
+        let branch = self.branch_ops.is_writing();
+        explorer.set_write_busy(branch || explorer.branch_switcher().is_running(), writing);
+        let gate = GitGate {
+            generation,
+            epoch: 0,
+        };
+        let mut active = false;
+        // A discard that started under a replaced root no longer holds this
+        // tab; git finishes it and its answer is dropped.
+        if self
+            .discard_step
+            .is_some_and(|(started, _)| started != generation)
+        {
+            explorer.discards_mut().abandon();
+            self.discard_step = None;
+            self.discard_questions.clear();
+            active = true;
+        }
+        // Where nothing can be asked no effect is run; a step that runs still
+        // ends below, and the next one is started where it was confirmed.
+        let asking = toplevel.filter(|_| explorer.discards_ready());
+        while let Some(effect) = explorer.discards_mut().take_effect() {
+            active = true;
+            let Some(toplevel) = &asking else {
+                continue;
+            };
+            match effect {
+                Effect::Record { ticket, paths } => {
+                    let question = self.discard_ops.record(gate, toplevel.clone(), paths);
+                    self.discard_questions.insert(ticket, question);
+                }
+                Effect::ProbeTrash { ticket, paths } => {
+                    self.support_ops
+                        .probe_trash(gate, ticket, paths, explorer.trash_probe());
+                }
+                Effect::Checks { ticket } => {
+                    self.support_ops
+                        .check_restore(gate, ticket, toplevel.clone());
+                }
+                Effect::Close { ticket } => {
+                    if let Some(question) = self.discard_questions.remove(&ticket) {
+                        self.discard_ops.close_question(question);
+                    }
+                }
+            }
+        }
+        for reply in self.discard_ops.poll(gate) {
+            active = true;
+            match reply {
+                DiscardReply::Recorded {
+                    question, states, ..
+                } => {
+                    let ticket = self
+                        .discard_questions
+                        .iter()
+                        .find(|(_, asked)| **asked == question)
+                        .map(|(ticket, _)| *ticket);
+                    if let Some(ticket) = ticket {
+                        explorer.discards_mut().recorded(ticket, states);
+                    }
+                }
+                DiscardReply::Pending { .. } => explorer.discards_mut().still_running(),
+                DiscardReply::Write {
+                    request, outcome, ..
+                } => {
+                    self.discard_step = None;
+                    match request.kind {
+                        DiscardKind::Restore => explorer.discards_mut().restored(outcome),
+                        DiscardKind::Unstage => explorer.discards_mut().unstaged(outcome),
+                    }
+                }
+            }
+        }
+        for reply in self.support_ops.poll(gate) {
+            active = true;
+            match reply {
+                crate::discard_support::SupportReply::Trash { ticket, usable, .. } => {
+                    explorer.discards_mut().trash_known(ticket, usable);
+                }
+                crate::discard_support::SupportReply::Checks { ticket, checks, .. } => {
+                    explorer.discards_mut().checks_done(ticket, checks)
+                }
+                crate::discard_support::SupportReply::Deleted { outcomes, .. } => {
+                    self.discard_step = None;
+                    explorer.discards_mut().deleted(outcomes);
+                }
+            }
+        }
+        // The next step of a confirmed discard, once the one before it
+        // answered. It runs where it was confirmed or not at all: nothing is
+        // kept for later.
+        let confirmed_at = explorer.discards().run_toplevel().map(Path::to_path_buf);
+        if let Some(step) = explorer.discards_mut().next_step() {
+            active = true;
+            self.discard_step = Some((generation, now));
+            let moved = asking.is_some() && asking != confirmed_at;
+            let started = match confirmed_at.filter(|_| !moved) {
+                None => Err("This folder now belongs to another working tree."),
+                Some(_) if branch => Err(BUSY_MESSAGE),
+                Some(toplevel) => match step {
+                    Step::Restore(request) | Step::Unstage(request) => self
+                        .discard_ops
+                        .write(gate, toplevel, request)
+                        .map_err(|_| BUSY_MESSAGE),
+                    Step::Delete {
+                        request,
+                        modes,
+                        confirmation,
+                    } => explorer
+                        .untracked_remover()
+                        .ok_or("This folder is not available.")
+                        .and_then(|remover| {
+                            self.support_ops
+                                .remove(gate, toplevel, request, modes, confirmation, remover)
+                                .map_err(|_| BUSY_MESSAGE)
+                        }),
+                },
+            };
+            if let Err(reason) = started {
+                self.discard_step = None;
+                explorer.discards_mut().not_started(reason);
+            }
+        }
+        if let Some((_, started)) = self.discard_step {
+            if now.saturating_duration_since(started) >= DISCARD_PENDING_AFTER
+                && !explorer.discards().is_still_running()
+            {
+                explorer.discards_mut().still_running();
+            }
+        }
+        let running = explorer.discards().is_busy()
+            || self.discard_ops.is_writing()
+            || self.support_ops.is_removing();
+        let finished = self.discard_running && !running;
+        self.discard_running = running;
+        if finished {
+            // What was written is read again: the rows, the head and the
+            // counts may all be different now.
+            self.discard_step = None;
+            self.note_git_fs_activity(now);
+            active = true;
+        }
+        active
+    }
+
+    /// Take the git writes of a tab that closes, when one still runs: it goes on
+    /// and only quitting stops it.
+    pub fn take_running_writes(&mut self) -> Option<RunningWrites> {
+        let writes = RunningWrites {
+            branches: std::mem::replace(
+                &mut self.branch_ops,
+                BranchOps::new(GitRunner::from_env()),
+            ),
+            discards: std::mem::replace(
+                &mut self.discard_ops,
+                DiscardOps::new(GitRunner::from_env()),
+            ),
+            removals: std::mem::replace(
+                &mut self.support_ops,
+                SupportOps::new(GitRunner::from_env()),
+            ),
+        };
+        writes.is_running().then_some(writes)
+    }
+
+    /// The application is quitting: stop a discard that still runs, by
+    /// stopping git and all of its child processes, and a removal of
+    /// untracked files between two files. Nothing further is reported.
+    pub fn abandon_discard_writes(&mut self) {
+        self.discard_ops.abandon_on_quit();
+        self.support_ops.abandon_on_quit();
+    }
+
+    /// Drop what is known of the working tree, for tests of a discard that runs
+    /// meanwhile.
+    #[doc(hidden)]
+    pub fn forget_worktree(&mut self) {
+        self.worktree.metadata = None;
+    }
+
+    /// Replace the discard worker, for tests that make it fail at a chosen
+    /// point.
+    #[doc(hidden)]
+    pub fn replace_discard_ops(&mut self, ops: DiscardOps) {
+        self.discard_ops = ops;
     }
 
     /// The application is quitting: stop a branch write that still runs by
@@ -6686,6 +7104,27 @@ impl Workbench {
     }
 }
 
+/// The git writes that a closed tab left running.
+pub struct RunningWrites {
+    branches: BranchOps,
+    discards: DiscardOps,
+    removals: SupportOps,
+}
+
+impl RunningWrites {
+    /// Whether one of them still runs.
+    pub fn is_running(&self) -> bool {
+        self.branches.is_writing() || self.discards.is_writing() || self.removals.is_removing()
+    }
+
+    /// The application is quitting: stop them, as those of an open tab.
+    pub fn abandon_on_quit(&mut self) {
+        self.branches.abandon_on_quit();
+        self.discards.abandon_on_quit();
+        self.removals.abandon_on_quit();
+    }
+}
+
 impl Drop for Workbench {
     fn drop(&mut self) {
         self.shutdown();
@@ -6755,6 +7194,7 @@ struct GitStatusRuntime {
     attempted: bool,
     dirty_at: Option<Instant>,
     request_started_at: Option<Instant>,
+    submodules: std::collections::BTreeSet<PathBuf>,
 }
 
 impl Default for GitStatusRuntime {
@@ -6768,6 +7208,7 @@ impl Default for GitStatusRuntime {
             attempted: false,
             dirty_at: None,
             request_started_at: None,
+            submodules: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -6781,6 +7222,28 @@ impl GitStatusRuntime {
     }
 }
 
+/// The explorer root relative to the top level of its working tree, from the
+/// two canonical paths; `None` when it cannot be told, so nothing is offered.
+/// Kept for as long as both paths stay as they were.
+fn discard_root(
+    cache: &mut Option<(PathBuf, PathBuf, Option<PathBuf>)>,
+    root: &Path,
+    toplevel: Option<&Path>,
+) -> Option<PathBuf> {
+    let toplevel = toplevel?;
+    if let Some((cached_root, cached_top, relative)) = cache {
+        if cached_root == root && cached_top == toplevel {
+            return relative.clone();
+        }
+    }
+    let relative = std::fs::canonicalize(toplevel)
+        .ok()
+        .zip(std::fs::canonicalize(root).ok())
+        .and_then(|(top, root)| root.strip_prefix(&top).ok().map(Path::to_path_buf));
+    *cache = Some((root.to_path_buf(), toplevel.to_path_buf(), relative.clone()));
+    relative
+}
+
 #[derive(Clone)]
 struct GitStatusJob {
     root: PathBuf,
@@ -6791,6 +7254,8 @@ struct GitStatusJob {
 struct GitStatusResult {
     generation: RootGeneration,
     read: GitStatusRead,
+    /// The "Changes" rows that are submodules, or may be one for all git says.
+    submodules: std::collections::BTreeSet<PathBuf>,
 }
 
 struct GitStatusWorker {
@@ -6808,10 +7273,24 @@ impl GitStatusWorker {
                 let runner = GitRunner::from_env();
                 while let Ok(job) = job_rx.recv() {
                     let read = runner.read_status(&job.root, job.toplevel.as_deref());
+                    let submodules = match (&read, job.toplevel.as_deref()) {
+                        (GitStatusRead::Ready(snapshot), Some(toplevel)) => {
+                            let changed: Vec<PathBuf> = snapshot
+                                .groups
+                                .iter()
+                                .filter(|group| group.title == crate::worktree::GROUP_CHANGES)
+                                .flat_map(|group| &group.rows)
+                                .map(|row| row.path.clone())
+                                .collect();
+                            crate::discard_support::read_submodules(&runner, toplevel, &changed)
+                        }
+                        _ => std::collections::BTreeSet::new(),
+                    };
                     if result_tx
                         .send(GitStatusResult {
                             generation: job.generation,
                             read,
+                            submodules,
                         })
                         .is_err()
                     {
@@ -7190,6 +7669,9 @@ mod tests {
 
     #[test]
     fn targets_that_do_not_load_the_plugin_strip_an_inherited_spool_binding() {
+        if crate::isolated_home::isolated("workbench::tests::targets_that_do_not_load_the_plugin_strip_an_inherited_spool_binding") {
+            return;
+        }
         let authority = made_remote::protocol::AuthorityId([3; 16]);
         for target in [
             TerminalTarget::Tui(OPENCODE),
@@ -7219,6 +7701,9 @@ mod tests {
 
     #[test]
     fn the_diagnostics_row_reads_the_cached_plugin_state_not_the_filesystem() {
+        if crate::isolated_home::isolated("workbench::tests::the_diagnostics_row_reads_the_cached_plugin_state_not_the_filesystem") {
+            return;
+        }
         let mut workbench = idle_workbench(TerminalTarget::Shell, None);
         workbench
             .claude_state_mut()
@@ -7460,6 +7945,11 @@ mod tests {
 
     #[test]
     fn prepare_launches_points_local_browser_at_a_present_helper() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::prepare_launches_points_local_browser_at_a_present_helper",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let helper = temp.path().join("made-open");
         for target in [
@@ -7562,6 +8052,11 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn the_url_card_overlays_the_terminal_without_resizing_it() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_url_card_overlays_the_terminal_without_resizing_it",
+        ) {
+            return;
+        }
         let options = made_terminal::PtyOptions::new(std::env::temp_dir())
             .with_shell("/bin/sh")
             .with_args(["-c", "sleep 10"]);
@@ -7593,6 +8088,11 @@ mod tests {
 
     #[test]
     fn a_long_host_is_painted_whole_in_a_narrow_card() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_long_host_is_painted_whole_in_a_narrow_card",
+        ) {
+            return;
+        }
         for (address, host) in [
             (
                 "https://github.com.login.session-verify.account-security.attacker.example/oauth",
@@ -7685,6 +8185,11 @@ mod tests {
 
     #[test]
     fn clicks_on_the_url_card_never_reach_a_mouse_reporting_terminal() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::clicks_on_the_url_card_never_reach_a_mouse_reporting_terminal",
+        ) {
+            return;
+        }
         for last in ["dismiss", "copy"] {
             let (mut workbench, writes) = recording_workbench();
             let ctx = egui::Context::default();
@@ -7784,6 +8289,11 @@ mod tests {
 
     #[test]
     fn a_long_oauth_url_is_whole_and_reachable_by_scrolling() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_long_oauth_url_is_whole_and_reachable_by_scrolling",
+        ) {
+            return;
+        }
         let query: String = (0..170).map(|i| format!("p{i}=v{i:04}&")).collect();
         let address = format!("https://claude.com/cai/oauth/authorize?{query}end=TAIL");
         assert!(address.len() > 1500 && address.len() <= 2048);
@@ -7861,6 +8371,11 @@ mod tests {
 
     #[test]
     fn open_stays_disabled_while_a_long_host_cannot_be_shown_whole() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::open_stays_disabled_while_a_long_host_cannot_be_shown_whole",
+        ) {
+            return;
+        }
         let label = "a".repeat(63);
         let host = format!("{label}.{label}.{label}.{}.example", "b".repeat(55));
         assert_eq!(host.len(), 255);
@@ -7911,6 +8426,11 @@ mod tests {
 
     #[test]
     fn focus_without_a_session_channel_names_opencode() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::focus_without_a_session_channel_names_opencode",
+        ) {
+            return;
+        }
         let mut workbench = idle_workbench(TerminalTarget::Shell, None);
         let before = workbench.diagnostics_snapshot();
         assert_ne!(
@@ -7965,6 +8485,12 @@ mod tests {
             git_diff: GitDiffReads::new(GitRunner::from_env()),
             branch_ops: BranchOps::new(GitRunner::from_env()),
             branch_writing: false,
+            discard_ops: DiscardOps::new(GitRunner::from_env()),
+            support_ops: SupportOps::new(GitRunner::from_env()),
+            discard_questions: std::collections::HashMap::new(),
+            discard_step: None,
+            discard_running: false,
+            discard_root: None,
             shell_capability: None,
             shell_root_worker: ShellRootWorker::start(),
             shell_root_unavailable: None,
@@ -7986,6 +8512,7 @@ mod tests {
             visible: false,
             left_surface: LeftSurface::Terminal,
             explorer_visible: false,
+            document_card_serial: 0,
             explorer_width: 0.0,
             sessions_visible: false,
             about_diagnostics_visible: false,
@@ -8020,6 +8547,7 @@ mod tests {
             remote_branch_started: None,
             remote_branch_pending: false,
             remote_branch_generation: 0,
+            remote_discards: crate::discard_support::RemoteDiscards::default(),
             remote_explorer_cache: crate::explorer_view::RemoteExplorerCache::default(),
             remote_preview_focus_pending: false,
             url_open: crate::url_open::PaneUrlOpen::default(),
@@ -8041,6 +8569,11 @@ mod tests {
 
     #[test]
     fn unconfirmed_hook_session_does_not_make_grok_follow_running() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::unconfirmed_hook_session_does_not_make_grok_follow_running",
+        ) {
+            return;
+        }
         // The signal is the living Grok target or an inventory-confirmed
         // session. It does not read the tab label or `workspace_grok_branded`.
         let mut probe = GrokRunningProbe::with_living_shell();
@@ -8179,14 +8712,15 @@ mod tests {
     #[cfg(unix)]
     fn in_isolated_child(name: &str) -> bool {
         if std::env::var_os(EXIT_TEST_CHILD_ENV).is_some() {
+            crate::isolated_home::private_home::require();
             return false;
         }
         // Not under `TMPDIR`: a sibling test may point it at a directory it
         // deletes while the child still runs.
         let home = tempfile::tempdir_in("/tmp").unwrap();
-        let tmp = home.path().join("tmp");
-        std::fs::create_dir(&tmp).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        crate::isolated_home::private_home::mark(&mut command, home.path());
+        let output = command
             .args([
                 "--exact",
                 &format!("workbench::tests::{name}"),
@@ -8198,7 +8732,7 @@ mod tests {
             .env("XDG_DATA_HOME", home.path().join("data"))
             .env("XDG_STATE_HOME", home.path().join("state"))
             .env("XDG_CACHE_HOME", home.path().join("cache"))
-            .env("TMPDIR", &tmp)
+            .env("XDG_RUNTIME_DIR", home.path().join("tmp"))
             .env(made_platform::SHELL_ENV, "/bin/sh")
             .env_remove("SHELL")
             .env_remove("ENV")
@@ -8376,6 +8910,11 @@ mod tests {
 
     #[test]
     fn workbench_drains_root_and_listing_ports() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::workbench_drains_root_and_listing_ports",
+        ) {
+            return;
+        }
         use made_platform::ssh::SshEvent;
         use made_remote::protocol::{
             encode, DirectoryEntry, EntryKind, Identity, Operation, RemotePath, TabCapability,
@@ -9595,6 +10134,9 @@ mod tests {
 
         #[test]
         fn unavailable_session_after_attach_reports_remote_opencode_not_running() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::unavailable_session_after_attach_reports_remote_opencode_not_running") {
+                return;
+            }
             let mut bench = remote_bench();
             bench.workbench.remote.as_mut().unwrap().opencode_detected = true;
             let attach = bench.attach();
@@ -9639,6 +10181,7 @@ mod tests {
                                         file_ops: false,
                                         git_diff: false,
                                         git_branches: false,
+                                        git_discard: false,
                                     },
                                 },
                             );
@@ -9669,6 +10212,9 @@ mod tests {
 
         #[test]
         fn unsolicited_snapshot_after_unavailable_session_connects_and_follows_session_root() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::unsolicited_snapshot_after_unavailable_session_connects_and_follows_session_root") {
+                return;
+            }
             let mut bench = remote_bench();
             let attach = bench.attach();
             bench.send(WireEnvelope::new(
@@ -9790,6 +10336,9 @@ mod tests {
 
         #[test]
         fn shell_cwd_report_moves_the_remote_root_after_cd() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::shell_cwd_report_moves_the_remote_root_after_cd") {
+                return;
+            }
             let mut bench = remote_bench();
             let attach = bench.attach();
             bench.send(WireEnvelope::new(
@@ -9887,6 +10436,9 @@ mod tests {
 
         #[test]
         fn shell_cwd_riding_the_attach_reply_neither_replaces_it_nor_is_lost() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::shell_cwd_riding_the_attach_reply_neither_replaces_it_nor_is_lost") {
+                return;
+            }
             let mut bench = remote_bench();
             let attach = bench.attach();
             let target = remote_path("/home/vscode/depois do cd");
@@ -9937,6 +10489,9 @@ mod tests {
 
         #[test]
         fn deferred_shell_cwd_from_another_epoch_or_a_failed_session_is_not_applied() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::deferred_shell_cwd_from_another_epoch_or_a_failed_session_is_not_applied") {
+                return;
+            }
             let mut bench = remote_bench();
             let attach = bench.attach();
             let stale = remote_path("/home/vscode/velho");
@@ -9989,6 +10544,9 @@ mod tests {
 
         #[test]
         fn attach_id_colliding_with_pending_root_validate_is_applied_as_event() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::attach_id_colliding_with_pending_root_validate_is_applied_as_event") {
+                return;
+            }
             let mut bench = remote_bench();
             let attach = bench.attach();
             bench.send(WireEnvelope::new(
@@ -10044,6 +10602,9 @@ mod tests {
 
         #[test]
         fn unsolicited_snapshot_does_not_consume_numeric_equal_pending_request() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::unsolicited_snapshot_does_not_consume_numeric_equal_pending_request") {
+                return;
+            }
             let mut bench = remote_bench();
             let client = bench
                 .workbench
@@ -10160,6 +10721,9 @@ mod tests {
 
         #[test]
         fn remote_integration_exit_clears_the_shared_session_map() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_integration_exit_clears_the_shared_session_map") {
+                return;
+            }
             let mut bench = remote_bench();
             let attach = bench.attach();
             bench.send(WireEnvelope::new(
@@ -10238,6 +10802,9 @@ mod tests {
 
         #[test]
         fn remote_transport_loss_clears_the_shared_session_map() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_transport_loss_clears_the_shared_session_map") {
+                return;
+            }
             let mut bench = remote_bench();
             let attach = bench.attach();
             bench.send(WireEnvelope::new(
@@ -10303,6 +10870,9 @@ mod tests {
 
         #[test]
         fn remote_diagnostics_report_the_owning_tab_not_the_host() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_diagnostics_report_the_owning_tab_not_the_host") {
+                return;
+            }
             let mut bench = remote_bench();
 
             let attach = bench.attach();
@@ -10519,6 +11089,9 @@ mod tests {
 
         #[test]
         fn remote_claude_status_arrives_through_the_remote_terminal_only() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_claude_status_arrives_through_the_remote_terminal_only") {
+                return;
+            }
             use crate::integrations::claude_code::follow::ClaudeActivity;
 
             let (mut bench, attach) = remote_claude_bench();
@@ -10593,6 +11166,9 @@ mod tests {
 
         #[test]
         fn remote_claude_presence_ends_on_clear_and_on_remote_exit() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_claude_presence_ends_on_clear_and_on_remote_exit") {
+                return;
+            }
             let (mut bench, attach) = remote_claude_bench();
             let working = b"\x1b]7501;state=working:app=claude-code\x07";
             remote_terminal_bytes(&mut bench, attach, working);
@@ -10625,6 +11201,9 @@ mod tests {
 
         #[test]
         fn a_remote_tab_presents_claude_code_before_grok_build() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_remote_tab_presents_claude_code_before_grok_build") {
+                return;
+            }
             // The remote order equals the local order: present Claude Code
             // presents before open Grok Build sessions.
             let (mut bench, attach) = remote_claude_bench();
@@ -10679,6 +11258,9 @@ mod tests {
 
         #[test]
         fn remote_claude_status_is_cleared_on_disconnect() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_claude_status_is_cleared_on_disconnect") {
+                return;
+            }
             let (mut bench, attach) = remote_claude_bench();
             remote_terminal_bytes(
                 &mut bench,
@@ -10715,6 +11297,9 @@ mod tests {
 
         #[test]
         fn remote_claude_diagnostics_follow_the_tab_detection_and_presence() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_claude_diagnostics_follow_the_tab_detection_and_presence") {
+                return;
+            }
             use crate::diagnostics::DiagnosticsPill::{Degraded, Inactive};
 
             let (mut bench, attach) = remote_claude_bench();
@@ -10801,6 +11386,9 @@ mod tests {
 
         #[test]
         fn remote_claude_launch_sends_the_claude_open_with_no_shell_first() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_claude_launch_sends_the_claude_open_with_no_shell_first") {
+                return;
+            }
             let mut bench = remote_bench();
             let authority = bench.identity.authority;
             bench.workbench.terminal_target = TerminalTarget::RemoteClaude { authority };
@@ -10836,6 +11424,9 @@ mod tests {
 
         #[test]
         fn direct_remote_claude_is_present_until_it_exits_and_reports_honest_diagnostics() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::direct_remote_claude_is_present_until_it_exits_and_reports_honest_diagnostics") {
+                return;
+            }
             use crate::diagnostics::DiagnosticsPill::{Degraded, Inactive};
 
             let (mut bench, attach) = direct_claude_bench();
@@ -10938,6 +11529,7 @@ mod tests {
                     file_ops: false,
                     git_diff: false,
                     git_branches: false,
+                    git_discard: false,
                 },
             }
         }
@@ -11085,6 +11677,9 @@ mod tests {
 
         #[test]
         fn remote_claude_root_and_presentation_follow_the_local_order() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_claude_root_and_presentation_follow_the_local_order") {
+                return;
+            }
             use made_remote::protocol::ClaudeActivity as Remote;
 
             let (mut bench, attach, state) = claude_parity_bench(APP_VERSION);
@@ -11198,6 +11793,9 @@ mod tests {
         #[test]
         #[cfg(unix)]
         fn remote_claude_directories_are_validated_on_the_remote_authority_only() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_claude_directories_are_validated_on_the_remote_authority_only") {
+                return;
+            }
             use made_remote::protocol::ClaudeActivity as Remote;
 
             let (mut bench, _attach, state) = claude_parity_bench(APP_VERSION);
@@ -11250,6 +11848,9 @@ mod tests {
 
         #[test]
         fn remote_claude_disconnect_clears_status_dots_title_and_root() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_claude_disconnect_clears_status_dots_title_and_root") {
+                return;
+            }
             use made_remote::protocol::ClaudeActivity as Remote;
 
             let (mut bench, attach, state) = claude_parity_bench(APP_VERSION);
@@ -11317,6 +11918,9 @@ mod tests {
 
         #[test]
         fn an_older_supervisor_is_never_sent_claude_code_operations() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::an_older_supervisor_is_never_sent_claude_code_operations") {
+                return;
+            }
             use crate::diagnostics::DiagnosticsPill::Degraded;
 
             let (mut bench, attach, state) = claude_parity_bench("0.0.1");
@@ -11368,6 +11972,9 @@ mod tests {
         /// the reply 3 arrive together. No listing may be lost to that order.
         #[test]
         fn a_listing_drained_after_a_newer_state_reply_still_applies() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_listing_drained_after_a_newer_state_reply_still_applies") {
+                return;
+            }
             use made_remote::protocol::ClaudeActivity as Remote;
 
             let (mut bench, attach, state) = claude_parity_bench(APP_VERSION);
@@ -11413,6 +12020,9 @@ mod tests {
 
         #[test]
         fn remote_claude_triggers_carry_nothing_and_follow_the_local_trigger_set() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_claude_triggers_carry_nothing_and_follow_the_local_trigger_set") {
+                return;
+            }
             use made_remote::protocol::ClaudeActivity as Remote;
 
             let (mut bench, attach, state) = claude_parity_bench(APP_VERSION);
@@ -11506,6 +12116,9 @@ mod tests {
 
         #[test]
         fn remote_grok_launch_sends_the_grok_dashboard_open() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_grok_launch_sends_the_grok_dashboard_open") {
+                return;
+            }
             use made_remote::protocol::LaunchTarget;
 
             let mut bench = remote_bench();
@@ -11545,6 +12158,9 @@ mod tests {
 
         #[test]
         fn remote_grok_state_reply_is_correlated_and_refreshes_after_attach() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_grok_state_reply_is_correlated_and_refreshes_after_attach") {
+                return;
+            }
             let mut bench = remote_bench();
             let attach = bench.attach();
             bench.send(WireEnvelope::new(
@@ -11601,6 +12217,9 @@ mod tests {
 
         #[test]
         fn remote_grok_pushes_follow_sessions_and_keep_terminal_identity() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_grok_pushes_follow_sessions_and_keep_terminal_identity") {
+                return;
+            }
             let mut bench = remote_bench();
             let attach = bench.attach();
             bench.send(WireEnvelope::new(
@@ -11715,6 +12334,9 @@ mod tests {
 
         #[test]
         fn idle_remote_hook_marks_diagnostics_ready_without_install_consent() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::idle_remote_hook_marks_diagnostics_ready_without_install_consent") {
+                return;
+            }
             let mut bench = remote_bench();
             let attach = bench.attach();
             bench.send(WireEnvelope::new(
@@ -11796,6 +12418,9 @@ mod tests {
 
         #[test]
         fn remote_snapshot_hook_tier_drives_sessionless_and_idle_diagnostics() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_snapshot_hook_tier_drives_sessionless_and_idle_diagnostics") {
+                return;
+            }
             let mut bench = remote_bench();
             let push = |bench: &mut RemoteBench, snapshot: GrokSessionSnapshot| {
                 let identity = bench.identity.clone();
@@ -11872,6 +12497,9 @@ mod tests {
 
         #[test]
         fn remote_grok_push_never_consumes_a_numeric_equal_pending_request() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_grok_push_never_consumes_a_numeric_equal_pending_request") {
+                return;
+            }
             let mut bench = remote_bench();
             let client = bench
                 .workbench
@@ -11989,6 +12617,9 @@ mod tests {
 
         #[test]
         fn late_grok_state_reply_after_a_root_transition_is_discarded() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::late_grok_state_reply_after_a_root_transition_is_discarded") {
+                return;
+            }
             let mut bench = remote_bench();
             let attach = bench.attach();
             bench.send(WireEnvelope::new(
@@ -12083,6 +12714,7 @@ mod tests {
                     file_ops: true,
                     git_diff: true,
                     git_branches: true,
+                    git_discard: true,
                 });
             // The attach resnapshot queued its own reads; let them go.
             bench.pump();
@@ -12092,6 +12724,9 @@ mod tests {
 
         #[test]
         fn a_remote_file_opens_editable_and_saves_through_the_real_pump() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_remote_file_opens_editable_and_saves_through_the_real_pump") {
+                return;
+            }
             use made_remote::protocol::{FileVersionWire, PreviewKind, SaveWire};
             let mut bench = attached_bench();
             let path = remote_path("/home/vscode/notes.txt");
@@ -12198,6 +12833,9 @@ mod tests {
 
         #[test]
         fn an_older_helper_is_never_sent_the_new_operations_through_the_real_pump() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::an_older_helper_is_never_sent_the_new_operations_through_the_real_pump") {
+                return;
+            }
             let mut bench = attached_bench();
             bench
                 .workbench
@@ -12271,6 +12909,9 @@ mod tests {
 
         #[test]
         fn a_remote_file_operation_runs_through_the_real_pump_and_opens_what_it_created() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_remote_file_operation_runs_through_the_real_pump_and_opens_what_it_created") {
+                return;
+            }
             use crate::explorer_file_ops::OpsEnv;
             let mut bench = attached_bench();
             let root = bench.root.clone();
@@ -12387,6 +13028,9 @@ mod tests {
 
         #[test]
         fn tree_effects_select_open_and_retarget_the_exact_remote_path_of_a_non_utf8_name() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::tree_effects_select_open_and_retarget_the_exact_remote_path_of_a_non_utf8_name") {
+                return;
+            }
             use crate::explorer_file_ops::{remote_display_path, TreeEffect};
             let mut bench = attached_bench();
             let old = RemotePath::new(b"/home/vscode/d\xff/old\xfe.txt".to_vec()).unwrap();
@@ -12453,6 +13097,9 @@ mod tests {
 
         #[test]
         fn a_document_kept_across_a_root_change_declares_its_root_and_closing_releases_it() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_document_kept_across_a_root_change_declares_its_root_and_closing_releases_it") {
+                return;
+            }
             use made_remote::protocol::{FileVersionWire, PreviewKind};
             let mut bench = attached_bench();
             let path = remote_path("/home/vscode/notes.txt");
@@ -12644,6 +13291,9 @@ mod tests {
 
         #[test]
         fn a_dirty_documents_root_is_declared_before_the_root_changes() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_dirty_documents_root_is_declared_before_the_root_changes") {
+                return;
+            }
             let (_bench, log) = kept_document_session(true, Operation::Ack);
 
             assert_eq!(
@@ -12655,6 +13305,9 @@ mod tests {
 
         #[test]
         fn a_refused_declaration_of_the_kept_root_is_shown_and_saving_is_refused() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_refused_declaration_of_the_kept_root_is_shown_and_saving_is_refused") {
+                return;
+            }
             use made_remote::protocol::ErrorCode;
             let (bench, _log) = kept_document_session(
                 false,
@@ -12672,6 +13325,9 @@ mod tests {
 
         #[test]
         fn a_branch_write_result_for_a_previous_root_is_not_applied_to_the_new_one() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_branch_write_result_for_a_previous_root_is_not_applied_to_the_new_one") {
+                return;
+            }
             use made_remote::git_branch::{BranchOutcome, BranchWrite};
             use made_remote::protocol::WriteState;
             let mut bench = attached_bench();
@@ -12789,6 +13445,9 @@ mod tests {
 
         #[test]
         fn a_root_change_fails_the_file_operation_in_flight_with_a_notice() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_root_change_fails_the_file_operation_in_flight_with_a_notice") {
+                return;
+            }
             use crate::explorer_file_ops::OpsEnv;
             let mut bench = attached_bench();
             let root = bench.root.clone();
@@ -12881,6 +13540,9 @@ mod tests {
 
         #[test]
         fn a_text_file_on_an_older_helper_says_saving_needs_the_updated_server_helper() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_text_file_on_an_older_helper_says_saving_needs_the_updated_server_helper") {
+                return;
+            }
             use made_remote::protocol::PreviewKind;
             let mut bench = attached_bench();
             bench
@@ -12985,6 +13647,9 @@ mod tests {
 
         #[test]
         fn a_remote_change_opens_as_a_diff_read_on_the_server_and_follows_the_status() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_remote_change_opens_as_a_diff_read_on_the_server_and_follows_the_status") {
+                return;
+            }
             use crate::diff_view::DiffBody;
             use made_remote::protocol::{DiffState, GitRead};
             let mut bench = attached_bench();
@@ -13070,6 +13735,9 @@ mod tests {
 
         #[test]
         fn a_diff_on_an_older_helper_says_it_needs_the_updated_server_helper() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_diff_on_an_older_helper_says_it_needs_the_updated_server_helper") {
+                return;
+            }
             use crate::diff_view::DiffBody;
             let mut bench = attached_bench();
             bench
@@ -13102,6 +13770,9 @@ mod tests {
         #[test]
         fn a_branch_write_is_followed_by_status_reads_until_git_finishes_and_the_list_is_read_again(
         ) {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_branch_write_is_followed_by_status_reads_until_git_finishes_and_the_list_is_read_again") {
+                return;
+            }
             use made_remote::git_branch::{BranchOutcome, BranchWrite};
             use made_remote::protocol::WriteState;
             let mut bench = attached_bench();
@@ -13188,6 +13859,367 @@ mod tests {
                 .projection()
                 .branch_write
                 .is_none());
+        }
+
+        /// Undo in the remote git view, through the real pump and client: it is
+        /// painted, asked, recorded and confirmed, it holds the branch list, a
+        /// key typed meanwhile goes out beside it, and its effect is read again.
+        #[test]
+        fn undo_of_a_remote_row_is_painted_confirmed_and_shares_the_write_gate() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::undo_of_a_remote_row_is_painted_confirmed_and_shares_the_write_gate") {
+                return;
+            }
+            use crate::git_discard_view::{DiscardIds, Section, UNDO_ALL_LABEL};
+            use made_remote::protocol::{
+                discard_part, discard_parts, DiscardAnswer, DiscardJobState, DiscardVerb, GitPath,
+                GitRead, OutcomeWire, PathAnswer,
+            };
+            use made_terminal::TerminalTransport as _;
+
+            #[derive(Default)]
+            struct Server {
+                job: u64,
+                verb: Option<DiscardVerb>,
+                answers: std::collections::HashMap<u64, Option<Vec<u8>>>,
+                restored: bool,
+                held: bool,
+                statuses: usize,
+                typed: bool,
+                begun: Vec<DiscardVerb>,
+            }
+            impl Server {
+                fn answer(&mut self, bench: &RemoteBench, frame: &WireEnvelope) {
+                    let reply = match &frame.operation {
+                        Operation::GitRead { command } => {
+                            let data: &[u8] = match command {
+                                GitRead::ShowToplevel => b"/home/vscode\n",
+                                GitRead::Branch => b"main\n",
+                                GitRead::GitDir | GitRead::CommonDir => b"/home/vscode/.git\n",
+                                GitRead::Status if self.restored => b"?? n.txt\0",
+                                GitRead::Status => b" M a.txt\0?? n.txt\0",
+                                _ => b"x\n",
+                            };
+                            self.statuses += usize::from(*command == GitRead::Status);
+                            Operation::GitResult {
+                                command: *command,
+                                offset: 0,
+                                data: Chunk::new(data.to_vec()).unwrap(),
+                                done: true,
+                            }
+                        }
+                        Operation::RootValidate { path } => {
+                            bench.reply(frame, root_result(frame, path));
+                            return;
+                        }
+                        Operation::List { path } => {
+                            bench.reply(frame, listed(path));
+                            return;
+                        }
+                        Operation::SessionState | Operation::GrokState => Operation::Error {
+                            code: ErrorCode::Unavailable,
+                        },
+                        Operation::WriteQuery => Operation::WriteRunning { running: None },
+                        Operation::Capabilities => Operation::CapabilitiesResult {
+                            capabilities: made_remote::protocol::Capabilities {
+                                target: made_remote::protocol::RemoteTarget::LinuxX64,
+                                tmux: false,
+                                opencode: false,
+                                shell_cwd: false,
+                                helper_version: "test".to_owned(),
+                                grok: false,
+                                python3: false,
+                                editing: true,
+                                media: true,
+                                file_ops: true,
+                                git_diff: true,
+                                git_branches: true,
+                                git_discard: true,
+                            },
+                        },
+                        Operation::Watch { path } => Operation::Changed { path: path.clone() },
+                        Operation::DiscardBegin { verb, .. } => {
+                            self.verb = Some(*verb);
+                            self.begun.push(*verb);
+                            Operation::Ack
+                        }
+                        Operation::DiscardChunk { .. } => Operation::Ack,
+                        Operation::DiscardStart { .. } => {
+                            self.job += 1;
+                            let path = GitPath::new(b"a.txt".to_vec()).unwrap();
+                            let answer = match self.verb.take().unwrap() {
+                                DiscardVerb::Submodules => {
+                                    DiscardAnswer::Submodules { paths: vec![] }
+                                }
+                                DiscardVerb::Record => DiscardAnswer::Recorded {
+                                    records: vec![serde_json::from_value(serde_json::json!({
+                                        "s": crate::worktree::RecordedState::unreadable(),
+                                        "k": String::from(
+                                            GitPath::new(b"0123456789abcdef".to_vec()).unwrap()
+                                        ),
+                                    }))
+                                    .unwrap()],
+                                },
+                                DiscardVerb::Restore => {
+                                    self.held = true;
+                                    DiscardAnswer::Written {
+                                        results: vec![PathAnswer {
+                                            path,
+                                            result: OutcomeWire::Done,
+                                        }],
+                                        message: None,
+                                    }
+                                }
+                                other => panic!("{other:?}"),
+                            };
+                            let bytes = (!self.held).then(|| answer.encode().unwrap());
+                            if self.held {
+                                self.answers.insert(0, Some(answer.encode().unwrap()));
+                            }
+                            self.answers.insert(self.job, bytes);
+                            Operation::DiscardStarted {
+                                job_id: self.job,
+                                fresh: true,
+                            }
+                        }
+                        Operation::DiscardStatus { job_id } => Operation::DiscardState {
+                            job_id: *job_id,
+                            state: match &self.answers[job_id] {
+                                Some(bytes) => DiscardJobState::Finished {
+                                    parts: discard_parts(bytes.len() as u64),
+                                    total: bytes.len() as u64,
+                                },
+                                None => DiscardJobState::Running,
+                            },
+                        },
+                        Operation::DiscardRead { job_id, part } => Operation::DiscardPart {
+                            job_id: *job_id,
+                            part: *part,
+                            data: discard_part(self.answers[job_id].as_ref().unwrap(), *part)
+                                .unwrap(),
+                        },
+                        Operation::TerminalInput { data } => {
+                            self.typed |= data.as_bytes() == b"k";
+                            return;
+                        }
+                        _ => return,
+                    };
+                    bench.reply(frame, reply);
+                }
+
+                /// Write nothing any more: what is held is answered.
+                fn release(&mut self) {
+                    let answer = self.answers.remove(&0).unwrap();
+                    self.answers.insert(self.job, answer);
+                    self.restored = true;
+                }
+            }
+
+            let mut bench = remote_bench();
+            let attach = bench.attach();
+            bench.send(WireEnvelope::new(
+                bench.identity.clone(),
+                attach,
+                Operation::Attached,
+            ));
+            bench.send(WireEnvelope::new(
+                bench.identity.clone(),
+                attach,
+                Operation::TerminalOutput {
+                    data: Chunk::new(b"live".to_vec()).unwrap(),
+                    done: true,
+                },
+            ));
+            let mut server = Server::default();
+            let root = bench.root.clone();
+            let scope = egui::Id::unique("bench-explorer");
+            let ids = DiscardIds::new(scope);
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let layout = crate::theme::Layout::for_window(900.0, 600.0);
+            let mut time = 1.0;
+            let mut frame = |bench: &mut RemoteBench, events: Vec<egui::Event>| {
+                time += 0.05;
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(420.0, 600.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut painted = ctx.run_ui(raw, |ui| {
+                    bench
+                        .workbench
+                        .remote_explorer_ui(ui, &root, &layout, scope, false);
+                    let body = ui.max_rect();
+                    bench
+                        .workbench
+                        .remote_discard_dialog_ui(ui, body, &layout, scope);
+                });
+                painted.textures_delta.clear();
+                rendered_text(&painted)
+            };
+            let run = |bench: &mut RemoteBench, server: &mut Server| {
+                for _ in 0..40 {
+                    bench.workbench.tick_remote(&ctx);
+                    for frame in bench.take_written() {
+                        server.answer(bench, &frame);
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let button = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for _ in 0..20 {
+                run(&mut bench, &mut server);
+                if bench
+                    .workbench
+                    .remote_discards
+                    .rows()
+                    .iter()
+                    .any(|row| row.section == Section::Changes && row.offers_undo())
+                {
+                    break;
+                }
+            }
+            bench
+                .workbench
+                .remote
+                .as_mut()
+                .unwrap()
+                .workspace
+                .set_mode(crate::remote_workspace::ExplorerMode::Git);
+            let row = bench
+                .workbench
+                .remote_discards
+                .rows()
+                .iter()
+                .find(|row| row.section == Section::Changes)
+                .expect("the row of a.txt")
+                .clone();
+            assert!(row.offers_undo());
+            let text = frame(&mut bench, vec![]);
+            assert!(text.contains("a.txt"), "{text}");
+            assert!(
+                ctx.read_response(ids.undo_all()).is_some(),
+                "{UNDO_ALL_LABEL}"
+            );
+            assert!(
+                ctx.read_response(ids.undo(&row.row_ref())).is_none(),
+                "only on hover or focus"
+            );
+            let row_rect = ctx
+                .read_response(scope.with((Section::Changes.title(), 0_usize)))
+                .unwrap()
+                .rect;
+            let hover = egui::pos2(row_rect.left() + 60.0, row_rect.center().y);
+            frame(&mut bench, vec![egui::Event::PointerMoved(hover)]);
+            frame(&mut bench, vec![]);
+            let undo = ctx.read_response(ids.undo(&row.row_ref())).unwrap().rect;
+            frame(&mut bench, vec![egui::Event::PointerMoved(undo.center())]);
+            frame(&mut bench, vec![button(undo.center(), true)]);
+            frame(&mut bench, vec![button(undo.center(), false)]);
+            let text = frame(&mut bench, vec![]);
+            assert!(text.contains("Discard changes to a.txt?"), "{text}");
+            assert!(
+                bench.workbench.remote_diff.is_none(),
+                "the row was not activated"
+            );
+            let confirm = ids.confirm(&row.row_ref());
+            let at = ctx.read_response(confirm).unwrap().rect.center();
+            let press = |bench: &mut RemoteBench,
+                         frame: &mut dyn FnMut(&mut RemoteBench, Vec<egui::Event>) -> String| {
+                frame(bench, vec![egui::Event::PointerMoved(at)]);
+                frame(bench, vec![button(at, true)]);
+                frame(bench, vec![button(at, false)]);
+            };
+            // Before the server recorded the file there is nothing to confirm.
+            for _ in 0..20 {
+                frame(&mut bench, vec![]);
+            }
+            press(&mut bench, &mut frame);
+            assert!(!bench.workbench.remote_discards.model().is_busy());
+            run(&mut bench, &mut server);
+            assert!(!server.begun.contains(&DiscardVerb::Restore));
+            // Right after the answer it does not act yet.
+            press(&mut bench, &mut frame);
+            assert!(!bench.workbench.remote_discards.model().is_busy());
+            for _ in 0..20 {
+                frame(&mut bench, vec![]);
+            }
+            press(&mut bench, &mut frame);
+            assert!(bench.workbench.remote_discards.model().is_busy());
+
+            // A key goes out while the write is sent and runs.
+            let mut terminal = bench
+                .workbench
+                .remote
+                .as_ref()
+                .unwrap()
+                .client
+                .as_ref()
+                .unwrap()
+                .terminal_transport();
+            terminal.write(b"k").unwrap();
+            run(&mut bench, &mut server);
+            assert!(server.held && server.typed);
+            assert!(bench.workbench.remote_branches.is_shared_busy());
+            let text = frame(&mut bench, vec![]);
+            assert!(text.contains(crate::git_discard_view::WORKING), "{text}");
+            let read = server.statuses;
+            server.release();
+            run(&mut bench, &mut server);
+            for _ in 0..200 {
+                if server.statuses > read && bench.workbench.remote_discards.rows().len() == 1 {
+                    break;
+                }
+                run(&mut bench, &mut server);
+            }
+            assert!(!bench.workbench.remote_discards.model().is_busy());
+            assert!(!bench.workbench.remote_branches.is_shared_busy());
+            assert_eq!(
+                bench.workbench.remote_discards.rows().len(),
+                1,
+                "the changes were read again"
+            );
+            assert_eq!(
+                server
+                    .begun
+                    .iter()
+                    .filter(|verb| verb.write().is_some())
+                    .count(),
+                1
+            );
+
+            // Undo all opens the dialog over the workspace; Escape cancels it.
+            let all = ctx.read_response(ids.undo_all()).unwrap().rect.center();
+            frame(&mut bench, vec![egui::Event::PointerMoved(all)]);
+            frame(&mut bench, vec![button(all, true)]);
+            frame(&mut bench, vec![button(all, false)]);
+            frame(&mut bench, vec![]);
+            let text = frame(&mut bench, vec![]);
+            assert!(
+                text.contains("Untracked: 1 file deleted permanently on the server"),
+                "{text}"
+            );
+            frame(
+                &mut bench,
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert!(!bench.workbench.remote_discards.model().dialog_open());
+            run(&mut bench, &mut server);
+            assert!(!server.begun.contains(&DiscardVerb::Delete));
         }
     }
 
@@ -13451,6 +14483,7 @@ mod tests {
                     file_ops: false,
                     git_diff: false,
                     git_branches: false,
+                    git_discard: false,
                 },
                 claude: false,
             }
@@ -13458,6 +14491,9 @@ mod tests {
 
         #[test]
         fn the_tab_badge_state_follows_the_transport_phase() {
+            if crate::isolated_home::isolated("workbench::tests::tab_ssh_passwords::the_tab_badge_state_follows_the_transport_phase") {
+                return;
+            }
             use crate::theme::HostStatusGlyph as G;
             let (mut workbench, _script, _) = probing();
             assert_eq!(workbench.remote_host().unwrap().0, "lab");
@@ -13482,6 +14518,11 @@ mod tests {
 
         #[test]
         fn a_vanished_program_names_its_catalog_label() {
+            if crate::isolated_home::isolated(
+                "workbench::tests::tab_ssh_passwords::a_vanished_program_names_its_catalog_label",
+            ) {
+                return;
+            }
             for (program, label) in [(0, "OpenCode"), (1, "Grok Build"), (2, "Claude Code")] {
                 let (mut workbench, _script, _) = probing();
                 let remote = workbench.remote.as_mut().unwrap();
@@ -13500,6 +14541,9 @@ mod tests {
 
         #[test]
         fn a_typed_password_is_cached_only_after_authentication_and_never_resent() {
+            if crate::isolated_home::isolated("workbench::tests::tab_ssh_passwords::a_typed_password_is_cached_only_after_authentication_and_never_resent") {
+                return;
+            }
             let (mut workbench, script, authority) = probing();
             script.prompts.send(prompt(1)).unwrap();
             workbench.poll_remote_prompt();
@@ -13524,6 +14568,9 @@ mod tests {
 
         #[test]
         fn a_rejected_cached_password_is_sent_once_then_forgotten() {
+            if crate::isolated_home::isolated("workbench::tests::tab_ssh_passwords::a_rejected_cached_password_is_sent_once_then_forgotten") {
+                return;
+            }
             let (mut workbench, script, authority) = probing();
             crate::credential_cache::remember(&key(authority), "stale");
             script.prompts.send(prompt(1)).unwrap();
@@ -13539,6 +14586,9 @@ mod tests {
 
         #[test]
         fn failed_or_cancelled_authentication_forgets_the_cached_password_it_sent() {
+            if crate::isolated_home::isolated("workbench::tests::tab_ssh_passwords::failed_or_cancelled_authentication_forgets_the_cached_password_it_sent") {
+                return;
+            }
             let (mut workbench, script, authority) = probing();
             crate::credential_cache::remember(&key(authority), "stale");
             script.prompts.send(prompt(1)).unwrap();
@@ -13568,6 +14618,9 @@ mod tests {
 
         #[test]
         fn an_expired_tab_prompt_is_neither_answered_nor_held() {
+            if crate::isolated_home::isolated("workbench::tests::tab_ssh_passwords::an_expired_tab_prompt_is_neither_answered_nor_held") {
+                return;
+            }
             let (mut workbench, script, authority) = probing();
             let mut late = prompt(1);
             late.expires_at = Instant::now() - Duration::from_secs(1);
@@ -13582,6 +14635,11 @@ mod tests {
 
         #[test]
         fn a_tab_draft_never_moves_to_a_new_card() {
+            if crate::isolated_home::isolated(
+                "workbench::tests::tab_ssh_passwords::a_tab_draft_never_moves_to_a_new_card",
+            ) {
+                return;
+            }
             let (mut workbench, script, _authority) = probing();
             script.prompts.send(prompt(1)).unwrap();
             workbench.poll_remote_prompt();
@@ -13594,6 +14652,9 @@ mod tests {
 
         #[test]
         fn a_stale_rejection_never_evicts_another_tabs_fresh_password() {
+            if crate::isolated_home::isolated("workbench::tests::tab_ssh_passwords::a_stale_rejection_never_evicts_another_tabs_fresh_password") {
+                return;
+            }
             let (mut workbench, script, authority) = probing();
             crate::credential_cache::remember(&key(authority), "stale");
             script.prompts.send(prompt(1)).unwrap();
@@ -13613,6 +14674,9 @@ mod tests {
 
         #[test]
         fn a_tab_on_an_older_snapshot_never_receives_the_edited_targets_password() {
+            if crate::isolated_home::isolated("workbench::tests::tab_ssh_passwords::a_tab_on_an_older_snapshot_never_receives_the_edited_targets_password") {
+                return;
+            }
             let (mut workbench, script, authority) = probing();
             // The record was edited to another host and authenticated there.
             let edited =

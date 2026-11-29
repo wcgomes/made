@@ -19,6 +19,7 @@ use eframe::egui::{
     self, Align, CornerRadius, FontId, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder,
 };
 
+use crate::git_discard_view::{armed_button, fresh_press, Arming, IconButton, Ring};
 use crate::sanitize::sanitize_display;
 use crate::theme;
 use crate::worktree::{
@@ -198,8 +199,17 @@ pub struct BranchSwitcher {
     /// The local branch whose row asks to confirm its deletion.
     confirming: Option<String>,
     confirm_focus_pending: bool,
+    /// Whether the check of that row has been seen for long enough to act.
+    arming: Arming,
+    /// The list was opened by pointer and the keyboard has not entered it.
+    awaiting_key: bool,
+    /// The first key after a pointer open moved egui's own focus, which wins
+    /// the frame; the current row is asked for again on the next frame.
+    refocus: u8,
     creating: Option<Creating>,
     running: Option<Running>,
+    /// Another write of the tab runs (a discard): nothing here starts.
+    shared_busy: bool,
     /// Git's message, shown under the row it belongs to.
     message: Option<(RowKey, String)>,
     /// A refusal that arrived while the list was closed.
@@ -239,8 +249,12 @@ impl BranchSwitcher {
             focus_pending: false,
             confirming: None,
             confirm_focus_pending: false,
+            arming: Arming::default(),
+            awaiting_key: false,
+            refocus: 0,
             creating: None,
             running: None,
+            shared_busy: false,
             message: None,
             notice: None,
             requests: VecDeque::new(),
@@ -262,6 +276,7 @@ impl BranchSwitcher {
         self.list = ListState::Loading;
         self.focus = 0;
         self.focus_pending = true;
+        self.awaiting_key = false;
         self.confirming = None;
         self.creating = None;
         self.message = None;
@@ -280,16 +295,38 @@ impl BranchSwitcher {
 
     /// Open the list, or close it when it shows.
     pub fn toggle(&mut self) {
+        self.toggle_from(false);
+    }
+
+    /// [`Self::toggle`] for an activation of the head line. Opened by pointer,
+    /// no row has keyboard focus until an arrow key or Tab starts at the
+    /// current row; opened by keyboard, the current row is focused.
+    pub fn toggle_from(&mut self, pointer: bool) {
         if self.open {
             self.close();
         } else {
             self.open();
+            if pointer {
+                self.focus_pending = false;
+                self.awaiting_key = true;
+            }
         }
     }
 
     /// Whether a write started from this list has not finished.
     pub const fn is_running(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// Another write of the tab, a discard, runs or has finished: while it
+    /// runs no row, trash, create or remote-tracking action acts.
+    pub fn set_shared_busy(&mut self, busy: bool) {
+        self.shared_busy = busy;
+    }
+
+    /// Whether a write of the tab other than this list's runs.
+    pub const fn is_shared_busy(&self) -> bool {
+        self.shared_busy
     }
 
     /// Whether the running write has outlasted its soft deadline.
@@ -494,6 +531,13 @@ impl BranchSwitcher {
         if self.running.is_some() {
             return;
         }
+        if self.shared_busy {
+            self.message = Some((
+                row_key_of(&write),
+                crate::git_discard_view::BUSY_MESSAGE.to_owned(),
+            ));
+            return;
+        }
         self.message = None;
         self.running = Some(Running {
             write: write.clone(),
@@ -508,7 +552,7 @@ impl BranchSwitcher {
     }
 
     fn activate(&mut self, key: &RowKey) {
-        if self.running.is_some() {
+        if self.running.is_some() || self.shared_busy {
             return;
         }
         match key {
@@ -563,7 +607,7 @@ impl BranchSwitcher {
         match action {
             Action::Activate(key) => self.activate(&key),
             Action::AskDelete(name) => {
-                if self.running.is_none() {
+                if self.running.is_none() && !self.shared_busy {
                     self.message = None;
                     self.confirming = Some(name);
                     self.confirm_focus_pending = true;
@@ -620,9 +664,11 @@ impl BranchSwitcher {
         let field_focused = ctx.memory(|memory| memory.has_focus(ids.create_field()));
         if let Some(index) = self
             .focused_row(ctx, ids)
+            .filter(|_| self.refocus == 0)
             .and_then(|key| keys.iter().position(|candidate| *candidate == key))
         {
             self.focus = index;
+            self.awaiting_key = false;
         }
         // Keys. Escape peels one layer at a time: the confirmation, the name
         // field, then the list itself.
@@ -650,6 +696,11 @@ impl BranchSwitcher {
                     (egui::Key::ArrowUp, count - 1),
                 ] {
                     if input.consume_key(egui::Modifiers::NONE, key) {
+                        // The first key after a pointer open lands on the
+                        // current row.
+                        let step = if self.awaiting_key { 0 } else { step };
+                        self.refocus = if self.awaiting_key { 2 } else { 0 };
+                        self.awaiting_key = false;
                         self.focus = (self.focus + step) % count;
                         self.focus_pending = true;
                         self.confirming = None;
@@ -763,6 +814,9 @@ impl BranchSwitcher {
             .max_height(MAX_LIST_HEIGHT)
             .min_scrolled_height(MAX_LIST_HEIGHT)
             .auto_shrink([false, true])
+            // A focused row scrolls into view at once, so its fill is never
+            // seen clipped on the way.
+            .animated(false)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for row in &rows[..split] {
@@ -788,7 +842,11 @@ impl BranchSwitcher {
             self.row_ui(ui, ids, row, focus_key.as_ref(), actions);
         }
         if focus_key.is_some() {
-            self.focus_pending = false;
+            if self.refocus > 0 {
+                self.refocus -= 1;
+            } else {
+                self.focus_pending = false;
+            }
         }
     }
 
@@ -809,10 +867,6 @@ impl BranchSwitcher {
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
         let id = ids.row(&row.key);
-        let response = ui.interact(rect, id, Sense::click());
-        if focus_key == Some(&row.key) {
-            ui.memory_mut(|memory| memory.request_focus(id));
-        }
         let name = match &row.key {
             RowKey::Local(name) => Some(name.as_str()),
             _ => None,
@@ -821,6 +875,9 @@ impl BranchSwitcher {
             .input(|input| input.pointer.hover_pos())
             .is_some_and(|pos| rect.contains(pos));
         let confirming = name.is_some_and(|name| self.is_confirming(name));
+        // Read before the row registers: Tab takes focus off the row there,
+        // and its buttons must exist for Tab to reach them.
+        let focused = ctx.memory(|memory| memory.has_focus(id));
         let keyboard_in_row = ctx.memory(|memory| {
             memory.has_focus(id)
                 || name.is_some_and(|name| {
@@ -829,17 +886,28 @@ impl BranchSwitcher {
                         || memory.has_focus(ids.cancel(name))
                 })
         });
+        let response = ui.interact(rect, id, Sense::click());
+        if focus_key == Some(&row.key) {
+            ui.memory_mut(|memory| memory.request_focus(id));
+            // Keep the whole focus fill inside the list's visible area.
+            response.scroll_to_me(None);
+        }
         let own = row_key_of_running(busy) == Some(row.key.clone());
-        let disabled = busy.is_some() && !own;
-        let fill = if confirming || response.hovered() || keyboard_in_row {
+        let disabled = (busy.is_some() && !own) || self.shared_busy;
+        // Keyboard focus on the row is its inset fill, never a ring, and wins
+        // over hover. The fill lies inside the list's visible area.
+        let fill = if focused {
+            theme::BG_SELECTED
+        } else if confirming || response.hovered() || keyboard_in_row {
             theme::BG_HOVER
         } else {
             egui::Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-        if ctx.memory(|memory| memory.has_focus(id)) {
-            theme::paint_focus_ring(ui, rect, CornerRadius::same(6), theme::BG_CARD);
-        }
+        ui.painter().rect_filled(
+            rect.shrink2(egui::vec2(4.0, 0.0)),
+            CornerRadius::same(6),
+            fill,
+        );
         let hover_name = match &row.key {
             RowKey::Local(name) => shown(name, 400),
             RowKey::Remote { remote, name } => shown(&RowKey::remote_label(remote, name), 400),
@@ -847,7 +915,7 @@ impl BranchSwitcher {
         };
         let label_color = if disabled {
             theme::TEXT_DISABLED
-        } else if row.current {
+        } else if row.current || focused {
             theme::TEXT_PRIMARY
         } else {
             theme::TEXT_SECONDARY
@@ -910,59 +978,71 @@ impl BranchSwitcher {
             right -= 6.0;
         } else if confirming {
             if let Some(name) = name {
+                // Left to right, so Tab goes from check to x.
+                let width = 2.0 * 24.0 + 2.0;
                 let mut buttons = ui.new_child(
                     UiBuilder::new()
-                        .max_rect(rect.shrink2(egui::vec2(4.0, 0.0)))
-                        .layout(egui::Layout::right_to_left(Align::Center)),
+                        .max_rect(Rect::from_min_max(
+                            egui::pos2(rect.right() - 4.0 - width, rect.top()),
+                            egui::pos2(rect.right() - 4.0, rect.bottom()),
+                        ))
+                        .layout(egui::Layout::left_to_right(Align::Center)),
                 );
                 buttons.spacing_mut().item_spacing.x = 2.0;
-                let cancel = theme::icon_action(
+                let (check, _) =
+                    buttons.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::hover());
+                let confirmed = armed_button(
+                    &mut buttons,
+                    IconButton {
+                        id: ids.confirm(name),
+                        rect: check,
+                        glyph: theme::IconGlyph::Check,
+                        name: "Confirm delete",
+                        tooltip: "Confirm delete",
+                        enabled: !self.shared_busy,
+                        ring: Ring::Inside,
+                    },
+                    &name,
+                    &mut self.arming,
+                );
+                let cancel = theme::icon_action_inside(
                     &mut buttons,
                     ids.cancel(name),
                     theme::IconGlyph::Close,
                     "Cancel",
-                    false,
                     24.0,
-                    theme::BG_CARD,
-                );
-                let confirm = theme::icon_action(
-                    &mut buttons,
-                    ids.confirm(name),
-                    theme::IconGlyph::Check,
-                    "Confirm delete",
-                    false,
-                    24.0,
-                    theme::BG_CARD,
                 );
                 if self.confirm_focus_pending {
                     ui.memory_mut(|memory| memory.request_focus(ids.confirm(name)));
                     self.confirm_focus_pending = false;
                 }
-                if confirm.activated {
+                if confirmed {
                     actions.push(Action::ConfirmDelete(name.to_owned()));
                 }
-                if cancel.activated {
+                if fresh_press(&cancel.response).is_some() {
                     actions.push(Action::CancelDelete);
                 }
                 right = buttons.min_rect().left() - 4.0;
             }
         } else if let Some(name) = name {
-            if (pointer_in_row || keyboard_in_row) && !row.current && busy.is_none() {
+            if (pointer_in_row || keyboard_in_row)
+                && !row.current
+                && busy.is_none()
+                && !self.shared_busy
+            {
                 let mut buttons = ui.new_child(
                     UiBuilder::new()
                         .max_rect(rect.shrink2(egui::vec2(4.0, 0.0)))
                         .layout(egui::Layout::right_to_left(Align::Center)),
                 );
-                let trash = theme::icon_action(
+                let trash = theme::icon_action_inside(
                     &mut buttons,
                     ids.trash(name),
                     theme::IconGlyph::Trash,
                     &format!("Delete branch {}", shown(name, NAME_CHARS)),
-                    false,
                     24.0,
-                    theme::BG_CARD,
                 );
-                if trash.activated {
+                if fresh_press(&trash.response).is_some() {
                     actions.push(Action::AskDelete(name.to_owned()));
                 }
                 right = buttons.min_rect().left() - 4.0;

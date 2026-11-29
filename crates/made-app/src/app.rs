@@ -28,7 +28,7 @@ use crate::theme;
 use crate::tui::TerminalTarget;
 use crate::ui;
 use crate::updates::{UpdateAction, UpdatePanel, UpdateScheduler};
-use crate::workbench::{platform_family_label, Workbench};
+use crate::workbench::{platform_family_label, RunningWrites, Workbench};
 use crate::workspace::{
     LaunchPlan, WorkspaceError, WorkspaceLaunch, WorkspaceSelection, WorkspaceSource,
 };
@@ -376,6 +376,8 @@ pub struct AppModel {
     draft_for: Option<PromptIdentity>,
     prompt_draft: String,
     remote_closes: Vec<Receiver<crate::remote_session::CloseReport>>,
+    /// Git writes that closed tabs left running, which quitting stops.
+    closed_writes: Vec<RunningWrites>,
     remote_close_notice: Option<String>,
     /// The Open workspace screen while it is shown.
     screen: Option<Screen>,
@@ -533,6 +535,7 @@ impl AppModel {
             draft_for: None,
             prompt_draft: String::new(),
             remote_closes: Vec::new(),
+            closed_writes: Vec::new(),
             remote_close_notice: None,
             screen: None,
             screen_staged: Vec::new(),
@@ -1707,6 +1710,8 @@ impl AppModel {
         for state in self.app_states.iter_mut() {
             state.on_workspace_closed(id);
         }
+        self.closed_writes.retain(RunningWrites::is_running);
+        self.closed_writes.extend(workbench.take_running_writes());
         workbench.shutdown();
         if self.active == Some(id) {
             self.reset_ui_focus = true;
@@ -2411,7 +2416,11 @@ impl AppModel {
             }
             // Quitting is the only place a running branch write is stopped.
             workbench.abandon_branch_writes();
+            workbench.abandon_discard_writes();
             workbench.shutdown();
+        }
+        for writes in &mut self.closed_writes {
+            writes.abandon_on_quit();
         }
         for state in self.app_states.iter_mut() {
             state.shutdown();
@@ -4832,6 +4841,11 @@ mod tests {
 
     #[test]
     fn native_backdrop_status_is_stored_and_exposed() {
+        if crate::isolated_home::isolated(
+            "app::tests::native_backdrop_status_is_stored_and_exposed",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let mut model = AppModel::new(
             LaunchArgs {
@@ -4870,6 +4884,11 @@ mod tests {
 
     #[test]
     fn confirmed_remote_close_shows_no_notice_and_unconfirmed_does() {
+        if crate::isolated_home::isolated(
+            "app::tests::confirmed_remote_close_shows_no_notice_and_unconfirmed_does",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let picker = crate::WorkspacePicker::new(temp.path()).unwrap();
         let mut model = AppModel::from_launch(
@@ -4949,6 +4968,7 @@ mod tests {
             file_ops: false,
             git_diff: false,
             git_branches: false,
+            git_discard: false,
         }
     }
 
@@ -5361,6 +5381,11 @@ mod tests {
 
     #[test]
     fn a_staging_failure_is_an_error_line_with_text_and_never_a_blank_panel() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_staging_failure_is_an_error_line_with_text_and_never_a_blank_panel",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         fail_stage(&mut fixture);
         assert_eq!(fixture.model.screen_connection_failure(), Some(MISSING));
@@ -5415,6 +5440,11 @@ mod tests {
 
     #[test]
     fn the_empty_folder_text_shows_only_for_a_known_listing() {
+        if crate::isolated_home::isolated(
+            "app::tests::the_empty_folder_text_shows_only_for_a_known_listing",
+        ) {
+            return;
+        }
         const EMPTY: &str = "No child folders here.";
         let painted = |fixture: &mut Fixture| {
             frame(fixture, Vec::new());
@@ -5449,6 +5479,9 @@ mod tests {
 
     #[test]
     fn a_connection_failure_dismisses_with_escape_and_clears_on_host_change_or_success() {
+        if crate::isolated_home::isolated("app::tests::a_connection_failure_dismisses_with_escape_and_clears_on_host_change_or_success") {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         fail_stage(&mut fixture);
         let dismiss = crate::ui::picker_control_id("dismiss-failure");
@@ -5481,6 +5514,11 @@ mod tests {
 
     #[test]
     fn a_probe_failure_of_the_selected_host_is_written_once() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_probe_failure_of_the_selected_host_is_written_once",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         finish_test(&mut fixture, Err(failure(SshFailureClass::AuthFailed)));
@@ -5500,6 +5538,11 @@ mod tests {
 
     #[test]
     fn a_remote_launch_of_an_undetected_program_names_its_catalog_label() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_remote_launch_of_an_undetected_program_names_its_catalog_label",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, true);
         for (tui, label) in [
             (crate::integrations::OPENCODE, "OpenCode"),
@@ -5519,6 +5562,11 @@ mod tests {
 
     #[test]
     fn a_successful_test_shows_no_report_only_the_connected_host_and_its_marks() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_successful_test_shows_no_report_only_the_connected_host_and_its_marks",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_test_host(fixture.id);
         // While it runs: only the Connecting state, no text.
@@ -5561,6 +5609,11 @@ mod tests {
 
     #[test]
     fn success_and_neutral_ssh_notices_add_no_text_on_the_screen() {
+        if crate::isolated_home::isolated(
+            "app::tests::success_and_neutral_ssh_notices_add_no_text_on_the_screen",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_test_host(fixture.id);
         fixture.model.cancel_ssh_probe();
@@ -5579,6 +5632,11 @@ mod tests {
 
     #[test]
     fn every_notice_kind_is_dismissible_and_returns_when_it_changes() {
+        if crate::isolated_home::isolated(
+            "app::tests::every_notice_kind_is_dismissible_and_returns_when_it_changes",
+        ) {
+            return;
+        }
         use crate::app::ScreenNotice;
         let mut fixture = Fixture::consent(None);
         // Consent refusal: a screen notice, dismissed with Escape on its control.
@@ -5645,6 +5703,9 @@ mod tests {
 
     #[test]
     fn an_address_error_is_dismissible() {
+        if crate::isolated_home::isolated("app::tests::an_address_error_is_dismissible") {
+            return;
+        }
         use crate::app::ScreenNotice;
         let mut fixture = Fixture::new(None, false);
         let missing = fixture._temp.path().join("missing-folder");
@@ -5678,6 +5739,11 @@ mod tests {
 
     #[test]
     fn a_failed_test_report_clears_on_a_later_success_or_a_host_change() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_failed_test_report_clears_on_a_later_success_or_a_host_change",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         let detail = SshFailureClass::AuthFailed.detail().to_owned();
         fixture.model.screen_test_host(fixture.id);
@@ -5705,6 +5771,11 @@ mod tests {
 
     #[test]
     fn a_failed_test_report_is_dismissed_by_pointer_and_keyboard_without_closing() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_failed_test_report_is_dismissed_by_pointer_and_keyboard_without_closing",
+        ) {
+            return;
+        }
         let dismiss = crate::ui::picker_control_id("dismiss-report");
         let fail = |fixture: &mut Fixture| {
             fixture.model.screen_test_host(fixture.id);
@@ -5785,6 +5856,11 @@ mod tests {
 
     #[test]
     fn a_repainted_prompt_keeps_another_live_field_focused() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_repainted_prompt_keeps_another_live_field_focused",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         fixture.stage().prompts.send(prompt(1, PASSWORD)).unwrap();
         for _ in 0..2 {
@@ -5821,6 +5897,11 @@ mod tests {
 
     #[test]
     fn remote_git_is_read_on_first_connect_with_an_initial_directory() {
+        if crate::isolated_home::isolated(
+            "app::tests::remote_git_is_read_on_first_connect_with_an_initial_directory",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv/app"), Some("/home/me"));
         assert_eq!(fixture.root(), Some(PathBuf::from("/srv/app")));
         assert!(
@@ -5836,6 +5917,11 @@ mod tests {
 
     #[test]
     fn tree_expands_collapses_and_moves_with_the_keyboard() {
+        if crate::isolated_home::isolated(
+            "app::tests::tree_expands_collapses_and_moves_with_the_keyboard",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.list("/srv", &["/srv/a", "/srv/b"]);
         assert_eq!(
@@ -5878,6 +5964,11 @@ mod tests {
 
     #[test]
     fn refresh_relists_the_root_and_every_expanded_folder() {
+        if crate::isolated_home::isolated(
+            "app::tests::refresh_relists_the_root_and_every_expanded_folder",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.list("/srv", &["/srv/a", "/srv/b"]);
         fixture.model.screen_toggle(0);
@@ -5899,6 +5990,11 @@ mod tests {
 
     #[test]
     fn refresh_keeps_nested_expansion_and_a_deep_selection() {
+        if crate::isolated_home::isolated(
+            "app::tests::refresh_keeps_nested_expansion_and_a_deep_selection",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.list("/srv", &["/srv/a", "/srv/z"]);
         fixture.model.screen_toggle(0);
@@ -5935,6 +6031,11 @@ mod tests {
 
     #[test]
     fn a_root_listing_prunes_the_subtree_of_a_removed_folder() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_root_listing_prunes_the_subtree_of_a_removed_folder",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.list("/srv", &["/srv/a", "/srv/b"]);
         fixture.model.screen_toggle(0);
@@ -5957,6 +6058,11 @@ mod tests {
 
     #[test]
     fn a_late_listing_never_reexpands_a_collapsed_folder() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_late_listing_never_reexpands_a_collapsed_folder",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.list("/srv", &["/srv/a", "/srv/b"]);
         // Expand, then collapse again before the children arrive.
@@ -6000,6 +6106,11 @@ mod tests {
 
     #[test]
     fn a_rejected_stage_password_is_never_cached_or_resubmitted() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_rejected_stage_password_is_never_cached_or_resubmitted",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         fixture.stage().prompts.send(prompt(1, PASSWORD)).unwrap();
         fixture.sync();
@@ -6028,6 +6139,11 @@ mod tests {
 
     #[test]
     fn a_cached_password_the_stage_rejects_is_forgotten_and_not_resent() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_cached_password_the_stage_rejects_is_forgotten_and_not_resent",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         crate::credential_cache::remember(&fixture.key(), "stale");
         fixture.stage().prompts.send(prompt(1, PASSWORD)).unwrap();
@@ -6047,6 +6163,11 @@ mod tests {
 
     #[test]
     fn a_stage_password_joins_the_cache_after_staging_succeeds() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_stage_password_joins_the_cache_after_staging_succeeds",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         fixture.stage().prompts.send(prompt(1, PASSWORD)).unwrap();
         fixture.sync();
@@ -6059,6 +6180,11 @@ mod tests {
 
     #[test]
     fn a_cancelled_stage_forgets_the_cached_password_it_sent() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_cancelled_stage_forgets_the_cached_password_it_sent",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         crate::credential_cache::remember(&fixture.key(), "stale");
         fixture.stage().prompts.send(prompt(1, PASSWORD)).unwrap();
@@ -6079,6 +6205,11 @@ mod tests {
 
     #[test]
     fn a_cached_password_the_browse_rejects_is_forgotten_and_not_resent() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_cached_password_the_browse_rejects_is_forgotten_and_not_resent",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::browsing(None);
         crate::credential_cache::remember(&fixture.key(), "stale");
         fixture.server().prompt(1, PASSWORD);
@@ -6094,6 +6225,11 @@ mod tests {
 
     #[test]
     fn a_browse_password_joins_the_cache_once_the_grant_opens() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_browse_password_joins_the_cache_once_the_grant_opens",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::browsing(None);
         fixture.server().prompt(1, PASSWORD);
         fixture.sync();
@@ -6115,6 +6251,11 @@ mod tests {
 
     #[test]
     fn a_browse_that_fails_authentication_forgets_the_cached_password_it_sent() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_browse_that_fails_authentication_forgets_the_cached_password_it_sent",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::browsing(None);
         crate::credential_cache::remember(&fixture.key(), "stale");
         fixture.server().prompt(1, PASSWORD);
@@ -6132,6 +6273,11 @@ mod tests {
 
     #[test]
     fn the_open_timeout_waits_while_a_browse_prompt_awaits_the_user() {
+        if crate::isolated_home::isolated(
+            "app::tests::the_open_timeout_waits_while_a_browse_prompt_awaits_the_user",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::browsing(None);
         fixture.server().prompt(1, PASSWORD);
         fixture.sync();
@@ -6159,6 +6305,11 @@ mod tests {
 
     #[test]
     fn a_changed_host_key_ending_the_browse_offers_to_forget_the_key() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_changed_host_key_ending_the_browse_offers_to_forget_the_key",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::browsing(None);
         fixture
             .server()
@@ -6178,6 +6329,9 @@ mod tests {
 
     #[test]
     fn a_stale_address_check_never_reroots() {
+        if crate::isolated_home::isolated("app::tests::a_stale_address_check_never_reroots") {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.model.screen_navigate("/opt").unwrap();
         fixture.model.screen_up();
@@ -6195,6 +6349,11 @@ mod tests {
 
     #[test]
     fn an_address_typed_while_the_host_is_not_connected_says_so() {
+        if crate::isolated_home::isolated(
+            "app::tests::an_address_typed_while_the_host_is_not_connected_says_so",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::consent(None);
         assert!(fixture.model.screen_navigate("/srv").is_err());
         let message = fixture.model.screen_address_message().expect("a message");
@@ -6213,6 +6372,11 @@ mod tests {
 
     #[test]
     fn a_launch_check_applies_only_to_the_current_launch_path() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_launch_check_applies_only_to_the_current_launch_path",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.list("/srv", &["/srv/a"]);
         let open = fixture.model.open_workspace().unwrap();
@@ -6244,6 +6408,11 @@ mod tests {
 
     #[test]
     fn a_launch_check_for_a_moved_target_starts_nothing() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_launch_check_for_a_moved_target_starts_nothing",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.list("/srv", &["/srv/a"]);
         fixture.model.screen_launch(LaunchKind::Terminal);
@@ -6266,6 +6435,11 @@ mod tests {
 
     #[test]
     fn editing_the_selected_host_ends_the_grant_and_reconnects() {
+        if crate::isolated_home::isolated(
+            "app::tests::editing_the_selected_host_ends_the_grant_and_reconnects",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         assert!(fixture.model.screen_staged.contains(&fixture.id));
         let server = fixture.server();
@@ -6290,6 +6464,11 @@ mod tests {
 
     #[test]
     fn removing_the_selected_host_ends_the_grant_and_forgets_its_staging() {
+        if crate::isolated_home::isolated(
+            "app::tests::removing_the_selected_host_ends_the_grant_and_forgets_its_staging",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         let server = fixture.server();
         fixture.model.screen_request_remove(fixture.id);
@@ -6304,6 +6483,9 @@ mod tests {
 
     #[test]
     fn consent_refusal_writes_nothing_and_stops() {
+        if crate::isolated_home::isolated("app::tests::consent_refusal_writes_nothing_and_stops") {
+            return;
+        }
         let mut fixture = Fixture::consent(None);
         fixture.model.screen_answer_consent(false);
         assert!(!fixture.model.screen_consent_pending());
@@ -6318,6 +6500,9 @@ mod tests {
 
     #[test]
     fn consent_approval_is_saved_and_stages() {
+        if crate::isolated_home::isolated("app::tests::consent_approval_is_saved_and_stages") {
+            return;
+        }
         let fixture = Fixture::staging(None);
         assert!(fixture
             .model
@@ -6328,6 +6513,11 @@ mod tests {
 
     #[test]
     fn an_undetected_host_probes_then_asks_for_consent() {
+        if crate::isolated_home::isolated(
+            "app::tests::an_undetected_host_probes_then_asks_for_consent",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         assert!(fixture.link_is(|link| matches!(link, RemoteLink::Probing)));
@@ -6346,6 +6536,11 @@ mod tests {
 
     #[test]
     fn an_unknown_host_key_needs_approval_and_cancel_stops_the_attempt() {
+        if crate::isolated_home::isolated(
+            "app::tests::an_unknown_host_key_needs_approval_and_cancel_stops_the_attempt",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         fixture.model.seams.probes[0]
@@ -6371,6 +6566,11 @@ mod tests {
 
     #[test]
     fn a_changed_host_key_prompt_is_refused_with_the_forget_key_feedback() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_changed_host_key_prompt_is_refused_with_the_forget_key_feedback",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         fixture.model.seams.probes[0]
@@ -6393,6 +6593,11 @@ mod tests {
 
     #[test]
     fn an_install_prompt_is_answered_by_its_install_never_the_pending_probe() {
+        if crate::isolated_home::isolated(
+            "app::tests::an_install_prompt_is_answered_by_its_install_never_the_pending_probe",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         // A connection test for X is pending.
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
@@ -6449,6 +6654,11 @@ mod tests {
 
     #[test]
     fn a_stale_card_of_a_replaced_probe_is_never_answered_or_cached() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_stale_card_of_a_replaced_probe_is_never_answered_or_cached",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         fixture
@@ -6493,6 +6703,11 @@ mod tests {
 
     #[test]
     fn an_install_card_left_by_an_ended_install_never_reaches_the_probe() {
+        if crate::isolated_home::isolated(
+            "app::tests::an_install_card_left_by_an_ended_install_never_reaches_the_probe",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         // A connection test for X is pending.
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
@@ -6525,6 +6740,11 @@ mod tests {
 
     #[test]
     fn declining_an_install_card_leaves_the_connection_test_running() {
+        if crate::isolated_home::isolated(
+            "app::tests::declining_an_install_card_leaves_the_connection_test_running",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         let other = AuthorityId([0x5a; 16]);
@@ -6539,6 +6759,11 @@ mod tests {
 
     #[test]
     fn a_probe_card_answers_only_the_test_that_emitted_it() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_probe_card_answers_only_the_test_that_emitted_it",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         let stale = crate::ssh_servers::ProbeTicket {
@@ -6571,6 +6796,11 @@ mod tests {
 
     #[test]
     fn an_expired_card_is_neither_answered_nor_held() {
+        if crate::isolated_home::isolated(
+            "app::tests::an_expired_card_is_neither_answered_nor_held",
+        ) {
+            return;
+        }
         // Connection test card.
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
@@ -6609,6 +6839,9 @@ mod tests {
 
     #[test]
     fn a_draft_never_moves_to_another_prompt() {
+        if crate::isolated_home::isolated("app::tests::a_draft_never_moves_to_another_prompt") {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         fixture.stage().prompts.send(prompt(1, PASSWORD)).unwrap();
         fixture.sync();
@@ -6638,6 +6871,11 @@ mod tests {
 
     #[test]
     fn an_install_prompt_password_is_not_cached_before_authentication() {
+        if crate::isolated_home::isolated(
+            "app::tests::an_install_prompt_password_is_not_cached_before_authentication",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, true);
         fixture.model.ssh_selected = Some(fixture.id);
         fixture.model.ssh_card = Some(PromptCard::Install(fixture.id, prompt(1, PASSWORD)));
@@ -6651,6 +6889,11 @@ mod tests {
 
     #[test]
     fn a_rejected_probe_password_is_never_resubmitted() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_rejected_probe_password_is_never_resubmitted",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         fixture.probe().prompts.send(prompt(1, PASSWORD)).unwrap();
@@ -6680,6 +6923,11 @@ mod tests {
 
     #[test]
     fn a_cached_password_the_probe_rejects_is_forgotten_and_not_resent() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_cached_password_the_probe_rejects_is_forgotten_and_not_resent",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         crate::credential_cache::remember(&fixture.key(), "stale");
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));

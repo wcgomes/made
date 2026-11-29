@@ -4,10 +4,13 @@
 pub mod claude;
 pub mod client;
 pub mod clipboard;
+pub mod discard_protocol;
+pub mod discard_server;
 pub mod filesystem;
 pub mod git;
 pub mod git_branch;
 pub mod git_diff;
+pub mod git_discard;
 pub mod git_recoverable;
 pub mod grok;
 pub mod integration;

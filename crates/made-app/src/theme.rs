@@ -1090,6 +1090,10 @@ pub enum IconGlyph {
     Trash,
     /// Tick: confirm, or mark the current choice.
     Check,
+    /// Curved arrow: undo the changes of one row of the git view.
+    Undo,
+    /// Curved arrow over lines: undo every change of the git view.
+    UndoAll,
 }
 
 /// Linked-worktree mark beside the worktree name. Not the source-control toggle.
@@ -1141,6 +1145,31 @@ pub fn icon_action(
             height,
             gap,
             rings: None,
+            inside_ring: false,
+        },
+    )
+}
+
+/// [`icon_action`] for a button inside a clipped list: its focus ring is
+/// painted fully inside the button, so no edge of it is clipped.
+pub fn icon_action_inside(
+    ui: &mut Ui,
+    id: egui::Id,
+    glyph: IconGlyph,
+    label: &str,
+    height: f32,
+) -> ActionResponse {
+    icon_action_with(
+        ui,
+        id,
+        IconActionOptions {
+            glyph,
+            label,
+            selected: false,
+            height,
+            gap: Color32::TRANSPARENT,
+            rings: None,
+            inside_ring: true,
         },
     )
 }
@@ -1166,6 +1195,7 @@ pub fn source_control_action(
             height,
             gap,
             rings: Some(rings),
+            inside_ring: false,
         },
     )
 }
@@ -1177,6 +1207,7 @@ struct IconActionOptions<'a> {
     height: f32,
     gap: Color32,
     rings: Option<SourceControlRings>,
+    inside_ring: bool,
 }
 
 fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -> ActionResponse {
@@ -1187,6 +1218,7 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         height,
         gap,
         rings,
+        inside_ring,
     } = options;
     let extent = icon_action_extent(height);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(extent, extent), egui::Sense::hover());
@@ -1210,7 +1242,11 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if response.has_focus() {
-        paint_focus_ring(ui, rect, CornerRadius::same(6), gap);
+        if inside_ring {
+            paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(6));
+        } else {
+            paint_focus_ring(ui, rect, CornerRadius::same(6), gap);
+        }
     }
     let keyboard = response.has_focus()
         && ui.input(|input| {
@@ -1407,6 +1443,37 @@ fn paint_icon_with(
         }
         IconGlyph::Check => {
             line(vec![point(-4.5, 0.5), point(-1.5, 3.5), point(4.5, -3.5)]);
+        }
+        IconGlyph::Undo | IconGlyph::UndoAll => {
+            // An arc from the lower right over the top to the left, ending in
+            // a head that points down. Over lines for every change at once.
+            let all = matches!(glyph, IconGlyph::UndoAll);
+            let (arc_center, radius) = if all {
+                (point(0.0, -1.5), 3.8)
+            } else {
+                (point(0.0, 0.5), 4.8)
+            };
+            let points: Vec<egui::Pos2> = (0..=20)
+                .map(|step| {
+                    let angle = (25.0_f32 - step as f32 * (185.0 / 20.0)).to_radians();
+                    arc_center + egui::vec2(angle.cos(), angle.sin()) * radius
+                })
+                .collect();
+            let end = points[points.len() - 1];
+            line(points);
+            let angle = (25.0_f32 - 185.0).to_radians();
+            let tangent = egui::vec2(angle.sin(), -angle.cos());
+            let across = egui::vec2(-tangent.y, tangent.x);
+            let tip = end + tangent * 2.6;
+            painter.add(egui::Shape::convex_polygon(
+                vec![tip, end + across * 2.3, end - across * 2.3],
+                color,
+                Stroke::NONE,
+            ));
+            if all {
+                line(vec![point(-5.0, 3.5), point(5.0, 3.5)]);
+                line(vec![point(-5.0, 6.0), point(2.0, 6.0)]);
+            }
         }
         IconGlyph::Trash => {
             // Lid with a handle, and a tapered body with two ribs.

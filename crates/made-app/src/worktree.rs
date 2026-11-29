@@ -4,8 +4,9 @@
 //! Every read goes through the closed [`GitCommand`] enum so the process
 //! surface is a fixed read-only allowlist. The only writes are the three
 //! branch operations of [`BRANCH_WRITE_ARGUMENTS`] (switch, create, safe
-//! delete), each started by an explicit user action. There is no API for an
-//! arbitrary git argument vector. The implementation, allowlist, and status
+//! delete) and the discard operations of [`DISCARD_WRITE_ARGUMENTS`] (restore
+//! working-tree files, unstage), each started by an explicit user action.
+//! There is no API for an arbitrary git argument vector. The implementation, allowlist, and status
 //! parsers are re-exported from `made_remote::git`.
 //!
 //! A non-repository folder or a branch/topology read failure yields unknown
@@ -23,13 +24,15 @@
 //! launch target through [`WorktreeReads`]: bounded, on a worker thread, with
 //! each reply tagged by the generation of the request it answers.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -50,6 +53,12 @@ pub use made_remote::git_branch::{
 pub use made_remote::git_diff::{
     DiffContent, DiffHunk, DiffLine, DiffLineKind, DiffRequest, DiffSide, DiffStatus, GitDiff,
     GitDiffRead, MAX_DIFF_BYTES,
+};
+pub use made_remote::git_discard::{
+    is_discard_write_args, record_states, DiscardKind, DiscardOutcome, DiscardReport,
+    DiscardRequest, DiscardTarget, FileAfter, PathOutcome, PathResult, RecordedState, SkipReason,
+    UntrackedGuard, UntrackedRequest, UntrackedTarget, DISCARD_FILE_FILTERS_MESSAGE,
+    DISCARD_WRITE_ARGUMENTS, EMPTY_TREE_SHA1, EMPTY_TREE_SHA256,
 };
 pub use made_remote::git_recoverable::Recoverability as GitRecoverability;
 
@@ -90,6 +99,14 @@ impl GitRunner {
     pub fn with_program(program: impl Into<OsString>) -> Self {
         Self {
             inner: made_remote::git::GitRunner::with_limits(program, GitLimits::UNBOUNDED),
+        }
+    }
+
+    /// The same runner preparing the path lists of a discard in `directory`.
+    /// See [`made_remote::git::GitRunner::with_list_directory`].
+    pub fn with_list_directory(self, directory: impl Into<PathBuf>) -> Self {
+        Self {
+            inner: self.inner.with_list_directory(directory),
         }
     }
 
@@ -216,6 +233,87 @@ impl GitRunner {
             };
         }
         self.inner.write_branch_with(directory, write, control)
+    }
+
+    /// Run one discard (restore working-tree files or unstage) in the
+    /// repository whose working tree has its top level at `toplevel`,
+    /// hardened as [`made_remote::git::GitRunner::write_discard`] describes.
+    /// Synchronous: the UI runs it through [`DiscardOps`].
+    pub fn write_discard(&self, toplevel: &Path, request: &DiscardRequest) -> DiscardOutcome {
+        self.write_discard_with(toplevel, request, &WriteControl::default())
+    }
+
+    /// [`Self::write_discard`] under `control`: a soft deadline after which
+    /// the running write is reported as pending (never killed), and an abort
+    /// flag for shutdown.
+    pub fn write_discard_with(
+        &self,
+        toplevel: &Path,
+        request: &DiscardRequest,
+        control: &WriteControl<'_>,
+    ) -> DiscardOutcome {
+        if toplevel.as_os_str().is_empty() {
+            return DiscardOutcome::Unavailable {
+                reason: "the directory path is empty".to_owned(),
+            };
+        }
+        self.inner.write_discard_with(toplevel, request, control)
+    }
+
+    /// Why a restore in the working tree at `toplevel` would be refused as a
+    /// whole now. Synchronous and read-only. See
+    /// [`made_remote::git::GitRunner::restore_refusal`].
+    pub fn restore_refusal(
+        &self,
+        toplevel: &Path,
+        control: &WriteControl<'_>,
+    ) -> Option<DiscardOutcome> {
+        self.inner.restore_refusal(toplevel, control)
+    }
+
+    /// Which of `paths`, relative to `toplevel`, are submodules. Synchronous
+    /// and read-only. See [`made_remote::git::GitRunner::submodules_among`].
+    ///
+    /// # Errors
+    ///
+    /// Nothing is known of any of them.
+    pub fn submodules_among(
+        &self,
+        toplevel: &Path,
+        paths: &[PathBuf],
+    ) -> Result<Vec<PathBuf>, DiscardOutcome> {
+        self.inner.submodules_among(toplevel, paths)
+    }
+
+    /// Prepare the deletion of untracked files. Synchronous and read-only. See
+    /// [`made_remote::git::GitRunner::untracked_guard`].
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the whole request.
+    pub fn untracked_guard(
+        &self,
+        toplevel: &Path,
+        request: &UntrackedRequest,
+        control: &WriteControl<'_>,
+    ) -> Result<UntrackedGuard, DiscardOutcome> {
+        self.inner.untracked_guard(toplevel, request, control)
+    }
+
+    /// Whether target `at` of `guard`'s request may be deleted now, checked
+    /// immediately before each deletion. Synchronous and read-only. See
+    /// [`made_remote::git::GitRunner::check_untracked`].
+    ///
+    /// # Errors
+    ///
+    /// Why the file must be left alone.
+    pub fn check_untracked(
+        &self,
+        guard: &mut UntrackedGuard,
+        at: usize,
+        control: &WriteControl<'_>,
+    ) -> Result<(), SkipReason> {
+        self.inner.check_untracked(guard, at, control)
     }
 }
 
@@ -949,6 +1047,442 @@ impl BranchOps {
             let _ = self.reply_sender.send(reply);
         }
     }
+}
+
+/// How long a discard write runs before it is reported as still running.
+pub const DISCARD_PENDING_AFTER: Duration = BRANCH_PENDING_AFTER;
+
+/// A discard was refused because another is still running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscardBusy;
+
+/// A question whose files' states are being recorded; see
+/// [`DiscardOps::record`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DiscardQuestion(u64);
+
+/// The result of one [`DiscardOps`] request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscardReply {
+    /// A discard is still running after its soft deadline; its result follows
+    /// when git finishes.
+    Pending {
+        /// Root generation the request was made under.
+        generation: RootGeneration,
+        /// Connection epoch the request was made under.
+        epoch: u64,
+        /// The discard that is running.
+        request: DiscardRequest,
+    },
+    /// A discard finished.
+    Write {
+        /// Root generation the request was made under.
+        generation: RootGeneration,
+        /// Connection epoch the request was made under.
+        epoch: u64,
+        /// The discard this answers.
+        request: DiscardRequest,
+        /// What happened.
+        outcome: DiscardOutcome,
+    },
+    /// The states of the files of an open question were recorded.
+    Recorded {
+        /// Root generation the request was made under.
+        generation: RootGeneration,
+        /// Connection epoch the request was made under.
+        epoch: u64,
+        /// The question this answers.
+        question: DiscardQuestion,
+        /// One state per path asked, in order; unreadable where it could not
+        /// be recorded.
+        states: Vec<RecordedState>,
+    },
+}
+
+impl DiscardReply {
+    const fn gate(&self) -> (RootGeneration, u64) {
+        match self {
+            Self::Pending {
+                generation, epoch, ..
+            }
+            | Self::Write {
+                generation, epoch, ..
+            }
+            | Self::Recorded {
+                generation, epoch, ..
+            } => (*generation, *epoch),
+        }
+    }
+}
+
+/// The write flag, held from the request until the write's worker is done with
+/// it, however that ends. Git is never still running then: a write is waited
+/// for, also while a panic unwinds (see [`made_remote::git`]).
+struct WriteFlag(Arc<AtomicBool>);
+
+impl Drop for WriteFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct DiscardJob {
+    gate: GitGate,
+    root: PathBuf,
+    request: DiscardRequest,
+    flag: WriteFlag,
+}
+
+struct RecordJob {
+    gate: GitGate,
+    root: PathBuf,
+    question: DiscardQuestion,
+    paths: Vec<PathBuf>,
+}
+
+/// Where a test may interfere with a worker of [`DiscardOps`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardPoint {
+    /// Before the write starts.
+    BeforeWrite,
+    /// While git runs past the soft deadline.
+    DuringWrite,
+    /// After the write ended.
+    AfterWrite,
+    /// While states are recorded.
+    Recording,
+}
+
+#[derive(Clone, Default)]
+struct Probe(Option<Arc<dyn Fn(DiscardPoint) + Send + Sync>>);
+
+impl Probe {
+    fn at(&self, point: DiscardPoint) {
+        if let Some(probe) = &self.0 {
+            probe(point);
+        }
+    }
+}
+
+impl std::fmt::Debug for Probe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Probe")
+    }
+}
+
+/// Files recorded between two looks at whether the question is still open.
+const RECORD_GROUP: usize = 64;
+
+/// Off-thread discard writes, started with the first request, one at a time,
+/// and the recording of file states for an open question on a thread of its
+/// own, which takes no write flag. A reply is applied only while its
+/// [`GitGate`] is still current: a write that already started is never rolled
+/// back, but its result for a previous root or connection is dropped, and the
+/// state is read again afterwards.
+///
+/// Dropping the operations never stops a running write: git finishes and its
+/// result is discarded. Only [`Self::abandon_on_quit`] kills it.
+#[derive(Debug)]
+pub struct DiscardOps {
+    runner: GitRunner,
+    soft_deadline: Option<Duration>,
+    worker_fails: bool,
+    probe: Probe,
+    /// Set by [`Self::abandon_on_quit`]: a running write is abandoned and its
+    /// process group killed.
+    abort: Arc<AtomicBool>,
+    writing: Arc<AtomicBool>,
+    jobs: Option<Sender<DiscardJob>>,
+    worker: Option<thread::JoinHandle<()>>,
+    records: Option<Sender<RecordJob>>,
+    next_question: u64,
+    open_questions: Arc<Mutex<BTreeSet<DiscardQuestion>>>,
+    replies: Receiver<DiscardReply>,
+    reply_sender: Sender<DiscardReply>,
+}
+
+impl DiscardOps {
+    /// Operations with `runner`'s executable.
+    pub fn new(runner: GitRunner) -> Self {
+        let (reply_sender, replies) = mpsc::channel();
+        Self {
+            runner,
+            soft_deadline: None,
+            worker_fails: false,
+            probe: Probe::default(),
+            abort: Arc::new(AtomicBool::new(false)),
+            writing: Arc::new(AtomicBool::new(false)),
+            jobs: None,
+            worker: None,
+            records: None,
+            next_question: 0,
+            open_questions: Arc::default(),
+            replies,
+            reply_sender,
+        }
+    }
+
+    /// Report a write as pending after `soft_deadline` instead of
+    /// [`DISCARD_PENDING_AFTER`]; git is never killed for taking longer.
+    pub fn with_soft_deadline(mut self, soft_deadline: Duration) -> Self {
+        self.soft_deadline = Some(soft_deadline);
+        self
+    }
+
+    /// A worker that cannot start, for tests of the failure path.
+    #[doc(hidden)]
+    pub fn without_worker(mut self) -> Self {
+        self.worker_fails = true;
+        self
+    }
+
+    /// Call `probe` at each [`DiscardPoint`], for tests of worker failures.
+    #[doc(hidden)]
+    pub fn with_probe(mut self, probe: impl Fn(DiscardPoint) + Send + Sync + 'static) -> Self {
+        self.probe = Probe(Some(Arc::new(probe)));
+        self
+    }
+
+    /// Run `request` in the repository whose working tree has its top level at
+    /// `root`, under `gate`; the request carries the explorer root inside it.
+    /// Refused with [`DiscardBusy`], starting nothing, while another write
+    /// runs.
+    pub fn write(
+        &mut self,
+        gate: GitGate,
+        root: PathBuf,
+        request: DiscardRequest,
+    ) -> Result<(), DiscardBusy> {
+        if self.writing.swap(true, Ordering::SeqCst) {
+            return Err(DiscardBusy);
+        }
+        self.send(DiscardJob {
+            gate,
+            root,
+            request,
+            flag: WriteFlag(Arc::clone(&self.writing)),
+        });
+        Ok(())
+    }
+
+    /// Record the states of the working files at `paths`, relative to the top
+    /// level `root`, for a question that opens now. Takes no write flag; the
+    /// states follow in [`DiscardReply::Recorded`] unless the question is
+    /// closed first.
+    pub fn record(&mut self, gate: GitGate, root: PathBuf, paths: Vec<PathBuf>) -> DiscardQuestion {
+        let question = DiscardQuestion(self.next_question);
+        self.next_question += 1;
+        open(&self.open_questions).insert(question);
+        if self.records.is_none() && !self.worker_fails {
+            self.records = self.start_recorder();
+        }
+        let job = RecordJob {
+            gate,
+            root,
+            question,
+            paths,
+        };
+        let unsent = match &self.records {
+            Some(records) => records.send(job).err().map(|failed| failed.0),
+            None => Some(job),
+        };
+        if let Some(job) = unsent {
+            let states = unreadable(job.paths.len());
+            let _ = self.reply_sender.send(job.reply(states));
+        }
+        question
+    }
+
+    /// The question was answered or cancelled: what is recorded for it is
+    /// dropped.
+    pub fn close_question(&mut self, question: DiscardQuestion) {
+        open(&self.open_questions).remove(&question);
+    }
+
+    /// The application is quitting: abandon a running write, killing git's
+    /// whole process group, and wait briefly (at most two seconds) until the
+    /// write's thread has done so. Nothing else stops a started write.
+    pub fn abandon_on_quit(&mut self) {
+        self.abort.store(true, Ordering::SeqCst);
+        self.jobs = None;
+        self.records = None;
+        if let Some(worker) = self.worker.take() {
+            let limit = std::time::Instant::now() + Duration::from_secs(2);
+            while !worker.is_finished() && std::time::Instant::now() < limit {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Whether a discard is running, whatever its gate.
+    pub fn is_writing(&self) -> bool {
+        self.writing.load(Ordering::SeqCst)
+    }
+
+    /// Replies whose gate equals `current`, in request order. Replies of a
+    /// previous root or connection, and states recorded for a question that is
+    /// no longer open, are discarded.
+    pub fn poll(&mut self, current: GitGate) -> Vec<DiscardReply> {
+        let mut questions = open(&self.open_questions);
+        self.replies
+            .try_iter()
+            .filter(|reply| match reply {
+                DiscardReply::Recorded { question, .. } => questions.remove(question),
+                _ => true,
+            })
+            .filter(|reply| reply.gate() == (current.generation, current.epoch))
+            .collect()
+    }
+
+    /// The thread that runs [`DiscardJob`]s: it announces a write that is
+    /// still running after the soft deadline and waits for git. A panic is
+    /// answered as an unknown outcome and the next job runs.
+    fn start_worker(&self) -> Option<(Sender<DiscardJob>, thread::JoinHandle<()>)> {
+        let (jobs, queue) = mpsc::channel::<DiscardJob>();
+        let runner = self.runner.clone();
+        let abort = Arc::clone(&self.abort);
+        let soft_deadline = self.soft_deadline.unwrap_or(DISCARD_PENDING_AFTER);
+        let sender = self.reply_sender.clone();
+        let probe = self.probe.clone();
+        let worker = thread::Builder::new()
+            .name("made-git-discard-write".to_owned())
+            .spawn(move || {
+                while let Ok(DiscardJob {
+                    gate,
+                    root,
+                    request,
+                    flag,
+                }) = queue.recv()
+                {
+                    let announce = || {
+                        probe.at(DiscardPoint::DuringWrite);
+                        let _ = sender.send(DiscardReply::Pending {
+                            generation: gate.generation,
+                            epoch: gate.epoch,
+                            request: request.clone(),
+                        });
+                    };
+                    let control = WriteControl {
+                        soft_deadline: Some(soft_deadline),
+                        on_pending: Some(&announce),
+                        abort: Some(&abort),
+                    };
+                    let outcome = catch_unwind(AssertUnwindSafe(|| {
+                        probe.at(DiscardPoint::BeforeWrite);
+                        let outcome = runner.write_discard_with(&root, &request, &control);
+                        probe.at(DiscardPoint::AfterWrite);
+                        outcome
+                    }))
+                    .unwrap_or_else(|_| DiscardOutcome::Unknown {
+                        reason: "Something failed inside Made, so what was discarded is not known."
+                            .to_owned(),
+                    });
+                    drop(flag);
+                    let reply = DiscardReply::Write {
+                        generation: gate.generation,
+                        epoch: gate.epoch,
+                        request,
+                        outcome,
+                    };
+                    if sender.send(reply).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some((jobs, worker))
+    }
+
+    /// The thread that runs [`RecordJob`]s.
+    fn start_recorder(&self) -> Option<Sender<RecordJob>> {
+        let (records, queue) = mpsc::channel::<RecordJob>();
+        let abort = Arc::clone(&self.abort);
+        let questions = Arc::clone(&self.open_questions);
+        let sender = self.reply_sender.clone();
+        let probe = self.probe.clone();
+        thread::Builder::new()
+            .name("made-git-discard-record".to_owned())
+            .spawn(move || {
+                while let Ok(job) = queue.recv() {
+                    let wanted = || {
+                        !abort.load(Ordering::SeqCst) && open(&questions).contains(&job.question)
+                    };
+                    let states = catch_unwind(AssertUnwindSafe(|| {
+                        probe.at(DiscardPoint::Recording);
+                        let mut states = Vec::with_capacity(job.paths.len());
+                        for paths in job.paths.chunks(RECORD_GROUP) {
+                            if !wanted() {
+                                return Vec::new();
+                            }
+                            states.extend(record_states(&job.root, paths));
+                        }
+                        states
+                    }))
+                    .unwrap_or_else(|_| unreadable(job.paths.len()));
+                    if sender.send(job.reply(states)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(records)
+    }
+
+    fn send(&mut self, job: DiscardJob) {
+        if self.jobs.is_none() && !self.worker_fails {
+            if let Some((jobs, worker)) = self.start_worker() {
+                self.jobs = Some(jobs);
+                self.worker = Some(worker);
+            }
+        }
+        // Without a worker nothing would ever answer, and the write would stay
+        // busy forever.
+        let unsent = match &self.jobs {
+            Some(jobs) => jobs.send(job).err().map(|failed| failed.0),
+            None => Some(job),
+        };
+        if let Some(DiscardJob {
+            gate,
+            request,
+            flag,
+            ..
+        }) = unsent
+        {
+            drop(flag);
+            let _ = self.reply_sender.send(DiscardReply::Write {
+                generation: gate.generation,
+                epoch: gate.epoch,
+                request,
+                outcome: DiscardOutcome::Unavailable {
+                    reason: "the discard worker could not start".to_owned(),
+                },
+            });
+        }
+    }
+}
+
+impl RecordJob {
+    const fn reply(&self, states: Vec<RecordedState>) -> DiscardReply {
+        DiscardReply::Recorded {
+            generation: self.gate.generation,
+            epoch: self.gate.epoch,
+            question: self.question,
+            states,
+        }
+    }
+}
+
+/// The states of `count` files of which nothing could be recorded.
+fn unreadable(count: usize) -> Vec<RecordedState> {
+    vec![RecordedState::unreadable(); count]
+}
+
+/// The open questions, whatever happened to a thread that held them.
+fn open(
+    questions: &Mutex<BTreeSet<DiscardQuestion>>,
+) -> std::sync::MutexGuard<'_, BTreeSet<DiscardQuestion>> {
+    questions.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Read metadata with the environment-configured runner.

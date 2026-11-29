@@ -1,5 +1,10 @@
 //! Branch reads and the hardened branch writes with real temporary repositories.
 
+#[path = "../../made-app/tests/isolated_home/mod.rs"]
+mod isolated_home;
+
+use isolated_home::isolated;
+
 use made_remote::git::{
     is_read_only_git_args, GitCommand, GitLimits, GitRunner, READ_ONLY_GIT_ARGUMENTS,
 };
@@ -224,7 +229,7 @@ fn filter_script(base: &Path, name: &str) -> (PathBuf, PathBuf) {
 
 #[test]
 fn the_branch_reads_join_the_closed_read_set_and_stay_read_only() {
-    assert_eq!(GitCommand::ALL.len(), 20);
+    assert_eq!(GitCommand::ALL.len(), 24);
     assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
     for command in [
         GitCommand::BranchList,
@@ -258,9 +263,16 @@ fn the_branch_reads_join_the_closed_read_set_and_stay_read_only() {
                 "for-each-ref",
                 "symbolic-ref",
                 "remote",
-                "ls-files"
+                "ls-files",
+                "restore",
+                "cat-file"
             ]
             .contains(&args[0]),
+            "{args:?}"
+        );
+        // The only `restore` of the read set prints usage and changes nothing.
+        assert!(
+            args[0] != "restore" || *args == ["restore", "-h"],
             "{args:?}"
         );
         // A read never carries an option that writes a ref.
@@ -342,6 +354,9 @@ fn the_write_set_is_exactly_switch_create_and_safe_delete() {
 
 #[test]
 fn the_list_has_local_and_remote_tracking_branches_without_fetching() {
+    if isolated("the_list_has_local_and_remote_tracking_branches_without_fetching") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     let list = list(&GitRunner::new(), &repository);
@@ -366,6 +381,9 @@ fn the_list_has_local_and_remote_tracking_branches_without_fetching() {
 
 #[test]
 fn a_detached_head_marks_no_branch_current_and_an_unborn_one_is_listed() {
+    if isolated("a_detached_head_marks_no_branch_current_and_an_unborn_one_is_listed") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     git_run(&repository, &["switch", "-q", "--detach", "HEAD"]);
@@ -389,6 +407,9 @@ fn a_detached_head_marks_no_branch_current_and_an_unborn_one_is_listed() {
 
 #[test]
 fn the_current_branch_leads_the_list_even_when_it_sorts_last() {
+    if isolated("the_current_branch_leads_the_list_even_when_it_sorts_last") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     git_run(&repository, &["switch", "-q", "fix-b"]);
@@ -398,6 +419,9 @@ fn the_current_branch_leads_the_list_even_when_it_sorts_last() {
 
 #[test]
 fn a_failed_list_read_is_unavailable() {
+    if isolated("a_failed_list_read_is_unavailable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let plain = temp.path().join("plain");
     fs::create_dir_all(&plain).unwrap();
@@ -414,6 +438,9 @@ fn a_failed_list_read_is_unavailable() {
 #[cfg(unix)]
 #[test]
 fn listing_never_fetches_or_runs_a_repository_program() {
+    if isolated("listing_never_fetches_or_runs_a_repository_program") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -468,6 +495,9 @@ fn listing_never_fetches_or_runs_a_repository_program() {
 
 #[test]
 fn switching_updates_the_head_and_the_working_tree() {
+    if isolated("switching_updates_the_head_and_the_working_tree") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     let runner = GitRunner::new();
@@ -492,6 +522,9 @@ fn switching_updates_the_head_and_the_working_tree() {
 
 #[test]
 fn a_dirty_tree_is_never_forced_stashed_or_discarded() {
+    if isolated("a_dirty_tree_is_never_forced_stashed_or_discarded") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     let runner = GitRunner::new();
@@ -532,6 +565,9 @@ fn a_dirty_tree_is_never_forced_stashed_or_discarded() {
 
 #[test]
 fn a_branch_checked_out_in_another_worktree_is_refused_for_switch_and_delete() {
+    if isolated("a_branch_checked_out_in_another_worktree_is_refused_for_switch_and_delete") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     let linked = temp.path().join("linked");
@@ -557,6 +593,9 @@ fn a_branch_checked_out_in_another_worktree_is_refused_for_switch_and_delete() {
 
 #[test]
 fn switching_to_a_name_that_is_not_a_local_branch_creates_nothing() {
+    if isolated("switching_to_a_name_that_is_not_a_local_branch_creates_nothing") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     let before = branches(&repository);
@@ -573,6 +612,9 @@ fn switching_to_a_name_that_is_not_a_local_branch_creates_nothing() {
 
 #[test]
 fn only_a_merged_branch_is_deleted_and_never_forced() {
+    if isolated("only_a_merged_branch_is_deleted_and_never_forced") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     let runner = GitRunner::new();
@@ -595,6 +637,9 @@ fn only_a_merged_branch_is_deleted_and_never_forced() {
 
 #[test]
 fn create_makes_the_branch_at_head_and_keeps_uncommitted_changes() {
+    if isolated("create_makes_the_branch_at_head_and_keeps_uncommitted_changes") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     let runner = GitRunner::new();
@@ -640,6 +685,9 @@ fn create_makes_the_branch_at_head_and_keeps_uncommitted_changes() {
 
 #[test]
 fn invalid_branch_names_are_refused_with_nothing_written() {
+    if isolated("invalid_branch_names_are_refused_with_nothing_written") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     let runner = GitRunner::new();
@@ -682,6 +730,9 @@ fn invalid_branch_names_are_refused_with_nothing_written() {
 #[cfg(unix)]
 #[test]
 fn hostile_names_are_passed_literally_and_each_operation_acts_on_that_branch() {
+    if isolated("hostile_names_are_passed_literally_and_each_operation_acts_on_that_branch") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -738,6 +789,9 @@ fn hostile_names_are_passed_literally_and_each_operation_acts_on_that_branch() {
 
 #[test]
 fn choosing_a_remote_tracking_branch_acts_on_the_local_branch_of_that_name() {
+    if isolated("choosing_a_remote_tracking_branch_acts_on_the_local_branch_of_that_name") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     let runner = GitRunner::new();
@@ -798,6 +852,9 @@ fn choosing_a_remote_tracking_branch_acts_on_the_local_branch_of_that_name() {
 
 #[test]
 fn a_local_branch_that_shares_the_commit_but_not_the_upstream_is_still_refused() {
+    if isolated("a_local_branch_that_shares_the_commit_but_not_the_upstream_is_still_refused") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     // `fix-b` and `upstream/fix-b` point at the same commit, yet fix-b does
@@ -817,6 +874,9 @@ fn a_local_branch_that_shares_the_commit_but_not_the_upstream_is_still_refused()
 
 #[test]
 fn a_refused_remote_tracking_switch_leaves_no_new_branch() {
+    if isolated("a_refused_remote_tracking_switch_leaves_no_new_branch") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     let runner = GitRunner::new();
@@ -860,6 +920,9 @@ fn install_hooks(repository: &Path, base: &Path, marker: &Path) -> PathBuf {
 #[cfg(unix)]
 #[test]
 fn repository_hooks_never_run_for_any_branch_write() {
+    if isolated("repository_hooks_never_run_for_any_branch_write") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -909,6 +972,9 @@ fn repository_hooks_never_run_for_any_branch_write() {
 #[cfg(unix)]
 #[test]
 fn inherited_variables_never_reach_a_branch_write() {
+    if isolated("inherited_variables_never_reach_a_branch_write") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -972,6 +1038,7 @@ fn child_runs_branch_writes_with_hostile_environment() {
     let Some(repository) = std::env::var_os("MADE_BRANCH_CHILD") else {
         return;
     };
+    isolated_home::private_home::require();
     let repository = PathBuf::from(repository);
     let runner = GitRunner::new();
     for write in [
@@ -994,6 +1061,9 @@ fn child_runs_branch_writes_with_hostile_environment() {
 #[cfg(unix)]
 #[test]
 fn writes_take_the_normal_locks_and_reads_do_not() {
+    if isolated("writes_take_the_normal_locks_and_reads_do_not") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     let runner = GitRunner::new();
@@ -1009,6 +1079,9 @@ fn writes_take_the_normal_locks_and_reads_do_not() {
 #[cfg(unix)]
 #[test]
 fn a_write_runs_with_the_write_hardening_and_the_normal_environment() {
+    if isolated("a_write_runs_with_the_write_hardening_and_the_normal_environment") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -1074,6 +1147,9 @@ fn a_write_runs_with_the_write_hardening_and_the_normal_environment() {
 #[cfg(unix)]
 #[test]
 fn a_write_is_bounded_in_time_and_output() {
+    if isolated("a_write_is_bounded_in_time_and_output") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -1123,6 +1199,9 @@ fn a_write_is_bounded_in_time_and_output() {
 #[cfg(unix)]
 #[test]
 fn a_partial_clone_switch_fails_without_a_transport_and_a_submodule_is_left_alone() {
+    if isolated("a_partial_clone_switch_fails_without_a_transport_and_a_submodule_is_left_alone") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -1176,6 +1255,9 @@ fn a_partial_clone_switch_fails_without_a_transport_and_a_submodule_is_left_alon
 #[cfg(unix)]
 #[test]
 fn submodules_are_not_fetched_updated_or_checked_out_by_a_switch() {
+    if isolated("submodules_are_not_fetched_updated_or_checked_out_by_a_switch") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let inner = base.join("inner");
@@ -1251,6 +1333,11 @@ fn local_smudge(repository: &Path, base: &Path) -> PathBuf {
 #[cfg(unix)]
 #[test]
 fn a_repository_filter_refuses_the_switch_and_the_remote_choice_but_not_create_or_delete() {
+    if isolated(
+        "a_repository_filter_refuses_the_switch_and_the_remote_choice_but_not_create_or_delete",
+    ) {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -1303,6 +1390,9 @@ fn a_repository_filter_refuses_the_switch_and_the_remote_choice_but_not_create_o
 #[cfg(unix)]
 #[test]
 fn create_and_delete_run_no_repository_filter_even_on_a_touched_file() {
+    if isolated("create_and_delete_run_no_repository_filter_even_on_a_touched_file") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -1374,6 +1464,9 @@ fn trusted_home(base: &Path) -> (PathBuf, PathBuf) {
 #[cfg(unix)]
 #[test]
 fn a_global_filter_driver_runs_and_the_switch_works() {
+    if isolated("a_global_filter_driver_runs_and_the_switch_works") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -1406,6 +1499,9 @@ fn a_global_filter_driver_runs_and_the_switch_works() {
 #[cfg(unix)]
 #[test]
 fn global_git_lfs_switches_with_real_content() {
+    if isolated("global_git_lfs_switches_with_real_content") {
+        return;
+    }
     let installed = Command::new("git")
         .args(["lfs", "version"])
         .output()
@@ -1475,6 +1571,9 @@ fn global_git_lfs_switches_with_real_content() {
 #[cfg(unix)]
 #[test]
 fn old_git_and_unreadable_scopes_refuse_the_switch_as_specified() {
+    if isolated("old_git_and_unreadable_scopes_refuse_the_switch_as_specified") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let (home_git, _) = trusted_home(&base);
@@ -1544,6 +1643,9 @@ fn old_git_and_unreadable_scopes_refuse_the_switch_as_specified() {
 
 #[test]
 fn a_name_git_cannot_create_beside_an_existing_branch_is_refused_with_nothing_left() {
+    if isolated("a_name_git_cannot_create_beside_an_existing_branch_is_refused_with_nothing_left") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     // `feature/a` exists, so git cannot also create a branch named `feature`.
@@ -1562,6 +1664,9 @@ fn a_name_git_cannot_create_beside_an_existing_branch_is_refused_with_nothing_le
 
 #[test]
 fn remote_names_are_resolved_exactly_by_the_longest_configured_name() {
+    if isolated("remote_names_are_resolved_exactly_by_the_longest_configured_name") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     // Remotes `a` and `a/b` coexist; `refs/remotes/a/b/topic` belongs to the
@@ -1681,6 +1786,9 @@ fn run_hook_writes(runner: &GitRunner, repository: &Path, marker: &Path, label: 
 #[cfg(unix)]
 #[test]
 fn config_defined_hooks_never_run_for_any_branch_write() {
+    if isolated("config_defined_hooks_never_run_for_any_branch_write") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -1732,6 +1840,9 @@ fn config_defined_hooks_never_run_for_any_branch_write() {
 #[cfg(unix)]
 #[test]
 fn an_unreadable_or_unsafe_hook_configuration_refuses_the_write_before_it_runs() {
+    if isolated("an_unreadable_or_unsafe_hook_configuration_refuses_the_write_before_it_runs") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -1824,6 +1935,9 @@ fn slow_home(base: &Path, seconds: u32) -> (PathBuf, PathBuf) {
 #[cfg(unix)]
 #[test]
 fn a_started_write_is_never_killed_for_taking_long_and_is_reported_pending() {
+    if isolated("a_started_write_is_never_killed_for_taking_long_and_is_reported_pending") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -1889,6 +2003,9 @@ fn a_started_write_is_never_killed_for_taking_long_and_is_reported_pending() {
 #[cfg(unix)]
 #[test]
 fn shutdown_abandons_a_running_write_by_killing_its_whole_process_group() {
+    if isolated("shutdown_abandons_a_running_write_by_killing_its_whole_process_group") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -1929,6 +2046,9 @@ fn shutdown_abandons_a_running_write_by_killing_its_whole_process_group() {
 #[cfg(unix)]
 #[test]
 fn a_read_past_its_deadline_kills_the_whole_process_group() {
+    if isolated("a_read_past_its_deadline_kills_the_whole_process_group") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -1961,6 +2081,9 @@ fn a_read_past_its_deadline_kills_the_whole_process_group() {
 #[cfg(unix)]
 #[test]
 fn switch_argv_never_carries_end_of_options_and_dash_names_never_spawn() {
+    if isolated("switch_argv_never_carries_end_of_options_and_dash_names_never_spawn") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -2028,6 +2151,9 @@ fn switch_argv_never_carries_end_of_options_and_dash_names_never_spawn() {
 #[cfg(unix)]
 #[test]
 fn revision_syntax_in_a_name_is_refused_before_git_runs() {
+    if isolated("revision_syntax_in_a_name_is_refused_before_git_runs") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -2063,6 +2189,9 @@ fn revision_syntax_in_a_name_is_refused_before_git_runs() {
 #[cfg(unix)]
 #[test]
 fn a_switch_that_errors_but_does_not_move_head_is_refused() {
+    if isolated("a_switch_that_errors_but_does_not_move_head_is_refused") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -2082,6 +2211,9 @@ fn a_switch_that_errors_but_does_not_move_head_is_refused() {
 #[cfg(unix)]
 #[test]
 fn trace_and_discovery_variables_never_reach_a_read_or_a_write() {
+    if isolated("trace_and_discovery_variables_never_reach_a_read_or_a_write") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -2137,6 +2269,7 @@ fn child_works_with_trace_and_discovery_variables() {
     let Some(repository) = std::env::var_os("MADE_TRACE_CHILD") else {
         return;
     };
+    isolated_home::private_home::require();
     let repository = PathBuf::from(repository);
     let inner = repository.join("sub");
     let runner = GitRunner::new();
@@ -2174,6 +2307,9 @@ fn child_works_with_trace_and_discovery_variables() {
 /// A bare repository inside the working tree is not discovered implicitly.
 #[test]
 fn an_embedded_bare_repository_is_not_used_for_reads_or_writes() {
+    if isolated("an_embedded_bare_repository_is_not_used_for_reads_or_writes") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     let embedded = repository.join("embedded.git");
@@ -2264,6 +2400,9 @@ fn git_runs_config_hooks(repository: &Path, marker: &Path, program: &str) -> boo
 #[cfg(unix)]
 #[test]
 fn dotted_and_quoted_hook_names_and_a_top_level_hook_key_are_handled() {
+    if isolated("dotted_and_quoted_hook_names_and_a_top_level_hook_key_are_handled") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -2287,6 +2426,9 @@ fn dotted_and_quoted_hook_names_and_a_top_level_hook_key_are_handled() {
 #[cfg(unix)]
 #[test]
 fn a_top_level_hook_key_alone_does_not_refuse_a_write() {
+    if isolated("a_top_level_hook_key_alone_does_not_refuse_a_write") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let repository = fixture(temp.path());
     git_run(&repository, &["config", "hook.jobs", "4"]);
@@ -2299,6 +2441,9 @@ fn a_top_level_hook_key_alone_does_not_refuse_a_write() {
 #[cfg(unix)]
 #[test]
 fn hooks_from_an_include_if_and_from_the_global_scope_never_run() {
+    if isolated("hooks_from_an_include_if_and_from_the_global_scope_never_run") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -2378,6 +2523,9 @@ fn hooks_from_an_include_if_and_from_the_global_scope_never_run() {
 #[cfg(unix)]
 #[test]
 fn a_descendant_holding_git_s_pipes_stalls_neither_a_read_nor_a_write() {
+    if isolated("a_descendant_holding_git_s_pipes_stalls_neither_a_read_nor_a_write") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
@@ -2425,6 +2573,9 @@ fn a_descendant_holding_git_s_pipes_stalls_neither_a_read_nor_a_write() {
 #[cfg(unix)]
 #[test]
 fn a_pipe_holder_outside_git_s_group_fails_a_read_and_flags_a_write() {
+    if isolated("a_pipe_holder_outside_git_s_group_fails_a_read_and_flags_a_write") {
+        return;
+    }
     let perl = Command::new("perl")
         .arg("-v")
         .output()
@@ -2479,6 +2630,9 @@ fn a_pipe_holder_outside_git_s_group_fails_a_read_and_flags_a_write() {
 #[cfg(unix)]
 #[test]
 fn quitting_during_the_reads_before_a_write_never_starts_the_write() {
+    if isolated("quitting_during_the_reads_before_a_write_never_starts_the_write") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
