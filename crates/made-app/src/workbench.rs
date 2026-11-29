@@ -13594,14 +13594,31 @@ mod tests {
                 filled += 1;
             }
             assert!(filled > 0);
+            // The client's writer thread sends them on its own schedule: wait
+            // for all of them rather than for a fixed time.
+            let mut beats = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while beats.len() < filled {
+                assert!(
+                    Instant::now() < deadline,
+                    "only {} of {filled} heartbeats were sent",
+                    beats.len()
+                );
+                bench.pump();
+                beats.extend(
+                    bench
+                        .take_written()
+                        .into_iter()
+                        .filter(|frame| matches!(frame.operation, Operation::Heartbeat)),
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+            // And no more than the window admitted.
             bench.pump();
-            thread::sleep(Duration::from_millis(100));
-            bench.pump();
-            let beats: Vec<_> = bench
+            assert!(bench
                 .take_written()
-                .into_iter()
-                .filter(|frame| matches!(frame.operation, Operation::Heartbeat))
-                .collect();
+                .iter()
+                .all(|frame| !matches!(frame.operation, Operation::Heartbeat)));
             assert_eq!(beats.len(), filled);
 
             let src = remote_path("/home/vscode/src");
