@@ -11,7 +11,7 @@ use made_explorer::preview::PREVIEW_SIZE_LIMIT;
 fn supported_extension_returns_styled_spans_per_line() {
     let highlighter = Highlighter::new();
     let source = "fn main() {\n    let x = 42;\n}\n";
-    let result = highlighter.highlight(Path::new("src/main.rs"), source);
+    let result = highlighter.colored(Path::new("src/main.rs"), source);
 
     assert!(!result.plain_text);
     assert!(result.is_highlighted());
@@ -32,7 +32,7 @@ fn supported_extension_returns_styled_spans_per_line() {
 fn unknown_extension_falls_back_to_plain_text() {
     let highlighter = Highlighter::new();
     let source = "plain text\nsecond line\n";
-    let result = highlighter.highlight(Path::new("notes.made-unknown"), source);
+    let result = highlighter.colored(Path::new("notes.made-unknown"), source);
 
     assert!(result.plain_text);
     assert!(!result.is_highlighted());
@@ -48,7 +48,7 @@ fn unknown_extension_falls_back_to_plain_text() {
 fn binary_looking_text_falls_back_to_plain_text() {
     let highlighter = Highlighter::new();
     let source = "fn main() {\0}";
-    let result = highlighter.highlight(Path::new("main.rs"), source);
+    let result = highlighter.colored(Path::new("main.rs"), source);
 
     assert!(result.plain_text);
     assert!(result.syntax.is_none());
@@ -59,7 +59,7 @@ fn binary_looking_text_falls_back_to_plain_text() {
 fn oversized_text_falls_back_to_plain_text() {
     let highlighter = Highlighter::new();
     let source = "a".repeat(PREVIEW_SIZE_LIMIT as usize + 1);
-    let result = highlighter.highlight(Path::new("main.rs"), &source);
+    let result = highlighter.colored(Path::new("main.rs"), &source);
 
     assert!(result.plain_text);
     assert!(result.syntax.is_none());
@@ -72,7 +72,7 @@ fn text_just_under_the_preview_limit_is_not_highlighted() {
     let highlighter = Highlighter::new();
     let source = "a".repeat(PREVIEW_SIZE_LIMIT as usize - 1);
 
-    let result = highlighter.highlight(Path::new("main.rs"), &source);
+    let result = highlighter.colored(Path::new("main.rs"), &source);
 
     assert!(
         result.plain_text,
@@ -94,7 +94,7 @@ fn highlight_threshold_is_lower_than_the_preview_limit() {
 #[test]
 fn extension_matching_is_case_insensitive() {
     let highlighter = Highlighter::new();
-    let result = highlighter.highlight(Path::new("MAIN.RS"), "fn main() {}\n");
+    let result = highlighter.colored(Path::new("MAIN.RS"), "fn main() {}\n");
     assert!(!result.plain_text);
     assert_eq!(result.syntax.as_deref(), Some("Rust"));
 }
@@ -102,19 +102,32 @@ fn extension_matching_is_case_insensitive() {
 #[test]
 fn empty_text_has_no_lines_in_either_path() {
     let highlighter = Highlighter::new();
-    let highlighted = highlighter.highlight(Path::new("empty.rs"), "");
+    let highlighted = highlighter.colored(Path::new("empty.rs"), "");
     assert!(!highlighted.plain_text);
     assert!(highlighted.lines.is_empty());
     assert_eq!(highlighted.text(), "");
 
-    let plain = highlighter.highlight(Path::new("empty.unknown"), "");
+    let plain = highlighter.colored(Path::new("empty.unknown"), "");
     assert!(plain.plain_text);
     assert!(plain.lines.is_empty());
 }
 
+/// Highlighting on a clock that has spent no time. The first parse with a
+/// grammar compiles its patterns, which in a debug build under load can take
+/// longer than the time limit, so a test of colors never reads the real clock.
+trait Colored {
+    fn colored(&self, path: &Path, text: &str) -> HighlightedFile;
+}
+
+impl Colored for Highlighter {
+    fn colored(&self, path: &Path, text: &str) -> HighlightedFile {
+        self.highlight_with_clock(path, text, || Duration::ZERO)
+    }
+}
+
 fn syntax_of(path: &str) -> Option<String> {
     Highlighter::new()
-        .highlight(Path::new(path), "a = 1\n")
+        .colored(Path::new(path), "a = 1\n")
         .syntax
 }
 
@@ -157,7 +170,7 @@ fn assert_distinct(kinds: &[(u8, u8, u8)], label: &str) {
 fn css_and_scss_use_distinct_colors_for_each_token_kind() {
     let highlighter = Highlighter::new();
 
-    let css = highlighter.highlight(
+    let css = highlighter.colored(
         Path::new("site.css"),
         "/* note */\n.card {\n  color: red;\n}\n",
     );
@@ -170,7 +183,7 @@ fn css_and_scss_use_distinct_colors_for_each_token_kind() {
     ];
     assert_distinct(&kinds, "CSS comment, selector, property, value");
 
-    let scss = highlighter.highlight(
+    let scss = highlighter.colored(
         Path::new("site.scss"),
         "// note\n$gap: 4px;\n.card {\n  margin: $gap;\n  &:hover { color: red; }\n}\n",
     );
@@ -196,7 +209,7 @@ fn real_world_stylesheets_are_colored_by_the_highlighter() {
     ] {
         let source = fixture(name);
         assert!((source.len() as u64) < HIGHLIGHT_SIZE_LIMIT);
-        let result = highlighter.highlight(Path::new(name), &source);
+        let result = highlighter.colored(Path::new(name), &source);
         assert!(!result.plain_text, "{name} fell back to plain text");
         assert_eq!(result.syntax.as_deref(), Some(syntax), "{name}");
         assert!(colors(&result).len() >= 3, "{name}: {:?}", colors(&result));
@@ -207,7 +220,7 @@ fn real_world_stylesheets_are_colored_by_the_highlighter() {
 fn sass_is_highlighted_as_sass_not_haml() {
     let highlighter = Highlighter::new();
     let source = "$gap: 4px\n.card\n  margin: $gap\n  &:hover\n    color: red\n";
-    let result = highlighter.highlight(Path::new("theme.sass"), source);
+    let result = highlighter.colored(Path::new("theme.sass"), source);
     assert_eq!(result.syntax.as_deref(), Some("Sass"));
     assert!(!result.plain_text);
     assert!(colors(&result).len() >= 3);
@@ -278,7 +291,7 @@ fn required_languages_are_highlighted_with_their_own_grammar() {
         (".editorconfig", "INI"),
         (".gitconfig", "INI"),
     ] {
-        let result = Highlighter::new().highlight(Path::new(name), "a = 1\n");
+        let result = Highlighter::new().colored(Path::new(name), "a = 1\n");
         assert!(!result.plain_text, "{name} fell back to plain text");
         assert_eq!(result.syntax.as_deref(), Some(syntax), "{name}");
     }
@@ -311,7 +324,7 @@ fn typescript_tsx_and_jsx_produce_several_colors() {
     let ts = "export interface User { id: number }\nconst f = async (u: User): Promise<void> => {\n  // done\n};\n";
     let tsx = "const A = () => <div className=\"x\">{count}</div>;\n";
     for (name, source) in [("a.ts", ts), ("a.tsx", tsx), ("a.jsx", tsx)] {
-        let result = highlighter.highlight(Path::new(name), source);
+        let result = highlighter.colored(Path::new(name), source);
         assert!(!result.plain_text, "{name}");
         assert!(colors(&result).len() >= 3, "{name}: {:?}", colors(&result));
     }
@@ -322,7 +335,7 @@ fn new_grammars_keep_the_source_text_intact() {
     let highlighter = Highlighter::new();
     for name in ["a.less", "a.toml", "a.ts", "a.tsx", "Dockerfile", "a.ini"] {
         let source = "key = value\nother: [1, 2]\n";
-        let result = highlighter.highlight(Path::new(name), source);
+        let result = highlighter.colored(Path::new(name), source);
         assert_eq!(result.text(), source.trim_end_matches('\n'), "{name}");
     }
 }
@@ -336,7 +349,7 @@ fn unknown_names_and_extensions_stay_plain() {
         "x.",
         "Dockerfileish",
     ] {
-        let result = Highlighter::new().highlight(Path::new(name), "some text\n");
+        let result = Highlighter::new().colored(Path::new(name), "some text\n");
         assert!(result.plain_text, "{name} should be plain");
         assert!(result.syntax.is_none(), "{name}");
     }
@@ -349,7 +362,7 @@ fn documents_over_the_highlight_limit_are_plain_even_for_new_grammars() {
     let source = line.repeat(HIGHLIGHT_SIZE_LIMIT as usize / line.len() + 2);
     assert!(source.len() as u64 > HIGHLIGHT_SIZE_LIMIT);
     for name in ["big.css", "big.scss", "big.ts"] {
-        let result = highlighter.highlight(Path::new(name), &source);
+        let result = highlighter.colored(Path::new(name), &source);
         assert!(result.plain_text, "{name}");
         assert!(result.syntax.is_none(), "{name}");
     }
@@ -375,7 +388,7 @@ fn non_stylesheet_languages_keep_pure_nord_colors() {
         }
     }
 
-    let actual = Highlighter::new().highlight(Path::new("main.rs"), source);
+    let actual = Highlighter::new().colored(Path::new("main.rs"), source);
     let actual: Vec<_> = actual
         .lines
         .iter()
@@ -439,7 +452,7 @@ fn a_line_over_the_limit_is_shown_whole_and_plain() {
     let long = format!("let s = \"{}\";", "x".repeat(HIGHLIGHT_LINE_LIMIT));
     let source = format!("fn a() {{}}\n{long}\nfn b() {{}}\n");
 
-    let result = highlighter.highlight(Path::new("main.rs"), &source);
+    let result = highlighter.colored(Path::new("main.rs"), &source);
 
     assert!(!result.plain_text);
     assert_eq!(result.lines.len(), 3);
@@ -469,7 +482,7 @@ fn a_line_of_exactly_the_limit_is_still_highlighted() {
     let line = rust_line(HIGHLIGHT_LINE_LIMIT);
     assert_eq!(line.len(), HIGHLIGHT_LINE_LIMIT);
 
-    let result = highlighter.highlight(Path::new("main.rs"), &line);
+    let result = highlighter.colored(Path::new("main.rs"), &line);
 
     assert_eq!(result.parsed_bytes, HIGHLIGHT_LINE_LIMIT);
     assert!(result.lines[0].spans.len() > 1);
@@ -484,7 +497,7 @@ fn a_plain_line_leaves_the_parser_state_as_it_was() {
     let long = format!("{} */", "a".repeat(HIGHLIGHT_LINE_LIMIT));
     let after = "end */ let x = 1;";
     let with = |middle: &str| {
-        highlighter.highlight(
+        highlighter.colored(
             Path::new("main.rs"),
             &format!("/* start\n{middle}\n{after}\n"),
         )
@@ -503,7 +516,7 @@ fn many_long_lines_cost_nothing_and_stay_whole() {
     let lines = HIGHLIGHT_SIZE_LIMIT as usize / (line.len() + 1);
     let source = vec![line.as_str(); lines].join("\n");
 
-    let result = highlighter.highlight(Path::new("data.json"), &source);
+    let result = highlighter.colored(Path::new("data.json"), &source);
 
     assert_eq!(result.parsed_bytes, 0);
     assert_eq!(result.lines.len(), lines);
@@ -547,7 +560,7 @@ fn no_line_over_the_limit_is_parsed_by_any_bundled_grammar() {
             line.truncate(HIGHLIGHT_LINE_LIMIT + 1);
             let source = format!("{line}\n{line}\n{line}");
 
-            let result = highlighter.highlight(Path::new(file), &source);
+            let result = highlighter.colored(Path::new(file), &source);
 
             assert_eq!(result.parsed_bytes, 0, "{file} parsed {pattern:?}");
             assert_eq!(result.text(), source, "{file} {pattern:?}");
@@ -626,7 +639,7 @@ fn a_clock_that_never_reaches_the_limit_changes_nothing() {
 
     let slow = highlighter.highlight_with_clock(Path::new("main.rs"), &source, no_time);
 
-    assert_eq!(slow, highlighter.highlight(Path::new("main.rs"), &source));
+    assert_eq!(slow, highlighter.colored(Path::new("main.rs"), &source));
     assert_eq!(slow.parsed_bytes, source.len() - 299);
 }
 
@@ -765,4 +778,19 @@ fn highlighting_reads_a_real_clock() {
         assert!(took >= HIGHLIGHT_TIME_LIMIT, "and not before, {took:?}");
     }
     assert_eq!(result.lines.len(), 250, "nothing is lost");
+}
+
+#[test]
+fn the_time_limit_can_be_replaced_per_highlighter() {
+    let source = rust_lines(20);
+    let late = || Duration::from_secs(3600);
+
+    let unlimited = Highlighter::new().with_time_limit(Duration::MAX);
+    let all = unlimited.highlight_with_clock(Path::new("main.rs"), &source, late);
+    assert_eq!(all.parsed_bytes, source.len() - 19);
+
+    let none = Highlighter::new().with_time_limit(Duration::from_secs(1));
+    let cut = none.highlight_with_clock(Path::new("main.rs"), &source, late);
+    assert_eq!(cut.parsed_bytes, 0);
+    assert_eq!(cut.text(), source);
 }

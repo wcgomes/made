@@ -53,13 +53,13 @@ fn local_document(name: &str) -> PreviewDocument {
     let file = temp.path().join(name);
     fs::copy(fixture(name), &file).unwrap();
     let loader = PreviewLoader::new(temp.path()).unwrap();
-    PreviewDocument::from_preview(loader.load(&file), &Highlighter::new())
+    PreviewDocument::from_preview(loader.load(&file), &no_time_limit())
 }
 
 fn remote_document(name: &str) -> PreviewDocument {
     let bytes = fs::read(fixture(name)).unwrap();
     let path = RemotePath::new(format!("/srv/site/{name}")).unwrap();
-    PreviewDocument::from_remote(&path, PreviewKind::Text, &bytes, &Highlighter::new())
+    PreviewDocument::from_remote(&path, PreviewKind::Text, &bytes, &no_time_limit())
 }
 
 fn assert_colored(document: &PreviewDocument, label: &str) {
@@ -125,11 +125,18 @@ fn framework_sized_stylesheet_below_the_limit_is_colored() {
     let file = temp.path().join("bootstrap.css");
     fs::write(&file, &source).unwrap();
     let loader = PreviewLoader::new(temp.path()).unwrap();
-    let document = PreviewDocument::from_preview(loader.load(&file), &Highlighter::new());
+    let document = PreviewDocument::from_preview(loader.load(&file), &no_time_limit());
     assert_colored(&document, "bootstrap.css");
 }
 
 #[test]
 fn highlight_limit_is_unchanged() {
     assert_eq!(HIGHLIGHT_SIZE_LIMIT, 256 * 1024);
+}
+
+/// A highlighter that never gives up on the clock: the first parse with a
+/// grammar compiles its patterns, which in a debug build under load can take
+/// longer than the time limit, and these tests assert colors.
+fn no_time_limit() -> Highlighter {
+    Highlighter::new().with_time_limit(std::time::Duration::MAX)
 }

@@ -233,6 +233,7 @@ pub struct Highlighter {
     index: HashMap<String, (usize, String)>,
     theme: Theme,
     default_style: TextStyle,
+    time_limit: Duration,
 }
 
 impl Highlighter {
@@ -249,7 +250,20 @@ impl Highlighter {
             index,
             theme,
             default_style,
+            time_limit: HIGHLIGHT_TIME_LIMIT,
         }
+    }
+
+    /// Replaces the time after which the rest of a file is plain
+    /// ([`HIGHLIGHT_TIME_LIMIT`] by default).
+    ///
+    /// The first parse with a grammar compiles its patterns, which takes
+    /// seconds in a debug build on a loaded machine, so a test that asserts
+    /// colors must not depend on the wall clock: it passes `Duration::MAX`.
+    #[must_use]
+    pub const fn with_time_limit(mut self, limit: Duration) -> Self {
+        self.time_limit = limit;
+        self
     }
 
     /// Returns the default foreground style used by the fallback.
@@ -275,7 +289,7 @@ impl Highlighter {
     /// [`Highlighter::highlight`] with the clock supplied by the caller.
     ///
     /// `elapsed` returns the time since the work began. It is called once
-    /// before each line until it passes [`HIGHLIGHT_TIME_LIMIT`], and never
+    /// before each line until it passes the time limit, and never
     /// again after that, so a fake clock gives a deterministic cutoff.
     #[must_use]
     pub fn highlight_with_clock(
@@ -299,7 +313,7 @@ impl Highlighter {
         let mut parsed_bytes = 0;
         let mut in_time = true;
         for line in source_lines(text) {
-            in_time = in_time && elapsed() <= HIGHLIGHT_TIME_LIMIT;
+            in_time = in_time && elapsed() <= self.time_limit;
             if !in_time || line.len() > HIGHLIGHT_LINE_LIMIT {
                 lines.push(self.plain_line(line));
                 continue;
