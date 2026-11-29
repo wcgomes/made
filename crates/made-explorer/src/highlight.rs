@@ -16,12 +16,13 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use syntect::easy::HighlightLines;
 use syntect::highlighting::{
-    Color, FontStyle, ScopeSelectors, Style, StyleModifier, Theme, ThemeItem,
+    Color, FontStyle, HighlightIterator, HighlightState, Highlighter as ThemeHighlighter,
+    ScopeSelectors, Style, StyleModifier, Theme, ThemeItem,
 };
-use syntect::parsing::{SyntaxReference, SyntaxSet};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use two_face::theme::EmbeddedThemeName;
 
 use crate::preview::BINARY_SNIFF_LEN;
@@ -33,6 +34,30 @@ use crate::preview::BINARY_SNIFF_LEN;
 /// still previewed as plain text, but the UI thread never pays the highlighter
 /// cost for them.
 pub const HIGHLIGHT_SIZE_LIMIT: u64 = 256 * 1024;
+
+/// Longest line, in bytes, that is syntax-highlighted.
+///
+/// `syntect` re-scans the rest of a line for every token, and several bundled
+/// grammars backtrack, so the cost of one line grows far faster than its
+/// length. Measured on every bundled grammar with hostile lines, the worst
+/// single line costs about 40 ms at 128 bytes, 80 ms at 256, 0.4 s at 512 and
+/// 3.4 s at 1024 (release build), while real minified code stays linear
+/// (about 0.5 us per byte). 1024 keeps a typical minified stylesheet line
+/// colored. A longer line is shown whole and plain; the parser state carries
+/// past it untouched.
+pub const HIGHLIGHT_LINE_LIMIT: usize = 1024;
+
+/// Wall-clock time after which the rest of a file is plain.
+///
+/// The clock is read before every line; once it has passed this limit every
+/// later line is shown whole and plain, so the worst overshoot is one line of
+/// at most [`HIGHLIGHT_LINE_LIMIT`] bytes. This bounds what no byte count can:
+/// an unclosed construct per line makes the parser's context stack, and with
+/// it the cost of each later line, grow without bound. A normal 256 KiB file
+/// takes 0.06 to 1.0 s in a release build (Markdown and CSS are the slowest),
+/// so it is colored whole; a debug build is about ten times slower and may hit
+/// the limit on a large file.
+pub const HIGHLIGHT_TIME_LIMIT: Duration = Duration::from_secs(3);
 
 /// Theme used for every document.
 ///
@@ -171,6 +196,10 @@ pub struct HighlightedFile {
     pub lines: Vec<HighlightedLine>,
     /// `true` when the plain-text fallback was used.
     pub plain_text: bool,
+    /// Bytes of source the grammar parsed. Lines over
+    /// [`HIGHLIGHT_LINE_LIMIT`] and lines after [`HIGHLIGHT_TIME_LIMIT`] are
+    /// plain and cost nothing here.
+    pub parsed_bytes: usize,
 }
 
 impl HighlightedFile {
@@ -234,9 +263,27 @@ impl Highlighter {
     /// The exact file name selects the syntax first, then the longest matching
     /// extension. Unknown names, NUL bytes in the
     /// first 8 KiB, content over [`HIGHLIGHT_SIZE_LIMIT`], and parser errors all
-    /// return owned plain spans instead of failing.
+    /// return owned plain spans instead of failing. Lines over
+    /// [`HIGHLIGHT_LINE_LIMIT`] and every line after [`HIGHLIGHT_TIME_LIMIT`]
+    /// are plain too, with their text intact.
     #[must_use]
     pub fn highlight(&self, path: &Path, text: &str) -> HighlightedFile {
+        let started = Instant::now();
+        self.highlight_with_clock(path, text, || started.elapsed())
+    }
+
+    /// [`Highlighter::highlight`] with the clock supplied by the caller.
+    ///
+    /// `elapsed` returns the time since the work began. It is called once
+    /// before each line until it passes [`HIGHLIGHT_TIME_LIMIT`], and never
+    /// again after that, so a fake clock gives a deterministic cutoff.
+    #[must_use]
+    pub fn highlight_with_clock(
+        &self,
+        path: &Path,
+        text: &str,
+        mut elapsed: impl FnMut() -> Duration,
+    ) -> HighlightedFile {
         if should_use_plain_text(text) {
             return self.plain(text);
         }
@@ -245,23 +292,36 @@ impl Highlighter {
             return self.plain(text);
         };
 
-        let mut highlighter = HighlightLines::new(syntax, &self.theme);
+        let theme = ThemeHighlighter::new(&self.theme);
+        let mut highlight_state = HighlightState::new(&theme, ScopeStack::new());
+        let mut parse_state = ParseState::new(syntax);
         let mut lines = Vec::new();
+        let mut parsed_bytes = 0;
+        let mut in_time = true;
         for line in source_lines(text) {
+            in_time = in_time && elapsed() <= HIGHLIGHT_TIME_LIMIT;
+            if !in_time || line.len() > HIGHLIGHT_LINE_LIMIT {
+                lines.push(self.plain_line(line));
+                continue;
+            }
             let mut source = String::with_capacity(line.len() + 1);
             source.push_str(line);
             source.push('\n');
 
-            match highlighter.highlight_line(&source, &self.syntaxes) {
-                Ok(spans) => lines.push(styled_line(spans)),
-                Err(_) => return self.plain(text),
-            }
+            let Ok(ops) = parse_state.parse_line(&source, &self.syntaxes) else {
+                return self.plain(text);
+            };
+            let spans =
+                HighlightIterator::new(&mut highlight_state, &ops, &source, &theme).collect();
+            lines.push(styled_line(spans));
+            parsed_bytes += line.len();
         }
 
         HighlightedFile {
             syntax: Some(shown.to_owned()),
             lines,
             plain_text: false,
+            parsed_bytes,
         }
     }
 
@@ -295,21 +355,26 @@ impl Highlighter {
     #[must_use]
     pub fn plain(&self, text: &str) -> HighlightedFile {
         let lines = source_lines(text)
-            .map(|line| HighlightedLine {
-                spans: if line.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![StyledSpan {
-                        text: line.to_string(),
-                        style: self.default_style,
-                    }]
-                },
-            })
+            .map(|line| self.plain_line(line))
             .collect();
         HighlightedFile {
             syntax: None,
             lines,
             plain_text: true,
+            parsed_bytes: 0,
+        }
+    }
+
+    fn plain_line(&self, line: &str) -> HighlightedLine {
+        HighlightedLine {
+            spans: if line.is_empty() {
+                Vec::new()
+            } else {
+                vec![StyledSpan {
+                    text: line.to_string(),
+                    style: self.default_style,
+                }]
+            },
         }
     }
 }

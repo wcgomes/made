@@ -19,11 +19,21 @@ use eframe::egui;
 
 use made_app::app::{AppModel, AppOptions};
 use made_app::cli::{self, CliAction};
+use made_app::isolated_render;
 use made_app::preferences::PreferenceStore;
 use made_app::updates::{command_line_update, PlatformCapability, UpdateScheduler};
 use made_platform::update::{self as platform_update, CliApplyOutcome, Updater};
 
+/// Counts in a drawing process only, see `made_app::isolated_render`.
+#[global_allocator]
+static ALLOCATOR: made_platform::render_child::BoundedAlloc =
+    made_platform::render_child::BoundedAlloc;
+
 fn main() -> ExitCode {
+    // Before anything else: a drawing process takes no other step of a start.
+    if isolated_render::is_child(std::env::args_os()) {
+        isolated_render::child::run();
+    }
     made_platform::attach_parent_console();
     // Velopack's install/update hooks first. Auto-apply on startup is off:
     // a downloaded update is applied only after confirmation (REL-07).
@@ -206,6 +216,10 @@ fn run(args: cli::LaunchArgs) -> ExitCode {
         (None, _) => {}
     }
 
+    if let Ok(program) = made_platform::render_child::own_program() {
+        isolated_render::set_program(program);
+    }
+    made_app::rendered_images::ImageService::allow_remote();
     let result = eframe::run_native(
         "Made",
         made_app::app::native_options(),

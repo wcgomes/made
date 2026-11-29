@@ -16,7 +16,9 @@ AppImage marked executable), then fails on any miss:
 - `plugins/grok-made` holds an executable `made-grok-status` and no Python file;
 - `plugins/claude-code-made` resolves from the install root with its manifest,
   hooks.json, README and an executable `made-claude-status`;
-- executables keep their executable bit on Unix.
+- executables keep their executable bit on Unix;
+- the program started as a drawing process, with a cleared environment, says
+  its hello and ends.
 
 The Linux smoke runs under `xvfb-run` with software rendering.
 """
@@ -248,6 +250,21 @@ def smoke(command: list[str], version: str) -> None:
         check(f" {expected}" in f" {marker}", f"the smoke line reports {expected}")
 
 
+def check_drawing_process(exe_dir: Path, version: str) -> None:
+    """The installed program draws SVGs and fonts in a process of its own.
+
+    It is started as Made starts it, with no environment (on the AppImage form
+    the inner program). Without a request it says hello and ends.
+    """
+    exe = exe_dir / ("made-app.exe" if os.name == "nt" else "made-app")
+    env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
+    result = subprocess.run([str(exe), "--render-child"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60, env=env, cwd=exe.anchor)
+    hello = result.stdout
+    check(len(hello) == 40 and hello.startswith(b"MDRW"), "the drawing process says hello and nothing more")
+    check(hello[8:].rstrip(b"\0").decode("ascii", "replace") == version, f"the drawing process is Made {version}")
+    check(result.returncode == 72, "the drawing process ends when it is sent nothing")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--form", required=True, choices=["setup", "pkg", "zip", "appimage"])
@@ -256,6 +273,7 @@ def main() -> int:
     args = parser.parse_args()
     command, exe_dir, install_root = install(args.form, args.assets, args.version)
     check_layout(exe_dir, install_root)
+    check_drawing_process(exe_dir, args.version)
     if args.form == "appimage":
         check_extraction_guard(Path(command[0]), args.version)
     smoke(command, args.version)
