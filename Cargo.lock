@@ -1902,6 +1902,7 @@ dependencies = [
  "made-explorer",
  "made-platform",
  "made-terminal",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
  "tempfile",

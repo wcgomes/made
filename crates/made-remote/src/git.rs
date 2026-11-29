@@ -1,4 +1,6 @@
 //! Shared read-only Git observer. No mutation or arbitrary argv entry point.
+#[cfg(not(unix))]
+use std::sync::mpsc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -6,7 +8,6 @@ use std::{
     io::{self, Read},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -689,79 +690,58 @@ impl GitRunner {
             .stderr
             .take()
             .ok_or_else(|| GitRunError::Io(io::Error::other("git stderr missing")))?;
-        let (tx, rx) = mpsc::sync_channel(2);
-        for (is_stdout, stream) in [
-            (true, Box::new(stdout) as Box<dyn Read + Send>),
-            (false, Box::new(stderr) as Box<dyn Read + Send>),
-        ] {
-            let tx = tx.clone();
-            let max_output_bytes = self.limits.max_output_bytes;
-            thread::spawn(move || {
-                let mut stream = stream;
-                let mut bytes = Vec::new();
-                let result = match max_output_bytes {
-                    Some(limit) => {
-                        match stream
-                            .by_ref()
-                            .take(limit.saturating_add(1))
-                            .read_to_end(&mut bytes)
-                        {
-                            Ok(_) if bytes.len() as u64 > limit => Err(GitRunError::OutputLimit),
-                            Ok(_) => Ok(bytes),
-                            Err(error) => Err(GitRunError::Io(error)),
-                        }
-                    }
-                    None => match stream.read_to_end(&mut bytes) {
-                        Ok(_) => Ok(bytes),
-                        Err(error) => Err(GitRunError::Io(error)),
-                    },
-                };
-                let _ = tx.send((is_stdout, result));
-            });
-        }
-        drop(tx);
-        let mut output = None;
-        let mut error_output = None;
-        let mut streams = 0;
-        let mut status = None;
-        let result = loop {
-            match rx.try_recv() {
-                Ok((is_stdout, Ok(bytes))) => {
-                    streams += 1;
-                    if is_stdout {
-                        output = Some(bytes);
-                    } else {
-                        error_output = Some(bytes);
-                    }
+        let captures = Capture::new(stdout).and_then(|stdout| Ok((stdout, Capture::new(stderr)?)));
+        let (mut output, mut error_output) = match captures {
+            Ok(captures) => captures,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(GitRunError::Io(error));
+            }
+        };
+        let max_output_bytes = self.limits.max_output_bytes;
+        let result = 'read: loop {
+            let mut progressed = false;
+            for capture in [&mut output, &mut error_output] {
+                match capture.read_available(max_output_bytes, deadline) {
+                    Ok(read) => progressed |= read,
+                    Err(error) => break 'read Err(error),
                 }
-                Ok((_, Err(error))) => break Err(error),
-                Err(_) => {}
             }
             match child.try_wait() {
-                Ok(Some(value)) => status = Some(value),
+                Ok(Some(status)) => {
+                    // Everything Git wrote before it exited is in the pipes by
+                    // now. Take it without waiting for an end of file: any
+                    // other process holding a write end keeps one from coming.
+                    for capture in [&mut output, &mut error_output] {
+                        if let Err(error) = capture.read_available(max_output_bytes, deadline) {
+                            break 'read Err(error);
+                        }
+                    }
+                    if output.settled() && error_output.settled() {
+                        break if status.success() {
+                            Ok(GitOutput {
+                                stdout: output.bytes,
+                            })
+                        } else {
+                            Err(GitRunError::Failed {
+                                code: status.code(),
+                                stderr: String::from_utf8_lossy(&error_output.bytes)
+                                    .trim()
+                                    .to_owned(),
+                            })
+                        };
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => break Err(GitRunError::Io(error)),
-            }
-            if streams == 2 {
-                if let Some(status) = status {
-                    break if status.success() {
-                        Ok(GitOutput {
-                            stdout: output.unwrap_or_default(),
-                        })
-                    } else {
-                        Err(GitRunError::Failed {
-                            code: status.code(),
-                            stderr: String::from_utf8_lossy(&error_output.unwrap_or_default())
-                                .trim()
-                                .to_owned(),
-                        })
-                    };
-                }
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 break Err(GitRunError::Deadline);
             }
-            thread::sleep(Duration::from_millis(5));
+            if !progressed {
+                Capture::wait_for_output([&output, &error_output]);
+            }
         };
         if result.is_err() {
             let _ = child.kill();
@@ -945,6 +925,167 @@ fn rejects_show_scope(error: &GitRunError) -> bool {
 struct GitOutput {
     stdout: Vec<u8>,
 }
+
+/// One output pipe of a Git child, read by the polling loop of
+/// [`GitRunner::spawn`].
+///
+/// A pipe ends only when every process holding its write end has closed it,
+/// and Git is not necessarily the only one: a process spawned by another
+/// thread at the same moment inherits it where std creates pipes non-atomically
+/// (macOS), and Git can leave a helper behind. So once Git has exited, the
+/// bytes already in the pipe are the whole output and no end of file is awaited.
+/// Unix reads the pipe in non-blocking mode and polls it while idle;
+/// elsewhere a reader thread feeds the same loop and the end of file is still
+/// awaited.
+struct Capture {
+    #[cfg(unix)]
+    stream: fs::File,
+    #[cfg(not(unix))]
+    chunks: mpsc::Receiver<io::Result<Vec<u8>>>,
+    bytes: Vec<u8>,
+    ended: bool,
+}
+
+impl Capture {
+    #[cfg(unix)]
+    fn new(stream: impl Into<std::os::fd::OwnedFd>) -> io::Result<Self> {
+        let stream = stream.into();
+        let flags = rustix::fs::fcntl_getfl(&stream)?;
+        rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
+        Ok(Self {
+            stream: fs::File::from(stream),
+            bytes: Vec::new(),
+            ended: false,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn new(mut stream: impl Read + Send + 'static) -> io::Result<Self> {
+        let (sender, chunks) = mpsc::sync_channel(4);
+        thread::Builder::new().spawn(move || {
+            let mut chunk = [0; CAPTURE_CHUNK];
+            loop {
+                let read = match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => Ok(chunk[..read].to_vec()),
+                    Err(error) => Err(error),
+                };
+                let failed = read.is_err();
+                if sender.send(read).is_err() || failed {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self {
+            chunks,
+            bytes: Vec::new(),
+            ended: false,
+        })
+    }
+
+    /// Take what the pipe holds now, appending it to `bytes`. Returns whether
+    /// anything was read; fails at the output cap, the deadline, or a read
+    /// error.
+    #[cfg(unix)]
+    fn read_available(
+        &mut self,
+        max_output_bytes: Option<u64>,
+        deadline: Option<Instant>,
+    ) -> Result<bool, GitRunError> {
+        let mut progressed = false;
+        let mut chunk = [0; CAPTURE_CHUNK];
+        while !self.ended {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(GitRunError::Deadline);
+            }
+            match self.stream.read(&mut chunk) {
+                Ok(0) => self.ended = true,
+                Ok(read) => {
+                    progressed = true;
+                    self.append(&chunk[..read], max_output_bytes)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(GitRunError::Io(error)),
+            }
+        }
+        Ok(progressed)
+    }
+
+    /// Take what the reader thread has delivered, as on Unix.
+    #[cfg(not(unix))]
+    fn read_available(
+        &mut self,
+        max_output_bytes: Option<u64>,
+        deadline: Option<Instant>,
+    ) -> Result<bool, GitRunError> {
+        let mut progressed = false;
+        while !self.ended {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(GitRunError::Deadline);
+            }
+            match self.chunks.try_recv() {
+                Ok(Ok(chunk)) => {
+                    progressed = true;
+                    self.append(&chunk, max_output_bytes)?;
+                }
+                Ok(Err(error)) => return Err(GitRunError::Io(error)),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => self.ended = true,
+            }
+        }
+        Ok(progressed)
+    }
+
+    /// Wait up to [`POLL_INTERVAL`] for output, so a writer blocked on a full
+    /// pipe resumes at once and Git's exit is still noticed on time. A pipe
+    /// that has ended is not polled: it would report hang-up again and again.
+    #[cfg(unix)]
+    fn wait_for_output(captures: [&Self; 2]) {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        let mut fds: Vec<_> = captures
+            .into_iter()
+            .filter(|capture| !capture.ended)
+            .map(|capture| PollFd::new(&capture.stream, PollFlags::IN))
+            .collect();
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: POLL_INTERVAL.as_nanos() as _,
+        };
+        if fds.is_empty() {
+            thread::sleep(POLL_INTERVAL);
+            return;
+        }
+        match poll(&mut fds, Some(&timeout)) {
+            // An interrupted wait is as good as a timeout: the loop reads again.
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(_) => thread::sleep(POLL_INTERVAL),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn wait_for_output(_: [&Self; 2]) {
+        thread::sleep(POLL_INTERVAL);
+    }
+
+    fn append(&mut self, chunk: &[u8], max_output_bytes: Option<u64>) -> Result<(), GitRunError> {
+        self.bytes.extend_from_slice(chunk);
+        if max_output_bytes.is_some_and(|limit| self.bytes.len() as u64 > limit) {
+            return Err(GitRunError::OutputLimit);
+        }
+        Ok(())
+    }
+
+    /// Whether the output is complete once Git has exited and the pipe was
+    /// read dry: always on Unix, at the end of file elsewhere.
+    fn settled(&self) -> bool {
+        cfg!(unix) || self.ended
+    }
+}
+
+const CAPTURE_CHUNK: usize = 16 * 1024;
+/// How long the polling loop waits for output before looking at Git again.
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Read metadata with the environment-configured runner.
 pub fn read_metadata(directory: impl AsRef<Path>) -> WorktreeMetadata {
