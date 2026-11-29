@@ -186,6 +186,9 @@ pub struct TerminalPane {
     /// Cell where the current local-selection press began, before it is committed.
     selection_anchor: Option<CellPoint>,
     mouse_button_down: Option<MouseButton>,
+    /// Buttons pressed over this grid and not yet released. A release with no
+    /// press here belongs to another widget's drag and is ignored.
+    presses_here: u8,
     ime: ImeComposition,
     ime_preedit: String,
     input_echo: Option<InputEcho>,
@@ -265,6 +268,7 @@ impl TerminalPane {
             selection: None,
             selection_anchor: None,
             mouse_button_down: None,
+            presses_here: 0,
             ime: ImeComposition::new(),
             ime_preedit: String::new(),
             input_echo: None,
@@ -331,6 +335,7 @@ impl TerminalPane {
             selection: None,
             selection_anchor: None,
             mouse_button_down: None,
+            presses_here: 0,
             ime: ImeComposition::new(),
             ime_preedit: String::new(),
             input_echo: None,
@@ -559,6 +564,7 @@ impl TerminalPane {
         self.selecting = false;
         self.selection_anchor = None;
         self.mouse_button_down = None;
+        self.presses_here = 0;
         self.ime.reset();
         self.ime_preedit.clear();
     }
@@ -1339,6 +1345,7 @@ impl TerminalPane {
         self.selecting = false;
         self.selection_anchor = None;
         self.mouse_button_down = None;
+        self.presses_here = 0;
         self.focused = false;
         self.ime.reset();
         self.ime_preedit.clear();
@@ -1711,6 +1718,13 @@ impl TerminalPane {
         if !ctx.input(|input| input.pointer.any_down()) {
             self.mouse_button_down = None;
         }
+        // A drag that another widget owns (a tab, the splitter) is not ours,
+        // however far over the grid it travels or where it is released, and
+        // cancelling it must not hand its release to the grid either.
+        let foreign_drag = [ctx.dragged_id(), ctx.drag_stopped_id()]
+            .into_iter()
+            .flatten()
+            .any(|id| id != response.id);
         let events = ctx.input(|input| input.events.clone());
         let mouse_mode = self.core.input_modes().mouse_mode;
         let core_size = self.core.size();
@@ -1732,6 +1746,10 @@ impl TerminalPane {
 
         for event in events {
             match event {
+                Event::PointerButton { .. } | Event::PointerMoved(_) if foreign_drag => {}
+                // The release of a press made before the window lost the focus
+                // may never arrive; egui keeps the button down meanwhile.
+                Event::WindowFocused(false) => self.presses_here = 0,
                 Event::PointerButton {
                     pos,
                     button,
@@ -1742,6 +1760,10 @@ impl TerminalPane {
                     // releases outside the grid or over the scrollbar.
                     if !pressed {
                         self.mouse_button_down = None;
+                        if self.presses_here == 0 {
+                            continue;
+                        }
+                        self.presses_here -= 1;
                     }
                     let Some(point) = cell_at(pos) else {
                         if !pressed && self.selecting {
@@ -1750,6 +1772,9 @@ impl TerminalPane {
                         continue;
                     };
                     response.request_focus();
+                    if pressed {
+                        self.presses_here = self.presses_here.saturating_add(1);
+                    }
                     let Some(term_button) = map_pointer_button(button) else {
                         continue;
                     };
@@ -1854,6 +1879,11 @@ impl TerminalPane {
                 }
                 _ => {}
             }
+        }
+        // A release that never arrived (focus lost mid-click) leaves no press
+        // behind once the pointer is up.
+        if !ctx.input(|input| input.pointer.any_down()) {
+            self.presses_here = 0;
         }
     }
 
@@ -3316,6 +3346,208 @@ mod tests {
         );
         assert!(copied.notice.as_deref().unwrap_or("").contains("copied"));
         pane.terminate(&mut log);
+    }
+
+    /// A remote transport that records every byte written to it.
+    struct RecordingTransport(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl made_terminal::TerminalTransport for RecordingTransport {
+        fn poll(&mut self) -> Option<made_terminal::PtyEvent> {
+            None
+        }
+        fn write(&mut self, bytes: &[u8]) -> Result<(), PtyError> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(())
+        }
+        fn resize(&mut self, _rows: u16, _cols: u16) -> Result<(), PtyError> {
+            Ok(())
+        }
+        fn status(&self) -> made_terminal::TransportStatus {
+            made_terminal::TransportStatus::Connected
+        }
+        fn detach(&mut self) -> Result<(), PtyError> {
+            Ok(())
+        }
+    }
+
+    /// A mouse-reporting terminal in the left 600px of the frame, with a
+    /// widget of someone else in the strip to its right.
+    struct PointerRig {
+        ctx: egui::Context,
+        pane: TerminalPane,
+        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        metrics: Metrics,
+        log: DiagnosticLog,
+        cancel: bool,
+    }
+
+    impl PointerRig {
+        const FOREIGN: egui::Rect = egui::Rect {
+            min: egui::pos2(650.0, 10.0),
+            max: egui::pos2(790.0, 40.0),
+        };
+
+        fn new(mouse_mode_sequence: &[u8]) -> Self {
+            let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut pane = TerminalPane::open_remote(remote_grok(), 24, 80);
+            pane.attach_remote_transport(Box::new(RecordingTransport(written.clone())));
+            pane.resume_input();
+            pane.core.feed(mouse_mode_sequence);
+            let mut rig = Self {
+                ctx: terminal_context(),
+                pane,
+                written,
+                metrics: Metrics::new(),
+                log: DiagnosticLog::new(),
+                cancel: false,
+            };
+            rig.frame(Vec::new());
+            rig.frame(Vec::new());
+            rig
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 500.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let platform = made_platform::host_platform();
+            let Self {
+                ctx,
+                pane,
+                metrics,
+                log,
+                cancel,
+                ..
+            } = self;
+            let mut output = ctx.run_ui(raw, |ui| {
+                // A focusable widget, like a tab: pressing it takes the focus.
+                let foreign = ui.interact(
+                    Self::FOREIGN,
+                    egui::Id::unique("foreign-drag-source"),
+                    Sense::click_and_drag(),
+                );
+                if foreign.is_pointer_button_down_on() {
+                    foreign.request_focus();
+                }
+                let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 500.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                    pane.ui(ui, &platform, metrics, log)
+                });
+                if std::mem::take(cancel) {
+                    ui.ctx().stop_dragging();
+                }
+            });
+            output.textures_delta.clear();
+        }
+
+        fn button(&mut self, pos: egui::Pos2, pressed: bool) {
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+
+        fn written(&self) -> Vec<u8> {
+            self.written.lock().unwrap().clone()
+        }
+
+        fn terminal_focused(&self) -> bool {
+            self.pane
+                .focus_id()
+                .is_some_and(|id| self.ctx.memory(|memory| memory.has_focus(id)))
+        }
+    }
+
+    /// A drag that started on another widget and ends over the terminal is not
+    /// the terminal's: no focus, and no stray release report in mouse mode.
+    #[test]
+    fn a_drag_of_another_widget_released_over_the_terminal_is_ignored() {
+        for sequence in [&b"\x1b[?1000h"[..], &b"\x1b[?1003h"[..]] {
+            for cancelled in [false, true] {
+                let mut rig = PointerRig::new(sequence);
+                let from = PointerRig::FOREIGN.center();
+                let over = egui::pos2(200.0, 100.0);
+                rig.frame(vec![egui::Event::PointerMoved(from)]);
+                rig.button(from, true);
+                rig.frame(vec![egui::Event::PointerMoved(over)]);
+                if cancelled {
+                    rig.cancel = true;
+                    rig.frame(Vec::new());
+                }
+                rig.button(over, false);
+                rig.frame(Vec::new());
+                assert_eq!(
+                    rig.written(),
+                    Vec::<u8>::new(),
+                    "{sequence:?} cancelled={cancelled}: no PTY bytes"
+                );
+                assert!(
+                    !rig.terminal_focused(),
+                    "{sequence:?} cancelled={cancelled}: focus did not move"
+                );
+                assert!(rig
+                    .ctx
+                    .memory(|memory| memory.has_focus(egui::Id::unique("foreign-drag-source"))));
+            }
+        }
+    }
+
+    /// A press whose release never arrives (the window lost focus mid-click)
+    /// must not let a later foreign drag's release through.
+    #[test]
+    fn a_lost_release_does_not_let_a_foreign_release_through() {
+        let mut rig = PointerRig::new(b"\x1b[?1000h");
+        let inside = egui::pos2(TERMINAL_PADDING + 20.0, TERMINAL_PADDING + 10.0);
+        rig.button(inside, true);
+        let after_press = rig.written();
+        // The window loses focus; the release is never delivered.
+        rig.frame(vec![
+            egui::Event::WindowFocused(false),
+            egui::Event::PointerGone,
+        ]);
+        rig.frame(vec![egui::Event::WindowFocused(true)]);
+        let from = PointerRig::FOREIGN.center();
+        let over = egui::pos2(200.0, 100.0);
+        rig.frame(vec![egui::Event::PointerMoved(from)]);
+        rig.button(from, true);
+        rig.frame(vec![egui::Event::PointerMoved(over)]);
+        rig.cancel = true;
+        rig.frame(Vec::new());
+        rig.button(over, false);
+        rig.frame(Vec::new());
+        assert_eq!(rig.written(), after_press, "no stray release report");
+    }
+
+    /// The terminal's own presses, drags and releases still work, including a
+    /// release outside the pane.
+    #[test]
+    fn the_terminals_own_pointer_events_still_report_and_select() {
+        let mut rig = PointerRig::new(b"\x1b[?1000h");
+        let inside = egui::pos2(TERMINAL_PADDING + 20.0, TERMINAL_PADDING + 10.0);
+        rig.button(inside, true);
+        assert!(rig.terminal_focused());
+        let after_press = rig.written().len();
+        assert!(after_press > 0, "the press is reported");
+        rig.button(inside, false);
+        assert!(rig.written().len() > after_press, "the release is reported");
+
+        // Local selection (mouse mode off): a drag released outside the pane.
+        let mut rig = PointerRig::new(b"hello world");
+        rig.button(inside, true);
+        rig.frame(vec![egui::Event::PointerMoved(
+            inside + egui::vec2(60.0, 0.0),
+        )]);
+        assert!(rig.pane.selection.is_some() || rig.pane.core.has_selection());
+        rig.button(egui::pos2(700.0, 300.0), false);
+        assert!(!rig.pane.selecting, "the drag ended outside the pane");
+        assert_eq!(rig.written(), Vec::<u8>::new());
     }
 
     #[derive(Clone)]

@@ -100,6 +100,12 @@
 //! glass. The module never uses the undocumented `SetWindowCompositionAttribute`
 //! acrylic path.
 //!
+//! # Window chrome
+//!
+//! `window_chrome` (desktop feature) holds the window request that needs AppKit
+//! itself: zooming the window from a title-bar double-click on macOS. Every
+//! other window request goes through egui viewport commands in the app crate.
+//!
 //! # Compatible TUIs
 //!
 //! [`detect_programs`] performs a metadata-only `PATH` lookup for the program
@@ -160,6 +166,8 @@ pub mod macos;
 pub mod native_backdrop;
 #[cfg(feature = "desktop")]
 pub mod update;
+#[cfg(feature = "desktop")]
+pub mod window_chrome;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
