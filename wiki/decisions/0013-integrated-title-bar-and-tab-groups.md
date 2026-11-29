@@ -1,6 +1,6 @@
 # 0013: Integrated Title Bar and Tab Groups
 
-**Status:** Accepted; implemented, not yet archived.
+**Status:** Accepted; implemented and archived (manual platform checks pending).
 
 ## Context
 
@@ -20,4 +20,4 @@ The OS title bar sat above the floating header and tabs could not be reordered o
 
 ## Evidence
 
-Contract: [`specs/changes/tab-groups-integrated-titlebar/`](../../specs/changes/tab-groups-integrated-titlebar/spec.md) (moves under `specs/changes/archive/` when archived; update this link then). Rationale and risks: its `design.md`. Layout summary: [Layout and Controls](../ui/layout-and-controls.md#integrated-title-bar).
+Contract: merged into [`specs/made-ui-ux.md`](../../specs/made-ui-ux.md) and [`specs/opencode-session-follow.md`](../../specs/opencode-session-follow.md); archived change [`20261129-tab-groups-integrated-titlebar`](../../specs/changes/archive/20261129-tab-groups-integrated-titlebar/spec.md). Rationale and risks: its [`design.md`](../../specs/changes/archive/20261129-tab-groups-integrated-titlebar/design.md). Layout summary: [Layout and Controls](../ui/layout-and-controls.md#integrated-title-bar).

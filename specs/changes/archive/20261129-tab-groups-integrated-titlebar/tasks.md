@@ -1,6 +1,6 @@
 # Tasks: tab-groups-integrated-titlebar
 
-Readiness: `analyze` must pass before implementation; review runs `verify` against the persisted spec. Implementation handoffs carry `Contract ref: specs/changes/tab-groups-integrated-titlebar/`.
+Readiness: `analyze` must pass before implementation; review runs `verify` against the persisted spec. Implementation handoffs carry `Contract ref: specs/changes/tab-groups-integrated-titlebar/` (archived as `specs/changes/archive/20261129-tab-groups-integrated-titlebar/`).
 
 Two ordered groups, run one after the other: Group 1 (phases 1 to 4, tabs: A reorder and B groups) first, then Group 2 (phases 5 to 8, title bar: C). Group 2 needs no artifact from Group 1, but both edit `crates/made-app/src/ui.rs` and the strip layout, so Group 2 starts after Group 1 has merged and rebases on its strip changes. Tasks marked `[P]` have no ordering constraint with their siblings. Test names carry a prefix so a filter selects them: `tab_strip_` (unit), `tab_groups_` and `title_bar_` (`ui_model`), `window_chrome_` (unit). Wrap each new `ui_model` test in `isolated(...)` like its neighbors.
 
@@ -170,3 +170,6 @@ Group 1 stays valid; this follow-up reworks how a drag, a group-drop and a focus
 - [x] run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test -p made-app --test ui_model --locked tab_groups_`
 - [x] run `cargo test -p made-app --lib --locked`, `cargo test -p made-app --test workspace_tabs --locked`, `cargo test -p made-app --test open_workspace --locked`, `cargo test -p made-app --test integration_modules --locked` and `cargo build -p made-app --locked`
 - [x] verify A dragged tab floats as a ghost, The group target previews the result, Hovering a member icon fills behind it, A focus swap moves the icons and Many members and narrow windows stay bounded
+
+## Archive note (2026-11-29)
+Archived at the user's explicit request with these items still open and honestly unticked: 8.1 (macOS manual check), 8.2 (Windows 10 and 11 manual or CI-artifact check), 8.3 (Linux X11 and Wayland manual check) and the Group 2 checkpoint items that depend on them (the full-workspace run, the Native backdrop and caption-button verifications and the PR statement of unit-test versus manual validation). None of them was performed at archive time.
