@@ -692,6 +692,22 @@ fn a_burst_of_registrations_is_followed_by_one_rescan() {
         .map(|name| canonical(&tree.root.join(name)))
         .collect();
     let mut service = Filesystem::new(&root, 1).unwrap();
+    // macOS FSEvents reports a change made in the few milliseconds before a
+    // stream starts as an event of that stream, behind the rescan, and the
+    // tree above was just created: its entries would be counted as a second
+    // rescan. A marker written under a watch that is already live is reported
+    // after everything created before it, so once it is seen the tree's
+    // creation is history and the burst can only see its own rescan.
+    let settled = tree.root.join("settled");
+    fs::create_dir(&settled).unwrap();
+    let settled_dir = canonical(&settled);
+    assert!(matches!(
+        subscribe(&mut service, &settled_dir, 199),
+        Operation::Changed { .. }
+    ));
+    fs::write(settled.join("marker"), "x").unwrap();
+    let marker = settled_dir.join_name("marker");
+    gather(&mut service, |seen| changed(seen, 199, &marker));
     for (index, dir) in dirs.iter().enumerate() {
         assert_eq!(
             service.watch_dir(dir, 200 + index as u64).unwrap(),
@@ -700,12 +716,16 @@ fn a_burst_of_registrations_is_followed_by_one_rescan() {
     }
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut acknowledged = 0;
+    let mut seen = Vec::new();
     while acknowledged < dirs.len() {
         acknowledged += service.poll_watch_results().len();
+        // The supervisor polls both on every pass, so a rescan per
+        // registration would be reported between them.
+        seen.extend(service.poll_changes());
         assert!(Instant::now() < deadline, "registrations never completed");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let seen = quiet(&mut service);
+    seen.extend(quiet(&mut service));
     let first = seen
         .iter()
         .filter(|(id, op)| {
