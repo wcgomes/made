@@ -269,6 +269,23 @@ Visual validation used temporary Linux/Xvfb/llvmpipe captures at 1280×800 and 7
 
 Final-exit failure visibility is a known gap: the shutdown write happens after the last UI frame, so only stderr can report a refusal or I/O failure there. The startup legacy warning is the one user-visible retention warning covered by automated UI evidence.
 
+## Editing, Git Actions and Rich Preview (manual)
+
+Manual checks for `explorer-editing-and-git-actions` and `git-discard-and-rich-preview`. Run each at 1280x800 and at 720x480 unless stated, record the platform, and attach a screenshot or recording. Status: **Manual pending**.
+
+| ID | Check | Expected | Evidence |
+|---|---|---|---|
+| EG-M01 | Header labels | `EDITOR` over an editable text file or the `Source` mode of SVG, Markdown or HTML, including while unsaved; `PREVIEW` over a raster image, font, any `Rendered` mode, read-only, binary, oversized or unavailable file; `DIFF` over a diff. Nothing clips at either size. | Pending |
+| EG-M02 | Branch rows | The list shows no clipped border and a visible focus fill on the focused row; the current branch has a check, remote branches sit under `Remote branches`. | Pending |
+| EG-M03 | Undo hover and inline confirmation | Undo appears only on hover or focus, before the status dot; activating it swaps in Confirm and Cancel with the question text, the file name truncating first and the action words staying visible. | Pending |
+| EG-M04 | Undo all | The `Undo all changes` icon appears before the view icons only while a row offers Undo; its dialog lists what will happen; the head line truncates before the icon and keeps its full text on hover. | Pending |
+| EG-M05 | Repository README beside github.com | Open the repository `README.md` rendered, next to its github.com rendering: headings, rules, tables, code, lists, quotes and badges match closely. Record differences. | Pending |
+| EG-M06 | Image loading | Online: local and remote images in a rendered document show without a prompt. Offline: each failed image shows its alternative text with a broken-image mark and the rest renders. | Pending |
+| EG-M07 | Link card | A web link in a rendered document opens the confirmation card centered over the file view, operable by keyboard; a relative link opens the file; a folder link reveals it in the explorer. | Pending |
+| EG-M08 | Hostile and ordinary SVG and font | Open one of each with the process list watched, then close and kill Made while one draws: no stray process remains. On Windows, no error dialog and no console window or busy cursor stays. | Pending |
+| EG-M09 | Font sample | The sample redraws without flicker while the window is resized and zoomed, keeping the earlier picture meanwhile. | Pending |
+| EG-M10 | Rendered README on an SSH workspace | Local and remote images, a relative link, a folder link and a web link work; while disconnected, a link says so and nothing hangs. | Pending |
+
 ## V1 Scope Boundary
 
 > V1 MUST support only OpenCode v2 and MUST NOT integrate with other agent TUIs or ACP. V1 MUST NOT require remote, SSH, or WSL-hosted OpenCode. V1 MUST NOT provide an AI or chat UI that replaces the OpenCode TUI. Made MUST NOT create, remove, merge, or orchestrate worktrees; worktree lifecycle remains owned by OpenCode. V1 MUST NOT require a separate OpenCode server process.
