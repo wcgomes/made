@@ -618,6 +618,20 @@ pub trait PtySession: Send + Sync {
     /// Poll for child exit without blocking. Also reaps the child.
     fn try_wait(&self) -> Result<Option<ExitStatus>, PlatformError>;
 
+    /// Whether the output stream from [`PtySession::take_reader`] ends by
+    /// itself once the child and everything attached to the PTY are gone.
+    ///
+    /// True where the master reads EOF when the last holder of the slave side
+    /// closes it (Unix; a surviving descendant that keeps the slave open can
+    /// still keep the reader open, so callers keep a ceiling), and for
+    /// sessions that read a finite stream. False on Windows: the ConPTY output
+    /// pipe stays open until the pseudoconsole is closed, so the reader never
+    /// reaches EOF after the child exits, and a caller can only tell that the
+    /// output has stopped by it being quiet.
+    fn reader_ends_with_child(&self) -> bool {
+        true
+    }
+
     /// Terminate the child.
     ///
     /// The Unix backend captures the stored PTY session/child process group
@@ -2980,6 +2994,11 @@ impl PortablePtySession {
 }
 
 impl PtySession for PortablePtySession {
+    fn reader_ends_with_child(&self) -> bool {
+        // ConPTY's output pipe closes with the pseudoconsole, not the child.
+        !cfg!(windows)
+    }
+
     fn take_reader(&self) -> Result<Box<dyn Read + Send>, PlatformError> {
         if self.reader_taken.swap(true, Ordering::SeqCst) {
             return Err(PlatformError::message("PTY reader was already taken"));
