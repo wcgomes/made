@@ -880,11 +880,23 @@ fn has_stroke_color(output: &egui::FullOutput, color: egui::Color32) -> bool {
         .any(|clipped| visit(&clipped.shape, color))
 }
 
+/// The Linux window outline: a transparent 1px `BORDER` stroke around the
+/// whole window, drawn from the window's origin (no card or band border is).
+fn is_window_outline(shape: &egui::epaint::RectShape) -> bool {
+    shape.rect.min == egui::Pos2::ZERO
+        && shape.fill == egui::Color32::TRANSPARENT
+        && shape.stroke.width == 1.0
+        && shape.stroke.color == made_app::theme::BORDER
+}
+
 fn shape_hits_point(output: &egui::FullOutput, point: egui::Pos2) -> bool {
     fn visit(shape: &egui::Shape, point: egui::Pos2) -> bool {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().any(|shape| visit(shape, point)),
             egui::Shape::Noop | egui::Shape::Callback(_) => false,
+            // The window outline bounds the whole window but paints only its
+            // edge.
+            egui::Shape::Rect(rect) if is_window_outline(rect) => false,
             _ => shape.visual_bounding_rect().contains(point),
         }
     }
@@ -1839,6 +1851,7 @@ fn quiet_workspace_chrome_has_no_default_technical_status() {
             rect.rect.top() < header_bottom
                 && rect.stroke.color == made_app::theme::BORDER
                 && rect.rect.width() > 500.0
+                && !is_window_outline(rect)
         }),
         "floating header must not paint a band border"
     );
@@ -15393,7 +15406,9 @@ fn tab_groups_hidden_tabs_are_reached_through_visible_neighbors() {
         let temp = tempfile::tempdir().unwrap();
         let mut model =
             AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
-        let ids: Vec<WorkspaceId> = (0..6)
+        // Enough tabs to overflow in every family: the caption buttons and the
+        // macOS traffic lights take different widths from the strip.
+        let ids: Vec<WorkspaceId> = (0..10)
             .map(|index| {
                 let root = fixture_workspace(
                     temp.path(),
@@ -15404,7 +15419,7 @@ fn tab_groups_hidden_tabs_are_reached_through_visible_neighbors() {
             })
             .collect();
         assert!(model.switch_workspace(ids[selected]));
-        let mut headless = Headless::new(model, 720.0, 480.0);
+        let mut headless = Headless::new(model, 1280.0, 800.0);
         headless.render();
         headless.render();
         (temp, headless, ids)
@@ -15441,9 +15456,9 @@ fn tab_groups_hidden_tabs_are_reached_through_visible_neighbors() {
 
     // The active tab is last: tabs hidden between two visible ones, and a
     // drop in the gap lands before the right-hand visible tab.
-    let (_temp, mut headless, ids) = overflowing(5);
+    let (_temp, mut headless, ids) = overflowing(9);
     let shown = visible(&headless, &ids);
-    assert!(shown.contains(&5) && shown.len() < ids.len(), "{shown:?}");
+    assert!(shown.contains(&9) && shown.len() < ids.len(), "{shown:?}");
     let right = *shown.last().unwrap();
     let left = shown[shown.len() - 2];
     assert!(right - left > 1, "a hidden tab sits between: {shown:?}");
@@ -18725,5 +18740,47 @@ fn tab_groups_the_last_icon_fill_has_equal_gaps_on_three_sides() {
             );
         }
         drop(headless);
+    }
+}
+
+/// The About card, expanded to its diagnostics detail, never covers the band:
+/// the wordmark that closes it and, on Windows and Linux, the caption buttons
+/// stay reachable. egui keeps a window's pointer margin around its rectangle,
+/// so the card's top has to clear the band by more than that margin.
+#[test]
+fn title_bar_the_expanded_about_card_stays_below_the_band() {
+    if isolated("title_bar_the_expanded_about_card_stays_below_the_band") {
+        return;
+    }
+    for family in CHROME_FAMILIES {
+        for size in CHROME_SIZES {
+            let (_temp, mut headless, ids) = chrome_workspaces(family, size, 1);
+            open_about_diagnostics(&mut headless, ids[0]);
+            settle_about_animation(&mut headless);
+            let band = band_of(&headless);
+            let mut targets = vec![("wordmark", made_app::theme::wordmark_id())];
+            if family != PlatformFamily::MacOs {
+                targets.extend(
+                    CAPTION_ACTIONS
+                        .iter()
+                        .map(|action| ("caption", caption_button_id(*action))),
+                );
+            }
+            for (name, id) in targets {
+                let rect = headless.response(id).rect;
+                for point in [
+                    rect.center(),
+                    rect.left_top() + egui::vec2(1.0, 1.0),
+                    rect.right_bottom() - egui::vec2(1.0, 1.0),
+                ] {
+                    let layer = headless.ctx.layer_id_at(point).expect("a layer");
+                    assert_eq!(
+                        layer.order,
+                        egui::Order::Background,
+                        "{family:?} {size:?}: the About card covers the {name} at {point:?} (band {band:?}): {layer:?}"
+                    );
+                }
+            }
+        }
     }
 }

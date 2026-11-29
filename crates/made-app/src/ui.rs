@@ -5147,6 +5147,9 @@ fn about_open_id() -> egui::Id {
 
 /// Smooth reveal time for the About diagnostics detail.
 const ABOUT_REVEAL_TIME: f32 = 0.22;
+/// Gap between the title-bar band and the expanded About card; more than the
+/// 5px pointer margin egui keeps around a window.
+const ABOUT_BAND_CLEARANCE: f32 = 8.0;
 
 fn diagnostics_metrics_cache_id(pane_id: &str) -> egui::Id {
     egui::Id::unique(("made-diagnostics-metrics", pane_id))
@@ -6029,7 +6032,11 @@ impl Workbench {
         let mut detail_visible = self.about_diagnostics_visible;
         // The compact card fits the Updates section and its confirmation.
         let collapsed_height = 220.0 + updates_section_height(updates);
-        let expanded_height = (content.height() - 48.0).max(360.0);
+        // The expanded card leaves the title-bar band and egui's 5px pointer
+        // margin around the window clear, so the wordmark that closes About
+        // and the caption buttons stay reachable.
+        let expanded_height =
+            (content.height() - 2.0 * (layout.content_top() + ABOUT_BAND_CLEARANCE)).max(360.0);
         let reveal_id = egui::Id::unique((
             "made-about-diagnostics-reveal",
             self.pane_id(),
