@@ -16927,10 +16927,11 @@ mod tests {
                     return;
                 }
                 use crate::rendered_view::ImageLook;
-                let png = |side| {
-                    resvg::tiny_skia::Pixmap::new(side, side)
+                let png = |side: u32| {
+                    let pixels = vec![0; (side * side * 4) as usize];
+                    made_platform::ClipboardImage::new(side, side, pixels)
                         .unwrap()
-                        .encode_png()
+                        .to_png()
                         .unwrap()
                 };
                 let mut docs = Docs::new(&[(

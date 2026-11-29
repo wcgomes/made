@@ -1356,9 +1356,9 @@ mod tests {
     }
 
     fn png(side: u32) -> Vec<u8> {
-        resvg::tiny_skia::Pixmap::new(side, side)
+        made_platform::ClipboardImage::new(side, side, vec![0; (side * side * 4) as usize])
             .unwrap()
-            .encode_png()
+            .to_png()
             .unwrap()
     }
 
