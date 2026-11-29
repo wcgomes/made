@@ -21,6 +21,7 @@ use made_app::app::{AppModel, AppOptions};
 use made_app::cli::{self, CliAction};
 use made_app::preferences::PreferenceStore;
 use made_app::updates::{command_line_update, PlatformCapability, UpdateScheduler};
+use made_app::window_chrome::{self, WindowRequest};
 use made_platform::update::{self as platform_update, CliApplyOutcome, Updater};
 
 fn main() -> ExitCode {
@@ -223,6 +224,7 @@ fn run(args: cli::LaunchArgs) -> ExitCode {
             Ok(Box::new(NativeApp {
                 model,
                 native_backdrop_checked: false,
+                traffic_lights_measured: false,
             }))
         }),
     );
@@ -243,12 +245,45 @@ fn run(args: cli::LaunchArgs) -> ExitCode {
 struct NativeApp {
     model: AppModel,
     native_backdrop_checked: bool,
+    traffic_lights_measured: bool,
+}
+
+impl NativeApp {
+    /// macOS: center the traffic lights on the header band every frame, since
+    /// AppKit resets them on layout, and derive the strip clearance from their
+    /// measured extent as soon as it can be read. eframe does nothing on other platforms and in
+    /// native fullscreen.
+    fn position_traffic_lights(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if made_platform::PlatformFamily::current() != made_platform::PlatformFamily::MacOs {
+            return;
+        }
+        let window = ctx.content_rect();
+        let band =
+            made_app::theme::Layout::for_window(window.width(), window.height()).content_top();
+        frame.set_traffic_lights_position(
+            ctx,
+            egui::Rangef::new(0.0, band),
+            window_chrome::TRAFFIC_LIGHT_LEFT_MARGIN,
+        );
+        // Until the lights can be read the model keeps the fallback inset.
+        if !self.traffic_lights_measured {
+            if let Some(extent) = made_platform::window_chrome::traffic_lights_extent(frame) {
+                self.traffic_lights_measured = true;
+                self.model
+                    .set_traffic_light_inset(window_chrome::traffic_light_inset(
+                        Some(extent),
+                        ctx.zoom_factor(),
+                    ));
+            }
+        }
+    }
 }
 
 impl eframe::App for NativeApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if !self.native_backdrop_checked {
             self.native_backdrop_checked = true;
+            made_platform::window_chrome::keep_content_drags_in_the_app(&*frame);
             let mut status = made_platform::native_backdrop::apply(&*frame);
             let dx12 = frame.wgpu_render_state().is_some_and(|state| {
                 state.adapter.get_info().backend == eframe::wgpu::Backend::Dx12
@@ -265,8 +300,14 @@ impl eframe::App for NativeApp {
         self.model.logic(ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.position_traffic_lights(ui.ctx(), frame);
         self.model.ui(ui);
+        for request in self.model.take_window_requests() {
+            match request {
+                WindowRequest::Zoom => made_platform::window_chrome::zoom(&*frame),
+            }
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

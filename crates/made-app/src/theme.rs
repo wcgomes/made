@@ -1102,6 +1102,12 @@ pub enum IconGlyph {
     Refresh,
     /// Three dots: the `Host actions` menu of an SSH host.
     More,
+    /// Horizontal bar: minimize the window.
+    Minimize,
+    /// Single square: maximize the window.
+    Maximize,
+    /// Two overlapping squares: restore a maximized window.
+    Restore,
 }
 
 /// Linked-worktree mark beside the worktree name. Not the source-control toggle.
@@ -1231,6 +1237,58 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
     let activated = response.clicked() || keyboard;
     response = response.on_hover_text(label.to_owned());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    ActionResponse {
+        response,
+        activated,
+    }
+}
+
+/// A Windows or Linux caption button of the integrated title bar.
+pub struct CaptionButtonSpec<'a> {
+    pub id: egui::Id,
+    pub glyph: IconGlyph,
+    /// Tooltip and accessible name.
+    pub name: &'a str,
+    /// The painted rectangle, flush to the window corner.
+    pub paint: egui::Rect,
+    /// The part that takes the pointer; it excludes the resize ring band.
+    pub interact: egui::Rect,
+    /// Close window: an `ERROR` hover fill with a `BG_CLEAR_SOLID` glyph.
+    pub danger: bool,
+}
+
+/// Draw one caption button: no fill at rest, a rectangular `BG_HOVER` fill
+/// over the whole painted rectangle on hover (`ERROR` for Close window), an
+/// inside focus ring, a tooltip and an accessible name. It is not a header
+/// icon action and uses no rounded fill.
+pub fn caption_button(ui: &mut Ui, spec: CaptionButtonSpec<'_>) -> ActionResponse {
+    let CaptionButtonSpec {
+        id,
+        glyph,
+        name,
+        paint,
+        interact,
+        danger,
+    } = spec;
+    let mut response = ui.interact(interact, id, egui::Sense::click());
+    let hovered = response.hovered();
+    let (fill, color) = match (hovered, danger) {
+        (true, true) => (ERROR, BG_CLEAR_SOLID),
+        (true, false) => (BG_HOVER, TEXT_PRIMARY),
+        (false, _) => (Color32::TRANSPARENT, inactive_icon_color()),
+    };
+    ui.painter().rect_filled(paint, CornerRadius::ZERO, fill);
+    paint_icon(ui.painter(), paint, glyph, color);
+    if response.has_focus() {
+        paint_inside_focus_ring(ui.painter(), interact, CornerRadius::ZERO);
+    }
+    let keyboard = response.has_focus()
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+        });
+    let activated = response.clicked() || keyboard;
+    response = response.on_hover_text(name.to_owned());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     ActionResponse {
         response,
         activated,
@@ -1416,6 +1474,26 @@ fn paint_icon_with(
             for x in [-4.0, 0.0, 4.0] {
                 painter.circle_filled(point(x, 0.0), 1.2, color);
             }
+        }
+        IconGlyph::Minimize => {
+            line(vec![point(-5.0, 0.0), point(5.0, 0.0)]);
+        }
+        IconGlyph::Maximize => {
+            let square = egui::Rect::from_center_size(center, egui::vec2(10.0, 10.0));
+            painter.rect_stroke(square, CornerRadius::same(1), stroke, StrokeKind::Middle);
+        }
+        IconGlyph::Restore => {
+            // The back sheet shows only its top and right edges behind the
+            // front one, so Restore differs from Maximize by shape.
+            let front = egui::Rect::from_min_max(point(-5.0, -2.0), point(2.0, 5.0));
+            painter.rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Middle);
+            line(vec![
+                point(-2.0, -2.0),
+                point(-2.0, -5.0),
+                point(5.0, -5.0),
+                point(5.0, 2.0),
+                point(2.0, 2.0),
+            ]);
         }
         IconGlyph::LinkedWorktree => {
             // Worktree-compact: a short stem forks into two right-pointing

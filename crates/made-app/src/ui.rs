@@ -25,9 +25,11 @@ use crate::integration_status::IntegrationStatus;
 use crate::integrations::{rank_order, IntegrationList, IntegrationRef, Mark, Presentation};
 use crate::sanitize::{sanitize_copy_text, sanitize_display};
 use crate::session_map::{truncate_end, truncate_path, SessionActivity, SessionRow};
+use crate::tab_strip::{GroupId, Slot, SlotKey};
 use crate::terminal_view::TerminalUiOutput;
 use crate::theme::{self, Layout};
 use crate::updates::{UpdateAction, UpdatePanel};
+use crate::window_chrome::ChromeLayout;
 use crate::workbench::{LeftSurface, Workbench};
 use crate::{APP_DESCRIPTION, APP_NAME, APP_VERSION};
 use made_platform::{Clipboard, LogIssueSeverity, PlatformError};
@@ -426,12 +428,14 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
     let screen = ui.max_rect();
     // The card grows with the window inside margins that let the backdrop
     // show around it.
+    // Its top edge never enters the title-bar band.
     let (margin_x, margin_y) = open_workspace_card_margins(layout.compact);
+    let top = margin_y.max(layout.content_top());
     let card = egui::Rect::from_min_max(
-        screen.min + egui::vec2(margin_x, margin_y),
+        screen.min + egui::vec2(margin_x, top),
         egui::pos2(
             (screen.right() - margin_x).max(screen.left() + margin_x + 1.0),
-            (screen.bottom() - margin_y).max(screen.top() + margin_y + 1.0),
+            (screen.bottom() - margin_y).max(screen.top() + top + 1.0),
         ),
     );
     let native_backdrop_applied = model.native_backdrop().is_applied();
@@ -2386,10 +2390,6 @@ pub fn workspace_tab_close_id(id: WorkspaceId) -> egui::Id {
     egui::Id::unique(("made-workspace-close", id.get()))
 }
 
-fn workspace_tab_close_reveal_id(id: WorkspaceId) -> egui::Id {
-    workspace_tab_id(id).with("close-reveal")
-}
-
 /// Stable id for a global top-bar control.
 pub fn top_action_id(action: &str) -> egui::Id {
     egui::Id::unique(("made-top-action", action))
@@ -2501,6 +2501,12 @@ fn workspace_tab_base_width(label: &str, layout: &Layout) -> f32 {
 
 fn workspace_tab_width(label: &str, layout: &Layout, session_count: usize) -> f32 {
     workspace_tab_base_width(label, layout) + workspace_tab_dot_excess(session_count)
+}
+
+/// The narrowest a tab gets: the minimum label width of the layout, plus the
+/// room its session dots need.
+fn workspace_tab_min_width(layout: &Layout, session_count: usize) -> f32 {
+    (if layout.compact { 84.0 } else { 96.0 }) + workspace_tab_dot_excess(session_count)
 }
 
 /// Text width left after the close slot, right-edge allowance, icon slot, and
@@ -2628,7 +2634,7 @@ fn bounded_tab_indices(
     if total + trailing_gap + trailing <= available {
         return ((0..widths.len()).collect(), false);
     }
-    let overflow_width = 28.0 + gap;
+    let overflow_width = OVERFLOW_TRIGGER_WIDTH + gap;
     let budget = (available - trailing_gap - trailing - overflow_width).max(0.0);
     let active = active.filter(|index| *index < widths.len());
     let mut visible = Vec::new();
@@ -2929,18 +2935,36 @@ pub struct TabSummary {
     /// The SSH host badge: `None` on a local tab, else the host bar state
     /// shape it paints (`None` inside while connected).
     pub ssh_badge: Option<Option<theme::HostStatusGlyph>>,
+    /// The group this workspace belongs to, `None` on a plain tab.
+    pub group: Option<GroupId>,
+    /// Whether this workspace is its group's focused member (the one its tab
+    /// presents); always `false` on a plain tab.
+    pub focused: bool,
 }
 
-/// The tabs of the open workspaces as they paint, in strip order.
+/// Every workspace of the strip in strip order, group members consecutively,
+/// as the tabs and icons present them.
 #[doc(hidden)]
 pub fn workspace_tab_summaries(model: &AppModel) -> Vec<TabSummary> {
     model
-        .workspace_ids()
-        .filter_map(|id| {
+        .tab_slots()
+        .iter()
+        .flat_map(|slot| {
+            let group = match slot {
+                Slot::Group { id, .. } => Some(*id),
+                Slot::Single(_) => None,
+            };
+            slot.members()
+                .iter()
+                .map(move |id| (*id, group, group.is_some() && slot.focused() == *id))
+        })
+        .filter_map(|(id, group, focused)| {
             let tab = workspace_tab_info(id, model.workspace(id)?);
             let summary = sessions_summary(&tab.sessions);
             Some(TabSummary {
                 id,
+                group,
+                focused,
                 mark: tab
                     .brand
                     .as_ref()
@@ -3211,13 +3235,34 @@ pub fn install_ssh_field_focus(ctx: &egui::Context) {
 }
 
 /// Global workspace tabs; OpenCode sessions remain a separate optional map.
-pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui) -> bool {
+pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout) -> StripReport {
     let layout = Layout::for_window(ui.available_width(), ui.ctx().content_rect().height());
     let active = model.active_workspace_id();
     let update_ready = model.update_ready();
-    let tabs: Vec<WorkspaceTabInfo> = model
-        .workspace_ids()
-        .filter_map(|id| Some(workspace_tab_info(id, model.workspace(id)?)))
+    let slots: Vec<Slot> = model.tab_slots().to_vec();
+    let tabs: Vec<WorkspaceTabInfo> = slots
+        .iter()
+        .flat_map(Slot::members)
+        .filter_map(|id| Some(workspace_tab_info(*id, model.workspace(*id)?)))
+        .collect();
+    let views: Vec<SlotView> = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(index, slot)| {
+            let tab = tabs.iter().find(|tab| tab.id == slot.focused())?;
+            let others = slot
+                .members()
+                .iter()
+                .filter(|id| **id != slot.focused())
+                .filter_map(|id| tabs.iter().find(|tab| tab.id == *id))
+                .collect();
+            Some(SlotView {
+                index,
+                slot,
+                tab,
+                others,
+            })
+        })
         .collect();
     let has_workbench = model.workbench().is_some();
     let explorer_visible = model.workbench().is_some_and(Workbench::explorer_visible);
@@ -3241,9 +3286,16 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui) -> bool {
             );
         });
     }
+    track_group_focus(ui.ctx());
+    track_focus_swaps(ui.ctx(), &slots);
+    // Escape cancels a live tab drag here, before the terminal or any card
+    // can read it.
+    let live_drag = live_tab_drag(&slots, ui.ctx());
 
-    let mut activate = None;
-    let mut close = None;
+    let mut frame = StripFrame::default();
+    let mut geometry = None;
+    // What the strip covers, for the window-drag handles of the band.
+    let mut extents: Vec<egui::Rect> = Vec::new();
     let mut create = false;
     let mut toggle_explorer = false;
     let mut toggle_sessions = false;
@@ -3263,9 +3315,18 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui) -> bool {
                 ),
             );
             // No extra horizontal inset: the control row spans the card edges.
-            let content = header;
+            // On macOS the tabs start past the traffic lights; on Windows and
+            // Linux the icon group ends before the caption buttons.
+            let content = egui::Rect::from_min_max(
+                egui::pos2(chrome.strip_left().max(header.left()), header.top()),
+                egui::pos2(
+                    chrome.icon_group_right().min(header.right()),
+                    header.bottom(),
+                ),
+            );
             let control_gap = if layout.compact { 4.0 } else { 6.0 };
             let wordmark_gap = theme::wordmark_gap(layout.compact);
+            let band = ui.max_rect();
 
             let mut right_specs: Vec<(&'static str, theme::IconGlyph, String, bool)> = Vec::new();
             if sessions_available {
@@ -3328,6 +3389,7 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui) -> bool {
                     layout.tab_height,
                     theme::BG_CLEAR,
                 );
+                extents.push(action.response.rect);
                 match *name {
                     "sessions" if action.activated => toggle_sessions = true,
                     "explorer" if action.activated => toggle_explorer = true,
@@ -3357,6 +3419,7 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui) -> bool {
                 theme::BG_CLEAR,
                 update_ready && active.is_some(),
             );
+            extents.push(trigger.response.rect);
             if trigger.activated && active.is_some() {
                 about = true;
             }
@@ -3368,45 +3431,158 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui) -> bool {
                     content.bottom(),
                 ),
             );
-            let active_index = tabs.iter().position(|tab| Some(tab.id) == active);
-            let widths: Vec<f32> = tabs
-                .iter()
-                .map(|tab| workspace_tab_width(&tab.label, &layout, tab.sessions.len()))
-                .collect();
+            let active_index = active.and_then(|active| {
+                views
+                    .iter()
+                    .position(|view| view.slot.members().contains(&active))
+            });
             let plus_extent = theme::icon_action_extent(layout.tab_height);
             let tabs_available = tabs_rect.width().max(0.0);
-            let (visible, overflow) = bounded_tab_indices(
-                &widths,
+            // A group tab shrinks until it fits beside the `+`, and beside the
+            // overflow trigger once the tabs overflow; other tabs overflow
+            // before icons are lost.
+            let plan_slots = |limit: f32| -> Vec<SlotPlan> {
+                views
+                    .iter()
+                    .map(|view| SlotPlan::new(view, &layout, limit))
+                    .collect()
+            };
+            let slot_widths =
+                |plans: &[SlotPlan]| -> Vec<f32> { plans.iter().map(SlotPlan::width).collect() };
+            let icons_hidden = |plans: &[SlotPlan], visible: &[usize]| {
+                visible
+                    .iter()
+                    .any(|index| plans[*index].shown < views[*index].others.len())
+            };
+            let trigger_room = OVERFLOW_TRIGGER_WIDTH + control_gap;
+            let limit = tabs_available - control_gap - plus_extent;
+            let mut plans = plan_slots(limit);
+            let (mut visible, mut overflow) = bounded_tab_indices(
+                &slot_widths(&plans),
                 active_index,
                 tabs_available,
                 control_gap,
                 Some(plus_extent),
             );
+            if overflow || icons_hidden(&plans, &visible) {
+                plans = plan_slots(limit - trigger_room);
+                (visible, overflow) = bounded_tab_indices(
+                    &slot_widths(&plans),
+                    active_index,
+                    tabs_available,
+                    control_gap,
+                    Some(plus_extent),
+                );
+                if !overflow && icons_hidden(&plans, &visible) {
+                    // Hidden icons make the overflow trigger appear: reserve
+                    // its room beside the tabs.
+                    (visible, _) = bounded_tab_indices(
+                        &slot_widths(&plans),
+                        active_index,
+                        tabs_available - trigger_room,
+                        control_gap,
+                        Some(plus_extent),
+                    );
+                    overflow = true;
+                }
+            }
+            // The strip's rectangle for drops: the tab area over the whole
+            // header band, the `+` and the overflow trigger included.
+            let strip = egui::Rect::from_x_y_ranges(tabs_rect.x_range(), band.y_range());
+            let strip_view = StripView {
+                layout: &layout,
+                active,
+                drag: DragView {
+                    strip,
+                    pointer: live_drag.and_then(|_| ui.input(|input| input.pointer.latest_pos())),
+                    dimmed: live_drag.map(|drag| drag.source),
+                    origin: live_drag.and_then(|drag| drag_origin(&slots, drag.source)),
+                },
+            };
+            let focus_cycle: Vec<egui::Id> = visible
+                .iter()
+                .map(|index| tab_slot_id(views[*index].slot))
+                .collect();
             let mut tab_strip = ui.new_child(
                 UiBuilder::new()
                     .max_rect(tabs_rect)
                     .layout(egui::Layout::left_to_right(Align::Center)),
             );
             tab_strip.spacing_mut().item_spacing.x = control_gap;
-            for index in &visible {
-                let tab = &tabs[*index];
-                let width = widths[*index];
-                let result = workspace_tab_ui(
+            let mut slot_rects = Vec::new();
+            for (position, index) in visible.iter().enumerate() {
+                let view = &views[*index];
+                let rect = workspace_tab_ui(
                     &mut tab_strip,
-                    tab,
-                    width,
-                    &layout,
-                    Some(tab.id) == active,
-                    &tabs,
-                    &visible,
+                    view,
+                    &plans[*index],
+                    &strip_view,
+                    (&focus_cycle, position),
+                    &mut frame,
                 );
-                if result.0 {
-                    activate = Some(tab.id);
+                slot_rects.push((view.index, rect));
+                extents.push(rect);
+            }
+            if let (Some(drag), Some(pointer)) = (live_drag, strip_view.drag.pointer) {
+                // Over another tab's center, releasing groups: the ghost moves
+                // below that tab and a preview of the result shows on it.
+                let target = strip_view
+                    .drag
+                    .origin
+                    .map(|origin| drop_aim(Some(pointer), strip, &slot_rects, origin).0)
+                    .and_then(|outcome| match outcome {
+                        DropOutcome::Group { target } => Some(target),
+                        _ => None,
+                    });
+                let face = match drag.source {
+                    DragSource::Slot(key) => views
+                        .iter()
+                        .position(|view| view.slot.key() == key)
+                        .map(|index| GhostFace {
+                            tab: views[index].tab,
+                            icons: &views[index].others[..plans[index].shown],
+                            plain: plans[index].plain,
+                            slot: plans[index].slot,
+                        }),
+                    DragSource::Member(id) => {
+                        tabs.iter().find(|tab| tab.id == id).map(|tab| GhostFace {
+                            tab,
+                            icons: &[],
+                            plain: workspace_tab_width(&tab.label, &layout, tab.sessions.len()),
+                            slot: GROUP_ICON_EXTENT,
+                        })
+                    }
+                };
+                if let Some(face) = face {
+                    paint_drag_ghost(ui.ctx(), &layout, &face, &drag, pointer, target.is_some());
                 }
-                if result.1 {
-                    close = Some(tab.id);
+                let target_slot = target.and_then(|index| {
+                    let rect = slot_rects.iter().find(|(slot, _)| *slot == index)?.1;
+                    Some((slots.get(index)?.key(), rect))
+                });
+                let progress = group_preview_progress(ui.ctx(), target_slot.map(|(key, _)| key));
+                if let Some((_, rect)) = target_slot {
+                    let moving: Vec<&WorkspaceTabInfo> = match drag.source {
+                        DragSource::Slot(key) => slots
+                            .iter()
+                            .find(|slot| slot.key() == key)
+                            .into_iter()
+                            .flat_map(|slot| slot.members())
+                            .filter_map(|id| tabs.iter().find(|tab| tab.id == *id))
+                            .collect(),
+                        DragSource::Member(id) => {
+                            tabs.iter().find(|tab| tab.id == id).into_iter().collect()
+                        }
+                    };
+                    paint_group_preview(ui.ctx(), rect, &moving, progress);
                 }
             }
+            geometry = Some(StripGeometry {
+                strip,
+                header,
+                gap: control_gap,
+                slots: slot_rects,
+            });
             let open_folder = theme::icon_action(
                 &mut tab_strip,
                 top_action_id("open-folder"),
@@ -3416,6 +3592,7 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui) -> bool {
                 layout.tab_height,
                 theme::BG_CLEAR,
             );
+            extents.push(open_folder.response.rect);
             if open_folder.activated {
                 create = true;
             }
@@ -3429,36 +3606,24 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui) -> bool {
                     theme::BG_CLEAR,
                 );
                 let overflow_response = overflow_action.response;
+                extents.push(overflow_response.rect);
                 egui::Popup::menu(&overflow_response).show(|ui| {
                     ui.set_max_width(420.0);
-                    for tab in &tabs {
-                        let is_active = Some(tab.id) == active;
-                        if ui
-                            .selectable_label(is_active, sanitize_display(&tab.label, 80))
-                            .clicked()
-                        {
-                            activate = Some(tab.id);
-                            ui.close();
-                        }
-                        ui.horizontal(|ui| {
-                            let path_text = tab
-                                .remote_path
-                                .clone()
-                                .unwrap_or_else(|| tab.path.display().to_string());
-                            let path_text = match &tab.ssh {
-                                Some(host) => format!("SSH: {} · {path_text}", host.name),
-                                None => path_text,
+                    for view in &views {
+                        let grouped = matches!(view.slot, Slot::Group { .. });
+                        for id in view.slot.members() {
+                            let Some(tab) = tabs.iter().find(|tab| tab.id == *id) else {
+                                continue;
                             };
-                            ui.label(theme::mono(
-                                truncate_path(&sanitize_display(&path_text, 900), 72),
-                                10.0,
-                                theme::TEXT_TERTIARY,
-                            ));
-                            if ui.small_button("Close").clicked() {
-                                close = Some(tab.id);
-                                ui.close();
+                            let current = Some(tab.id) == active;
+                            if grouped {
+                                ui.indent(("made-overflow-member", id.get()), |ui| {
+                                    overflow_row(ui, tab, current, &mut frame);
+                                });
+                            } else {
+                                overflow_row(ui, tab, current, &mut frame);
                             }
-                        });
+                        }
                     }
                 });
                 overflow_response.on_hover_text("All workspaces");
@@ -3468,10 +3633,25 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui) -> bool {
     if create {
         model.begin_new_workspace();
     }
-    if let Some(id) = activate {
+    if let Some(geometry) = &geometry {
+        drive_tab_drag(model, ui.ctx(), geometry, &frame);
+    }
+    if let Some(member) = frame.remove_from_group {
+        model.remove_from_group(member);
+    }
+    if let Some(group) = frame.ungroup {
+        if let Some(index) = model
+            .tab_slots()
+            .iter()
+            .position(|slot| slot.key() == SlotKey::Group(group))
+        {
+            model.ungroup_tab(index);
+        }
+    }
+    if let Some(id) = frame.activate {
         model.switch_workspace(id);
     }
-    if let Some(id) = close {
+    if let Some(id) = frame.close {
         model.close_workspace(id);
     }
     if let Some(notice) = model.remote_close_notice() {
@@ -3511,7 +3691,1136 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui) -> bool {
             workbench.set_sessions_visible(!sessions_visible);
         }
     }
-    about
+    StripReport { about, extents }
+}
+
+/// What the strip reports to its caller: whether the wordmark was activated,
+/// and the rectangles the strip covers, which the band's window-drag handles
+/// leave alone.
+pub struct StripReport {
+    pub about: bool,
+    pub extents: Vec<egui::Rect>,
+}
+
+/// One row pair of the overflow list: the workspace and its path with Close.
+fn overflow_row(ui: &mut Ui, tab: &WorkspaceTabInfo, active: bool, frame: &mut StripFrame) {
+    if ui
+        .selectable_label(active, sanitize_display(&tab.label, 80))
+        .clicked()
+    {
+        frame.activate = Some(tab.id);
+        ui.close();
+    }
+    ui.horizontal(|ui| {
+        let path_text = tab
+            .remote_path
+            .clone()
+            .unwrap_or_else(|| tab.path.display().to_string());
+        let path_text = match &tab.ssh {
+            Some(host) => format!("SSH: {} · {path_text}", host.name),
+            None => path_text,
+        };
+        ui.label(theme::mono(
+            truncate_path(&sanitize_display(&path_text, 900), 72),
+            10.0,
+            theme::TEXT_TERTIARY,
+        ));
+        if ui.small_button("Close").clicked() {
+            frame.close = Some(tab.id);
+            ui.close();
+        }
+    });
+}
+
+// ── Tab drag, groups and their widgets ─────────────────────────────────────
+
+/// Height of a group member icon target, and its width at rest.
+const GROUP_ICON_EXTENT: f32 = 24.0;
+/// Narrowest a member icon target gets under space pressure; the icon stays
+/// 16px.
+const GROUP_ICON_SLOT_MIN: f32 = 18.0;
+/// Side of the square fill behind a hovered member icon: the 16px icon with 2px
+/// around it, less when the target narrows (never under the icon plus 1px).
+const MEMBER_ICON_FILL: f32 = 20.0;
+/// Share of `BORDER_CONTROL` mixed into the tab fill behind a hovered member
+/// icon.
+const MEMBER_ICON_HOVER_SHARE: f32 = 0.4;
+/// How long the dragged tab's ghost takes to lift, and how far it lifts.
+const GHOST_LIFT_TIME: f32 = 0.12;
+const GHOST_LIFT: f32 = 3.0;
+/// How long the group-drop preview takes to fade in, and its icons' opacity.
+const GROUP_PREVIEW_TIME: f32 = 0.12;
+const GROUP_PREVIEW_OPACITY: f32 = 0.7;
+/// Gap between the target tab and the ghost held below it.
+const GHOST_BELOW_GAP: f32 = 6.0;
+/// How long a focus swap in a group tab animates.
+const SWAP_TIME: f64 = 0.18;
+/// Width of the overflow trigger that `bounded_tab_indices` reserves.
+const OVERFLOW_TRIGGER_WIDTH: f32 = 28.0;
+/// Share of a tab's width at each edge that reorders instead of grouping.
+const DROP_EDGE_SHARE: f32 = 0.25;
+
+/// Stable id of a group tab's body. The id derives from the group, so keyboard
+/// focus, hover and the close reveal survive a focus swap.
+pub fn group_tab_id(id: GroupId) -> egui::Id {
+    egui::Id::unique(("made-group-tab", id.get()))
+}
+
+/// Stable id of a group tab's close affordance.
+pub fn group_tab_close_id(id: GroupId) -> egui::Id {
+    egui::Id::unique(("made-group-close", id.get()))
+}
+
+/// Stable id of a group member's icon.
+pub fn group_member_icon_id(id: WorkspaceId) -> egui::Id {
+    egui::Id::unique(("made-group-member", id.get()))
+}
+
+/// Stable id of the context menu item that removes a member from its group.
+pub fn tab_menu_remove_id() -> egui::Id {
+    egui::Id::unique("made-tab-menu-remove")
+}
+
+/// Stable id of the context menu item that ungroups a group.
+pub fn tab_menu_ungroup_id() -> egui::Id {
+    egui::Id::unique("made-tab-menu-ungroup")
+}
+
+/// The widget id of a slot's tab: a plain tab keeps its workspace id.
+pub fn tab_slot_id(slot: &Slot) -> egui::Id {
+    match slot {
+        Slot::Single(id) => workspace_tab_id(*id),
+        Slot::Group { id, .. } => group_tab_id(*id),
+    }
+}
+
+/// The widget id of a slot's close affordance.
+pub fn tab_slot_close_id(slot: &Slot) -> egui::Id {
+    match slot {
+        Slot::Single(id) => workspace_tab_close_id(*id),
+        Slot::Group { id, .. } => group_tab_close_id(*id),
+    }
+}
+
+/// One slot of the strip with the tab info of its members.
+struct SlotView<'a> {
+    /// Index into the model's slots.
+    index: usize,
+    slot: &'a Slot,
+    /// The presented (focused) member.
+    tab: &'a WorkspaceTabInfo,
+    /// The other members in member order.
+    others: Vec<&'a WorkspaceTabInfo>,
+}
+
+/// Widths of one slot: the focused member's plain tab, and the member icons
+/// with the width of each one's target.
+struct SlotPlan {
+    plain: f32,
+    slot: f32,
+    shown: usize,
+    /// Space after the last icon, so its fill's right gap equals its top gap.
+    pad: f32,
+}
+
+impl SlotPlan {
+    /// `limit` is the widest a group tab may be.
+    fn new(view: &SlotView, layout: &Layout, limit: f32) -> Self {
+        // The focused portion fits the widest member, so a swap never changes
+        // the group's width or its icon cells.
+        let members = || std::iter::once(view.tab).chain(view.others.iter().copied());
+        let (plain, slot, shown) = group_icon_plan(
+            view.others.len(),
+            members()
+                .map(|tab| workspace_tab_width(&tab.label, layout, tab.sessions.len()))
+                .fold(0.0, f32::max),
+            members()
+                .map(|tab| workspace_tab_min_width(layout, tab.sessions.len()))
+                .fold(0.0, f32::max),
+            limit,
+            layout.tab_height,
+        );
+        let pad = if shown > 0 {
+            icon_trailing_pad(slot, layout.tab_height)
+        } else {
+            0.0
+        };
+        Self {
+            plain,
+            slot,
+            shown,
+            pad,
+        }
+    }
+
+    /// Width of the member icons and the space after the last one.
+    fn icon_extent(&self) -> f32 {
+        self.slot * self.shown as f32 + self.pad
+    }
+
+    fn width(&self) -> f32 {
+        self.plain + self.icon_extent()
+    }
+}
+
+/// Space after the last member icon target: the fill behind an icon is
+/// `min(20, slot)` square and centered in its target, so its top gap is
+/// `(tab_height - fill) / 2` and its right gap `(slot - fill) / 2` plus this
+/// pad, which makes the two equal: `(tab_height - slot) / 2`.
+fn icon_trailing_pad(slot: f32, tab_height: f32) -> f32 {
+    ((tab_height - slot) / 2.0).max(0.0)
+}
+
+/// Width of `count` icon targets of `slot` and the pad after the last one.
+fn icon_extent(slot: f32, count: usize, tab_height: f32) -> f32 {
+    if count == 0 {
+        0.0
+    } else {
+        slot * count as f32 + icon_trailing_pad(slot, tab_height)
+    }
+}
+
+/// The widths of a group tab: every member icon is shown. When the tab would
+/// exceed `limit`, the focused member's portion shrinks first, down to
+/// `plain_min`, then the icon targets from 24px to 18px, and only then do
+/// trailing icons drop out (they stay reachable through the overflow list).
+/// Returns the focused portion's width, an icon target's width and how many
+/// icons are shown. `others` counts the members beside the focused one; the
+/// width of the icons includes the pad after the last one.
+fn group_icon_plan(
+    others: usize,
+    plain: f32,
+    plain_min: f32,
+    limit: f32,
+    tab_height: f32,
+) -> (f32, f32, usize) {
+    let full = icon_extent(GROUP_ICON_EXTENT, others, tab_height);
+    if plain + full <= limit {
+        return (plain, GROUP_ICON_EXTENT, others);
+    }
+    let plain_min = plain_min.min(plain);
+    if plain_min + full <= limit {
+        return ((limit - full).max(plain_min), GROUP_ICON_EXTENT, others);
+    }
+    // `others * slot + (tab_height - slot) / 2` fills what is left.
+    let slot = (limit - plain_min - tab_height / 2.0) / (others as f32 - 0.5);
+    if slot >= GROUP_ICON_SLOT_MIN {
+        return (plain_min, slot.min(GROUP_ICON_EXTENT), others);
+    }
+    let room = limit - plain_min - icon_trailing_pad(GROUP_ICON_SLOT_MIN, tab_height);
+    let fits = (room / GROUP_ICON_SLOT_MIN).floor().max(0.0) as usize;
+    (plain_min, GROUP_ICON_SLOT_MIN, fits.min(others))
+}
+
+/// What the tab widgets of one frame report back to `workspace_strip`.
+#[derive(Default)]
+struct StripFrame {
+    activate: Option<WorkspaceId>,
+    close: Option<WorkspaceId>,
+    remove_from_group: Option<WorkspaceId>,
+    ungroup: Option<GroupId>,
+    drag_started: Option<DragStart>,
+    drag_stopped: Option<DragSource>,
+}
+
+/// A drag that just started: what it moves and where the pointer holds the
+/// ghost, relative to the ghost's top-left corner.
+#[derive(Debug, Clone, Copy)]
+struct DragStart {
+    source: DragSource,
+    grab: egui::Vec2,
+}
+
+/// What a drag moves: a whole tab, or one icon of a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragSource {
+    Slot(SlotKey),
+    Member(WorkspaceId),
+}
+
+/// The drag in progress, kept in `ctx.data` between frames.
+#[derive(Debug, Clone, Copy)]
+struct TabDrag {
+    source: DragSource,
+    /// Where the pointer holds the ghost, from its top-left corner.
+    grab: egui::Vec2,
+    /// When the drag started, for the ghost's lift.
+    since: f64,
+    /// The tab under the pointer, so closing it mid-drag cancels the drag.
+    over: Option<SlotKey>,
+}
+
+fn tab_drag_id() -> egui::Id {
+    egui::Id::unique("made-tab-drag")
+}
+
+/// The slot a drag started from, and whether a member icon started it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DragOrigin {
+    slot: usize,
+    member: bool,
+}
+
+fn drag_origin(slots: &[Slot], source: DragSource) -> Option<DragOrigin> {
+    match source {
+        DragSource::Slot(key) => {
+            slots
+                .iter()
+                .position(|slot| slot.key() == key)
+                .map(|slot| DragOrigin {
+                    slot,
+                    member: false,
+                })
+        }
+        DragSource::Member(id) => slots
+            .iter()
+            .position(|slot| matches!(slot, Slot::Group { .. }) && slot.members().contains(&id))
+            .map(|slot| DragOrigin { slot, member: true }),
+    }
+}
+
+/// The drag in progress, after cancelling it on Escape, when the window loses
+/// the focus, or when its source or its target tab no longer exists. Escape is
+/// consumed, so the terminal and an open card never see it.
+fn live_tab_drag(slots: &[Slot], ctx: &egui::Context) -> Option<TabDrag> {
+    let state = ctx.data(|data| data.get_temp::<TabDrag>(tab_drag_id()))?;
+    let escape = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let target_closed = state
+        .over
+        .is_some_and(|key| !slots.iter().any(|slot| slot.key() == key));
+    let unfocused = ctx.input(|input| input.viewport().focused == Some(false));
+    if escape || unfocused || target_closed || drag_origin(slots, state.source).is_none() {
+        end_tab_drag(ctx, true);
+        return None;
+    }
+    Some(state)
+}
+
+fn end_tab_drag(ctx: &egui::Context, stop_pointer_drag: bool) {
+    if stop_pointer_drag {
+        ctx.stop_dragging();
+    }
+    ctx.data_mut(|data| data.remove::<TabDrag>(tab_drag_id()));
+    ctx.data_mut(|data| data.remove::<PreviewSince>(group_preview_id()));
+}
+
+/// The layer above everything else that carries the ghost and the drop
+/// feedback. Nothing registers in it, so it never takes a hit.
+fn drag_layer() -> egui::LayerId {
+    egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique("made-tab-drag-feedback"),
+    )
+}
+
+/// A duration for motion: zero when the style disables animation.
+fn motion_time(ctx: &egui::Context, seconds: f32) -> f32 {
+    if ctx.global_style().animation_time > 0.0 {
+        seconds
+    } else {
+        0.0
+    }
+}
+
+/// What every tab of a frame shares: the layout metrics, the selected
+/// workspace and the drag in progress.
+struct StripView<'a> {
+    layout: &'a Layout,
+    active: Option<WorkspaceId>,
+    drag: DragView,
+}
+
+/// The drag facts every tab of a frame needs to paint itself.
+struct DragView {
+    strip: egui::Rect,
+    pointer: Option<egui::Pos2>,
+    dimmed: Option<DragSource>,
+    origin: Option<DragOrigin>,
+}
+
+/// The strip's geometry of one frame, for the drop outcome.
+struct StripGeometry {
+    strip: egui::Rect,
+    header: egui::Rect,
+    gap: f32,
+    /// Visible slots, left to right: model slot index and rectangle.
+    slots: Vec<(usize, egui::Rect)>,
+}
+
+/// What releasing the dragged tab here would do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropOutcome {
+    None,
+    /// Insert before the slot that is at `before` now.
+    Reorder {
+        before: usize,
+    },
+    /// Group with the slot at `target`.
+    Group {
+        target: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropZone {
+    Before,
+    Center,
+    After,
+}
+
+fn drop_zone(rect: egui::Rect, x: f32) -> DropZone {
+    let edge = rect.width() * DROP_EDGE_SHARE;
+    if x < rect.left() + edge {
+        DropZone::Before
+    } else if x > rect.right() - edge {
+        DropZone::After
+    } else {
+        DropZone::Center
+    }
+}
+
+/// The outcome for a pointer position: over a tab's outer quarter or a gap it
+/// reorders, over a tab's center it groups, over empty strip space it appends
+/// after the last visible tab, and outside the strip there is none. A tab
+/// dragged over its own slot has no outcome; a member icon over its own group
+/// has none at the center but leaves the group at either edge. Returns the
+/// slot under the pointer as well.
+fn drop_aim(
+    pointer: Option<egui::Pos2>,
+    strip: egui::Rect,
+    visible: &[(usize, egui::Rect)],
+    origin: DragOrigin,
+) -> (DropOutcome, Option<usize>) {
+    let Some(pointer) = pointer.filter(|pointer| strip.contains(*pointer)) else {
+        return (DropOutcome::None, None);
+    };
+    let Some(last) = visible.last() else {
+        return (DropOutcome::None, None);
+    };
+    if let Some((index, rect)) = visible
+        .iter()
+        .find(|(_, rect)| rect.x_range().contains(pointer.x))
+    {
+        let own = *index == origin.slot;
+        let outcome = match drop_zone(*rect, pointer.x) {
+            _ if own && !origin.member => DropOutcome::None,
+            DropZone::Before => DropOutcome::Reorder { before: *index },
+            DropZone::After => DropOutcome::Reorder { before: index + 1 },
+            DropZone::Center if own => DropOutcome::None,
+            DropZone::Center => DropOutcome::Group { target: *index },
+        };
+        return (outcome, Some(*index));
+    }
+    // A gap before, between or after the visible tabs: always relative to a
+    // visible neighbor.
+    let before = visible
+        .iter()
+        .find(|(_, rect)| pointer.x < rect.left())
+        .map_or(last.0 + 1, |(index, _)| *index);
+    (DropOutcome::Reorder { before }, None)
+}
+
+/// Whether the pointer is over the central zone of `rect`, the tab at
+/// `index`, so releasing groups the dragged tab with it.
+fn drag_group_target(drag: &DragView, index: usize, rect: egui::Rect) -> bool {
+    let (Some(pointer), Some(origin)) = (drag.pointer, drag.origin) else {
+        return false;
+    };
+    origin.slot != index
+        && drag.strip.contains(pointer)
+        && rect.x_range().contains(pointer.x)
+        && drop_zone(rect, pointer.x) == DropZone::Center
+}
+
+/// Drive the drag of one frame: start it, follow the pointer, paint the
+/// insertion bar, and on release apply the outcome through the model, which
+/// changes the strip model only.
+fn drive_tab_drag(
+    model: &mut AppModel,
+    ctx: &egui::Context,
+    geometry: &StripGeometry,
+    frame: &StripFrame,
+) {
+    if let Some(DragStart { source, grab }) = frame.drag_started {
+        let since = ctx.input(|input| input.time);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                tab_drag_id(),
+                TabDrag {
+                    source,
+                    grab,
+                    since,
+                    over: None,
+                },
+            );
+        });
+    }
+    let Some(mut state) = ctx.data(|data| data.get_temp::<TabDrag>(tab_drag_id())) else {
+        return;
+    };
+    let Some(origin) = drag_origin(model.tab_slots(), state.source) else {
+        end_tab_drag(ctx, true);
+        return;
+    };
+    let pointer = ctx.input(|input| input.pointer.latest_pos());
+    let (outcome, over) = drop_aim(pointer, geometry.strip, &geometry.slots, origin);
+    state.over = over
+        .and_then(|index| model.tab_slots().get(index))
+        .map(Slot::key);
+    ctx.data_mut(|data| data.insert_temp(tab_drag_id(), state));
+    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    if frame.drag_stopped == Some(state.source) {
+        match (state.source, outcome) {
+            (_, DropOutcome::None) => {}
+            (DragSource::Slot(_), DropOutcome::Reorder { before }) => {
+                model.reorder_tab(origin.slot, before);
+            }
+            (DragSource::Slot(_), DropOutcome::Group { target }) => {
+                model.group_tabs(origin.slot, target);
+            }
+            (DragSource::Member(id), DropOutcome::Reorder { before }) => {
+                model.extract_tab_member(id, before);
+            }
+            (DragSource::Member(id), DropOutcome::Group { target }) => {
+                model.join_tab_group(id, target);
+            }
+        }
+    } else {
+        match outcome {
+            DropOutcome::Reorder { before } => paint_insertion_bar(ctx, geometry, before),
+            DropOutcome::Group { target } => paint_group_target(ctx, geometry, target),
+            DropOutcome::None => {}
+        }
+    }
+    if !ctx.input(|input| input.pointer.primary_down()) {
+        end_tab_drag(ctx, false);
+    }
+}
+
+/// The 2px `ACCENT` insertion bar at the boundary before slot `before`, or
+/// after the last visible slot before it when `before` is hidden or the end.
+fn paint_insertion_bar(ctx: &egui::Context, geometry: &StripGeometry, before: usize) {
+    let x = match geometry.slots.iter().find(|(index, _)| *index == before) {
+        Some((_, rect)) => rect.left() - geometry.gap / 2.0,
+        None => match geometry
+            .slots
+            .iter()
+            .rev()
+            .find(|(index, _)| *index < before)
+        {
+            Some((_, rect)) => rect.right() + geometry.gap / 2.0,
+            None => return,
+        },
+    };
+    let painter = ctx.layer_painter(drag_layer());
+    painter.rect_filled(
+        egui::Rect::from_x_y_ranges((x - 1.0)..=(x + 1.0), geometry.header.y_range()),
+        CornerRadius::ZERO,
+        theme::ACCENT,
+    );
+}
+
+/// What the ghost of a dragged tab paints: the dragged member as its own tab,
+/// and for a whole group its member icons after it.
+struct GhostFace<'a> {
+    tab: &'a WorkspaceTabInfo,
+    icons: &'a [&'a WorkspaceTabInfo],
+    plain: f32,
+    slot: f32,
+}
+
+/// Paint the ghost of the dragged tab at the pointer, held at `grab` from its
+/// corner: the same tab painters on an opaque selected fill with an outline
+/// and a float shadow, lifting a little over `GHOST_LIFT_TIME`. It lives in
+/// the drag layer, above everything, registers no widget, and stays inside
+/// the window. While `below`, it is held under the strip so it does not cover
+/// the group-drop target.
+fn paint_drag_ghost(
+    ctx: &egui::Context,
+    layout: &Layout,
+    face: &GhostFace,
+    drag: &TabDrag,
+    pointer: egui::Pos2,
+    below: bool,
+) {
+    let grab = drag.grab;
+    let time = f64::from(motion_time(ctx, GHOST_LIFT_TIME));
+    let elapsed = (ctx.input(|input| input.time) - drag.since).max(0.0);
+    let lift = if time <= 0.0 {
+        1.0
+    } else {
+        let progress = (elapsed / time).clamp(0.0, 1.0) as f32;
+        if progress < 1.0 {
+            ctx.request_repaint();
+        }
+        egui::emath::easing::quadratic_in(progress)
+    };
+    let size = egui::vec2(
+        face.plain + icon_extent(face.slot, face.icons.len(), layout.tab_height),
+        layout.tab_height,
+    );
+    let mut rect = egui::Rect::from_min_size(pointer - grab, size);
+    if below {
+        rect = rect.translate(egui::vec2(0.0, size.y + GHOST_BELOW_GAP));
+    } else {
+        rect = rect.translate(egui::vec2(0.0, -GHOST_LIFT * lift));
+    }
+    let screen = ctx.content_rect();
+    rect = rect.translate(egui::vec2(
+        (screen.left() - rect.left()).max(0.0) - (rect.right() - screen.right()).max(0.0),
+        (screen.top() - rect.top()).max(0.0) - (rect.bottom() - screen.bottom()).max(0.0),
+    ));
+    let layer = drag_layer();
+    let painter = ctx.layer_painter(layer);
+    let mut shadow = theme::SHADOW_FLOAT;
+    shadow.color = fade_color(shadow.color, lift);
+    painter.add(shadow.as_shape(rect, CornerRadius::same(6)));
+    painter.rect(
+        rect,
+        CornerRadius::same(6),
+        theme::BG_TAB_SELECTED,
+        Stroke::new(1.0, theme::BORDER_CONTROL),
+        StrokeKind::Inside,
+    );
+    let mut ui = Ui::new(
+        ctx.clone(),
+        egui::Id::unique("made-tab-ghost"),
+        UiBuilder::new().layer_id(layer).max_rect(rect),
+    );
+    let plain = egui::Rect::from_min_size(rect.min, egui::vec2(face.plain, rect.height()));
+    paint_tab_leading(
+        &ui,
+        tab_icon_rect(plain),
+        face.tab,
+        theme::TEXT_PRIMARY,
+        theme::BG_TAB_SELECTED,
+    );
+    paint_tab_label(&ui, plain, face.tab, true, theme::TEXT_PRIMARY);
+    paint_workspace_tab_session_dots(&mut ui, plain, &face.tab.sessions, 1.0);
+    let mut x = plain.right();
+    for icon in face.icons {
+        let cell = egui::Rect::from_min_size(
+            egui::pos2(x, rect.center().y - GROUP_ICON_EXTENT / 2.0),
+            egui::vec2(face.slot, GROUP_ICON_EXTENT),
+        );
+        let icon_rect =
+            egui::Rect::from_center_size(cell.center(), egui::Vec2::splat(WORKSPACE_TAB_ICON_SIZE));
+        paint_tab_leading(
+            &ui,
+            icon_rect,
+            icon,
+            theme::inactive_tab_text(),
+            theme::BG_TAB_SELECTED,
+        );
+        x += face.slot;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PreviewSince {
+    target: SlotKey,
+    since: f64,
+}
+
+fn group_preview_id() -> egui::Id {
+    egui::Id::unique("made-group-preview")
+}
+
+/// How far the group-drop preview of `target` has faded in, eased; `0` and
+/// the memory cleared when there is no target. A new target starts over.
+fn group_preview_progress(ctx: &egui::Context, target: Option<SlotKey>) -> f32 {
+    let Some(target) = target else {
+        ctx.data_mut(|data| data.remove::<PreviewSince>(group_preview_id()));
+        return 0.0;
+    };
+    let now = ctx.input(|input| input.time);
+    let since = match ctx.data(|data| data.get_temp::<PreviewSince>(group_preview_id())) {
+        Some(known) if known.target == target => known.since,
+        _ => {
+            ctx.data_mut(|data| {
+                data.insert_temp(group_preview_id(), PreviewSince { target, since: now });
+            });
+            now
+        }
+    };
+    let time = f64::from(motion_time(ctx, GROUP_PREVIEW_TIME));
+    if time <= 0.0 {
+        return 1.0;
+    }
+    let progress = ((now - since) / time).clamp(0.0, 1.0) as f32;
+    if progress < 1.0 {
+        ctx.request_repaint();
+    }
+    egui::emath::easing::quadratic_out(progress)
+}
+
+/// The preview of a group drop: the leading icons of everything that would
+/// join, faded at the target's right edge where they will land, over a patch
+/// of the target's fill that hides its label end, dots and close. The target
+/// keeps its size.
+fn paint_group_preview(
+    ctx: &egui::Context,
+    target: egui::Rect,
+    moving: &[&WorkspaceTabInfo],
+    progress: f32,
+) {
+    if moving.is_empty() || progress <= 0.0 {
+        return;
+    }
+    // At most half the target, 4px of it padding: icon targets shrink to 18px
+    // and then only as many icons as fit are shown, the first always.
+    let room = target.width() * 0.5 - 4.0;
+    let slot = (room / moving.len() as f32).clamp(GROUP_ICON_SLOT_MIN, GROUP_ICON_EXTENT);
+    let pad = icon_trailing_pad(slot, target.height());
+    let shown = (((room - pad) / slot).floor() as usize).clamp(1, moving.len());
+    let moving = &moving[..shown];
+    let icons_left = target.right() - icon_extent(slot, shown, target.height());
+    let patch = egui::Rect::from_min_max(
+        egui::pos2((icons_left - 4.0).max(target.left()), target.top()),
+        target.right_bottom(),
+    );
+    let layer = drag_layer();
+    ctx.layer_painter(layer).rect_filled(
+        patch,
+        CornerRadius::same(6),
+        fade_color(theme::ACCENT_TINT, progress),
+    );
+    let mut ui = Ui::new(
+        ctx.clone(),
+        egui::Id::unique("made-group-preview-icons"),
+        UiBuilder::new().layer_id(layer).max_rect(patch),
+    );
+    ui.set_opacity(GROUP_PREVIEW_OPACITY * progress);
+    let mut x = icons_left;
+    for tab in moving {
+        let cell = egui::Rect::from_min_size(
+            egui::pos2(x, target.center().y - GROUP_ICON_EXTENT / 2.0),
+            egui::vec2(slot, GROUP_ICON_EXTENT),
+        );
+        let icon =
+            egui::Rect::from_center_size(cell.center(), egui::Vec2::splat(WORKSPACE_TAB_ICON_SIZE));
+        paint_tab_leading(&ui, icon, tab, theme::TEXT_PRIMARY, theme::ACCENT_TINT);
+        x += slot;
+    }
+}
+
+/// The `ACCENT` outline of the tab that releasing would group with. It sits in
+/// the drag layer, above the ghost, so the target stays unmistakable where the
+/// ghost covers it; the tab's own `ACCENT_TINT` fill lies beneath.
+fn paint_group_target(ctx: &egui::Context, geometry: &StripGeometry, target: usize) {
+    let Some((_, rect)) = geometry.slots.iter().find(|(index, _)| *index == target) else {
+        return;
+    };
+    ctx.layer_painter(drag_layer()).rect_stroke(
+        *rect,
+        CornerRadius::same(6),
+        Stroke::new(2.0, theme::ACCENT),
+        StrokeKind::Inside,
+    );
+}
+
+fn group_refocus_id() -> egui::Id {
+    egui::Id::unique("made-group-refocus")
+}
+
+/// Give a group tab the keyboard focus a member activated by the keyboard
+/// took, once the selection reset of the swap has run.
+fn track_group_focus(ctx: &egui::Context) {
+    if let Some(id) = ctx.data(|data| data.get_temp::<egui::Id>(group_refocus_id())) {
+        ctx.data_mut(|data| data.remove::<egui::Id>(group_refocus_id()));
+        ctx.memory_mut(|memory| memory.request_focus(id));
+    }
+}
+
+/// A member icon swapped the focused member by keyboard: the keyboard stays on
+/// the group tab. A pointer click leaves the focus where a
+/// plain tab click does, on the terminal, and does not call this.
+fn keep_group_focus(ctx: &egui::Context, group: GroupId) {
+    ctx.data_mut(|data| data.insert_temp(group_refocus_id(), group_tab_id(group)));
+}
+
+/// The context menu of a group tab or member icon, opened by secondary click,
+/// the Menu key or Shift+F10 on the focused element. A primary click neither
+/// opens nor toggles it. A pointer-opened menu stays where it opened; one
+/// opened by keyboard anchors to the widget.
+fn group_context_menu(
+    response: &egui::Response,
+    member: WorkspaceId,
+    group: GroupId,
+    frame: &mut StripFrame,
+) {
+    let keyboard = response.has_focus()
+        && response.ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Menu,
+                        pressed: true,
+                        ..
+                    } | egui::Event::Key {
+                        key: egui::Key::F10,
+                        pressed: true,
+                        modifiers: egui::Modifiers { shift: true, .. },
+                        ..
+                    }
+                )
+            })
+        });
+    let pointer = response.secondary_clicked();
+    let popup_id = response.id.with("made-tab-menu");
+    let from_keyboard_id = popup_id.with("keyboard");
+    if keyboard || pointer {
+        response
+            .ctx
+            .data_mut(|data| data.insert_temp(from_keyboard_id, keyboard && !pointer));
+    }
+    let anchored_to_widget = response
+        .ctx
+        .data(|data| data.get_temp::<bool>(from_keyboard_id))
+        .unwrap_or(false);
+    let popup = egui::Popup::menu(response)
+        .id(popup_id)
+        .open_memory((keyboard || pointer).then_some(egui::SetOpenCommand::Bool(true)));
+    let popup = if anchored_to_widget {
+        popup.anchor(response.rect)
+    } else {
+        popup.at_pointer_fixed()
+    };
+    popup.show(|ui| {
+        ui.set_min_width(148.0);
+        for (id, label, chosen) in [
+            (tab_menu_remove_id(), "Remove from group", 0),
+            (tab_menu_ungroup_id(), "Ungroup", 1),
+        ] {
+            let item = theme::ghost_action(ui, id, label, false, 26.0, theme::BG_CARD);
+            if item.activated {
+                match chosen {
+                    0 => frame.remove_from_group = Some(member),
+                    _ => frame.ungroup = Some(group),
+                }
+                ui.close();
+            }
+        }
+    });
+}
+
+/// Paint a tab's leading icon: the program mark or the terminal glyph, and the
+/// SSH host badge on a remote tab. `cutout` is the fill behind the badge.
+fn paint_tab_leading(
+    ui: &Ui,
+    icon_rect: egui::Rect,
+    tab: &WorkspaceTabInfo,
+    color: Color32,
+    cutout: Color32,
+) {
+    if let Some(brand) = &tab.brand {
+        match mark_leading(brand.entry.descriptor().mark) {
+            theme::MenuLeading::Image { uri, bytes } => {
+                egui::Image::from_bytes(uri, bytes).paint_at(ui, icon_rect);
+            }
+            theme::MenuLeading::Glyph(glyph) => {
+                theme::paint_icon(ui.painter(), icon_rect, glyph, color);
+            }
+        }
+    } else {
+        theme::paint_icon(ui.painter(), icon_rect, theme::IconGlyph::Terminal, color);
+    }
+    if let Some(host) = &tab.ssh {
+        ui.painter().extend(theme::ssh_tab_badge_shapes(
+            ssh_tab_badge_center(icon_rect),
+            host.state,
+            cutout,
+            color,
+        ));
+    }
+}
+
+/// The rectangle of a tab's 16px leading icon inside its plain portion.
+fn tab_icon_rect(plain: egui::Rect) -> egui::Rect {
+    egui::Rect::from_center_size(
+        egui::pos2(
+            plain.left() + WORKSPACE_TAB_INSET + WORKSPACE_TAB_ICON_SIZE * 0.5,
+            plain.center().y,
+        ),
+        egui::Vec2::splat(WORKSPACE_TAB_ICON_SIZE),
+    )
+}
+
+/// Paint a tab's label inside its plain portion, ellipsized to its width.
+fn paint_tab_label(
+    ui: &Ui,
+    plain: egui::Rect,
+    tab: &WorkspaceTabInfo,
+    active: bool,
+    color: Color32,
+) {
+    let font = FontId::proportional(if active {
+        theme::TAB_SELECTED_FONT_SIZE
+    } else {
+        theme::TAB_FONT_SIZE
+    });
+    let label_width = workspace_tab_label_width(plain.width(), tab.sessions.len());
+    let job = theme::ellipsized_job(sanitize_display(&tab.label, 80), font, color, label_width);
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        egui::pos2(
+            plain.left() + WORKSPACE_TAB_INSET + WORKSPACE_TAB_ICON_SLOT,
+            plain.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        color,
+    );
+}
+
+/// Run `paint` with its opacity multiplied by `factor`.
+fn with_opacity(ui: &mut Ui, factor: f32, paint: impl FnOnce(&mut Ui)) {
+    let outer = ui.opacity();
+    ui.multiply_opacity(factor);
+    paint(ui);
+    ui.set_opacity(outer);
+}
+
+/// Opaque `over` mixed into `under` by `share`.
+fn blend(under: Color32, over: Color32, share: f32) -> Color32 {
+    let mix = |under: u8, over: u8| {
+        (f32::from(under) * (1.0 - share) + f32::from(over) * share).round() as u8
+    };
+    Color32::from_rgb(
+        mix(under.r(), over.r()),
+        mix(under.g(), over.g()),
+        mix(under.b(), over.b()),
+    )
+}
+
+/// The fill behind a hovered member icon, over a tab painted with `under`.
+/// `BORDER_CONTROL` at a share keeps the fill clear of the idle, hover and
+/// selected tab fills, which `BG_HOVER` is not.
+fn member_icon_backdrop(under: Color32) -> Color32 {
+    blend(under, theme::BORDER_CONTROL, MEMBER_ICON_HOVER_SHARE)
+}
+
+/// A focus swap in a group tab: the member that was focused, and how far the
+/// motion has come, eased.
+struct SwapMotion {
+    old: WorkspaceId,
+    progress: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SwapAnim {
+    old: WorkspaceId,
+    new: WorkspaceId,
+    start: f64,
+}
+
+/// What a group looked like the last frame: its focus and member order.
+#[derive(Debug, Clone)]
+struct GroupMemo {
+    focused: WorkspaceId,
+    members: Vec<WorkspaceId>,
+}
+
+/// The strip's swap bookkeeping, one `ctx.data` entry holding exactly the
+/// groups of the last frame, so closed groups leave no entry behind.
+#[derive(Debug, Clone, Default)]
+struct SwapState {
+    groups: Vec<(GroupId, GroupMemo)>,
+    anims: Vec<(GroupId, SwapAnim)>,
+}
+
+fn swap_state_id() -> egui::Id {
+    egui::Id::unique("made-group-swaps")
+}
+
+/// Whether `members` is `before` with `old` and `new` exchanged, which is
+/// what activating a member does; a merge or a removal is not.
+fn exchanged(
+    before: &[WorkspaceId],
+    members: &[WorkspaceId],
+    old: WorkspaceId,
+    new: WorkspaceId,
+) -> bool {
+    before.len() == members.len()
+        && before.iter().zip(members).all(|(was, now)| {
+            if *was == old {
+                *now == new
+            } else if *was == new {
+                *now == old
+            } else {
+                now == was
+            }
+        })
+}
+
+/// Start the motion of a group whose focus moved by swapping two members, and
+/// drop motions whose group or members changed or that ran their course. With
+/// animation disabled in the style nothing starts.
+fn track_focus_swaps(ctx: &egui::Context, slots: &[Slot]) {
+    let now = ctx.input(|input| input.time);
+    let enabled = motion_time(ctx, 1.0) > 0.0;
+    let before = ctx
+        .data(|data| data.get_temp::<SwapState>(swap_state_id()))
+        .unwrap_or_default();
+    let mut next = SwapState::default();
+    for slot in slots {
+        let Slot::Group {
+            id,
+            members,
+            focused,
+        } = slot
+        else {
+            continue;
+        };
+        let mut anim = before
+            .anims
+            .iter()
+            .find(|(group, _)| group == id)
+            .map(|(_, anim)| *anim);
+        let was = before
+            .groups
+            .iter()
+            .find(|(group, _)| group == id)
+            .map(|(_, memo)| memo);
+        if let Some(was) = was.filter(|was| enabled && was.focused != *focused) {
+            if exchanged(&was.members, members, was.focused, *focused) {
+                anim = Some(SwapAnim {
+                    old: was.focused,
+                    new: *focused,
+                    start: now,
+                });
+            }
+        }
+        let anim = anim.filter(|anim| {
+            anim.new == *focused && members.contains(&anim.old) && now - anim.start < SWAP_TIME
+        });
+        next.groups.push((
+            *id,
+            GroupMemo {
+                focused: *focused,
+                members: members.clone(),
+            },
+        ));
+        next.anims.extend(anim.map(|anim| (*id, anim)));
+    }
+    ctx.data_mut(|data| data.insert_temp(swap_state_id(), next));
+}
+
+/// The running focus-swap motion of `group`, if any. Asks for the next frame
+/// while it runs, and only then.
+fn swap_motion(ctx: &egui::Context, group: GroupId) -> Option<SwapMotion> {
+    let state = ctx.data(|data| data.get_temp::<SwapState>(swap_state_id()))?;
+    let anim = state
+        .anims
+        .iter()
+        .find(|(id, _)| *id == group)
+        .map(|(_, anim)| *anim)?;
+    let elapsed = ctx.input(|input| input.time) - anim.start;
+    ctx.request_repaint();
+    Some(SwapMotion {
+        old: anim.old,
+        progress: egui::emath::easing::quadratic_out((elapsed / SWAP_TIME).clamp(0.0, 1.0) as f32),
+    })
+}
+
+/// Enter or Space on the focused widget.
+fn keyboard_activation(ui: &Ui, response: &egui::Response) -> bool {
+    response.has_focus()
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+        })
+}
+
+/// The tooltip of a member icon: the member's label, its session summary, then
+/// the lines its plain tab tooltip shows, without the summary again.
+fn member_icon_tooltip(tab: &WorkspaceTabInfo, summary: Option<&str>) -> String {
+    let mut lines = vec![sanitize_display(&tab.label, 80)];
+    lines.extend(summary.map(str::to_owned));
+    lines.extend(workspace_tab_tooltip(tab, None));
+    lines.join("\n")
+}
+
+/// One member icon of a group tab: a 24px-high target around the member's
+/// leading icon. A click or Enter or Space selects the member; a drag extracts
+/// it. Hovering paints a rounded fill behind the icon and never recolors it.
+/// `fade` is the opacity of a swap motion's fade-in, `1` at rest.
+fn member_icon_ui(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    tab: &WorkspaceTabInfo,
+    group: GroupId,
+    (tab_fill, fade): (Color32, f32),
+    strip: &StripView,
+    frame: &mut StripFrame,
+) {
+    let response = ui.interact(rect, group_member_icon_id(tab.id), Sense::click_and_drag());
+    let hovered = response.hovered();
+    let outer_opacity = ui.opacity();
+    if strip.drag.dimmed == Some(DragSource::Member(tab.id)) {
+        ui.set_opacity(0.5);
+    }
+    // The member that just lost the focus fades in where it landed.
+    ui.multiply_opacity(fade);
+    let behind = if hovered {
+        member_icon_backdrop(tab_fill)
+    } else {
+        tab_fill
+    };
+    // The fill is a square around the 16px icon, centered in the target, so
+    // the gaps around it read the same on every side.
+    let fill = egui::Rect::from_center_size(
+        rect.center(),
+        egui::Vec2::splat(rect.width().min(MEMBER_ICON_FILL)),
+    );
+    let outer_clip = ui.clip_rect();
+    if hovered {
+        ui.painter()
+            .rect_filled(fill, CornerRadius::same(4), behind);
+        // The SSH badge's cutout ring stays inside the fill it matches.
+        ui.set_clip_rect(outer_clip.intersect(fill));
+    }
+    let icon_rect =
+        egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(WORKSPACE_TAB_ICON_SIZE));
+    paint_tab_leading(ui, icon_rect, tab, theme::inactive_tab_text(), behind);
+    ui.set_clip_rect(outer_clip);
+    if response.has_focus() {
+        theme::paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(4));
+    }
+    ui.set_opacity(outer_opacity);
+    let summary = sessions_summary(&tab.sessions);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            workspace_tab_name(tab, summary.as_deref()),
+        )
+    });
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        // The ghost is the member's own tab, held by its leading icon.
+        let held = ui
+            .input(|input| input.pointer.press_origin())
+            .unwrap_or(rect.center())
+            - rect.center();
+        frame.drag_started = Some(DragStart {
+            source: DragSource::Member(tab.id),
+            grab: egui::vec2(
+                WORKSPACE_TAB_INSET + WORKSPACE_TAB_ICON_SIZE * 0.5,
+                strip.layout.tab_height / 2.0,
+            ) + held,
+        });
+    }
+    if response.drag_stopped() {
+        frame.drag_stopped = Some(DragSource::Member(tab.id));
+    }
+    let keyboard = keyboard_activation(ui, &response);
+    if response.clicked() || keyboard {
+        frame.activate = Some(tab.id);
+        if keyboard {
+            keep_group_focus(ui.ctx(), group);
+        }
+    }
+    group_context_menu(&response, tab.id, group, frame);
+    response.on_hover_text(member_icon_tooltip(tab, summary.as_deref()));
 }
 
 fn paint_workspace_tab_session_dots(
@@ -3570,24 +4879,68 @@ fn paint_workspace_tab_session_dots(
     }
 }
 
+/// Paint and interact with one slot of the strip: a plain tab, or a group tab
+/// that shows its focused member as its plain tab followed by the other
+/// members' icons. Returns the slot's rectangle.
 fn workspace_tab_ui(
     ui: &mut Ui,
-    tab: &WorkspaceTabInfo,
-    width: f32,
-    layout: &Layout,
-    active: bool,
-    all_tabs: &[WorkspaceTabInfo],
-    visible: &[usize],
-) -> (bool, bool) {
+    view: &SlotView,
+    plan: &SlotPlan,
+    strip: &StripView,
+    (focus_cycle, position): (&[egui::Id], usize),
+    frame: &mut StripFrame,
+) -> egui::Rect {
+    let StripView {
+        layout,
+        active,
+        drag,
+    } = strip;
+    let tab = view.tab;
+    let group = match view.slot {
+        Slot::Group { id, .. } => Some(*id),
+        Slot::Single(_) => None,
+    };
+    let active = *active == Some(tab.id);
+    let icons = &view.others[..plan.shown];
+    let width = plan.width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, layout.tab_height), Sense::hover());
-    let response = ui.interact(rect, workspace_tab_id(tab.id), Sense::click());
+    // The focused member paints and acts as its plain tab in the leading
+    // portion; the member icons occupy the remainder.
+    let plain = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.right() - plan.icon_extent(), rect.bottom()),
+    );
+    let source = DragSource::Slot(view.slot.key());
+    let outer_opacity = ui.opacity();
+    if drag.dimmed == Some(source) {
+        ui.set_opacity(0.5);
+    }
+    // Click and drag on the body and on the close target: a click-only close
+    // above the body would hand a drag that starts on it to the body.
+    let response = ui.interact(plain, tab_slot_id(view.slot), Sense::click_and_drag());
     let close_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.right() - 13.0, rect.center().y),
+        egui::pos2(plain.right() - 13.0, plain.center().y),
         egui::vec2(24.0, layout.tab_height.max(24.0)),
     );
     let close_response = ui
-        .interact(close_rect, workspace_tab_close_id(tab.id), Sense::click())
+        .interact(
+            close_rect,
+            tab_slot_close_id(view.slot),
+            Sense::click_and_drag(),
+        )
         .on_hover_text("Close workspace");
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        let press = ui
+            .input(|input| input.pointer.press_origin())
+            .unwrap_or(rect.center());
+        frame.drag_started = Some(DragStart {
+            source,
+            grab: press - rect.min,
+        });
+    }
+    if response.drag_stopped() {
+        frame.drag_stopped = Some(source);
+    }
     // The close affordance is part of the tab's pointer-over state: hovering
     // only the X still applies the parent tab hover fill and label, but the parent
     // path tooltip is suppressed so the close tooltip is the one shown.
@@ -3595,12 +4948,15 @@ fn workspace_tab_ui(
     let hovered = response.hovered() || close_hovered;
     let close_visible = hovered || response.has_focus() || close_response.has_focus();
     let close_reveal = ui.ctx().animate_bool_with_time_and_easing(
-        workspace_tab_close_reveal_id(tab.id),
+        tab_slot_id(view.slot).with("close-reveal"),
         close_visible,
         WORKSPACE_TAB_CLOSE_FADE_TIME,
         egui::emath::easing::quadratic_out,
     );
-    let fill = if active {
+    let group_target = drag_group_target(drag, view.index, rect);
+    let fill = if group_target {
+        theme::ACCENT_TINT
+    } else if active {
         theme::BG_TAB_SELECTED
     } else if hovered {
         theme::BG_TAB_HOVER
@@ -3628,64 +4984,49 @@ fn workspace_tab_ui(
             workspace_tab_name(tab, session_summary.as_deref()),
         )
     });
-    let label_left = rect.left() + WORKSPACE_TAB_INSET + WORKSPACE_TAB_ICON_SLOT;
-    let label_width = workspace_tab_label_width(rect.width(), tab.sessions.len());
     let color = if active || hovered {
         theme::TEXT_PRIMARY
     } else {
         theme::inactive_tab_text()
     };
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(
-            rect.left() + WORKSPACE_TAB_INSET + WORKSPACE_TAB_ICON_SIZE * 0.5,
-            rect.center().y,
-        ),
-        egui::Vec2::splat(WORKSPACE_TAB_ICON_SIZE),
-    );
-    if let Some(brand) = &tab.brand {
-        match mark_leading(brand.entry.descriptor().mark) {
-            theme::MenuLeading::Image { uri, bytes } => {
-                egui::Image::from_bytes(uri, bytes).paint_at(ui, icon_rect);
-            }
-            theme::MenuLeading::Glyph(glyph) => {
-                theme::paint_icon(ui.painter(), icon_rect, glyph, color);
-            }
+    let icon_rect = tab_icon_rect(plain);
+    // The SSH badge's cutout ring takes the tab's own fill; the idle fill is
+    // translucent, so its opaque backdrop stands in.
+    let cutout = if group_target {
+        theme::ACCENT_TINT
+    } else if active {
+        theme::BG_TAB_SELECTED
+    } else if hovered {
+        theme::BG_TAB_HOVER
+    } else {
+        theme::BG_CLEAR_SOLID
+    };
+    // A focus swap: the previous focus fades out here while its icon fades in
+    // where the activated icon was, and the label crossfades.
+    let swap = group
+        .and_then(|group| swap_motion(ui.ctx(), group))
+        .and_then(|swap| {
+            let old = view.others.iter().find(|other| other.id == swap.old)?;
+            Some((*old, swap.progress))
+        });
+    match swap {
+        Some((old, progress)) => {
+            with_opacity(ui, 1.0 - progress, |ui| {
+                paint_tab_leading(ui, icon_rect, old, color, cutout);
+                paint_tab_label(ui, plain, old, active, color);
+            });
+            with_opacity(ui, progress, |ui| {
+                paint_tab_label(ui, plain, tab, active, color)
+            });
         }
-    } else {
-        theme::paint_icon(ui.painter(), icon_rect, theme::IconGlyph::Terminal, color);
+        None => {
+            paint_tab_leading(ui, icon_rect, tab, color, cutout);
+            paint_tab_label(ui, plain, tab, active, color);
+        }
     }
-    if let Some(host) = &tab.ssh {
-        // The cutout ring takes the tab's own fill; the idle fill is
-        // translucent, so its opaque backdrop stands in.
-        let cutout = if active {
-            theme::BG_TAB_SELECTED
-        } else if hovered {
-            theme::BG_TAB_HOVER
-        } else {
-            theme::BG_CLEAR_SOLID
-        };
-        ui.painter().extend(theme::ssh_tab_badge_shapes(
-            ssh_tab_badge_center(icon_rect),
-            host.state,
-            cutout,
-            color,
-        ));
-    }
-    let font = FontId::proportional(if active {
-        theme::TAB_SELECTED_FONT_SIZE
-    } else {
-        theme::TAB_FONT_SIZE
-    });
-    let job = theme::ellipsized_job(sanitize_display(&tab.label, 80), font, color, label_width);
-    let galley = ui.painter().layout_job(job);
-    ui.painter().galley(
-        egui::pos2(label_left, rect.center().y - galley.size().y / 2.0),
-        galley,
-        color,
-    );
     let dots_fade = 1.0 - close_reveal;
     if dots_fade > 0.0 {
-        paint_workspace_tab_session_dots(ui, rect, &tab.sessions, dots_fade);
+        paint_workspace_tab_session_dots(ui, plain, &tab.sessions, dots_fade);
     }
     if close_reveal > 0.0 {
         let close_color = if close_hovered {
@@ -3701,12 +5042,43 @@ fn workspace_tab_ui(
             fade_color(close_color, close_reveal),
         );
     }
+    if let Some(group) = group {
+        let mut x = plain.right();
+        let cell = |x: f32| {
+            egui::Rect::from_min_size(
+                egui::pos2(x, rect.center().y - GROUP_ICON_EXTENT / 2.0),
+                egui::vec2(plan.slot, GROUP_ICON_EXTENT),
+            )
+        };
+        let mut from = None;
+        for icon in icons {
+            let rect = cell(x);
+            if swap.is_some_and(|(old, _)| old.id == icon.id) {
+                from = Some(rect.center());
+            }
+            let fade = swap
+                .filter(|(old, _)| old.id == icon.id)
+                .map_or(1.0, |(_, progress)| progress);
+            member_icon_ui(ui, rect, icon, group, (cutout, fade), strip, frame);
+            x += plan.slot;
+        }
+        // The activated member's icon slides from where it was to the leading
+        // slot, over the fading ones.
+        if let Some((_, progress)) = swap {
+            let from = from.unwrap_or(egui::pos2(plain.right(), plain.center().y));
+            let center = from.lerp(icon_rect.center(), progress);
+            let slide = egui::Rect::from_center_size(center, icon_rect.size());
+            let tone = theme::inactive_tab_text().lerp_to_gamma(color, progress);
+            paint_tab_leading(ui, slide, tab, tone, cutout);
+        }
+    }
     if response.has_focus() {
         theme::paint_focus_ring(ui, rect, CornerRadius::same(6), theme::BG_CLEAR);
     }
     if close_response.has_focus() {
         theme::paint_inside_focus_ring(ui.painter(), close_rect.shrink(1.0), CornerRadius::same(4));
     }
+    ui.set_opacity(outer_opacity);
     // A branded tab omits the workspace path. With no sessions the summary is
     // empty, so the tab has no parent tooltip.
     let tooltip = workspace_tab_tooltip(tab, session_summary.as_deref());
@@ -3717,20 +5089,18 @@ fn workspace_tab_ui(
     } else {
         response
     };
-    let keyboard = tab_response.has_focus()
-        && ui.input(|input| {
-            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
-        });
-    let close_keyboard = close_response.has_focus()
-        && ui.input(|input| {
-            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
-        });
+    if let Some(group) = group {
+        group_context_menu(&tab_response, tab.id, group, frame);
+    }
+    let keyboard = keyboard_activation(ui, &tab_response);
+    let close_keyboard = keyboard_activation(ui, &close_response);
     if tab_response.has_focus()
         && ui.input(|input| {
             input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace)
         })
     {
-        return (false, true);
+        frame.close = Some(tab.id);
+        return rect;
     }
     if tab_response.has_focus() {
         let step = if ui.input(|input| input.key_pressed(egui::Key::ArrowLeft)) {
@@ -3741,22 +5111,17 @@ fn workspace_tab_ui(
             None
         };
         if let Some(step) = step {
-            if let Some(position) = visible.iter().position(|visible_index| {
-                all_tabs
-                    .get(*visible_index)
-                    .is_some_and(|item| item.id == tab.id)
-            }) {
-                let next = (position as isize + step).rem_euclid(visible.len() as isize) as usize;
-                if let Some(next_tab) = visible.get(next).and_then(|index| all_tabs.get(*index)) {
-                    ui.memory_mut(|memory| memory.request_focus(workspace_tab_id(next_tab.id)));
-                }
-            }
+            let next = (position as isize + step).rem_euclid(focus_cycle.len() as isize) as usize;
+            ui.memory_mut(|memory| memory.request_focus(focus_cycle[next]));
         }
     }
-    (
-        (tab_response.clicked() || keyboard) && !close_keyboard,
-        close_response.clicked() || close_keyboard,
-    )
+    if (tab_response.clicked() || keyboard) && !close_keyboard {
+        frame.activate = Some(tab.id);
+    }
+    if close_response.clicked() || close_keyboard {
+        frame.close = Some(tab.id);
+    }
+    rect
 }
 
 struct DiagnosticsUiCache {
@@ -3782,6 +5147,9 @@ fn about_open_id() -> egui::Id {
 
 /// Smooth reveal time for the About diagnostics detail.
 const ABOUT_REVEAL_TIME: f32 = 0.22;
+/// Gap between the title-bar band and the expanded About card; more than the
+/// 5px pointer margin egui keeps around a window.
+const ABOUT_BAND_CLEARANCE: f32 = 8.0;
 
 fn diagnostics_metrics_cache_id(pane_id: &str) -> egui::Id {
     egui::Id::unique(("made-diagnostics-metrics", pane_id))
@@ -4664,7 +6032,11 @@ impl Workbench {
         let mut detail_visible = self.about_diagnostics_visible;
         // The compact card fits the Updates section and its confirmation.
         let collapsed_height = 220.0 + updates_section_height(updates);
-        let expanded_height = (content.height() - 48.0).max(360.0);
+        // The expanded card leaves the title-bar band and egui's 5px pointer
+        // margin around the window clear, so the wordmark that closes About
+        // and the caption buttons stay reachable.
+        let expanded_height =
+            (content.height() - 2.0 * (layout.content_top() + ABOUT_BAND_CLEARANCE)).max(360.0);
         let reveal_id = egui::Id::unique((
             "made-about-diagnostics-reveal",
             self.pane_id(),
@@ -6830,6 +8202,130 @@ mod tests {
         });
         assert!(attention_badge, "attention badge must survive tab polish");
         assert!(unread_badge, "unread badge must survive tab polish");
+    }
+
+    #[test]
+    fn tab_strip_group_icons_shrink_the_focused_portion_then_the_slots_then_drop() {
+        // A 26px tab: the last icon's fill ends one trailing pixel (and, for
+        // a 24px target, 2px of target padding) before the edge, so its right
+        // gap equals its top gap; the pad is (tab height - target) / 2.
+        let plan = |others, plain, min, limit| group_icon_plan(others, plain, min, limit, 26.0);
+        // Room to spare: nothing shrinks, no cap.
+        assert_eq!(plan(0, 150.0, 96.0, 600.0), (150.0, 24.0, 0));
+        assert_eq!(plan(12, 150.0, 96.0, 600.0), (150.0, 24.0, 12));
+        // The focused portion shrinks first, never below its minimum; four
+        // 24px targets and the 1px pad take 97px.
+        assert_eq!(plan(4, 150.0, 96.0, 220.0), (123.0, 24.0, 4));
+        assert_eq!(plan(4, 150.0, 96.0, 193.0), (96.0, 24.0, 4));
+        // Then the icon targets, from 24px down to 18px (4px pad at 18).
+        assert_eq!(plan(4, 150.0, 96.0, 182.5), (96.0, 21.0, 4));
+        assert_eq!(plan(4, 150.0, 96.0, 172.0), (96.0, 18.0, 4));
+        // Only then trailing icons drop out.
+        assert_eq!(plan(4, 150.0, 96.0, 150.0), (96.0, 18.0, 2));
+        assert_eq!(plan(4, 150.0, 96.0, 90.0), (96.0, 18.0, 0));
+        // A tab already at its minimum width keeps it.
+        assert_eq!(plan(2, 90.0, 96.0, 100.0), (90.0, 18.0, 0));
+        // A compact 24px tab needs no pad at 24px targets.
+        assert_eq!(
+            group_icon_plan(4, 150.0, 96.0, 192.0, 24.0),
+            (96.0, 24.0, 4)
+        );
+        // The last fill's right gap equals its top gap at every target width.
+        for tab_height in [26.0_f32, 24.0] {
+            for slot in [18.0_f32, 19.5, 21.0, 24.0] {
+                let fill = slot.min(MEMBER_ICON_FILL);
+                let right = (slot - fill) / 2.0 + icon_trailing_pad(slot, tab_height);
+                let top = (tab_height - fill) / 2.0;
+                assert!((right - top).abs() < 0.001, "{tab_height} {slot}");
+                assert!(fill >= WORKSPACE_TAB_ICON_SIZE + 2.0 - 0.001);
+            }
+        }
+        for (tab_height, limit) in [26.0, 24.0]
+            .into_iter()
+            .flat_map(|height| (0..500).step_by(7).map(move |limit| (height, limit as f32)))
+        {
+            for others in 0..12 {
+                let (plain, slot, shown) = group_icon_plan(others, 150.0, 96.0, limit, tab_height);
+                assert!((96.0..=150.0).contains(&plain), "{plain}");
+                assert!(
+                    (GROUP_ICON_SLOT_MIN..=GROUP_ICON_EXTENT).contains(&slot),
+                    "{slot}"
+                );
+                assert!(shown <= others);
+                if shown == others {
+                    let width = plain + icon_extent(slot, shown, tab_height);
+                    let floor = 96.0 + icon_extent(GROUP_ICON_SLOT_MIN, others, tab_height);
+                    assert!(width <= limit.max(floor) + 0.01, "{width} in {limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tab_strip_drop_aim_zones_gaps_and_empty_space() {
+        use egui::{pos2, Rect};
+        let strip = Rect::from_min_max(pos2(0.0, 0.0), pos2(500.0, 38.0));
+        let tab = |left: f32| Rect::from_min_max(pos2(left, 6.0), pos2(left + 100.0, 32.0));
+        // Slots 0, 1, 3 visible; slot 2 is hidden between slots 1 and 3.
+        let visible = [(0, tab(0.0)), (1, tab(110.0)), (3, tab(220.0))];
+        let from_tab = DragOrigin {
+            slot: 0,
+            member: false,
+        };
+        let aim =
+            |x: f32, origin: DragOrigin| drop_aim(Some(pos2(x, 20.0)), strip, &visible, origin);
+        // Over its own slot: no outcome.
+        assert_eq!(aim(50.0, from_tab), (DropOutcome::None, Some(0)));
+        assert_eq!(aim(5.0, from_tab).0, DropOutcome::None);
+        // Slot 1: left quarter and gap reorder, the center groups.
+        assert_eq!(
+            aim(115.0, from_tab),
+            (DropOutcome::Reorder { before: 1 }, Some(1))
+        );
+        assert_eq!(
+            aim(160.0, from_tab),
+            (DropOutcome::Group { target: 1 }, Some(1))
+        );
+        assert_eq!(
+            aim(205.0, from_tab),
+            (DropOutcome::Reorder { before: 2 }, Some(1))
+        );
+        // The gap between slots 1 and 3 inserts before the right-hand tab.
+        assert_eq!(
+            aim(215.0, from_tab),
+            (DropOutcome::Reorder { before: 3 }, None)
+        );
+        // Empty strip space after the last visible tab: after it, before the
+        // hidden ones.
+        assert_eq!(
+            aim(450.0, from_tab),
+            (DropOutcome::Reorder { before: 4 }, None)
+        );
+        // Outside the strip, no outcome.
+        assert_eq!(
+            drop_aim(Some(pos2(450.0, 80.0)), strip, &visible, from_tab).0,
+            DropOutcome::None
+        );
+        assert_eq!(
+            drop_aim(None, strip, &visible, from_tab).0,
+            DropOutcome::None
+        );
+        // A member icon of slot 1: no outcome at its group's center, extract
+        // before or after at its edges.
+        let from_member = DragOrigin {
+            slot: 1,
+            member: true,
+        };
+        assert_eq!(aim(160.0, from_member).0, DropOutcome::None);
+        assert_eq!(
+            aim(115.0, from_member).0,
+            DropOutcome::Reorder { before: 1 }
+        );
+        assert_eq!(
+            aim(205.0, from_member).0,
+            DropOutcome::Reorder { before: 2 }
+        );
+        assert_eq!(aim(50.0, from_member).0, DropOutcome::Group { target: 0 });
     }
 
     #[test]

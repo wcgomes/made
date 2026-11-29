@@ -24,10 +24,12 @@ use crate::open_workspace::{
     ConnectionState as HostConnection, HostButton, HostId, LaunchKind, OpenWorkspace,
 };
 use crate::ssh_servers::{PrivateMetadataStorage, ProbeAttempt, ServerMetadata, ServerRegistry};
+use crate::tab_strip::{Slot, TabStrip};
 use crate::theme;
 use crate::tui::TerminalTarget;
 use crate::ui;
 use crate::updates::{UpdateAction, UpdatePanel, UpdateScheduler};
+use crate::window_chrome::{self, ChromeLayout, ViewportFacts, WindowRequest};
 use crate::workbench::{platform_family_label, Workbench};
 use crate::workspace::{
     LaunchPlan, WorkspaceError, WorkspaceLaunch, WorkspaceSelection, WorkspaceSource,
@@ -56,13 +58,34 @@ pub fn app_icon() -> egui::IconData {
 /// `clipboard_shortcuts` must stay disabled: egui-winit otherwise consumes
 /// Ctrl/Cmd+C/X/V before the terminal input encoder sees them.
 pub fn native_options() -> eframe::NativeOptions {
+    native_options_for(PlatformFamily::current())
+}
+
+/// [`native_options`] for one platform family.
+///
+/// The main window shows no operating-system title bar: the header band is the
+/// title bar (`window_chrome`). macOS keeps its decorations, so the native
+/// traffic lights, resize edges and fullscreen stay, and extends the content
+/// under a transparent title bar with the title text hidden. Windows and Linux
+/// have no decorations and draw their own caption buttons and resize ring. The
+/// window keeps the title `Made` on every family so the task bar and window
+/// switchers name it.
+fn native_options_for(family: PlatformFamily) -> eframe::NativeOptions {
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Made")
+        .with_icon(app_icon())
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([720.0, 480.0])
+        .with_transparent(theme::TRANSLUCENT_WINDOW);
+    let viewport = match family {
+        PlatformFamily::MacOs => viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false),
+        PlatformFamily::Windows | PlatformFamily::Linux => viewport.with_decorations(false),
+    };
     eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Made")
-            .with_icon(app_icon())
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([720.0, 480.0])
-            .with_transparent(theme::TRANSLUCENT_WINDOW),
+        viewport,
         clipboard_shortcuts: false,
         wgpu_options: wgpu_options(),
         ..Default::default()
@@ -267,7 +290,7 @@ struct SmokeState {
 
 /// Stable process-local workspace identity; never reused after close.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WorkspaceId(u64);
+pub struct WorkspaceId(pub(crate) u64);
 
 impl WorkspaceId {
     /// Numeric identity for diagnostics and widget scopes.
@@ -332,6 +355,17 @@ fn load_ssh_registry() -> Result<ServerRegistry<PrivateMetadataStorage>, String>
 pub struct AppModel {
     launch: WorkspaceLaunch,
     workspaces: Vec<(WorkspaceId, Workbench)>,
+    /// Strip order and groups of the open workspaces; `workspaces` keeps
+    /// creation order.
+    tab_strip: TabStrip,
+    /// The platform family whose window chrome is drawn; tests set it to
+    /// exercise every family on any host.
+    chrome_family: PlatformFamily,
+    /// Measured macOS strip inset; `None` until the traffic lights have been
+    /// positioned and read, then the fallback span applies.
+    traffic_light_inset: Option<f32>,
+    /// Requests for the native window, drained by the shell after the frame.
+    window_requests: Vec<WindowRequest>,
     workspace_sources: Vec<(WorkspaceId, WorkspaceSource)>,
     active: Option<WorkspaceId>,
     next_workspace: u64,
@@ -473,6 +507,10 @@ impl AppModel {
         Self {
             launch,
             workspaces: Vec::new(),
+            tab_strip: TabStrip::default(),
+            chrome_family: PlatformFamily::current(),
+            traffic_light_inset: None,
+            window_requests: Vec::new(),
             workspace_sources: Vec::new(),
             active: None,
             next_workspace: 1,
@@ -588,9 +626,47 @@ impl AppModel {
         self.workspace_mut(id)
     }
 
-    /// All live workspace identities, in tab order.
+    /// All live workspace identities, in creation order. The strip order is
+    /// [`Self::tab_slots`].
     pub fn workspace_ids(&self) -> impl Iterator<Item = WorkspaceId> + '_ {
         self.workspaces.iter().map(|(id, _)| *id)
+    }
+
+    /// The tabs of the strip in order: plain workspaces and groups.
+    pub fn tab_slots(&self) -> &[Slot] {
+        self.tab_strip.slots()
+    }
+
+    /// Move the tab at `slot` before the tab at `before` (`tab_slots().len()`
+    /// for the end). Presentation only: no workspace or selection changes.
+    pub fn reorder_tab(&mut self, slot: usize, before: usize) -> bool {
+        self.tab_strip.reorder(slot, before)
+    }
+
+    /// Merge the tab at `source` into the tab at `target`. The selected
+    /// workspace stays focused in its group.
+    pub fn group_tabs(&mut self, source: usize, target: usize) -> bool {
+        self.tab_strip.group(source, target, self.active)
+    }
+
+    /// Move one member of a group into the tab at `target`.
+    pub fn join_tab_group(&mut self, member: WorkspaceId, target: usize) -> bool {
+        self.tab_strip.join(member, target, self.active)
+    }
+
+    /// Make a group member a plain tab before the tab at `before`.
+    pub fn extract_tab_member(&mut self, member: WorkspaceId, before: usize) -> bool {
+        self.tab_strip.extract(member, before)
+    }
+
+    /// Make a group member a plain tab right after its group.
+    pub fn remove_from_group(&mut self, member: WorkspaceId) -> bool {
+        self.tab_strip.remove_from_group(member)
+    }
+
+    /// Turn the group at `slot` into plain tabs in member order.
+    pub fn ungroup_tab(&mut self, slot: usize) -> bool {
+        self.tab_strip.ungroup(slot)
     }
 
     /// Number of live workspace owners.
@@ -1574,6 +1650,8 @@ impl AppModel {
         if self.workspace(id).is_none() {
             return false;
         }
+        // Every selection path keeps a group's selected member focused.
+        self.tab_strip.focus(id);
         if self.workspace(id).is_some_and(Workbench::is_remote) {
             if let Some(workbench) = self.workbench_mut() {
                 workbench.set_visible(false);
@@ -1627,6 +1705,7 @@ impl AppModel {
             return false;
         };
         let (_, mut workbench) = self.workspaces.remove(index);
+        let outcome = self.tab_strip.close(id);
         self.workspace_sources.retain(|(key, _)| *key != id);
         if let Some(watch) = workbench.take_remote_close() {
             self.remote_closes.push(watch);
@@ -1638,11 +1717,8 @@ impl AppModel {
         if self.active == Some(id) {
             self.reset_ui_focus = true;
             self.active = None;
-            if let Some((next, _)) = self
-                .workspaces
-                .get(index.min(self.workspaces.len().saturating_sub(1)))
-            {
-                self.switch_workspace(*next);
+            if let Some(next) = outcome.selected_after {
+                self.switch_workspace(next);
             } else {
                 self.begin_new_workspace();
             }
@@ -1690,6 +1766,7 @@ impl AppModel {
         workbench.set_visible(false);
         workbench.set_visible(true);
         self.workspaces.push((id, workbench));
+        self.tab_strip.open(id);
         self.workspace_sources.push((id, source));
         self.active = Some(id);
         self.reset_ui_focus = true;
@@ -1713,6 +1790,35 @@ impl AppModel {
     /// Store the one-shot native backdrop result supplied by the window shell.
     pub fn set_native_backdrop(&mut self, status: NativeBackdropStatus) {
         self.native_backdrop = status;
+    }
+
+    /// The family whose title-bar chrome is drawn. Tests set another family to
+    /// exercise the caption buttons and the resize ring on any host.
+    pub fn set_chrome_family(&mut self, family: PlatformFamily) {
+        self.chrome_family = family;
+    }
+
+    /// Publish the measured macOS strip inset (`window_chrome::traffic_light_inset`).
+    pub fn set_traffic_light_inset(&mut self, inset: f32) {
+        self.traffic_light_inset = Some(inset);
+    }
+
+    /// The title-bar geometry of this frame, from the window size and state.
+    pub fn chrome_layout(&self, ctx: &egui::Context) -> ChromeLayout {
+        let window = ctx.content_rect();
+        let layout = theme::Layout::for_window(window.width(), window.height());
+        ChromeLayout::new(
+            self.chrome_family,
+            window,
+            &layout,
+            ViewportFacts::read(ctx),
+            self.traffic_light_inset,
+        )
+    }
+
+    /// Drain the requests that need the native window (zoom on macOS).
+    pub fn take_window_requests(&mut self) -> Vec<WindowRequest> {
+        std::mem::take(&mut self.window_requests)
     }
 
     /// Open an already validated plan, for example a selected picker entry.
@@ -2136,13 +2242,28 @@ impl AppModel {
         theme::sync_text_color_transfer(ui.ctx());
         ui::install_ssh_field_focus(ui.ctx());
         self.sync_screen(ui.ctx());
+        let chrome = self.chrome_layout(ui.ctx());
+        window_chrome::paint_outline(ui, &chrome);
+        self.screen_ui(ui, &chrome);
+        // Registered last, so the ring beats whatever card, tab or terminal
+        // reaches into its 6px; popups and tooltips sit in higher layers.
+        window_chrome::resize_ring(ui, &chrome);
+    }
+
+    /// The current screen under the title bar.
+    fn screen_ui(&mut self, ui: &mut egui::Ui, chrome: &ChromeLayout) {
         if self.is_picker() {
             ui::picker_ui(self, ui);
+            self.finish_band(ui, chrome, &[]);
             return;
         }
-        if ui::workspace_strip(self, ui) {
+        let strip = ui::workspace_strip(self, ui, chrome);
+        if strip.about {
             self.show_about = !self.show_about;
         }
+        // The caption buttons follow the strip, so they come after the
+        // Explorer toggle in Tab order.
+        self.finish_band(ui, chrome, &strip.extents);
         self.sync_screen(ui.ctx());
         if self.is_picker() {
             return;
@@ -2174,6 +2295,13 @@ impl AppModel {
         if !actions.is_empty() {
             let ctx = ui.ctx().clone();
             self.handle_update_actions(&ctx, &actions);
+        }
+    }
+
+    /// Register the window-drag handles and the caption buttons.
+    fn finish_band(&mut self, ui: &mut egui::Ui, chrome: &ChromeLayout, extents: &[egui::Rect]) {
+        if let Some(request) = window_chrome::after_strip(ui, chrome, extents) {
+            self.window_requests.push(request);
         }
     }
 
@@ -4597,6 +4725,63 @@ mod tests {
     use super::*;
     use made_platform::native_backdrop::NativeBackdropKind;
 
+    const FAMILIES: [PlatformFamily; 3] = [
+        PlatformFamily::MacOs,
+        PlatformFamily::Windows,
+        PlatformFamily::Linux,
+    ];
+
+    #[test]
+    fn native_options_macos_keeps_the_frame_and_extends_content_under_a_transparent_title_bar() {
+        let viewport = native_options_for(PlatformFamily::MacOs).viewport;
+        assert_ne!(viewport.decorations, Some(false), "the traffic lights stay");
+        assert_eq!(viewport.fullsize_content_view, Some(true));
+        assert_eq!(
+            viewport.titlebar_shown,
+            Some(false),
+            "a transparent title bar"
+        );
+        assert_eq!(
+            viewport.title_shown,
+            Some(false),
+            "the title text is hidden"
+        );
+        assert_ne!(viewport.titlebar_buttons_shown, Some(false));
+    }
+
+    #[test]
+    fn native_options_windows_and_linux_have_no_decorations() {
+        for family in [PlatformFamily::Windows, PlatformFamily::Linux] {
+            let viewport = native_options_for(family).viewport;
+            assert_eq!(viewport.decorations, Some(false), "{family:?}");
+            assert_eq!(viewport.fullsize_content_view, None, "{family:?}");
+            assert_eq!(viewport.titlebar_shown, None, "{family:?}");
+            assert_eq!(viewport.title_shown, None, "{family:?}");
+        }
+    }
+
+    #[test]
+    fn native_options_every_family_keeps_the_title_size_and_transparency() {
+        for family in FAMILIES {
+            let options = native_options_for(family);
+            let viewport = &options.viewport;
+            assert_eq!(viewport.title.as_deref(), Some("Made"), "{family:?}");
+            assert_eq!(viewport.min_inner_size, Some(egui::vec2(720.0, 480.0)));
+            assert_eq!(viewport.inner_size, Some(egui::vec2(1280.0, 800.0)));
+            assert_eq!(viewport.transparent, Some(theme::TRANSLUCENT_WINDOW));
+            assert!(viewport.icon.is_some());
+            assert!(!options.clipboard_shortcuts);
+        }
+        // The shipped options are the current family's.
+        let current = native_options();
+        let expected = native_options_for(PlatformFamily::current());
+        assert_eq!(current.viewport.decorations, expected.viewport.decorations);
+        assert_eq!(
+            current.viewport.fullsize_content_view,
+            expected.viewport.fullsize_content_view
+        );
+    }
+
     #[test]
     fn native_backdrop_status_is_stored_and_exposed() {
         let temp = tempfile::tempdir().unwrap();
@@ -4663,11 +4848,13 @@ mod tests {
         };
         // The first pass only sizes the floating area.
         let mut output = ctx.run_ui(raw.clone(), |ui| {
-            crate::ui::workspace_strip(&mut model, ui);
+            let chrome = model.chrome_layout(ui.ctx());
+            crate::ui::workspace_strip(&mut model, ui, &chrome);
         });
         output.textures_delta.clear();
         let mut output = ctx.run_ui(raw, |ui| {
-            crate::ui::workspace_strip(&mut model, ui);
+            let chrome = model.chrome_layout(ui.ctx());
+            crate::ui::workspace_strip(&mut model, ui, &chrome);
         });
         output.textures_delta.clear();
         fn find(shape: &egui::Shape) -> Option<egui::Rect> {

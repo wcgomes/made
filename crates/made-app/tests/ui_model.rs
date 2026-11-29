@@ -16,11 +16,15 @@ use made_app::explorer_view::{ExplorerPane, PreviewAction};
 use made_app::integrations::claude_code;
 use made_app::integrations::grok::{self, GrokDiagnosticsHold, GrokRunningHold};
 use made_app::integrations::{IntegrationRef, CLAUDE_CODE, GROK, OPENCODE};
+use made_app::tab_strip::Slot;
 use made_app::ui::{
     about_diagnostics_toggle_id, diagnostics_copy_id, diagnostics_previous_log_copy_id,
     diagnostics_previous_log_path_id, explorer_splitter_id, picker_control_id,
     picker_current_target, picker_list_id, picker_path_id, ssh_field_id, top_action_id,
     top_workspace_action_id, workspace_tab_close_id, workspace_tab_id,
+};
+use made_app::ui::{
+    group_member_icon_id, tab_menu_remove_id, tab_menu_ungroup_id, tab_slot_close_id, tab_slot_id,
 };
 use made_app::workbench::LeftSurface;
 use made_app::workspace::{
@@ -266,6 +270,13 @@ struct Headless {
     started: Instant,
     frame: u64,
     last_time: f64,
+    /// Window state fed to every frame, as the real viewport reports it.
+    maximized: bool,
+    fullscreen: bool,
+    /// Whether the window has the keyboard focus.
+    window_focused: bool,
+    /// Viewport commands the frames sent since the last `take_commands`.
+    commands: Vec<egui::ViewportCommand>,
 }
 
 impl Headless {
@@ -280,6 +291,21 @@ impl Headless {
             started: Instant::now(),
             frame: 0,
             last_time: 0.0,
+            maximized: false,
+            fullscreen: false,
+            window_focused: true,
+            commands: Vec::new(),
+        }
+    }
+
+    /// The viewport commands sent since the last call.
+    fn take_commands(&mut self) -> Vec<egui::ViewportCommand> {
+        std::mem::take(&mut self.commands)
+    }
+
+    fn collect_commands(&mut self, output: &egui::FullOutput) {
+        if let Some(root) = output.viewport_output.get(&egui::ViewportId::ROOT) {
+            self.commands.extend(root.commands.iter().cloned());
         }
     }
 
@@ -288,7 +314,7 @@ impl Headless {
         let wall = self.started.elapsed().as_secs_f64();
         let time = wall.max(self.last_time);
         self.last_time = time;
-        egui::RawInput {
+        let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(self.width, self.height),
@@ -296,7 +322,12 @@ impl Headless {
             time: Some(time),
             events,
             ..Default::default()
-        }
+        };
+        let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+        viewport.maximized = Some(self.maximized);
+        viewport.fullscreen = Some(self.fullscreen);
+        viewport.focused = Some(self.window_focused);
+        raw
     }
 
     fn render(&mut self) -> egui::FullOutput {
@@ -304,6 +335,7 @@ impl Headless {
         let raw = self.raw(Vec::new());
         let mut output = self.ctx.run_ui(raw, |ui| self.model.ui(ui));
         output.textures_delta.clear();
+        self.collect_commands(&output);
         output
     }
 
@@ -312,6 +344,7 @@ impl Headless {
         let raw = self.raw(events);
         let mut output = self.ctx.run_ui(raw, |ui| self.model.ui(ui));
         output.textures_delta.clear();
+        self.collect_commands(&output);
         output
     }
 
@@ -324,6 +357,7 @@ impl Headless {
         raw.time = Some(time);
         let mut output = self.ctx.run_ui(raw, |ui| self.model.ui(ui));
         output.textures_delta.clear();
+        self.collect_commands(&output);
         output
     }
 
@@ -332,6 +366,7 @@ impl Headless {
         let raw = self.raw(events);
         let mut output = self.ctx.run_ui(raw, |ui| self.model.ui(ui));
         output.textures_delta.clear();
+        self.collect_commands(&output);
         output
     }
 
@@ -361,6 +396,51 @@ impl Headless {
         self.render_events(vec![pointer_button(start, true)]);
         self.render_events(vec![egui::Event::PointerMoved(end)]);
         self.render_events(vec![pointer_button(end, false)]);
+    }
+
+    /// Move the pointer to `position` and press the primary button there.
+    fn press_at(&mut self, position: egui::Pos2) -> egui::FullOutput {
+        self.render();
+        self.render();
+        self.render_events(vec![egui::Event::PointerMoved(position)]);
+        self.render_events(vec![pointer_button(position, true)])
+    }
+
+    /// Move the held pointer from `from` to `to` in small steps, then settle
+    /// one frame there. Returns that last frame.
+    fn pointer_to(&mut self, from: egui::Pos2, to: egui::Pos2) -> egui::FullOutput {
+        let steps = ((to - from).length() / 5.0).ceil().max(1.0) as usize;
+        for step in 1..=steps {
+            let position = from + (to - from) * (step as f32 / steps as f32);
+            self.render_events(vec![egui::Event::PointerMoved(position)]);
+        }
+        self.render_events(vec![egui::Event::PointerMoved(to)])
+    }
+
+    fn release_at(&mut self, position: egui::Pos2) -> egui::FullOutput {
+        self.render_events(vec![pointer_button(position, false)])
+    }
+
+    /// Press on the center of `id`, move to `to` in steps and release there.
+    fn drag_to(&mut self, id: egui::Id, to: egui::Pos2) {
+        self.render();
+        self.render();
+        let from = self.response(id).rect.center();
+        self.press_at(from);
+        self.pointer_to(from, to);
+        self.release_at(to);
+        self.render();
+    }
+
+    /// Press Escape for one frame (the key stays down until released).
+    fn escape_down(&mut self) -> egui::FullOutput {
+        self.render_events(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }])
     }
 
     fn focus(&mut self, id: egui::Id) {
@@ -800,11 +880,23 @@ fn has_stroke_color(output: &egui::FullOutput, color: egui::Color32) -> bool {
         .any(|clipped| visit(&clipped.shape, color))
 }
 
+/// The Linux window outline: a transparent 1px `BORDER` stroke around the
+/// whole window, drawn from the window's origin (no card or band border is).
+fn is_window_outline(shape: &egui::epaint::RectShape) -> bool {
+    shape.rect.min == egui::Pos2::ZERO
+        && shape.fill == egui::Color32::TRANSPARENT
+        && shape.stroke.width == 1.0
+        && shape.stroke.color == made_app::theme::BORDER
+}
+
 fn shape_hits_point(output: &egui::FullOutput, point: egui::Pos2) -> bool {
     fn visit(shape: &egui::Shape, point: egui::Pos2) -> bool {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().any(|shape| visit(shape, point)),
             egui::Shape::Noop | egui::Shape::Callback(_) => false,
+            // The window outline bounds the whole window but paints only its
+            // edge.
+            egui::Shape::Rect(rect) if is_window_outline(rect) => false,
             _ => shape.visual_bounding_rect().contains(point),
         }
     }
@@ -1759,6 +1851,7 @@ fn quiet_workspace_chrome_has_no_default_technical_status() {
             rect.rect.top() < header_bottom
                 && rect.stroke.color == made_app::theme::BORDER
                 && rect.rect.width() > 500.0
+                && !is_window_outline(rect)
         }),
         "floating header must not paint a band border"
     );
@@ -3816,8 +3909,12 @@ fn header_places_tabs_left_and_wordmark_before_icons() {
         let explorer = headless
             .response(top_workspace_action_id(beta_id, "explorer"))
             .rect;
-        let content_left = layout.gutter;
-        let content_right = width - layout.gutter;
+        // Tabs start at the gutter, or past the traffic lights on macOS.
+        let content_left = headless.model.chrome_layout(&headless.ctx).strip_left();
+        let content_right = headless
+            .model
+            .chrome_layout(&headless.ctx)
+            .icon_group_right();
 
         assert!(
             headless
@@ -4086,7 +4183,6 @@ fn header_plus_precedes_overflow_and_both_stay_reachable() {
             "explorer",
         ))
         .rect;
-    let layout = made_app::theme::Layout::for_window(720.0, 480.0);
     let gap = made_app::theme::wordmark_gap(true);
     let active = headless
         .model
@@ -4117,8 +4213,9 @@ fn header_plus_precedes_overflow_and_both_stay_reachable() {
         })
         .min_by(|left, right| left.left().total_cmp(&right.left()))
         .expect("visible tab");
+    let content_left = headless.model.chrome_layout(&headless.ctx).strip_left();
     assert!(
-        (first_visible.left() - layout.gutter).abs() < 0.75,
+        (first_visible.left() - content_left).abs() < 0.75,
         "first visible tab must start at the header content left: {first_visible:?}"
     );
     let visible_tabs: Vec<egui::Rect> = ids
@@ -7207,10 +7304,10 @@ fn workspace_strip_budget_keeps_controls_inside_and_non_overlapping() {
         (
             720.0,
             480.0,
+            // Three tabs fit even where the macOS traffic lights take 74px.
             vec![
                 "a".to_owned(),
                 "b".to_owned(),
-                "c".to_owned(),
                 "long-active-workspace-name".to_owned(),
             ],
         ),
@@ -12295,8 +12392,10 @@ fn open_workspace_card_grows_with_the_window_as_conditional_glass() {
     }
     for (width, height) in [(1280.0, 800.0), (1920.0, 1080.0), (720.0, 480.0)] {
         let (margin_x, margin_y) = made_app::ui::open_workspace_card_margins(width < 900.0);
+        // The top edge is the larger of the margin and the title-bar band.
+        let top = margin_y.max(made_app::theme::Layout::for_window(width, height).content_top());
         let expected = egui::Rect::from_min_max(
-            egui::pos2(margin_x, margin_y),
+            egui::pos2(margin_x, top),
             egui::pos2(width - margin_x, height - margin_y),
         );
         // Backdrop only, then opened over a live workspace.
@@ -14457,4 +14556,4231 @@ fn ssh_tabs_show_a_host_badge_that_changes_shape_when_disconnected() {
         (remote_tab.width() - width_before).abs() < 0.01,
         "no width change"
     );
+}
+
+// ── Tab groups: model behavior (tab_groups_*) ───────────────────────────────
+
+/// `count` shell workspaces in separate folders, opened in order with the
+/// last one selected, each shell running.
+fn running_workspaces(
+    width: f32,
+    height: f32,
+    count: usize,
+) -> (tempfile::TempDir, Headless, Vec<WorkspaceId>) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    let mut ids = Vec::new();
+    for index in 0..count {
+        let root = fixture_workspace(temp.path(), &format!("tab-{index}"), "main.rs");
+        ids.push(open_workspace(&mut model, &root));
+    }
+    let mut headless = Headless::new(model, width, height);
+    for id in &ids {
+        headless.pump_until(|model| {
+            model
+                .workspace(*id)
+                .and_then(Workbench::terminal)
+                .is_some_and(made_app::TerminalPane::is_running)
+        });
+    }
+    (temp, headless, ids)
+}
+
+/// The members of every slot in strip order; a plain tab has one.
+fn slot_members(model: &AppModel) -> Vec<Vec<WorkspaceId>> {
+    model
+        .tab_slots()
+        .iter()
+        .map(|slot| slot.members().to_vec())
+        .collect()
+}
+
+/// The focused member of the group at `index`.
+fn group_focus(model: &AppModel, index: usize) -> WorkspaceId {
+    match &model.tab_slots()[index] {
+        Slot::Group { focused, .. } => *focused,
+        other => panic!("slot {index} is not a group: {other:?}"),
+    }
+}
+
+/// Make the tabs at `ids` one group, selecting `ids[0]` first so it is the
+/// focused member.
+fn group_all(model: &mut AppModel, ids: &[WorkspaceId]) {
+    let slot_of = |model: &AppModel, id: WorkspaceId| {
+        model
+            .tab_slots()
+            .iter()
+            .position(|slot| slot.members().contains(&id))
+            .unwrap()
+    };
+    assert!(model.switch_workspace(ids[0]));
+    for id in &ids[1..] {
+        let (from, at) = (slot_of(model, *id), slot_of(model, ids[0]));
+        assert!(model.group_tabs(from, at));
+    }
+}
+
+/// Spec `Selection after closing follows strip order`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_selection_after_closing_follows_strip_order() {
+    if isolated("tab_groups_selection_after_closing_follows_strip_order") {
+        return;
+    }
+    // Opened A, B, C, then B dragged to the front: B, A, C with A selected.
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    assert!(headless.model.reorder_tab(1, 0));
+    assert_eq!(slot_members(&headless.model), [[b], [a], [c]]);
+    assert!(headless.model.switch_workspace(a));
+    assert!(headless.model.close_workspace(a));
+    assert_eq!(
+        headless.model.active_workspace_id(),
+        Some(c),
+        "the tab that follows A's slot"
+    );
+    assert!(headless.model.close_workspace(c));
+    assert_eq!(
+        headless.model.active_workspace_id(),
+        Some(b),
+        "the last slot selects the one that precedes it"
+    );
+    drop(headless);
+
+    // Second run: B, (A focused and selected, D), C.
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 4);
+    let (a, b, c, d) = (ids[0], ids[1], ids[2], ids[3]);
+    group_all(&mut headless.model, &[a, d]);
+    assert!(headless.model.reorder_tab(0, 2));
+    assert_eq!(
+        slot_members(&headless.model),
+        [vec![b], vec![a, d], vec![c]]
+    );
+    assert_eq!(headless.model.active_workspace_id(), Some(a));
+    assert!(headless.model.close_workspace(a));
+    assert_eq!(headless.model.active_workspace_id(), Some(d));
+    assert_eq!(slot_members(&headless.model), [[b], [d], [c]]);
+}
+
+/// Spec `Closing and exiting inside a group`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_closing_and_exiting_inside_a_group() {
+    if isolated("tab_groups_closing_and_exiting_inside_a_group") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    group_all(&mut headless.model, &[a, b, c]);
+    assert_eq!(slot_members(&headless.model), [vec![a, b, c]]);
+    assert_eq!(group_focus(&headless.model, 0), a);
+
+    assert!(headless.model.close_workspace(a));
+    assert_eq!(slot_members(&headless.model), [vec![b, c]]);
+    assert_eq!(group_focus(&headless.model, 0), b);
+    assert_eq!(headless.model.active_workspace_id(), Some(b));
+    assert!(
+        headless
+            .model
+            .workspace(c)
+            .and_then(Workbench::terminal)
+            .is_some_and(made_app::TerminalPane::is_running),
+        "closing A releases only A"
+    );
+
+    // B exits cleanly through the same path as an automatic close.
+    type_terminal_command(headless.model.workspace_mut(b).unwrap(), "exit");
+    headless.pump_until(|model| model.workspace(b).is_none());
+    assert_eq!(slot_members(&headless.model), [[c]]);
+    assert!(matches!(headless.model.tab_slots()[0], Slot::Single(_)));
+    assert_eq!(headless.model.active_workspace_id(), Some(c));
+
+    type_terminal_command(headless.model.workspace_mut(c).unwrap(), "exit");
+    headless.pump_until(|model| model.workspace_count() == 0);
+    assert!(
+        headless.model.is_picker(),
+        "the last member's exit returns to the picker"
+    );
+}
+
+/// Spec `Closing the focused member rotates focus`, with a plain tab beside
+/// the group and a focused member last in member order.
+#[cfg(unix)]
+#[test]
+fn tab_groups_closing_the_focused_member_rotates_focus() {
+    if isolated("tab_groups_closing_the_focused_member_rotates_focus") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 4);
+    let (a, b, c, d) = (ids[0], ids[1], ids[2], ids[3]);
+    group_all(&mut headless.model, &[a, b, c]);
+    assert_eq!(slot_members(&headless.model), [vec![a, b, c], vec![d]]);
+
+    assert!(headless.model.close_workspace(a));
+    assert_eq!(slot_members(&headless.model), [vec![b, c], vec![d]]);
+    assert_eq!(group_focus(&headless.model, 0), b);
+    assert_eq!(headless.model.active_workspace_id(), Some(b));
+
+    type_terminal_command(headless.model.workspace_mut(b).unwrap(), "exit");
+    headless.pump_until(|model| model.workspace(b).is_none());
+    assert_eq!(slot_members(&headless.model), [[c], [d]]);
+    assert_eq!(headless.model.active_workspace_id(), Some(c));
+    drop(headless);
+
+    // A focused member that is last in member order hands focus to the first.
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    group_all(&mut headless.model, &ids);
+    // Focusing the last member swaps it to the front: closing it hands focus
+    // to the member now next in order.
+    assert!(headless.model.switch_workspace(ids[2]));
+    assert_eq!(
+        slot_members(&headless.model),
+        [vec![ids[2], ids[1], ids[0]]]
+    );
+    assert!(headless.model.close_workspace(ids[2]));
+    assert_eq!(group_focus(&headless.model, 0), ids[1]);
+    assert_eq!(headless.model.active_workspace_id(), Some(ids[1]));
+}
+
+/// Spec `Closing a non-focused member changes only icons`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_closing_a_non_focused_member_changes_only_icons() {
+    if isolated("tab_groups_closing_a_non_focused_member_changes_only_icons") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    group_all(&mut headless.model, &[a, b, c]);
+    let pid = |model: &AppModel, id| {
+        model
+            .workspace(id)
+            .and_then(Workbench::terminal)
+            .and_then(made_app::TerminalPane::pid)
+    };
+    let a_pid = pid(&headless.model, a);
+
+    type_terminal_command(headless.model.workspace_mut(b).unwrap(), "exit");
+    headless.pump_until(|model| model.workspace(b).is_none());
+    assert_eq!(slot_members(&headless.model), [vec![a, c]]);
+    assert_eq!(group_focus(&headless.model, 0), a);
+    assert_eq!(headless.model.active_workspace_id(), Some(a));
+
+    assert!(headless.model.close_workspace(c));
+    assert_eq!(slot_members(&headless.model), [[a]]);
+    assert!(matches!(headless.model.tab_slots()[0], Slot::Single(_)));
+    assert_eq!(headless.model.active_workspace_id(), Some(a));
+    assert_eq!(pid(&headless.model, a), a_pid, "A was never restarted");
+}
+
+/// An automatic close of the focused member of a group that is not selected
+/// rotates that group's focus and leaves the selected workspace alone.
+#[cfg(unix)]
+#[test]
+fn tab_groups_auto_close_of_a_non_selected_groups_focused_member_keeps_selection() {
+    if isolated("tab_groups_auto_close_of_a_non_selected_groups_focused_member_keeps_selection") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    group_all(&mut headless.model, &[a, b]);
+    assert!(headless.model.switch_workspace(c));
+    assert_eq!(group_focus(&headless.model, 0), a);
+
+    type_terminal_command(headless.model.workspace_mut(a).unwrap(), "exit");
+    headless.pump_until(|model| model.workspace(a).is_none());
+    assert_eq!(headless.model.active_workspace_id(), Some(c));
+    assert_eq!(slot_members(&headless.model), [[b], [c]]);
+    assert!(matches!(headless.model.tab_slots()[0], Slot::Single(_)));
+}
+
+/// Spec `Closing the last workspace returns to the picker`, for a plain tab
+/// and for the only remaining member of a group.
+#[cfg(unix)]
+#[test]
+fn tab_groups_closing_the_last_workspace_returns_to_the_picker() {
+    if isolated("tab_groups_closing_the_last_workspace_returns_to_the_picker") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 2);
+    group_all(&mut headless.model, &ids);
+    assert!(headless.model.close_workspace(ids[0]));
+    assert!(!headless.model.is_picker());
+    assert!(headless.model.close_workspace(ids[1]));
+    assert!(headless.model.is_picker());
+    assert_eq!(headless.model.workspace_count(), 0);
+    assert!(headless.model.tab_slots().is_empty());
+    assert!(headless.model.workbench().is_none());
+}
+
+/// Spec `Reordering and grouping leave workspaces untouched`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_reordering_and_grouping_leave_workspaces_untouched() {
+    if isolated("tab_groups_reordering_and_grouping_leave_workspaces_untouched") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    let snapshot = |model: &AppModel| -> Vec<(Option<u32>, PathBuf, bool, Option<WorkspaceId>)> {
+        let mut rows: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let workbench = model.workspace(*id).unwrap();
+                let terminal = workbench.terminal().unwrap();
+                (
+                    terminal.pid(),
+                    workbench.shell_cwd().to_path_buf(),
+                    terminal.is_running(),
+                    model.active_workspace_id(),
+                )
+            })
+            .collect();
+        rows.sort_by_key(|row| row.0);
+        rows
+    };
+    let before = snapshot(&headless.model);
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    assert_eq!(headless.model.active_workspace_id(), Some(c));
+
+    let step = |headless: &mut Headless, name: &str, done: bool| {
+        assert!(done, "{name} changed the strip");
+        assert_eq!(snapshot(&headless.model), before, "{name}");
+        assert_eq!(headless.model.active_workspace_id(), Some(c), "{name}");
+    };
+    let done = headless.model.reorder_tab(0, 3);
+    step(&mut headless, "reorder", done);
+    assert_eq!(slot_members(&headless.model), [[b], [c], [a]]);
+    let done = headless.model.group_tabs(0, 1);
+    step(&mut headless, "group", done);
+    assert_eq!(slot_members(&headless.model), [vec![c, b], vec![a]]);
+    let done = headless.model.extract_tab_member(b, 2);
+    step(&mut headless, "extract", done);
+    assert_eq!(slot_members(&headless.model), [[c], [a], [b]]);
+    let done = headless.model.group_tabs(2, 0);
+    step(&mut headless, "group again", done);
+    let done = headless.model.join_tab_group(b, 1);
+    step(&mut headless, "join", done);
+    assert_eq!(slot_members(&headless.model), [vec![c], vec![a, b]]);
+    let done = headless.model.remove_from_group(b);
+    step(&mut headless, "remove from group", done);
+    let done = headless.model.group_tabs(0, 1);
+    step(&mut headless, "group a third time", done);
+    let done = headless.model.ungroup_tab(0);
+    step(&mut headless, "ungroup", done);
+    assert_eq!(slot_members(&headless.model), [[a], [c], [b]]);
+    for id in &ids {
+        assert!(headless.model.workspace(*id).is_some(), "none closed");
+    }
+}
+
+// ── Tab groups: strip interaction (tab_groups_*) ────────────────────────────
+
+fn tab_rect(headless: &Headless, id: WorkspaceId) -> egui::Rect {
+    headless.response(workspace_tab_id(id)).rect
+}
+
+/// The whole rectangle of the slot at `index`: a group tab's body and its
+/// member icons.
+fn slot_rect(headless: &Headless, index: usize) -> egui::Rect {
+    let slot = &headless.model.tab_slots()[index];
+    let mut rect = headless.response(tab_slot_id(slot)).rect;
+    if let Slot::Group {
+        members, focused, ..
+    } = slot
+    {
+        for member in members.iter().filter(|member| *member != focused) {
+            if let Some(icon) = headless.ctx.read_response(group_member_icon_id(*member)) {
+                rect = rect.union(icon.rect);
+            }
+        }
+    }
+    rect
+}
+
+/// The painted rectangle of the tab around `inside`: the smallest rounded
+/// tab fill containing it (a group tab's own rectangle reaches past its last
+/// icon by the trailing pad).
+fn painted_tab_rect(output: &egui::FullOutput, inside: egui::Rect) -> egui::Rect {
+    rect_shapes(output)
+        .into_iter()
+        .filter(|shape| {
+            shape.corner_radius == egui::CornerRadius::same(6)
+                && shape.rect.contains_rect(inside)
+                && shape.rect.height() < 30.0
+        })
+        .map(|shape| shape.rect)
+        .min_by(|left, right| left.area().total_cmp(&right.area()))
+        .expect("the tab's own fill")
+}
+
+/// The 2px `ACCENT` insertion bars of a frame.
+fn insertion_bars(output: &egui::FullOutput) -> Vec<egui::Rect> {
+    rects_with_fill(output, made_app::theme::ACCENT)
+        .into_iter()
+        .filter(|rect| (rect.width() - 2.0).abs() < 0.01 && rect.height() > 20.0)
+        .collect()
+}
+
+/// The `ACCENT_TINT` fills inside the header band.
+fn group_tints(output: &egui::FullOutput) -> Vec<egui::Rect> {
+    rects_with_fill(output, made_app::theme::ACCENT_TINT)
+        .into_iter()
+        .filter(|rect| rect.bottom() < 40.0)
+        .collect()
+}
+
+/// The strongest vertex alpha of each header text containing `needle`, in
+/// paint order: the painter's opacity multiplies the glyph colors.
+fn text_alphas(output: &egui::FullOutput, needle: &str, max_y: f32) -> Vec<u8> {
+    fn visit(shape: &egui::Shape, needle: &str, max_y: f32, found: &mut Vec<u8>) {
+        match shape {
+            egui::Shape::Text(text)
+                if text.pos.y <= max_y && text.galley.job.text.contains(needle) =>
+            {
+                let mut alpha = 0;
+                for row in &text.galley.rows {
+                    for vertex in &row.row.visuals.mesh.vertices {
+                        alpha = alpha.max(vertex.color.a());
+                    }
+                }
+                found.push(alpha);
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    visit(shape, needle, max_y, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for clipped in &output.shapes {
+        visit(&clipped.shape, needle, max_y, &mut found);
+    }
+    found
+}
+
+/// The rectangles of text shapes whose whole text is `text`, below `min_y`.
+fn exact_text_rects(output: &egui::FullOutput, text: &str, min_y: f32) -> Vec<egui::Rect> {
+    fn visit(shape: &egui::Shape, text: &str, min_y: f32, rects: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Text(shape) if shape.galley.job.text == text && shape.pos.y > min_y => {
+                rects.push(egui::Rect::from_min_size(shape.pos, shape.galley.size()));
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    visit(shape, text, min_y, rects);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut rects = Vec::new();
+    for clipped in &output.shapes {
+        visit(&clipped.shape, text, min_y, &mut rects);
+    }
+    rects
+}
+
+fn tab_widths(headless: &Headless, ids: &[WorkspaceId]) -> Vec<f32> {
+    ids.iter()
+        .map(|id| tab_rect(headless, *id).width())
+        .collect()
+}
+
+fn same_widths(left: &[f32], right: &[f32]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| (left - right).abs() < 0.01)
+}
+
+/// A point inside `rect` at `share` of its width and the vertical center.
+fn at_share(rect: egui::Rect, share: f32) -> egui::Pos2 {
+    egui::pos2(rect.left() + rect.width() * share, rect.center().y)
+}
+
+/// Spec `Reorder by drag shows an insertion bar and commits`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_reorder_by_drag_shows_an_insertion_bar_and_commits() {
+    if isolated("tab_groups_reorder_by_drag_shows_an_insertion_bar_and_commits") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 4);
+    let [a, b, c, d] = [ids[0], ids[1], ids[2], ids[3]];
+    assert!(headless.model.switch_workspace(c));
+    headless.render();
+    headless.render();
+    let widths = tab_widths(&headless, &ids);
+    let (a_rect, c_rect, d_rect) = (
+        tab_rect(&headless, a),
+        tab_rect(&headless, c),
+        tab_rect(&headless, d),
+    );
+    let start = a_rect.center();
+    let target = at_share(c_rect, 0.9);
+    headless.press_at(start);
+    let output = headless.pointer_to(start, target);
+    // The placeholder keeps the pressed tab's label at half its opaque
+    // primary alpha; the ghost paints the same label at full alpha above it.
+    let dragged = text_alphas(&output, "tab-0", 40.0);
+    assert_eq!(dragged.len(), 2, "placeholder and ghost: {dragged:?}");
+    assert!(
+        (i32::from(dragged[0]) - 128).abs() <= 2,
+        "the dragged slot paints at 50% opacity: {dragged:?}"
+    );
+    assert_eq!(dragged[1], 255, "the ghost is opaque");
+    assert!(
+        text_alphas(&output, "tab-1", 40.0)[0] > 150,
+        "other tabs keep their own opacity"
+    );
+    assert_eq!(
+        output.platform_output.cursor_icon,
+        egui::CursorIcon::Grabbing
+    );
+    let bars = insertion_bars(&output);
+    assert_eq!(bars.len(), 1, "one insertion bar: {bars:?}");
+    let boundary = (c_rect.right() + d_rect.left()) / 2.0;
+    assert!(
+        (bars[0].center().x - boundary).abs() < 0.6,
+        "the bar sits between C and D: {:?} vs {boundary}",
+        bars[0]
+    );
+    assert!(group_tints(&output).is_empty(), "no tint while reordering");
+    assert!(same_widths(&widths, &tab_widths(&headless, &ids)));
+    assert!(
+        headless.model.active_workspace_id() == Some(c),
+        "a drag selects nothing"
+    );
+
+    headless.release_at(target);
+    headless.render();
+    let after = headless.render();
+    assert_eq!(slot_members(&headless.model), [[b], [c], [a], [d]]);
+    assert_eq!(headless.model.active_workspace_id(), Some(c));
+    assert!(
+        insertion_bars(&after).is_empty(),
+        "no feedback after the drop"
+    );
+    assert!(same_widths(
+        &[widths[1], widths[2], widths[0], widths[3]],
+        &tab_widths(&headless, &[b, c, a, d]),
+    ));
+}
+
+/// Spec `A plain click still selects`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_plain_click_still_selects() {
+    if isolated("tab_groups_a_plain_click_still_selects") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 2);
+    let (a, b) = (ids[0], ids[1]);
+    assert!(headless.model.switch_workspace(a));
+    headless.render();
+    headless.render();
+    // Press and release within 6px: a click, as before.
+    let start = at_share(tab_rect(&headless, b), 0.3);
+    headless.press_at(start);
+    headless.pointer_to(start, start + egui::vec2(3.0, 0.0));
+    headless.release_at(start + egui::vec2(3.0, 0.0));
+    assert_eq!(headless.model.active_workspace_id(), Some(b));
+
+    // Press, move 20px and release over B: no selection and no reorder.
+    assert!(headless.model.switch_workspace(a));
+    headless.render();
+    headless.render();
+    let start = at_share(tab_rect(&headless, b), 0.3);
+    let end = start + egui::vec2(20.0, 0.0);
+    headless.press_at(start);
+    headless.pointer_to(start, end);
+    headless.release_at(end);
+    headless.render();
+    assert_eq!(headless.model.active_workspace_id(), Some(a));
+    assert_eq!(slot_members(&headless.model), [[a], [b]]);
+}
+
+/// Spec `Escape and release outside the strip cancel`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_escape_and_release_outside_the_strip_cancel() {
+    if isolated("tab_groups_escape_and_release_outside_the_strip_cancel") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    assert!(headless.model.switch_workspace(b));
+    // An open About card must survive the Escape.
+    headless.click(made_app::theme::wordmark_id());
+    assert!(output_text(&headless.render()).contains("Show diagnostics"));
+    let order = [[a], [b], [c]];
+
+    // Escape during the drag.
+    headless.render();
+    let start = tab_rect(&headless, a).center();
+    let over = at_share(tab_rect(&headless, c), 0.9);
+    headless.press_at(start);
+    let during = headless.pointer_to(start, over);
+    assert_eq!(insertion_bars(&during).len(), 1, "the drag is live");
+    let escaped = headless.escape_down();
+    assert!(
+        !headless
+            .ctx
+            .input(|input| input.key_pressed(egui::Key::Escape)),
+        "Escape is consumed by the drag, so the terminal never sees it"
+    );
+    assert!(insertion_bars(&escaped).is_empty() && group_tints(&escaped).is_empty());
+    let moved = headless.pointer_to(over, over + egui::vec2(-8.0, 0.0));
+    assert!(
+        insertion_bars(&moved).is_empty(),
+        "no feedback after Escape"
+    );
+    headless.release_at(over);
+    let after = headless.render();
+    assert_eq!(slot_members(&headless.model), order);
+    assert_eq!(headless.model.active_workspace_id(), Some(b));
+    assert!(
+        output_text(&after).contains("Show diagnostics"),
+        "Escape during a drag leaves the About card open"
+    );
+    // A plain Escape is not consumed: the control for the check above.
+    headless.render();
+    headless.escape_down();
+    assert!(headless
+        .ctx
+        .input(|input| input.key_pressed(egui::Key::Escape)));
+
+    // Release with the pointer over the terminal card.
+    headless.click(made_app::theme::wordmark_id());
+    headless.render();
+    let start = tab_rect(&headless, a).center();
+    headless.press_at(start);
+    headless.pointer_to(start, over);
+    let card = egui::pos2(500.0, 400.0);
+    let outside = headless.pointer_to(over, card);
+    assert!(
+        insertion_bars(&outside).is_empty(),
+        "no outcome outside the strip"
+    );
+    headless.release_at(card);
+    headless.render();
+    assert_eq!(slot_members(&headless.model), order);
+    assert_eq!(headless.model.active_workspace_id(), Some(b));
+}
+
+/// Spec `Reorder and group feedback are distinct`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_reorder_and_group_feedback_are_distinct() {
+    if isolated("tab_groups_reorder_and_group_feedback_are_distinct") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    let [a, b, c] = [ids[0], ids[1], ids[2]];
+    headless.render();
+    headless.render();
+    let (a_rect, b_rect, c_rect) = (
+        tab_rect(&headless, a),
+        tab_rect(&headless, b),
+        tab_rect(&headless, c),
+    );
+    let start = a_rect.center();
+    headless.press_at(start);
+    let mut pointer = start;
+    let mut go = |headless: &mut Headless, to: egui::Pos2| {
+        let output = headless.pointer_to(pointer, to);
+        pointer = to;
+        output
+    };
+    let left = go(&mut headless, at_share(b_rect, 0.1));
+    assert_eq!(insertion_bars(&left).len(), 1);
+    assert!(group_tints(&left).is_empty());
+    assert!(
+        (insertion_bars(&left)[0].center().x - (a_rect.right() + b_rect.left()) / 2.0).abs() < 0.6,
+        "the left quarter of B inserts before B"
+    );
+    let center = go(&mut headless, at_share(b_rect, 0.5));
+    assert!(
+        insertion_bars(&center).is_empty(),
+        "the center draws no bar"
+    );
+    let tints = group_tints(&center);
+    assert_eq!(tints.len(), 1);
+    assert!(
+        (tints[0].min - b_rect.min).length() < 0.6 && (tints[0].max - b_rect.max).length() < 0.6,
+        "the whole target tab is tinted: {:?} vs {b_rect:?}",
+        tints[0]
+    );
+    let right = go(&mut headless, at_share(b_rect, 0.9));
+    assert_eq!(insertion_bars(&right).len(), 1);
+    assert!(group_tints(&right).is_empty());
+    let gap = go(
+        &mut headless,
+        egui::pos2((b_rect.right() + c_rect.left()) / 2.0, b_rect.center().y),
+    );
+    assert_eq!(insertion_bars(&gap).len(), 1, "the gap reorders");
+    assert!(group_tints(&gap).is_empty());
+    // Over its own slot: no outcome and no feedback.
+    let own = go(&mut headless, at_share(a_rect, 0.5));
+    assert!(insertion_bars(&own).is_empty() && group_tints(&own).is_empty());
+    headless.release_at(pointer);
+}
+
+/// Spec `Releasing in empty strip space appends after the last visible tab`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_releasing_in_empty_strip_space_appends_after_the_last_visible_tab() {
+    if isolated("tab_groups_releasing_in_empty_strip_space_appends_after_the_last_visible_tab") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    let [a, b, c] = [ids[0], ids[1], ids[2]];
+    headless.render();
+    headless.render();
+    let plus = headless.response(top_action_id("open-folder")).rect;
+    let free = egui::pos2(plus.right() + 60.0, plus.center().y);
+    headless.drag_to(workspace_tab_id(a), free);
+    assert_eq!(slot_members(&headless.model), [[b], [c], [a]]);
+
+    // A second run releases over the terminal card: nothing changes.
+    headless.drag_to(workspace_tab_id(b), egui::pos2(500.0, 400.0));
+    assert_eq!(slot_members(&headless.model), [[b], [c], [a]]);
+    // The `+` control itself is part of the empty strip space.
+    headless.drag_to(workspace_tab_id(b), plus.center());
+    assert_eq!(slot_members(&headless.model), [[c], [a], [b]]);
+}
+
+/// Spec `Pressing the close affordance and moving does not drag`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_pressing_the_close_affordance_and_moving_does_not_drag() {
+    if isolated("tab_groups_pressing_the_close_affordance_and_moving_does_not_drag") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 2);
+    let (a, b) = (ids[0], ids[1]);
+    headless.render();
+    headless.render();
+    let close = headless.response(workspace_tab_close_id(a)).rect.center();
+    let end = close + egui::vec2(20.0, 0.0);
+    assert!(
+        tab_rect(&headless, b).contains(end),
+        "20px right of A's close lands over B"
+    );
+    headless.press_at(close);
+    let during = headless.pointer_to(close, end);
+    assert!(insertion_bars(&during).is_empty() && group_tints(&during).is_empty());
+    assert_ne!(
+        during.platform_output.cursor_icon,
+        egui::CursorIcon::Grabbing
+    );
+    headless.release_at(end);
+    headless.render();
+    assert_eq!(slot_members(&headless.model), [[a], [b]]);
+    assert_eq!(headless.model.workspace_count(), 2, "nothing closed");
+    assert_eq!(headless.model.active_workspace_id(), Some(b));
+}
+
+/// Spec `Dragging never touches processes or selection` (egui half).
+#[cfg(unix)]
+#[test]
+fn tab_groups_dragging_never_touches_processes_or_selection() {
+    if isolated("tab_groups_dragging_never_touches_processes_or_selection") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    let [a, b, c] = [ids[0], ids[1], ids[2]];
+    let snapshot = |headless: &Headless| -> Vec<(Option<u32>, PathBuf, bool)> {
+        ids.iter()
+            .map(|id| {
+                let workbench = headless.model.workspace(*id).unwrap();
+                let terminal = workbench.terminal().unwrap();
+                (
+                    terminal.pid(),
+                    workbench.shell_cwd().to_path_buf(),
+                    terminal.is_running(),
+                )
+            })
+            .collect()
+    };
+    let before = snapshot(&headless);
+    headless.render();
+    headless.render();
+    // Across each other, cancelled by Escape, and dropped after the last tab.
+    headless.drag_to(workspace_tab_id(a), at_share(tab_rect(&headless, c), 0.9));
+    let start = tab_rect(&headless, b).center();
+    let over = at_share(tab_rect(&headless, a), 0.5);
+    headless.press_at(start);
+    headless.pointer_to(start, over);
+    headless.escape_down();
+    headless.release_at(over);
+    headless.render();
+    let plus = headless.response(top_action_id("open-folder")).rect;
+    headless.drag_to(
+        workspace_tab_id(c),
+        egui::pos2(plus.right() + 60.0, plus.center().y),
+    );
+    assert_eq!(snapshot(&headless), before);
+    assert_eq!(headless.model.active_workspace_id(), Some(c));
+    assert_eq!(headless.model.workspace_count(), 3);
+}
+
+/// Spec `Order is not persisted`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_order_is_not_persisted() {
+    if isolated("tab_groups_order_is_not_persisted") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    assert!(headless.model.reorder_tab(0, 3));
+    assert!(headless.model.group_tabs(0, 1));
+    assert_ne!(
+        slot_members(&headless.model),
+        [[ids[0]], [ids[1]], [ids[2]]]
+    );
+    // A restart is a new model over the same folders: opening order, plain.
+    let temp = tempfile::tempdir().unwrap();
+    let mut restarted =
+        AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    let reopened: Vec<WorkspaceId> = (0..3)
+        .map(|index| {
+            let root = fixture_workspace(temp.path(), &format!("tab-{index}"), "main.rs");
+            open_workspace(&mut restarted, &root)
+        })
+        .collect();
+    assert_eq!(
+        slot_members(&restarted),
+        reopened.iter().map(|id| vec![*id]).collect::<Vec<_>>()
+    );
+    assert!(restarted
+        .tab_slots()
+        .iter()
+        .all(|slot| matches!(slot, Slot::Single(_))));
+    restarted.shutdown();
+}
+
+/// Spec `Dropping on the body groups, dropping at an edge reorders`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_dropping_on_the_body_groups_dropping_at_an_edge_reorders() {
+    if isolated("tab_groups_dropping_on_the_body_groups_dropping_at_an_edge_reorders") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    let [a, b, c] = [ids[0], ids[1], ids[2]];
+    assert!(headless.model.switch_workspace(a));
+    headless.render();
+    headless.render();
+    headless.drag_to(workspace_tab_id(c), tab_rect(&headless, b).center());
+    assert_eq!(slot_members(&headless.model), [vec![a], vec![b, c]]);
+    assert_eq!(group_focus(&headless.model, 1), b, "the target's focus");
+    headless.render();
+    let group = tab_slot_id(&headless.model.tab_slots()[1]);
+    let body = headless.response(group).rect;
+    let icon = headless.response(group_member_icon_id(c)).rect;
+    assert_eq!(body.size(), tab_rect(&headless, a).size().max(body.size()));
+    assert!(
+        (icon.left() - body.right()).abs() < 0.01 && icon.size() == egui::vec2(24.0, 24.0),
+        "C's icon follows B's tab portion: {icon:?} vs {body:?}"
+    );
+
+    // The group moves by its body to the left quarter of A.
+    let a_rect = tab_rect(&headless, a);
+    headless.drag_to(group, at_share(a_rect, 0.1));
+    assert_eq!(slot_members(&headless.model), [vec![b, c], vec![a]]);
+    assert_eq!(headless.model.active_workspace_id(), Some(a));
+}
+
+/// Spec `Hidden tabs are reached through visible neighbors`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_hidden_tabs_are_reached_through_visible_neighbors() {
+    if isolated("tab_groups_hidden_tabs_are_reached_through_visible_neighbors") {
+        return;
+    }
+    let overflowing = |selected: usize| {
+        let temp = tempfile::tempdir().unwrap();
+        let mut model =
+            AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+        // Enough tabs to overflow in every family: the caption buttons and the
+        // macOS traffic lights take different widths from the strip.
+        let ids: Vec<WorkspaceId> = (0..10)
+            .map(|index| {
+                let root = fixture_workspace(
+                    temp.path(),
+                    &format!("workspace-with-a-long-name-{index}"),
+                    "main.rs",
+                );
+                open_workspace(&mut model, &root)
+            })
+            .collect();
+        assert!(model.switch_workspace(ids[selected]));
+        let mut headless = Headless::new(model, 1280.0, 800.0);
+        headless.render();
+        headless.render();
+        (temp, headless, ids)
+    };
+    let visible = |headless: &Headless, ids: &[WorkspaceId]| -> Vec<usize> {
+        (0..ids.len())
+            .filter(|index| {
+                headless
+                    .ctx
+                    .read_response(workspace_tab_id(ids[*index]))
+                    .is_some()
+            })
+            .collect()
+    };
+    let overflow_order = |headless: &mut Headless, ids: &[WorkspaceId]| -> Vec<usize> {
+        headless.focus(top_action_id("workspace-overflow"));
+        headless.press_key(egui::Key::Enter);
+        let output = headless.render();
+        // The popup paints after the panels: its row is the last occurrence.
+        let mut rows: Vec<(f32, usize)> = (0..ids.len())
+            .filter_map(|index| {
+                exact_text_rects(
+                    &output,
+                    &format!("workspace-with-a-long-name-{index}"),
+                    f32::MIN,
+                )
+                .last()
+                .map(|rect| (rect.top(), index))
+            })
+            .collect();
+        rows.sort_by(|left, right| left.0.total_cmp(&right.0));
+        rows.into_iter().map(|(_, index)| index).collect()
+    };
+
+    // The active tab is last: tabs hidden between two visible ones, and a
+    // drop in the gap lands before the right-hand visible tab.
+    let (_temp, mut headless, ids) = overflowing(9);
+    let shown = visible(&headless, &ids);
+    assert!(shown.contains(&9) && shown.len() < ids.len(), "{shown:?}");
+    let right = *shown.last().unwrap();
+    let left = shown[shown.len() - 2];
+    assert!(right - left > 1, "a hidden tab sits between: {shown:?}");
+    let gap = egui::pos2(
+        (tab_rect(&headless, ids[left]).right() + tab_rect(&headless, ids[right]).left()) / 2.0,
+        tab_rect(&headless, ids[left]).center().y,
+    );
+    let dragged = shown[0];
+    headless.drag_to(workspace_tab_id(ids[dragged]), gap);
+    let mut expected: Vec<usize> = (0..ids.len()).filter(|index| *index != dragged).collect();
+    let at = expected.iter().position(|index| *index == right).unwrap();
+    expected.insert(at, dragged);
+    let order: Vec<usize> = headless
+        .model
+        .tab_slots()
+        .iter()
+        .map(|slot| ids.iter().position(|id| *id == slot.focused()).unwrap())
+        .collect();
+    assert_eq!(order, expected, "before the right-hand visible tab");
+    assert_eq!(overflow_order(&mut headless, &ids), expected);
+    drop(headless);
+
+    // The active tab is second: hidden tabs follow the last visible one, and
+    // a drop over `+` lands right after it, before every hidden tab.
+    let (_temp, mut headless, ids) = overflowing(1);
+    let shown = visible(&headless, &ids);
+    let last = *shown.last().unwrap();
+    assert!(last < ids.len() - 1, "hidden tabs follow: {shown:?}");
+    let dragged = shown[0];
+    let plus = headless.response(top_action_id("open-folder")).rect;
+    headless.drag_to(workspace_tab_id(ids[dragged]), plus.center());
+    let mut expected: Vec<usize> = (0..ids.len()).filter(|index| *index != dragged).collect();
+    let at = expected.iter().position(|index| *index == last).unwrap();
+    expected.insert(at + 1, dragged);
+    let order: Vec<usize> = headless
+        .model
+        .tab_slots()
+        .iter()
+        .map(|slot| ids.iter().position(|id| *id == slot.focused()).unwrap())
+        .collect();
+    assert_eq!(order, expected, "after the last visible tab");
+    assert_eq!(overflow_order(&mut headless, &ids), expected);
+}
+
+// ── Tab groups: group tabs (tab_groups_*) ───────────────────────────────────
+
+/// A remote (SSH) workspace tab bound to a new saved server.
+fn attach_remote_tab(
+    model: &mut AppModel,
+    name: &str,
+    host: &str,
+    user: Option<&str>,
+    port: Option<u16>,
+) -> WorkspaceId {
+    use made_app::remote_workspace::RemoteWorkspace;
+    use made_app::ssh_servers::ServerMetadata;
+    use made_remote::protocol::{Identity, RemotePath, TabCapability};
+    // Saving a server writes the registry: never into a real home.
+    assert_ssh_fixture_is_isolated("attach_remote_tab");
+    let authority = model
+        .add_ssh_metadata(ServerMetadata {
+            display_name: name.into(),
+            host: host.into(),
+            user: user.map(str::to_owned),
+            port,
+            key_file: None,
+            initial_directory: None,
+        })
+        .expect("server metadata saves");
+    model
+        .attach_remote_model(
+            authority,
+            RemoteWorkspace::new(
+                Identity {
+                    authority,
+                    tab: TabCapability::random().unwrap(),
+                    epoch: 1,
+                    generation: 1,
+                },
+                RemotePath::new(b"/project".to_vec()).unwrap(),
+            )
+            .unwrap(),
+            false,
+        )
+        .expect("remote model attaches");
+    model.active_workspace_id().unwrap()
+}
+
+/// Connect a remote tab's OpenCode with one busy, one attention and one idle
+/// session.
+fn give_remote_sessions(headless: &mut Headless, id: WorkspaceId) {
+    use made_bridge::state::SessionSnapshot;
+    use made_remote::protocol::{Operation, WireEnvelope};
+    let snapshot: SessionSnapshot = serde_json::from_value(json!({
+        "revision": 1,
+        "activeSessionID": "busy-1",
+        "tabsEnabled": true,
+        "sessions": [
+            {"sessionID": "busy-1", "title": "Busy", "active": true, "busy": true, "directory": "/project"},
+            {"sessionID": "atten-1", "title": "Attention", "active": false, "attention": true, "directory": "/project"},
+            {"sessionID": "idle-1", "title": "Idle", "active": false, "directory": "/project"}
+        ]
+    }))
+    .unwrap();
+    let workbench = headless.model.workspace_mut(id).unwrap();
+    let remote = workbench.remote_workspace_mut().unwrap();
+    let identity = remote.identity().clone();
+    remote
+        .accept_session_event(WireEnvelope::new(
+            identity,
+            1,
+            Operation::SessionSnapshot { snapshot },
+        ))
+        .expect("the session snapshot applies");
+    headless.pump_until(|model| model.workspace(id).unwrap().session_map().rows().len() == 3);
+    headless.render();
+    headless.render();
+}
+
+/// The SSH badge discs painted on the leading icon of a 24×24 member cell.
+fn cell_badge_discs(output: &egui::FullOutput, cell: egui::Rect) -> Vec<egui::epaint::CircleShape> {
+    let center = made_app::ui::ssh_tab_badge_center(egui::Rect::from_center_size(
+        cell.center(),
+        egui::Vec2::splat(16.0),
+    ));
+    circle_shapes(output)
+        .into_iter()
+        .filter(|circle| {
+            (circle.radius - made_app::theme::SSH_TAB_BADGE_RADIUS).abs() < 0.01
+                && (circle.center - center).length() < 0.5
+        })
+        .collect()
+}
+
+/// The group (OpenCode-branded remote tab with three sessions focused and
+/// selected, a local shell, a plain remote shell on `prod`) at `width`×`height`.
+fn mixed_group(width: f32, height: f32) -> (tempfile::TempDir, Headless, [WorkspaceId; 3]) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    let shell_root = fixture_workspace(temp.path(), "shell", "main.rs");
+    let shell = open_workspace(&mut model, &shell_root);
+    let branded = attach_remote_tab(&mut model, "work", "work.example.org", None, None);
+    let prod = attach_remote_tab(
+        &mut model,
+        "prod",
+        "prod.example.org",
+        Some("deploy"),
+        Some(2222),
+    );
+    let mut headless = Headless::new(model, width, height);
+    headless.ctx.style_mut_of(egui::Theme::Dark, |style| {
+        style.interaction.tooltip_delay = 0.0
+    });
+    give_remote_sessions(&mut headless, branded);
+    group_all(&mut headless.model, &[branded, shell, prod]);
+    headless.render();
+    headless.render();
+    (temp, headless, [branded, shell, prod])
+}
+
+/// Spec `A group tab shows the focused member and the others as icons`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_group_tab_shows_the_focused_member_and_the_others_as_icons() {
+    if isolated("tab_groups_a_group_tab_shows_the_focused_member_and_the_others_as_icons") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    let shell_root = fixture_workspace(temp.path(), "shell", "main.rs");
+    let shell = open_workspace(&mut model, &shell_root);
+    let branded = attach_remote_tab(&mut model, "work", "work.example.org", None, None);
+    let prod = attach_remote_tab(
+        &mut model,
+        "prod",
+        "prod.example.org",
+        Some("deploy"),
+        Some(2222),
+    );
+    let mut headless = Headless::new(model, 1280.0, 800.0);
+    give_remote_sessions(&mut headless, branded);
+    // The branded member's plain tab, before grouping.
+    let plain = tab_rect(&headless, branded);
+    let plain_output = headless.render();
+    let plain_dots = tab_session_dots(&plain_output, plain);
+    assert_eq!(plain_dots.len(), 3);
+
+    group_all(&mut headless.model, &[branded, shell, prod]);
+    headless.render();
+    let output = headless.render();
+    assert_eq!(headless.model.tab_slots().len(), 1, "one tab for the group");
+    let body = headless
+        .response(tab_slot_id(&headless.model.tab_slots()[0]))
+        .rect;
+    assert!(
+        body.width() >= plain.width() - 0.01 && body.height() == plain.height(),
+        "the focused member's portion is at least its plain width: {body:?} vs {plain:?}"
+    );
+    let dots = tab_session_dots(&output, body);
+    assert_eq!(
+        dots.len(),
+        3,
+        "its status dots stay at the plain right edge"
+    );
+    for (index, dot) in dots.iter().enumerate() {
+        assert!((dot.center - session_dot_center(body, index, 3)).length() < 0.75);
+    }
+    assert!(
+        text_rects(&output, "Busy", 55.0)
+            .iter()
+            .any(|rect| body.contains_rect(*rect)),
+        "the focused member's label"
+    );
+    let mark = painted_images(&output)
+        .into_iter()
+        .find(|image| (image.rect.width() - 16.0).abs() < 0.75 && body.contains_rect(image.rect))
+        .expect("the OpenCode mark");
+    assert_eq!(
+        mark.texture,
+        icon_texture(&headless.ctx, icon_named("opencode.svg"))
+    );
+
+    // The shell's terminal glyph and the SSH badge, 24×24 targets in member
+    // order directly after the plain portion.
+    let shell_icon = headless.response(group_member_icon_id(shell)).rect;
+    let prod_icon = headless.response(group_member_icon_id(prod)).rect;
+    for (icon, left) in [(shell_icon, body.right()), (prod_icon, body.right() + 24.0)] {
+        assert_eq!(icon.size(), egui::vec2(24.0, 24.0));
+        assert!((icon.left() - left).abs() < 0.01, "{icon:?}");
+        assert!(
+            text_in_rect(&output, icon).is_empty(),
+            "a member icon adds no label"
+        );
+    }
+    assert!(cell_badge_discs(&output, shell_icon).is_empty(), "local");
+    assert_eq!(cell_badge_discs(&output, prod_icon).len(), 1, "SSH badge");
+    assert_eq!(slot_rect(&headless, 0).width(), body.width() + 48.0);
+    assert_eq!(
+        rect_shapes(&output)
+            .iter()
+            .filter(|shape| shape.fill == made_app::theme::BG_TAB_SELECTED
+                && shape.rect.width() > 100.0
+                && shape.rect.top() < 20.0)
+            .count(),
+        1,
+        "one selected treatment around the union"
+    );
+    assert_eq!(
+        rect_shapes(&output)
+            .iter()
+            .filter(
+                |shape| shape.fill == made_app::theme::BG_TAB_SELECTED && shape.rect.top() < 20.0
+            )
+            .map(|shape| shape.rect)
+            .next(),
+        Some(painted_tab_rect(&output, slot_rect(&headless, 0)))
+    );
+}
+
+/// Spec `Hovering a member icon shows the full tooltip` and the accessible
+/// names of the icons.
+#[cfg(unix)]
+#[test]
+fn tab_groups_hovering_a_member_icon_shows_the_full_tooltip() {
+    if isolated("tab_groups_hovering_a_member_icon_shows_the_full_tooltip") {
+        return;
+    }
+    let (_temp, mut headless, [branded, shell, prod]) = mixed_group(1280.0, 800.0);
+    assert!(headless.model.switch_workspace(shell));
+    headless.render();
+    headless.render();
+    let summaries = made_app::ui::workspace_tab_summaries(&headless.model);
+    let summary = |id: WorkspaceId| summaries.iter().find(|tab| tab.id == id).unwrap().clone();
+    // The branded member is now an icon: its full tooltip.
+    let output = headless.hover_until_text(group_member_icon_id(branded), "SSH:");
+    let text = output_text(&output);
+    let first = text.find("Busy").expect("the label");
+    let sessions = text.find("Sessions: 1 running").expect("the summary");
+    let host = text
+        .find("SSH: work (work.example.org)")
+        .expect("the host line");
+    assert!(first < sessions && sessions < host, "line order: {text}");
+    assert_eq!(
+        text.matches("Sessions: 1 running").count(),
+        1,
+        "the summary is not repeated: {text}"
+    );
+    let prod_text =
+        output_text(&headless.hover_until_text(group_member_icon_id(prod), "SSH: prod"));
+    assert!(
+        prod_text.contains("SSH: prod (deploy@prod.example.org:2222)"),
+        "{prod_text}"
+    );
+    assert!(prod_text.contains("/project"), "{prod_text}");
+
+    headless.ctx.enable_accesskit();
+    let output = headless.render();
+    for id in [branded, prod] {
+        let (role, name, _) = accesskit_row_state(&output, group_member_icon_id(id));
+        assert_eq!(role, egui::Role::Button);
+        assert_eq!(name.as_deref(), Some(summary(id).accessible_name.as_str()));
+    }
+}
+
+/// Spec `Clicking an icon swaps the focused member` and `A group tab keeps its
+/// state across a focus swap`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_clicking_an_icon_swaps_the_focused_member_and_keeps_group_state() {
+    if isolated("tab_groups_clicking_an_icon_swaps_the_focused_member_and_keeps_group_state") {
+        return;
+    }
+    let (_temp, mut headless, [branded, shell, prod]) = mixed_group(1280.0, 800.0);
+    let pids = |headless: &Headless| -> Vec<Option<u32>> {
+        [shell]
+            .iter()
+            .map(|id| {
+                headless
+                    .model
+                    .workspace(*id)
+                    .and_then(Workbench::terminal)
+                    .and_then(made_app::TerminalPane::pid)
+            })
+            .collect()
+    };
+    let before_pids = pids(&headless);
+    let group = tab_slot_id(&headless.model.tab_slots()[0]);
+    let group_close = tab_slot_close_id(&headless.model.tab_slots()[0]);
+
+    // The close affordance is revealed by hover, and the tab keeps keyboard
+    // focus: both survive the focus swap.
+    headless.focus(group);
+    headless.hover(group_close);
+    headless.advance(0.3);
+    let revealed = headless.render();
+    assert!(
+        !text_colors(&revealed, "×", 55.0).is_empty(),
+        "close revealed"
+    );
+
+    headless.click(group_member_icon_id(shell));
+    assert_eq!(headless.model.active_workspace_id(), Some(shell));
+    assert_eq!(
+        slot_members(&headless.model),
+        [vec![shell, branded, prod]],
+        "the focused member and the clicked one swap places"
+    );
+    assert_eq!(group_focus(&headless.model, 0), shell);
+    assert_eq!(pids(&headless), before_pids, "no process restarted");
+    headless.render();
+    headless.advance(0.3);
+    let output = headless.render();
+    let body = headless.response(group).rect;
+    assert!(
+        text_rects(&output, "shell", 55.0)
+            .iter()
+            .any(|rect| body.contains_rect(*rect)),
+        "the group tab now presents the shell as a plain tab"
+    );
+    assert!(
+        headless
+            .ctx
+            .read_response(group_member_icon_id(branded))
+            .is_some_and(|icon| icon.rect.left() >= body.right()),
+        "the previous focus became an icon"
+    );
+    // The old focus took the clicked icon's place, before the SSH icon.
+    assert!(
+        headless.response(group_member_icon_id(branded)).rect.left()
+            < headless.response(group_member_icon_id(prod)).rect.left()
+    );
+
+    // The close affordance now closes the new focused member.
+    headless.click(group_close);
+    assert!(headless.model.workspace(shell).is_none());
+    assert!(headless.model.workspace(branded).is_some());
+    assert_eq!(slot_members(&headless.model), [vec![branded, prod]]);
+}
+
+/// Spec `A group tab keeps its state across a focus swap`: a pointer click on
+/// a member icon leaves the focus where a plain tab click does (the terminal),
+/// so Backspace goes to the shell and closes nothing; Enter on an icon keeps
+/// the keyboard on the group tab. The close reveal survives either.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_group_tab_keeps_keyboard_focus_across_a_focus_swap() {
+    if isolated("tab_groups_a_group_tab_keeps_keyboard_focus_across_a_focus_swap") {
+        return;
+    }
+    let (_temp, mut headless, [branded, shell, _prod]) = mixed_group(1280.0, 800.0);
+    let group = tab_slot_id(&headless.model.tab_slots()[0]);
+    let terminal_focus = |headless: &Headless, id: WorkspaceId| {
+        headless
+            .model
+            .workspace(id)
+            .and_then(Workbench::terminal)
+            .and_then(made_app::TerminalPane::focus_id)
+    };
+    headless.focus(group);
+    assert!(headless.ctx.memory(|memory| memory.has_focus(group)));
+    let workspaces = headless.model.workspace_count();
+    headless.click(group_member_icon_id(shell));
+    headless.render();
+    headless.render();
+    assert_eq!(group_focus(&headless.model, 0), shell);
+    assert_eq!(tab_slot_id(&headless.model.tab_slots()[0]), group);
+    assert!(
+        !headless.ctx.memory(|memory| memory.has_focus(group)),
+        "a pointer click does not hand the keyboard back to the tab"
+    );
+    assert_eq!(
+        headless.ctx.memory(|memory| memory.focused()),
+        terminal_focus(&headless, shell),
+        "the terminal has the focus, as after a plain tab click"
+    );
+    headless.press_key(egui::Key::Backspace);
+    headless.render();
+    assert_eq!(
+        headless.model.workspace_count(),
+        workspaces,
+        "nothing closed"
+    );
+    assert_eq!(group_focus(&headless.model, 0), shell);
+
+    // Enter on an icon keeps the keyboard on the group tab.
+    headless.focus(group_member_icon_id(branded));
+    headless.press_key(egui::Key::Enter);
+    headless.render();
+    headless.render();
+    assert_eq!(group_focus(&headless.model, 0), branded);
+    assert!(
+        headless.ctx.memory(|memory| memory.has_focus(group)),
+        "the keyboard stays on the group tab"
+    );
+
+    // The close reveal is keyed by the group, so a swap does not restart it:
+    // the glyph is still painted on the first frames after the click.
+    let close = headless
+        .response(tab_slot_close_id(&headless.model.tab_slots()[0]))
+        .rect;
+    let mut time = headless.last_time;
+    let mut step = |headless: &mut Headless, events: Vec<egui::Event>| {
+        time += 1.0 / 60.0;
+        headless.render_events_at(events, time)
+    };
+    step(
+        &mut headless,
+        vec![egui::Event::PointerMoved(close.center())],
+    );
+    for _ in 0..30 {
+        step(&mut headless, Vec::new());
+    }
+    let revealed = step(&mut headless, Vec::new());
+    assert!(!text_colors(&revealed, "×", 55.0).is_empty(), "revealed");
+    let icon = headless.response(group_member_icon_id(shell)).rect.center();
+    step(&mut headless, vec![egui::Event::PointerMoved(icon)]);
+    step(&mut headless, vec![pointer_button(icon, true)]);
+    let swapped = step(&mut headless, vec![pointer_button(icon, false)]);
+    assert_eq!(group_focus(&headless.model, 0), shell);
+    let after = step(&mut headless, Vec::new());
+    assert!(
+        !text_colors(&swapped, "×", 55.0).is_empty() || !text_colors(&after, "×", 55.0).is_empty(),
+        "the reveal state survives the swap"
+    );
+}
+
+/// Spec `A member icon drags by the same zones`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_member_icon_drags_by_the_same_zones() {
+    if isolated("tab_groups_a_member_icon_drags_by_the_same_zones") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 4);
+    let [a, b, c, d] = [ids[0], ids[1], ids[2], ids[3]];
+    group_all(&mut headless.model, &[a, b, c]);
+    headless.render();
+    headless.render();
+    assert_eq!(slot_members(&headless.model), [vec![a, b, c], vec![d]]);
+    let group_rect = slot_rect(&headless, 0);
+
+    // The center of its own group's tab: no outcome.
+    headless.drag_to(group_member_icon_id(b), group_rect.center());
+    assert_eq!(slot_members(&headless.model), [vec![a, b, c], vec![d]]);
+
+    // The right 25% of its own group's tab: a plain tab right after the group.
+    headless.drag_to(
+        group_member_icon_id(b),
+        at_share(slot_rect(&headless, 0), 0.9),
+    );
+    assert_eq!(
+        slot_members(&headless.model),
+        [vec![a, c], vec![b], vec![d]]
+    );
+
+    // Free strip space after D: a plain tab after D, the group left as A alone
+    // presenting as A's plain tab.
+    headless.render();
+    let plus = headless.response(top_action_id("open-folder")).rect;
+    headless.drag_to(
+        group_member_icon_id(c),
+        egui::pos2(plus.right() + 60.0, plus.center().y),
+    );
+    assert_eq!(slot_members(&headless.model), [[a], [b], [d], [c]]);
+    assert!(matches!(headless.model.tab_slots()[0], Slot::Single(_)));
+    assert_eq!(headless.model.active_workspace_id(), Some(a));
+}
+
+/// Spec `Merging groups and extracting a member by drag`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_merging_groups_and_extracting_a_member_by_drag() {
+    if isolated("tab_groups_merging_groups_and_extracting_a_member_by_drag") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 5);
+    let [a, b, c, d, e] = [ids[0], ids[1], ids[2], ids[3], ids[4]];
+    group_all(&mut headless.model, &[c, d]);
+    group_all(&mut headless.model, &[a, b]);
+    assert_eq!(
+        slot_members(&headless.model),
+        [vec![a, b], vec![c, d], vec![e]]
+    );
+    assert!(headless.model.switch_workspace(a));
+    headless.render();
+    headless.render();
+
+    // Group (A, B) onto the center of (C, D): C, D, A, B with A (selected).
+    let target = slot_rect(&headless, 1).center();
+    headless.drag_to(tab_slot_id(&headless.model.tab_slots()[0]), target);
+    assert_eq!(slot_members(&headless.model), [vec![c, d, a, b], vec![e]]);
+    assert_eq!(group_focus(&headless.model, 0), a, "the selected member");
+
+    // B's icon to the right 25% of E: a plain tab after E.
+    headless.render();
+    headless.drag_to(
+        group_member_icon_id(b),
+        at_share(tab_rect(&headless, e), 0.9),
+    );
+    assert_eq!(
+        slot_members(&headless.model),
+        [vec![c, d, a], vec![e], vec![b]]
+    );
+
+    // D's icon released over the terminal card stays in its group.
+    headless.render();
+    headless.drag_to(group_member_icon_id(d), egui::pos2(500.0, 400.0));
+    assert_eq!(
+        slot_members(&headless.model),
+        [vec![c, d, a], vec![e], vec![b]]
+    );
+
+    // An icon dropped on the center of another tab joins it.
+    headless.render();
+    headless.drag_to(group_member_icon_id(d), tab_rect(&headless, e).center());
+    assert_eq!(
+        slot_members(&headless.model),
+        [vec![c, a], vec![e, d], vec![b]]
+    );
+}
+
+/// Spec `Remove from group and Ungroup`: secondary click, Menu key, Shift+F10.
+#[cfg(unix)]
+#[test]
+fn tab_groups_remove_from_group_and_ungroup() {
+    if isolated("tab_groups_remove_from_group_and_ungroup") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    let [a, b, c] = [ids[0], ids[1], ids[2]];
+    group_all(&mut headless.model, &[a, b, c]);
+    headless.render();
+    headless.render();
+    let secondary = |headless: &mut Headless, id: egui::Id| {
+        let position = headless.response(id).rect.center();
+        headless.render_events(vec![egui::Event::PointerMoved(position)]);
+        for pressed in [true, false] {
+            headless.render_events(vec![egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        headless.render();
+    };
+
+    // A primary click on the icon selects and opens no menu.
+    headless.click(group_member_icon_id(b));
+    assert_eq!(headless.model.active_workspace_id(), Some(b));
+    assert!(headless.ctx.read_response(tab_menu_remove_id()).is_none());
+    assert!(headless.model.switch_workspace(a));
+    headless.render();
+
+    // Secondary click on B's icon: Remove from group.
+    secondary(&mut headless, group_member_icon_id(b));
+    assert!(headless.ctx.read_response(tab_menu_ungroup_id()).is_some());
+    headless.click(tab_menu_remove_id());
+    assert_eq!(slot_members(&headless.model), [vec![a, c], vec![b]]);
+    assert_eq!(headless.model.active_workspace_id(), Some(a));
+
+    // Shift+F10 on the focused group tab: Ungroup.
+    headless.render();
+    headless.focus(tab_slot_id(&headless.model.tab_slots()[0]));
+    headless.press_key_with_modifiers(egui::Key::F10, egui::Modifiers::SHIFT);
+    headless.render();
+    assert!(headless.ctx.read_response(tab_menu_remove_id()).is_some());
+    headless.click(tab_menu_ungroup_id());
+    assert_eq!(slot_members(&headless.model), [[a], [c], [b]]);
+    assert_eq!(headless.model.active_workspace_id(), Some(a));
+}
+
+/// Spec `Members of a group are keyboard reachable`, the Menu key and the
+/// accessible names of the icons.
+#[cfg(unix)]
+#[test]
+fn tab_groups_members_of_a_group_are_keyboard_reachable() {
+    if isolated("tab_groups_members_of_a_group_are_keyboard_reachable") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 7);
+    group_all(&mut headless.model, &ids);
+    headless.ctx.enable_accesskit();
+    headless.render();
+    headless.render();
+    let group = tab_slot_id(&headless.model.tab_slots()[0]);
+    // Tab order: the group, its close affordance, then every icon.
+    let mut chain = vec![group, tab_slot_close_id(&headless.model.tab_slots()[0])];
+    chain.extend(ids[1..].iter().map(|id| group_member_icon_id(*id)));
+    headless.focus(chain[0]);
+    for expected in &chain[1..] {
+        headless.press_key(egui::Key::Tab);
+        headless.render();
+        assert_eq!(
+            headless.ctx.memory(|memory| memory.focused()),
+            Some(*expected),
+            "Tab visits every icon after the close affordance"
+        );
+        let output = headless.render();
+        assert!(
+            has_stroke_color(&output, made_app::theme::FOCUS),
+            "a visible focus ring"
+        );
+    }
+    let output = headless.render();
+    for id in &chain[2..] {
+        let (role, name, _) = accesskit_row_state(&output, *id);
+        assert_eq!(role, egui::Role::Button);
+        assert!(name.is_some_and(|name| !name.is_empty()));
+        let rect = headless.response(*id).rect;
+        assert!(rect.width() >= 24.0 && rect.height() >= 24.0);
+    }
+
+    // Enter on an icon selects that member.
+    headless.focus(chain[3]);
+    headless.press_key(egui::Key::Enter);
+    headless.render();
+    assert_eq!(headless.model.active_workspace_id(), Some(ids[2]));
+
+    // The Menu key on a focused icon opens the context menu.
+    headless.render();
+    headless.focus(group_member_icon_id(ids[1]));
+    headless.press_key(egui::Key::Menu);
+    headless.render();
+    assert!(headless.ctx.read_response(tab_menu_remove_id()).is_some());
+    assert!(headless.ctx.read_response(tab_menu_ungroup_id()).is_some());
+}
+
+/// Every member of a group has an icon: there is no cap, and no chip.
+#[cfg(unix)]
+#[test]
+fn tab_groups_every_member_icon_is_shown_without_a_cap() {
+    if isolated("tab_groups_every_member_icon_is_shown_without_a_cap") {
+        return;
+    }
+    for (width, height, count) in [(1280.0, 800.0, 9), (720.0, 480.0, 9), (720.0, 480.0, 20)] {
+        let (_temp, mut headless, ids) = running_workspaces(width, height, count);
+        group_all(&mut headless.model, &ids);
+        headless.render();
+        headless.render();
+        let icons: Vec<egui::Rect> = ids[1..]
+            .iter()
+            .map(|id| {
+                headless
+                    .ctx
+                    .read_response(group_member_icon_id(*id))
+                    .unwrap_or_else(|| panic!("{width}x{height}: every member has an icon"))
+                    .rect
+            })
+            .collect();
+        let plus = headless.response(top_action_id("open-folder")).rect;
+        let wordmark = headless.response(made_app::theme::wordmark_id()).rect;
+        let union = slot_rect(&headless, 0);
+        assert!(union.right() <= plus.left() + 0.5, "{union:?} vs {plus:?}");
+        assert!(plus.right() <= wordmark.left());
+        assert!(
+            icons
+                .windows(2)
+                .all(|pair| (pair[0].right() - pair[1].left()).abs() < 0.01),
+            "icons are adjacent: {icons:?}"
+        );
+        assert!(
+            icons.iter().all(|icon| icon.width() >= 18.0
+                && icon.width() <= 24.0
+                && (icon.height() - 24.0).abs() < 0.01),
+            "icon targets stay between 18 and 24 wide: {icons:?}"
+        );
+        assert!(
+            headless
+                .ctx
+                .read_response(top_action_id("workspace-overflow"))
+                .is_none(),
+            "no overflow trigger while every icon fits"
+        );
+        assert!(
+            !output_text(&headless.render()).contains("more workspaces"),
+            "there is no chip"
+        );
+        drop(headless);
+    }
+}
+
+/// Spec `Many members and narrow windows stay bounded`: under space pressure
+/// the focused portion shrinks first, then the icon targets, and only then do
+/// trailing icons drop out, with the overflow trigger showing every workspace.
+#[cfg(unix)]
+#[test]
+fn tab_groups_space_pressure_shrinks_portion_then_icons_then_drops_icons() {
+    if isolated("tab_groups_space_pressure_shrinks_portion_then_icons_then_drops_icons") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(720.0, 480.0, 9);
+    group_all(&mut headless.model, &ids);
+    headless.render();
+    headless.render();
+    let full = tab_slot_width(&headless);
+    let mut phases = Vec::new();
+    for width in (200..=720).rev().step_by(8) {
+        headless.width = width as f32;
+        headless.render();
+        headless.render();
+        let body = headless
+            .response(tab_slot_id(&headless.model.tab_slots()[0]))
+            .rect;
+        let icons: Vec<egui::Rect> = ids[1..]
+            .iter()
+            .filter_map(|id| headless.ctx.read_response(group_member_icon_id(*id)))
+            .map(|response| response.rect)
+            .collect();
+        let plus = headless.response(top_action_id("open-folder")).rect;
+        let union = slot_rect(&headless, 0);
+        let overflow = headless
+            .ctx
+            .read_response(top_action_id("workspace-overflow"))
+            .map(|response| response.rect);
+        // Nothing overlaps the `+` or the overflow trigger.
+        assert!(
+            union.right() <= plus.left() + 0.5,
+            "{width}: {union:?} vs {plus:?}"
+        );
+        if let Some(overflow) = overflow {
+            assert!(plus.right() <= overflow.left() + 0.5, "{width}");
+        }
+        let slot = icons.first().map_or(24.0, |icon| icon.width());
+        let phase = if icons.len() < 8 {
+            3
+        } else if slot < 24.0 - 0.01 {
+            2
+        } else if body.width() < full - 0.01 {
+            1
+        } else {
+            0
+        };
+        match phase {
+            1 => assert!(icons.iter().all(|icon| (icon.width() - 24.0).abs() < 0.01)),
+            2 => assert!((body.width() - 84.0).abs() < 0.5, "{width}: {body:?}"),
+            3 => {
+                assert!((body.width() - 84.0).abs() < 0.5, "{width}: {body:?}");
+                assert!(icons.iter().all(|icon| (icon.width() - 18.0).abs() < 0.01));
+                assert!(overflow.is_some(), "{width}: hidden icons show the trigger");
+            }
+            _ => {}
+        }
+        phases.push(phase);
+    }
+    assert!(
+        phases.windows(2).all(|pair| pair[0] <= pair[1]),
+        "narrower windows only move on to the next phase: {phases:?}"
+    );
+    for phase in 0..=3 {
+        assert!(
+            phases.contains(&phase),
+            "phase {phase} is reached: {phases:?}"
+        );
+    }
+}
+
+/// The group tab's width including its icons at the current layout.
+fn tab_slot_width(headless: &Headless) -> f32 {
+    headless
+        .response(tab_slot_id(&headless.model.tab_slots()[0]))
+        .rect
+        .width()
+}
+
+/// Spec `The overflow list reaches every workspace`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_the_overflow_list_reaches_every_workspace() {
+    if isolated("tab_groups_the_overflow_list_reaches_every_workspace") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    let ids: Vec<WorkspaceId> = (0..7)
+        .map(|index| {
+            let root = fixture_workspace(
+                temp.path(),
+                &format!("workspace-with-a-long-name-{index}"),
+                "main.rs",
+            );
+            open_workspace(&mut model, &root)
+        })
+        .collect();
+    group_all(&mut model, &[ids[4], ids[5], ids[6]]);
+    let mut headless = Headless::new(model, 720.0, 480.0);
+    headless.render();
+    headless.render();
+    headless.focus(top_action_id("workspace-overflow"));
+    headless.press_key(egui::Key::Enter);
+    let output = headless.render();
+    // The popup paints after the panels: its row is the last occurrence.
+    let mut rows: Vec<(f32, f32, usize)> = (0..ids.len())
+        .filter_map(|index| {
+            exact_text_rects(
+                &output,
+                &format!("workspace-with-a-long-name-{index}"),
+                f32::MIN,
+            )
+            .last()
+            .map(|rect| (rect.top(), rect.left(), index))
+        })
+        .collect();
+    rows.sort_by(|left, right| left.0.total_cmp(&right.0));
+    assert_eq!(
+        rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+        [0, 1, 2, 3, 4, 5, 6],
+        "every workspace once, in strip order"
+    );
+    let plain_left = rows[0].1;
+    for row in &rows[4..] {
+        assert!(row.1 > plain_left + 8.0, "members are indented: {row:?}");
+    }
+    assert!(rows[..4].iter().all(|row| (row.1 - plain_left).abs() < 0.5));
+
+    // A row selects its workspace, focusing it in its group.
+    let row = *exact_text_rects(&output, "workspace-with-a-long-name-5", f32::MIN)
+        .last()
+        .unwrap();
+    let position = row.center();
+    headless.render_events(vec![egui::Event::PointerMoved(position)]);
+    headless.render_events(vec![pointer_button(position, true)]);
+    headless.render_events(vec![pointer_button(position, false)]);
+    assert_eq!(headless.model.active_workspace_id(), Some(ids[5]));
+    assert_eq!(
+        group_focus(&headless.model, headless.model.tab_slots().len() - 1),
+        ids[5]
+    );
+}
+
+/// Spec `New tabs open ungrouped and groups are not persisted`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_new_tabs_open_ungrouped_and_groups_are_not_persisted() {
+    if isolated("tab_groups_new_tabs_open_ungrouped_and_groups_are_not_persisted") {
+        return;
+    }
+    let (temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 2);
+    group_all(&mut headless.model, &ids);
+    let root = fixture_workspace(temp.path(), "fresh", "main.rs");
+    let fresh = open_workspace(&mut headless.model, &root);
+    assert_eq!(slot_members(&headless.model), [ids.to_vec(), vec![fresh]]);
+    assert!(matches!(headless.model.tab_slots()[1], Slot::Single(_)));
+    assert_eq!(headless.model.active_workspace_id(), Some(fresh));
+    // A restart is a new model over the same workspaces: all plain, in order.
+    let mut restarted =
+        AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    for index in 0..2 {
+        open_workspace(&mut restarted, &temp.path().join(format!("tab-{index}")));
+    }
+    assert!(restarted
+        .tab_slots()
+        .iter()
+        .all(|slot| matches!(slot, Slot::Single(_))));
+    restarted.shutdown();
+}
+
+/// A drag is cancelled when the dragged or the target workspace closes
+/// mid-drag: no feedback remains and the release applies nothing.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_drag_is_cancelled_when_its_source_or_target_closes() {
+    if isolated("tab_groups_a_drag_is_cancelled_when_its_source_or_target_closes") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 4);
+    let [a, b, c, d] = [ids[0], ids[1], ids[2], ids[3]];
+    assert!(headless.model.switch_workspace(d));
+    headless.render();
+    headless.render();
+
+    // The target closes while A is dragged over its center.
+    let start = tab_rect(&headless, a).center();
+    let over = tab_rect(&headless, c).center();
+    headless.press_at(start);
+    let during = headless.pointer_to(start, over);
+    assert_eq!(group_tints(&during).len(), 1, "the drag is live");
+    assert!(headless.model.close_workspace(c));
+    let after_close = headless.render_events(vec![egui::Event::PointerMoved(over)]);
+    assert!(group_tints(&after_close).is_empty() && insertion_bars(&after_close).is_empty());
+    let moved = headless.pointer_to(over, tab_rect(&headless, d).center());
+    assert!(group_tints(&moved).is_empty() && insertion_bars(&moved).is_empty());
+    headless.release_at(tab_rect(&headless, d).center());
+    headless.render();
+    assert_eq!(slot_members(&headless.model), [[a], [b], [d]]);
+    assert_eq!(headless.model.active_workspace_id(), Some(d));
+
+    // The dragged workspace closes: nothing is applied and nothing panics.
+    headless.render();
+    let start = tab_rect(&headless, a).center();
+    let over = at_share(tab_rect(&headless, d), 0.9);
+    headless.press_at(start);
+    let during = headless.pointer_to(start, over);
+    assert_eq!(insertion_bars(&during).len(), 1, "the drag is live");
+    assert!(headless.model.close_workspace(a));
+    let after_close = headless.render_events(vec![egui::Event::PointerMoved(over)]);
+    assert!(insertion_bars(&after_close).is_empty());
+    headless.release_at(over);
+    headless.render();
+    assert_eq!(slot_members(&headless.model), [[b], [d]]);
+    assert_eq!(headless.model.active_workspace_id(), Some(d));
+    // A new press-and-drag works afterwards.
+    headless.render();
+    headless.drag_to(workspace_tab_id(b), at_share(tab_rect(&headless, d), 0.9));
+    assert_eq!(slot_members(&headless.model), [[d], [b]]);
+}
+
+/// Delete or Backspace on a group tab closes only its focused member; the
+/// presentation seam lists the strip in order with each tab's group.
+#[cfg(unix)]
+#[test]
+fn tab_groups_delete_on_a_group_tab_closes_only_its_focused_member() {
+    if isolated("tab_groups_delete_on_a_group_tab_closes_only_its_focused_member") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 4);
+    let [a, b, c, d] = [ids[0], ids[1], ids[2], ids[3]];
+    group_all(&mut headless.model, &[b, c]);
+    headless.render();
+    headless.render();
+    assert_eq!(
+        slot_members(&headless.model),
+        [vec![a], vec![b, c], vec![d]]
+    );
+    let summaries = made_app::ui::workspace_tab_summaries(&headless.model);
+    assert_eq!(
+        summaries.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+        [a, b, c, d],
+        "strip order, group members consecutively"
+    );
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|tab| (tab.group.is_some(), tab.focused))
+            .collect::<Vec<_>>(),
+        [(false, false), (true, true), (true, false), (false, false)]
+    );
+    let group = tab_slot_id(&headless.model.tab_slots()[1]);
+    headless.focus(group);
+    headless.press_key(egui::Key::Delete);
+    headless.render();
+    assert!(headless.model.workspace(b).is_none());
+    assert!(headless.model.workspace(c).is_some());
+    assert_eq!(slot_members(&headless.model), [[a], [c], [d]]);
+}
+
+// ── Integrated title bar (`title_bar_*`) ────────────────────────────────────
+
+use made_app::window_chrome::{band_handle_id, caption_button_id, CaptionAction, WindowRequest};
+use made_platform::PlatformFamily;
+
+/// Every family's chrome is exercised on any host: the model takes the family
+/// as a parameter, so Windows and Linux paths run on this macOS machine too.
+const CHROME_FAMILIES: [PlatformFamily; 3] = [
+    PlatformFamily::MacOs,
+    PlatformFamily::Windows,
+    PlatformFamily::Linux,
+];
+const CHROME_SIZES: [(f32, f32); 2] = [(1280.0, 800.0), (720.0, 480.0)];
+
+/// `count` workspaces with their explorers ready, the last selected, drawn
+/// with `family`'s chrome. No shell is awaited, so this runs on every CI OS.
+fn chrome_workspaces(
+    family: PlatformFamily,
+    size: (f32, f32),
+    count: usize,
+) -> (tempfile::TempDir, Headless, Vec<WorkspaceId>) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    model.set_chrome_family(family);
+    let mut ids = Vec::new();
+    for index in 0..count {
+        let root = fixture_workspace(temp.path(), &format!("chrome-{index}"), "main.rs");
+        ids.push(open_workspace(&mut model, &root));
+    }
+    let mut headless = Headless::new(model, size.0, size.1);
+    for id in &ids {
+        wait_explorer_ready(&mut headless, *id);
+    }
+    headless.render();
+    headless.render();
+    (temp, headless, ids)
+}
+
+fn chrome_picker(family: PlatformFamily, size: (f32, f32)) -> Headless {
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    model.set_chrome_family(family);
+    let mut headless = Headless::new(model, size.0, size.1);
+    headless.render();
+    headless.render();
+    assert!(headless.model.is_picker());
+    headless
+}
+
+fn band_of(headless: &Headless) -> egui::Rect {
+    headless.model.chrome_layout(&headless.ctx).band()
+}
+
+fn started_window_drag(commands: &[egui::ViewportCommand]) -> bool {
+    commands.contains(&egui::ViewportCommand::StartDrag)
+}
+
+fn began_resize(commands: &[egui::ViewportCommand]) -> Vec<egui::viewport::ResizeDirection> {
+    commands
+        .iter()
+        .filter_map(|command| match command {
+            egui::ViewportCommand::BeginResize(direction) => Some(*direction),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Press at `from`, move to `to` in steps, release, and return what the
+/// window was asked to do meanwhile.
+fn press_drag_release(
+    headless: &mut Headless,
+    from: egui::Pos2,
+    to: egui::Pos2,
+) -> Vec<egui::ViewportCommand> {
+    headless.take_commands();
+    headless.press_at(from);
+    headless.pointer_to(from, to);
+    headless.release_at(to);
+    headless.render();
+    headless.take_commands()
+}
+
+fn double_click_at(headless: &mut Headless, position: egui::Pos2) -> Vec<egui::ViewportCommand> {
+    // Let an earlier press at the same place age out, or egui counts these
+    // clicks as the third and fourth of one sequence.
+    headless.advance(0.5);
+    headless.take_commands();
+    headless.render_events(vec![egui::Event::PointerMoved(position)]);
+    for pressed in [true, false, true, false] {
+        headless.render_events(vec![pointer_button(position, pressed)]);
+    }
+    headless.render();
+    headless.take_commands()
+}
+
+/// Empty places of the band: below the strip, left of the tabs on macOS, the
+/// flexible space before the wordmark and the gap between the wordmark and the
+/// icon group.
+fn empty_band_points(headless: &Headless, with_strip: bool) -> Vec<(&'static str, egui::Pos2)> {
+    let band = band_of(headless);
+    let center = band.center().y;
+    let mut points = vec![(
+        "below the strip",
+        egui::pos2(band.center().x, band.bottom() - 2.5),
+    )];
+    if headless.model.chrome_layout(&headless.ctx).family() == PlatformFamily::MacOs {
+        points.push(("left of the tabs", egui::pos2(30.0, center)));
+    }
+    if with_strip {
+        let plus = headless.response(top_action_id("open-folder")).rect;
+        let wordmark = headless.response(made_app::theme::wordmark_id()).rect;
+        points.push((
+            "between the tabs and the wordmark",
+            egui::pos2((plus.right() + wordmark.left()) / 2.0, center),
+        ));
+        let explorer = headless
+            .response(top_workspace_action_id(
+                headless.model.active_workspace_id().unwrap(),
+                "explorer",
+            ))
+            .rect;
+        points.push((
+            "between the wordmark and the icons",
+            egui::pos2((wordmark.right() + explorer.left()) / 2.0, center),
+        ));
+    }
+    points
+}
+
+/// Spec `Empty band drags and double-click zooms`.
+#[test]
+fn title_bar_empty_band_drags_and_double_click_zooms() {
+    if isolated("title_bar_empty_band_drags_and_double_click_zooms") {
+        return;
+    }
+    for family in CHROME_FAMILIES {
+        for size in CHROME_SIZES {
+            // The workspace screen with tabs, then the Open workspace screen
+            // and a starting state, which have no strip.
+            let (_temp, workspace, _) = chrome_workspaces(family, size, 1);
+            let picker = chrome_picker(family, size);
+            let (_starting_temp, starting) = {
+                let temp = tempfile::tempdir().unwrap();
+                let mut model =
+                    AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+                model.set_chrome_family(family);
+                let root = fixture_workspace(temp.path(), "starting", "main.rs");
+                model.open_plan(LaunchPlan::open(&root, WorkspaceSource::Picker).unwrap());
+                let mut headless = Headless::new(model, size.0, size.1);
+                headless.render_ui_only(Vec::new());
+                headless.render_ui_only(Vec::new());
+                assert!(headless.model.start_pending() && headless.model.workbench().is_none());
+                (temp, headless)
+            };
+            let mut screens = [
+                ("workspace", workspace, true),
+                ("open workspace", picker, false),
+                ("starting", starting, false),
+            ];
+            for (screen, headless, with_strip) in &mut screens {
+                for (place, point) in empty_band_points(headless, *with_strip) {
+                    let label = format!("{family:?} {size:?} {screen}: {place}");
+                    let commands =
+                        press_drag_release(headless, point, point + egui::vec2(24.0, 0.0));
+                    assert!(started_window_drag(&commands), "{label}: {commands:?}");
+                    assert!(began_resize(&commands).is_empty(), "{label}");
+
+                    let commands = double_click_at(headless, point);
+                    if family == PlatformFamily::MacOs {
+                        assert_eq!(
+                            headless.model.take_window_requests(),
+                            [WindowRequest::Zoom],
+                            "{label}"
+                        );
+                        assert!(!commands.contains(&egui::ViewportCommand::Maximized(true)));
+                    } else {
+                        assert!(
+                            commands.contains(&egui::ViewportCommand::Maximized(true)),
+                            "{label}: {commands:?}"
+                        );
+                        assert!(headless.model.take_window_requests().is_empty());
+                    }
+                }
+            }
+            // A maximized window restores.
+            if family != PlatformFamily::MacOs {
+                let (_, mut maximized, _) = chrome_workspaces(family, size, 1);
+                maximized.maximized = true;
+                maximized.render();
+                let point = empty_band_points(&maximized, true)[0].1;
+                let commands = double_click_at(&mut maximized, point);
+                assert!(
+                    commands.contains(&egui::ViewportCommand::Maximized(false)),
+                    "{family:?} {size:?}: {commands:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Spec `The outer ring band resizes instead of moving`.
+#[test]
+fn title_bar_the_outer_ring_band_resizes_instead_of_moving() {
+    if isolated("title_bar_the_outer_ring_band_resizes_instead_of_moving") {
+        return;
+    }
+    for family in [PlatformFamily::Windows, PlatformFamily::Linux] {
+        for size in CHROME_SIZES {
+            let (_temp, mut headless, _) = chrome_workspaces(family, size, 1);
+            let x = size.0 / 2.0;
+            // 2px below the top edge: the ring wins over the free band.
+            let near = egui::pos2(x, 2.0);
+            let commands = press_drag_release(&mut headless, near, near + egui::vec2(0.0, 30.0));
+            assert_eq!(
+                began_resize(&commands),
+                [egui::viewport::ResizeDirection::North],
+                "{family:?} {size:?}: {commands:?}"
+            );
+            assert!(!started_window_drag(&commands), "{family:?} {size:?}");
+            // 8px below it the free band moves the window.
+            let moved = egui::pos2(x, 8.0);
+            let commands = press_drag_release(&mut headless, moved, moved + egui::vec2(24.0, 0.0));
+            assert!(started_window_drag(&commands), "{family:?} {size:?}");
+            assert!(began_resize(&commands).is_empty(), "{family:?} {size:?}");
+        }
+    }
+}
+
+/// Spec `Tabs and controls never move the window`.
+#[test]
+fn title_bar_tabs_and_controls_never_move_the_window() {
+    if isolated("title_bar_tabs_and_controls_never_move_the_window") {
+        return;
+    }
+    for family in CHROME_FAMILIES {
+        for size in CHROME_SIZES {
+            let (_temp, mut headless, ids) = chrome_workspaces(family, size, 2);
+            let active = headless.model.active_workspace_id().unwrap();
+            let mut controls = vec![
+                ("tab", workspace_tab_id(ids[0])),
+                ("plus", top_action_id("open-folder")),
+                ("wordmark", made_app::theme::wordmark_id()),
+                ("explorer", top_workspace_action_id(active, "explorer")),
+            ];
+            if family != PlatformFamily::MacOs {
+                controls.extend([
+                    ("minimize", caption_button_id(CaptionAction::Minimize)),
+                    ("maximize", caption_button_id(CaptionAction::Maximize)),
+                    ("close window", caption_button_id(CaptionAction::Close)),
+                ]);
+            }
+            for (name, id) in controls {
+                // Dragging away must not close the window or minimize either:
+                // only a release over the control would.
+                headless.render();
+                headless.render();
+                let from = headless.response(id).rect.center();
+                let commands =
+                    press_drag_release(&mut headless, from, from + egui::vec2(-20.0, 0.0));
+                assert!(
+                    !started_window_drag(&commands) && began_resize(&commands).is_empty(),
+                    "{family:?} {size:?}: pressing {name} and moving: {commands:?}"
+                );
+                headless.model.take_window_requests();
+            }
+            // × pressed and moved over a neighbor.
+            let close = headless
+                .response(workspace_tab_close_id(ids[0]))
+                .rect
+                .center();
+            let commands = press_drag_release(&mut headless, close, close + egui::vec2(20.0, 0.0));
+            assert!(!started_window_drag(&commands), "{family:?} {size:?} ×");
+            // A tab dragged across empty band, released over empty band.
+            headless.render();
+            let tab = headless.response(workspace_tab_id(ids[0])).rect.center();
+            let empty = egui::pos2(size.0 / 2.0, band_of(&headless).bottom() - 2.5);
+            let commands = press_drag_release(&mut headless, tab, empty);
+            assert!(
+                !started_window_drag(&commands),
+                "{family:?} {size:?} tab drag"
+            );
+            // A drag that starts on a control and ends on empty band.
+            let plus = headless
+                .response(top_action_id("open-folder"))
+                .rect
+                .center();
+            let commands = press_drag_release(&mut headless, plus, empty);
+            assert!(
+                !started_window_drag(&commands),
+                "{family:?} {size:?} plus to band"
+            );
+            // Tab never lands on a drag handle.
+            let handles: Vec<egui::Id> = (0..64).map(band_handle_id).collect();
+            for _ in 0..40 {
+                headless.press_key(egui::Key::Tab);
+                let focused = headless.ctx.memory(|memory| memory.focused());
+                assert!(
+                    focused.is_none_or(|id| !handles.contains(&id)),
+                    "{family:?} {size:?}: focus on a handle"
+                );
+            }
+        }
+    }
+}
+
+/// Spec `The band is inert in fullscreen`.
+#[test]
+fn title_bar_the_band_is_inert_in_fullscreen() {
+    if isolated("title_bar_the_band_is_inert_in_fullscreen") {
+        return;
+    }
+    for family in CHROME_FAMILIES {
+        for size in CHROME_SIZES {
+            let (_temp, mut headless, _) = chrome_workspaces(family, size, 1);
+            headless.fullscreen = true;
+            headless.render();
+            headless.render();
+            for (place, point) in empty_band_points(&headless, true) {
+                let commands =
+                    press_drag_release(&mut headless, point, point + egui::vec2(24.0, 0.0));
+                assert!(
+                    commands.iter().all(|command| !matches!(
+                        command,
+                        egui::ViewportCommand::StartDrag
+                            | egui::ViewportCommand::BeginResize(_)
+                            | egui::ViewportCommand::Maximized(_)
+                    )),
+                    "{family:?} {size:?} {place}: {commands:?}"
+                );
+                let commands = double_click_at(&mut headless, point);
+                assert!(
+                    commands.iter().all(|command| !matches!(
+                        command,
+                        egui::ViewportCommand::StartDrag | egui::ViewportCommand::Maximized(_)
+                    )),
+                    "{family:?} {size:?} {place}: {commands:?}"
+                );
+                assert!(headless.model.take_window_requests().is_empty());
+            }
+            assert!(
+                headless
+                    .ctx
+                    .read_response(caption_button_id(CaptionAction::Close))
+                    .is_none(),
+                "no caption buttons in fullscreen"
+            );
+            assert!(headless.ctx.read_response(band_handle_id(0)).is_none());
+        }
+    }
+}
+
+/// Spec `Every screen has the band`.
+#[test]
+fn title_bar_every_screen_has_the_band() {
+    if isolated("title_bar_every_screen_has_the_band") {
+        return;
+    }
+    for family in CHROME_FAMILIES {
+        for size in CHROME_SIZES {
+            let temp = tempfile::tempdir().unwrap();
+            let root = fixture_workspace(temp.path(), "band", "main.rs");
+            let missing = temp.path().join("does-not-exist");
+            let starting = || {
+                let mut model =
+                    AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+                model.set_chrome_family(family);
+                model.open_plan(LaunchPlan::open(&root, WorkspaceSource::Picker).unwrap());
+                let mut headless = Headless::new(model, size.0, size.1);
+                headless.render_ui_only(Vec::new());
+                headless.render_ui_only(Vec::new());
+                headless
+            };
+            let unavailable = {
+                let launch = WorkspaceLaunch::from_arg(Some(missing.as_os_str()));
+                let mut model = AppModel::from_launch(launch, AppOptions::new());
+                model.set_chrome_family(family);
+                let mut headless = Headless::new(model, size.0, size.1);
+                headless.render_ui_only(Vec::new());
+                headless.render_ui_only(Vec::new());
+                headless
+            };
+            let (_workspace_temp, workspace, _) = chrome_workspaces(family, size, 1);
+            let screens = [
+                ("workspace", workspace),
+                ("starting", starting()),
+                ("unavailable root", unavailable),
+                ("open workspace", chrome_picker(family, size)),
+            ];
+            for (screen, mut headless) in screens {
+                let label = format!("{family:?} {size:?} {screen}");
+                let output = headless.render();
+                let band = band_of(&headless);
+                assert!(
+                    headless.ctx.read_response(band_handle_id(0)).is_some(),
+                    "{label}: a drag handle covers the band"
+                );
+                for action in [
+                    CaptionAction::Minimize,
+                    CaptionAction::Maximize,
+                    CaptionAction::Close,
+                ] {
+                    assert_eq!(
+                        headless
+                            .ctx
+                            .read_response(caption_button_id(action))
+                            .is_some(),
+                        family != PlatformFamily::MacOs,
+                        "{label}: caption buttons on Windows and Linux only"
+                    );
+                }
+                if screen != "workspace" {
+                    // Nothing below the strip enters the band.
+                    let in_band = text_in_rect(&output, band);
+                    assert!(
+                        !in_band.contains("Starting") && !in_band.contains("Open workspace"),
+                        "{label}: content overlaps the band: {in_band:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Spec `The title-bar band stays above the card`.
+#[test]
+fn title_bar_stays_above_the_open_workspace_card() {
+    if isolated("title_bar_stays_above_the_open_workspace_card") {
+        return;
+    }
+    for family in CHROME_FAMILIES {
+        for size in CHROME_SIZES {
+            let mut headless = chrome_picker(family, size);
+            let output = headless.render();
+            let band = band_of(&headless);
+            let card = largest_rect(&output, made_app::theme::BG_CARD_GLASS).expect("card");
+            assert!(
+                card.top() >= band.bottom() - 0.01,
+                "{family:?} {size:?}: card {card:?} enters the band {band:?}"
+            );
+            assert!(text_in_rect(&output, band).trim().is_empty());
+            // Dragging the band moves the window; the card's Close X returns
+            // to the workspace without closing the window.
+            let point = empty_band_points(&headless, false)[0].1;
+            let commands = press_drag_release(&mut headless, point, point + egui::vec2(24.0, 0.0));
+            assert!(started_window_drag(&commands), "{family:?} {size:?}");
+            let commands = {
+                headless.take_commands();
+                headless.click(picker_control_id("close"));
+                headless.take_commands()
+            };
+            assert!(
+                !commands.contains(&egui::ViewportCommand::Close),
+                "{family:?} {size:?}: the card's Close X never closes the window"
+            );
+            if family != PlatformFamily::MacOs {
+                let mut headless = chrome_picker(family, size);
+                headless.take_commands();
+                headless.click(caption_button_id(CaptionAction::Close));
+                assert!(headless
+                    .take_commands()
+                    .contains(&egui::ViewportCommand::Close));
+            }
+        }
+    }
+}
+
+/// Spec `Compact layout keeps the launch bar visible`, `Many hosts scroll
+/// instead of wrapping` and `Target row left-aligned and buttons centered`
+/// with the card below the band: the folder tree keeps four rows at 720×480.
+#[test]
+fn title_bar_compact_open_workspace_keeps_four_folder_rows_and_the_launch_bar() {
+    if isolated("title_bar_compact_open_workspace_keeps_four_folder_rows_and_the_launch_bar") {
+        return;
+    }
+    for family in CHROME_FAMILIES {
+        let mut headless = chrome_picker(family, (720.0, 480.0));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 480.0));
+        let tree = headless.response(picker_list_id()).rect;
+        assert!(tree.height() >= 4.0 * 24.0, "four folder rows: {tree:?}");
+        let terminal = headless.response(launch_item("terminal")).rect;
+        assert!(screen.contains_rect(terminal), "the launch bar is visible");
+        assert!(tree.top() >= band_of(&headless).bottom());
+        headless.render();
+    }
+}
+
+/// Whether any drawn line (an app-drawn glyph stroke) has `color`.
+fn has_path_stroke_color(output: &egui::FullOutput, color: egui::Color32) -> bool {
+    fn visit(shape: &egui::Shape, color: egui::Color32) -> bool {
+        match shape {
+            egui::Shape::Path(path) => {
+                matches!(&path.stroke.color, egui::epaint::ColorMode::Solid(solid) if *solid == color)
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| visit(shape, color)),
+            _ => false,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .any(|clipped| visit(&clipped.shape, color))
+}
+
+const CAPTION_ACTIONS: [CaptionAction; 3] = [
+    CaptionAction::Minimize,
+    CaptionAction::Maximize,
+    CaptionAction::Close,
+];
+
+/// Specs `The caption buttons are present and ordered`, `Floating header
+/// controls`, `Header placement and order`, `MADE wordmark identity` and
+/// `Quiet shell workspace`: the header of each family at both sizes.
+#[test]
+fn title_bar_header_follows_each_family() {
+    if isolated("title_bar_header_follows_each_family") {
+        return;
+    }
+    for family in CHROME_FAMILIES {
+        for size in CHROME_SIZES {
+            let (_temp, headless, ids) = chrome_workspaces(family, size, 2);
+            let label = format!("{family:?} {size:?}");
+            let layout = made_app::theme::Layout::for_window(size.0, size.1);
+            let chrome = headless.model.chrome_layout(&headless.ctx);
+            let band = chrome.band();
+            let active = *ids.last().unwrap();
+            let first_tab = headless.response(workspace_tab_id(ids[0])).rect;
+            let plus = headless.response(top_action_id("open-folder")).rect;
+            let wordmark = headless.response(made_app::theme::wordmark_id()).rect;
+            let explorer = headless
+                .response(top_workspace_action_id(active, "explorer"))
+                .rect;
+            // Tabs start at the gutter, or past the traffic lights.
+            let start = if family == PlatformFamily::MacOs {
+                74.0
+            } else {
+                4.0
+            };
+            assert!(
+                (first_tab.left() - start).abs() < 0.75,
+                "{label}: {first_tab:?}"
+            );
+            // The strip is centered in the band: 6/5 above and below, and the
+            // macOS traffic lights share that center line (19, 17 compact).
+            assert!(
+                (first_tab.top() - layout.header_top()).abs() < 0.5,
+                "{label}"
+            );
+            assert!(
+                (first_tab.center().y - band.center().y).abs() < 0.5,
+                "{label}"
+            );
+            assert_eq!(band.center().y, if layout.compact { 17.0 } else { 19.0 });
+            // The wordmark sits one wordmark gap before the first icon; Plus
+            // precedes it.
+            assert!(
+                (explorer.left()
+                    - wordmark.right()
+                    - made_app::theme::wordmark_gap(layout.compact))
+                .abs()
+                    < 0.75,
+                "{label}: wordmark {wordmark:?} explorer {explorer:?}"
+            );
+            assert!(plus.right() <= wordmark.left());
+            assert!(wordmark.width() >= 24.0 && wordmark.height() >= 24.0);
+            let buttons: Vec<egui::Rect> = CAPTION_ACTIONS
+                .iter()
+                .filter_map(|action| headless.ctx.read_response(caption_button_id(*action)))
+                .map(|response| response.rect)
+                .collect();
+            if family == PlatformFamily::MacOs {
+                // No caption buttons; the icon group ends at the card edge.
+                assert!(buttons.is_empty(), "{label}");
+                assert!(
+                    (explorer.right() - (size.0 - layout.gutter)).abs() < 0.75,
+                    "{label}"
+                );
+                continue;
+            }
+            // Minimize, Maximize and Close are adjacent, band high, 46px
+            // (40px compact) wide; Close ends at the window edge. Their
+            // interactive rectangles leave the 4px ring band at the top and
+            // right, which the painted fill still covers.
+            assert_eq!(buttons.len(), 3, "{label}");
+            let width = if layout.compact { 40.0 } else { 46.0 };
+            for (index, rect) in buttons.iter().enumerate() {
+                let paint = chrome.caption_buttons()[index].paint;
+                assert_eq!(paint.width(), width, "{label}");
+                assert_eq!(paint.height(), band.height(), "{label}");
+                assert_eq!(paint.top(), 0.0, "{label}: flush to the top");
+                assert_eq!(
+                    rect.top(),
+                    4.0,
+                    "{label}: the ring band is not the button's"
+                );
+                assert_eq!(rect.bottom(), paint.bottom(), "{label}");
+            }
+            assert_eq!(chrome.caption_buttons()[2].paint.right(), size.0, "{label}");
+            for pair in chrome.caption_buttons().windows(2) {
+                assert_eq!(
+                    pair[0].paint.right(),
+                    pair[1].paint.left(),
+                    "{label}: no gaps"
+                );
+            }
+            // The icon group ends 12px (8px compact) before Minimize.
+            let gap = if layout.compact { 8.0 } else { 12.0 };
+            assert!(
+                (chrome.caption_buttons()[0].paint.left() - explorer.right() - gap).abs() < 0.75,
+                "{label}: explorer {explorer:?}"
+            );
+            // Tabs and the wordmark never overlap them.
+            for control in [first_tab, plus, wordmark, explorer] {
+                assert!(
+                    buttons.iter().all(|button| !control.intersects(*button)),
+                    "{label}: {control:?} overlaps a caption button"
+                );
+            }
+        }
+    }
+}
+
+/// Specs `The caption buttons have names, focus and keyboard access` and
+/// `Icon-only header controls`: names, tooltips, a visible ring and Tab order
+/// after the Explorer toggle.
+#[test]
+fn title_bar_caption_buttons_have_names_focus_and_keyboard_access() {
+    if isolated("title_bar_caption_buttons_have_names_focus_and_keyboard_access") {
+        return;
+    }
+    for family in [PlatformFamily::Windows, PlatformFamily::Linux] {
+        for size in CHROME_SIZES {
+            let (_temp, mut headless, ids) = chrome_workspaces(family, size, 1);
+            let label = format!("{family:?} {size:?}");
+            headless.ctx.enable_accesskit();
+            headless.ctx.style_mut_of(egui::Theme::Dark, |style| {
+                style.interaction.tooltip_delay = 0.0
+            });
+            let output = headless.render();
+            for (action, name) in [
+                (CaptionAction::Minimize, "Minimize"),
+                (CaptionAction::Maximize, "Maximize"),
+                (CaptionAction::Close, "Close window"),
+            ] {
+                let (role, accessible, _) = accesskit_row_state(&output, caption_button_id(action));
+                assert_eq!(role, egui::Role::Button, "{label}");
+                assert_eq!(accessible.as_deref(), Some(name), "{label}");
+                let hovered = headless.hover_until_text(caption_button_id(action), name);
+                assert!(
+                    output_text(&hovered).contains(name),
+                    "{label}: tooltip {name}"
+                );
+            }
+            // A maximized window offers Restore under the same button.
+            headless.maximized = true;
+            let output = headless.render();
+            let (_, accessible, _) =
+                accesskit_row_state(&output, caption_button_id(CaptionAction::Maximize));
+            assert_eq!(accessible.as_deref(), Some("Restore"), "{label}");
+            headless.maximized = false;
+            headless.render();
+
+            // Tab order: the Explorer toggle, then the three buttons.
+            let explorer = top_workspace_action_id(ids[0], "explorer");
+            let mut order = vec![explorer];
+            headless.focus(explorer);
+            for _ in 0..12 {
+                headless.press_key(egui::Key::Tab);
+                if let Some(focused) = headless.ctx.memory(|memory| memory.focused()) {
+                    if order.last() != Some(&focused) {
+                        order.push(focused);
+                    }
+                }
+            }
+            let position = |id| order.iter().position(|focused| *focused == id);
+            let explorer_at = position(explorer).expect("the Explorer toggle is a Tab stop");
+            let buttons: Vec<usize> = CAPTION_ACTIONS
+                .iter()
+                .map(|action| {
+                    position(caption_button_id(*action))
+                        .unwrap_or_else(|| panic!("{label}: {action:?} is a Tab stop"))
+                })
+                .collect();
+            assert!(
+                buttons[0] > explorer_at && buttons[0] < buttons[1] && buttons[1] < buttons[2],
+                "{label}: order {order:?}"
+            );
+
+            // Enter and Space activate, with a focus ring while focused.
+            for (action, key, expected) in [
+                (
+                    CaptionAction::Minimize,
+                    egui::Key::Enter,
+                    egui::ViewportCommand::Minimized(true),
+                ),
+                (
+                    CaptionAction::Maximize,
+                    egui::Key::Space,
+                    egui::ViewportCommand::Maximized(true),
+                ),
+                (
+                    CaptionAction::Close,
+                    egui::Key::Enter,
+                    egui::ViewportCommand::Close,
+                ),
+            ] {
+                headless.focus(caption_button_id(action));
+                let focused = headless.render();
+                assert!(
+                    has_stroke_color(&focused, made_app::theme::FOCUS),
+                    "{label}: focus ring"
+                );
+                headless.take_commands();
+                headless.press_key(key);
+                let commands = headless.take_commands();
+                assert!(
+                    commands.contains(&expected),
+                    "{label}: {action:?} {commands:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Specs `The caption buttons act` and `The caption buttons are flush to the
+/// corner and show hover fills`.
+#[test]
+fn title_bar_caption_buttons_act_and_show_hover_fills() {
+    if isolated("title_bar_caption_buttons_act_and_show_hover_fills") {
+        return;
+    }
+    for family in [PlatformFamily::Windows, PlatformFamily::Linux] {
+        for size in CHROME_SIZES {
+            let (_temp, mut headless, _) = chrome_workspaces(family, size, 1);
+            let label = format!("{family:?} {size:?}");
+            let chrome = headless.model.chrome_layout(&headless.ctx);
+            let buttons = chrome.caption_buttons();
+            let workspaces = headless.model.workspace_count();
+            for (action, expected) in [
+                (
+                    CaptionAction::Minimize,
+                    egui::ViewportCommand::Minimized(true),
+                ),
+                (
+                    CaptionAction::Maximize,
+                    egui::ViewportCommand::Maximized(true),
+                ),
+                (CaptionAction::Close, egui::ViewportCommand::Close),
+            ] {
+                headless.take_commands();
+                headless.click(caption_button_id(action));
+                let commands = headless.take_commands();
+                assert!(
+                    commands.contains(&expected),
+                    "{label}: {action:?} {commands:?}"
+                );
+            }
+            assert_eq!(
+                headless.model.workspace_count(),
+                workspaces,
+                "{label}: no workspace acts"
+            );
+            // A maximized window restores and its corner pixel acts on Close.
+            headless.maximized = true;
+            headless.render();
+            headless.render();
+            headless.take_commands();
+            headless.click(caption_button_id(CaptionAction::Maximize));
+            assert!(headless
+                .take_commands()
+                .contains(&egui::ViewportCommand::Maximized(false)));
+            let corner = egui::pos2(size.0 - 0.5, 0.5);
+            headless.press_at(corner);
+            headless.release_at(corner);
+            let commands = headless.take_commands();
+            assert!(
+                commands.contains(&egui::ViewportCommand::Close),
+                "{label}: {commands:?}"
+            );
+            assert!(
+                began_resize(&commands).is_empty(),
+                "{label}: no ring when maximized"
+            );
+            headless.maximized = false;
+            headless.render();
+            headless.render();
+
+            // At rest no fill is painted over the buttons.
+            let fills = |output: &egui::FullOutput, color| {
+                rects_with_fill(output, color)
+                    .into_iter()
+                    .filter(|rect| buttons.iter().any(|button| button.paint == *rect))
+                    .count()
+            };
+            let rest = headless.render();
+            assert_eq!(fills(&rest, made_app::theme::BG_HOVER), 0, "{label}");
+            assert_eq!(fills(&rest, made_app::theme::ERROR), 0, "{label}");
+            // Hover 6px below the top over Minimize: BG_HOVER over the whole
+            // rectangle, flush to the top edge.
+            let minimize = buttons[0];
+            let at = egui::pos2(minimize.paint.center().x, 6.0);
+            headless.render_events(vec![egui::Event::PointerMoved(at)]);
+            let hovered = headless.render_events(vec![egui::Event::PointerMoved(at)]);
+            assert_eq!(fills(&hovered, made_app::theme::BG_HOVER), 1, "{label}");
+            // Close window: ERROR fill with a BG_CLEAR_SOLID glyph.
+            let close = buttons[2];
+            let at = egui::pos2(close.paint.center().x, 6.0);
+            headless.render_events(vec![egui::Event::PointerMoved(at)]);
+            let hovered = headless.render_events(vec![egui::Event::PointerMoved(at)]);
+            assert_eq!(fills(&hovered, made_app::theme::ERROR), 1, "{label}");
+            assert!(
+                has_path_stroke_color(&hovered, made_app::theme::BG_CLEAR_SOLID),
+                "{label}: a readable glyph"
+            );
+            headless.take_commands();
+            headless.press_at(at);
+            headless.release_at(at);
+            assert!(headless
+                .take_commands()
+                .contains(&egui::ViewportCommand::Close));
+            // 2px inside the top-right corner: the resize cursor, the
+            // north-east resize on press, and no button acts.
+            let corner = egui::pos2(size.0 - 2.0, 2.0);
+            headless.render_events(vec![egui::Event::PointerMoved(corner)]);
+            let hovered = headless.render_events(vec![egui::Event::PointerMoved(corner)]);
+            assert_eq!(
+                hovered.platform_output.cursor_icon,
+                egui::CursorIcon::ResizeNorthEast,
+                "{label}"
+            );
+            headless.take_commands();
+            headless.press_at(corner);
+            headless.release_at(corner);
+            let commands = headless.take_commands();
+            assert_eq!(
+                began_resize(&commands),
+                [egui::viewport::ResizeDirection::NorthEast],
+                "{label}"
+            );
+            assert!(!commands.contains(&egui::ViewportCommand::Close), "{label}");
+        }
+    }
+}
+
+/// Spec `Resizing works from every edge` (egui half): each ring rectangle
+/// shows its cursor and starts its resize, and the ring is off while maximized.
+#[test]
+fn title_bar_resize_ring_starts_every_resize_and_is_off_when_maximized() {
+    if isolated("title_bar_resize_ring_starts_every_resize_and_is_off_when_maximized") {
+        return;
+    }
+    use egui::viewport::ResizeDirection as Direction;
+    for family in [PlatformFamily::Windows, PlatformFamily::Linux] {
+        let size = (1280.0, 800.0);
+        let (_temp, mut headless, _) = chrome_workspaces(family, size, 1);
+        let (w, h) = size;
+        for (point, direction, cursor) in [
+            (
+                egui::pos2(2.0, 400.0),
+                Direction::West,
+                egui::CursorIcon::ResizeWest,
+            ),
+            (
+                egui::pos2(w - 2.0, 400.0),
+                Direction::East,
+                egui::CursorIcon::ResizeEast,
+            ),
+            (
+                egui::pos2(640.0, h - 2.0),
+                Direction::South,
+                egui::CursorIcon::ResizeSouth,
+            ),
+            (
+                egui::pos2(640.0, 2.0),
+                Direction::North,
+                egui::CursorIcon::ResizeNorth,
+            ),
+            (
+                egui::pos2(2.0, 2.0),
+                Direction::NorthWest,
+                egui::CursorIcon::ResizeNorthWest,
+            ),
+            (
+                egui::pos2(2.0, h - 2.0),
+                Direction::SouthWest,
+                egui::CursorIcon::ResizeSouthWest,
+            ),
+            (
+                egui::pos2(w - 2.0, h - 2.0),
+                Direction::SouthEast,
+                egui::CursorIcon::ResizeSouthEast,
+            ),
+            (
+                egui::pos2(w - 2.0, 2.0),
+                Direction::NorthEast,
+                egui::CursorIcon::ResizeNorthEast,
+            ),
+            (
+                egui::pos2(w - 2.0, 20.0),
+                Direction::East,
+                egui::CursorIcon::ResizeEast,
+            ),
+        ] {
+            headless.render();
+            headless.render();
+            headless.render_events(vec![egui::Event::PointerMoved(point)]);
+            let hovered = headless.render_events(vec![egui::Event::PointerMoved(point)]);
+            assert_eq!(
+                hovered.platform_output.cursor_icon, cursor,
+                "{family:?} {point:?}"
+            );
+            headless.take_commands();
+            headless.press_at(point);
+            headless.release_at(point);
+            assert_eq!(
+                began_resize(&headless.take_commands()),
+                [direction],
+                "{family:?} {point:?}"
+            );
+        }
+        headless.maximized = true;
+        headless.render();
+        headless.render();
+        for point in [
+            egui::pos2(2.0, 400.0),
+            egui::pos2(640.0, h - 2.0),
+            egui::pos2(2.0, h - 2.0),
+        ] {
+            headless.take_commands();
+            headless.press_at(point);
+            headless.release_at(point);
+            assert!(
+                began_resize(&headless.take_commands()).is_empty(),
+                "{family:?} {point:?}: no ring while maximized"
+            );
+        }
+    }
+}
+
+/// Spec `Shadow, corners and snapping survive` (Linux outline half): a 1px
+/// `BORDER` outline while floating, none when maximized.
+#[test]
+fn title_bar_linux_paints_the_outline_only_while_floating() {
+    if isolated("title_bar_linux_paints_the_outline_only_while_floating") {
+        return;
+    }
+    let size = (1280.0, 800.0);
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0, size.1));
+    let outlined = |output: &egui::FullOutput| {
+        rect_shapes(output).iter().any(|shape| {
+            shape.rect == window
+                && shape.stroke.width == 1.0
+                && shape.stroke.color == made_app::theme::BORDER
+        })
+    };
+    for (family, floating_outline) in [
+        (PlatformFamily::Linux, true),
+        (PlatformFamily::Windows, false),
+        (PlatformFamily::MacOs, false),
+    ] {
+        let (_temp, mut headless, _) = chrome_workspaces(family, size, 1);
+        let floating = headless.render();
+        assert_eq!(outlined(&floating), floating_outline, "{family:?} floating");
+        headless.maximized = true;
+        assert!(!outlined(&headless.render()), "{family:?} maximized");
+        headless.maximized = false;
+        headless.fullscreen = true;
+        assert!(!outlined(&headless.render()), "{family:?} fullscreen");
+    }
+}
+
+/// Spec `The strip clears the buttons and drops the inset in fullscreen`
+/// (egui half): every workspace stays reachable at 720×480 in both states.
+#[test]
+fn title_bar_strip_clears_the_traffic_lights_and_drops_the_inset_in_fullscreen() {
+    if isolated("title_bar_strip_clears_the_traffic_lights_and_drops_the_inset_in_fullscreen") {
+        return;
+    }
+    for size in CHROME_SIZES {
+        let (_temp, mut headless, ids) = chrome_workspaces(PlatformFamily::MacOs, size, 6);
+        for fullscreen in [false, true] {
+            headless.fullscreen = fullscreen;
+            headless.render();
+            headless.render();
+            let visible: Vec<egui::Rect> = ids
+                .iter()
+                .filter_map(|id| headless.ctx.read_response(workspace_tab_id(*id)))
+                .map(|response| response.rect)
+                .collect();
+            let first = visible
+                .iter()
+                .map(|rect| rect.left())
+                .fold(f32::INFINITY, f32::min);
+            let expected = if fullscreen { 4.0 } else { 74.0 };
+            assert!(
+                (first - expected).abs() < 0.75,
+                "{size:?} fullscreen={fullscreen}: {first}"
+            );
+            // The overflow list reaches every workspace when tabs overflow.
+            if visible.len() < ids.len() {
+                assert!(headless
+                    .ctx
+                    .read_response(top_action_id("workspace-overflow"))
+                    .is_some());
+            }
+        }
+    }
+}
+
+/// Losing the window focus cancels a live tab drag: nothing is applied when
+/// the release arrives later.
+#[test]
+fn tab_groups_window_focus_loss_cancels_a_tab_drag() {
+    if isolated("tab_groups_window_focus_loss_cancels_a_tab_drag") {
+        return;
+    }
+    let (_temp, mut headless, ids) =
+        chrome_workspaces(PlatformFamily::current(), (1280.0, 800.0), 3);
+    let [a, b, c] = [ids[0], ids[1], ids[2]];
+    let start = tab_rect(&headless, a).center();
+    let over = at_share(tab_rect(&headless, c), 0.9);
+    headless.press_at(start);
+    let during = headless.pointer_to(start, over);
+    assert_eq!(insertion_bars(&during).len(), 1, "the drag is live");
+    headless.window_focused = false;
+    let lost = headless.render_events(vec![egui::Event::PointerMoved(over)]);
+    assert!(insertion_bars(&lost).is_empty(), "the drag was cancelled");
+    headless.window_focused = true;
+    headless.release_at(over);
+    headless.render();
+    assert_eq!(slot_members(&headless.model), [[a], [b], [c]]);
+}
+
+/// Spec `Resizing works from every edge`: the ring is the full 6px, also where
+/// a card or a tab sits in its outer 2px (the cards start at the 4px gutter,
+/// the compact tabs at y=5).
+#[test]
+fn title_bar_resize_ring_reaches_five_pixels_over_cards_and_tabs() {
+    if isolated("title_bar_resize_ring_reaches_five_pixels_over_cards_and_tabs") {
+        return;
+    }
+    use egui::viewport::ResizeDirection as Direction;
+    for family in [PlatformFamily::Windows, PlatformFamily::Linux] {
+        for size in CHROME_SIZES {
+            let (_temp, mut headless, ids) = chrome_workspaces(family, size, 1);
+            let (w, h) = size;
+            let tab = headless.response(workspace_tab_id(ids[0])).rect;
+            for (point, direction, cursor) in [
+                (
+                    egui::pos2(5.5, h / 2.0),
+                    Direction::West,
+                    egui::CursorIcon::ResizeWest,
+                ),
+                (
+                    egui::pos2(w - 5.5, h / 2.0),
+                    Direction::East,
+                    egui::CursorIcon::ResizeEast,
+                ),
+                (
+                    egui::pos2(w / 2.0, h - 5.5),
+                    Direction::South,
+                    egui::CursorIcon::ResizeSouth,
+                ),
+                (
+                    egui::pos2(tab.center().x, 5.5),
+                    Direction::North,
+                    egui::CursorIcon::ResizeNorth,
+                ),
+            ] {
+                headless.render();
+                headless.render();
+                headless.render_events(vec![egui::Event::PointerMoved(point)]);
+                let hovered = headless.render_events(vec![egui::Event::PointerMoved(point)]);
+                assert_eq!(
+                    hovered.platform_output.cursor_icon, cursor,
+                    "{family:?} {size:?} {point:?}"
+                );
+                headless.take_commands();
+                headless.press_at(point);
+                headless.release_at(point);
+                assert_eq!(
+                    began_resize(&headless.take_commands()),
+                    [direction],
+                    "{family:?} {size:?} {point:?}"
+                );
+            }
+        }
+    }
+}
+
+// ── Tab feedback: ghost, hover fill, focus-swap motion, group preview ───────
+
+impl Headless {
+    /// Render a frame `seconds` after the last one, with `events`.
+    fn frame_after(&mut self, seconds: f64, events: Vec<egui::Event>) -> egui::FullOutput {
+        let time = self.last_time + seconds;
+        self.render_events_at(events, time)
+    }
+}
+
+/// The repaint delay the root viewport asked for after `output`.
+fn repaint_delay(output: &egui::FullOutput) -> std::time::Duration {
+    output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .expect("root viewport")
+        .repaint_delay
+}
+
+/// The rectangle of the ghost: the opaque selected fill with the clear
+/// `BORDER_CONTROL` outline.
+fn ghost_rect(output: &egui::FullOutput) -> Option<egui::Rect> {
+    rect_shapes(output)
+        .into_iter()
+        .find(|shape| {
+            shape.fill == made_app::theme::BG_TAB_SELECTED
+                && shape.stroke.color == made_app::theme::BORDER_CONTROL
+        })
+        .map(|shape| shape.rect)
+}
+
+/// The float shadow of the ghost: a blurred rectangle.
+fn ghost_shadow(output: &egui::FullOutput) -> bool {
+    rect_shapes(output)
+        .iter()
+        .any(|shape| shape.blur_width > 0.0 && shape.rect.height() < 80.0)
+}
+
+/// The shapes the ghost paints after its own fill, as bounding rectangles
+/// relative to the ghost's corner: the tab painters' work, in paint order.
+fn ghost_contents(output: &egui::FullOutput) -> Vec<(egui::Vec2, egui::Vec2)> {
+    fn flatten<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| flatten(shape, out)),
+            egui::Shape::Noop => {}
+            shape => out.push(shape),
+        }
+    }
+    let mut shapes = Vec::new();
+    for clipped in &output.shapes {
+        flatten(&clipped.shape, &mut shapes);
+    }
+    let ghost = ghost_rect(output).expect("a ghost");
+    let start = shapes
+        .iter()
+        .position(|shape| {
+            matches!(shape, egui::Shape::Rect(rect)
+                if rect.rect == ghost && rect.fill == made_app::theme::BG_TAB_SELECTED)
+        })
+        .expect("the ghost fill");
+    shapes[start + 1..]
+        .iter()
+        .map(|shape| {
+            let bounds = shape.visual_bounding_rect();
+            (bounds.min - ghost.min, bounds.size())
+        })
+        .collect()
+}
+
+/// How many painted shapes lie inside `rect`.
+fn shapes_inside(output: &egui::FullOutput, rect: egui::Rect) -> usize {
+    fn visit(shape: &egui::Shape, rect: egui::Rect, count: &mut usize) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    visit(shape, rect, count);
+                }
+            }
+            egui::Shape::Noop => {}
+            shape => {
+                if rect.expand(0.5).contains_rect(shape.visual_bounding_rect()) {
+                    *count += 1;
+                }
+            }
+        }
+    }
+    let mut count = 0;
+    for clipped in &output.shapes {
+        visit(&clipped.shape, rect, &mut count);
+    }
+    count
+}
+
+/// The `ACCENT` 2px outline around the group-drop target.
+fn group_outline(output: &egui::FullOutput) -> Vec<egui::Rect> {
+    rect_shapes(output)
+        .into_iter()
+        .filter(|shape| {
+            shape.stroke.color == made_app::theme::ACCENT
+                && (shape.stroke.width - 2.0).abs() < 0.01
+                && shape.fill == egui::Color32::TRANSPARENT
+        })
+        .map(|shape| shape.rect)
+        .collect()
+}
+
+/// Spec `A dragged tab floats as a ghost`: it follows the pointer in a top
+/// layer, registers nothing, and goes away on drop, cancel and focus loss.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_ghost_follows_the_pointer_and_is_non_interactive() {
+    if isolated("tab_groups_a_ghost_follows_the_pointer_and_is_non_interactive") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 4);
+    let [a, b, c, d] = [ids[0], ids[1], ids[2], ids[3]];
+    assert!(headless.model.switch_workspace(d));
+    headless.render();
+    let at_rest = headless.render();
+    assert!(ghost_rect(&at_rest).is_none() && !ghost_shadow(&at_rest));
+    let a_rect = tab_rect(&headless, a);
+    let start = a_rect.center();
+    let grab = start - a_rect.min;
+    headless.press_at(start);
+    let first = headless.pointer_to(start, start + egui::vec2(12.0, 0.0));
+    assert!(
+        ghost_rect(&first).is_some(),
+        "the ghost appears with the drag"
+    );
+    // The pointer holds it where it grabbed it, lifted a little once settled.
+    let mut previous = None;
+    // Over the left quarter of each other tab: reorder, never a group target.
+    for other in [b, c, d] {
+        let pointer = at_share(tab_rect(&headless, other), 0.1);
+        headless.pointer_to(pointer - egui::vec2(8.0, 0.0), pointer);
+        headless.advance(0.3);
+        let output = headless.render_events(vec![egui::Event::PointerMoved(pointer)]);
+        let ghost = ghost_rect(&output).expect("a ghost");
+        assert!(
+            (ghost.size() - a_rect.size()).abs().max_elem() < 0.01,
+            "the tab's own size"
+        );
+        assert!(
+            (ghost.min.x - (pointer.x - grab.x)).abs() < 0.6,
+            "{ghost:?} at {pointer:?}"
+        );
+        assert!(
+            (ghost.min.y - (pointer.y - grab.y + -3.0)).abs() < 0.6,
+            "lifted by 3px"
+        );
+        assert!(ghost_shadow(&output), "a float shadow");
+        if let Some(previous) = previous {
+            assert!(ghost.min.x > previous, "it follows the pointer");
+        }
+        previous = Some(ghost.min.x);
+        // Painted by the tab painters: its label, opaque, above the strip.
+        assert_eq!(text_alphas(&output, "tab-0", f32::MAX).last(), Some(&255));
+        // Non-interactive: no area or widget of the ghost is under the pointer.
+        assert!(
+            headless
+                .ctx
+                .layer_id_at(pointer)
+                .is_none_or(|layer| layer.order != egui::Order::Tooltip),
+            "the ghost takes no hit"
+        );
+    }
+    // Over the terminal card it still follows, and stays inside the window.
+    let corner = egui::pos2(1279.0, 799.0);
+    headless.pointer_to(egui::pos2(520.0, 30.0), corner);
+    let output = headless.render_events(vec![egui::Event::PointerMoved(corner)]);
+    let ghost = ghost_rect(&output).expect("a ghost");
+    assert!(
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)).contains_rect(ghost),
+        "clamped inside the window: {ghost:?}"
+    );
+    headless.release_at(corner);
+    let after_drop = headless.render();
+    assert!(ghost_rect(&after_drop).is_none() && !ghost_shadow(&after_drop));
+    assert_eq!(slot_members(&headless.model), [[a], [b], [c], [d]]);
+
+    // Escape removes it.
+    headless.render();
+    let start = tab_rect(&headless, b).center();
+    headless.press_at(start);
+    let moving = headless.pointer_to(start, start + egui::vec2(60.0, 0.0));
+    assert!(ghost_rect(&moving).is_some());
+    let escaped = headless.escape_down();
+    assert!(ghost_rect(&escaped).is_none());
+    headless.release_at(start);
+}
+
+/// The ghost of a member icon is the member's own tab, like an ungrouped tab
+/// drag; a whole group's ghost carries its icons.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_member_icon_ghost_equals_a_plain_tab_ghost() {
+    if isolated("tab_groups_a_member_icon_ghost_equals_a_plain_tab_ghost") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 6);
+    let [a, b, c, d, e, f] = [ids[0], ids[1], ids[2], ids[3], ids[4], ids[5]];
+    group_all(&mut headless.model, &[a, b]);
+    group_all(&mut headless.model, &[c, d, e]);
+    assert!(headless.model.switch_workspace(f));
+    headless.render();
+    headless.render();
+    let ghost_of = |headless: &mut Headless, id: egui::Id, label: &str| {
+        let from = headless.response(id).rect.center();
+        headless.press_at(from);
+        let to = from + egui::vec2(0.0, 90.0);
+        headless.pointer_to(from, to);
+        headless.advance(0.3);
+        let output = headless.render_events(vec![egui::Event::PointerMoved(to)]);
+        let ghost = ghost_rect(&output).expect("a ghost");
+        let result = (ghost.size(), ghost_contents(&output));
+        assert_eq!(text_alphas(&output, label, f32::MAX).last(), Some(&255));
+        headless.release_at(to);
+        headless.render();
+        result
+    };
+    // `f` is a plain tab; `b` a member icon; same label length, same tab.
+    let plain = ghost_of(&mut headless, workspace_tab_id(f), "tab-5");
+    let member = ghost_of(&mut headless, group_member_icon_id(b), "tab-1");
+    assert_eq!(plain.0, member.0, "the same size");
+    assert_eq!(plain.1.len(), member.1.len(), "the same painted shapes");
+    // The label's own width depends on its digits; every other shape matches.
+    let labels = plain.1.len() - 1;
+    assert!(
+        plain
+            .1
+            .iter()
+            .zip(&member.1)
+            .enumerate()
+            .all(|(index, (left, right))| {
+                (left.0 - right.0).abs().max_elem() < 0.6
+                    && (index == labels || (left.1 - right.1).abs().max_elem() < 0.6)
+            }),
+        "at the same places: {:?} vs {:?}",
+        plain.1,
+        member.1
+    );
+    // The ghost of the member icon leaves its icon dimmed in place.
+    let from = headless.response(group_member_icon_id(b)).rect.center();
+    headless.press_at(from);
+    let to = from + egui::vec2(0.0, 40.0);
+    let during = headless.pointer_to(from, to);
+    let dimmed = headless.response(group_member_icon_id(b)).rect;
+    assert!(
+        shapes_inside(&during, dimmed) > 0,
+        "the icon stays painted, dimmed, in place"
+    );
+    headless.release_at(to);
+    headless.render();
+
+    // A whole group's ghost: the focused member's tab and the other icons.
+    let group = tab_slot_id(&headless.model.tab_slots()[1]);
+    let body = headless.response(group).rect;
+    let from = body.center();
+    headless.press_at(from);
+    let to = from + egui::vec2(0.0, 90.0);
+    headless.pointer_to(from, to);
+    headless.advance(0.3);
+    let output = headless.render_events(vec![egui::Event::PointerMoved(to)]);
+    let ghost = ghost_rect(&output).expect("a ghost");
+    assert!(
+        (ghost.width() - (body.width() + 48.0 + 1.0)).abs() < 0.6,
+        "two member icons and the 1px pad follow the focused tab: {ghost:?} vs {body:?}"
+    );
+    headless.release_at(to);
+}
+
+/// The ghost eases in: it starts at the strip and lifts over about 0.12s.
+#[cfg(unix)]
+#[test]
+fn tab_groups_the_ghost_lifts_with_a_short_ease_in() {
+    if isolated("tab_groups_the_ghost_lifts_with_a_short_ease_in") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 2);
+    headless.render();
+    headless.render();
+    let start = tab_rect(&headless, ids[0]).center();
+    headless.press_at(start);
+    let pointer = start + egui::vec2(20.0, 0.0);
+    headless.pointer_to(start, pointer);
+    let mut tops = Vec::new();
+    for _ in 0..12 {
+        let output = headless.frame_after(1.0 / 60.0, vec![egui::Event::PointerMoved(pointer)]);
+        tops.push(ghost_rect(&output).expect("a ghost").min.y);
+    }
+    let first = tops[0];
+    let last = *tops.last().unwrap();
+    assert!(
+        first - last < 3.0 + 0.01 && first > last,
+        "it rises: {tops:?}"
+    );
+    assert!(
+        (last - (pointer.y - (start.y - tab_rect(&headless, ids[0]).top()) - 3.0)).abs() < 0.6,
+        "ending 3px up: {tops:?}"
+    );
+    // Ease-in: later frames rise faster than earlier ones.
+    assert!(tops[0] - tops[2] < tops[3] - tops[5], "{tops:?}");
+    headless.release_at(pointer);
+    headless.render();
+}
+
+/// Hovering a member icon paints a fill behind it, clear of every tab fill,
+/// and never recolors or fades the icon.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_hovered_member_icon_gets_a_fill_and_keeps_its_color() {
+    if isolated("tab_groups_a_hovered_member_icon_gets_a_fill_and_keeps_its_color") {
+        return;
+    }
+    let (_temp, mut headless, [branded, shell, prod]) = mixed_group(1280.0, 800.0);
+    headless.ctx.style_mut_of(egui::Theme::Dark, |style| {
+        style.interaction.tooltip_delay = 10.0
+    });
+    let luminance = |color: egui::Color32| {
+        let channel = |value: u8| {
+            let value = f32::from(value) / 255.0;
+            if value <= 0.03928 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    };
+    let contrast = |left: egui::Color32, right: egui::Color32| {
+        let (a, b) = (luminance(left), luminance(right));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    let icon_marks = |output: &egui::FullOutput, cell: egui::Rect| {
+        let mut marks: Vec<String> = path_shapes(output)
+            .iter()
+            .filter(|path| cell.contains(path_center(path)))
+            .map(|path| format!("{:?}", path.stroke.color))
+            .collect();
+        marks.extend(
+            painted_images(output)
+                .iter()
+                .filter(|image| cell.contains_rect(image.rect))
+                .map(|image| format!("{:?}", image.tint)),
+        );
+        marks.sort();
+        marks
+    };
+    // The selected group (BG_TAB_SELECTED), then the same group idle behind a
+    // selected plain tab (BG_CLEAR_SOLID stand-in), each hovered and not.
+    for (selected_group, tab_fill) in [
+        (true, made_app::theme::BG_TAB_SELECTED),
+        (false, made_app::theme::BG_CLEAR_SOLID),
+    ] {
+        if !selected_group {
+            let root = fixture_workspace(_temp.path(), "plain", "main.rs");
+            open_workspace(&mut headless.model, &root);
+        }
+        headless.render();
+        headless.render();
+        let cell = headless.response(group_member_icon_id(shell)).rect;
+        let rest = headless.render_events(vec![egui::Event::PointerMoved(egui::pos2(4.0, 400.0))]);
+        let resting = icon_marks(&rest, cell);
+        assert!(!resting.is_empty());
+        let hovered = headless.hover(group_member_icon_id(shell));
+        let fills: Vec<egui::epaint::RectShape> = rect_shapes(&hovered)
+            .into_iter()
+            .filter(|shape| {
+                shape.rect.center() == cell.center()
+                    && shape.rect.width() <= 20.0
+                    && shape.fill != egui::Color32::TRANSPARENT
+            })
+            .collect();
+        assert_eq!(
+            fills.len(),
+            1,
+            "one rounded fill behind the icon: {fills:?}"
+        );
+        let fill = fills[0].fill;
+        assert!(
+            fills[0].corner_radius != egui::CornerRadius::ZERO,
+            "rounded"
+        );
+        assert!(contrast(fill, tab_fill) >= 1.25, "{fill:?} on {tab_fill:?}");
+        assert!(
+            contrast(fill, made_app::theme::BG_HOVER) > 1.0 && fill != made_app::theme::BG_HOVER
+        );
+        assert_eq!(
+            icon_marks(&hovered, cell),
+            resting,
+            "the icon keeps its color and opacity"
+        );
+        // The SSH badge's cutout ring takes the fill beneath it.
+        let prod_cell = headless.response(group_member_icon_id(prod)).rect;
+        let on_prod = headless.hover(group_member_icon_id(prod));
+        let prod_fill = rect_shapes(&on_prod)
+            .into_iter()
+            .find(|shape| {
+                shape.rect.center() == prod_cell.center()
+                    && shape.rect.width() <= 20.0
+                    && shape.fill != egui::Color32::TRANSPARENT
+            })
+            .expect("the fill behind the SSH icon")
+            .fill;
+        assert!(
+            cell_badge_discs(&on_prod, prod_cell)
+                .iter()
+                .any(|disc| disc.fill == prod_fill),
+            "the badge cutout matches the hover fill"
+        );
+        let _ = branded;
+    }
+}
+
+/// A local shell `S` first, then remote tabs: a group of two (`P1`, `P2`) and
+/// a plain one (`P3`). Remote tabs carry an SSH badge, which counts icons.
+fn preview_fixture() -> (tempfile::TempDir, Headless, [WorkspaceId; 4]) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    let root = fixture_workspace(temp.path(), "shell", "main.rs");
+    let shell = open_workspace(&mut model, &root);
+    let p1 = attach_remote_tab(&mut model, "one", "one.example.org", None, None);
+    let p2 = attach_remote_tab(&mut model, "two", "two.example.org", None, None);
+    let p3 = attach_remote_tab(&mut model, "three", "three.example.org", None, None);
+    group_all(&mut model, &[p1, p2]);
+    assert!(model.switch_workspace(p3));
+    let mut headless = Headless::new(model, 1280.0, 800.0);
+    headless.render();
+    headless.render();
+    (temp, headless, [shell, p1, p2, p3])
+}
+
+/// SSH badge discs painted inside `rect`.
+fn badges_inside(output: &egui::FullOutput, rect: egui::Rect) -> usize {
+    circle_shapes(output)
+        .iter()
+        .filter(|circle| {
+            (circle.radius - made_app::theme::SSH_TAB_BADGE_RADIUS).abs() < 0.01
+                && rect.contains(circle.center)
+        })
+        .count()
+}
+
+/// Spec `Dropping on the body groups`: over a tab's center the target shows
+/// the tint, an `ACCENT` outline and a preview of the result; the ghost moves
+/// out of the way; outer zones show the insertion bar instead.
+#[cfg(unix)]
+#[test]
+fn tab_groups_the_group_target_previews_the_result_in_the_central_zone_only() {
+    if isolated("tab_groups_the_group_target_previews_the_result_in_the_central_zone_only") {
+        return;
+    }
+    let (_temp, mut headless, [shell, _p1, _p2, p3]) = preview_fixture();
+    let target = tab_rect(&headless, shell);
+    // A plain tab dragged by its body; a whole group by its body; a member by
+    // its icon.
+    for (source, members) in [
+        (workspace_tab_id(p3), 1usize),
+        (tab_slot_id(&headless.model.tab_slots()[1]), 2usize),
+        (
+            group_member_icon_id(headless.model.tab_slots()[1].members()[1]),
+            1usize,
+        ),
+    ] {
+        headless.render();
+        let from = headless.response(source).rect.center();
+        headless.press_at(from);
+        // The center of the target: tint, outline, preview; no insertion bar.
+        let center = at_share(target, 0.5);
+        headless.pointer_to(from, center);
+        let early = headless.frame_after(1.0 / 60.0, vec![egui::Event::PointerMoved(center)]);
+        let patch_alpha = |output: &egui::FullOutput| {
+            rect_shapes(output)
+                .into_iter()
+                .filter(|shape| {
+                    shape.rect.right() == target.right()
+                        && shape.rect.width() < target.width() - 20.0
+                        && shape.fill.r() == made_app::theme::ACCENT_TINT.r()
+                        && shape.fill.g() == made_app::theme::ACCENT_TINT.g()
+                })
+                .map(|shape| shape.fill.a())
+                .next()
+        };
+        let settled = headless.frame_after(0.3, vec![egui::Event::PointerMoved(center)]);
+        let tints = group_tints(&settled);
+        assert_eq!(tints.first(), Some(&target), "the tint fills the target");
+        assert!(
+            tints.iter().all(|tint| target.contains_rect(*tint)),
+            "only the preview's patch beside it: {tints:?}"
+        );
+        assert_eq!(
+            group_outline(&settled),
+            [target],
+            "an ACCENT inside outline"
+        );
+        assert!(insertion_bars(&settled).is_empty(), "never with a bar");
+        assert_eq!(
+            badges_inside(&settled, target),
+            members,
+            "the preview shows the icon of every member that would join"
+        );
+        assert_eq!(patch_alpha(&settled), Some(255), "faded in");
+        assert!(
+            patch_alpha(&early).is_none_or(|alpha| alpha < 255),
+            "it fades in"
+        );
+        let ghost = ghost_rect(&settled).expect("the ghost");
+        assert!(
+            ghost.top() >= target.bottom(),
+            "the ghost does not cover the target: {ghost:?} vs {target:?}"
+        );
+        assert!(
+            (tab_rect(&headless, shell).width() - target.width()).abs() < 0.01,
+            "no width change"
+        );
+
+        // The outer zones reorder: the bar, none of the above.
+        let edge = at_share(target, 0.9);
+        headless.pointer_to(center, edge);
+        let reorder = headless.frame_after(0.3, vec![egui::Event::PointerMoved(edge)]);
+        assert_eq!(insertion_bars(&reorder).len(), 1);
+        assert!(group_tints(&reorder).is_empty() && group_outline(&reorder).is_empty());
+        assert!(patch_alpha(&reorder).is_none(), "no preview patch");
+        assert!(ghost_rect(&reorder).is_some_and(|ghost| ghost.top() < target.bottom()));
+
+        // Back to the center, then out of the strip: the preview vanishes.
+        headless.pointer_to(edge, center);
+        let again = headless.frame_after(0.3, vec![egui::Event::PointerMoved(center)]);
+        assert_eq!(badges_inside(&again, target), members);
+        let away = egui::pos2(500.0, 400.0);
+        headless.pointer_to(center, away);
+        let left = headless.frame_after(0.3, vec![egui::Event::PointerMoved(away)]);
+        assert!(group_outline(&left).is_empty() && badges_inside(&left, target) == 0);
+
+        // Cancel by Escape and drop on the center are covered below; here the
+        // release outside the strip applies nothing.
+        headless.release_at(away);
+        headless.render();
+        assert_eq!(headless.model.tab_slots().len(), 3, "nothing changed");
+    }
+
+    // Escape removes the preview.
+    headless.render();
+    let from = headless.response(workspace_tab_id(p3)).rect.center();
+    headless.press_at(from);
+    let center = at_share(target, 0.5);
+    headless.pointer_to(from, center);
+    let shown = headless.frame_after(0.3, vec![egui::Event::PointerMoved(center)]);
+    assert_eq!(badges_inside(&shown, target), 1);
+    let escaped = headless.escape_down();
+    assert!(group_outline(&escaped).is_empty() && badges_inside(&escaped, target) == 0);
+    headless.release_at(center);
+    headless.render();
+
+    // The drop groups and the preview is gone.
+    headless.render();
+    let from = headless.response(workspace_tab_id(p3)).rect.center();
+    headless.press_at(from);
+    headless.pointer_to(from, center);
+    headless.frame_after(0.3, vec![egui::Event::PointerMoved(center)]);
+    headless.release_at(center);
+    let dropped = headless.render();
+    assert!(group_outline(&dropped).is_empty() && ghost_rect(&dropped).is_none());
+    assert_eq!(headless.model.tab_slots().len(), 2);
+}
+
+/// No preview where releasing does nothing: over its own slot, and over its
+/// own group's center for a member icon.
+#[cfg(unix)]
+#[test]
+fn tab_groups_no_group_preview_over_an_invalid_target() {
+    if isolated("tab_groups_no_group_preview_over_an_invalid_target") {
+        return;
+    }
+    let (_temp, mut headless, [_shell, _p1, p2, _p3]) = preview_fixture();
+    let group = tab_slot_id(&headless.model.tab_slots()[1]);
+    let body = headless.response(group).rect;
+    let union = slot_rect(&headless, 1);
+    // A tab over its own slot.
+    let from = body.center();
+    headless.press_at(from);
+    let own = headless.pointer_to(from, from + egui::vec2(10.0, 0.0));
+    assert!(group_outline(&own).is_empty() && insertion_bars(&own).is_empty());
+    assert_eq!(group_tints(&own).len(), 0);
+    headless.release_at(from);
+    headless.render();
+    // A member icon over its own group's center.
+    let icon = headless.response(group_member_icon_id(p2)).rect.center();
+    headless.press_at(icon);
+    let center = union.center();
+    headless.pointer_to(icon, center);
+    let output = headless.frame_after(0.3, vec![egui::Event::PointerMoved(center)]);
+    assert!(group_outline(&output).is_empty());
+    assert!(group_tints(&output).is_empty());
+    assert!(insertion_bars(&output).is_empty());
+    headless.release_at(center);
+}
+
+/// A local group (`A` focused, `B`) with a remote member `P` that carries the
+/// only SSH badge, so the badge marks `P`'s icon wherever it is.
+fn swap_fixture() -> (tempfile::TempDir, Headless, [WorkspaceId; 3]) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    let a = open_workspace(
+        &mut model,
+        &fixture_workspace(temp.path(), "tab-0", "main.rs"),
+    );
+    let b = open_workspace(
+        &mut model,
+        &fixture_workspace(temp.path(), "tab-1", "main.rs"),
+    );
+    let p = attach_remote_tab(&mut model, "far", "far.example.org", None, None);
+    group_all(&mut model, &[a, b, p]);
+    let mut headless = Headless::new(model, 1280.0, 800.0);
+    headless.render();
+    headless.render();
+    (temp, headless, [a, b, p])
+}
+
+/// The centers of the SSH badges painted in the header band.
+fn header_badges(output: &egui::FullOutput) -> Vec<egui::Pos2> {
+    circle_shapes(output)
+        .iter()
+        .filter(|circle| {
+            (circle.radius - made_app::theme::SSH_TAB_BADGE_RADIUS).abs() < 0.01
+                && circle.center.y < 40.0
+        })
+        .map(|circle| circle.center)
+        .collect()
+}
+
+/// Click the center of `rect` over three timed frames; the last one applies
+/// the activation.
+fn timed_click(headless: &mut Headless, rect: egui::Rect) {
+    let position = rect.center();
+    headless.frame_after(1.0 / 60.0, vec![egui::Event::PointerMoved(position)]);
+    headless.frame_after(1.0 / 60.0, vec![pointer_button(position, true)]);
+    // Release and leave in one frame, so no icon is left hovered.
+    headless.frame_after(
+        1.0 / 60.0,
+        vec![
+            pointer_button(position, false),
+            egui::Event::PointerMoved(egui::pos2(4.0, 400.0)),
+        ],
+    );
+}
+
+/// Spec `A focus swap moves the icons`: the activated icon slides to the
+/// leading slot while the old focus fades out there and in where the icon was,
+/// and the label crossfades; the model swaps the two members at once.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_focus_swap_slides_the_icon_and_crossfades_the_label() {
+    if isolated("tab_groups_a_focus_swap_slides_the_icon_and_crossfades_the_label") {
+        return;
+    }
+    let (_temp, mut headless, [a, b, p]) = swap_fixture();
+    let group = tab_slot_id(&headless.model.tab_slots()[0]);
+    assert_eq!(slot_members(&headless.model), [vec![a, b, p]]);
+    let resting = headless.frame_after(0.5, Vec::new());
+    assert_eq!(
+        repaint_delay(&resting),
+        std::time::Duration::MAX,
+        "nothing repaints at rest"
+    );
+    let p_icon = headless.response(group_member_icon_id(p)).rect;
+    timed_click(&mut headless, p_icon);
+    // The model changed at once: the old focus took the clicked slot.
+    assert_eq!(headless.model.active_workspace_id(), Some(p));
+    assert_eq!(slot_members(&headless.model), [vec![p, b, a]]);
+
+    let start = headless.frame_after(1.0 / 60.0, Vec::new());
+    let body = headless.response(group).rect;
+    let a_cell = headless.response(group_member_icon_id(a)).rect;
+    let lead = egui::pos2(body.left() + 18.0, body.center().y);
+    let badge_offset = egui::vec2(4.5, 4.5);
+    let from = a_cell.center() + badge_offset;
+    let to = lead + badge_offset;
+    let badge = |output: &egui::FullOutput| {
+        let badges = header_badges(output);
+        assert_eq!(badges.len(), 1, "the one remote member's badge: {badges:?}");
+        badges[0]
+    };
+    assert!(
+        (badge(&start) - from).length() < 1.0,
+        "starts in the slot the icon occupied: {:?} vs {from:?}",
+        badge(&start)
+    );
+    assert_eq!(
+        text_alphas(&start, "tab-0", 40.0).first(),
+        Some(&255),
+        "the old label is fully shown"
+    );
+    assert!(
+        text_alphas(&start, "project", 40.0).is_empty(),
+        "the new one is not"
+    );
+    assert_eq!(
+        repaint_delay(&start),
+        std::time::Duration::ZERO,
+        "animating"
+    );
+
+    // Halfway through the time: the ease-out is at three quarters.
+    let mid = headless.frame_after(0.09, Vec::new());
+    let expected = from.lerp(to, 0.75);
+    assert!(
+        (badge(&mid) - expected).length() < 1.0,
+        "sliding: {:?} vs {expected:?}",
+        badge(&mid)
+    );
+    let old_alpha = text_alphas(&mid, "tab-0", 40.0)[0];
+    let new_alpha = text_alphas(&mid, "project", 40.0)[0];
+    assert!(
+        old_alpha < 100 && old_alpha > 30,
+        "old label fading out: {old_alpha}"
+    );
+    assert!(
+        new_alpha > 150 && new_alpha < 230,
+        "new label fading in: {new_alpha}"
+    );
+    // The old focus fades in where the icon was: its glyph is partly there.
+    let glyph_alpha = |output: &egui::FullOutput| {
+        path_shapes(output)
+            .iter()
+            .filter(|path| a_cell.contains(path_center(path)))
+            .filter_map(|path| match path.stroke.color {
+                egui::epaint::ColorMode::Solid(color) => Some(color.a()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    };
+
+    assert_eq!(repaint_delay(&mid), std::time::Duration::ZERO);
+
+    // The end: everything settled, and nothing asks for another frame.
+    let end = headless.frame_after(0.2, Vec::new());
+    let (partly, fully) = (glyph_alpha(&mid), glyph_alpha(&end));
+    assert!(
+        fully > 0 && partly > fully / 2 && partly < fully,
+        "the old focus fades in: {partly} then {fully}"
+    );
+    assert!(
+        (badge(&end) - to).length() < 1.0,
+        "{:?} vs {to:?}",
+        badge(&end)
+    );
+    assert!(text_alphas(&end, "tab-0", 40.0).is_empty());
+    assert_eq!(text_alphas(&end, "project", 40.0), [255]);
+}
+
+/// A second swap during the first restarts cleanly.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_second_swap_restarts_cleanly() {
+    if isolated("tab_groups_a_second_swap_restarts_cleanly") {
+        return;
+    }
+    let (_temp, mut headless, [a, b, p]) = swap_fixture();
+    let group = tab_slot_id(&headless.model.tab_slots()[0]);
+    headless.frame_after(0.5, Vec::new());
+    let p_icon = headless.response(group_member_icon_id(p)).rect;
+    timed_click(&mut headless, p_icon);
+    headless.frame_after(1.0 / 60.0, Vec::new());
+    headless.frame_after(0.05, Vec::new());
+    // Click the old focus's icon while it is still fading in.
+    let a_icon = headless.response(group_member_icon_id(a)).rect;
+    timed_click(&mut headless, a_icon);
+    assert_eq!(headless.model.active_workspace_id(), Some(a));
+    assert_eq!(slot_members(&headless.model), [vec![a, b, p]]);
+    let start = headless.frame_after(1.0 / 60.0, Vec::new());
+    // The remote old focus fades out at the leading slot, and its icon has not
+    // faded in where the local one was.
+    let body = headless.response(group).rect;
+    let lead = egui::pos2(body.left() + 18.0, body.center().y) + egui::vec2(4.5, 4.5);
+    assert_eq!(header_badges(&start).len(), 1);
+    assert!((header_badges(&start)[0] - lead).length() < 1.0);
+    let end = headless.frame_after(0.3, Vec::new());
+    let body = headless.response(group).rect;
+    let p_cell = headless.response(group_member_icon_id(p)).rect;
+    assert_eq!(header_badges(&end).len(), 1);
+    assert!(
+        (header_badges(&end)[0] - (p_cell.center() + egui::vec2(4.5, 4.5))).length() < 1.0,
+        "the badge rests on P's icon"
+    );
+    assert_eq!(text_alphas(&end, "tab-0", 40.0).first(), Some(&255));
+    assert!(body.width() > 0.0);
+}
+
+/// Nothing repaints at rest, while the motion runs it asks for frames, and a
+/// style without animation time skips the motion.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_swap_repaints_only_while_it_animates() {
+    if isolated("tab_groups_a_swap_repaints_only_while_it_animates") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    let [a, b, c] = [ids[0], ids[1], ids[2]];
+    group_all(&mut headless.model, &[a, b, c]);
+    headless.render();
+    let rest = std::time::Duration::MAX;
+    let settle = |headless: &mut Headless| {
+        let mut delay = std::time::Duration::ZERO;
+        for _ in 0..10 {
+            delay = repaint_delay(&headless.frame_after(0.1, Vec::new()));
+            if delay == rest {
+                break;
+            }
+        }
+        delay
+    };
+    assert_eq!(settle(&mut headless), rest);
+    let b_icon = headless.response(group_member_icon_id(b)).rect;
+    timed_click(&mut headless, b_icon);
+    headless.frame_after(1.0 / 60.0, Vec::new());
+    let mid = headless.frame_after(0.05, Vec::new());
+    assert_eq!(repaint_delay(&mid), std::time::Duration::ZERO, "animating");
+    assert_eq!(settle(&mut headless), rest, "quiet once the motion is over");
+    assert_eq!(
+        text_alphas(&headless.frame_after(0.1, Vec::new()), "tab-1", 40.0),
+        [255]
+    );
+
+    // No animation time: the end state on the first frame, nothing repainting.
+    headless
+        .ctx
+        .all_styles_mut(|style| style.animation_time = 0.0);
+    let c_icon = headless.response(group_member_icon_id(c)).rect;
+    timed_click(&mut headless, c_icon);
+    let now = headless.frame_after(1.0 / 60.0, Vec::new());
+    assert_eq!(text_alphas(&now, "tab-2", 40.0), [255]);
+    assert!(text_alphas(&now, "tab-1", 40.0).is_empty());
+    assert_eq!(settle(&mut headless), rest);
+}
+
+/// A close or a drag during the motion leaves no stale visuals.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_close_or_drag_during_a_swap_leaves_no_stale_visuals() {
+    if isolated("tab_groups_a_close_or_drag_during_a_swap_leaves_no_stale_visuals") {
+        return;
+    }
+    // Close the new focus mid-motion.
+    let (_temp, mut headless, [a, b, _p]) = swap_fixture();
+    headless.frame_after(0.5, Vec::new());
+    let b_icon = headless.response(group_member_icon_id(b)).rect;
+    timed_click(&mut headless, b_icon);
+    headless.frame_after(1.0 / 60.0, Vec::new());
+    headless.frame_after(0.05, Vec::new());
+    assert!(headless.model.close_workspace(b));
+    headless.frame_after(1.0 / 60.0, Vec::new());
+    let settled = headless.frame_after(0.01, Vec::new());
+    assert_eq!(group_focus(&headless.model, 0), a);
+    assert_eq!(
+        text_alphas(&settled, "tab-0", 40.0),
+        [255],
+        "no half-faded label"
+    );
+    assert!(text_alphas(&settled, "tab-1", 40.0).is_empty());
+    let mut delay = std::time::Duration::ZERO;
+    for _ in 0..10 {
+        delay = repaint_delay(&headless.frame_after(0.1, Vec::new()));
+        if delay == std::time::Duration::MAX {
+            break;
+        }
+    }
+    assert_eq!(
+        delay,
+        std::time::Duration::MAX,
+        "no repaint after the close"
+    );
+    drop(headless);
+
+    // Drag the fading old focus out of the group mid-motion.
+    let (_temp, mut headless, [a, b, _p]) = swap_fixture();
+    headless.frame_after(0.5, Vec::new());
+    let b_icon = headless.response(group_member_icon_id(b)).rect;
+    timed_click(&mut headless, b_icon);
+    headless.frame_after(1.0 / 60.0, Vec::new());
+    headless.frame_after(0.05, Vec::new());
+    let plus = headless.response(top_action_id("open-folder")).rect;
+    let free = egui::pos2(plus.right() + 60.0, plus.center().y);
+    let from = headless.response(group_member_icon_id(a)).rect.center();
+    headless.press_at(from);
+    headless.pointer_to(from, free);
+    headless.release_at(free);
+    let settled = headless.frame_after(0.3, Vec::new());
+    assert_eq!(headless.model.tab_slots().len(), 2, "A is a plain tab now");
+    assert_eq!(group_focus(&headless.model, 0), b);
+    assert_eq!(
+        text_alphas(&settled, "tab-1", 40.0),
+        [255],
+        "no half-faded label"
+    );
+    let mut delay = std::time::Duration::ZERO;
+    for _ in 0..10 {
+        delay = repaint_delay(&headless.frame_after(0.1, Vec::new()));
+        if delay == std::time::Duration::MAX {
+            break;
+        }
+    }
+    assert_eq!(delay, std::time::Duration::MAX);
+}
+
+/// Focusing a member by any path swaps it with the focused one in member
+/// order, and a close then hands focus to the next member in that order.
+#[cfg(unix)]
+#[test]
+fn tab_groups_focusing_a_member_swaps_member_order() {
+    if isolated("tab_groups_focusing_a_member_swaps_member_order") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 4);
+    let [a, b, c, d] = [ids[0], ids[1], ids[2], ids[3]];
+    group_all(&mut headless.model, &[a, b, c, d]);
+    assert_eq!(slot_members(&headless.model), [vec![a, b, c, d]]);
+    // The model operation every selection path ends in.
+    assert!(headless.model.switch_workspace(c));
+    assert_eq!(slot_members(&headless.model), [vec![c, b, a, d]]);
+    assert_eq!(group_focus(&headless.model, 0), c);
+    // Through the strip: clicking an icon.
+    headless.render();
+    headless.render();
+    headless.click(group_member_icon_id(d));
+    assert_eq!(slot_members(&headless.model), [vec![d, b, a, c]]);
+    // Selecting the focused member again changes nothing.
+    assert!(headless.model.switch_workspace(d));
+    assert_eq!(slot_members(&headless.model), [vec![d, b, a, c]]);
+    // Closing the focused member: the next member in the new order.
+    assert!(headless.model.close_workspace(d));
+    assert_eq!(slot_members(&headless.model), [vec![b, a, c]]);
+    assert_eq!(group_focus(&headless.model, 0), b);
+    assert_eq!(headless.model.active_workspace_id(), Some(b));
+}
+
+/// A group whose members differ a lot in label width and in session dots:
+/// short and long local labels, and a remote member with three session dots
+/// (and the only SSH badge).
+fn uneven_group() -> (tempfile::TempDir, Headless, [WorkspaceId; 3]) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    let short = open_workspace(&mut model, &fixture_workspace(temp.path(), "s", "main.rs"));
+    let long = open_workspace(
+        &mut model,
+        &fixture_workspace(
+            temp.path(),
+            "an-extremely-long-folder-name-for-a-label",
+            "main.rs",
+        ),
+    );
+    let remote = attach_remote_tab(&mut model, "far", "far.example.org", None, None);
+    let mut headless = Headless::new(model, 1280.0, 800.0);
+    give_remote_sessions(&mut headless, remote);
+    group_all(&mut headless.model, &[short, long, remote]);
+    headless.render();
+    headless.render();
+    (temp, headless, [short, long, remote])
+}
+
+/// A swap never changes the group's width, and the icon cells stay put: the
+/// old focus lands exactly in the clicked cell, from which the icon slides.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_swap_keeps_the_group_width_and_the_cells() {
+    if isolated("tab_groups_a_swap_keeps_the_group_width_and_the_cells") {
+        return;
+    }
+    let (_temp, mut headless, [short, long, remote]) = uneven_group();
+    let group = tab_slot_id(&headless.model.tab_slots()[0]);
+    let layout = |headless: &Headless| {
+        let ids: Vec<WorkspaceId> = headless.model.tab_slots()[0]
+            .members()
+            .iter()
+            .copied()
+            .filter(|id| Some(*id) != Some(group_focus(&headless.model, 0)))
+            .collect();
+        let cells: Vec<egui::Rect> = ids
+            .iter()
+            .map(|id| headless.response(group_member_icon_id(*id)).rect)
+            .collect();
+        (headless.response(group).rect, slot_rect(headless, 0), cells)
+    };
+    headless.frame_after(0.5, Vec::new());
+    let (body, union, cells) = layout(&headless);
+    for clicked in [long, remote, short, remote, long] {
+        let before = layout(&headless);
+        let cell = headless.response(group_member_icon_id(clicked)).rect;
+        timed_click(&mut headless, cell);
+        assert_eq!(headless.model.active_workspace_id(), Some(clicked));
+        let start = headless.frame_after(1.0 / 60.0, Vec::new());
+        let (now_body, now_union, now_cells) = layout(&headless);
+        assert_eq!(now_body, body, "the focused portion keeps its width");
+        assert_eq!(now_union, union, "the group keeps its width");
+        assert_eq!(now_cells.len(), cells.len());
+        assert!(
+            now_cells
+                .iter()
+                .zip(&cells)
+                .all(|(left, right)| left == right),
+            "the cells keep their places: {now_cells:?} vs {cells:?}"
+        );
+        // The old focus took the clicked cell.
+        assert!(now_cells.contains(&cell), "{cell:?} in {now_cells:?}");
+        // The SSH badge marks the remote member wherever it is: when it is
+        // the activated icon it starts in the clicked cell.
+        if clicked == remote {
+            let badge = header_badges(&start);
+            assert_eq!(badge.len(), 1);
+            assert!(
+                (badge[0] - (cell.center() + egui::vec2(4.5, 4.5))).length() < 1.0,
+                "the slide starts at the clicked cell: {:?} vs {cell:?}",
+                badge[0]
+            );
+        }
+        headless.frame_after(0.3, Vec::new());
+        let _ = before;
+    }
+}
+
+/// A group drag with more members than fit shows as many faded icons as the
+/// target's right edge holds at 18px, the leading one always, inside it.
+#[cfg(unix)]
+#[test]
+fn tab_groups_the_preview_of_a_big_group_stays_inside_a_narrow_target() {
+    if isolated("tab_groups_the_preview_of_a_big_group_stays_inside_a_narrow_target") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    let target_id = open_workspace(&mut model, &fixture_workspace(temp.path(), "t", "main.rs"));
+    let remotes: Vec<WorkspaceId> = (0..12)
+        .map(|index| {
+            attach_remote_tab(
+                &mut model,
+                &format!("srv{index}"),
+                &format!("srv{index}.example.org"),
+                None,
+                None,
+            )
+        })
+        .collect();
+    group_all(&mut model, &remotes);
+    let mut headless = Headless::new(model, 1280.0, 800.0);
+    headless.render();
+    headless.render();
+    let target = tab_rect(&headless, target_id);
+    let body = headless
+        .response(tab_slot_id(&headless.model.tab_slots()[1]))
+        .rect;
+    let from = body.center();
+    headless.press_at(from);
+    let center = at_share(target, 0.5);
+    headless.pointer_to(from, center);
+    let output = headless.frame_after(0.3, vec![egui::Event::PointerMoved(center)]);
+    // Half the target less 4px of padding, 18px targets and their pad.
+    let room = target.width() * 0.5 - 4.0 - (target.height() - 18.0) / 2.0;
+    let fit = (room / 18.0).floor() as usize;
+    assert!((1..12).contains(&fit));
+    let inside: Vec<egui::Pos2> = circle_shapes(&output)
+        .iter()
+        .filter(|circle| {
+            (circle.radius - made_app::theme::SSH_TAB_BADGE_RADIUS).abs() < 0.01
+                && target.contains(circle.center)
+        })
+        .map(|circle| circle.center)
+        .collect();
+    assert_eq!(inside.len(), fit, "as many as fit: {inside:?}");
+    let patch = rect_shapes(&output)
+        .into_iter()
+        .filter(|shape| {
+            shape.rect.right() == target.right()
+                && shape.rect.width() < target.width() - 20.0
+                && shape.fill.g() == made_app::theme::ACCENT_TINT.g()
+        })
+        .map(|shape| shape.rect)
+        .next()
+        .expect("the preview patch");
+    assert!(target.contains_rect(patch), "{patch:?} inside {target:?}");
+    assert!(
+        inside.iter().all(|center| patch.contains(*center)),
+        "icons stay on the patch: {inside:?} vs {patch:?}"
+    );
+    headless.release_at(egui::pos2(500.0, 400.0));
+}
+
+/// A merge that moves the group's focus does not animate: only an exchange
+/// of two members does.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_merge_does_not_start_the_swap_motion() {
+    if isolated("tab_groups_a_merge_does_not_start_the_swap_motion") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 3);
+    let [a, b, c] = [ids[0], ids[1], ids[2]];
+    group_all(&mut headless.model, &[a, b]);
+    assert!(headless.model.switch_workspace(c));
+    headless.render();
+    headless.frame_after(0.5, Vec::new());
+    // C (selected) joins the group (A, B): the focus moves from A to C.
+    assert!(headless.model.group_tabs(1, 0));
+    assert_eq!(group_focus(&headless.model, 0), c);
+    let start = headless.frame_after(1.0 / 60.0, Vec::new());
+    assert_eq!(text_alphas(&start, "tab-2", 40.0), [255], "no crossfade");
+    assert!(text_alphas(&start, "tab-0", 40.0).is_empty());
+    let mut delay = std::time::Duration::ZERO;
+    for _ in 0..10 {
+        delay = repaint_delay(&headless.frame_after(0.1, Vec::new()));
+        if delay == std::time::Duration::MAX {
+            break;
+        }
+    }
+    assert_eq!(delay, std::time::Duration::MAX);
+}
+
+/// The hover fill of the last member icon: its right gap to the tab's edge
+/// equals its top and bottom gaps, in both layouts, selected and idle, and at
+/// every narrowed icon target down to 18px; the fill stays inside the tab and
+/// inside its cell, and never comes within 1px of the 16px icon's edge.
+#[cfg(unix)]
+#[test]
+fn tab_groups_the_last_icon_fill_has_equal_gaps_on_three_sides() {
+    if isolated("tab_groups_the_last_icon_fill_has_equal_gaps_on_three_sides") {
+        return;
+    }
+    // The wide layout at rest; the compact one, then narrowed step by step.
+    for (width, height, windows) in [
+        (1280.0, 800.0, vec![1280]),
+        (
+            720.0,
+            480.0,
+            (200..=700).rev().step_by(10).collect::<Vec<_>>(),
+        ),
+    ] {
+        let (temp, mut headless, ids) = running_workspaces(width, height, 9);
+        group_all(&mut headless.model, &ids);
+        let mut targets = Vec::new();
+        for selected in [true, false] {
+            if !selected {
+                let root = fixture_workspace(temp.path(), "plain", "main.rs");
+                open_workspace(&mut headless.model, &root);
+            }
+            for window in &windows {
+                headless.width = *window as f32;
+                headless.render();
+                headless.render();
+                let icons: Vec<(WorkspaceId, egui::Rect)> = ids[1..]
+                    .iter()
+                    .filter_map(|id| {
+                        let response = headless.ctx.read_response(group_member_icon_id(*id))?;
+                        Some((*id, response.rect))
+                    })
+                    .collect();
+                // Narrow enough, every icon may be hidden behind the overflow.
+                let Some(&(last_id, last)) = icons.last() else {
+                    continue;
+                };
+                let union = slot_rect(&headless, 0);
+                let hovered = headless.hover(group_member_icon_id(last_id));
+                let tab = painted_tab_rect(&hovered, union);
+                let fill = rect_shapes(&hovered)
+                    .into_iter()
+                    .filter(|shape| {
+                        shape.fill != egui::Color32::TRANSPARENT
+                            && (shape.rect.center() - last.center()).length() < 0.01
+                            && shape.rect.width() <= 20.01
+                    })
+                    .map(|shape| shape.rect)
+                    .next()
+                    .expect("the hover fill");
+                let (top, bottom) = (fill.top() - tab.top(), tab.bottom() - fill.bottom());
+                let right = tab.right() - fill.right();
+                let label = format!("{window}: {fill:?} in {tab:?}, cell {last:?}");
+                assert!((top - bottom).abs() < 0.01, "{label}");
+                assert!(
+                    (right - top).abs() < 0.01,
+                    "right gap {right} equals top gap {top}: {label}"
+                );
+                assert!(
+                    tab.contains_rect(fill) && last.contains_rect(fill),
+                    "{label}"
+                );
+                assert!((fill.width() - fill.height()).abs() < 0.01, "{label}");
+                assert!(
+                    fill.width() <= 20.01 && fill.width() >= 18.0 - 0.01,
+                    "{label}"
+                );
+                assert!(
+                    icons
+                        .windows(2)
+                        .all(|pair| pair[0].1.right() <= pair[1].1.left() + 0.01),
+                    "neighbors do not overlap"
+                );
+                targets.push((last.width() * 10.0).round() as i32);
+            }
+        }
+        assert!(targets.contains(&240), "24px targets seen: {targets:?}");
+        if windows.len() > 1 {
+            assert!(targets.contains(&180), "18px targets seen: {targets:?}");
+            assert!(
+                targets.iter().any(|width| *width > 180 && *width < 240),
+                "in-between targets seen: {targets:?}"
+            );
+        }
+        drop(headless);
+    }
+}
+
+/// The About card, expanded to its diagnostics detail, never covers the band:
+/// the wordmark that closes it and, on Windows and Linux, the caption buttons
+/// stay reachable. egui keeps a window's pointer margin around its rectangle,
+/// so the card's top has to clear the band by more than that margin.
+#[test]
+fn title_bar_the_expanded_about_card_stays_below_the_band() {
+    if isolated("title_bar_the_expanded_about_card_stays_below_the_band") {
+        return;
+    }
+    for family in CHROME_FAMILIES {
+        for size in CHROME_SIZES {
+            let (_temp, mut headless, ids) = chrome_workspaces(family, size, 1);
+            open_about_diagnostics(&mut headless, ids[0]);
+            settle_about_animation(&mut headless);
+            let band = band_of(&headless);
+            let mut targets = vec![("wordmark", made_app::theme::wordmark_id())];
+            if family != PlatformFamily::MacOs {
+                targets.extend(
+                    CAPTION_ACTIONS
+                        .iter()
+                        .map(|action| ("caption", caption_button_id(*action))),
+                );
+            }
+            for (name, id) in targets {
+                let rect = headless.response(id).rect;
+                for point in [
+                    rect.center(),
+                    rect.left_top() + egui::vec2(1.0, 1.0),
+                    rect.right_bottom() - egui::vec2(1.0, 1.0),
+                ] {
+                    let layer = headless.ctx.layer_id_at(point).expect("a layer");
+                    assert_eq!(
+                        layer.order,
+                        egui::Order::Background,
+                        "{family:?} {size:?}: the About card covers the {name} at {point:?} (band {band:?}): {layer:?}"
+                    );
+                }
+            }
+        }
+    }
 }
