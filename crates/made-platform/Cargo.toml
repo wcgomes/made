@@ -36,9 +36,13 @@ raw-window-handle = { version = "0.6", optional = true }
 # Windows process wait used by the apply helper. Pinned to the version the
 # probes confirmed; vpk in the release workflow uses the same version.
 velopack = { version = "=1.2.161", features = ["public-utils"], optional = true }
-# HTTPS-only client for Made's own update source (rustls, webpki roots); the
-# same major version Velopack already uses.
-ureq = { version = "3.4", optional = true }
+# HTTP client for Made's own update source (HTTPS only, rustls, webpki roots)
+# and for the bounded image fetcher; the same major version Velopack already
+# uses. Pinned exactly because the fetcher relies on the pluggable resolver of
+# `ureq::unversioned`, which does not follow semver. The default features
+# (rustls, gzip) are all it needs: cookies, SOCKS and system-proxy support stay
+# off, and the fetcher turns the environment proxy off explicitly.
+ureq = { version = "=3.5.1", optional = true }
 semver = { version = "1", optional = true }
 url = { version = "2.5", optional = true }
 sha2 = { version = "0.10", optional = true }
@@ -74,6 +78,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
@@ -97,5 +102,9 @@ path = "src/bin/made-open.rs"
 
 [dev-dependencies]
 tempfile = "3"
+# Loopback TLS server of the image fetcher tests, with a self-signed
+# certificate, to prove that certificates are verified. The same rustls and
+# crypto provider the HTTP client already uses; nothing new is compiled.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Builds fake update packages for the update capability tests.
 zip = { version = "8.6", default-features = false, features = ["deflate"] }

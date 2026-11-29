@@ -1,0 +1,3752 @@
+//! The rendered Markdown and HTML view (Phase F): headless egui painting
+//! assertions for typography, alignment, lists, tables, code, details, links,
+//! keyboard use and bounded work, plus the file view toggle, header labels and
+//! unsaved-edit rules through a real `ExplorerPane`.
+//!
+//! Responsiveness is asserted as work, not time: how much text a frame lays
+//! out and how much it paints, for documents of every dense shape.
+
+mod file_view_harness;
+mod private_home;
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, Key, Modifiers, Pos2, Rect, Shape};
+use made_app::explorer_view::{PreviewAction, PreviewDocument};
+use made_app::rendered_images::ImageFailure;
+use made_app::rendered_view::{
+    DocMode, HitKind, LinkActivation, MarkupKind, RenderedParams, RenderedView, FRAME_TEXT,
+};
+use made_app::theme;
+use made_app::url_open::UrlCardAction;
+use made_explorer::highlight::Highlighter;
+use made_explorer::markup::links::PathBase;
+use made_explorer::preview::PreviewKind;
+use made_explorer::root_switch::RootGeneration;
+use made_remote::protocol::RemotePath;
+
+use file_view_harness::{isolated, pointer_button, snapshot, workspace, AppHarness, PaneHarness};
+
+fn fixture(name: &str) -> String {
+    fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../made-explorer/tests/fixtures/markup")
+            .join(name),
+    )
+    .expect("markup fixture")
+}
+
+// ── A bare view in a bare egui context ──────────────────────────────────────
+
+struct Bench {
+    ctx: egui::Context,
+    view: RenderedView,
+    width: f32,
+    height: f32,
+    time: f64,
+    last: Painted,
+    link: Option<LinkActivation>,
+    escapes: usize,
+}
+
+impl Bench {
+    fn new(kind: MarkupKind, source: &str, width: f32, height: f32) -> Self {
+        let mut bench = Self::unsettled(kind, source, width, height);
+        bench.settle();
+        bench
+    }
+
+    /// A view that was only told its source.
+    fn unsettled(kind: MarkupKind, source: &str, width: f32, height: f32) -> Self {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut view = RenderedView::new(kind);
+        view.set_debounce(Duration::ZERO);
+        view.set_source(source, RootGeneration::INITIAL);
+        Self {
+            ctx,
+            view,
+            width,
+            height,
+            time: 0.0,
+            last: Painted::default(),
+            link: None,
+            escapes: 0,
+        }
+    }
+
+    /// Frames until the document is shown, each handed to `each`.
+    fn wait_for_document(&mut self, mut each: impl FnMut(&Self)) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self.view.document().is_none() {
+            assert!(Instant::now() < deadline, "the parse did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+            self.frame(Vec::new());
+            each(self);
+        }
+    }
+
+    /// Drags the primary button from `from` to `to`.
+    fn drag(&mut self, from: Pos2, to: Pos2) {
+        self.frame(vec![egui::Event::PointerMoved(from)]);
+        self.frame(vec![pointer_button(from, true)]);
+        for step in 1..=8 {
+            let at = from + (to - from) * (step as f32 / 8.0);
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+        }
+        self.frame(vec![pointer_button(to, false)]);
+        self.frame(Vec::new());
+    }
+
+    /// What Cmd/Ctrl+C puts on the clipboard.
+    fn copy(&mut self) -> Option<String> {
+        let output = self.frame(vec![egui::Event::Copy]);
+        copied(&output)
+    }
+
+    fn markdown(source: &str) -> Self {
+        Self::new(MarkupKind::Markdown, source, 900.0, 700.0)
+    }
+
+    fn html(source: &str) -> Self {
+        Self::new(MarkupKind::Html, source, 900.0, 700.0)
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(self.width, self.height),
+            )),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        self.view.poll();
+        let mut output = self.ctx.run_ui(raw, |ui| {
+            let produced = self.view.ui(ui, &RenderedParams::default());
+            if produced.link.is_some() {
+                self.link = produced.link;
+            }
+            if produced.escape {
+                self.escapes += 1;
+            }
+        });
+        output.textures_delta.clear();
+        self.last = Painted::of(&output);
+        output
+    }
+
+    /// Frames until the parse is accepted and everything near the top is
+    /// measured, plus two more for responses that lag one frame.
+    fn settle(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            self.frame(Vec::new());
+            if self.view.document().is_some()
+                && !self.view.is_parsing()
+                && !self.view.is_highlighting()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the parse did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for _ in 0..4 {
+            self.frame(Vec::new());
+        }
+    }
+
+    fn click_at(&mut self, position: Pos2) {
+        self.frame(vec![egui::Event::PointerMoved(position)]);
+        self.frame(vec![pointer_button(position, true)]);
+        self.frame(vec![pointer_button(position, false)]);
+        self.frame(Vec::new());
+    }
+
+    fn key(&mut self, key: Key) {
+        for pressed in [true, false] {
+            self.frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+    }
+
+    fn focus_view(&mut self) {
+        let id = self.view.focus_id();
+        self.ctx.memory_mut(|memory| memory.request_focus(id));
+        self.frame(Vec::new());
+        self.frame(Vec::new());
+    }
+
+    fn text(&self, needle: &str) -> &TextItem {
+        self.last
+            .texts
+            .iter()
+            .find(|item| item.text.contains(needle))
+            .unwrap_or_else(|| panic!("no painted text contains {needle:?}"))
+    }
+
+    /// The painted text that is exactly `text`.
+    fn exact(&self, text: &str) -> &TextItem {
+        self.last
+            .texts
+            .iter()
+            .find(|item| item.text == text)
+            .unwrap_or_else(|| panic!("no painted text is exactly {text:?}"))
+    }
+
+    fn content_rect(&self) -> Rect {
+        self.view.content_rect()
+    }
+}
+
+// ── Reading what a frame painted ────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct TextItem {
+    text: String,
+    /// The galley's bounds on screen.
+    rect: Rect,
+    /// Per section: text, size, family name, italics, color.
+    sections: Vec<SectionItem>,
+    /// Every glyph with its baseline and where it starts on screen.
+    glyphs: Vec<(char, Pos2)>,
+}
+
+#[derive(Debug, Clone)]
+struct SectionItem {
+    text: String,
+    size: f32,
+    family: String,
+    italics: bool,
+    color: Color32,
+    strikethrough: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RectItem {
+    rect: Rect,
+    fill: Color32,
+    stroked: bool,
+    stroke: Color32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Painted {
+    texts: Vec<TextItem>,
+    rects: Vec<RectItem>,
+    circles: Vec<(Pos2, f32, Color32, bool)>,
+    lines: Vec<[Pos2; 2]>,
+}
+
+impl Painted {
+    fn of(output: &egui::FullOutput) -> Self {
+        let mut painted = Self::default();
+        for clipped in &output.shapes {
+            painted.visit(&clipped.shape);
+        }
+        painted
+    }
+
+    fn visit(&mut self, shape: &Shape) {
+        match shape {
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| self.visit(shape)),
+            Shape::Text(text) => {
+                let job = &text.galley.job;
+                let sections = job
+                    .sections
+                    .iter()
+                    .map(|section| SectionItem {
+                        text: job.text[section.byte_range.start.0..section.byte_range.end.0]
+                            .to_owned(),
+                        size: section.format.font_id.size,
+                        family: format!("{:?}", section.format.font_id.family),
+                        italics: section.format.italics,
+                        color: if section.format.color == Color32::PLACEHOLDER {
+                            text.fallback_color
+                        } else {
+                            section.format.color
+                        },
+                        strikethrough: section.format.strikethrough != egui::Stroke::NONE,
+                    })
+                    .collect();
+                self.texts.push(TextItem {
+                    text: job.text.clone(),
+                    rect: text.galley.rect.translate(text.pos.to_vec2()),
+                    sections,
+                    glyphs: text
+                        .galley
+                        .rows
+                        .iter()
+                        .flat_map(|row| {
+                            let at = text.pos + row.pos.to_vec2();
+                            row.row
+                                .glyphs
+                                .iter()
+                                .map(move |glyph| (glyph.chr, at + glyph.pos.to_vec2()))
+                        })
+                        .collect(),
+                });
+            }
+            Shape::Rect(rect) => self.rects.push(RectItem {
+                rect: rect.rect,
+                fill: rect.fill,
+                stroked: rect.stroke.width > 0.0 && rect.stroke.color != Color32::TRANSPARENT,
+                stroke: rect.stroke.color,
+            }),
+            Shape::Circle(circle) => self.circles.push((
+                circle.center,
+                circle.radius,
+                circle.fill,
+                circle.stroke.width > 0.0,
+            )),
+            Shape::LineSegment { points, .. } => self.lines.push(*points),
+            _ => {}
+        }
+    }
+
+    fn all_text(&self) -> String {
+        self.texts
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn has_text(&self, needle: &str) -> bool {
+        self.texts.iter().any(|item| item.text.contains(needle))
+    }
+
+    /// Thin horizontal filled rectangles wider than `min_width`: rules.
+    fn rules(&self, min_width: f32) -> Vec<Rect> {
+        self.rects
+            .iter()
+            .filter(|item| {
+                item.rect.height() <= 2.5
+                    && item.rect.width() >= min_width
+                    && item.fill != Color32::TRANSPARENT
+            })
+            .map(|item| item.rect)
+            .collect()
+    }
+}
+
+fn section<'a>(item: &'a TextItem, needle: &str) -> &'a SectionItem {
+    item.sections
+        .iter()
+        .find(|section| section.text.contains(needle))
+        .unwrap_or_else(|| panic!("no section contains {needle:?} in {:?}", item.text))
+}
+
+// ── Scenario: Markdown typography ───────────────────────────────────────────
+
+const BODY: f32 = 14.0;
+
+#[test]
+fn headings_follow_github_relative_sizes_with_rules_under_levels_one_and_two() {
+    let bench = Bench::markdown(
+        "# One\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n\nbody text\n",
+    );
+    let size = |needle: &str| section(bench.text(needle), needle).size;
+    let body = size("body text");
+    assert!((body - BODY).abs() < 0.01, "body text is {body}");
+    for (needle, ratio) in [
+        ("One", 2.0),
+        ("Two", 1.5),
+        ("Three", 1.25),
+        ("Four", 1.0),
+        ("Five", 0.875),
+        ("Six", 0.85),
+    ] {
+        let got = size(needle) / body;
+        assert!((got - ratio).abs() < 0.02, "{needle}: {got} vs {ratio}");
+    }
+    // A bottom rule under levels 1 and 2 only, each below its heading.
+    let rules = bench.last.rules(200.0);
+    assert_eq!(rules.len(), 2, "rules: {rules:?}");
+    assert!(rules[0].top() >= bench.text("One").rect.bottom() - 1.0);
+    assert!(rules[0].top() <= bench.text("Two").rect.top());
+    assert!(rules[1].top() >= bench.text("Two").rect.bottom() - 1.0);
+    assert!(rules[1].top() <= bench.text("Three").rect.top());
+    // Level 6 is muted.
+    let six = section(bench.text("Six"), "Six").color;
+    let five = section(bench.text("Five"), "Five").color;
+    assert_ne!(six, five, "level 6 is muted");
+}
+
+#[test]
+fn setext_headings_render_as_headings() {
+    let bench = Bench::markdown("Title\n=====\n\nSub\n---\n\nbody\n");
+    assert!(section(bench.text("Title"), "Title").size > section(bench.text("Sub"), "Sub").size);
+    assert!(section(bench.text("Sub"), "Sub").size > section(bench.text("body"), "body").size);
+}
+
+#[test]
+fn strong_emphasis_and_headings_use_distinct_faces_not_color_alone() {
+    let bench = Bench::markdown("plain **strong** *em* ***both*** ~~gone~~ `code`\n\n## Head\n");
+    let line = bench.text("plain");
+    let plain = section(line, "plain");
+    let strong = section(line, "strong");
+    let em = section(line, "em");
+    let both = section(line, "both");
+    assert_eq!(plain.family, "Name(\"document\")");
+    assert!(strong.family.contains("document-bold"), "{}", strong.family);
+    assert!(!strong.family.contains("italic"), "{}", strong.family);
+    assert!(em.family.contains("document-italic"), "{}", em.family);
+    assert!(
+        both.family.contains("document-bold-italic"),
+        "{}",
+        both.family
+    );
+    // Until a real slanted face is bundled, egui slants the emphasized run.
+    assert_eq!(
+        em.italics,
+        made_app::render::document_font_needs_synthetic_slant(false, true)
+    );
+    assert!(section(line, "gone").strikethrough);
+    assert!(section(line, "code").family.contains("Monospace"));
+    // The heading is bold and larger than the body.
+    let head = section(bench.text("Head"), "Head");
+    assert!(head.family.contains("document-bold"), "{}", head.family);
+    assert!(head.size > plain.size);
+}
+
+#[test]
+fn ordered_lists_honor_their_start_and_bullets_vary_by_depth() {
+    let bench = Bench::markdown(&fixture("nested.md"));
+    let numbers: Vec<&str> = bench
+        .last
+        .texts
+        .iter()
+        .map(|item| item.text.as_str())
+        .filter(|text| matches!(*text, "3." | "4."))
+        .collect();
+    assert_eq!(numbers, ["3.", "4."], "numbering starts at 3");
+    // Each nesting level is indented further than the one before.
+    let left = |needle: &str| bench.text(needle).rect.left();
+    assert!(left("third") < left("level one"));
+    assert!(left("level one") < left("level two"));
+    assert!(left("level two") < left("level three"));
+
+    let bullets = Bench::markdown("- a\n  - b\n    - c\n");
+    let disc = bullets
+        .last
+        .circles
+        .iter()
+        .filter(|(_, _, fill, stroked)| *fill != Color32::TRANSPARENT && !stroked)
+        .count();
+    let ring = bullets
+        .last
+        .circles
+        .iter()
+        .filter(|(_, _, fill, stroked)| *fill == Color32::TRANSPARENT && *stroked)
+        .count();
+    let square = bullets
+        .last
+        .rects
+        .iter()
+        .filter(|item| {
+            item.fill != Color32::TRANSPARENT
+                && (item.rect.width() - item.rect.height()).abs() < 0.5
+                && item.rect.width() < 8.0
+        })
+        .count();
+    assert_eq!((disc, ring, square), (1, 1, 1), "disc, ring and square");
+}
+
+#[test]
+fn task_items_show_checked_and_unchecked_boxes_that_cannot_be_toggled() {
+    let mut bench = Bench::markdown("- [x] done item\n- [ ] open item\n");
+    let boxes: Vec<&RectItem> = bench
+        .last
+        .rects
+        .iter()
+        .filter(|item| (item.rect.width() - 12.0).abs() < 0.5 && item.rect.height() < 13.0)
+        .collect();
+    assert_eq!(boxes.len(), 2, "two task boxes: {boxes:?}");
+    let filled = boxes
+        .iter()
+        .filter(|item| item.fill != Color32::TRANSPARENT)
+        .count();
+    assert_eq!(filled, 1, "only the checked box is filled");
+    let before = bench.last.all_text();
+    let target = boxes[1].rect.center();
+    bench.click_at(target);
+    assert_eq!(bench.last.all_text(), before);
+    let checked = bench
+        .last
+        .rects
+        .iter()
+        .filter(|item| (item.rect.width() - 12.0).abs() < 0.5 && item.fill != Color32::TRANSPARENT)
+        .count();
+    assert_eq!(checked, 1, "a click does not toggle a task box");
+}
+
+#[test]
+fn each_quote_level_shows_its_own_left_bar() {
+    let bench = Bench::markdown("> outer\n>\n> > inner\n");
+    let mut bars: Vec<f32> = bench
+        .last
+        .rects
+        .iter()
+        .filter(|item| item.rect.width() <= 4.0 && item.rect.height() > 8.0)
+        .map(|item| item.rect.left())
+        .collect();
+    bars.sort_by(f32::total_cmp);
+    bars.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+    assert_eq!(bars.len(), 2, "two bars at different depths: {bars:?}");
+    assert!(bench.text("inner").rect.left() > bench.text("outer").rect.left());
+}
+
+#[test]
+fn gfm_elements_render_with_decoded_references_and_linked_autolinks() {
+    let bench = Bench::markdown(&fixture("gfm.md"));
+    let painted = bench.last.all_text();
+    assert!(painted.contains('\u{a9}'), "&copy; decoded: {painted}");
+    assert!(painted.contains('\u{2014}'), "&#8212; decoded");
+    let struck = bench
+        .last
+        .texts
+        .iter()
+        .flat_map(|item| item.sections.iter())
+        .find(|section| section.text.contains("struck"))
+        .expect("struck text");
+    assert!(struck.strikethrough);
+    let hits = bench.view.hits();
+    let raws: Vec<&str> = hits.iter().map(|hit| &*hit.raw).collect();
+    assert!(
+        raws.iter().any(|raw| raw.contains("example.com")),
+        "{raws:?}"
+    );
+    assert!(
+        raws.iter()
+            .any(|raw| raw.starts_with("https://angle.example")),
+        "{raws:?}"
+    );
+    assert!(
+        hits.iter().any(|hit| hit.kind == HitKind::Footnote),
+        "footnote references are links"
+    );
+    // Setext heading, and the footnote definitions after the blocks.
+    assert!(bench.last.has_text("Setext Heading"));
+}
+
+#[test]
+fn footnote_definitions_follow_the_blocks_and_link_back() {
+    let mut bench = Bench::markdown("Text[^a] more.\n\n[^a]: The note.\n");
+    assert!(bench.last.has_text("The note."));
+    let reference = bench
+        .view
+        .hits()
+        .iter()
+        .find(|hit| hit.kind == HitKind::Footnote)
+        .expect("reference")
+        .rect;
+    assert!(
+        bench.text("The note.").rect.top() > reference.top(),
+        "the definition is at the end"
+    );
+    assert!(
+        bench
+            .view
+            .hits()
+            .iter()
+            .any(|hit| hit.kind == HitKind::FootnoteBack),
+        "the definition links back"
+    );
+    // Following the reference scrolls nowhere harmful and reports no web link.
+    bench.click_at(reference.center());
+    assert_eq!(bench.link, None);
+}
+
+// ── Scenario: Code blocks are highlighted ───────────────────────────────────
+
+fn file_view_colors(name: &str, code: &str) -> Vec<Color32> {
+    let path = RemotePath::new(format!("/srv/{name}")).unwrap();
+    let document = PreviewDocument::from_remote(
+        &path,
+        made_remote::protocol::PreviewKind::Text,
+        code.as_bytes(),
+        &Highlighter::new(),
+    );
+    let mut colors: Vec<Color32> = document
+        .lines
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .map(|span| Color32::from_rgb(span.color[0], span.color[1], span.color[2]))
+        .collect();
+    colors.dedup();
+    colors
+}
+
+fn distinct(colors: impl IntoIterator<Item = Color32>) -> Vec<Color32> {
+    let mut colors: Vec<Color32> = colors.into_iter().collect();
+    colors.sort_by_key(|color| color.to_array());
+    colors.dedup();
+    colors
+}
+
+#[test]
+fn tagged_code_blocks_use_the_file_view_grammars_and_colors() {
+    let bench = Bench::markdown(&fixture("code.md"));
+    for (needle, name, code) in [
+        ("fn main", "a.rs", "fn main() {}"),
+        ("const x", "a.ts", "const x: number = 1;"),
+        ("color: red", "a.css", "a { color: red; }"),
+        ("echo hi", "a.sh", "echo hi"),
+    ] {
+        let item = bench.text(needle);
+        let painted = distinct(item.sections.iter().map(|section| section.color));
+        let expected = distinct(file_view_colors(name, code));
+        assert_eq!(painted, expected, "{needle} uses the file view colors");
+        assert!(
+            item.sections
+                .iter()
+                .all(|section| section.family.contains("Monospace")),
+            "{needle} is monospace"
+        );
+    }
+    assert!(
+        distinct(bench.text("fn main").sections.iter().map(|s| s.color)).len() >= 2,
+        "the rust block is colored"
+    );
+    for plain in ["whatever", "untagged", "indented code"] {
+        let colors = distinct(bench.text(plain).sections.iter().map(|s| s.color));
+        assert_eq!(colors.len(), 1, "{plain} is plain monospace: {colors:?}");
+        assert!(bench.text(plain).sections[0].family.contains("Monospace"));
+    }
+}
+
+#[test]
+fn a_code_line_wider_than_the_pane_scrolls_instead_of_wrapping() {
+    let bench = Bench::new(MarkupKind::Markdown, &fixture("code.md"), 320.0, 700.0);
+    let wide = bench.text("a very very very");
+    assert!(
+        wide.rect.width() > 320.0,
+        "the line keeps its width: {}",
+        wide.rect.width()
+    );
+    assert_eq!(wide.text.lines().count(), 1, "no wrapping");
+    assert!(bench.view.stats().hscroll_regions >= 1);
+}
+
+// ── Scenario: tables ────────────────────────────────────────────────────────
+
+#[test]
+fn table_columns_align_per_their_markers_and_the_header_is_distinct() {
+    let bench = Bench::markdown(&fixture("gfm.md"));
+    let left = |needle: &str| bench.exact(needle).rect;
+    // Left, center and right columns line up between header and rows.
+    assert!((left("Left").left() - left("a").left()).abs() < 1.5);
+    assert!((left("Center").center().x - left("b").center().x).abs() < 1.5);
+    assert!((left("Right").right() - left("f").right()).abs() < 1.5);
+    assert!(left("Right").left() < left("f").left(), "right aligned");
+    // Header cells are bold; body cells are not.
+    assert!(section(bench.exact("Left"), "Left")
+        .family
+        .contains("document-bold"));
+    assert!(!section(bench.exact("d"), "d")
+        .family
+        .contains("document-bold"));
+    // Rows are separated by rules.
+    assert!(!bench.last.rules(30.0).is_empty());
+}
+
+#[test]
+fn a_table_wider_than_the_pane_scrolls_horizontally_without_wrapping_cells() {
+    let mut source = String::from("|");
+    for column in 0..6 {
+        source.push_str(&format!(" column number {column} heading |"));
+    }
+    source.push_str("\n|");
+    for _ in 0..6 {
+        source.push_str("---|");
+    }
+    source.push_str("\n|");
+    for column in 0..6 {
+        source.push_str(&format!(" a fairly long cell value {column} |"));
+    }
+    source.push('\n');
+    let bench = Bench::new(MarkupKind::Markdown, &source, 400.0, 600.0);
+    assert!(bench.view.stats().hscroll_regions >= 1);
+    let cell = bench.text("a fairly long cell value 5");
+    assert_eq!(cell.text.lines().count(), 1);
+    assert!(
+        cell.rect.right() > 400.0,
+        "the last column is off screen to the right"
+    );
+}
+
+// ── Scenario: README HTML subset ────────────────────────────────────────────
+
+#[test]
+fn align_attributes_align_paragraphs_headings_and_divs() {
+    let bench = Bench::markdown(
+        "<p align=\"center\">Centered text</p>\n\n<div align=\"right\">\n\nRight text\n\n</div>\n\n<h2 align=\"center\">Centered heading</h2>\n\nLeft text\n",
+    );
+    let content = bench.content_rect();
+    let center = bench.text("Centered text").rect;
+    assert!((center.center().x - content.center().x).abs() < 2.0);
+    let right = bench.text("Right text").rect;
+    assert!(
+        (right.right() - content.right()).abs() < 2.0,
+        "{right:?} in {content:?}"
+    );
+    let heading = bench.text("Centered heading").rect;
+    assert!((heading.center().x - content.center().x).abs() < 2.0);
+    let left = bench.text("Left text").rect;
+    assert!((left.left() - content.left()).abs() < 2.0);
+    // Level 2 keeps its rule when aligned.
+    assert!(!bench.last.rules(100.0).is_empty());
+}
+
+#[test]
+fn images_are_sized_slots_with_alternative_text_and_no_fetching() {
+    let bench = Bench::markdown(
+        "<p align=\"center\"><img src=\"logo.png\" alt=\"Logo alt\" width=\"128\" height=\"128\"></p>\n\n<img src=\"half.png\" alt=\"Half\" width=\"50%\" height=\"40\">\n\n![Remote alt](https://example.com/a.png)\n",
+    );
+    let content = bench.content_rect();
+    let slot = bench
+        .last
+        .rects
+        .iter()
+        .find(|item| {
+            (item.rect.width() - 128.0).abs() < 0.5 && (item.rect.height() - 128.0).abs() < 0.5
+        })
+        .expect("a 128 by 128 slot");
+    assert!(
+        (slot.rect.center().x - content.center().x).abs() < 2.0,
+        "centered"
+    );
+    assert!(bench.last.has_text("Logo alt"), "alternative text is shown");
+    let half = bench
+        .last
+        .rects
+        .iter()
+        .find(|item| (item.rect.height() - 40.0).abs() < 0.5)
+        .expect("the half width slot");
+    assert!(
+        (half.rect.width() - content.width() * 0.5).abs() < 1.5,
+        "{} of {}",
+        half.rect.width(),
+        content.width()
+    );
+    assert!(bench.last.has_text("Remote alt"));
+}
+
+#[test]
+fn kbd_sub_and_sup_look_like_on_github() {
+    let bench = Bench::markdown("Press <kbd>Ctrl</kbd> for H<sub>2</sub>O and x<sup>2</sup>.\n");
+    let line = bench.text("Press");
+    let kbd = section(line, "Ctrl");
+    let body = section(line, "Press");
+    assert!(kbd.family.contains("Monospace"), "a key cap is monospace");
+    let sub = section(line, "2");
+    assert!(sub.size < body.size);
+    assert!(sub.size >= 10.0);
+    // `sub` is lowered and `sup` raised against the baseline of the text.
+    let twos: Vec<f32> = line
+        .glyphs
+        .iter()
+        .filter(|(c, _)| *c == '2')
+        .map(|(_, at)| at.y)
+        .collect();
+    let baseline = line.glyphs[0].1.y;
+    assert!(twos[0] > baseline + 1.5, "lowered: {twos:?} vs {baseline}");
+    assert!(twos[1] < baseline - 3.0, "raised: {twos:?} vs {baseline}");
+    // The key cap sits on that baseline in an outlined box that is wider and
+    // taller than its text.
+    let key = line
+        .glyphs
+        .iter()
+        .find(|(c, _)| *c == 'C')
+        .expect("the key")
+        .1;
+    assert!((key.y - baseline).abs() <= 1.0, "{key:?} vs {baseline}");
+    let cap = bench
+        .last
+        .rects
+        .iter()
+        .find(|item| item.stroked && item.rect.contains(key))
+        .expect("the key cap");
+    assert!(cap.rect.left() < key.x - 2.0 && cap.rect.height() > 13.0);
+}
+
+#[test]
+fn inline_code_is_a_padded_chip_on_the_baseline_of_its_line() {
+    let bench = Bench::markdown("Run `cargo test` now.\n\n- `only code`\n\n# Head `code`\n");
+    for (needle, code) in [("Run", 'c'), ("Head", 'c')] {
+        let line = bench.text(needle);
+        let at = line
+            .glyphs
+            .iter()
+            .filter(|(c, _)| *c == code)
+            .map(|(_, at)| *at)
+            .next()
+            .expect("the code");
+        let baseline = line.glyphs[0].1.y;
+        assert!((at.y - baseline).abs() <= 1.0, "{at:?} vs {baseline}");
+        let chip = bench
+            .last
+            .rects
+            .iter()
+            .find(|item| item.fill == theme::BG_SELECTED && item.rect.contains(at))
+            .expect("a chip");
+        assert!(chip.rect.left() < at.x - 2.0, "padded: {chip:?}");
+        assert!(chip.rect.height() < line.rect.height(), "{chip:?}");
+    }
+    // A line of only code is as tall as one of text.
+    let only = bench.text("only code").rect.height();
+    let text = bench.text("Run").rect.height();
+    assert!((only - text).abs() < 0.6, "{only} vs {text}");
+}
+
+#[test]
+fn details_start_collapsed_unless_open_and_toggle_by_pointer_enter_and_space() {
+    let source = "<details>\n<summary>More</summary>\n\nhidden text\n\n</details>\n\n<details open>\n<summary>Open</summary>\n\nshown text\n\n</details>\n";
+    let mut bench = Bench::markdown(source);
+    assert!(!bench.last.has_text("hidden text"), "starts collapsed");
+    assert!(bench.last.has_text("shown text"), "open starts expanded");
+    let summary = |bench: &Bench, label: &str| {
+        bench
+            .view
+            .hits()
+            .iter()
+            .filter(|hit| hit.kind == HitKind::Summary)
+            .find(|hit| &*hit.raw == label)
+            .unwrap_or_else(|| panic!("summary {label}"))
+            .rect
+    };
+    // Pointer.
+    let more = summary(&bench, "More");
+    bench.click_at(more.center());
+    assert!(bench.last.has_text("hidden text"), "pointer expands");
+    let more = summary(&bench, "More");
+    bench.click_at(more.center());
+    assert!(!bench.last.has_text("hidden text"), "pointer collapses");
+    // Keyboard: Tab to the first summary, Enter, then Space.
+    let mut bench = Bench::markdown(source);
+    bench.focus_view();
+    bench.key(Key::Tab);
+    bench.key(Key::Enter);
+    assert!(bench.last.has_text("hidden text"), "Enter expands");
+    bench.key(Key::Space);
+    assert!(!bench.last.has_text("hidden text"), "Space collapses");
+}
+
+// ── Scenario: HTML file and malformed HTML ──────────────────────────────────
+
+#[test]
+fn an_html_file_renders_its_safe_subset_only() {
+    let bench = Bench::html(&fixture("page.html"));
+    let painted = bench.last.all_text();
+    assert!(painted.contains("Heading One"));
+    assert!(painted.contains("a link"));
+    for hidden in ["Page Title", "document.write", "color: red", "evil"] {
+        assert!(
+            !painted.contains(hidden),
+            "{hidden} must not show: {painted}"
+        );
+    }
+    assert!(
+        bench
+            .view
+            .hits()
+            .iter()
+            .any(|hit| &*hit.raw == "docs/guide.md#install"),
+        "links keep their targets"
+    );
+}
+
+#[test]
+fn malformed_html_degrades_and_deep_nesting_flattens_without_stalling() {
+    // The fixture ends in an unterminated comment, so the nesting comes first.
+    let mut source = "<div>".repeat(200);
+    source.push_str("deepest text");
+    source.push_str(&fixture("malformed.html"));
+    let bench = Bench::html(&source);
+    assert!(!bench.last.texts.is_empty(), "the view is not blank");
+    assert!(
+        bench.last.has_text("deepest text"),
+        "flattened text is shown"
+    );
+}
+
+// ── Scenario: links ─────────────────────────────────────────────────────────
+
+fn link_rect(bench: &Bench, raw: &str) -> Rect {
+    bench
+        .view
+        .hits()
+        .iter()
+        .find(|hit| &*hit.raw == raw)
+        .unwrap_or_else(|| panic!("no link to {raw}"))
+        .rect
+}
+
+#[test]
+fn links_are_underlined_in_the_link_color_and_show_their_sanitized_target() {
+    let bench = Bench::markdown("See [the docs](https://example.com/docs) now.\n");
+    let line = bench.text("See");
+    let link = section(line, "the docs");
+    assert_eq!(link.color, theme::ACCENT);
+    let rect = bench.view.hits()[0].rect;
+    assert!(
+        bench
+            .last
+            .lines
+            .iter()
+            .any(|[from, to]| (from.x - rect.left()).abs() < 1.0
+                && (to.x - rect.right()).abs() < 1.0
+                && from.y > rect.center().y
+                && from.y < rect.bottom()),
+        "links never rely on color alone: {:?}",
+        bench.last.lines
+    );
+    assert_ne!(section(line, "See").color, link.color);
+    let hit = &bench.view.hits()[0];
+    assert_eq!(&*hit.raw, "https://example.com/docs");
+    assert_eq!(&*hit.tooltip, "https://example.com/docs");
+
+    let hostile = Bench::markdown("[x](https://e.example/\u{202e}evil)\n");
+    assert!(!hostile.view.hits()[0].tooltip.contains('\u{202e}'));
+}
+
+#[test]
+fn a_web_link_activates_by_pointer_and_by_tab_then_enter_without_navigating() {
+    let mut bench = Bench::markdown("Go [there](https://example.com/docs) now.\n");
+    let rect = link_rect(&bench, "https://example.com/docs");
+    bench.click_at(rect.center());
+    assert_eq!(
+        bench.link,
+        Some(LinkActivation::Web("https://example.com/docs".to_owned()))
+    );
+    let mut bench = Bench::markdown("Go [there](https://example.com/docs) now.\n");
+    bench.focus_view();
+    bench.key(Key::Tab);
+    assert_eq!(bench.link, None, "Tab only focuses");
+    bench.key(Key::Enter);
+    assert_eq!(
+        bench.link,
+        Some(LinkActivation::Web("https://example.com/docs".to_owned()))
+    );
+}
+
+#[test]
+fn relative_links_report_a_file_target_and_other_schemes_a_notice() {
+    let mut bench = Bench::markdown(
+        "[a](../README.md) [b](api.md#errors) [c](images/) [d](file:///etc/passwd) [e](mailto:a@example.com) [f](javascript:alert(1)) [g](/abs.md)\n",
+    );
+    let click = |bench: &mut Bench, raw: &str| {
+        bench.link = None;
+        let rect = link_rect(bench, raw);
+        bench.click_at(rect.center());
+        bench.link.clone()
+    };
+    match click(&mut bench, "../README.md") {
+        Some(LinkActivation::File(target)) => {
+            assert_eq!(target.base, PathBase::Document);
+            assert_eq!(target.up, 1);
+            assert_eq!(target.path, "README.md");
+        }
+        other => panic!("{other:?}"),
+    }
+    match click(&mut bench, "api.md#errors") {
+        Some(LinkActivation::File(target)) => {
+            assert_eq!(target.path, "api.md");
+            assert_eq!(target.fragment.as_deref(), Some("errors"));
+        }
+        other => panic!("{other:?}"),
+    }
+    match click(&mut bench, "images/") {
+        Some(LinkActivation::File(target)) => assert!(target.directory_hint),
+        other => panic!("{other:?}"),
+    }
+    match click(&mut bench, "/abs.md") {
+        Some(LinkActivation::File(target)) => assert_eq!(target.base, PathBase::Root),
+        other => panic!("{other:?}"),
+    }
+    for raw in [
+        "file:///etc/passwd",
+        "mailto:a@example.com",
+        "javascript:alert(1)",
+    ] {
+        match click(&mut bench, raw) {
+            Some(LinkActivation::Notice(message)) => {
+                assert!(!message.is_empty(), "{raw} explains itself");
+                assert!(
+                    !message.contains("alert(1)"),
+                    "the notice is sanitized text"
+                );
+            }
+            other => panic!("{raw}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_fragment_link_scrolls_to_the_slugged_heading_and_does_nothing_when_none_matches() {
+    let mut source = String::from("[go](#install-steps) [nowhere](#missing)\n\n");
+    for index in 0..60 {
+        source.push_str(&format!("Filler paragraph number {index}.\n\n"));
+    }
+    source.push_str("## Install Steps\n\nThe steps.\n\n<a id=\"manual\"></a>\n\nEnd.\n\n");
+    for index in 0..60 {
+        source.push_str(&format!("More filler {index}.\n\n"));
+    }
+    let mut bench = Bench::markdown(&source);
+    assert!(!bench.last.has_text("The steps."), "below the fold");
+    assert_eq!(bench.view.scroll_offset(), 0.0);
+    // No match: nothing moves and nothing is reported.
+    let nowhere = link_rect(&bench, "#missing");
+    bench.click_at(nowhere.center());
+    assert_eq!(bench.view.scroll_offset(), 0.0);
+    assert_eq!(bench.link, None);
+    // A match scrolls the heading into view.
+    let go = link_rect(&bench, "#install-steps");
+    bench.click_at(go.center());
+    for _ in 0..4 {
+        bench.frame(Vec::new());
+    }
+    assert!(bench.view.scroll_offset() > 100.0);
+    let heading = bench.text("Install Steps").rect;
+    assert!(
+        heading.top() >= -1.0 && heading.top() < 200.0,
+        "the heading is at the top: {heading:?}"
+    );
+    assert_eq!(
+        bench.link, None,
+        "a fragment link reports nothing to the pane"
+    );
+    // The same scroll is available to the pane for a `file.md#fragment` open.
+    assert!(bench.view.scroll_to_anchor("manual"));
+    assert!(!bench.view.scroll_to_anchor("nope"));
+}
+
+// ── Scenario: keyboard use, scrolling and sizes ─────────────────────────────
+
+#[test]
+fn tab_reaches_every_link_and_summary_with_a_focus_ring_and_escape_leaves() {
+    let mut bench = Bench::markdown(
+        "[one](https://one.example/) and [two](https://two.example/)\n\n<details>\n<summary>Sum</summary>\n\ninner\n\n</details>\n",
+    );
+    bench.focus_view();
+    let ring_count = |bench: &Bench| {
+        bench
+            .last
+            .rects
+            .iter()
+            .filter(|item| item.stroked && item.fill == Color32::TRANSPARENT)
+            .filter(|item| item.rect.size().x > 8.0 && item.rect.size().x < 2000.0)
+            .filter(|item| {
+                bench
+                    .view
+                    .focused_rects()
+                    .iter()
+                    .any(|focused| focused.expand(4.0).contains_rect(item.rect))
+            })
+            .count()
+    };
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        bench.key(Key::Tab);
+        let focused = bench.view.focused_rects();
+        assert!(!focused.is_empty(), "something is focused");
+        assert!(ring_count(&bench) >= 1, "a focus ring is painted");
+        seen.push(focused[0]);
+    }
+    assert!(seen[0].left() < seen[1].left(), "one, then two");
+    assert!(seen[2].top() > seen[1].bottom(), "then the summary");
+    bench.key(Key::Escape);
+    assert!(bench.escapes >= 1, "Escape is reported to the file view");
+}
+
+#[test]
+fn scrolling_keys_move_the_view() {
+    let mut source = String::new();
+    for index in 0..120 {
+        source.push_str(&format!("Paragraph {index}.\n\n"));
+    }
+    let mut bench = Bench::markdown(&source);
+    bench.focus_view();
+    assert_eq!(bench.view.scroll_offset(), 0.0);
+    bench.key(Key::PageDown);
+    let page = bench.view.scroll_offset();
+    assert!(page > 300.0, "Page Down scrolls a page: {page}");
+    bench.key(Key::ArrowDown);
+    assert!(bench.view.scroll_offset() > page, "Down scrolls a line");
+    bench.key(Key::End);
+    let end = bench.view.scroll_offset();
+    assert!(end > page);
+    assert!(
+        bench.last.has_text("Paragraph 119"),
+        "End shows the last block"
+    );
+    bench.key(Key::Home);
+    assert_eq!(bench.view.scroll_offset(), 0.0);
+}
+
+#[test]
+fn no_text_in_a_rendered_document_is_below_ten_pixels() {
+    let bench = Bench::new(
+        MarkupKind::Markdown,
+        &format!(
+            "{}\n\nH<sub>2</sub>O x<sup>2</sup> <kbd>k</kbd> note[^1]\n\n[^1]: note\n",
+            fixture("README.md")
+        ),
+        1280.0,
+        800.0,
+    );
+    assert!(!bench.last.texts.is_empty());
+    for item in &bench.last.texts {
+        for section in &item.sections {
+            assert!(
+                section.size >= 10.0,
+                "{:?} is {} px",
+                section.text,
+                section.size
+            );
+        }
+    }
+}
+
+// ── Scenario: repository README renders like GitHub ─────────────────────────
+
+#[test]
+fn the_repository_readme_has_github_block_structure_at_1280_by_800() {
+    let mut bench = Bench::new(MarkupKind::Markdown, &fixture("README.md"), 1280.0, 800.0);
+    let content = bench.content_rect();
+    // The icon: a 128 by 128 slot centered over the content column.
+    let icon = bench
+        .last
+        .rects
+        .iter()
+        .find(|item| {
+            (item.rect.width() - 128.0).abs() < 0.5 && (item.rect.height() - 128.0).abs() < 0.5
+        })
+        .expect("the 128 by 128 icon slot");
+    assert!((icon.rect.center().x - content.center().x).abs() < 2.0);
+    // `MADE`: a centered level 1 heading with its rule.
+    let made = bench.text("MADE").rect;
+    assert!(made.top() > icon.rect.bottom(), "below the icon");
+    assert!((made.center().x - content.center().x).abs() < 2.0);
+    let made_size = section(bench.text("MADE"), "MADE").size;
+    assert!((made_size / BODY - 2.0).abs() < 0.02);
+    assert!(bench
+        .last
+        .rules(200.0)
+        .iter()
+        .any(|rule| rule.top() >= made.bottom() - 1.0 && rule.top() < made.bottom() + 20.0));
+    // The bold subtitle is centered and bold.
+    let subtitle = bench.text("Minimal Agentic Development Environment");
+    assert!(section(subtitle, "Minimal")
+        .family
+        .contains("document-bold"));
+    assert!((subtitle.rect.center().x - content.center().x).abs() < 2.0);
+    assert!(subtitle.rect.top() > made.bottom());
+    // `## Why Made` follows at level 2 size with a rule, left aligned.
+    let why = bench.text("Why Made");
+    assert!((section(why, "Why Made").size / BODY - 1.5).abs() < 0.02);
+    assert!((why.rect.left() - content.left()).abs() < 2.0);
+    assert!(why.rect.top() > subtitle.rect.bottom());
+    // The bulleted lists keep their bold lead-ins and inline code.
+    let lead = bench.text("Terminal first, agents optional.");
+    assert!(section(lead, "Terminal first")
+        .family
+        .contains("document-bold"));
+    // Install table, further down.
+    assert!(bench.view.scroll_to_anchor("install"));
+    for _ in 0..6 {
+        bench.frame(Vec::new());
+    }
+    assert!(bench.last.has_text("System"));
+    assert!(bench.last.has_text("Download"));
+    let header = bench.text("System").rect;
+    let cell = bench.text("Linux x64").rect;
+    assert!(cell.top() > header.bottom(), "rows follow the header");
+    // Block order matches the document model: headings appear in order.
+    let document = bench.view.document().expect("parsed").clone();
+    let order: Vec<usize> = ["why-made", "features", "install", "quick-start"]
+        .iter()
+        .map(|name| document.anchor_block(name).expect(name))
+        .collect();
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
+}
+
+#[test]
+fn code_blocks_of_the_readme_are_monospace() {
+    let mut bench = Bench::new(MarkupKind::Markdown, &fixture("README.md"), 1280.0, 800.0);
+    assert!(bench.view.scroll_to_anchor("build-and-run"));
+    for _ in 0..6 {
+        bench.frame(Vec::new());
+    }
+    let mono: Vec<&TextItem> = bench
+        .last
+        .texts
+        .iter()
+        .filter(|item| {
+            item.sections
+                .iter()
+                .all(|section| section.family.contains("Monospace"))
+        })
+        .collect();
+    assert!(!mono.is_empty(), "a code block is painted");
+}
+
+// ── Scenario: large documents stay responsive ───────────────────────────────
+
+fn stress_document() -> String {
+    let mut text = String::new();
+    let mut index = 0;
+    while text.len() < 1_900_000 {
+        text.push_str(&format!(
+            "## Section {index}\n\nParagraph with **strong**, *emphasis* and `code` number {index}.\n\n- item one\n- item two\n  - nested\n\n| a | b |\n|---|---|\n| {index} | x |\n\n```rust\nfn f{index}() {{}}\n```\n\n"
+        ));
+        index += 1;
+    }
+    text
+}
+
+/// `unit` repeated until it fills `bytes`.
+fn fill(bytes: usize, unit: impl Fn(usize) -> String) -> String {
+    let mut text = String::new();
+    let mut index = 0;
+    while text.len() < bytes {
+        text.push_str(&unit(index));
+        index += 1;
+    }
+    text
+}
+
+/// Documents of one dense shape each, about `bytes` long.
+fn dense_shapes(bytes: usize) -> Vec<(&'static str, MarkupKind, String)> {
+    use MarkupKind::{Html, Markdown};
+    let footnotes = || {
+        let mut text = fill(bytes, |i| format!("w[^{}] ", i % 40));
+        text.push_str("\n\n");
+        text.push_str(&fill(1, |_| {
+            (0..40).map(|i| format!("[^{i}]: note[^{i}]\n\n")).collect()
+        }));
+        text
+    };
+    vec![
+        (
+            "one paragraph",
+            Markdown,
+            fill(bytes, |i| format!("word{i} lorem ipsum ")),
+        ),
+        ("one word", Markdown, "a".repeat(bytes)),
+        (
+            "one paragraph of links",
+            Markdown,
+            fill(bytes, |i| format!("[l{i}](u{i}) ")),
+        ),
+        (
+            "one character links",
+            Markdown,
+            fill(bytes, |_| "[a](b) ".into()),
+        ),
+        (
+            "autolinks",
+            Markdown,
+            fill(bytes, |i| format!("https://e.example/{i} ")),
+        ),
+        ("footnote references", Markdown, footnotes()),
+        (
+            "one list",
+            Markdown,
+            fill(bytes, |i| format!("- item {i}\n")),
+        ),
+        ("one item of code fences", Markdown, {
+            let fences = fill(bytes, |i| format!("  ```rust\n  fn f{i}() {{}}\n  ```\n\n"));
+            format!("- item\n\n{fences}")
+        }),
+        (
+            "one quote",
+            Markdown,
+            fill(bytes, |i| format!("> para {i}\n>\n")),
+        ),
+        ("one table", Markdown, {
+            let rows = fill(bytes, |i| format!("| cell {i} | **b** `c` | [l](u{i}) |\n"));
+            format!("| a | b | c |\n|---|---|---|\n{rows}")
+        }),
+        ("a table of many columns", Markdown, {
+            let columns = bytes / 16;
+            format!(
+                "|{}\n|{}\n|{}\n",
+                " aa |".repeat(columns),
+                "---|".repeat(columns),
+                " bb |".repeat(columns)
+            )
+        }),
+        ("one table cell", Html, {
+            let cell = fill(bytes, |i| format!("<p>paragraph {i}</p>"));
+            format!("<table><tr><td>{cell}</td></tr></table>")
+        }),
+        ("one code block", Markdown, {
+            let code = fill(bytes, |i| format!("let value_{i} = {i};\n"));
+            format!("```rust\n{code}```\n")
+        }),
+        (
+            "one code line",
+            Markdown,
+            format!("```\n{}\n```\n", "x=1;".repeat(bytes / 4)),
+        ),
+        (
+            "empty code lines",
+            Markdown,
+            format!("```\n{}x\n```\n", "\n".repeat(bytes)),
+        ),
+        ("tiny paragraphs", Markdown, "a\n\n".repeat(bytes / 3)),
+        ("hard breaks", Markdown, "a  \n".repeat(bytes / 4)),
+        (
+            "one heading",
+            Markdown,
+            format!("# {}\n", "word ".repeat(bytes / 5)),
+        ),
+        ("emphasis", Markdown, "*a* **b** `c` ".repeat(bytes / 14)),
+        (
+            "images",
+            Markdown,
+            fill(bytes, |i| format!("![alt {i}](i{i}.png) ")),
+        ),
+        ("one open section", Markdown, {
+            let inner = fill(bytes, |i| format!("[l{i}](u) para\n\n"));
+            format!("<details open><summary>s</summary>\n\n{inner}</details>\n")
+        }),
+        ("closed sections", Markdown, {
+            fill(bytes, |i| {
+                format!("<details><summary>s{i}</summary>x</details>\n\n")
+            })
+        }),
+        ("one summary of links", Html, {
+            let links = fill(bytes, |i| format!("<a href=u{i}>l</a> "));
+            format!("<details><summary>{links}</summary>x</details>")
+        }),
+        ("invisible text", Markdown, "\u{200b}".repeat(bytes / 3)),
+        ("mixed", Markdown, stress_document()[..bytes].to_owned()),
+    ]
+}
+
+/// The most one frame may do, whatever the document.
+#[track_caller]
+fn assert_frame_is_bounded(bench: &Bench, shape: &str) {
+    let stats = bench.view.stats();
+    // A row that alone is over the share of a frame is the only one of it.
+    assert!(
+        stats.text_laid_out <= FRAME_TEXT || stats.blocks_measured_last_frame == 1,
+        "{shape}: {stats:?}"
+    );
+    assert!(stats.text_laid_out < 2 * FRAME_TEXT, "{shape}: {stats:?}");
+    assert!(stats.blocks_painted <= 120, "{shape}: {stats:?}");
+    let hits = bench.view.hits().len();
+    assert!(hits <= 5000, "{shape}: {hits} clickable areas");
+    let glyphs: usize = bench.last.texts.iter().map(|item| item.glyphs.len()).sum();
+    assert!(glyphs <= 60_000, "{shape}: {glyphs} glyphs");
+}
+
+#[test]
+fn no_frame_of_a_dense_document_does_more_than_its_share() {
+    for (shape, kind, source) in dense_shapes(160_000) {
+        let mut bench = Bench::unsettled(kind, &source, 900.0, 700.0);
+        assert!(bench.view.document().is_none(), "{shape}: parsed elsewhere");
+        bench.wait_for_document(|bench| assert_frame_is_bounded(bench, shape));
+        for _ in 0..12 {
+            bench.frame(Vec::new());
+            assert_frame_is_bounded(&bench, shape);
+        }
+        // At rest nothing is laid out again.
+        assert_eq!(bench.view.stats().text_laid_out, 0, "{shape} at rest");
+        // And no frame asks for another one.
+        bench.settle();
+        let resting = (0..80).any(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            let output = bench.frame(Vec::new());
+            let viewport = &output.viewport_output[&egui::ViewportId::ROOT];
+            viewport.repaint_delay > Duration::from_millis(100)
+        });
+        assert!(resting, "{shape} asks for frames without end");
+        assert!(bench.view.stats().blocks_painted > 0, "{shape} is shown");
+        bench.focus_view();
+        for key in [
+            Key::PageDown,
+            Key::PageDown,
+            Key::End,
+            Key::PageUp,
+            Key::Home,
+            Key::Tab,
+        ] {
+            bench.key(key);
+            assert_frame_is_bounded(&bench, shape);
+            for _ in 0..6 {
+                bench.frame(Vec::new());
+                assert_frame_is_bounded(&bench, shape);
+            }
+        }
+        // A new width starts over, at no more than that.
+        bench.width = 620.0;
+        for _ in 0..6 {
+            bench.frame(Vec::new());
+            assert_frame_is_bounded(&bench, shape);
+        }
+    }
+}
+
+#[test]
+fn the_work_of_a_frame_does_not_grow_with_the_document() {
+    let settled = |bytes: usize, unit: fn(usize) -> String, prefix: &str| {
+        let source = format!("{prefix}{}", fill(bytes, unit));
+        let bench = Bench::markdown(&source);
+        (bench.view.hits().len(), bench.view.stats().blocks_painted)
+    };
+    let links: fn(usize) -> String = |i| format!("[l{}](u{}) ", i % 10, i % 10);
+    let fences: fn(usize) -> String = |_| "  ```rust\n  fn f() {}\n  ```\n\n".to_owned();
+    let rows: fn(usize) -> String = |i| format!("| c{} | [l](u) |\n", i % 10);
+    for (unit, prefix) in [
+        (links, ""),
+        (fences, "- item\n\n"),
+        (rows, "| a | b |\n|---|---|\n"),
+    ] {
+        assert_eq!(
+            settled(60_000, unit, prefix),
+            settled(240_000, unit, prefix),
+            "{prefix:?}"
+        );
+    }
+}
+
+#[test]
+fn a_two_megabyte_document_is_parsed_elsewhere_and_shown_in_bounded_frames() {
+    let source = stress_document();
+    assert!(source.len() > 1_800_000 && source.len() < 2 * 1024 * 1024);
+    let mut bench = Bench::unsettled(MarkupKind::Markdown, &source, 900.0, 700.0);
+    let mut frames_while_parsing = 0;
+    bench.wait_for_document(|_| frames_while_parsing += 1);
+    assert!(frames_while_parsing >= 1, "frames ran while it parsed");
+    for _ in 0..30 {
+        bench.frame(Vec::new());
+        assert_frame_is_bounded(&bench, "stress");
+    }
+    assert!(bench.view.document().is_some());
+}
+
+#[test]
+fn code_is_highlighted_away_from_the_frame_that_shows_it() {
+    let mut bench = Bench::unsettled(
+        MarkupKind::Markdown,
+        "```rust\nfn main() { let x = \"s\"; }\n```\n",
+        900.0,
+        700.0,
+    );
+    bench.wait_for_document(|_| {});
+    let colors = |bench: &Bench| {
+        distinct(
+            bench
+                .text("fn main")
+                .sections
+                .iter()
+                .map(|section| section.color),
+        )
+        .len()
+    };
+    assert_eq!(colors(&bench), 1, "the first frame shows it plain");
+    assert!(bench.view.is_highlighting(), "its colors are on their way");
+    bench.settle();
+    assert!(colors(&bench) >= 2, "then it is colored");
+}
+
+#[test]
+fn scrolling_up_into_rows_never_laid_out_does_not_move_what_is_shown() {
+    // The estimates of these rows are far off: wide glyphs and narrow ones.
+    let source = fill(60_000, |i| {
+        let word = if i % 2 == 0 { "iiiiiiii " } else { "@@@@@@@@ " };
+        format!("{}{i}\n\n", word.repeat(40 + (i * 7) % 90))
+    });
+    let mut bench = Bench::markdown(&source);
+    bench.focus_view();
+    bench.key(Key::End);
+    for _ in 0..4 {
+        bench.frame(Vec::new());
+    }
+    for _ in 0..12 {
+        let before: Vec<(String, f32)> = bench
+            .last
+            .texts
+            .iter()
+            .map(|item| (item.text.clone(), item.rect.top()))
+            .collect();
+        bench.key(Key::ArrowUp);
+        let mut common = 0;
+        for (text, top) in before {
+            let after = bench.last.texts.iter().find(|item| item.text == text);
+            if let Some(after) = after {
+                common += 1;
+                let moved = after.rect.top() - top;
+                assert!((moved - 40.0).abs() <= 1.5, "moved by {moved}");
+            }
+        }
+        assert!(common > 0);
+    }
+}
+
+#[test]
+fn a_stale_parse_is_never_applied() {
+    let mut view = RenderedView::new(MarkupKind::Markdown);
+    view.set_debounce(Duration::ZERO);
+    view.set_source("# First\n", RootGeneration::INITIAL);
+    view.set_source("# Second\n", RootGeneration::INITIAL);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        view.poll();
+        if let Some(document) = view.document() {
+            if document.key == view.current_key() {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let document = view.document().unwrap();
+    assert!(document.is_current(view.current_key()));
+    assert_eq!(
+        document.anchor_block("second"),
+        Some(0),
+        "the newest revision is shown"
+    );
+    assert_eq!(document.anchor_block("first"), None);
+    // A new root generation invalidates what was parsed under the old one.
+    view.set_source("# Second\n", RootGeneration::INITIAL.next());
+    assert!(!view
+        .document()
+        .is_some_and(|d| d.is_current(view.current_key())));
+}
+
+// ── Targets: painted, counted and reached the same ──────────────────────────
+
+const TARGETS: &str = r#"[one](u1) text [two **bold** `code`](u2) [ ](blank) [](empty) [![alt](i.png)](u3)
+
+[a link with a note[^a] inside](u4) and <a href="u5">html <b>link</b></a>
+
+- [item](u6)
+  - [nested](u7)
+
+> [quoted](u8)
+
+| [head](u9) | b |
+|---|---|
+| [cell](u10) | x[^b] |
+
+<details open><summary>Open <a href="u11">in summary</a></summary>
+
+[inside](u12)
+
+<details><summary>Closed inner</summary>
+
+[hidden](u13)
+
+</details>
+
+</details>
+
+<details><summary>Closed</summary>
+
+[hidden too](u14)
+
+</details>
+
+[^a]: Note with [link](u15).
+[^b]: See[^a].
+"#;
+
+#[test]
+fn the_painter_and_tab_agree_on_every_target_of_a_document() {
+    let filler = fill(20_000, |i| format!("Filler {i}.\n\n"));
+    let source = TARGETS.replace("\n\n>", &format!("\n\n{filler}>"));
+    let mut bench = Bench::markdown(&source);
+    let expected: Vec<(HitKind, String)> = bench
+        .view
+        .focusables()
+        .into_iter()
+        .map(|(kind, raw)| (kind, raw.to_string()))
+        .collect();
+    let raws: Vec<&str> = expected.iter().map(|(_, raw)| raw.as_str()).collect();
+    for raw in ["u1", "u3", "u4", "#fn-1", "u9", "u10", "u11", "u12", "u15"] {
+        assert!(raws.contains(&raw), "{raw} is reached: {raws:?}");
+    }
+    for raw in ["empty", "u13", "u14"] {
+        assert!(!raws.contains(&raw), "{raw} is not shown: {raws:?}");
+    }
+    // Every painted target, over the whole document, in order. A target can
+    // be painted in several pieces, and on screen in several frames.
+    let mut painted: Vec<(HitKind, String)> = Vec::new();
+    bench.focus_view();
+    loop {
+        for hit in bench.view.hits() {
+            let target = (hit.kind, hit.raw.to_string());
+            if !painted.contains(&target) {
+                painted.push(target);
+            }
+        }
+        let before = bench.view.scroll_offset();
+        bench.key(Key::PageDown);
+        bench.frame(Vec::new());
+        if bench.view.scroll_offset() == before {
+            break;
+        }
+    }
+    let mut unique = Vec::new();
+    for target in &expected {
+        if !unique.contains(target) {
+            unique.push(target.clone());
+        }
+    }
+    assert_eq!(painted, unique);
+    // Tab visits exactly these, each with a ring on something painted.
+    bench.key(Key::Home);
+    for target in &expected {
+        bench.key(Key::Tab);
+        for _ in 0..6 {
+            bench.frame(Vec::new());
+        }
+        let focused = bench.view.focused_rects();
+        assert!(!focused.is_empty(), "{target:?} is on screen");
+        let hit = bench
+            .view
+            .hits()
+            .iter()
+            .find(|hit| hit.rect == focused[0] && hit.kind == target.0)
+            .unwrap_or_else(|| panic!("{target:?}"));
+        assert_eq!(&*hit.raw, target.1);
+    }
+}
+
+#[test]
+fn tab_brings_a_link_of_a_wide_table_on_screen_sideways() {
+    for columns in [8, 60] {
+        let cells = |text: &str| {
+            let cells: String = (0..columns).map(|i| format!(" {text} {i} |")).collect();
+            format!("|{cells}\n")
+        };
+        let source = format!(
+            "{}|{}\n{}|{} [last](far) |\n",
+            cells("column heading"),
+            "---|".repeat(columns),
+            cells("a rather long value"),
+            " x |".repeat(columns - 1),
+        );
+        let mut bench = Bench::new(MarkupKind::Markdown, &source, 500.0, 500.0);
+        bench.focus_view();
+        bench.key(Key::Tab);
+        for _ in 0..8 {
+            bench.frame(Vec::new());
+        }
+        let rect = bench.view.focused_rects()[0];
+        let content = bench.content_rect();
+        assert!(
+            rect.left() >= content.left() && rect.right() <= content.right(),
+            "{columns} columns: {rect:?} in {content:?}"
+        );
+    }
+}
+
+#[test]
+fn a_link_in_a_summary_opens_and_the_rest_of_it_toggles() {
+    let mut bench = Bench::html(
+        "<details><summary><h2>Title <a href=\"https://example.com/\">link</a></h2></summary>hidden text</details>",
+    );
+    let title = section(bench.text("Title"), "Title");
+    assert!((title.size / BODY - 1.5).abs() < 0.02, "a level 2 heading");
+    assert!(title.family.contains("document-bold"));
+    let at = link_rect(&bench, "https://example.com/").center();
+    bench.click_at(at);
+    assert_eq!(
+        bench.link,
+        Some(LinkActivation::Web("https://example.com/".to_owned()))
+    );
+    assert!(
+        !bench.last.has_text("hidden text"),
+        "a link does not toggle"
+    );
+    let at = bench.text("Title").rect.left_center() + egui::vec2(4.0, 0.0);
+    bench.click_at(at);
+    assert!(bench.last.has_text("hidden text"));
+    // By keyboard: the summary, then its link.
+    bench.focus_view();
+    bench.link = None;
+    let mut bench = Bench::html(
+        "<details><summary>Sum <a href=\"https://example.com/\">link</a></summary>hidden text</details>",
+    );
+    bench.focus_view();
+    bench.key(Key::Tab);
+    bench.key(Key::Enter);
+    assert!(bench.last.has_text("hidden text"));
+    bench.key(Key::Tab);
+    bench.key(Key::Enter);
+    assert!(bench.link.is_some());
+}
+
+const NESTED_DETAILS: &str = "<details><summary>Outer one</summary>\n\n<details><summary>Inner</summary>\n\nsecret A\n\n</details>\n\n</details>\n\n<details><summary>Second</summary>\n\nsecret B\n\n</details>\n";
+
+fn click_summary(bench: &mut Bench, label: &str) {
+    let at = bench
+        .view
+        .hits()
+        .iter()
+        .find(|hit| hit.kind == HitKind::Summary && &*hit.raw == label)
+        .unwrap_or_else(|| panic!("summary {label}"))
+        .rect
+        .center();
+    bench.click_at(at);
+}
+
+#[test]
+fn a_nested_section_keeps_its_own_state_whatever_is_open_around_it() {
+    // In one block, the number of an inner section must not depend on what is
+    // open before it.
+    let quoted = format!("<blockquote>\n\n{NESTED_DETAILS}\n\n</blockquote>\n");
+    for source in [NESTED_DETAILS, quoted.as_str()] {
+        let mut bench = Bench::markdown(source);
+        click_summary(&mut bench, "Second");
+        assert!(bench.last.has_text("secret B"));
+        click_summary(&mut bench, "Outer one");
+        assert!(bench.last.has_text("Inner"));
+        assert!(!bench.last.has_text("secret A"), "the inner one is closed");
+        assert!(bench.last.has_text("secret B"), "the second stays open");
+        click_summary(&mut bench, "Inner");
+        assert!(bench.last.has_text("secret A"));
+        click_summary(&mut bench, "Outer one");
+        assert!(!bench.last.has_text("secret A"));
+        assert!(bench.last.has_text("secret B"));
+        click_summary(&mut bench, "Outer one");
+        assert!(bench.last.has_text("secret A"), "the inner one stayed open");
+    }
+    // In one list, whose items are painted one after the other.
+    let list = "- <details><summary>A</summary>text A</details>\n- <details><summary>B</summary>text B</details>\n";
+    let mut bench = Bench::markdown(list);
+    click_summary(&mut bench, "B");
+    assert!(bench.last.has_text("text B") && !bench.last.has_text("text A"));
+    click_summary(&mut bench, "A");
+    assert!(bench.last.has_text("text B") && bench.last.has_text("text A"));
+}
+
+#[test]
+fn an_edit_elsewhere_keeps_the_sections_the_user_opened() {
+    let mut bench = Bench::markdown(NESTED_DETAILS);
+    click_summary(&mut bench, "Second");
+    assert!(bench.last.has_text("secret B"));
+    // Blocks and another section above it.
+    let edited = format!(
+        "New paragraph.\n\n<details><summary>New</summary>\n\nsecret N\n\n</details>\n\n{NESTED_DETAILS}"
+    );
+    bench.view.set_source(&edited, RootGeneration::INITIAL);
+    bench.settle();
+    assert!(bench.last.has_text("secret B"), "still open");
+    assert!(!bench.last.has_text("secret N"), "the new one is closed");
+    assert!(!bench.last.has_text("Inner"), "the first one is closed");
+}
+
+#[test]
+fn a_fragment_into_a_closed_section_opens_it() {
+    let mut bench = Bench::markdown(
+        "[go](#deep)\n\n<details><summary>S</summary>\n\n## Deep\n\nshown now\n\n</details>\n",
+    );
+    let at = link_rect(&bench, "#deep").center();
+    bench.click_at(at);
+    bench.frame(Vec::new());
+    assert!(bench.last.has_text("shown now"));
+}
+
+#[test]
+fn a_fragment_reaches_an_id_inside_a_large_block() {
+    let items = |id: usize| -> String {
+        (0..200)
+            .map(|i| {
+                if i == id {
+                    format!("- <a id=\"here\"></a>wanted {i}\n")
+                } else {
+                    format!("- item {i}\n")
+                }
+            })
+            .collect()
+    };
+    let rows: String = (0..200)
+        .map(|i| {
+            let id = if i == 150 { " id=\"here\"" } else { "" };
+            format!("<tr><td><p{id}>row {i}</p></td></tr>")
+        })
+        .collect();
+    let paragraphs: String = (0..200)
+        .map(|i| {
+            let id = if i == 150 { "here" } else { "other" };
+            format!(
+                "<p>para <span>x</span> <b id=\"{id}{}\">y</b> {i}</p>",
+                if i == 150 { "" } else { "x" }
+            )
+        })
+        .collect();
+    for (kind, body, needle) in [
+        (
+            MarkupKind::Markdown,
+            format!("[go](#here)\n\n{}", items(150)),
+            "wanted 150",
+        ),
+        (
+            MarkupKind::Markdown,
+            format!("[go](#here)\n\n{}", items(150).replace("- ", "> - ")),
+            "wanted 150",
+        ),
+        (
+            MarkupKind::Html,
+            format!("<a href=\"#here\">go</a><table>{rows}</table>"),
+            "row 150",
+        ),
+        (
+            MarkupKind::Html,
+            format!("<a href=\"#here\">go</a><blockquote>{paragraphs}</blockquote>"),
+            " 150",
+        ),
+    ] {
+        let mut bench = Bench::new(kind, &body, 900.0, 700.0);
+        let at = link_rect(&bench, "#here").center();
+        bench.click_at(at);
+        for _ in 0..4 {
+            bench.frame(Vec::new());
+        }
+        let top = bench.text(needle).rect.top();
+        assert!((-2.0..60.0).contains(&top), "{needle} is at {top}");
+    }
+}
+
+#[test]
+fn a_reparse_keeps_the_row_at_the_top_where_it_is() {
+    let paragraph = |i: usize| format!("Paragraph number {i}, {}.\n\n", "word ".repeat(i % 40));
+    let body: Vec<String> = (0..300).map(paragraph).collect();
+    let before = body.concat();
+    let edits = [
+        // Above, below, above and below, and the row itself.
+        format!("New first.\n\nNew second.\n\n{before}"),
+        format!("{before}New last.\n"),
+        format!("New first.\n\n{before}New last.\n"),
+        {
+            let mut edited = body.clone();
+            edited[160] = "Something else.\n\n".to_owned();
+            format!("New first.\n\n{}", edited.concat())
+        },
+    ];
+    for edited in edits {
+        let mut bench = Bench::markdown(&before);
+        bench.focus_view();
+        while !bench.last.has_text("number 150,") {
+            bench.key(Key::PageDown);
+        }
+        bench.key(Key::ArrowDown);
+        let shown: Vec<(String, f32)> = bench
+            .last
+            .texts
+            .iter()
+            .map(|item| (item.text.clone(), item.rect.top()))
+            .collect();
+        bench.view.set_source(&edited, RootGeneration::INITIAL);
+        bench.settle();
+        for (text, top) in &shown {
+            let now = bench.text(text).rect.top();
+            assert!((now - top).abs() <= 1.0, "{text}: {top} became {now}");
+        }
+    }
+    // At the top, the top stays the top.
+    let mut bench = Bench::markdown(&before);
+    bench
+        .view
+        .set_source(&format!("Brand new.\n\n{before}"), RootGeneration::INITIAL);
+    bench.settle();
+    assert!(bench.last.has_text("Brand new."));
+    assert_eq!(bench.view.scroll_offset(), 0.0);
+}
+
+/// A table wider than a pane of 500, of `rows` rows, each with a link.
+fn wide_table(rows: usize) -> String {
+    let mut source = String::from("| one | two | three | four | five |\n|---|---|---|---|---|\n");
+    for row in 0..rows {
+        source.push_str(&format!(
+            "| [link {row}](u{row}) | a rather long value | a rather long value | a rather long value | z{row} |\n"
+        ));
+    }
+    source
+}
+
+#[test]
+fn the_sideways_scroll_bar_never_covers_text_or_links() {
+    for rows in [3, 60] {
+        let mut bench = Bench::new(MarkupKind::Markdown, &wide_table(rows), 500.0, 300.0);
+        assert_eq!(bench.view.stats().hscroll_regions, 1);
+        bench.focus_view();
+        for end in [false, true] {
+            if end {
+                bench.key(Key::End);
+                for _ in 0..4 {
+                    bench.frame(Vec::new());
+                }
+            }
+            // The lowest link on screen, pressed at its lower edge with the
+            // pointer resting there, so that a bar would have shown.
+            let hit = bench
+                .view
+                .hits()
+                .iter()
+                .filter(|hit| hit.rect.bottom() <= 298.0)
+                .max_by(|a, b| a.rect.bottom().total_cmp(&b.rect.bottom()))
+                .expect("a link")
+                .clone();
+            let at = Pos2::new(hit.rect.center().x, hit.rect.bottom() - 1.0);
+            for _ in 0..20 {
+                bench.frame(vec![egui::Event::PointerMoved(at)]);
+            }
+            bench.link = None;
+            bench.click_at(at);
+            assert!(bench.link.is_some(), "{rows} rows, end {end}: {at:?}");
+            bench.drag(at, at + egui::vec2(60.0, 0.0));
+            assert!(
+                bench.view.selected_text().is_some(),
+                "{rows} rows, end {end}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_parts_of_a_table_split_by_a_big_row_scroll_on_their_own() {
+    let big = "word ".repeat(1250);
+    let source = wide_table(2)
+        + &format!("| {big} | x | x | x | x |\n")
+        + &wide_table(2)
+            .lines()
+            .skip(2)
+            .map(|l| format!("{l}\n"))
+            .collect::<String>();
+    let mut bench = Bench::new(MarkupKind::Markdown, &source, 500.0, 3600.0);
+    assert_eq!(bench.view.stats().hscroll_regions, 2);
+    let left = |bench: &Bench, index: usize| {
+        let mut found: Vec<Rect> = bench
+            .view
+            .hits()
+            .iter()
+            .filter(|hit| &*hit.raw == "u0")
+            .map(|hit| hit.rect)
+            .collect();
+        found.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        found[index]
+    };
+    let (first, second) = (left(&bench, 0), left(&bench, 1));
+    for _ in 0..4 {
+        bench.frame(vec![
+            egui::Event::PointerMoved(second.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(-60.0, 0.0),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            },
+        ]);
+    }
+    for _ in 0..10 {
+        bench.frame(Vec::new());
+    }
+    assert!(left(&bench, 1).left() < second.left() - 20.0, "it scrolled");
+    assert_eq!(left(&bench, 0).left(), first.left(), "the other did not");
+}
+
+#[test]
+fn a_long_code_line_of_mixed_widths_has_no_gaps_or_overlaps() {
+    // A character no monospace face of the test has takes another width than
+    // the columns it is estimated at.
+    for unit in [
+        "ab\u{6f22}\u{5b57}c ",
+        "\u{5d0}\u{5d1}x",
+        "e\u{301}z",
+        "\u{1f600} ",
+    ] {
+        let source = format!("```\n{}\n```\n", unit.repeat(400));
+        let mut bench = Bench::new(MarkupKind::Markdown, &source, 900.0, 300.0);
+        for scrolled in [0.0_f32, 900.0, 2400.0] {
+            bench.frame(vec![
+                egui::Event::PointerMoved(Pos2::new(400.0, 30.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(-scrolled, 0.0),
+                    modifiers: Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                },
+            ]);
+            for _ in 0..30 {
+                bench.frame(Vec::new());
+            }
+            let mut pieces: Vec<Rect> = bench
+                .last
+                .texts
+                .iter()
+                .filter(|item| item.text.contains(unit.trim()))
+                .map(|item| item.rect)
+                .collect();
+            pieces.sort_by(|a, b| a.left().total_cmp(&b.left()));
+            assert!(!pieces.is_empty(), "{unit:?} at {scrolled}");
+            for pair in pieces.windows(2) {
+                assert!(
+                    (pair[1].left() - pair[0].right()).abs() <= 1.5,
+                    "{unit:?} at {scrolled}: {pair:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn many_changes_in_a_row_show_the_newest_text() {
+    let mut bench = Bench::markdown("First.\n");
+    for index in 0..200 {
+        bench
+            .view
+            .set_source(&format!("Version {index}.\n"), RootGeneration::INITIAL);
+        bench.frame(Vec::new());
+    }
+    bench.settle();
+    assert!(bench.last.has_text("Version 199."));
+}
+
+#[test]
+fn a_footnote_links_back_to_each_of_its_references() {
+    let filler = fill(8_000, |i| format!("Filler {i}.\n\n"));
+    let source = format!("First[^n].\n\n{filler}Second[^n].\n\n{filler}\n[^n]: The note.\n");
+    let mut bench = Bench::markdown(&source);
+    let backs = |bench: &Bench| -> Vec<Rect> {
+        bench
+            .view
+            .hits()
+            .iter()
+            .filter(|hit| hit.kind == HitKind::FootnoteBack)
+            .map(|hit| hit.rect)
+            .collect()
+    };
+    for (index, needle) in [(0, "First"), (1, "Second")] {
+        bench.focus_view();
+        bench.key(Key::End);
+        for _ in 0..4 {
+            bench.frame(Vec::new());
+        }
+        let found = backs(&bench);
+        assert_eq!(found.len(), 2, "one link back per reference");
+        bench.click_at(found[index].center());
+        for _ in 0..4 {
+            bench.frame(Vec::new());
+        }
+        assert!(bench.last.has_text(needle), "back to {needle}");
+    }
+    // The mark is in the bundled fonts.
+    let font = made_app::render::document_font(BODY, false, false);
+    assert!(bench
+        .ctx
+        .fonts_mut(|fonts| fonts.has_glyph(&font, '\u{2191}')));
+}
+
+#[test]
+fn an_ordered_list_with_an_absurd_start_is_shown() {
+    let bench = Bench::html("<ol start=\"18446744073709551615\"><li>a<li>b</ol>");
+    assert!(bench.last.has_text("a") && bench.last.has_text("2."));
+    let bench = Bench::markdown("999999999. a\n1. b\n");
+    assert!(bench.last.has_text("1000000000."));
+}
+
+#[test]
+fn the_focused_view_shows_it_unless_it_was_focused_by_a_press() {
+    let mut bench = Bench::markdown("Just text.\n");
+    let ringed = |bench: &Bench| {
+        bench
+            .last
+            .rects
+            .iter()
+            .any(|item| item.stroke == theme::FOCUS && item.rect.width() > 800.0)
+    };
+    assert!(!ringed(&bench));
+    bench.focus_view();
+    assert!(ringed(&bench), "focused by keyboard");
+    bench.click_at(Pos2::new(400.0, 400.0));
+    assert!(!ringed(&bench), "focused by a press");
+}
+
+#[test]
+fn enter_activates_the_focused_link_and_not_the_one_under_the_pointer() {
+    let mut bench = Bench::markdown("[one](https://one.example/) [two](https://two.example/)\n");
+    bench.focus_view();
+    bench.key(Key::Tab);
+    let two = link_rect(&bench, "https://two.example/").center();
+    bench.frame(vec![egui::Event::PointerMoved(two)]);
+    bench.key(Key::Enter);
+    assert_eq!(
+        bench.link,
+        Some(LinkActivation::Web("https://one.example/".to_owned()))
+    );
+}
+
+#[test]
+fn a_held_enter_or_space_activates_once() {
+    let mut bench = Bench::markdown("<details><summary>S</summary>\n\nhidden text\n\n</details>\n");
+    bench.focus_view();
+    bench.key(Key::Tab);
+    let press = |repeat: bool| egui::Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers: Modifiers::NONE,
+    };
+    bench.frame(vec![press(false)]);
+    for _ in 0..5 {
+        bench.frame(vec![press(true)]);
+    }
+    bench.frame(Vec::new());
+    assert!(bench.last.has_text("hidden text"), "toggled once");
+}
+
+// ── Selecting and copying text ──────────────────────────────────────────────
+
+/// Just left of, or right of, the first glyph of `needle`.
+fn at_text(bench: &Bench, needle: &str, end: bool) -> Pos2 {
+    let item = bench.text(needle);
+    let start = item.text.find(needle).unwrap();
+    let first = item.text[..start].chars().count();
+    let last = first + needle.chars().count() - 1;
+    if end {
+        item.glyphs[last].1 + egui::vec2(9.0, -3.0)
+    } else {
+        item.glyphs[first].1 + egui::vec2(0.5, -3.0)
+    }
+}
+
+#[test]
+fn dragging_over_text_selects_it_and_copy_takes_it() {
+    let mut bench = Bench::markdown("Alpha beta gamma delta.\n");
+    let from = at_text(&bench, "beta", false);
+    let to = at_text(&bench, "delta", false);
+    bench.drag(from, to);
+    assert_eq!(bench.view.selected_text().as_deref(), Some("beta gamma "));
+    let [r, g, b] = theme::TERMINAL_SELECTION_BACKGROUND;
+    let selected = Color32::from_rgb(r, g, b);
+    assert!(
+        bench.last.rects.iter().any(|item| item.fill == selected),
+        "the selection shows"
+    );
+    assert_eq!(bench.copy().as_deref(), Some("beta gamma "));
+    // Backwards is the same; a press elsewhere clears it and copies nothing.
+    bench.drag(to, from);
+    assert_eq!(bench.copy().as_deref(), Some("beta gamma "));
+    bench.click_at(Pos2::new(400.0, 500.0));
+    assert_eq!(bench.view.selected_text(), None);
+    assert_eq!(bench.copy(), None);
+}
+
+#[test]
+fn a_selection_crosses_blocks_lists_code_and_tables() {
+    let mut bench = Bench::markdown(
+        "# Title\n\nFirst **bold** paragraph.\n\n- one\n- two\n\n```\nlet a;\nlet b;\n```\n\n| h1 | h2 |\n|---|---|\n| c1 | c2 |\n\nLast line.\n",
+    );
+    let from = at_text(&bench, "Title", false);
+    let to = at_text(&bench, "line.", true);
+    bench.drag(from, to);
+    assert_eq!(
+        bench.copy().as_deref(),
+        Some("Title\n\nFirst bold paragraph.\n\none\ntwo\n\nlet a;\nlet b;\n\nh1\th2\nc1\tc2\n\nLast line.")
+    );
+    // Within a table, and within code.
+    let from = at_text(&bench, "h2", false);
+    let to = at_text(&bench, "c1", true);
+    bench.drag(from, to);
+    assert_eq!(bench.copy().as_deref(), Some("h2\nc1"));
+    let from = at_text(&bench, "let a;", false);
+    let to = at_text(&bench, "let b;", true);
+    bench.drag(from, to);
+    assert_eq!(bench.copy().as_deref(), Some("let a;\nlet b;"));
+}
+
+#[test]
+fn copying_keeps_blank_code_lines_empty_cells_and_empty_items() {
+    let mut bench = Bench::markdown(
+        "Before.\n\n```\nfirst\n\n\nfourth\n\n```\n\n| a |  | c |\n|---|---|---|\n|  | x |  |\n|  |  |  |\n| d |  | f |\n\n- one\n-\n- three\n\nAfter.\n",
+    );
+    let from = at_text(&bench, "Before", false);
+    let to = at_text(&bench, "After.", true);
+    bench.drag(from, to);
+    assert_eq!(
+        bench.copy().as_deref(),
+        Some(
+            "Before.\n\nfirst\n\n\nfourth\n\n\na\t\tc\n\tx\t\n\t\t\nd\t\tf\n\none\n\nthree\n\nAfter."
+        )
+    );
+    // Within the code, from one line to another.
+    let from = at_text(&bench, "first", false);
+    let to = at_text(&bench, "fourth", true);
+    bench.drag(from, to);
+    assert_eq!(bench.copy().as_deref(), Some("first\n\n\nfourth"));
+    // From a blank line, and to an empty cell.
+    let blank = at_text(&bench, "first", false) + egui::vec2(0.0, 18.0);
+    let to = at_text(&bench, "fourth", true);
+    bench.drag(blank, to);
+    assert_eq!(bench.copy().as_deref(), Some("\n\nfourth"));
+    let from = bench.exact("a").rect.center();
+    let below = Pos2::new(from.x, bench.exact("x").rect.center().y);
+    bench.drag(bench.exact("a").rect.left_center(), below);
+    assert_eq!(bench.copy().as_deref(), Some("a\t\tc\n"));
+}
+
+/// A view whose document and code families fall back to a bundled face with
+/// Hebrew and Arabic glyphs.
+fn right_to_left_bench(source: &str) -> Bench {
+    let mut bench = Bench::unsettled(MarkupKind::Markdown, source, 900.0, 700.0);
+    let mut fonts = egui::FontDefinitions::default();
+    let face = |name: &str| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/document-fonts")
+            .join(name);
+        std::sync::Arc::new(egui::FontData::from_owned(fs::read(path).unwrap()))
+    };
+    for (family, name) in [
+        ("document", "Inter-Regular.ttf"),
+        ("document-bold", "Inter-Bold.ttf"),
+        ("document-italic", "Inter-Italic.ttf"),
+        ("document-bold-italic", "Inter-BoldItalic.ttf"),
+    ] {
+        fonts.font_data.insert(name.to_owned(), face(name));
+        fonts.families.insert(
+            egui::FontFamily::Name(family.into()),
+            vec![name.to_owned(), "rtl".to_owned()],
+        );
+    }
+    fonts
+        .font_data
+        .insert("rtl".to_owned(), face("DejaVuSans.ttf"));
+    for family in [egui::FontFamily::Monospace, egui::FontFamily::Proportional] {
+        fonts.families.get_mut(&family).unwrap().push("rtl".into());
+    }
+    bench.ctx.set_fonts(fonts);
+    bench.settle();
+    bench
+}
+
+#[test]
+fn right_to_left_text_has_its_links_chips_and_selection_where_it_is_drawn() {
+    let hebrew = |c: &char| ('\u{5d0}'..='\u{5ea}').contains(c);
+    let source = "abc [\u{5e9}\u{5dc}\u{5d5}\u{5dd}](u1) def `\u{5e7}\u{5d5}\u{5d3}` ghi [next](u2) end\n\n[\u{5e2}\u{5d5}\u{5dc}\u{5dd} \u{5d8}\u{5d5}\u{5d1} latin](u3)\n";
+    let mut bench = right_to_left_bench(source);
+    let line = bench.text("abc").clone();
+    // The word is drawn from right to left: its first letter is its rightmost.
+    let drawn: Vec<(char, f32)> = line
+        .glyphs
+        .iter()
+        .filter(|(c, _)| hebrew(c))
+        .map(|(c, at)| (*c, at.x))
+        .collect();
+    let x_of = |letter: char| {
+        drawn
+            .iter()
+            .filter(|(c, _)| *c == letter)
+            .map(|(_, x)| *x)
+            .fold(f32::INFINITY, f32::min)
+    };
+    let (first, last) = (x_of('\u{5e9}'), x_of('\u{5dd}'));
+    assert!(last < first, "drawn right to left: {drawn:?}");
+    let after = |needle: &str| {
+        let letters: Vec<char> = needle.chars().collect();
+        line.glyphs
+            .windows(letters.len())
+            .find(|window| window.iter().map(|(c, _)| *c).eq(letters.iter().copied()))
+            .map(|window| window[0].1.x)
+            .unwrap_or_else(|| panic!("{needle} in {:?}", line.glyphs))
+    };
+    // The link covers all of the word and nothing after it.
+    let one = link_rect(&bench, "u1");
+    assert!(one.left() <= last + 0.5, "{one:?} from {last}");
+    assert!(one.right() > first + 3.0, "{one:?} past {first}");
+    assert!(one.right() < after("def"), "{one:?} before def");
+    assert!(
+        bench.last.lines.iter().any(|[from, to]| {
+            (from.x - one.left()).abs() < 1.0 && (to.x - one.right()).abs() < 1.0
+        }),
+        "its underline is under it"
+    );
+    // The link after it is where its own text is.
+    let two = link_rect(&bench, "u2");
+    assert!((two.left() - after("next")).abs() < 1.0, "{two:?}");
+    assert!(two.right() < after("end"), "{two:?}");
+    // The chip of the code covers its letters.
+    let code = x_of('\u{5d3}');
+    let chip = bench
+        .last
+        .rects
+        .iter()
+        .find(|item| {
+            item.fill == theme::BG_SELECTED
+                && item.rect.left() <= code
+                && item.rect.right() >= x_of('\u{5e7}')
+        })
+        .expect("the chip")
+        .rect;
+    assert!(chip.right() < after("ghi"), "{chip:?}");
+    // A link of several words and both directions is one area.
+    let three = link_rect(&bench, "u3");
+    let second = bench.text("latin").clone();
+    let left = second
+        .glyphs
+        .iter()
+        .map(|(_, at)| at.x)
+        .fold(f32::INFINITY, f32::min);
+    let right = second.glyphs.iter().map(|(_, at)| at.x).fold(0.0, f32::max);
+    assert!(
+        three.left() <= left + 0.5 && three.right() > right,
+        "{three:?}"
+    );
+    // The focus ring is around what the hits are.
+    bench.focus_view();
+    bench.key(Key::Tab);
+    assert_eq!(bench.view.focused_rects(), vec![one]);
+    // Selecting by what is drawn copies what is written there.
+    let y = line.glyphs[0].1.y - 4.0;
+    bench.drag(
+        Pos2::new(line.glyphs[0].1.x + 0.5, y),
+        Pos2::new(after("ghi"), y),
+    );
+    assert_eq!(
+        bench.copy().as_deref(),
+        Some("abc \u{5e9}\u{5dc}\u{5d5}\u{5dd} def \u{5e7}\u{5d5}\u{5d3} ")
+    );
+    let [r, g, b] = theme::TERMINAL_SELECTION_BACKGROUND;
+    let selected: Vec<Rect> = bench
+        .last
+        .rects
+        .iter()
+        .filter(|item| item.fill == Color32::from_rgb(r, g, b))
+        .map(|item| item.rect)
+        .collect();
+    assert!(
+        selected
+            .iter()
+            .any(|rect| rect.left() <= last && rect.right() >= first),
+        "{selected:?}"
+    );
+    // From the first letter to inside the word: its right part.
+    let third = x_of('\u{5d5}');
+    bench.drag(Pos2::new(first + 8.0, y), Pos2::new(third + 1.0, y));
+    let part = bench.copy().expect("a part of the word");
+    assert!(
+        part.starts_with('\u{5e9}') && part.contains('\u{5dc}') && !part.contains('\u{5dd}'),
+        "{part:?}"
+    );
+}
+
+#[test]
+fn emoji_before_right_to_left_text_does_not_stop_the_view() {
+    for source in [
+        "\u{2764}\u{fe0f} \u{5e9}\u{5dc}\u{5d5}\u{5dd}  \nsecond `x`\n",
+        "\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467}284 \u{5e9}\u{5dc}\u{5d5}\u{5dd}287 <br><kbd>\u{645}\u{631}\u{62d}\u{628}\u{627}308</kbd>\n",
+        "`\u{1f469}\u{200d}\u{1f467} \u{5e9}\u{5dc}`<br>[\u{2764}\u{fe0f}\u{5d0}](u)<br>\n\n```\n\u{2764}\u{fe0f} \u{5e9}\u{5dc}\u{5d5}\u{5dd}\n```\n",
+    ] {
+        for mut bench in [Bench::markdown(source), right_to_left_bench(source)] {
+            let rect = bench.last.texts[0].rect;
+            bench.drag(
+                rect.left_top() + egui::vec2(-4.0, 6.0),
+                rect.right_bottom() + egui::vec2(300.0, 60.0),
+            );
+            let copied = bench.copy().expect("a selection");
+            assert!(copied.contains("\u{5e9}\u{5dc}"), "{copied:?}");
+        }
+    }
+}
+
+#[test]
+fn a_line_of_right_to_left_words_is_selected_from_edge_to_edge() {
+    let phrase = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd} \u{5d8}\u{5d5}\u{5d1}";
+    let mut bench = right_to_left_bench(&format!("{phrase}\n"));
+    let rect = bench.last.texts[0].rect;
+    let (left, right) = (
+        rect.left_center() - egui::vec2(4.0, 0.0),
+        rect.right_center() + egui::vec2(4.0, 0.0),
+    );
+    bench.drag(left, right);
+    assert_eq!(bench.copy().as_deref(), Some(phrase));
+    bench.drag(right, left);
+    assert_eq!(bench.copy().as_deref(), Some(phrase));
+}
+
+#[test]
+fn copying_a_cut_cell_and_a_nested_table_adds_no_line_breaks() {
+    let words = "word ".repeat(1000);
+    let words = words.trim_end();
+    let source = format!(
+        "<p>Before.</p><table><tr><td>a</td><td>{words}</td><td>c</td></tr></table><p>After.</p>"
+    );
+    let mut bench = Bench::new(MarkupKind::Html, &source, 900.0, 4000.0);
+    let from = at_text(&bench, "Before", false);
+    let to = at_text(&bench, "After.", true);
+    bench.drag(from, to);
+    assert_eq!(
+        bench.copy(),
+        Some(format!("Before.\n\na\t{words}\tc\n\nAfter."))
+    );
+    for (cell, expected) in [
+        (
+            "<table><tr><td>n1</td><td>n2</td></tr><tr><td>n3</td><td>n4</td></tr></table>",
+            "n1\tn2\nn3\tn4",
+        ),
+        (
+            "text<table><tr><td>n1</td><td>n2</td></tr></table>",
+            "text\nn1\tn2",
+        ),
+        ("<img src=x><table><tr><td>n1</td></tr></table>", "n1"),
+        ("<table><tr><td></td><td>n2</td></tr></table>", "\tn2"),
+        (
+            "\n  <table>\n  <tr>\n <td>\n n1 </td>\n </tr>\n </table>\n ",
+            "n1",
+        ),
+        (
+            "<details open><summary>s</summary><table><tr><td>n1</td></tr></table></details>",
+            "s\nn1",
+        ),
+        (
+            "<details><summary>s</summary><table><tr><td>n1</td></tr></table></details>",
+            "s",
+        ),
+        (
+            "<table><tr><td><table><tr><td>n1</td><td>n2</td></tr></table></td></tr></table>",
+            "n1\tn2",
+        ),
+    ] {
+        let source = format!(
+            "<p>Before.</p><table><tr><td>{cell}</td><td>z</td></tr><tr><td>b</td><td>{cell}</td></tr></table><p>After.</p>"
+        );
+        let mut bench = Bench::html(&source);
+        let from = at_text(&bench, "Before", false);
+        let to = at_text(&bench, "After.", true);
+        bench.drag(from, to);
+        assert_eq!(
+            bench.copy(),
+            Some(format!("Before.\n\n{expected}\tz\nb\t{expected}\n\nAfter.")),
+            "{cell}"
+        );
+    }
+}
+
+#[test]
+fn a_wide_code_block_scrolls_to_its_end_and_no_further() {
+    for unit in [
+        "ab\u{6f22}\u{5b57}c ",
+        "\u{6f22}\u{5b57}",
+        "\u{1f600} ",
+        "plain ",
+    ] {
+        let source = format!("```\nshort\n{}\n```\n", unit.repeat(200));
+        let mut bench = Bench::new(MarkupKind::Markdown, &source, 600.0, 300.0);
+        for _ in 0..40 {
+            bench.frame(vec![
+                egui::Event::PointerMoved(Pos2::new(300.0, 40.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(-100_000.0, 0.0),
+                    modifiers: Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                },
+            ]);
+        }
+        for _ in 0..20 {
+            bench.frame(Vec::new());
+        }
+        let end = bench
+            .last
+            .texts
+            .iter()
+            .filter(|item| item.text.contains(unit.trim()))
+            .map(|item| item.rect.right())
+            .fold(0.0, f32::max);
+        // The end of the line, and the padding of the block, at its right edge.
+        let edge = bench.content_rect().right();
+        assert!(
+            (edge - 14.0..=edge + 2.0).contains(&end),
+            "{unit:?} ends at {end}, the block at {edge}"
+        );
+    }
+}
+
+#[test]
+fn a_code_line_of_invisible_characters_is_bounded_work() {
+    let source = format!("```\n{}\n```\n", "\u{200b}".repeat(100_000));
+    let mut bench = Bench::new(MarkupKind::Markdown, &source, 900.0, 300.0);
+    for _ in 0..60 {
+        bench.frame(Vec::new());
+        assert!(bench.view.stats().text_laid_out <= FRAME_TEXT);
+        assert!(bench.last.texts.len() <= 80, "{}", bench.last.texts.len());
+    }
+}
+
+#[test]
+fn a_selection_reaches_text_that_is_scrolled_away_and_skips_what_is_hidden() {
+    let source = format!(
+        "Start here.\n\n<details><summary>S</summary>\n\nhidden text\n\n</details>\n\n{}Very end.\n",
+        fill(6_000, |i| format!("Line {i}.\n\n"))
+    );
+    let mut bench = Bench::markdown(&source);
+    let from = at_text(&bench, "Start", false);
+    bench.frame(vec![egui::Event::PointerMoved(from)]);
+    bench.frame(vec![pointer_button(from, true)]);
+    // Below the view, the drag scrolls on.
+    for step in 0..600 {
+        let at = Pos2::new(300.0, 820.0 + (step % 2) as f32);
+        bench.frame(vec![egui::Event::PointerMoved(at)]);
+    }
+    let at = at_text(&bench, "end.", true);
+    bench.frame(vec![egui::Event::PointerMoved(at)]);
+    bench.frame(vec![pointer_button(at, false)]);
+    let text = bench.copy().expect("a selection");
+    assert!(
+        text.starts_with("Start here.\n\nS\n\nLine 0.\n\nLine 1."),
+        "{text}"
+    );
+    assert!(text.ends_with("Very end."), "{text}");
+    assert!(!text.contains("hidden text"));
+    assert_eq!(
+        text.matches("Line ").count(),
+        source.matches("Line ").count()
+    );
+}
+
+#[test]
+fn selecting_does_not_activate_links_and_links_still_work() {
+    let mut bench = Bench::markdown("Before [the link](https://example.com/) after.\n");
+    let from = at_text(&bench, "the link", false);
+    let to = at_text(&bench, "after", true);
+    bench.drag(from, to);
+    assert_eq!(bench.link, None, "a drag from a link selects");
+    assert!(bench.view.selected_text().unwrap().starts_with("the link"));
+    let at = link_rect(&bench, "https://example.com/").center();
+    bench.click_at(at);
+    assert!(bench.link.is_some());
+    assert_eq!(bench.view.selected_text(), None);
+    bench.frame(Vec::new());
+    let mut bench = Bench::markdown("Before [the link](https://example.com/) after.\n");
+    bench.drag(Pos2::new(60.0, 25.0), Pos2::new(200.0, 25.0));
+    bench.key(Key::Tab);
+    assert!(!bench.view.focused_rects().is_empty(), "Tab reaches it");
+}
+
+#[test]
+fn a_paragraph_cut_into_rows_is_copied_whole() {
+    let words = fill(20_000, |i| format!("w{i} "));
+    let mut bench = Bench::new(MarkupKind::Markdown, words.trim_end(), 900.0, 5000.0);
+    for _ in 0..8 {
+        bench.frame(Vec::new());
+    }
+    let from = at_text(&bench, "w0 ", false);
+    let last = bench
+        .last
+        .texts
+        .iter()
+        .max_by(|a, b| a.rect.bottom().total_cmp(&b.rect.bottom()))
+        .unwrap()
+        .rect
+        .right_bottom();
+    bench.drag(from, last + egui::vec2(10.0, 10.0));
+    assert_eq!(bench.copy().as_deref(), Some(words.trim_end()));
+}
+
+// ── The file view: toggle, labels, unsaved edits and mode reset ─────────────
+
+struct Pane {
+    harness: PaneHarness,
+    root: PathBuf,
+    _temp: tempfile::TempDir,
+}
+
+fn pane(files: &[(&str, &[u8])]) -> Pane {
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(temp.path(), "work", files);
+    let harness = PaneHarness::new(&root, 1280.0, 800.0);
+    Pane {
+        harness,
+        root,
+        _temp: temp,
+    }
+}
+
+fn header_label(pane: &mut Pane) -> String {
+    pane.harness.settle();
+    let output = pane.harness.render();
+    let text = file_view_harness::output_text(&output);
+    for label in ["EDITOR", "PREVIEW", "DIFF"] {
+        if text.lines().any(|line| line == label) {
+            return label.to_owned();
+        }
+    }
+    panic!("no header label in {text:?}")
+}
+
+fn settle_rendered(pane: &mut Pane) {
+    pane.harness.pump_until(|harness| {
+        harness.pane.rendered_view().is_some_and(|view| {
+            view.document()
+                .is_some_and(|d| d.is_current(view.current_key()))
+        })
+    });
+    pane.harness.settle();
+}
+
+fn painted_text(pane: &mut Pane) -> String {
+    let output = pane.harness.render();
+    file_view_harness::output_text(&output)
+}
+
+#[test]
+fn markdown_opens_rendered_with_a_toggle_and_the_source_edits_follow() {
+    let mut pane = pane(&[("notes.md", b"# Notes\n\nSome text.\n")]);
+    pane.harness.open(&pane.root.join("notes.md"));
+    settle_rendered(&mut pane);
+    assert_eq!(pane.harness.pane.doc_mode(), Some(DocMode::Rendered));
+    assert_eq!(header_label(&mut pane), "PREVIEW");
+    let text = painted_text(&mut pane);
+    assert!(
+        text.contains("Rendered") && text.contains("Source"),
+        "{text}"
+    );
+    assert!(text.contains("Notes"));
+
+    // Switch to Source, add a heading without saving, and switch back.
+    pane.harness.pane.set_doc_mode(DocMode::Source);
+    pane.harness.settle();
+    assert_eq!(header_label(&mut pane), "EDITOR");
+    pane.harness.focus_editor();
+    pane.harness.type_text("## Added heading\n");
+    pane.harness.settle();
+    assert!(pane.harness.pane.has_unsaved_edits());
+    assert!(
+        painted_text(&mut pane).contains("Save"),
+        "Save is available in Source"
+    );
+    pane.harness.pane.set_doc_mode(DocMode::Rendered);
+    settle_rendered(&mut pane);
+    assert_eq!(header_label(&mut pane), "PREVIEW", "Rendered is a preview");
+    let rendered = painted_text(&mut pane);
+    assert!(rendered.contains("Added heading"), "{rendered}");
+    assert!(rendered.contains("Save"), "Save is available in Rendered");
+    assert!(pane.harness.pane.has_unsaved_edits());
+    assert_eq!(
+        fs::read_to_string(pane.root.join("notes.md")).unwrap(),
+        "# Notes\n\nSome text.\n",
+        "the file is unchanged until saved"
+    );
+    // Cmd/Ctrl+S saves from the rendered mode too.
+    pane.harness.pane.focus_preview();
+    pane.harness.settle();
+    pane.harness.save_shortcut();
+    pane.harness.wait_saved();
+    assert!(fs::read_to_string(pane.root.join("notes.md"))
+        .unwrap()
+        .contains("Added heading"));
+    assert!(!pane.harness.pane.has_unsaved_edits());
+}
+
+#[test]
+fn unsaved_markdown_edits_are_protected_while_rendered() {
+    let mut pane = pane(&[("a.md", b"# A\n"), ("b.md", b"# B\n")]);
+    pane.harness.open(&pane.root.join("a.md"));
+    settle_rendered(&mut pane);
+    pane.harness.pane.set_doc_mode(DocMode::Source);
+    pane.harness.settle();
+    pane.harness.focus_editor();
+    pane.harness.type_text("more ");
+    pane.harness.settle();
+    pane.harness.pane.set_doc_mode(DocMode::Rendered);
+    settle_rendered(&mut pane);
+    // Closing the file view asks first.
+    pane.harness.click_action(PreviewAction::Close);
+    pane.harness.settle();
+    assert!(pane.harness.pane.prompt_view().is_some(), "close asks");
+    pane.harness
+        .pane
+        .answer_prompt(made_app::unsaved::Choice::Cancel);
+    pane.harness.settle();
+    assert!(pane.harness.pane.prompt_view().is_none());
+    // Selecting another file asks first.
+    pane.harness.pane.open_preview(pane.root.join("b.md"));
+    pane.harness.settle();
+    assert!(pane.harness.pane.prompt_view().is_some(), "select asks");
+    assert!(
+        pane.harness.pane.has_unsaved_edits(),
+        "nothing was discarded"
+    );
+}
+
+#[test]
+fn the_mode_resets_to_rendered_for_each_opened_file() {
+    let mut pane = pane(&[("a.md", b"# A\n"), ("b.md", b"# B\n")]);
+    pane.harness.open(&pane.root.join("a.md"));
+    pane.harness.pane.set_doc_mode(DocMode::Source);
+    pane.harness.settle();
+    assert_eq!(pane.harness.pane.doc_mode(), Some(DocMode::Source));
+    pane.harness.open(&pane.root.join("b.md"));
+    assert_eq!(pane.harness.pane.doc_mode(), Some(DocMode::Rendered));
+}
+
+#[test]
+fn a_conflicted_markdown_file_opens_in_source_and_can_switch_to_rendered() {
+    let mut pane = pane(&[(
+        "README.md",
+        b"<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\n",
+    )]);
+    pane.harness
+        .pane
+        .open_conflicted_preview(pane.root.join("README.md"));
+    pane.harness.pump_until(|harness| {
+        harness.pane.preview_document().is_some() && !harness.pane.preview_loading()
+    });
+    pane.harness.settle();
+    assert_eq!(pane.harness.pane.doc_mode(), Some(DocMode::Source));
+    assert_eq!(header_label(&mut pane), "EDITOR");
+    assert!(painted_text(&mut pane).contains("<<<<<<< HEAD"));
+    pane.harness.pane.set_doc_mode(DocMode::Rendered);
+    settle_rendered(&mut pane);
+    assert_eq!(header_label(&mut pane), "PREVIEW");
+}
+
+#[test]
+fn only_markdown_and_html_files_get_the_rendered_toggle() {
+    let mut pane = pane(&[
+        ("code.rs", b"fn main() {}\n"),
+        ("page.html", b"<h1>Title</h1>\n"),
+    ]);
+    pane.harness.open(&pane.root.join("code.rs"));
+    assert_eq!(pane.harness.pane.doc_mode(), None);
+    assert_eq!(header_label(&mut pane), "EDITOR");
+    pane.harness.open(&pane.root.join("page.html"));
+    settle_rendered(&mut pane);
+    assert_eq!(pane.harness.pane.doc_mode(), Some(DocMode::Rendered));
+    assert!(painted_text(&mut pane).contains("Title"));
+    assert_eq!(header_label(&mut pane), "PREVIEW");
+    // Source shows the HTML text.
+    pane.harness.pane.set_doc_mode(DocMode::Source);
+    pane.harness.settle();
+    assert!(painted_text(&mut pane).contains("<h1>"));
+}
+
+#[test]
+fn oversized_and_binary_markdown_keep_their_safe_states() {
+    let big = vec![b'a'; 3 * 1024 * 1024];
+    let mut pane = pane(&[("big.md", &big), ("bin.md", &[0, 159, 146, 150, 0, 1])]);
+    pane.harness.open(&pane.root.join("big.md"));
+    pane.harness.settle();
+    assert_eq!(
+        pane.harness.pane.doc_mode(),
+        None,
+        "no toggle for a message"
+    );
+    assert_eq!(header_label(&mut pane), "PREVIEW");
+    pane.harness.open(&pane.root.join("bin.md"));
+    pane.harness.settle();
+    assert_eq!(pane.harness.pane.doc_mode(), None);
+}
+
+#[test]
+fn relative_links_open_files_and_reveal_folders_under_the_root_guard() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(
+        temp.path(),
+        "work",
+        &[
+            (
+                "docs/guide.md",
+                b"[up](../README.md) [api](api.md#errors) [images](images/) [out](../../outside.md) [gone](missing.md)\n",
+            ),
+            ("README.md", b"# Readme\n"),
+            ("docs/api.md", b"# API\n\n## Errors\n\ntext\n"),
+            ("docs/images/pic.txt", b"x"),
+        ],
+    );
+    let before = snapshot(&root);
+    let mut harness = PaneHarness::new(&root, 1280.0, 800.0);
+    harness.open(&root.join("docs/guide.md"));
+    harness.pump_until(|harness| {
+        harness
+            .pane
+            .rendered_view()
+            .is_some_and(|view| !view.hits().is_empty())
+    });
+    let rect = |harness: &PaneHarness, raw: &str| {
+        harness
+            .pane
+            .rendered_view()
+            .unwrap()
+            .hits()
+            .iter()
+            .find(|hit| &*hit.raw == raw)
+            .unwrap_or_else(|| panic!("link {raw}"))
+            .rect
+    };
+    let click = |harness: &mut PaneHarness, raw: &str| {
+        let at = rect(harness, raw).center();
+        harness.frame(vec![egui::Event::PointerMoved(at)]);
+        harness.frame(vec![pointer_button(at, true)]);
+        harness.frame(vec![pointer_button(at, false)]);
+        harness.pump_until(|harness| !harness.pane.link_pending());
+        harness.settle();
+    };
+    // Outside the root, missing: a notice and nothing opens.
+    click(&mut harness, "../../outside.md");
+    assert_eq!(
+        harness
+            .pane
+            .preview_path()
+            .and_then(|p| p.file_name())
+            .unwrap(),
+        "guide.md"
+    );
+    assert!(
+        harness.pane.take_link_notice().is_some(),
+        "outside the root"
+    );
+    click(&mut harness, "missing.md");
+    assert!(harness.pane.take_link_notice().is_some(), "missing");
+    // A folder is selected and revealed, not opened.
+    click(&mut harness, "images/");
+    assert_eq!(
+        harness.pane.selected_path().unwrap(),
+        root.join("docs/images")
+    );
+    assert_eq!(
+        harness
+            .pane
+            .preview_path()
+            .and_then(|p| p.file_name())
+            .unwrap(),
+        "guide.md"
+    );
+    // A file opens in the file view.
+    click(&mut harness, "../README.md");
+    harness.pump_until(|harness| {
+        harness
+            .pane
+            .preview_path()
+            .and_then(|p| p.file_name())
+            .is_some_and(|name| name == "README.md")
+    });
+    assert!(harness.pane.take_link_notice().is_none());
+    assert_eq!(
+        snapshot(&root),
+        before,
+        "reading and following links writes nothing"
+    );
+}
+
+#[test]
+fn a_relative_link_from_a_document_with_unsaved_edits_asks_first() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(
+        temp.path(),
+        "work",
+        &[("a.md", b"[b](b.md)\n"), ("b.md", b"# B\n")],
+    );
+    let mut harness = PaneHarness::new(&root, 1280.0, 800.0);
+    harness.open(&root.join("a.md"));
+    harness.pane.set_doc_mode(DocMode::Source);
+    harness.settle();
+    harness.focus_editor();
+    harness.type_text("edit ");
+    harness.settle();
+    harness.pane.set_doc_mode(DocMode::Rendered);
+    harness.pump_until(|harness| {
+        harness
+            .pane
+            .rendered_view()
+            .is_some_and(|view| view.hits().iter().any(|hit| &*hit.raw == "b.md"))
+    });
+    let at = harness
+        .pane
+        .rendered_view()
+        .unwrap()
+        .hits()
+        .iter()
+        .find(|hit| &*hit.raw == "b.md")
+        .unwrap()
+        .rect
+        .center();
+    harness.frame(vec![egui::Event::PointerMoved(at)]);
+    harness.frame(vec![pointer_button(at, true)]);
+    harness.frame(vec![pointer_button(at, false)]);
+    harness.pump_until(|harness| !harness.pane.link_pending());
+    harness.settle();
+    assert!(
+        harness.pane.prompt_view().is_some(),
+        "Save, Don't Save, Cancel"
+    );
+    harness
+        .pane
+        .answer_prompt(made_app::unsaved::Choice::Cancel);
+    harness.settle();
+    assert!(harness.pane.has_unsaved_edits(), "Cancel keeps the edits");
+    assert_eq!(
+        harness
+            .pane
+            .preview_path()
+            .and_then(|p| p.file_name())
+            .unwrap(),
+        "a.md"
+    );
+}
+
+#[test]
+fn web_links_reach_the_pane_only_as_a_pending_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(
+        temp.path(),
+        "work",
+        &[("a.md", b"[docs](https://example.com/docs)\n")],
+    );
+    let mut harness = PaneHarness::new(&root, 1280.0, 800.0);
+    harness.open(&root.join("a.md"));
+    harness.pump_until(|harness| {
+        harness
+            .pane
+            .rendered_view()
+            .is_some_and(|view| !view.hits().is_empty())
+    });
+    let at = harness.pane.rendered_view().unwrap().hits()[0]
+        .rect
+        .center();
+    harness.frame(vec![egui::Event::PointerMoved(at)]);
+    harness.frame(vec![pointer_button(at, true)]);
+    harness.frame(vec![pointer_button(at, false)]);
+    assert_eq!(
+        harness.pane.take_web_link_request().as_deref(),
+        Some("https://example.com/docs")
+    );
+    assert_eq!(harness.pane.take_web_link_request(), None);
+}
+
+#[test]
+fn escape_in_the_rendered_view_moves_focus_to_the_file_view_card() {
+    let mut pane = pane(&[("a.md", b"# Title\n\n[x](https://example.com/)\n")]);
+    pane.harness.open(&pane.root.join("a.md"));
+    settle_rendered(&mut pane);
+    let view_id = pane.harness.pane.rendered_view().unwrap().focus_id();
+    pane.harness
+        .ctx
+        .memory_mut(|memory| memory.request_focus(view_id));
+    pane.harness.settle();
+    assert!(pane.harness.ctx.memory(|memory| memory.has_focus(view_id)));
+    pane.harness.key(Key::Escape, Modifiers::NONE);
+    pane.harness.settle();
+    let card = pane.harness.pane.preview_focus_id();
+    assert!(pane.harness.ctx.memory(|memory| memory.has_focus(card)));
+    assert_eq!(pane.harness.closes, 0, "the view stays open");
+}
+
+#[test]
+fn the_unused_preview_kind_import_documents_text_only_rendering() {
+    // Rendering applies to text previews only; the other kinds are messages.
+    assert!(PreviewKind::Text.is_text());
+    assert!(!PreviewKind::Binary.is_text());
+}
+
+// ── The document-origin link card, in the whole app ─────────────────────────
+
+fn copied(output: &egui::FullOutput) -> Option<String> {
+    output
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+}
+
+#[test]
+fn a_document_link_card_is_centered_over_the_file_view_and_keyboard_operable() {
+    if isolated("a_document_link_card_is_centered_over_the_file_view_and_keyboard_operable") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(
+        temp.path(),
+        "ws",
+        &[(
+            "README.md",
+            b"# Docs\n\nSee [the docs](https://example.com/docs).\n",
+        )],
+    );
+    let mut app = AppHarness::empty(1280.0, 800.0);
+    let id = app.open_workspace(&root);
+    app.wait_ready(id);
+    app.open_row(id, 0);
+    app.pump_until(|app| {
+        app.explorer(id)
+            .rendered_view()
+            .is_some_and(|view| !view.hits().is_empty())
+    });
+    // The rendered view is not an editor: typing into it changes nothing, and
+    // the terminal behind the file view keeps running.
+    let view = app.explorer(id).rendered_view().unwrap().focus_id();
+    app.focus(view);
+    app.type_text("zzz");
+    assert_eq!(
+        app.explorer(id).editor_text(),
+        Some("# Docs\n\nSee [the docs](https://example.com/docs).\n")
+    );
+    let output_before = app.workbench(id).terminal().unwrap().output_bytes();
+    app.shell(id, "echo behind-the-rendered-view");
+    app.pump_until(|app| app.workbench(id).terminal().unwrap().output_bytes() > output_before);
+    let activate = |app: &mut AppHarness| {
+        let at = app.explorer(id).rendered_view().unwrap().hits()[0]
+            .rect
+            .center();
+        app.render_events(vec![egui::Event::PointerMoved(at)]);
+        app.render_events(vec![pointer_button(at, true)]);
+        app.render_events(vec![pointer_button(at, false)]);
+        app.settle()
+    };
+    assert!(app.workbench(id).document_url_card().is_none());
+    let shown = activate(&mut app);
+    // No browser opened: the card waits, centered over the file view.
+    let card = app
+        .workbench(id)
+        .document_url_card()
+        .expect("a card")
+        .clone();
+    assert_eq!(card.url.host(), "example.com");
+    assert!(card.origin == made_app::url_open::UrlOrigin::Local);
+    let text = file_view_harness::output_text(&shown);
+    assert!(text.contains("Open link in browser?") && text.contains("example.com"));
+    let title = Painted::of(&shown)
+        .texts
+        .iter()
+        .find(|item| item.text.contains("Open link in browser?"))
+        .expect("title")
+        .rect;
+    // The dialog, the smallest bordered box around its title, is centered on
+    // the file view card, which is not centered in the window.
+    let dialog = Painted::of(&shown)
+        .rects
+        .iter()
+        .filter(|item| item.stroked && item.fill == theme::BG_CARD)
+        .map(|item| item.rect)
+        .filter(|rect| rect.contains_rect(title))
+        .min_by(|a, b| a.area().total_cmp(&b.area()))
+        .expect("the dialog");
+    let file_view = app.response(app.explorer(id).preview_focus_id()).rect;
+    assert!(
+        dialog.center().distance(file_view.center()) <= 1.5,
+        "{dialog:?} is centered over {file_view:?}"
+    );
+    assert!((file_view.center().x - 640.0).abs() > 20.0, "{file_view:?}");
+    assert!(dialog.width() < file_view.width());
+    assert_eq!(
+        app.workbench(id).document_card_focus(),
+        Some(UrlCardAction::Dismiss),
+        "Dismiss is focused first"
+    );
+    // Tab and Shift+Tab move between the actions.
+    app.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(
+        app.workbench(id).document_card_focus(),
+        Some(UrlCardAction::Copy)
+    );
+    app.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(
+        app.workbench(id).document_card_focus(),
+        Some(UrlCardAction::Open)
+    );
+    // Enter on Open does nothing before the card is armed.
+    app.key(Key::Enter, Modifiers::NONE);
+    assert!(app.workbench(id).document_url_card().is_some());
+    app.key(Key::Tab, Modifiers::SHIFT);
+    assert_eq!(
+        app.workbench(id).document_card_focus(),
+        Some(UrlCardAction::Copy)
+    );
+    // Copy waits for the same delay, then Enter copies and removes the card.
+    std::thread::sleep(Duration::from_millis(500));
+    app.settle();
+    let mut copied_text = None;
+    for pressed in [true, false] {
+        let output = app.render_events(vec![egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        copied_text = copied_text.or(copied(&output));
+    }
+    assert_eq!(copied_text.as_deref(), Some("https://example.com/docs"));
+    assert!(app.workbench(id).document_url_card().is_none());
+    // Escape dismisses a second request and nothing is opened; the file view
+    // card gets the keyboard back.
+    activate(&mut app);
+    assert!(app.workbench(id).document_url_card().is_some());
+    app.key(Key::Escape, Modifiers::NONE);
+    app.settle();
+    assert!(app.workbench(id).document_url_card().is_none());
+    let card_focus = app.explorer(id).preview_focus_id();
+    assert!(app.ctx.memory(|memory| memory.has_focus(card_focus)));
+    // Closing the file view removes a pending card without acting on it.
+    activate(&mut app);
+    assert!(app.workbench(id).document_url_card().is_some());
+    app.workbench_mut(id).close_preview();
+    assert!(app.workbench(id).document_url_card().is_none());
+}
+
+/// An app whose file view shows `source`, rendered, as `README.md`, beside an
+/// `other.txt`.
+fn app_with_readme(temp: &Path, source: &str) -> (AppHarness, made_app::app::WorkspaceId) {
+    let root = workspace(
+        temp,
+        "ws",
+        &[
+            ("README.md", source.as_bytes()),
+            ("folder/inside.txt", b"x\n"),
+            ("other.txt", b"other\n"),
+        ],
+    );
+    let mut app = AppHarness::empty(1280.0, 800.0);
+    let id = app.open_workspace(&root);
+    app.wait_ready(id);
+    app.pump_until(|app| {
+        app.ctx
+            .read_response(app.explorer(id).row_widget_id(2))
+            .is_some()
+    });
+    app.open_row(id, 2);
+    app.pump_until(|app| {
+        app.explorer(id)
+            .rendered_view()
+            .is_some_and(|view| !view.hits().is_empty())
+    });
+    (app, id)
+}
+
+fn click_link(app: &mut AppHarness, id: made_app::app::WorkspaceId, raw: &str) {
+    let at = app
+        .explorer(id)
+        .rendered_view()
+        .unwrap()
+        .hits()
+        .iter()
+        .find(|hit| &*hit.raw == raw)
+        .unwrap_or_else(|| panic!("link {raw}"))
+        .rect
+        .center();
+    app.render_events(vec![egui::Event::PointerMoved(at)]);
+    app.render_events(vec![pointer_button(at, true)]);
+    app.render_events(vec![pointer_button(at, false)]);
+    app.settle();
+}
+
+fn card_keys(app: &AppHarness, id: made_app::app::WorkspaceId) -> egui::Id {
+    let pane = format!("{}#document", app.workbench(id).pane_id());
+    made_app::ui::url_card_action_id(&pane, "keys")
+}
+
+const WEB_README: &str = "# Docs\n\nSee [the docs](https://example.com/docs).\n";
+
+#[test]
+fn a_document_link_card_takes_focus_once_and_yields_to_whatever_takes_it() {
+    if isolated("a_document_link_card_takes_focus_once_and_yields_to_whatever_takes_it") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (mut app, id) = app_with_readme(temp.path(), WEB_README);
+    click_link(&mut app, id, "https://example.com/docs");
+    let keys = card_keys(&app, id);
+    assert!(
+        app.ctx.memory(|memory| memory.has_focus(keys)),
+        "it appears"
+    );
+    // Something else takes focus: the card neither takes it back nor acts.
+    let tree = app.explorer(id).tree_focus_id();
+    app.focus(tree);
+    assert!(app.ctx.memory(|memory| memory.has_focus(tree)), "kept");
+    app.key(Key::Escape, Modifiers::NONE);
+    assert!(
+        app.workbench(id).document_url_card().is_some(),
+        "Escape in the tree is not for the card"
+    );
+    // A press on it gives it the keyboard again.
+    let at = app
+        .response(app.explorer(id).preview_focus_id())
+        .rect
+        .left_bottom()
+        + egui::vec2(30.0, -30.0);
+    app.render_events(vec![egui::Event::PointerMoved(at)]);
+    app.render_events(vec![pointer_button(at, true)]);
+    app.render_events(vec![pointer_button(at, false)]);
+    app.settle();
+    assert!(app.ctx.memory(|memory| memory.has_focus(keys)));
+    app.key(Key::Escape, Modifiers::NONE);
+    assert!(app.workbench(id).document_url_card().is_none());
+}
+
+#[test]
+fn tab_from_anywhere_in_the_pane_reaches_the_link_card_and_escape_leaves_it() {
+    if isolated("tab_from_anywhere_in_the_pane_reaches_the_link_card_and_escape_leaves_it") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (mut app, id) = app_with_readme(temp.path(), WEB_README);
+    let keys = card_keys(&app, id);
+    let view = app.explorer(id).rendered_view().unwrap().focus_id();
+    let tree = app.explorer(id).tree_focus_id();
+    let card = app.explorer(id).preview_focus_id();
+    for from in [view, tree, card] {
+        for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+            click_link(&mut app, id, "https://example.com/docs");
+            app.focus(from);
+            assert!(!app.ctx.memory(|memory| memory.has_focus(keys)), "left");
+            app.key(Key::Tab, modifiers);
+            app.settle();
+            assert!(
+                app.ctx.memory(|memory| memory.has_focus(keys)),
+                "one Tab reaches the card"
+            );
+            assert_eq!(
+                app.workbench(id).document_card_focus(),
+                Some(UrlCardAction::Dismiss)
+            );
+            app.key(Key::Escape, Modifiers::NONE);
+            app.settle();
+            assert!(app.workbench(id).document_url_card().is_none());
+        }
+    }
+    // Focus on what the card covers is no trap: Escape dismisses the card.
+    for from in [view, card] {
+        click_link(&mut app, id, "https://example.com/docs");
+        app.focus(from);
+        app.key(Key::Escape, Modifiers::NONE);
+        app.settle();
+        assert!(app.workbench(id).document_url_card().is_none());
+        assert!(app.ctx.memory(|memory| memory.has_focus(card)));
+    }
+    assert_eq!(
+        app.workbench(id).left_surface(),
+        made_app::LeftSurface::Preview,
+        "the file view stays"
+    );
+}
+
+/// Opens the source of the README, edits it and goes back to its rendering.
+fn edit_readme(app: &mut AppHarness, id: made_app::app::WorkspaceId) {
+    let explorer = |app: &mut AppHarness, mode| {
+        app.workbench_mut(id)
+            .explorer_mut()
+            .expect("explorer")
+            .set_doc_mode(mode);
+        app.settle();
+    };
+    explorer(app, DocMode::Source);
+    let editor = app.explorer(id).editor_id();
+    app.focus(editor);
+    app.type_text("x");
+    app.settle();
+    explorer(app, DocMode::Rendered);
+    app.pump_until(|app| {
+        app.explorer(id).rendered_view().is_some_and(|view| {
+            !view.hits().is_empty()
+                && view
+                    .document()
+                    .is_some_and(|d| d.is_current(view.current_key()))
+        })
+    });
+    assert!(app.explorer(id).has_unsaved_edits());
+}
+
+#[test]
+fn a_document_link_card_yields_to_the_unsaved_prompt_and_the_quit_prompt() {
+    if isolated("a_document_link_card_yields_to_the_unsaved_prompt_and_the_quit_prompt") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (mut app, id) = app_with_readme(temp.path(), WEB_README);
+    edit_readme(&mut app, id);
+    click_link(&mut app, id, "https://example.com/docs");
+    assert!(app.workbench(id).document_url_card().is_some());
+    // The unsaved prompt, asked by opening another file from the tree.
+    let row = app.explorer(id).row_widget_id(1);
+    app.click(row);
+    let shown = file_view_harness::output_text(&app.settle());
+    assert!(shown.contains("Save changes to README.md?"), "{shown}");
+    assert!(
+        !shown.contains("Open link in browser?"),
+        "one dialog: {shown}"
+    );
+    let pane = app.workbench(id).pane_id().to_owned();
+    let save = made_app::ui::file_prompt_action_id(&pane, "save");
+    assert!(
+        app.ctx.memory(|memory| memory.has_focus(save)),
+        "it has focus"
+    );
+    app.key(Key::Escape, Modifiers::NONE);
+    app.settle();
+    assert!(
+        app.explorer(id).prompt_view().is_none(),
+        "Escape cancels it"
+    );
+    // The card is back, focused, and armed anew.
+    let keys = card_keys(&app, id);
+    assert!(app.workbench(id).document_url_card().is_some());
+    assert!(app.ctx.memory(|memory| memory.has_focus(keys)));
+    // The quit prompt is over everything and keeps its focus and keys.
+    app.time += 1.0 / 60.0;
+    let mut raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+        time: Some(app.time),
+        ..Default::default()
+    };
+    raw.viewports.insert(
+        egui::ViewportId::ROOT,
+        egui::ViewportInfo {
+            events: vec![egui::ViewportEvent::Close],
+            ..Default::default()
+        },
+    );
+    let mut output = app.ctx.run_ui(raw, |ui| {
+        app.model.logic(ui.ctx());
+        app.model.ui(ui);
+    });
+    output.textures_delta.clear();
+    app.settle();
+    assert!(app.model.quit_prompt_open());
+    let save_all = made_app::ui::quit_prompt_action_id("save-all");
+    assert!(app.ctx.memory(|memory| memory.has_focus(save_all)));
+    app.key(Key::Tab, Modifiers::NONE);
+    app.settle();
+    assert!(!app.ctx.memory(|memory| memory.has_focus(keys)));
+    assert_eq!(
+        app.workbench(id).document_card_focus(),
+        Some(UrlCardAction::Dismiss),
+        "Tab moves in the prompt, not in the card"
+    );
+    app.key(Key::Escape, Modifiers::NONE);
+    app.settle();
+    assert!(!app.model.quit_prompt_open(), "Escape cancels the prompt");
+    assert!(app.workbench(id).document_url_card().is_some());
+    assert!(
+        app.ctx.memory(|memory| memory.has_focus(keys)),
+        "the card has the keyboard again"
+    );
+}
+
+#[test]
+fn a_document_link_card_goes_with_its_document() {
+    if isolated("a_document_link_card_goes_with_its_document") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (mut app, id) = app_with_readme(temp.path(), WEB_README);
+    click_link(&mut app, id, "https://example.com/docs");
+    assert!(app.workbench(id).document_url_card().is_some());
+    let row = app.explorer(id).row_widget_id(1);
+    app.click(row);
+    app.pump_until(|app| {
+        app.explorer(id)
+            .preview_path()
+            .is_some_and(|path| path.ends_with("other.txt"))
+    });
+    app.settle();
+    assert!(app.workbench(id).document_url_card().is_none());
+    // A reload of the same document keeps it.
+    app.open_row(id, 2);
+    app.pump_until(|app| {
+        app.explorer(id)
+            .rendered_view()
+            .is_some_and(|view| !view.hits().is_empty())
+    });
+    click_link(&mut app, id, "https://example.com/docs");
+    let path = app.explorer(id).preview_path().unwrap().to_path_buf();
+    app.workbench_mut(id)
+        .explorer_mut()
+        .unwrap()
+        .open_preview(path);
+    app.settle();
+    assert!(app.workbench(id).document_url_card().is_some());
+}
+
+#[test]
+fn a_held_enter_does_not_reach_the_document_link_card() {
+    if isolated("a_held_enter_does_not_reach_the_document_link_card") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (mut app, id) = app_with_readme(temp.path(), WEB_README);
+    let view = app.explorer(id).rendered_view().unwrap().focus_id();
+    app.focus(view);
+    app.key(Key::Tab, Modifiers::NONE);
+    let enter = |repeat: bool| egui::Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers: Modifiers::NONE,
+    };
+    app.render_events(vec![enter(false)]);
+    for _ in 0..8 {
+        app.render_events(vec![enter(true)]);
+    }
+    assert!(
+        app.workbench(id).document_url_card().is_some(),
+        "the key that opened it does not dismiss it"
+    );
+    app.render_events(vec![egui::Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    app.render_events(vec![enter(false)]);
+    assert!(
+        app.workbench(id).document_url_card().is_none(),
+        "pressed anew, it is Dismiss"
+    );
+}
+
+#[test]
+fn a_refused_web_link_says_why() {
+    if isolated("a_refused_web_link_says_why") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (mut app, id) = app_with_readme(
+        temp.path(),
+        "[a](https://example.com/\u{fc}ber) [b](https://u:p@example.com/) [c](https://ex\u{e4}mple.com/)\n",
+    );
+    for (raw, needle) in [
+        ("https://example.com/\u{fc}ber", "ASCII"),
+        ("https://ex\u{e4}mple.com/", "ASCII"),
+        ("https://u:p@example.com/", "user name"),
+    ] {
+        click_link(&mut app, id, raw);
+        assert!(app.workbench(id).document_url_card().is_none());
+        let notice = app.workbench(id).notice().expect("a notice").to_owned();
+        assert!(notice.contains(needle), "{raw}: {notice}");
+        assert!(!notice.contains("example.com"), "no URL in it: {notice}");
+    }
+}
+
+#[test]
+fn a_folder_link_shows_a_hidden_explorer() {
+    if isolated("a_folder_link_shows_a_hidden_explorer") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (mut app, id) = app_with_readme(temp.path(), "[folder](folder/)\n");
+    app.workbench_mut(id).set_explorer_visible(false);
+    app.settle();
+    app.settle();
+    click_link(&mut app, id, "folder/");
+    app.pump_until(|app| !app.explorer(id).link_pending());
+    app.settle();
+    assert!(app.workbench(id).explorer_visible(), "the explorer shows");
+    assert!(app
+        .explorer(id)
+        .selected_path()
+        .is_some_and(|path| path.ends_with("folder")));
+    // Nothing of it reached the terminal, and the file view stays.
+    assert_eq!(
+        app.workbench(id).left_surface(),
+        made_app::LeftSurface::Preview
+    );
+}
+
+#[test]
+fn a_cancelled_open_leaves_nothing_behind() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut filler = String::from("# Top\n\n");
+    for index in 0..80 {
+        filler.push_str(&format!("Line {index}.\n\n"));
+    }
+    filler.push_str("## Deep\n\nend\n\n");
+    for index in 0..80 {
+        filler.push_str(&format!("After {index}.\n\n"));
+    }
+    let root = workspace(
+        temp.path(),
+        "work",
+        &[("a.md", b"[b](b.md#deep)\n"), ("b.md", filler.as_bytes())],
+    );
+    let mut harness = PaneHarness::new(&root, 1280.0, 800.0);
+    let dirty = |harness: &mut PaneHarness| {
+        harness.open(&root.join("a.md"));
+        harness.pane.set_doc_mode(DocMode::Source);
+        harness.settle();
+        harness.focus_editor();
+        harness.type_text("edit ");
+        harness.settle();
+        harness.pane.set_doc_mode(DocMode::Rendered);
+        harness.pump_until(|harness| {
+            harness
+                .pane
+                .rendered_view()
+                .is_some_and(|view| view.hits().iter().any(|hit| &*hit.raw == "b.md#deep"))
+        });
+    };
+    dirty(&mut harness);
+    // Cancelled: the conflicted open, then the link with a fragment.
+    harness.pane.open_conflicted_preview(root.join("b.md"));
+    harness.settle();
+    harness
+        .pane
+        .answer_prompt(made_app::unsaved::Choice::Cancel);
+    let at = harness
+        .pane
+        .rendered_view()
+        .unwrap()
+        .hits()
+        .iter()
+        .find(|hit| &*hit.raw == "b.md#deep")
+        .unwrap()
+        .rect
+        .center();
+    harness.frame(vec![egui::Event::PointerMoved(at)]);
+    harness.frame(vec![pointer_button(at, true)]);
+    harness.frame(vec![pointer_button(at, false)]);
+    harness.pump_until(|harness| harness.pane.prompt_view().is_some());
+    harness
+        .pane
+        .answer_prompt(made_app::unsaved::Choice::Cancel);
+    harness.settle();
+    // The file opened later shows rendered, from its top.
+    harness.pane.open_preview(root.join("b.md"));
+    harness.settle();
+    harness
+        .pane
+        .answer_prompt(made_app::unsaved::Choice::DontSave);
+    harness.pump_until(|harness| {
+        harness
+            .pane
+            .preview_path()
+            .is_some_and(|path| path.ends_with("b.md"))
+            && harness.pane.rendered_view().is_some_and(|view| {
+                view.document()
+                    .is_some_and(|d| d.is_current(view.current_key()))
+            })
+    });
+    for _ in 0..4 {
+        harness.render();
+    }
+    assert_eq!(harness.pane.doc_mode(), Some(DocMode::Rendered));
+    assert_eq!(harness.pane.rendered_view().unwrap().scroll_offset(), 0.0);
+    // Not cancelled, the fragment is followed.
+    harness.open(&root.join("a.md"));
+    harness.pump_until(|harness| {
+        harness
+            .pane
+            .rendered_view()
+            .is_some_and(|view| !view.hits().is_empty())
+    });
+    let at = harness.pane.rendered_view().unwrap().hits()[0]
+        .rect
+        .center();
+    harness.frame(vec![egui::Event::PointerMoved(at)]);
+    harness.frame(vec![pointer_button(at, true)]);
+    harness.frame(vec![pointer_button(at, false)]);
+    harness.pump_until(|harness| {
+        harness
+            .pane
+            .rendered_view()
+            .is_some_and(|view| view.scroll_offset() > 100.0)
+    });
+}
+
+#[test]
+fn a_relative_link_is_looked_up_away_from_the_frame() {
+    let mut pane = pane(&[("a.md", b"[gone](missing.md)\n")]);
+    pane.harness.open(&pane.root.join("a.md"));
+    settle_rendered(&mut pane);
+    let at = pane.harness.pane.rendered_view().unwrap().hits()[0]
+        .rect
+        .center();
+    let frame = |pane: &mut Pane, events| pane.harness.frame(events);
+    frame(&mut pane, vec![egui::Event::PointerMoved(at)]);
+    frame(&mut pane, vec![pointer_button(at, true)]);
+    frame(&mut pane, vec![pointer_button(at, false)]);
+    // The frame that activated it only asked.
+    assert!(pane.harness.pane.link_pending());
+    assert_eq!(pane.harness.pane.take_link_notice(), None);
+    pane.harness
+        .pump_until(|harness| !harness.pane.link_pending());
+    assert!(pane.harness.pane.take_link_notice().is_some());
+    // An answer for a document that is gone is dropped.
+    frame(&mut pane, vec![pointer_button(at, true)]);
+    frame(&mut pane, vec![pointer_button(at, false)]);
+    assert!(pane.harness.pane.link_pending());
+    pane.harness.pane.clear_preview();
+    pane.harness
+        .pump_until(|harness| !harness.pane.link_pending());
+    assert_eq!(pane.harness.pane.take_link_notice(), None);
+}
+
+#[test]
+fn the_header_actions_work_in_the_rendered_mode() {
+    let mut pane = pane(&[("notes.md", b"# Notes\n")]);
+    pane.harness.open(&pane.root.join("notes.md"));
+    settle_rendered(&mut pane);
+    pane.harness.advance(1.0);
+    pane.harness.click_action(PreviewAction::CopyPath);
+    pane.harness.settle();
+    let copied = pane.harness.copied_text().expect("the path is copied");
+    assert!(copied.ends_with("notes.md"), "{copied}");
+}
+
+/// A press that brings the keyboard back to the link card starts it over on
+/// Dismiss, so the Enter that follows opens nothing.
+#[test]
+fn a_press_that_brings_the_keyboard_back_to_the_link_card_starts_on_dismiss() {
+    if isolated("a_press_that_brings_the_keyboard_back_to_the_link_card_starts_on_dismiss") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (mut app, id) = app_with_readme(temp.path(), WEB_README);
+    click_link(&mut app, id, "https://example.com/docs");
+    let keys = card_keys(&app, id);
+    app.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(
+        app.workbench(id).document_card_focus(),
+        Some(UrlCardAction::Copy)
+    );
+    let tree = app.explorer(id).tree_focus_id();
+    app.focus(tree);
+    let at = app
+        .response(app.explorer(id).preview_focus_id())
+        .rect
+        .left_bottom()
+        + egui::vec2(30.0, -30.0);
+    app.render_events(vec![egui::Event::PointerMoved(at)]);
+    app.render_events(vec![pointer_button(at, true)]);
+    assert!(app.ctx.memory(|memory| memory.has_focus(keys)));
+    assert_eq!(
+        app.workbench(id).document_card_focus(),
+        Some(UrlCardAction::Dismiss)
+    );
+    app.render_events(vec![pointer_button(at, false)]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    app.settle();
+    app.key(Key::Enter, Modifiers::NONE);
+    assert!(app.workbench(id).document_url_card().is_none(), "dismissed");
+    // A press while it has the keyboard leaves the focused action alone.
+    click_link(&mut app, id, "https://example.com/docs");
+    app.key(Key::Tab, Modifiers::NONE);
+    app.render_events(vec![egui::Event::PointerMoved(at)]);
+    app.render_events(vec![pointer_button(at, true)]);
+    app.render_events(vec![pointer_button(at, false)]);
+    app.settle();
+    assert_eq!(
+        app.workbench(id).document_card_focus(),
+        Some(UrlCardAction::Copy)
+    );
+}
+
+/// The file view shows the images of a local document, and its Refresh tries
+/// the ones that failed again. A test never reaches the network: only the
+/// running app allows remote images.
+#[test]
+fn the_file_view_shows_local_images_and_refresh_tries_failed_ones_again() {
+    let icon =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app-icon/made-icon-512.png"))
+            .unwrap();
+    let source = b"<p align=\"center\"><img src=\"../icon.png\" width=\"128\" height=\"128\"></p>\n\n![late](late.png) ![outside](../../outside.png) ![web](https://example.com/a.png)\n";
+    let mut pane = pane(&[("docs/README.md", source), ("icon.png", &icon)]);
+    fs::write(pane.root.join("../outside.png"), &icon).unwrap();
+    pane.harness.open(&pane.root.join("docs/README.md"));
+    settle_rendered(&mut pane);
+    let counts = |harness: &PaneHarness| {
+        let view = harness.pane.rendered_view().expect("rendered");
+        let stats = view.images().expect("images").stats();
+        (stats.ready, stats.failed)
+    };
+    pane.harness.pump_until(|harness| counts(harness) == (1, 3));
+    let failures = |pane: &Pane| {
+        let view = pane.harness.pane.rendered_view().unwrap();
+        view.images().unwrap().failures()
+    };
+    assert_eq!(
+        failures(&pane),
+        [
+            ImageFailure::Missing,
+            ImageFailure::OutsideRoot,
+            ImageFailure::RemoteOff
+        ]
+    );
+    fs::write(pane.root.join("docs/late.png"), &icon).unwrap();
+    pane.harness.click_action(PreviewAction::Refresh);
+    pane.harness.pump_until(|harness| counts(harness) == (2, 2));
+}
+
+/// The link card waits again after a dialog covered it, as after it was hidden.
+#[test]
+fn a_document_link_card_that_a_dialog_covered_is_armed_anew() {
+    if isolated("a_document_link_card_that_a_dialog_covered_is_armed_anew") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (mut app, id) = app_with_readme(temp.path(), WEB_README);
+    edit_readme(&mut app, id);
+    click_link(&mut app, id, "https://example.com/docs");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    app.settle();
+    let armed = |app: &AppHarness| {
+        app.workbench(id)
+            .document_url_card()
+            .expect("the card")
+            .armed(std::time::Instant::now())
+    };
+    assert!(armed(&app), "seen for longer than the delay");
+    app.time += 1.0 / 60.0;
+    let mut raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+        time: Some(app.time),
+        ..Default::default()
+    };
+    raw.viewports.insert(
+        egui::ViewportId::ROOT,
+        egui::ViewportInfo {
+            events: vec![egui::ViewportEvent::Close],
+            ..Default::default()
+        },
+    );
+    let mut output = app.ctx.run_ui(raw, |ui| {
+        app.model.logic(ui.ctx());
+        app.model.ui(ui);
+    });
+    output.textures_delta.clear();
+    app.settle();
+    assert!(app.model.quit_prompt_open());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    app.key(Key::Escape, Modifiers::NONE);
+    app.render_events(Vec::new());
+    assert!(!app.model.quit_prompt_open());
+    assert!(!armed(&app), "it just came back");
+    // Copy, which waits like Open, does nothing yet.
+    app.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(
+        app.workbench(id).document_card_focus(),
+        Some(UrlCardAction::Copy)
+    );
+    app.key(Key::Enter, Modifiers::NONE);
+    assert!(app.workbench(id).document_url_card().is_some());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    app.settle();
+    assert!(armed(&app));
+}

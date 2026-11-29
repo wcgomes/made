@@ -5,15 +5,22 @@
 //! The Source mode of an SVG is the editor owned by the file view (Phase B2 and
 //! task A2.8); these tests cover the view model it is wired to.
 
+mod drawing_processes;
+mod in_child;
+
 use std::fs;
 use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use drawing_processes::{children, wait_for_children};
 use eframe::egui;
+use in_child::in_child;
+use made_app::isolated_render::{child::svg_text_faces, set_program};
 use made_app::media_view::{
-    fit_size, reduce_for_texture, render_svg, MediaView, SvgMode, FONT_SAMPLE_SIZES, SAMPLE_DIGITS,
+    fit_size, reduce_for_texture, MediaView, SvgImage, SvgMode, FONT_SAMPLE_SIZES, SAMPLE_DIGITS,
     SAMPLE_LOWERCASE, SAMPLE_PANGRAM, SAMPLE_UPPERCASE, SVG_RENDER_MAX_SIDE, TEXTURE_MAX_SIDE,
 };
 use made_explorer::media::decode::FailureKind;
@@ -34,7 +41,37 @@ fn fixtures() -> PathBuf {
     .expect("media fixtures")
 }
 
+/// Lets this process start drawing processes.
+fn drawing() {
+    set_program(env!("CARGO_BIN_EXE_made-app").into());
+}
+
+fn render_svg(source: &str) -> Result<SvgImage, String> {
+    drawing();
+    made_app::media_view::render_svg(source)
+}
+
+/// A font view, painted until its sample is drawn or refused.
+fn open_font(name: &str) -> MediaView {
+    let mut view = open(name);
+    draw_font(&mut view);
+    view
+}
+
+fn draw_font(view: &mut MediaView) {
+    let ctx = egui::Context::default();
+    let started = Instant::now();
+    while view.failure().is_none() && view.font().is_some_and(|font| font.sample_size().is_none()) {
+        run_frame(&ctx, |ui| {
+            view.ui(ui);
+        });
+        assert!(started.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn open_in(root: &Path, name: &str) -> MediaView {
+    drawing();
     let loader = MediaLoader::new(root).expect("root");
     let mut view = MediaView::open(loader, root.join(name));
     wait_loaded(&mut view);
@@ -210,7 +247,7 @@ fn a_font_meta_line_has_the_format_and_size_but_no_dimensions() {
 #[test]
 fn a_font_shows_its_names_and_samples_at_several_sizes() {
     for name in ["sample.ttf", "sample.otf", "sample.woff", "sample.woff2"] {
-        let view = open(name);
+        let view = open_font(name);
         let font = view.font().unwrap_or_else(|| panic!("{name} is a font"));
         assert_eq!(font.title(), "Made Sample Regular", "{name}");
         let samples = font.samples();
@@ -244,7 +281,7 @@ fn the_samples_cover_the_alphabets_digits_punctuation_and_a_pangram() {
 
 #[test]
 fn a_font_name_with_control_and_bidi_characters_is_shown_sanitized() {
-    let view = open("bidi-name.ttf");
+    let view = open_font("bidi-name.ttf");
     let title = view.font().expect("the font opens").title();
     assert_eq!(title, "EvilFont[31mName Regular");
     assert!(!title.chars().any(char::is_control));
@@ -252,54 +289,55 @@ fn a_font_name_with_control_and_bidi_characters_is_shown_sanitized() {
 
 #[test]
 fn a_font_with_no_displayable_names_falls_back_to_the_file_name() {
-    let view = open("nameless.ttf");
+    let view = open_font("nameless.ttf");
     assert_eq!(view.font().expect("the font opens").title(), "nameless.ttf");
 }
 
 #[test]
-fn a_font_is_registered_only_under_its_private_family() {
+fn an_opened_font_is_never_a_font_of_the_app() {
     let mut view = open("sample.ttf");
-    let key = view.font().unwrap().family_key().to_owned();
-    assert!(key.starts_with("made-media-font-"));
-
     let ctx = egui::Context::default();
     run_frame(&ctx, |_| {});
-    let proportional_before =
-        ctx.fonts(|fonts| fonts.definitions().families[&egui::FontFamily::Proportional].clone());
-    let monospace_before =
-        ctx.fonts(|fonts| fonts.definitions().families[&egui::FontFamily::Monospace].clone());
+    let families = |ctx: &egui::Context| ctx.fonts(|fonts| fonts.definitions().families.clone());
+    let before = families(&ctx);
+    while view.font().unwrap().sample_size().is_none() {
+        run_frame(&ctx, |ui| {
+            view.ui(ui);
+        });
+        std::thread::sleep(Duration::from_millis(2));
+    }
     for _ in 0..3 {
         run_frame(&ctx, |ui| {
             view.ui(ui);
         });
     }
-    ctx.fonts(|fonts| {
-        let definitions = fonts.definitions();
-        assert_eq!(
-            definitions.families[&egui::FontFamily::Name(key.as_str().into())],
-            vec![key.clone()],
-            "the sample family holds only the sample font"
-        );
-        assert_eq!(
-            definitions.families[&egui::FontFamily::Proportional],
-            proportional_before
-        );
-        assert_eq!(
-            definitions.families[&egui::FontFamily::Monospace],
-            monospace_before
-        );
-    });
+    assert_eq!(families(&ctx), before);
 }
 
 #[test]
 fn a_corrupt_font_is_a_safe_failure_with_the_file_size() {
-    let view = open("corrupt.ttf");
+    let mut view = open_font("corrupt.ttf");
     let failure = view.failure().expect("corrupt font fails safely");
     assert_eq!(failure.kind, FailureKind::Corrupt);
     assert!(failure
         .message
         .contains(&size_of("corrupt.ttf").to_string()));
-    assert!(view.font().is_none());
+    let font = view.font().unwrap();
+    assert!(font.sample_size().is_none());
+    let draws = font.draw_count();
+    // It is not tried again by painting, only by a refresh.
+    draw_font(&mut view);
+    let ctx = egui::Context::default();
+    for _ in 0..5 {
+        run_frame(&ctx, |ui| {
+            view.ui(ui);
+        });
+    }
+    assert_eq!(view.font().unwrap().draw_count(), draws);
+    view.refresh();
+    wait_loaded(&mut view);
+    draw_font(&mut view);
+    assert!(view.failure().is_some());
 }
 
 // --- unsafe or broken images -------------------------------------------------
@@ -368,7 +406,7 @@ fn raster_images_and_fonts_show_no_save_control_and_have_no_unsaved_state() {
 
 fn red(image: &made_app::media_view::SvgImage) -> bool {
     let at = ((image.height / 2) * image.width + image.width / 2) as usize * 4;
-    let pixel = &image.rgba[at..at + 4];
+    let pixel = &image.rgba()[at..at + 4];
     pixel[0] > 150 && pixel[1] < 80 && pixel[2] < 80 && pixel[3] == 255
 }
 
@@ -413,7 +451,7 @@ fn the_rendering_follows_unsaved_source_and_the_disk_stays_unchanged() {
     let image = svg.render().as_ref().expect("edited source renders");
     let at = ((image.height / 2) * image.width + image.width / 2) as usize * 4;
     assert!(
-        image.rgba[at + 2] > 150 && image.rgba[at] < 80,
+        image.rgba()[at + 2] > 150 && image.rgba()[at] < 80,
         "rendered view shows the edited blue"
     );
     assert!(view.has_unsaved_edits());
@@ -530,7 +568,8 @@ fn a_huge_svg_is_rendered_within_the_bitmap_bound() {
     assert!(image.width <= SVG_RENDER_MAX_SIDE && image.height <= SVG_RENDER_MAX_SIDE);
     assert_eq!(
         (image.natural_width, image.natural_height),
-        (100_000, 50_000)
+        (16_384, 8_192),
+        "no larger than an image is taken to be, its aspect kept"
     );
 }
 
@@ -548,7 +587,7 @@ fn an_svg_renders_with_scripts_and_external_references_ignored() {
     // The stylesheet rule that would color the rect is external content too,
     // so the rect keeps its default black fill; the point is that it renders.
     let at = ((image.height / 2) * image.width + image.width / 2) as usize * 4;
-    assert_eq!(image.rgba[at + 3], 255);
+    assert_eq!(image.rgba()[at + 3], 255);
 }
 
 #[test]
@@ -576,7 +615,7 @@ fn an_svg_never_reads_another_file_even_by_absolute_path() {
     for (x, y) in [(2, 2), (16, 12), (29, 21)] {
         let at = ((y * image.width + x) * 4) as usize;
         assert_eq!(
-            &image.rgba[at..at + 4],
+            &image.rgba()[at..at + 4],
             &[255, 255, 255, 255],
             "({x},{y}) stayed white"
         );
@@ -614,8 +653,66 @@ fn embedded_data_in_an_svg_may_be_used() {
          <image href=\"data:image/png;base64,{encoded}\" width=\"32\" height=\"24\"/></svg>"
     );
     let image = render_svg(&svg).expect("renders");
-    let corner = &image.rgba[0..4];
+    let corner = &image.rgba()[0..4];
     assert_ne!(corner, &[0, 0, 0, 0], "the embedded image is drawn");
+}
+
+// --- svg text uses the bundled fonts only ----------------------------------------
+
+fn text_svg(family: &str) -> String {
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"96\" height=\"32\">\
+         <text x=\"4\" y=\"24\" font-size=\"22\" font-family=\"{family}\" fill=\"#fff\">Badge</text></svg>"
+    )
+}
+
+fn drawn_pixels(svg: &str) -> usize {
+    let image = render_svg(svg).expect("renders");
+    image.rgba().chunks(4).filter(|pixel| pixel[3] != 0).count()
+}
+
+#[test]
+fn svg_text_renders_without_system_fonts() {
+    // A shields.io style badge is text on a colored rectangle: the text must
+    // show. Only the bundled DejaVu faces exist, so every family, including
+    // ones no machine has, draws with them.
+    for family in [
+        "DejaVu Sans",
+        "Verdana, sans-serif",
+        "No Such Family",
+        "serif",
+    ] {
+        assert!(
+            drawn_pixels(&text_svg(family)) > 150,
+            "text in {family:?} is drawn"
+        );
+    }
+    let bold = text_svg("DejaVu Sans").replace("fill=", "font-weight=\"bold\" fill=");
+    assert!(
+        drawn_pixels(&bold) > drawn_pixels(&text_svg("DejaVu Sans")),
+        "bold is heavier"
+    );
+}
+
+#[test]
+fn the_svg_font_database_holds_only_the_embedded_faces() {
+    assert_eq!(
+        svg_text_faces(),
+        vec![
+            ("DejaVu Sans".to_owned(), false),
+            ("DejaVu Sans".to_owned(), true)
+        ]
+    );
+}
+
+#[test]
+fn svg_text_cannot_reach_a_font_file_or_url() {
+    // An external `@font-face` or file reference resolves nothing: the text
+    // still draws with the bundled face and nothing is read.
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"96\" height=\"32\">\
+        <style>@font-face { font-family: Evil; src: url(\"file:///etc/passwd\"); }</style>\
+        <text x=\"4\" y=\"24\" font-size=\"22\" font-family=\"Evil\" fill=\"#fff\">Badge</text></svg>";
+    assert!(drawn_pixels(svg) > 150);
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -678,11 +775,13 @@ fn a_font_view_refreshes_after_a_disk_change() {
     let root = fs::canonicalize(dir.path()).unwrap();
     fs::copy(fixtures().join("sample.ttf"), root.join("face.ttf")).unwrap();
     let mut view = open_in(&root, "face.ttf");
+    draw_font(&mut view);
     assert_eq!(view.font().unwrap().title(), "Made Sample Regular");
 
     fs::copy(fixtures().join("bidi-name.ttf"), root.join("face.ttf")).unwrap();
     view.refresh();
     wait_loaded(&mut view);
+    draw_font(&mut view);
     assert_eq!(view.font().unwrap().title(), "EvilFont[31mName Regular");
 }
 
@@ -764,7 +863,6 @@ fn the_source_mode_neither_rasterizes_nor_parses_per_keystroke() {
     }
     let svg = view.svg().unwrap();
     assert_eq!(svg.render_count(), 0, "nothing was drawn");
-    assert_eq!(svg.size_parse_count(), 0, "nothing was parsed for a size");
     assert!(
         !view.meta_line().unwrap().contains('\u{d7}'),
         "the size shows with the rendering"
@@ -811,4 +909,532 @@ fn an_svg_that_does_not_parse_has_no_size_and_no_drawing() {
     let mut view = open("malformed.svg");
     assert_eq!(view.svg_mut().unwrap().natural_size(), None);
     assert!(!view.meta_line().unwrap().contains('\u{d7}'));
+}
+
+// --- hostile and slow svgs ---------------------------------------------------
+
+/// What one frame of `view` painted: its texts, and whether a picture.
+fn painted(ctx: &egui::Context, view: &mut MediaView) -> (Vec<String>, bool) {
+    fn visit(shape: &egui::Shape, texts: &mut Vec<String>, pictures: &mut usize) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    visit(shape, texts, pictures);
+                }
+            }
+            egui::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
+            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                *pictures += 1;
+            }
+            egui::Shape::Rect(rect) => {
+                let id = rect.fill_texture_id();
+                *pictures += usize::from(id != egui::TextureId::default());
+            }
+            _ => {}
+        }
+    }
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(800.0, 600.0),
+        )),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(raw, |ui| {
+        view.ui(ui);
+    });
+    output.textures_delta.clear();
+    let (mut texts, mut pictures) = (Vec::new(), 0);
+    for clipped in &output.shapes {
+        visit(&clipped.shape, &mut texts, &mut pictures);
+    }
+    (texts, pictures > 0)
+}
+
+fn says(texts: &[String], needle: &str) -> bool {
+    texts.iter().any(|text| text.contains(needle))
+}
+
+/// Frames until the drawing of the current source is shown or refused.
+fn until_drawn(ctx: &egui::Context, view: &mut MediaView) -> (Vec<String>, bool) {
+    let started = Instant::now();
+    loop {
+        let (texts, picture) = painted(ctx, view);
+        if picture || says(&texts, "could not be rendered") {
+            return (texts, picture);
+        }
+        assert!(says(&texts, "Rendering"), "{texts:?}");
+        assert!(started.elapsed() < Duration::from_secs(30), "{texts:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn svg_of(body: &str) -> String {
+    format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"800\" height=\"800\">{body}</svg>")
+}
+
+fn view_of(source: &str) -> (tempfile::TempDir, MediaView) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.svg"), source).unwrap();
+    let view = open_in(dir.path(), "a.svg");
+    (dir, view)
+}
+
+/// A drawing that takes a while, and one that does not.
+fn slow_svg() -> String {
+    svg_of("<path d=\"M0 0 C 900 10 10 900 800 800 Z\" stroke=\"#000\" stroke-dasharray=\".01\" stroke-width=\"9\"/>")
+}
+
+fn quick_svg(fill: &str) -> String {
+    svg_of(&format!(
+        "<rect width=\"800\" height=\"800\" fill=\"{fill}\"/>"
+    ))
+}
+
+#[test]
+fn a_deeply_nested_svg_shows_the_render_error_and_its_source() {
+    if in_child("a_deeply_nested_svg_shows_the_render_error_and_its_source") {
+        return;
+    }
+    let deep = svg_of(&format!(
+        "{}<rect/>{}",
+        "<g>".repeat(200_000),
+        "</g>".repeat(200_000)
+    ));
+    let ctx = egui::Context::default();
+    let (_dir, mut view) = view_of(&deep);
+    let (texts, picture) = until_drawn(&ctx, &mut view);
+    assert!(
+        !picture && says(&texts, "could not be rendered"),
+        "{texts:?}"
+    );
+    assert!(view.svg().unwrap().source_available());
+    assert!(view.svg().unwrap().source().contains("<g><g>"));
+    assert!(render_svg(&deep).is_err());
+    assert!(!view.meta_line().unwrap().contains('\u{d7}'));
+    // An edit to something sane renders again, and one back is refused again.
+    view.sync_svg_source(&quick_svg("#cc2222"), false, None);
+    assert!(until_drawn(&ctx, &mut view).1);
+    assert!(view.meta_line().unwrap().contains("800\u{d7}800"));
+    view.sync_svg_source(&deep, false, None);
+    assert!(!until_drawn(&ctx, &mut view).1);
+    // Depth it shows, close to the bound.
+    let shown = svg_of(&format!(
+        "{}<rect width=\"9\" height=\"9\"/>{}",
+        "<g>".repeat(400),
+        "</g>".repeat(400)
+    ));
+    assert!(render_svg(&shown).is_ok());
+}
+
+#[test]
+fn an_svg_that_costs_too_much_is_refused_and_the_app_lives() {
+    if in_child("an_svg_that_costs_too_much_is_refused_and_the_app_lives") {
+        return;
+    }
+    let ctx = egui::Context::default();
+    let filter = |primitive: &str| {
+        svg_of(&format!("<filter id=\"f\" x=\"0\" y=\"0\" width=\"1\" height=\"1\">{primitive}</filter><rect width=\"800\" height=\"800\" filter=\"url(#f)\"/>"))
+    };
+    for source in [
+        filter("<feMorphology radius=\"700\"/>"),
+        filter("<feTurbulence baseFrequency=\".1\" numOctaves=\"100000000\"/>"),
+        svg_of(&format!(
+            "{}<rect width=\"800\" height=\"800\"/>{}",
+            "<g opacity=\".9\">".repeat(400),
+            "</g>".repeat(400)
+        )),
+        "<!DOCTYPE svg [<!ENTITY a '<g><g>'>]><svg xmlns=\"http://www.w3.org/2000/svg\">&a;</svg>"
+            .to_owned(),
+    ] {
+        let (_dir, mut view) = view_of(&source);
+        let (texts, picture) = until_drawn(&ctx, &mut view);
+        assert!(!picture, "{source:.200}");
+        assert!(says(&texts, "could not be rendered"), "{texts:?}");
+    }
+}
+
+#[test]
+fn an_svg_is_drawn_away_from_the_frame_that_shows_it() {
+    if in_child("an_svg_is_drawn_away_from_the_frame_that_shows_it") {
+        return;
+    }
+    let ctx = egui::Context::default();
+    let (_dir, mut view) = view_of(&slow_svg());
+    // Frames come and go while it is drawn, once, and show that they wait.
+    let mut waited = 0;
+    loop {
+        let (texts, picture) = painted(&ctx, &mut view);
+        if picture {
+            break;
+        }
+        assert!(says(&texts, "Rendering"), "{texts:?}");
+        assert!(!says(&texts, "\u{d7}"), "no size before it is known");
+        waited += 1;
+        assert!(waited < 10_000);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(waited >= 1, "the first frame does not wait for the drawing");
+    assert_eq!(view.svg().unwrap().render_count(), 1);
+    let (texts, picture) = painted(&ctx, &mut view);
+    assert!(picture && says(&texts, "800\u{d7}800"), "{texts:?}");
+}
+
+#[test]
+fn the_newest_source_wins_and_no_stale_drawing_is_shown() {
+    if in_child("the_newest_source_wins_and_no_stale_drawing_is_shown") {
+        return;
+    }
+    let ctx = egui::Context::default();
+    let (_dir, mut view) = view_of(&quick_svg("#cc2222"));
+    assert!(until_drawn(&ctx, &mut view).1);
+    // An edit to a slow drawing: the old picture is not shown for it.
+    view.sync_svg_source(&slow_svg(), false, None);
+    let (texts, picture) = painted(&ctx, &mut view);
+    assert!(!picture && says(&texts, "Rendering"), "{texts:?}");
+    // And one more while it draws: the newest source is the one shown.
+    view.sync_svg_source(&quick_svg("#2222cc"), false, None);
+    let started = Instant::now();
+    assert!(until_drawn(&ctx, &mut view).1);
+    let newest = started.elapsed();
+    let blue = |view: &mut MediaView| {
+        let image = view.svg_mut().unwrap().render().as_ref().unwrap();
+        (image.rgba()[0], image.rgba()[2]) == (0x22, 0xcc)
+    };
+    assert!(blue(&mut view));
+    let count = view.svg().unwrap().render_count();
+    // The slow one ends meanwhile and changes nothing.
+    render_svg(&slow_svg()).expect("renders in the end");
+    for _ in 0..5 {
+        assert!(painted(&ctx, &mut view).1);
+    }
+    assert!(blue(&mut view));
+    assert_eq!(view.svg().unwrap().render_count(), count);
+    eprintln!("newest shown after {newest:?}");
+}
+
+// --- what ends and repeats a drawing ---------------------------------------------
+
+/// An SVG that is drawn until its time is over.
+fn stuck_svg() -> String {
+    let patterns: String = (0..12)
+        .map(|at| {
+            let uses = format!("<rect width=\"9\" height=\"9\" fill=\"url(#p{})\"/>", at + 1);
+            format!(
+                "<pattern id=\"p{at}\" width=\"10\" height=\"10\" patternUnits=\"userSpaceOnUse\">{}</pattern>",
+                uses.repeat(10)
+            )
+        })
+        .collect();
+    svg_of(&format!(
+        "{patterns}<pattern id=\"p12\" width=\"9\" height=\"9\" patternUnits=\"userSpaceOnUse\"><rect width=\"9\" height=\"9\"/></pattern><rect width=\"90\" height=\"90\" fill=\"url(#p0)\"/>"
+    ))
+}
+
+#[test]
+#[cfg(unix)]
+fn a_newer_source_a_refresh_and_closing_end_the_drawing() {
+    if in_child("a_newer_source_a_refresh_and_closing_end_the_drawing") {
+        return;
+    }
+    let at_once = Duration::from_millis(1500);
+    let ctx = egui::Context::default();
+    let (dir, mut view) = view_of(&stuck_svg());
+    painted(&ctx, &mut view);
+    wait_for_children(at_once, |count| count == 1);
+    let first = children();
+    // Newer sources, many in a row: never more than one, and the last is shown.
+    for step in 0..30 {
+        view.sync_svg_source(&stuck_svg().replace("90", &format!("8{step}")), false, None);
+        painted(&ctx, &mut view);
+        assert!(children().len() <= 1, "{:?}", children());
+    }
+    view.sync_svg_source(&quick_svg("#2222cc"), false, None);
+    let started = Instant::now();
+    assert!(until_drawn(&ctx, &mut view).1);
+    assert!(started.elapsed() < at_once, "{:?}", started.elapsed());
+    wait_for_children(at_once, |count| count == 0);
+    assert!(!children().contains(&first[0]));
+    // A refresh.
+    view.svg_mut().unwrap().mark_saved();
+    fs::write(dir.path().join("a.svg"), stuck_svg()).unwrap();
+    view.refresh();
+    wait_loaded(&mut view);
+    painted(&ctx, &mut view);
+    wait_for_children(at_once, |count| count == 1);
+    fs::write(dir.path().join("a.svg"), quick_svg("#cc2222")).unwrap();
+    view.refresh();
+    wait_loaded(&mut view);
+    let started = Instant::now();
+    assert!(until_drawn(&ctx, &mut view).1);
+    assert!(started.elapsed() < at_once, "{:?}", started.elapsed());
+    // Closing.
+    view.sync_svg_source(&stuck_svg(), false, None);
+    painted(&ctx, &mut view);
+    wait_for_children(at_once, |count| count == 1);
+    drop(view);
+    wait_for_children(at_once, |count| count == 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_hidden_view_gives_way_and_is_drawn_again_when_it_is_shown() {
+    if in_child("a_hidden_view_gives_way_and_is_drawn_again_when_it_is_shown") {
+        return;
+    }
+    // The system checks a new program at its first start, which the app had.
+    render_svg(&quick_svg("#000000")).expect("a program that starts");
+    let ctx = egui::Context::default();
+    let (_hidden_dir, mut hidden) = view_of(&stuck_svg());
+    painted(&ctx, &mut hidden);
+    wait_for_children(Duration::from_secs(2), |count| count == 1);
+    let hidden_child = children();
+    // Another tab: a font and an SVG that change on disk are shown within 1 s,
+    // while the hidden one would be drawn for 5 s.
+    let dir = tempfile::tempdir().unwrap();
+    fs::copy(fixtures().join("sample.ttf"), dir.path().join("a.ttf")).unwrap();
+    fs::write(dir.path().join("b.svg"), quick_svg("#cc2222")).unwrap();
+    let mut font = open_in(dir.path(), "a.ttf");
+    let mut svg = open_in(dir.path(), "b.svg");
+    assert_eq!(children(), hidden_child, "opening it has ended nothing");
+    let started = Instant::now();
+    let shown = |font: &mut MediaView, svg: &mut MediaView, title: &str| loop {
+        painted(&ctx, font);
+        let drawn = painted(&ctx, svg).1;
+        if drawn && font.font().unwrap().title() == title {
+            return started.elapsed();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            font.font()
+        );
+        std::thread::sleep(Duration::from_millis(16));
+    };
+    let first = shown(&mut font, &mut svg, "Made Sample Regular");
+    assert!(first < Duration::from_secs(1), "{first:?}");
+    assert!(
+        !children().contains(&hidden_child[0]),
+        "its drawing is ended"
+    );
+    fs::copy(fixtures().join("bidi-name.ttf"), dir.path().join("a.ttf")).unwrap();
+    fs::write(dir.path().join("b.svg"), quick_svg("#2222cc")).unwrap();
+    let changed = Instant::now();
+    font.refresh();
+    svg.refresh();
+    wait_loaded(&mut font);
+    wait_loaded(&mut svg);
+    shown(&mut font, &mut svg, "EvilFont[31mName Regular");
+    let took = changed.elapsed();
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    eprintln!("shown after {first:?}, a change after {took:?}");
+    // Shown again, the hidden one is drawn again, and says its own reason.
+    painted(&ctx, &mut hidden);
+    wait_for_children(Duration::from_secs(2), |count| count == 1);
+    let (texts, picture) = until_drawn(&ctx, &mut hidden);
+    assert!(
+        !picture && says(&texts, "takes too much to draw"),
+        "{texts:?}"
+    );
+    // What was drawn of the others is still there, without another drawing.
+    let draws = font.font().unwrap().draw_count();
+    assert!(painted(&ctx, &mut svg).1 && painted(&ctx, &mut font).1);
+    assert_eq!(font.font().unwrap().draw_count(), draws);
+    wait_for_children(Duration::from_secs(1), |count| count == 0);
+}
+
+#[test]
+fn a_stalled_or_idle_window_does_not_do_a_drawing_over_without_end() {
+    if in_child("a_stalled_or_idle_window_does_not_do_a_drawing_over_without_end") {
+        return;
+    }
+    let ctx = egui::Context::default();
+    let (_dir, mut view) = view_of(&stuck_svg());
+    let started = Instant::now();
+    // Every frame takes 700 ms, longer than a drawing goes on unrenewed.
+    loop {
+        let (texts, _) = painted(&ctx, &mut view);
+        if says(&texts, "takes too much to draw") {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(15), "{texts:?}");
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    let draws = view.svg().unwrap().render_count();
+    assert!(draws <= 2, "{draws} drawings");
+    // A window that waits for its drawing asks to be painted again.
+    let (_dir, mut view) = view_of(&stuck_svg());
+    let raw = egui::RawInput::default();
+    let mut output = ctx.run_ui(raw, |ui| {
+        view.ui(ui);
+    });
+    output.textures_delta.clear();
+    let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(delay < Duration::from_millis(400), "{delay:?}");
+}
+
+#[test]
+fn two_views_that_wait_for_their_turn_do_not_fail_for_it() {
+    if in_child("two_views_that_wait_for_their_turn_do_not_fail_for_it") {
+        return;
+    }
+    let ctx = egui::Context::default();
+    let (_a, mut stuck) = view_of(&stuck_svg());
+    let (_b, mut first) = view_of(&quick_svg("#cc2222"));
+    let (_c, mut second) = view_of(&quick_svg("#2222cc"));
+    let started = Instant::now();
+    // All three are painted all the time, so the stuck one keeps its turn.
+    loop {
+        painted(&ctx, &mut stuck);
+        let drawn = painted(&ctx, &mut first).1 && painted(&ctx, &mut second).1;
+        if drawn {
+            break;
+        }
+        for view in [&mut first, &mut second] {
+            let (texts, picture) = painted(&ctx, view);
+            assert!(picture || says(&texts, "Rendering"), "{texts:?}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(says(
+        &until_drawn(&ctx, &mut stuck).0,
+        "takes too much to draw"
+    ));
+}
+
+#[test]
+fn without_a_program_nothing_is_drawn_and_the_reason_is_shown() {
+    if in_child("without_a_program_nothing_is_drawn_and_the_reason_is_shown") {
+        return;
+    }
+    let ctx = egui::Context::default();
+    let open = |name: &str| {
+        let loader = MediaLoader::new(fixtures()).unwrap();
+        let mut view = MediaView::open(loader, fixtures().join(name));
+        wait_loaded(&mut view);
+        view
+    };
+    let mut svg = open("sample.svg");
+    let (texts, picture) = until_drawn(&ctx, &mut svg);
+    assert!(!picture && says(&texts, "cannot be started"), "{texts:?}");
+    assert!(svg.svg().unwrap().source_available());
+    let mut font = open("sample.ttf");
+    draw_font(&mut font);
+    let message = &font.failure().expect("not drawn").message;
+    let size = size_of("sample.ttf").to_string();
+    assert!(
+        message.contains("cannot be started") && message.contains(&size),
+        "{message}"
+    );
+    assert!(made_app::media_view::render_svg("<svg/>").is_err());
+}
+
+// --- fonts as pictures ------------------------------------------------------------
+
+/// One frame of `view` in a window, as its texts.
+fn window_frame(ctx: &egui::Context, view: &mut MediaView, width: f32, scale: f32) -> Vec<String> {
+    let mut raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(width, 600.0),
+        )),
+        max_texture_side: Some(8192),
+        ..Default::default()
+    };
+    raw.viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .native_pixels_per_point = Some(scale);
+    let mut texts = Vec::new();
+    let mut output = ctx.run_ui(raw, |ui| {
+        view.ui(ui);
+    });
+    output.textures_delta.clear();
+    for clipped in &output.shapes {
+        if let egui::Shape::Text(text) = &clipped.shape {
+            texts.push(text.galley.job.text.clone());
+        }
+    }
+    texts
+}
+
+/// Frames until the sample for this window is shown.
+fn sample_for(ctx: &egui::Context, view: &mut MediaView, width: f32, scale: f32) -> [u32; 2] {
+    let started = Instant::now();
+    loop {
+        window_frame(ctx, view, width, scale);
+        let sample = view.font().unwrap().sample_size();
+        if let Some((size, asked, drawn_scale)) = sample {
+            let close = (asked as f32 / drawn_scale - width).abs() < 24.0;
+            if close && (drawn_scale == scale || width * scale > 4096.0) {
+                return size;
+            }
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{sample:?}");
+        assert!(view.failure().is_none(), "{:?}", view.failure());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_font_sample_is_wrapped_to_the_width_and_drawn_at_the_scale() {
+    let mut view = open("sample.ttf");
+    let ctx = egui::Context::default();
+    let wide = sample_for(&ctx, &mut view, 900.0, 1.0);
+    let narrow = sample_for(&ctx, &mut view, 300.0, 1.0);
+    assert!(
+        narrow[0] < wide[0] && narrow[1] > wide[1],
+        "{wide:?} {narrow:?}"
+    );
+    let sharp = sample_for(&ctx, &mut view, 900.0, 2.0);
+    let twice = |a: u32, b: u32| (a as f32 / b as f32 - 2.0).abs() < 0.1;
+    assert!(
+        twice(sharp[0], wide[0]) && twice(sharp[1], wide[1]),
+        "{sharp:?} {wide:?}"
+    );
+    // Wider than the bound, it is drawn at the bound and shown scaled.
+    let bound = sample_for(&ctx, &mut view, 3000.0, 2.0);
+    assert!(bound[0] <= 4096 && bound[0] > 4000, "{bound:?}");
+}
+
+#[test]
+fn the_earlier_sample_stays_while_a_resize_draws_and_resizing_draws_little() {
+    let mut view = open("sample.ttf");
+    let ctx = egui::Context::default();
+    let first = sample_for(&ctx, &mut view, 900.0, 1.0);
+    let draws = view.font().unwrap().draw_count();
+    let mut slowest = Duration::ZERO;
+    for step in 0..60 {
+        let started = Instant::now();
+        window_frame(&ctx, &mut view, 900.0 - step as f32 * 5.0, 1.0);
+        slowest = slowest.max(started.elapsed());
+        assert_eq!(view.font().unwrap().sample_size().unwrap().0, first);
+    }
+    assert_eq!(
+        view.font().unwrap().draw_count(),
+        draws,
+        "not while it changes"
+    );
+    eprintln!("slowest frame while resizing: {slowest:?}");
+    let last = sample_for(&ctx, &mut view, 605.0, 1.0);
+    assert_ne!(last, first);
+    assert_eq!(view.font().unwrap().draw_count(), draws + 1);
+}
+
+#[test]
+fn a_font_the_server_sent_is_drawn_like_a_local_one() {
+    drawing();
+    let bytes = fs::read(fixtures().join("sample.otf")).unwrap();
+    let mut view = MediaView::from_remote(
+        "/srv/sample.otf",
+        MediaKind::Font(made_explorer::media::FontFormat::Otf),
+        made_remote::protocol::MediaState::Loaded,
+        bytes.len() as u64,
+        bytes,
+    );
+    wait_loaded(&mut view);
+    draw_font(&mut view);
+    assert_eq!(view.font().unwrap().title(), "Made Sample Regular");
+    assert!(view.font().unwrap().sample_size().is_some());
 }

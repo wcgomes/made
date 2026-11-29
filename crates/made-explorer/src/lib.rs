@@ -42,6 +42,8 @@
 pub mod document;
 pub mod file_ops;
 pub mod highlight;
+#[cfg(feature = "markup")]
+pub mod markup;
 pub mod media;
 pub mod paths;
 pub mod permanent_delete;

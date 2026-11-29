@@ -75,9 +75,18 @@ if printf '%s\n' "$tree" | grep -F 'feature "media-decode"'; then
   echo "made-explorer media-decode feature leaked into the companion" >&2
   exit 1
 fi
+if printf '%s\n' "$tree" | grep -F 'feature "markup"'; then
+  echo "made-explorer markup feature leaked into the companion" >&2
+  exit 1
+fi
 packages="$(cargo tree -p made-remote --locked --target "$target" --prefix none --format '{p}')"
 if printf '%s\n' "$packages" | grep -E '^(arboard|image|raw-window-handle|objc2|objc2-app-kit|window-vibrancy|wayland-client|wayland-sys|x11rb|x11-dl|winit|gtk|ttf-parser|wuff|resvg|usvg|tiny-skia) '; then
   echo "GUI crate leaked into the companion graph" >&2
+  exit 1
+fi
+# The Markdown parser, the HTML tokenizer and the crates only they use.
+if printf '%s\n' "$packages" | grep -E '^(comrak|html5gum|fontdb|rustybuzz|core_maths|caseless|entities|finl_unicode|memchr-n|typed-arena|unicode-normalization|tinyvec|fearless_simd|fearless_simd_macros|phf|phf_codegen|phf_generator|phf_shared) '; then
+  echo "markup parser crate leaked into the companion graph" >&2
   exit 1
 fi
 

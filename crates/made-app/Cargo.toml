@@ -7,13 +7,16 @@ publish.workspace = true
 
 [dependencies]
 made-bridge = { path = "../made-bridge" }
-made-explorer = { path = "../made-explorer", features = ["media-decode"] }
+made-explorer = { path = "../made-explorer", features = ["media-decode", "markup"] }
 made-platform = { path = "../made-platform", default-features = true }
 made-remote = { path = "../made-remote" }
 made-terminal = { path = "../made-terminal" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# Grapheme boundaries: the rendered view never cuts text inside one. egui links
+# the same version.
+unicode-segmentation = "1"
 
 # The windowing/GPU/UI stack is confined to `made-app` by `wiki/architecture.md`.
 # Default features are off: no accessibility bridge, link handler, persistence, or
@@ -32,10 +35,12 @@ eframe = { version = "0.37", default-features = false, features = [
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
 
 # The media view renders SVG itself so it can refuse every external reference:
-# `resvg` with its default features off has no text, system-font or file access,
-# and `raster-images` only lets an SVG use images embedded as data. The version
+# `resvg` has `text` for the bundled DejaVu faces only, and neither
+# `system-fonts` nor `memmap-fonts`, so its font database can hold nothing but
+# embedded bytes and no operating-system or workspace font is ever read.
+# `raster-images` only lets an SVG use images embedded as data. The version
 # matches the one `egui_extras` already links.
-resvg = { version = "0.45", default-features = false, features = ["raster-images"] }
+resvg = { version = "0.45", default-features = false, features = ["raster-images", "text"] }
 
 [build-dependencies]
 embed-resource = "3"

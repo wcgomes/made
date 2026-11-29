@@ -259,7 +259,7 @@ mod decode {
     use made_explorer::media::decode::{
         decode, load_and_decode, Decoded, FailureKind, MediaOutcome, MediaTask,
     };
-    use made_explorer::media::{ImageFormat, MediaKind, MediaLoad};
+    use made_explorer::media::{ImageFormat, MediaFile, MediaKind, MediaLoad};
 
     use super::*;
 
@@ -511,6 +511,50 @@ mod decode {
         }
         assert_eq!(family, "EvilFont[31mName");
         assert_eq!(style, "Regular");
+    }
+
+    /// A view hands a font to the process that draws it: nothing of it is
+    /// read here, however broken it is.
+    #[test]
+    fn a_task_hands_over_the_bytes_of_a_font_undecoded() {
+        let wait = |mut task: MediaTask| match task.wait(Duration::from_secs(10)) {
+            Some(MediaOutcome::Ready(item)) => item,
+            other => panic!("{other:?}"),
+        };
+        for name in [
+            "sample.ttf",
+            "sample.otf",
+            "sample.woff",
+            "sample.woff2",
+            "corrupt.ttf",
+        ] {
+            let bytes = std::fs::read(fixtures().join(name)).unwrap();
+            let format = match classify(Path::new(name)) {
+                Some(MediaKind::Font(format)) => format,
+                other => panic!("{other:?}"),
+            };
+            let read = wait(MediaTask::spawn(loader(), fixtures().join(name)));
+            let sent = wait(MediaTask::spawn_decode(MediaFile {
+                path: name.into(),
+                kind: MediaKind::Font(format),
+                size: bytes.len() as u64,
+                bytes: bytes.clone(),
+            }));
+            for item in [read, sent] {
+                assert_eq!(item.size, bytes.len() as u64);
+                assert_eq!(item.kind, MediaKind::Font(format));
+                let Decoded::FontFile(file) = item.content else {
+                    panic!("{name}: not the file");
+                };
+                assert_eq!(file.format, format);
+                assert!(file.bytes == bytes, "{name}");
+            }
+        }
+        // `decode` still reads one.
+        assert!(matches!(
+            load_and_decode(&loader(), fixtures().join("sample.ttf")),
+            MediaOutcome::Ready(item) if matches!(item.content, Decoded::Font(_))
+        ));
     }
 
     #[test]

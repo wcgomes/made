@@ -8,34 +8,35 @@
 //!
 //! * Raster images are shown at their natural size when they fit and scaled
 //!   down to fit otherwise, aspect ratio kept, and are never scaled up.
-//! * A font is shown as a sample drawn with the font registered under a private
-//!   egui family name. It is never installed with the operating system and is
-//!   not added to any family the rest of the app uses.
-//! * An SVG is rendered by this module with an image resolver that refuses every
-//!   external reference, so no script runs, no network request is made and no
-//!   file other than the SVG itself is read. Data embedded in the SVG may be
-//!   used. The unsaved state belongs to the SVG source, not to the view mode.
+//! * A font is shown as the picture of a sample, drawn at the width and scale of
+//!   the view. Its file is read and laid out only by a process of its own
+//!   ([`crate::isolated_render`]): it is never installed with the operating
+//!   system and never added to a font of the app.
+//! * An SVG is drawn by a process of its own too, which resolves no external
+//!   reference: no script runs, no network request is made and no file other
+//!   than the SVG itself is read. Data embedded in the SVG may be used. The
+//!   unsaved state belongs to the SVG source, not to the view mode.
 //!
 //! The Source mode of an SVG is an editor owned by the file view; [`MediaView::ui`]
 //! reports it through [`MediaUiOutput::source_requested`] instead of drawing it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use eframe::egui::{self, ColorImage, FontData, FontFamily, FontId, TextureHandle, TextureOptions};
+use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions, Vec2};
 use made_explorer::media::decode::{
-    Decoded, FailureKind, MediaFailure, MediaItem, MediaOutcome, MediaTask,
+    Decoded, FailureKind, FontFile, MediaFailure, MediaItem, MediaOutcome, MediaTask,
 };
 use made_explorer::media::{
     FontFormat, ImageFormat, MediaFile, MediaKind, MediaLoader, MEDIA_SIZE_LIMIT,
 };
-use resvg::{tiny_skia, usvg};
-use sha2::{Digest, Sha256};
 
+use crate::isolated_render::{Ask, DrawError, Picture, ViewDrawing, FONT_MAX_SIDE, SVG_MAX_SIDE};
 use crate::theme;
 
 /// Longest side of the bitmap an SVG is rendered to, in pixels.
-pub const SVG_RENDER_MAX_SIDE: u32 = 2048;
+pub const SVG_RENDER_MAX_SIDE: u32 = SVG_MAX_SIDE;
 
 /// Longest side of a texture uploaded to the GPU, in pixels. Larger images are
 /// reduced before upload; the wgpu default limit is 8192.
@@ -113,7 +114,7 @@ pub fn reduce_for_texture(
 }
 
 /// A rendered SVG as premultiplied RGBA8 pixels.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct SvgImage {
     /// Width of the bitmap in pixels.
     pub width: u32,
@@ -123,8 +124,15 @@ pub struct SvgImage {
     pub natural_width: u32,
     /// The SVG's own height in user units, before any reduction to the render bound.
     pub natural_height: u32,
+    pixels: Arc<ColorImage>,
+}
+
+impl SvgImage {
     /// `width * height * 4` bytes, premultiplied.
-    pub rgba: Vec<u8>,
+    #[must_use]
+    pub fn rgba(&self) -> &[u8] {
+        self.pixels.as_raw()
+    }
 }
 
 impl std::fmt::Debug for SvgImage {
@@ -136,52 +144,36 @@ impl std::fmt::Debug for SvgImage {
     }
 }
 
-/// Parse options that resolve nothing outside the SVG: embedded data may be
-/// used, every other `href` (file path, relative path or URL) resolves to
-/// nothing, there is no resources directory and no font database.
-fn isolated_options() -> usvg::Options<'static> {
-    usvg::Options {
-        resources_dir: None,
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-            resolve_string: Box::new(|_, _| None),
-        },
-        ..usvg::Options::default()
-    }
-}
-
-/// Renders SVG source to pixels without reaching outside the source.
+/// Renders SVG source to pixels without reaching outside the source. It is
+/// drawn by a process of its own, which this one waits for.
 ///
 /// # Errors
 ///
-/// Returns a short, plain-words reason when the source does not parse or has no
-/// drawable size.
+/// Returns a short, plain-words reason when the source does not parse, has no
+/// drawable size, takes too much to draw, or cannot be drawn.
 pub fn render_svg(source: &str) -> Result<SvgImage, String> {
-    let tree = usvg::Tree::from_str(source, &isolated_options())
-        .map_err(|error| format!("This SVG could not be rendered: {error}."))?;
-    let size = tree.size();
-    let (natural_width, natural_height) = (size.width().ceil(), size.height().ceil());
-    if !(natural_width >= 1.0 && natural_height >= 1.0) {
-        return Err("This SVG could not be rendered: it has no drawable size.".to_owned());
+    SvgContent::new(source.to_owned(), false).render().clone()
+}
+
+/// What an SVG shows in place of its drawing.
+fn svg_message(error: DrawError) -> String {
+    let reason = match error {
+        DrawError::NotParsed | DrawError::Corrupt => "its markup is not valid",
+        DrawError::NoSize => "it has no drawable size",
+        DrawError::TooComplex => "it is nested too deeply or takes too much to draw",
+        other => not_drawn(other),
+    };
+    format!("This SVG could not be rendered: {reason}.")
+}
+
+/// Why nothing was drawn, when that is not the file's fault.
+const fn not_drawn(error: DrawError) -> &'static str {
+    match error {
+        DrawError::Replaced => "Made was replaced and has to be restarted to show it",
+        DrawError::Unavailable => "the process that draws it cannot be started",
+        DrawError::Stopped => "the process that draws it ended",
+        _ => "the drawing cannot be used",
     }
-    let longest = natural_width.max(natural_height);
-    let scale = (SVG_RENDER_MAX_SIDE as f32 / longest).min(1.0);
-    let width = (natural_width * scale).ceil().max(1.0) as u32;
-    let height = (natural_height * scale).ceil().max(1.0) as u32;
-    let mut pixmap = tiny_skia::Pixmap::new(width, height)
-        .ok_or_else(|| "This SVG could not be rendered: it is too large.".to_owned())?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
-    Ok(SvgImage {
-        width,
-        height,
-        natural_width: natural_width as u32,
-        natural_height: natural_height as u32,
-        rgba: pixmap.take(),
-    })
 }
 
 /// Which face of an SVG is shown.
@@ -202,13 +194,11 @@ pub struct SvgContent {
     mode: SvgMode,
     revision: u64,
     rendered: Option<(u64, Result<SvgImage, String>)>,
+    /// The drawing of one revision, until it is done.
+    drawing: Option<(u64, ViewDrawing)>,
     texture: Option<(u64, TextureHandle)>,
-    /// The size of the source for `revision`, from a parse that draws nothing.
-    size: Option<(u64, Option<(u32, u32)>)>,
     /// How many times the source was rasterized.
     renders: u64,
-    /// How many times the source was parsed only to read its size.
-    size_parses: u64,
 }
 
 impl std::fmt::Debug for SvgContent {
@@ -230,10 +220,9 @@ impl SvgContent {
             mode: SvgMode::Rendered,
             revision: 0,
             rendered: None,
+            drawing: None,
             texture: None,
-            size: None,
             renders: 0,
-            size_parses: 0,
         }
     }
 
@@ -285,13 +274,72 @@ impl SvgContent {
         self.saved.clone_from(&self.source);
     }
 
+    /// Whether the current source is drawn, or refused.
+    fn is_current(&self) -> bool {
+        matches!(&self.rendered, Some((revision, _)) if *revision == self.revision)
+    }
+
+    /// Has the current source drawn, and takes what was drawn. A drawing of an
+    /// older source is ended, and one that was ended while the view was hidden
+    /// is done again.
+    fn draw(&mut self, ctx: Option<&egui::Context>) {
+        if self.is_current() {
+            return;
+        }
+        let revision = self.revision;
+        if let Some(result) = self
+            .drawing
+            .as_ref()
+            .filter(|(drawn, _)| *drawn == revision)
+            .and_then(|(_, drawing)| drawing.poll())
+        {
+            self.accept(result);
+            if self.is_current() {
+                return;
+            }
+        }
+        match &self.drawing {
+            Some((drawn, drawing)) if *drawn == revision => drawing.renew(ctx),
+            _ => {
+                let bytes = Arc::new(self.source.clone().into_bytes());
+                let ask = Ask::View { side: SVG_MAX_SIDE };
+                // The one it replaces ends first.
+                self.drawing = None;
+                self.drawing = Some((revision, ViewDrawing::start(ask, bytes, ctx)));
+                self.renders += 1;
+            }
+        }
+    }
+
+    fn accept(&mut self, result: Result<Picture, DrawError>) {
+        self.drawing = None;
+        let drawn = match result {
+            Err(DrawError::Lapsed | DrawError::Cancelled) => return,
+            Err(error) => Err(svg_message(error)),
+            Ok(picture) => {
+                let [width, height] = picture.image.size.map(|side| side as u32);
+                Ok(SvgImage {
+                    width,
+                    height,
+                    natural_width: picture.natural.x as u32,
+                    natural_height: picture.natural.y as u32,
+                    // Shared with the texture: nothing is copied here.
+                    pixels: Arc::new(picture.image),
+                })
+            }
+        };
+        self.rendered = Some((self.revision, drawn));
+        self.texture = None;
+    }
+
     /// Renders the current source, reusing the last rendering while the source
-    /// is unchanged.
+    /// is unchanged. This waits for the drawing; the view does not.
     pub fn render(&mut self) -> &Result<SvgImage, String> {
-        let stale = !matches!(&self.rendered, Some((revision, _)) if *revision == self.revision);
-        if stale {
-            self.renders += 1;
-            self.rendered = Some((self.revision, render_svg(&self.source)));
+        while !self.is_current() {
+            self.draw(None);
+            if let Some(result) = self.drawing.as_ref().map(|(_, drawing)| drawing.wait()) {
+                self.accept(result);
+            }
         }
         &self
             .rendered
@@ -300,37 +348,27 @@ impl SvgContent {
             .1
     }
 
-    /// How many times the source was parsed only to read its size.
-    #[must_use]
-    pub const fn size_parse_count(&self) -> u64 {
-        self.size_parses
-    }
-
     /// How many times the source was rasterized. Showing the source never does.
     #[must_use]
     pub const fn render_count(&self) -> u64 {
         self.renders
     }
 
-    /// The size the source declares, in pixels, without drawing anything: the
-    /// rendering when there is one for this revision, otherwise one parse,
-    /// kept for the revision. `None` when the source does not parse.
-    pub fn natural_size(&mut self) -> Option<(u32, u32)> {
-        if let Some((revision, Ok(image))) = &self.rendered {
-            if *revision == self.revision {
-                return Some((image.natural_width, image.natural_height));
+    /// The size the source declares, in pixels, once it is drawn.
+    fn drawn_size(&self) -> Option<(u32, u32)> {
+        match &self.rendered {
+            Some((revision, Ok(image))) if *revision == self.revision => {
+                Some((image.natural_width, image.natural_height))
             }
+            _ => None,
         }
-        if !matches!(&self.size, Some((revision, _)) if *revision == self.revision) {
-            self.size_parses += 1;
-            let size = usvg::Tree::from_str(&self.source, &isolated_options())
-                .ok()
-                .map(|tree| tree.size())
-                .filter(|size| size.width() >= 1.0 && size.height() >= 1.0)
-                .map(|size| (size.width().ceil() as u32, size.height().ceil() as u32));
-            self.size = Some((self.revision, size));
-        }
-        self.size.and_then(|(_, size)| size)
+    }
+
+    /// The size the source declares, in pixels. `None` when it does not
+    /// render. This waits for the drawing; the view does not.
+    pub fn natural_size(&mut self) -> Option<(u32, u32)> {
+        self.render();
+        self.drawn_size()
     }
 
     /// The reason the current source does not render, when it does not.
@@ -384,52 +422,125 @@ impl ImageContent {
     }
 }
 
-/// A parsed font shown as a sample.
-#[derive(Debug)]
+/// The sample lines of a font: each text at each of [`FONT_SAMPLE_SIZES`].
+#[must_use]
+pub fn font_samples() -> Vec<FontSample> {
+    [
+        SAMPLE_UPPERCASE,
+        SAMPLE_LOWERCASE,
+        SAMPLE_DIGITS,
+        SAMPLE_PANGRAM,
+    ]
+    .into_iter()
+    .flat_map(|text| {
+        FONT_SAMPLE_SIZES
+            .into_iter()
+            .map(move |size| FontSample { text, size })
+    })
+    .collect()
+}
+
+/// How long a change of the width or the scale waits before the sample of a
+/// font is drawn again.
+const FONT_REDRAW_DELAY: Duration = Duration::from_millis(150);
+
+/// The size a font sample is drawn at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SampleSize {
+    /// Its width, in pixels.
+    width: u32,
+    /// Pixels per point.
+    scale: f32,
+    /// Its longest side, in pixels.
+    side: u32,
+}
+
+impl SampleSize {
+    /// The size of a sample in a view `width` points wide. A view wider than
+    /// the bound is drawn at the bound.
+    fn of(ctx: &egui::Context, width: f32) -> Self {
+        let width = width.max(1.0);
+        let most = ctx.input(|input| input.max_texture_side) as u32;
+        let side = FONT_MAX_SIDE.min(most.max(1));
+        let scale = ctx.pixels_per_point().min(side as f32 / width);
+        Self {
+            width: ((width * scale).floor() as u32).clamp(1, side),
+            scale,
+            side,
+        }
+    }
+}
+
+/// The drawn sample of a font.
+struct Sample {
+    drawn: SampleSize,
+    /// Its size in pixels.
+    size: [u32; 2],
+    /// Its pixels until they are uploaded.
+    upload: Option<ColorImage>,
+    texture: Option<TextureHandle>,
+}
+
+/// A font file shown as a sample, which a process of its own draws: nothing of
+/// the file is read here.
 pub struct FontContent {
     format: FontFormat,
     family: Option<String>,
     style: Option<String>,
-    file_name: String,
-    sfnt: Arc<Vec<u8>>,
-    key: String,
+    path: PathBuf,
+    bytes: Arc<Vec<u8>>,
+    sample: Option<Sample>,
+    drawing: Option<(SampleSize, ViewDrawing)>,
+    /// The size asked for last, and since when, unless it is for new bytes.
+    asked: Option<(SampleSize, Option<Instant>)>,
+    /// It could not be drawn: not tried again for these bytes.
+    failed: Option<MediaFailure>,
+    /// How many drawings were started.
+    draws: u64,
+}
+
+impl std::fmt::Debug for FontContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FontContent")
+            .field("format", &self.format)
+            .field("family", &self.family)
+            .field("style", &self.style)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FontContent {
+    fn new(path: PathBuf, file: FontFile) -> Self {
+        Self {
+            format: file.format,
+            family: None,
+            style: None,
+            path,
+            bytes: Arc::new(file.bytes),
+            sample: None,
+            drawing: None,
+            asked: None,
+            failed: None,
+            draws: 0,
+        }
+    }
+
     /// The heading: sanitized family and style names read from the font, or the
-    /// file name when the font has none.
+    /// file name when the font has none or was not drawn yet.
     #[must_use]
     pub fn title(&self) -> String {
         match (&self.family, &self.style) {
             (Some(family), Some(style)) => format!("{family} {style}"),
             (Some(family), None) => family.clone(),
-            (None, Some(style)) => format!("{} {style}", self.file_name),
-            (None, None) => self.file_name.clone(),
+            (None, Some(style)) => format!("{} {style}", file_name_of(&self.path)),
+            (None, None) => file_name_of(&self.path),
         }
     }
 
     /// The sample lines: each text at each of [`FONT_SAMPLE_SIZES`].
     #[must_use]
     pub fn samples(&self) -> Vec<FontSample> {
-        [
-            SAMPLE_UPPERCASE,
-            SAMPLE_LOWERCASE,
-            SAMPLE_DIGITS,
-            SAMPLE_PANGRAM,
-        ]
-        .into_iter()
-        .flat_map(|text| {
-            FONT_SAMPLE_SIZES
-                .into_iter()
-                .map(move |size| FontSample { text, size })
-        })
-        .collect()
-    }
-
-    /// The private egui family name the sample is drawn with.
-    #[must_use]
-    pub fn family_key(&self) -> &str {
-        &self.key
+        font_samples()
     }
 
     /// The container format.
@@ -438,26 +549,138 @@ impl FontContent {
         self.format
     }
 
-    fn egui_family(&self) -> FontFamily {
-        FontFamily::Name(self.key.as_str().into())
+    /// The pixels of the sample that is shown, and the width and scale it was
+    /// drawn for. `None` until one is drawn.
+    #[must_use]
+    pub fn sample_size(&self) -> Option<([u32; 2], u32, f32)> {
+        let sample = self.sample.as_ref()?;
+        Some((sample.size, sample.drawn.width, sample.drawn.scale))
     }
 
-    /// Registers the font with egui under its private family. It is added to no
-    /// other family and never to the operating system.
-    fn register(&self, ctx: &egui::Context) {
-        ctx.add_font(egui::epaint::text::FontInsert::new(
-            &self.key,
-            FontData::from_owned(self.sfnt.as_ref().clone()),
-            vec![egui::epaint::text::InsertFontFamily {
-                family: self.egui_family(),
-                priority: egui::epaint::text::FontPriority::Highest,
-            }],
-        ));
+    /// How many drawings were started.
+    #[must_use]
+    pub const fn draw_count(&self) -> u64 {
+        self.draws
     }
 
-    fn is_registered(&self, ctx: &egui::Context) -> bool {
-        let family = self.egui_family();
-        ctx.fonts(|fonts| fonts.definitions().families.contains_key(&family))
+    /// Has the sample drawn at `size`, and takes what was drawn: at once for a
+    /// new file, and a moment after the last change of the size.
+    fn draw(&mut self, ctx: &egui::Context, size: SampleSize) {
+        if self.failed.is_some() {
+            return;
+        }
+        if !matches!(&self.asked, Some((asked, _)) if *asked == size) {
+            let first = self.asked.is_none();
+            self.asked = Some((size, (!first).then(Instant::now)));
+            // What is drawn for another size is not waited for.
+            if self
+                .drawing
+                .as_ref()
+                .is_some_and(|(drawn, _)| *drawn != size)
+            {
+                self.drawing = None;
+            }
+        }
+        if self
+            .sample
+            .as_ref()
+            .is_some_and(|sample| sample.drawn == size)
+        {
+            return;
+        }
+        if let Some((drawn, result)) = self
+            .drawing
+            .as_ref()
+            .and_then(|(drawn, drawing)| Some((*drawn, drawing.poll()?)))
+        {
+            self.drawing = None;
+            self.accept(drawn, result);
+            if self
+                .sample
+                .as_ref()
+                .is_some_and(|sample| sample.drawn == size)
+                || self.failed.is_some()
+            {
+                ctx.request_repaint();
+                return;
+            }
+        }
+        match &self.drawing {
+            Some((_, drawing)) => drawing.renew(Some(ctx)),
+            None => {
+                let since = self.asked.and_then(|(_, since)| since);
+                let waited = since.map_or(FONT_REDRAW_DELAY, |since| since.elapsed());
+                if waited < FONT_REDRAW_DELAY {
+                    ctx.request_repaint_after(FONT_REDRAW_DELAY - waited);
+                    return;
+                }
+                let ask = Ask::Font {
+                    format: self.format,
+                    width: size.width,
+                    scale: size.scale,
+                    side: size.side,
+                };
+                let drawing = ViewDrawing::start(ask, Arc::clone(&self.bytes), Some(ctx));
+                self.drawing = Some((size, drawing));
+                self.draws += 1;
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+
+    fn accept(&mut self, drawn: SampleSize, result: Result<Picture, DrawError>) {
+        match result {
+            // It was hidden meanwhile: drawn when it is shown again.
+            Err(DrawError::Lapsed | DrawError::Cancelled) => {}
+            Err(error) => {
+                self.sample = None;
+                self.failed = Some(self.failure(error));
+            }
+            Ok(picture) => {
+                self.family = picture.family;
+                self.style = picture.style;
+                self.sample = Some(Sample {
+                    drawn,
+                    size: picture.image.size.map(|side| side as u32),
+                    upload: Some(picture.image),
+                    texture: None,
+                });
+            }
+        }
+    }
+
+    fn failure(&self, error: DrawError) -> MediaFailure {
+        let label = MediaKind::Font(self.format).label();
+        let size = self.bytes.len() as u64;
+        let (kind, message) = match error {
+            DrawError::TooComplex => (
+                FailureKind::Unsupported,
+                format!("This {label} file ({size} bytes) could not be shown: it takes too much to draw."),
+            ),
+            DrawError::Unavailable | DrawError::Replaced | DrawError::Stopped => (
+                FailureKind::Unreadable,
+                format!(
+                    "This {label} file ({size} bytes) could not be shown: {}.{}",
+                    not_drawn(error),
+                    // A restart is what helps a replaced one.
+                    if error == DrawError::Replaced {
+                        ""
+                    } else {
+                        " Try Refresh."
+                    }
+                ),
+            ),
+            _ => (
+                FailureKind::Corrupt,
+                format!("This {label} file ({size} bytes) could not be decoded; it may be corrupt or truncated."),
+            ),
+        };
+        MediaFailure {
+            path: self.path.clone(),
+            size: Some(size),
+            kind,
+            message,
+        }
     }
 }
 
@@ -638,7 +861,6 @@ impl MediaView {
             content,
         } = item;
         self.size = Some(size);
-        let file_name = file_name_of(&path);
         self.content = match content {
             Decoded::Image(image) => Content::Image(ImageContent {
                 format: image.format,
@@ -656,17 +878,25 @@ impl MediaView {
                 content.set_mode(previous_mode);
                 Content::Svg(content)
             }
-            Decoded::Font(font) => {
-                let key = font_key(&font.sfnt);
-                Content::Font(FontContent {
-                    format: font.format,
-                    family: font.family,
-                    style: font.style,
-                    file_name,
-                    sfnt: Arc::new(font.sfnt),
-                    key,
-                })
+            Decoded::FontFile(file) => {
+                let mut font = FontContent::new(path, file);
+                // What is drawn of the same file stays shown.
+                if let Content::Font(old) = &mut self.content {
+                    if old.failed.is_none() && old.bytes == font.bytes {
+                        font.sample = old.sample.take();
+                        font.family = old.family.take();
+                        font.style = old.style.take();
+                    }
+                }
+                Content::Font(font)
             }
+            // A task hands fonts over undecoded.
+            Decoded::Font(_) => Content::Failed(MediaFailure {
+                path,
+                size: Some(size),
+                kind: FailureKind::Unreadable,
+                message: "The font could not be loaded.".to_owned(),
+            }),
         };
     }
 
@@ -707,15 +937,26 @@ impl MediaView {
     }
 
     /// The meta line: format, pixel dimensions where there are any, and file size.
+    /// For an SVG this waits for the drawing; the view does not.
     pub fn meta_line(&mut self) -> Option<String> {
+        if let Content::Svg(svg) = &mut self.content {
+            if svg.mode == SvgMode::Rendered {
+                svg.render();
+            }
+        }
+        self.meta_so_far()
+    }
+
+    /// The meta line, with the dimensions of an SVG once it is drawn.
+    fn meta_so_far(&self) -> Option<String> {
         let size = theme::format_bytes(self.size?);
         let kind = self.kind()?;
-        let dimensions = match &mut self.content {
+        let dimensions = match &self.content {
             Content::Image(image) => Some((image.width, image.height)),
             // The size of a source being typed is not parsed per keystroke: it
             // is shown with the rendering, not beside the editor.
             Content::Svg(svg) if svg.mode == SvgMode::Source => None,
-            Content::Svg(svg) => svg.natural_size(),
+            Content::Svg(svg) => svg.drawn_size(),
             _ => None,
         };
         let mut parts = vec![kind.label().to_owned()];
@@ -731,6 +972,7 @@ impl MediaView {
     pub const fn failure(&self) -> Option<&MediaFailure> {
         match &self.content {
             Content::Failed(failure) => Some(failure),
+            Content::Font(font) => font.failed.as_ref(),
             _ => None,
         }
     }
@@ -799,7 +1041,13 @@ impl MediaView {
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
         let mut output = MediaUiOutput::default();
-        let meta = self.meta_line();
+        // First, so that the meta line has the size of what is shown.
+        if let Content::Svg(svg) = &mut self.content {
+            if svg.mode == SvgMode::Rendered {
+                svg.draw(Some(ui.ctx()));
+            }
+        }
+        let meta = self.meta_so_far();
         if self.svg().is_some() {
             output.source_requested = self.svg_ui(ui, meta.as_deref());
             return output;
@@ -841,22 +1089,24 @@ impl MediaView {
         }
         let ctx = ui.ctx().clone();
         let revision = svg.revision;
-        // Drawn once per revision: the rendering and its texture are kept, and
-        // nothing is copied while the source stays as it is.
-        svg.render();
-        let stale = !matches!(&svg.texture, Some((seen, _)) if *seen == revision);
+        // Drawn once per revision, away from this thread: the rendering and its
+        // texture are kept, and nothing is copied while the source stays as it
+        // is. Until then no older drawing is shown for it.
+        if !svg.is_current() {
+            // Switched to just now, or still being drawn.
+            ui.label(theme::micro("Rendering\u{2026}"));
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return false;
+        }
         let natural = match &svg.rendered {
             Some((_, Err(message))) => {
                 failure_ui(ui, message);
                 return false;
             }
             Some((_, Ok(image))) => {
-                if stale {
-                    let color = ColorImage::from_rgba_premultiplied(
-                        [image.width as usize, image.height as usize],
-                        &image.rgba,
-                    );
-                    let handle = ctx.load_texture("media-svg", color, TextureOptions::LINEAR);
+                if svg.texture.is_none() {
+                    let pixels = Arc::clone(&image.pixels);
+                    let handle = ctx.load_texture("media-svg", pixels, TextureOptions::LINEAR);
                     svg.texture = Some((revision, handle));
                 }
                 (image.natural_width as f32, image.natural_height as f32)
@@ -875,16 +1125,6 @@ fn file_name_of(path: &Path) -> String {
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     )
-}
-
-/// A private, content-derived egui family name for a font.
-fn font_key(sfnt: &[u8]) -> String {
-    let digest = Sha256::digest(sfnt);
-    let hex: String = digest[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("made-media-font-{hex}")
 }
 
 fn failure_ui(ui: &mut egui::Ui, message: &str) {
@@ -918,27 +1158,43 @@ fn image_ui(ui: &mut egui::Ui, image: &mut ImageContent) {
     }
 }
 
-fn font_ui(ui: &mut egui::Ui, font: &FontContent) {
-    font.register(ui.ctx());
-    ui.add_space(8.0);
-    ui.label(theme::body(font.title()).strong());
-    if !font.is_registered(ui.ctx()) {
-        // The font becomes available at the start of the next pass.
-        ui.ctx().request_repaint();
+fn font_ui(ui: &mut egui::Ui, font: &mut FontContent) {
+    if let Some(failure) = &font.failed {
+        failure_ui(ui, &failure.message);
         return;
     }
+    ui.add_space(8.0);
+    ui.label(theme::body(font.title()).strong());
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for sample in font.samples() {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(sample.text)
-                            .font(FontId::new(sample.size, font.egui_family()))
-                            .color(theme::TEXT_PRIMARY),
-                    )
-                    .wrap(),
-                );
+            let width = ui.available_width();
+            font.draw(ui.ctx(), SampleSize::of(ui.ctx(), width));
+            let Some(sample) = &mut font.sample else {
+                ui.label(theme::micro("Rendering\u{2026}"));
+                return;
+            };
+            if let Some(pixels) = sample.upload.take() {
+                let texture = ui
+                    .ctx()
+                    .load_texture("media-font", pixels, TextureOptions::LINEAR);
+                sample.texture = Some(texture);
             }
+            let Some(texture) = &sample.texture else {
+                return;
+            };
+            // Drawn for the view as it is, one pixel is one pixel. Drawn for
+            // another width, or narrower than a very wide view, it is scaled.
+            let drawn = Vec2::new(sample.size[0] as f32, sample.size[1] as f32);
+            let current = sample.drawn == SampleSize::of(ui.ctx(), width);
+            let scale = if current && sample.drawn.scale == ui.ctx().pixels_per_point() {
+                1.0 / sample.drawn.scale
+            } else {
+                width / drawn.x
+            };
+            ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                texture.id(),
+                drawn * scale,
+            )));
         });
 }

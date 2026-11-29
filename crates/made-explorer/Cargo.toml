@@ -10,6 +10,10 @@ publish.workspace = true
 # WOFF2). Off by default: `made-remote` links this crate for media
 # classification and the size cap only and must not pull in the decoders.
 media-decode = ["dep:image", "dep:ttf-parser", "dep:wuff"]
+# Markdown and HTML parsers for the UI-neutral markup document model. Off by
+# default for the same reason as `media-decode`: `made-remote` must not link
+# the parsers.
+markup = ["dep:comrak", "dep:html5gum"]
 
 [dependencies]
 # The temporary file of a save: permissions and ownership are OS code.
@@ -31,6 +35,11 @@ ttf-parser = { version = "0.25", default-features = false, features = [
     "std",
 ], optional = true }
 wuff = { version = "0.2", optional = true }
+# CommonMark and GFM parser (BSD-2-Clause). Default features off: no syntect,
+# no CLI. Made's own highlighter stays the only grammar source.
+comrak = { version = "1.2", default-features = false, optional = true }
+# WHATWG HTML tokenizer (MIT), without the html5ever tree builder.
+html5gum = { version = "0.9", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile = "3"

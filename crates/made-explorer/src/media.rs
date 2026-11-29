@@ -447,6 +447,24 @@ pub mod decode {
         pub editable: bool,
     }
 
+    /// A font file as it was read. Nothing in it was looked at: that is for
+    /// the process that draws it.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct FontFile {
+        /// The container its extension names.
+        pub format: FontFormat,
+        /// The whole file.
+        pub bytes: Vec<u8>,
+    }
+
+    impl std::fmt::Debug for FontFile {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FontFile")
+                .field("format", &self.format)
+                .finish_non_exhaustive()
+        }
+    }
+
     /// A parsed font, as plain sfnt bytes plus sanitized names.
     #[derive(Clone, PartialEq, Eq)]
     pub struct DecodedFont {
@@ -479,6 +497,8 @@ pub mod decode {
         Svg(DecodedSvg),
         /// A font.
         Font(DecodedFont),
+        /// A font that was not decoded.
+        FontFile(FontFile),
     }
 
     /// A media file that decoded.
@@ -542,7 +562,32 @@ pub mod decode {
 
     /// Reads `path` under the guard and decodes it, on the calling thread.
     pub fn load_and_decode(loader: &MediaLoader, path: impl AsRef<Path>) -> MediaOutcome {
-        match loader.load(path.as_ref()) {
+        load_and(loader, path.as_ref(), decode)
+    }
+
+    /// Decodes `file`, unless it is a font: a font goes undecoded to the
+    /// process that draws it.
+    fn decode_for_view(file: MediaFile) -> MediaOutcome {
+        match file.kind {
+            MediaKind::Font(format) => MediaOutcome::Ready(MediaItem {
+                path: file.path,
+                size: file.size,
+                kind: file.kind,
+                content: Decoded::FontFile(FontFile {
+                    format,
+                    bytes: file.bytes,
+                }),
+            }),
+            MediaKind::Image(_) | MediaKind::Svg => decode(file),
+        }
+    }
+
+    fn load_and(
+        loader: &MediaLoader,
+        path: &Path,
+        decode: fn(MediaFile) -> MediaOutcome,
+    ) -> MediaOutcome {
+        match loader.load(path) {
             MediaLoad::Loaded(file) => decode(file),
             MediaLoad::NotMedia { path } => MediaOutcome::Failed(MediaFailure {
                 path,
@@ -666,7 +711,7 @@ pub mod decode {
                 ),
             )
         };
-        let reader = ImageReader::new(Cursor::new(bytes))
+        let mut reader = ImageReader::new(Cursor::new(bytes))
             .with_guessed_format()
             .map_err(|_| corrupt(label, size))?;
         let guessed = reader
@@ -677,6 +722,14 @@ pub mod decode {
             return Err(mismatch());
         }
 
+        // The allocation limit goes in before the decoder reads the header
+        // chunks: a PNG `iCCP` profile inflates there, ahead of any dimension
+        // check, and with the default limit a 1 MB file peaked above 500 MB.
+        // The side limits stay with the explicit check below, which names the
+        // declared size.
+        let mut limits = Limits::default();
+        limits.max_alloc = Some(MAX_IMAGE_PIXEL_BYTES);
+        reader.limits(limits);
         let mut decoder = reader
             .into_decoder()
             .map_err(|error| image_error(&error, label, size))?;
@@ -690,6 +743,8 @@ pub mod decode {
             return Err(too_many_pixels(width, height, size));
         }
 
+        // The decoded frame can differ from the declared canvas (the largest
+        // ICO entry, an animation frame), so the side limits apply to it too.
         let mut limits = Limits::default();
         limits.max_image_width = Some(MAX_IMAGE_SIDE);
         limits.max_image_height = Some(MAX_IMAGE_SIDE);
@@ -792,7 +847,7 @@ pub mod decode {
         first
     }
 
-    /// One background load and decode.
+    /// One background load and decode. A font is loaded only.
     ///
     /// The work runs on its own thread; the UI thread polls for the single
     /// outcome. A decoder that panics yields a safe failure instead of taking
@@ -818,7 +873,7 @@ pub mod decode {
             let _ = thread::Builder::new()
                 .name("made-media-decode".to_owned())
                 .spawn(move || {
-                    let _ = sender.send(load_and_decode(&loader, worker_path));
+                    let _ = sender.send(load_and(&loader, &worker_path, decode_for_view));
                 });
             Self {
                 receiver,
@@ -837,7 +892,7 @@ pub mod decode {
             let _ = thread::Builder::new()
                 .name("made-media-decode".to_owned())
                 .spawn(move || {
-                    let _ = sender.send(decode(file));
+                    let _ = sender.send(decode_for_view(file));
                 });
             Self {
                 receiver,
