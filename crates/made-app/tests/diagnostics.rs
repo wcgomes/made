@@ -1,5 +1,8 @@
 //! Diagnostics tests: required fields, token redaction, bounded logs, copy.
 
+#[cfg(unix)]
+mod private_home;
+
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -1950,6 +1953,7 @@ recent log:\n";
     fn isolated(name: &str) -> bool {
         use std::os::unix::fs::PermissionsExt;
         if std::env::var_os("MADE_DIAGNOSTICS_CHILD").is_some() {
+            crate::private_home::require();
             return false;
         }
         let home = tempfile::tempdir().unwrap();
@@ -1970,7 +1974,9 @@ recent log:\n";
         if std::fs::hard_link(&current, &executable).is_err() {
             std::fs::copy(&current, &executable).unwrap();
         }
-        let output = std::process::Command::new(&executable)
+        let mut command = std::process::Command::new(&executable);
+        crate::private_home::mark(&mut command, home.path());
+        let output = command
             .args(["--exact", name, "--nocapture"])
             .env("MADE_DIAGNOSTICS_CHILD", "1")
             .env("HOME", home.path())
@@ -1989,7 +1995,7 @@ recent log:\n";
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)

@@ -17,6 +17,7 @@
 //! recorders below never see another test.
 #![cfg(unix)]
 
+mod private_home;
 mod support;
 
 use std::any::Any;
@@ -506,6 +507,7 @@ fn executable(path: &Path, body: &str) {
 /// first on `PATH`. Returns `true` in the parent after the child passed.
 fn isolated(name: &str) -> bool {
     if std::env::var_os(CHILD_ENV).is_some() {
+        private_home::require();
         return false;
     }
     let home = tempfile::tempdir().unwrap();
@@ -548,6 +550,7 @@ fn isolated(name: &str) -> bool {
     let paths = std::iter::once(bin).chain(host);
     let plugins = support::StagedPlugins::stage("fake-integration");
     let mut command = Command::new(std::env::current_exe().unwrap());
+    private_home::mark(&mut command, home.path());
     command
         .args(["--exact", name, "--nocapture"])
         .env(CHILD_ENV, "1")
@@ -568,7 +571,8 @@ fn isolated(name: &str) -> bool {
         .env_remove(made_bridge::config::CONFIG_CONTENT_ENV);
     let (status, stdout, stderr) = output_within(&mut command, CHILD_TIMEOUT);
     assert!(
-        status.is_some_and(|status| status.success()),
+        status.is_some_and(|status| status.success())
+            && String::from_utf8_lossy(&stdout).contains("1 passed"),
         "{name} {}\n{}\n{}",
         if status.is_some() {
             "failed"
@@ -950,6 +954,9 @@ fn launch_entries(mut model: AppModel) -> Vec<IntegrationRef> {
 
 #[test]
 fn launch_buttons_follow_the_list_with_and_without_detection() {
+    if isolated("launch_buttons_follow_the_list_with_and_without_detection") {
+        return;
+    }
     let model = |list, found: &[IntegrationRef]| {
         AppModel::from_launch(
             screen_launch(),
@@ -1509,6 +1516,9 @@ fn rows_about_report_and_markers_follow_the_list() {
 
 #[test]
 fn menu_and_launch_output_is_exactly_the_lists_entries() {
+    if isolated("menu_and_launch_output_is_exactly_the_lists_entries") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     for program in ["opencode", "grok", "claude", "made-fake-agent"] {
         executable(&temp.path().join(program), "#!/bin/sh\n");

@@ -12,6 +12,8 @@
 //! below does not change during the refactor; only the adapter block does.
 #![cfg(unix)]
 
+mod private_home;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -84,6 +86,7 @@ fn write_file(path: &Path, content: &str) {
 /// passed.
 fn isolated(test: &str, layout: Layout) -> bool {
     if std::env::var_os(CHILD_ENV).is_some() {
+        private_home::require();
         return false;
     }
     let home = tempfile::tempdir().unwrap();
@@ -113,7 +116,9 @@ fn isolated(test: &str, layout: Layout) -> bool {
         fs::create_dir_all(directory).unwrap();
     }
     fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
-    let output = Command::new(&executable)
+    let mut command = Command::new(&executable);
+    private_home::mark(&mut command, home.path());
+    let output = command
         .args(["--exact", test, "--nocapture"])
         .env(CHILD_ENV, "1")
         .env(
@@ -136,7 +141,7 @@ fn isolated(test: &str, layout: Layout) -> bool {
         .output()
         .unwrap();
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)

@@ -3,6 +3,7 @@
 //! application flows around it.
 
 mod file_view_harness;
+mod private_home;
 mod support;
 
 use std::fs;

@@ -1,4 +1,5 @@
 //! Real-process ownership and hidden-runtime regression tests.
+mod private_home;
 mod support;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,7 @@ fn isolated_with_askpass(name: &str) -> bool {
 
 fn isolated_child(name: &str, expected_opencode_launches: usize, askpass: bool) -> bool {
     if std::env::var_os("MADE_WORKSPACE_TEST_CHILD").is_some() {
+        private_home::require();
         return false;
     }
     let home = tempfile::tempdir().unwrap();
@@ -74,6 +76,7 @@ fn isolated_child(name: &str, expected_opencode_launches: usize, askpass: bool) 
     #[cfg(not(unix))]
     let _ = askpass;
     let mut command = std::process::Command::new(exe);
+    private_home::mark(&mut command, home.path());
     command
         .args(["--exact", name, "--nocapture"])
         .env("MADE_WORKSPACE_TEST_CHILD", "1")
@@ -132,7 +135,7 @@ fn isolated_child(name: &str, expected_opencode_launches: usize, askpass: bool) 
     );
     let output = command.output().unwrap();
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -158,6 +161,7 @@ fn isolated_child(name: &str, expected_opencode_launches: usize, askpass: bool) 
 #[cfg(unix)]
 fn isolated_menu_launch(name: &str) -> bool {
     if std::env::var_os("MADE_WORKSPACE_TEST_CHILD").is_some() {
+        private_home::require();
         return false;
     }
     let home = tempfile::tempdir().unwrap();
@@ -202,6 +206,7 @@ fn isolated_menu_launch(name: &str) -> bool {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    private_home::mark(&mut command, home.path());
     command
         .args(["--exact", name, "--nocapture"])
         .env("MADE_WORKSPACE_TEST_CHILD", "1")
@@ -239,7 +244,7 @@ fn isolated_menu_launch(name: &str) -> bool {
     );
     let output = command.output().unwrap();
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -2953,6 +2958,7 @@ fn menu_launched_grok_gets_no_plugin_config_and_opencode_still_does() {
 #[cfg(unix)]
 fn isolated_failed_plugin_install(name: &str) -> bool {
     if std::env::var_os("MADE_WORKSPACE_TEST_CHILD").is_some() {
+        private_home::require();
         return false;
     }
     let home = tempfile::tempdir().unwrap();
@@ -2993,6 +2999,7 @@ sleep 30\n",
     let path = std::env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    private_home::mark(&mut command, home.path());
     command
         .args(["--exact", name, "--nocapture"])
         .env("MADE_WORKSPACE_TEST_CHILD", "1")
@@ -3036,7 +3043,7 @@ sleep 30\n",
     support::stage_shipped_claude_plugin();
     let output = command.output().unwrap();
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -3240,6 +3247,7 @@ fn grok_ssh_requires_detection_and_launches_remote_grok_directly() {
         file_ops: false,
         git_diff: false,
         git_branches: false,
+        git_discard: false,
     };
     let no_grok_capabilities = Capabilities {
         grok: false,
@@ -3382,6 +3390,7 @@ fn grok_install_consent_is_explicit_bounded_and_withdrawable() {
         file_ops: false,
         git_diff: false,
         git_branches: false,
+        git_discard: false,
     };
     let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
     let id = model
@@ -3523,6 +3532,7 @@ fn grok_install_approval_is_gated_until_the_companion_is_provisioned() {
                 file_ops: false,
                 git_diff: false,
                 git_branches: false,
+                git_discard: false,
             }),
         )
         .expect("probe result records");
@@ -3576,6 +3586,7 @@ fn grok_install_attempts_stay_independent_across_servers() {
         file_ops: false,
         git_diff: false,
         git_branches: false,
+        git_discard: false,
     };
     let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
     let server_a = model
@@ -3789,6 +3800,7 @@ fn remote_update_model_for(
                     file_ops: false,
                     git_diff: false,
                     git_branches: false,
+                    git_discard: false,
                 }),
             )
             .expect("probe result records");
@@ -4131,7 +4143,7 @@ fn update_tests_never_write_the_host_app_data_registry() {
         command.env_remove(made_platform::SHELL_ENV);
         let output = command.output().unwrap();
         assert!(
-            output.status.success(),
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "{name} failed in the canary HOME:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -4165,6 +4177,7 @@ fn claude_ssh_requires_detection_and_launches_remote_claude_directly() {
         file_ops: false,
         git_diff: false,
         git_branches: false,
+        git_discard: false,
     };
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("project");
@@ -5487,6 +5500,7 @@ fn a_remote_tui_that_vanished_before_launch_fails_scoped_and_starts_nothing_loca
         file_ops: false,
         git_diff: false,
         git_branches: false,
+        git_discard: false,
     };
     model.hold_ssh_probe_result(server, Ok(detected)).unwrap();
     open(&mut model, &root);

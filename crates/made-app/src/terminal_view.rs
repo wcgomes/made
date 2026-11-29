@@ -2326,6 +2326,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_input_with_a_line_break_counts_as_submitted() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::only_input_with_a_line_break_counts_as_submitted",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = made_platform::host_platform();
         let mut pane = TerminalPane::spawn(
@@ -2355,6 +2360,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn input_resets_the_cursor_blink_epoch() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::input_resets_the_cursor_blink_epoch",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = made_platform::host_platform();
         let mut pane = TerminalPane::spawn(
@@ -2487,6 +2497,11 @@ mod tests {
 
     #[test]
     fn focus_gain_resets_the_cursor_blink_epoch() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::focus_gain_resets_the_cursor_blink_epoch",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = made_platform::host_platform();
         let mut pane = TerminalPane::spawn(&platform, PtyOptions::new(temp.path())).unwrap();
@@ -2586,6 +2601,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn input_latency_waits_for_a_painted_echo_not_background_output() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::input_latency_waits_for_a_painted_echo_not_background_output",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = made_platform::host_platform();
         let mut pane = TerminalPane::spawn(
@@ -2689,6 +2709,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wouldblock_input_is_buffered_for_retry() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::wouldblock_input_is_buffered_for_retry",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = made_platform::host_platform();
         let mut pane = TerminalPane::spawn(
@@ -2794,6 +2819,11 @@ mod tests {
 
     #[test]
     fn relaunch_in_place_stops_draining_a_writer_left_behind() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::relaunch_in_place_stops_draining_a_writer_left_behind",
+        ) {
+            return;
+        }
         let (pane, elapsed) = relaunch_past(|| Box::new(PacedWriter { marker_sent: false }));
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
         assert!(all_text(&pane).contains("drain-marker"));
@@ -2805,6 +2835,11 @@ mod tests {
 
     #[test]
     fn relaunch_in_place_stops_waiting_for_a_quiet_holder() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::relaunch_in_place_stops_waiting_for_a_quiet_holder",
+        ) {
+            return;
+        }
         let (_, elapsed) = relaunch_past(|| Box::new(QuietHolder));
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     }
@@ -2812,6 +2847,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn relaunch_in_place_resets_the_scroll_region_and_keeps_the_cursor() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::relaunch_in_place_resets_the_scroll_region_and_keeps_the_cursor",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = made_platform::host_platform();
         let stand_in = |script: &str| {
@@ -2849,6 +2889,11 @@ mod tests {
 
     #[test]
     fn relaunch_clears_focus_ime_and_pending_input() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::relaunch_clears_focus_ime_and_pending_input",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = made_platform::host_platform();
         let mut pane = TerminalPane::spawn(
@@ -2901,6 +2946,11 @@ mod tests {
 
     #[test]
     fn click_does_not_select_or_copy_and_a_drag_to_another_cell_does() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::click_does_not_select_or_copy_and_a_drag_to_another_cell_does",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = made_platform::host_platform();
         let mut log = DiagnosticLog::new();
@@ -3016,6 +3066,11 @@ mod tests {
 
     #[test]
     fn typing_clears_an_existing_terminal_selection() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::typing_clears_an_existing_terminal_selection",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = made_platform::host_platform();
         let mut log = DiagnosticLog::new();
@@ -3132,6 +3187,11 @@ mod tests {
 
     #[test]
     fn shift_drag_in_a_mouse_reporting_tui_selects_locally() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::shift_drag_in_a_mouse_reporting_tui_selects_locally",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = made_platform::host_platform();
         let mut log = DiagnosticLog::new();
@@ -3448,6 +3508,11 @@ mod tests {
 
     #[test]
     fn native_image_paste_forwards_ctrl_v_without_a_notice() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::native_image_paste_forwards_ctrl_v_without_a_notice",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = test_platform(
             &temp,
@@ -3479,6 +3544,11 @@ mod tests {
 
     #[test]
     fn local_osc52_copy_reaches_the_clipboard() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::local_osc52_copy_reaches_the_clipboard",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let mut platform = test_platform(&temp, TestClipboardState::default());
         platform.output = || {
@@ -3507,6 +3577,11 @@ mod tests {
 
     #[test]
     fn path_image_paste_writes_a_bracketed_absolute_png_path() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::path_image_paste_writes_a_bracketed_absolute_png_path",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = test_platform(
             &temp,
@@ -3545,6 +3620,11 @@ mod tests {
 
     #[test]
     fn text_only_clipboard_still_pastes_text_in_both_modes() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::text_only_clipboard_still_pastes_text_in_both_modes",
+        ) {
+            return;
+        }
         for mode in [PasteMode::Native, PasteMode::Path] {
             let temp = tempfile::tempdir().unwrap();
             let platform = test_platform(
@@ -3567,6 +3647,11 @@ mod tests {
 
     #[test]
     fn image_read_failure_falls_back_to_readable_text() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::image_read_failure_falls_back_to_readable_text",
+        ) {
+            return;
+        }
         for mode in [PasteMode::Native, PasteMode::Path] {
             let temp = tempfile::tempdir().unwrap();
             let platform = test_platform(
@@ -3589,6 +3674,11 @@ mod tests {
 
     #[test]
     fn path_fallback_refuses_an_oversized_image_without_writing() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::path_fallback_refuses_an_oversized_image_without_writing",
+        ) {
+            return;
+        }
         let oversize = ClipboardImage::new(MAX_CLIPBOARD_IMAGE_SIDE + 1, 1, vec![0; 4])
             .expect_err("the test image must exceed the side limit")
             .to_string();
@@ -3616,6 +3706,11 @@ mod tests {
 
     #[test]
     fn empty_and_unreadable_clipboards_show_a_notice_without_panicking() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::empty_and_unreadable_clipboards_show_a_notice_without_panicking",
+        ) {
+            return;
+        }
         for mode in [PasteMode::Native, PasteMode::Path] {
             let temp = tempfile::tempdir().unwrap();
             let platform = test_platform(&temp, TestClipboardState::default());
@@ -3809,6 +3904,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_clean_exit_never_paints_the_exit_banner() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::a_clean_exit_never_paints_the_exit_banner",
+        ) {
+            return;
+        }
         for target in [
             TerminalTarget::Shell,
             TerminalTarget::Tui(crate::integrations::CLAUDE_CODE),
@@ -3825,6 +3925,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_unclean_exit_paints_the_exit_banner() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::an_unclean_exit_paints_the_exit_banner",
+        ) {
+            return;
+        }
         let (_, exited) = exit_frames("exit 3", TerminalTarget::Shell);
         assert!(exited.contains("Shell exited (exit code 3)."), "{exited}");
         assert!(exited.contains("Restart shell"), "{exited}");
@@ -3861,6 +3966,11 @@ mod tests {
 
     #[test]
     fn terminal_body_surface_switches_with_alternate_screen() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::terminal_body_surface_switches_with_alternate_screen",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = made_platform::host_platform();
         let mut pane = TerminalPane::spawn(
@@ -3939,6 +4049,11 @@ mod tests {
 
     #[test]
     fn terminal_focus_locks_navigation_keys_and_f6_requests_focus_exit() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::terminal_focus_locks_navigation_keys_and_f6_requests_focus_exit",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = made_platform::host_platform();
         let mut pane = TerminalPane::spawn(
@@ -4011,6 +4126,9 @@ mod tests {
 
     #[test]
     fn hiding_a_terminal_resets_drag_focus_and_ime_without_touching_its_process() {
+        if crate::isolated_home::isolated("terminal_view::tests::hiding_a_terminal_resets_drag_focus_and_ime_without_touching_its_process") {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = made_platform::host_platform();
         let mut pane = TerminalPane::spawn(&platform, PtyOptions::new(temp.path())).unwrap();
@@ -4043,6 +4161,11 @@ mod tests {
 
     #[test]
     fn only_a_focused_drawn_terminal_requests_ime() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::only_a_focused_drawn_terminal_requests_ime",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let platform = made_platform::host_platform();
         let mut pane = TerminalPane::spawn(&platform, PtyOptions::new(temp.path())).unwrap();

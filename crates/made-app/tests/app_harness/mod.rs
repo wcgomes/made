@@ -122,8 +122,14 @@ impl AppHarness {
             .unwrap_or_else(|| panic!("widget {id:?} was not rendered"))
     }
 
+    /// Click `id` after it has been seen for longer than any confirming action
+    /// waits before it acts.
     pub fn click(&mut self, id: egui::Id) {
         self.settle();
+        for _ in 0..6 {
+            self.time += 0.1;
+            self.render();
+        }
         let position = self.response(id).rect.center();
         self.render_events(vec![egui::Event::PointerMoved(position)]);
         self.render_events(vec![pointer_button(position, true)]);
@@ -160,6 +166,7 @@ impl Drop for AppHarness {
 /// state. Returns `true` in the parent (the child already ran the test).
 pub fn isolated(name: &str) -> bool {
     if std::env::var_os("MADE_UI_MODEL_CHILD").is_some() {
+        crate::private_home::require();
         return false;
     }
     let home = tempfile::tempdir().unwrap();
@@ -176,6 +183,7 @@ pub fn isolated(name: &str) -> bool {
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    crate::private_home::mark(&mut command, home.path());
     command
         .args(["--exact", name, "--nocapture"])
         .env("MADE_UI_MODEL_CHILD", "1")
@@ -201,10 +209,10 @@ pub fn isolated(name: &str) -> bool {
         plugins.package("opencode-made"),
     );
     let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
     true

@@ -5,6 +5,7 @@ mod app_harness;
 mod git_pane;
 mod git_repo;
 mod painted;
+mod private_home;
 mod support;
 
 use std::fs;
@@ -187,6 +188,9 @@ fn hunks_of(diff: &GitDiff) -> Vec<made_app::worktree::DiffHunk> {
 
 #[test]
 fn unified_rows_carry_context_old_and_new_numbers_and_markers() {
+    if isolated("unified_rows_carry_context_old_and_new_numbers_and_markers") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let hunks = hunks_of(&read(&root, DiffSide::WorkingTree, "a.txt"));
@@ -217,6 +221,9 @@ fn unified_rows_carry_context_old_and_new_numbers_and_markers() {
 
 #[test]
 fn side_by_side_rows_are_aligned_with_filler_where_a_side_has_no_line() {
+    if isolated("side_by_side_rows_are_aligned_with_filler_where_a_side_has_no_line") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = repo(
         temp.path(),
@@ -259,6 +266,9 @@ fn side_by_side_rows_are_aligned_with_filler_where_a_side_has_no_line() {
 
 #[test]
 fn a_changed_row_opens_a_unified_diff_with_markers_numbers_and_the_header() {
+    if isolated("a_changed_row_opens_a_unified_diff_with_markers_numbers_and_the_header") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -333,6 +343,9 @@ fn a_changed_row_opens_a_unified_diff_with_markers_numbers_and_the_header() {
 
 #[test]
 fn the_toggle_selects_side_by_side_for_every_diff_until_the_application_restarts() {
+    if isolated("the_toggle_selects_side_by_side_for_every_diff_until_the_application_restarts") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -372,6 +385,9 @@ fn the_toggle_selects_side_by_side_for_every_diff_until_the_application_restarts
 
 #[test]
 fn side_by_side_columns_scroll_vertically_together() {
+    if isolated("side_by_side_columns_scroll_vertically_together") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = repo(
         temp.path(),
@@ -432,6 +448,9 @@ fn side_by_side_columns_scroll_vertically_together() {
 
 #[test]
 fn a_partially_staged_file_shows_only_the_change_of_each_section() {
+    if isolated("a_partially_staged_file_shows_only_the_change_of_each_section") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -479,6 +498,9 @@ fn a_partially_staged_file_shows_only_the_change_of_each_section() {
 
 #[test]
 fn untracked_deleted_and_renamed_files_show_their_whole_change() {
+    if isolated("untracked_deleted_and_renamed_files_show_their_whole_change") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -538,6 +560,9 @@ fn untracked_deleted_and_renamed_files_show_their_whole_change() {
 
 #[test]
 fn a_binary_change_says_so_and_shows_no_bytes() {
+    if isolated("a_binary_change_says_so_and_shows_no_bytes") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = repo(
         temp.path(),
@@ -557,6 +582,9 @@ fn a_binary_change_says_so_and_shows_no_bytes() {
 
 #[test]
 fn a_diff_over_two_mebibytes_says_how_large_it_is() {
+    if isolated("a_diff_over_two_mebibytes_says_how_large_it_is") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = repo(temp.path(), &[("big.txt", b"start\n")]);
     fs::write(root.join("big.txt"), "x".repeat(3 * 1024 * 1024) + "\n").unwrap();
@@ -574,6 +602,9 @@ fn a_diff_over_two_mebibytes_says_how_large_it_is() {
 #[cfg(unix)]
 #[test]
 fn a_change_of_the_file_mode_alone_states_the_old_and_new_mode() {
+    if isolated("a_change_of_the_file_mode_alone_states_the_old_and_new_mode") {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let root = repo(temp.path(), &[("run.sh", b"echo hi\n")]);
@@ -590,6 +621,9 @@ fn a_change_of_the_file_mode_alone_states_the_old_and_new_mode() {
 
 #[test]
 fn a_submodule_change_shows_the_previous_and_new_commit_ids() {
+    if isolated("a_submodule_change_shows_the_previous_and_new_commit_ids") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -618,6 +652,9 @@ fn a_submodule_change_shows_the_previous_and_new_commit_ids() {
 
 #[test]
 fn a_failed_diff_read_shows_diff_unavailable_and_blocks_nothing() {
+    if isolated("a_failed_diff_read_shows_diff_unavailable_and_blocks_nothing") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::with_reads(
@@ -644,6 +681,9 @@ fn a_failed_diff_read_shows_diff_unavailable_and_blocks_nothing() {
 
 #[test]
 fn a_diff_follows_the_change_and_ends_at_no_changes() {
+    if isolated("a_diff_follows_the_change_and_ends_at_no_changes") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -675,6 +715,9 @@ fn a_diff_follows_the_change_and_ends_at_no_changes() {
 
 #[test]
 fn a_status_read_re_reads_the_open_diff_silently_and_keeps_identical_rows() {
+    if isolated("a_status_read_re_reads_the_open_diff_silently_and_keeps_identical_rows") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -729,6 +772,9 @@ fn diff_lines(pane: &GitPane) -> Vec<String> {
 
 #[test]
 fn staging_one_hunk_outside_made_updates_the_open_changes_diff() {
+    if isolated("staging_one_hunk_outside_made_updates_the_open_changes_diff") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = two_hunk_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -761,6 +807,9 @@ fn staging_one_hunk_outside_made_updates_the_open_changes_diff() {
 
 #[test]
 fn staging_more_outside_made_updates_the_open_staged_diff() {
+    if isolated("staging_more_outside_made_updates_the_open_staged_diff") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -786,6 +835,9 @@ fn staging_more_outside_made_updates_the_open_staged_diff() {
 
 #[test]
 fn a_change_that_moves_to_another_section_is_read_again_or_gone() {
+    if isolated("a_change_that_moves_to_another_section_is_read_again_or_gone") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -802,6 +854,9 @@ fn a_change_that_moves_to_another_section_is_read_again_or_gone() {
 
 #[test]
 fn a_late_answer_does_not_bring_back_a_change_that_is_gone() {
+    if isolated("a_late_answer_does_not_bring_back_a_change_that_is_gone") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -879,6 +934,9 @@ fn text_diff(lines: Vec<(DiffLineKind, &str)>) -> GitDiff {
 
 #[test]
 fn hostile_diff_content_is_shown_sanitized_and_bounded() {
+    if isolated("hostile_diff_content_is_shown_sanitized_and_bounded") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -936,6 +994,11 @@ fn hostile_diff_content_is_shown_sanitized_and_bounded() {
 
 #[test]
 fn a_large_diff_builds_its_rows_off_the_ui_thread_and_keeps_them_across_toggles_and_rereads() {
+    if isolated(
+        "a_large_diff_builds_its_rows_off_the_ui_thread_and_keeps_them_across_toggles_and_rereads",
+    ) {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -1032,6 +1095,9 @@ fn a_build_that_is_no_longer_wanted_stops_early() {
 
 #[test]
 fn a_replaced_diff_discards_the_build_of_the_one_it_replaced() {
+    if isolated("a_replaced_diff_discards_the_build_of_the_one_it_replaced") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -1100,6 +1166,9 @@ fn a_diff_hashes_to_the_same_fingerprint_exactly_when_it_shows_the_same() {
 
 #[test]
 fn an_answer_for_another_diff_is_never_shown() {
+    if isolated("an_answer_for_another_diff_is_never_shown") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -1125,6 +1194,9 @@ fn an_answer_for_another_diff_is_never_shown() {
 
 #[test]
 fn open_file_opens_the_editable_file_view_and_the_explorer_stays_on_the_git_view() {
+    if isolated("open_file_opens_the_editable_file_view_and_the_explorer_stays_on_the_git_view") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -1147,6 +1219,9 @@ fn open_file_opens_the_editable_file_view_and_the_explorer_stays_on_the_git_view
 
 #[test]
 fn close_returns_to_the_terminal_and_a_copy_puts_the_path_on_the_clipboard() {
+    if isolated("close_returns_to_the_terminal_and_a_copy_puts_the_path_on_the_clipboard") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -1168,6 +1243,9 @@ fn close_returns_to_the_terminal_and_a_copy_puts_the_path_on_the_clipboard() {
 
 #[test]
 fn the_diff_offers_no_stage_unstage_discard_or_revert_by_pointer_or_keyboard() {
+    if isolated("the_diff_offers_no_stage_unstage_discard_or_revert_by_pointer_or_keyboard") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -1211,6 +1289,9 @@ fn the_diff_offers_no_stage_unstage_discard_or_revert_by_pointer_or_keyboard() {
 
 #[test]
 fn the_compact_header_keeps_the_toggle_and_close_reachable() {
+    if isolated("the_compact_header_keeps_the_toggle_and_close_reachable") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::sized(
@@ -1240,6 +1321,9 @@ fn the_compact_header_keeps_the_toggle_and_close_reachable() {
 
 #[test]
 fn a_directory_row_opens_no_diff_and_no_file_view() {
+    if isolated("a_directory_row_opens_no_diff_and_no_file_view") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = repo(temp.path(), &[("a.txt", b"a\n")]);
     // A nested repository is listed by git as one directory.
@@ -1269,6 +1353,9 @@ fn a_directory_row_opens_no_diff_and_no_file_view() {
 
 #[test]
 fn a_merge_changes_row_opens_the_working_tree_file_with_its_markers_for_resolution() {
+    if isolated("a_merge_changes_row_opens_the_working_tree_file_with_its_markers_for_resolution") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = repo(temp.path(), &[("c.txt", b"base\n")]);
     git(&root, &["checkout", "-q", "-b", "other"]);
@@ -1323,6 +1410,9 @@ fn a_merge_changes_row_opens_the_working_tree_file_with_its_markers_for_resoluti
 
 #[test]
 fn a_git_view_row_asks_before_replacing_a_document_with_unsaved_edits() {
+    if isolated("a_git_view_row_asks_before_replacing_a_document_with_unsaved_edits") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -1354,6 +1444,9 @@ fn a_git_view_row_asks_before_replacing_a_document_with_unsaved_edits() {
 
 #[test]
 fn a_root_change_keeps_no_diff() {
+    if isolated("a_root_change_keeps_no_diff") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut pane = GitPane::new(&root);
@@ -1371,6 +1464,9 @@ fn a_root_change_keeps_no_diff() {
 
 #[test]
 fn a_diff_answer_from_before_a_root_change_is_dropped() {
+    if isolated("a_diff_answer_from_before_a_root_change_is_dropped") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = mixed_repo(temp.path());
     let mut reads = GitDiffReads::new(GitRunner::with_program("git"));

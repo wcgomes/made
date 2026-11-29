@@ -4,7 +4,10 @@
 //! The fake `grok` and `GROK_HOME` live under a temporary directory. Nothing
 //! here writes the user's real `~/.grok`.
 
+mod isolated_home;
 mod support;
+
+use isolated_home::{isolated, private_home};
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -21,6 +24,7 @@ use made_platform::{AppPaths, PathsInputs, PlatformFamily};
 #[test]
 fn shipped_grok_plugin_install_follows_the_detected_version() {
     if std::env::var_os("MADE_GROK_PLUGIN_CASE").is_some() {
+        private_home::require();
         run_case();
         return;
     }
@@ -37,6 +41,11 @@ fn shipped_grok_plugin_install_follows_the_detected_version() {
 
 #[test]
 fn development_and_release_builds_resolve_the_staged_grok_plugin_beside_the_install_root() {
+    if isolated(
+        "development_and_release_builds_resolve_the_staged_grok_plugin_beside_the_install_root",
+    ) {
+        return;
+    }
     let root = made_platform::install_root_from_current_executable(PlatformFamily::current())
         .expect("test executable install root");
     let expected = root.join("plugins").join("grok-made");
@@ -55,6 +64,9 @@ fn development_and_release_builds_resolve_the_staged_grok_plugin_beside_the_inst
 
 #[test]
 fn development_build_never_falls_back_to_the_repository_grok_plugin() {
+    if isolated("development_build_never_falls_back_to_the_repository_grok_plugin") {
+        return;
+    }
     let mut inputs = PathsInputs::from_env(PlatformFamily::current());
     inputs.development = true;
     // No executable-derived install root: only the repository fallback remains.
@@ -111,6 +123,7 @@ sleep 30\n",
     let path = std::env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(bin.clone()).chain(std::env::split_paths(&path));
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    private_home::mark(&mut command, home.path());
     command
         .args([
             "--exact",

@@ -3,6 +3,7 @@
 //! editing through egui (B2.1, B2.3).
 
 mod file_view_harness;
+mod private_home;
 mod support;
 
 use std::fs;
@@ -440,7 +441,7 @@ fn a_writable_text_file_opens_editable_with_a_disabled_save_and_no_read_only_lab
 
     let text = output_text(&harness.render());
     for expected in [
-        "PREVIEW",
+        "EDITOR",
         "note.txt",
         "Save",
         "Copy path",
@@ -1336,6 +1337,10 @@ fn text_paints_for_every_visible_line_in_step_with_the_gutter() {
     let file = root.join("README.md");
     let mut harness = PaneHarness::new(&root, 900.0, 1400.0);
     harness.open(&file);
+    // A Markdown file opens rendered; the gutter belongs to its source.
+    harness
+        .pane
+        .set_doc_mode(made_app::rendered_view::DocMode::Source);
     harness.pump_until(|harness| harness.pane.editor_highlight_is_current());
     let output = harness.settle();
 
@@ -1716,6 +1721,7 @@ fn media_pane(temp: &Path, names: &[&str]) -> (PathBuf, PaneHarness) {
 impl PaneHarness {
     /// Open `path` and wait until its media (and, for an SVG, its document) is ready.
     fn open_media(&mut self, path: &Path) {
+        made_app::isolated_render::set_program(env!("CARGO_BIN_EXE_made-app").into());
         self.pane.open_preview(path.to_path_buf());
         self.pump_until(|harness| {
             let ready = harness
@@ -1963,7 +1969,7 @@ fn editing_the_source_updates_the_rendering_and_leaves_the_disk_alone() {
     );
     let image = svg.render().as_ref().expect("edited source renders");
     let at = ((image.height / 2) * image.width + image.width / 2) as usize * 4;
-    assert!(image.rgba[at + 2] > 150 && image.rgba[at] < 80, "blue");
+    assert!(image.rgba()[at + 2] > 150 && image.rgba()[at] < 80, "blue");
     assert_eq!(
         fs::read_to_string(root.join("a.svg")).unwrap(),
         svg_text("#cc2222"),
@@ -2102,8 +2108,7 @@ fn an_invalid_svg_says_so_rendered_and_shows_its_text_as_source() {
     let temp = tempfile::tempdir().unwrap();
     let (root, mut harness) = media_pane(temp.path(), &["malformed.svg"]);
     harness.open_media(&root.join("malformed.svg"));
-    let text = output_text(&harness.render());
-    assert!(text.contains("could not be rendered"), "rendered:\n{text}");
+    harness.pump_until(|harness| output_text(&harness.render()).contains("could not be rendered"));
     harness.pane.set_svg_mode(SvgMode::Source);
     harness.settle();
     assert!(harness.editor_rendered(), "the source stays available");
@@ -2173,4 +2178,70 @@ fn a_plain_text_file_still_opens_in_the_editor_with_no_media_view() {
     harness.open(&root.join("a.txt"));
     assert!(harness.pane.media().is_none());
     assert!(harness.pane.editor_text().is_some());
+}
+
+// ── Header label (A1) ───────────────────────────────────────────────────────
+
+/// The header's mode label in `text`: exactly one of the three.
+fn header_label(text: &str) -> &'static str {
+    let labels: Vec<_> = ["EDITOR", "PREVIEW", "DIFF"]
+        .into_iter()
+        .filter(|label| text.contains(label))
+        .collect();
+    assert_eq!(labels.len(), 1, "one mode label in {text:?}");
+    labels[0]
+}
+
+#[test]
+fn a_text_file_is_labeled_editor_before_and_after_an_edit() {
+    let (_temp, _file, mut harness) = open_note(b"hello\n");
+    assert_eq!(header_label(&output_text(&harness.render())), "EDITOR");
+
+    harness.focus_editor();
+    harness.type_text("x");
+    harness.settle();
+    assert!(harness.pane.has_unsaved_edits());
+    assert_eq!(header_label(&output_text(&harness.render())), "EDITOR");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_text_file_is_labeled_preview_beside_its_read_only_label() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(temp.path(), "ws", &[("locked.txt", b"read me\n")]);
+    let file = root.join("locked.txt");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    if fs::OpenOptions::new().write(true).open(&file).is_ok() {
+        return;
+    }
+    let mut harness = PaneHarness::new(&root, 900.0, 600.0);
+    harness.open(&file);
+
+    let text = output_text(&harness.render());
+    assert_eq!(header_label(&text), "PREVIEW");
+    assert!(text.contains("read-only"), "{text:?}");
+}
+
+#[test]
+fn an_svg_is_a_preview_rendered_and_the_editor_in_source_even_when_edited() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut harness) = media_pane(temp.path(), &["sample.svg"]);
+    harness.open_media(&root.join("sample.svg"));
+    assert_eq!(header_label(&output_text(&harness.render())), "PREVIEW");
+
+    harness.pane.set_svg_mode(SvgMode::Source);
+    harness.settle();
+    assert_eq!(header_label(&output_text(&harness.render())), "EDITOR");
+
+    harness.focus_editor();
+    harness.type_text("x");
+    harness.settle();
+    harness.pane.set_svg_mode(SvgMode::Rendered);
+    harness.settle();
+    let text = output_text(&harness.render());
+    assert!(harness.pane.has_unsaved_edits());
+    assert_eq!(header_label(&text), "PREVIEW");
+    assert!(text.contains("Save"), "Save stays in Rendered: {text:?}");
 }

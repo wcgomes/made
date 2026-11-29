@@ -3,6 +3,7 @@
 mod app_harness;
 mod git_repo;
 mod painted;
+mod private_home;
 mod support;
 
 use std::fs;
