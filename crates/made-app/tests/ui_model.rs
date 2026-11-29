@@ -407,14 +407,17 @@ impl Headless {
     }
 
     /// Move the held pointer from `from` to `to` in small steps, then settle
-    /// one frame there. Returns that last frame.
+    /// one frame there. Returns that last frame. Each frame is 1/60s after the
+    /// last on the harness clock, never the wall clock, so what a drag starts
+    /// (the ghost's lift, the group preview's fade) is sampled at the same
+    /// ages on a slow runner as on a fast one.
     fn pointer_to(&mut self, from: egui::Pos2, to: egui::Pos2) -> egui::FullOutput {
         let steps = ((to - from).length() / 5.0).ceil().max(1.0) as usize;
         for step in 1..=steps {
             let position = from + (to - from) * (step as f32 / steps as f32);
-            self.render_events(vec![egui::Event::PointerMoved(position)]);
+            self.frame_after(1.0 / 60.0, vec![egui::Event::PointerMoved(position)]);
         }
-        self.render_events(vec![egui::Event::PointerMoved(to)])
+        self.frame_after(1.0 / 60.0, vec![egui::Event::PointerMoved(to)])
     }
 
     fn release_at(&mut self, position: egui::Pos2) -> egui::FullOutput {
@@ -15207,12 +15210,17 @@ fn tab_groups_reorder_and_group_feedback_are_distinct() {
         insertion_bars(&center).is_empty(),
         "the center draws no bar"
     );
+    // The whole target tab is tinted, once. The preview's patch beside the
+    // icons is a tint too, so count only the tab-sized one.
     let tints = group_tints(&center);
-    assert_eq!(tints.len(), 1);
-    assert!(
-        (tints[0].min - b_rect.min).length() < 0.6 && (tints[0].max - b_rect.max).length() < 0.6,
-        "the whole target tab is tinted: {:?} vs {b_rect:?}",
-        tints[0]
+    assert_eq!(
+        tints
+            .iter()
+            .filter(|tint| (tint.min - b_rect.min).length() < 0.6
+                && (tint.max - b_rect.max).length() < 0.6)
+            .count(),
+        1,
+        "the whole target tab is tinted: {tints:?} vs {b_rect:?}"
     );
     let right = go(&mut headless, at_share(b_rect, 0.9));
     assert_eq!(insertion_bars(&right).len(), 1);
@@ -16375,7 +16383,17 @@ fn tab_groups_a_drag_is_cancelled_when_its_source_or_target_closes() {
     let over = tab_rect(&headless, c).center();
     headless.press_at(start);
     let during = headless.pointer_to(start, over);
-    assert_eq!(group_tints(&during).len(), 1, "the drag is live");
+    // The target tab's own fill: the preview's patch beside the icons is a
+    // fainter or smaller tint and does not count.
+    let target_fill = tab_rect(&headless, c);
+    assert_eq!(
+        group_tints(&during)
+            .iter()
+            .filter(|tint| **tint == target_fill)
+            .count(),
+        1,
+        "the drag is live"
+    );
     assert!(headless.model.close_workspace(c));
     let after_close = headless.render_events(vec![egui::Event::PointerMoved(over)]);
     assert!(group_tints(&after_close).is_empty() && insertion_bars(&after_close).is_empty());
@@ -17817,7 +17835,9 @@ fn tab_groups_the_ghost_lifts_with_a_short_ease_in() {
     let start = tab_rect(&headless, ids[0]).center();
     headless.press_at(start);
     let pointer = start + egui::vec2(20.0, 0.0);
-    headless.pointer_to(start, pointer);
+    // One frame past the drag threshold starts the drag; the samples that
+    // follow are 1/60s apart on the harness clock from there.
+    headless.frame_after(1.0 / 60.0, vec![egui::Event::PointerMoved(pointer)]);
     let mut tops = Vec::new();
     for _ in 0..12 {
         let output = headless.frame_after(1.0 / 60.0, vec![egui::Event::PointerMoved(pointer)]);
@@ -18001,8 +18021,10 @@ fn tab_groups_the_group_target_previews_the_result_in_the_central_zone_only() {
         let from = headless.response(source).rect.center();
         headless.press_at(from);
         // The center of the target: tint, outline, preview; no insertion bar.
+        // The pointer comes from outside the strip, so the preview starts on
+        // the frame it enters the center and `early` is its first frame.
         let center = at_share(target, 0.5);
-        headless.pointer_to(from, center);
+        headless.pointer_to(from, egui::pos2(500.0, 400.0));
         let early = headless.frame_after(1.0 / 60.0, vec![egui::Event::PointerMoved(center)]);
         let patch_alpha = |output: &egui::FullOutput| {
             rect_shapes(output)
