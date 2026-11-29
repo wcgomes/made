@@ -9,15 +9,16 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, TextureId};
 use in_child::in_child;
 use made_app::isolated_render::set_program;
+use made_app::remote_workspace::NEEDS_UPDATED_HELPER;
 use made_app::rendered_images::{
-    root_reader, DocumentImages, Fetch, ImageFailure, ImageService, DECODED_PER_DOCUMENT,
-    DOWNLOADED_PER_DOCUMENT, FETCHES, IMAGES_PER_DOCUMENT, UPLOAD_PER_FRAME,
+    root_reader, DocumentImages, Fetch, ImageFailure, ImageRequest, ImageService,
+    DECODED_PER_DOCUMENT, DOWNLOADED_PER_DOCUMENT, FETCHES, IMAGES_PER_DOCUMENT, UPLOAD_PER_FRAME,
 };
 use made_app::rendered_view::{
     ImageLook, MarkupKind, PaintedImage, RenderedParams, RenderedView, FRAME_TEXT,
@@ -2346,6 +2347,146 @@ fn the_service_of_the_app_requests_nothing_until_the_app_allows_it() {
     );
     assert_eq!(bench.images().failures(), [ImageFailure::RemoteOff]);
     assert_eq!(bench.shown().len(), 1);
+}
+
+// ── Images that are read elsewhere ──────────────────────────────────────────
+
+/// A document whose local images come through a queue.
+fn queued(
+    service: &Arc<ImageService>,
+    root: &Path,
+    source: &str,
+) -> (Bench, mpsc::Receiver<ImageRequest>) {
+    let (sender, requests) = mpsc::channel();
+    let mut bench = Bench::unpainted(service, root, "a.md", source);
+    bench
+        .view
+        .set_images(DocumentImages::queued(Arc::clone(service), sender));
+    bench.parse();
+    (bench, requests)
+}
+
+fn next(requests: &mpsc::Receiver<ImageRequest>) -> ImageRequest {
+    requests.recv_timeout(WAIT).unwrap()
+}
+
+#[test]
+fn an_image_read_elsewhere_is_shown_by_its_content_or_fails_with_the_reason() {
+    let root = root();
+    write(root.path(), "a.png", &png(10, 10));
+    let (service, _) = offline();
+    let (mut bench, requests) = queued(
+        &service,
+        root.path(),
+        "![a](a.png) ![b](badge) ![c](c.png) ![d](d.png) ![e](e.png)\n",
+    );
+    let mut asked: Vec<_> = (0..5).map(|_| next(&requests)).collect();
+    asked.sort_by(|a, b| a.written().cmp(b.written()));
+    let names: Vec<_> = asked.iter().map(ImageRequest::written).collect();
+    assert_eq!(
+        names,
+        [&b"a.png"[..], b"badge", b"c.png", b"d.png", b"e.png"]
+    );
+    let mut asked = asked.into_iter();
+    asked
+        .next()
+        .unwrap()
+        .answer(Ok(png_of(7, 7, [1, 2, 3, 255])));
+    asked.next().unwrap().answer(Ok(svg(20, 10)));
+    asked.next().unwrap().answer(Ok(b"no image".to_vec()));
+    asked.next().unwrap().answer(Err(ImageFailure::NeedsHelper));
+    // Given up by whoever reads it.
+    drop(asked.next().unwrap());
+    bench.settle();
+    let shown = bench.shown();
+    assert_eq!(shown.len(), 2);
+    assert_eq!(bench.pixels(shown[0].1).size, [7, 7], "not the file here");
+    assert_eq!(bench.broken(), 3);
+    assert_eq!(
+        bench.images().failures(),
+        [
+            ImageFailure::NotAnImage,
+            ImageFailure::NeedsHelper,
+            ImageFailure::Stopped
+        ]
+    );
+    assert!(bench.images().needs_helper());
+    assert!(
+        bench.has_text(&format!("{NOTE} {NEEDS_UPDATED_HELPER}")),
+        "{:?}",
+        bench.texts
+    );
+    // Refresh asks again for what failed, and the note goes with it.
+    assert!(bench.view.refresh_images());
+    bench.frame();
+    for _ in 0..3 {
+        next(&requests).answer(Ok(png(5, 5)));
+    }
+    bench.settle();
+    assert_eq!(bench.shown().len(), 5);
+    assert!(!bench.has_text(NOTE));
+}
+
+#[test]
+fn the_written_bytes_of_a_name_are_handed_over_and_one_that_is_no_text_is_none_here() {
+    let root = root();
+    let (service, _) = offline();
+    let source = "![a](a%20b.png?x#y) ![b](caf%E9.png) ![c](a\\\\b.png) ![d](a%00b.png)\n";
+    let (_bench, requests) = queued(&service, root.path(), source);
+    let mut names: Vec<_> = (0..3).map(|_| next(&requests).written().to_vec()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [&b"a b.png"[..], b"a\\b.png", b"caf\xe9.png"],
+        "and none with a control character"
+    );
+    let bench = Bench::open(&service, root.path(), "a.md", "![b](caf%E9.png)\n");
+    assert_eq!(bench.broken(), 1);
+    assert_eq!(bench.images().failures(), [ImageFailure::Missing]);
+}
+
+#[test]
+fn images_that_are_not_answered_hold_no_worker_and_ones_not_wanted_are_marked() {
+    let root = root();
+    write(root.path(), "here.png", &png(10, 10));
+    let (service, _) = offline();
+    let source: String = (0..8).map(|n| format!("![x]({n}.png)\n\n")).collect();
+    let (mut bench, requests) = queued(&service, root.path(), &source);
+    let held: Vec<_> = (0..8).map(|_| next(&requests)).collect();
+    // Another document of the app loads its own meanwhile.
+    let other = Bench::open(&service, root.path(), "b.md", "![here](here.png)\n");
+    assert_eq!(other.shown().len(), 1);
+    assert!(held.iter().all(|request| !request.is_cancelled()));
+    // The document moved: what was asked for before is not wanted any more,
+    // and its answer is dropped.
+    bench.view.read_images_again();
+    bench.frame();
+    let again: Vec<_> = (0..8).map(|_| next(&requests)).collect();
+    assert!(held.iter().all(ImageRequest::is_cancelled));
+    for request in held {
+        request.answer(Ok(png_of(3, 3, [0, 0, 0, 255])));
+    }
+    for request in again {
+        request.answer(Ok(png(6, 6)));
+    }
+    bench.settle();
+    let shown = bench.shown();
+    assert_eq!(shown.len(), 8);
+    assert!(shown
+        .iter()
+        .all(|(_, texture)| bench.pixels(*texture).size == [6, 6]));
+    // Closing cancels what is still asked for.
+    bench.view.read_images_again();
+    bench.frame();
+    let last = next(&requests);
+    drop(bench);
+    assert!(last.is_cancelled());
+    // With nobody to read them, they fail.
+    let (mut bench, requests) = queued(&service, root.path(), "![a](a.png)\n");
+    drop(requests);
+    bench.view.read_images_again();
+    bench.settle();
+    assert_eq!(bench.images().failures(), [ImageFailure::Stopped]);
 }
 
 // ── Scenario: the repository README ─────────────────────────────────────────

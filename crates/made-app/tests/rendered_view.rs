@@ -576,7 +576,7 @@ fn file_view_colors(name: &str, code: &str) -> Vec<Color32> {
         &path,
         made_remote::protocol::PreviewKind::Text,
         code.as_bytes(),
-        &Highlighter::new(),
+        &no_time_limit(),
     );
     let mut colors: Vec<Color32> = document
         .lines
@@ -3749,4 +3749,11 @@ fn a_document_link_card_that_a_dialog_covered_is_armed_anew() {
     std::thread::sleep(std::time::Duration::from_millis(500));
     app.settle();
     assert!(armed(&app));
+}
+
+/// A highlighter that never gives up on the clock: the first parse with a
+/// grammar compiles its patterns, which in a debug build under load can take
+/// longer than the time limit, and these tests assert colors.
+fn no_time_limit() -> Highlighter {
+    Highlighter::new().with_time_limit(Duration::MAX)
 }

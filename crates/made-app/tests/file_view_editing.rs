@@ -344,7 +344,7 @@ fn loading_and_rendering_a_text_file_never_modifies_it() {
 
     let loader = PreviewLoader::new(temp.path()).unwrap();
     let preview = loader.load(&file);
-    let highlighter = Highlighter::new();
+    let highlighter = no_time_limit();
     let document = PreviewDocument::from_preview(preview, &highlighter);
 
     assert!(document.is_text());
@@ -360,7 +360,7 @@ fn binary_files_return_a_safe_message_and_no_content() {
     fs::write(&file, [0_u8, 1, 2, 3, 0, 4, 5]).unwrap();
 
     let loader = PreviewLoader::new(temp.path()).unwrap();
-    let document = PreviewDocument::from_preview(loader.load(&file), &Highlighter::new());
+    let document = PreviewDocument::from_preview(loader.load(&file), &no_time_limit());
 
     assert!(!document.is_text());
     assert!(document.lines.is_empty());
@@ -385,7 +385,7 @@ fn oversized_files_return_a_size_message_and_no_content() {
     let loader = PreviewLoader::new(temp.path()).unwrap();
     let preview = loader.load(&file);
     assert!(!preview.is_text());
-    let document = PreviewDocument::from_preview(preview, &Highlighter::new());
+    let document = PreviewDocument::from_preview(preview, &no_time_limit());
 
     assert!(document.lines.is_empty());
     let message = document.message.expect("size message");
@@ -405,7 +405,7 @@ fn invalid_utf8_and_missing_files_are_safe() {
     drop(file);
 
     let loader = PreviewLoader::new(temp.path()).unwrap();
-    let highlighter = Highlighter::new();
+    let highlighter = no_time_limit();
     let document = PreviewDocument::from_preview(loader.load(&invalid), &highlighter);
     assert!(!document.is_text());
     assert!(document.lines.is_empty());
@@ -2244,4 +2244,11 @@ fn an_svg_is_a_preview_rendered_and_the_editor_in_source_even_when_edited() {
     assert!(harness.pane.has_unsaved_edits());
     assert_eq!(header_label(&text), "PREVIEW");
     assert!(text.contains("Save"), "Save stays in Rendered: {text:?}");
+}
+
+/// A highlighter that never gives up on the clock: the first parse with a
+/// grammar compiles its patterns, which in a debug build under load can take
+/// longer than the time limit, and these tests assert colors.
+fn no_time_limit() -> Highlighter {
+    Highlighter::new().with_time_limit(Duration::MAX)
 }

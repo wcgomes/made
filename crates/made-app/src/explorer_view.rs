@@ -820,6 +820,10 @@ struct FileSession {
     markup: Option<MarkupSession>,
 }
 
+/// Why a link of a document kept open after a root change is not followed.
+pub(crate) const LINK_OUTSIDE_FOLDER: &str =
+    "This link points outside the current folder and was not opened.";
+
 /// A relative link of a document being resolved on a worker.
 struct LinkLookup {
     /// The file view the link is in.
@@ -828,12 +832,57 @@ struct LinkLookup {
     result: Receiver<Resolution>,
 }
 
-/// The rendered face of the open Markdown or HTML file.
-struct MarkupSession {
-    view: RenderedView,
-    mode: DocMode,
+/// The rendered face of the open Markdown or HTML file, local or of a server.
+pub(crate) struct MarkupSession {
+    pub(crate) view: RenderedView,
+    pub(crate) mode: DocMode,
     /// The read-only text was handed to the view; a reload clears it.
-    read_only_fed: bool,
+    pub(crate) read_only_fed: bool,
+}
+
+impl MarkupSession {
+    /// Makes the rendered view show the document: the editor's text, unsaved
+    /// edits included, or the read-only text once per load.
+    pub(crate) fn sync(
+        &mut self,
+        editor: Option<&EditorView>,
+        document: Option<&PreviewDocument>,
+        generation: RootGeneration,
+    ) {
+        if let Some(editor) = editor {
+            self.view.set_source(editor.text(), generation);
+        } else if let Some(document) = document.filter(|document| document.is_text()) {
+            if !self.read_only_fed {
+                let text = document
+                    .lines
+                    .iter()
+                    .map(|line| {
+                        line.spans
+                            .iter()
+                            .map(|span| span.text.as_str())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.view.set_source(&text, generation);
+                self.read_only_fed = true;
+            }
+        }
+    }
+
+    /// Scrolls to `anchor` once the rendered document shows its newest text.
+    /// Whether it did.
+    pub(crate) fn scroll_when_ready(&mut self, anchor: &str) -> bool {
+        let ready = self.mode == DocMode::Rendered
+            && self
+                .view
+                .document()
+                .is_some_and(|document| document.is_current(self.view.current_key()));
+        if ready {
+            self.view.scroll_to_anchor(anchor);
+        }
+        ready
+    }
 }
 
 impl FileSession {
@@ -862,32 +911,11 @@ impl FileSession {
         }
     }
 
-    /// Makes the rendered view show the document: the editor's text, unsaved
-    /// edits included, or the read-only text once per load.
+    /// Makes the rendered view show the document.
     fn sync_markup(&mut self, document: Option<&PreviewDocument>) {
-        let Some(markup) = self.markup.as_mut() else {
-            return;
-        };
-        if let Some(editing) = self.editing.as_ref() {
-            markup
-                .view
-                .set_source(editing.editor.text(), self.generation);
-        } else if let Some(document) = document.filter(|document| document.is_text()) {
-            if !markup.read_only_fed {
-                let text = document
-                    .lines
-                    .iter()
-                    .map(|line| {
-                        line.spans
-                            .iter()
-                            .map(|span| span.text.as_str())
-                            .collect::<String>()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                markup.view.set_source(&text, self.generation);
-                markup.read_only_fed = true;
-            }
+        if let Some(markup) = self.markup.as_mut() {
+            let editor = self.editing.as_ref().map(|editing| &editing.editor);
+            markup.sync(editor, document, self.generation);
         }
     }
 
@@ -2642,6 +2670,17 @@ impl ExplorerPane {
             Err(mpsc::TryRecvError::Disconnected) => Resolution::Unreadable,
         };
         match resolution {
+            // A document kept open after the root changed: only what the
+            // explorer shows is opened or revealed.
+            Resolution::File(path) | Resolution::Folder(path)
+                if self.is_retained()
+                    && !self
+                        .root
+                        .as_ref()
+                        .is_some_and(|root| path.starts_with(root)) =>
+            {
+                self.link_notice = Some(LINK_OUTSIDE_FOLDER.to_owned());
+            }
             Resolution::File(path) => {
                 let anchor = lookup.fragment.map(|name| (path.clone(), name));
                 self.open_preview(path);
@@ -3745,16 +3784,10 @@ impl ExplorerPane {
         if let Some((path, name)) = self.pending_anchor.clone() {
             let ready = self.file.as_mut().is_some_and(|file| {
                 file.unsaved.path() == path.as_path()
-                    && file.markup.as_mut().is_some_and(|markup| {
-                        markup.mode == DocMode::Rendered
-                            && markup.view.document().is_some_and(|document| {
-                                document.is_current(markup.view.current_key())
-                            })
-                            && {
-                                markup.view.scroll_to_anchor(&name);
-                                true
-                            }
-                    })
+                    && file
+                        .markup
+                        .as_mut()
+                        .is_some_and(|markup| markup.scroll_when_ready(&name))
             });
             if ready {
                 self.pending_anchor = None;
@@ -3772,6 +3805,7 @@ impl ExplorerPane {
                         view: &mut markup.view,
                         mode: &mut markup.mode,
                         link: &mut link_out,
+                        raw: None,
                     });
                     match file.editing.as_mut() {
                         Some(editing) => (
@@ -5102,6 +5136,8 @@ pub(crate) struct MarkupParts<'a> {
     pub(crate) mode: &'a mut DocMode,
     /// Where the card leaves the link the user activated.
     pub(crate) link: &'a mut Option<LinkActivation>,
+    /// And its target as written, when that is resolved elsewhere.
+    pub(crate) raw: Option<&'a mut Option<Arc<str>>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5475,6 +5511,9 @@ pub(crate) fn file_view_card_ui(
             let produced = parts.view.ui(&mut body, &RenderedParams { interactive });
             if produced.link.is_some() {
                 *parts.link = produced.link;
+                if let Some(raw) = parts.raw.as_deref_mut() {
+                    *raw = produced.raw;
+                }
             }
             if produced.escape {
                 body.memory_mut(|memory| memory.request_focus(ids.focus));
@@ -6339,6 +6378,9 @@ pub enum RemoteExplorerAction {
     Select(made_remote::protocol::RemotePath),
     SelectGit(made_remote::protocol::RemotePath),
     OpenPreview(made_remote::protocol::RemotePath),
+    /// A row of `Merge Changes`: its file is opened where its conflict markers
+    /// are.
+    OpenConflicted(made_remote::protocol::RemotePath),
     /// A row of a git view section other than the merge one: its change is
     /// shown as a diff.
     OpenChange {
@@ -6758,7 +6800,9 @@ pub fn remote_explorer_ui_with(
                 let title = git_view
                     .and_then(|git| git.groups.get(group_index))
                     .map_or("", |group| group.title);
-                actions.push(if title == GROUP_MERGE || title.is_empty() {
+                actions.push(if title == GROUP_MERGE {
+                    RemoteExplorerAction::OpenConflicted(row.path.clone())
+                } else if title.is_empty() {
                     RemoteExplorerAction::OpenPreview(row.path.clone())
                 } else {
                     RemoteExplorerAction::OpenChange {
@@ -10586,6 +10630,58 @@ mod tests {
         assert!(!pane.source_control_open(), "the file tree shows");
         assert!(pane.take_reveal_request());
         assert!(!pane.take_reveal_request(), "once");
+    }
+
+    /// A link of a document kept open after a root change leads inside its own
+    /// root: what the explorer does not show is neither opened nor revealed.
+    #[test]
+    fn a_retained_document_follows_links_only_into_the_current_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("old");
+        fs::create_dir_all(old.join("next/sub")).unwrap();
+        fs::write(old.join("a.md"), "a\n").unwrap();
+        fs::write(old.join("next/b.md"), "b\n").unwrap();
+        let (mut pane, _, _) = pane_with_open_file(&old, "guide.md", "# Guide\n");
+        type_into_editor(&mut pane, "edit");
+        let retained = pane.detach_retained().expect("unsaved edits");
+        let mut pane = ExplorerPane::new(old.join("next"), RootGeneration::new(1));
+        let mut log = DiagnosticLog::new();
+        wait_for_root(&mut pane, &mut log);
+        pane.adopt_retained(retained);
+        let open = pane.preview_path().unwrap().to_path_buf();
+        let mut follow = |raw: &str| {
+            let made_explorer::markup::links::TargetKind::File(file) =
+                made_explorer::markup::links::classify(raw).kind
+            else {
+                panic!("{raw} is no path")
+            };
+            pane.follow_link(LinkActivation::File(file));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pane.link_pending() {
+                assert!(Instant::now() < deadline);
+                pane.poll_link_lookup();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let revealed = pane.take_reveal_request();
+            (
+                pane.take_link_notice(),
+                revealed,
+                pane.prompt_intent().cloned(),
+            )
+        };
+        let outside = Some(LINK_OUTSIDE_FOLDER.to_owned());
+        assert_eq!(follow("a.md"), (outside.clone(), false, None));
+        assert_eq!(follow("."), (outside, false, None));
+        assert_eq!(follow("next/sub"), (None, true, None));
+        let (notice, _, prompt) = follow("next/b.md");
+        assert_eq!(notice, None);
+        assert!(matches!(prompt, Some(Intent::OpenFile(_))));
+        assert_eq!(
+            pane.preview_path(),
+            Some(open.as_path()),
+            "kept until answered"
+        );
+        assert!(pane.has_unsaved_edits());
     }
 
     fn pane_with_open_file(

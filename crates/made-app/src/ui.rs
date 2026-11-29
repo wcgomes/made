@@ -4119,6 +4119,10 @@ impl Workbench {
                             }
                             PreviewUiAction::None => {}
                         }
+                        self.sync_document_card(self.remote_file_view_serial());
+                        if self.take_remote_reveal_request() {
+                            self.set_explorer_visible(true);
+                        }
                     } else {
                         self.close_preview();
                         self.sync_terminal_visibility(ui.ctx());

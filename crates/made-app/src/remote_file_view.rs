@@ -9,24 +9,37 @@
 //! based on, so a file that changed on the server is a conflict and never an
 //! overwrite. Edits are never replaced by a read, kept when the connection
 //! drops and never sent again by anyone but the user.
+//!
+//! A Markdown or HTML file has a rendered face as well. Its local images are
+//! read on the server, one at a time and only inside the root that owns the
+//! document; its remote ones never reach the server.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 
 use made_explorer::{
     document::{Document, PreparedSave},
+    markup::links::byte_target,
     media::{classify, MediaKind},
+    root_switch::RootGeneration,
 };
 use made_remote::protocol::{
-    ErrorCode, FileVersionWire, MediaState, OwningRoot, PreviewKind, RemotePath, SaveWire,
+    ErrorCode, FileVersionWire, LinkBytes, MediaState, OwningRoot, PreviewKind, ProtocolError,
+    RemotePath, SaveWire,
 };
 
 use crate::{
     editor_view::EditorView,
-    explorer_view::{PreviewLine, PreviewSpan},
+    explorer_view::{MarkupSession, PreviewDocument, PreviewLine, PreviewSpan},
     media_view::MediaView,
     remote_workspace::{
-        save_outcome, ActionError, RemoteWorkspace, SaveRequest, REASON_CONNECTION_LOST,
+        save_outcome, ActionError, ConnectionState, LinkRequest, RemoteWorkspace, SaveRequest,
+        REASON_CONNECTION_LOST,
     },
+    rendered_images::{DocumentImages, ImageFailure, ImageRequest, ImageService},
+    rendered_view::{DocMode, MarkupKind, RenderedView},
     theme,
     unsaved::{Choice, Effect, Intent, Notice, NoticeAction, SaveOutcome, UnsavedEdits},
 };
@@ -44,8 +57,21 @@ struct Saving {
     prepared: PreparedSave,
 }
 
+/// The local images the rendered face asks for, until the server answered.
+struct ServerImages {
+    requests: Receiver<ImageRequest>,
+    waiting: VecDeque<ImageRequest>,
+    /// The one that is being read, by the id of its request.
+    reading: Option<(u64, ImageRequest)>,
+    /// The server let one go unanswered: the others are not asked for until
+    /// the user tries again.
+    silent: bool,
+}
+
 /// One open remote file.
 pub struct RemoteFileView {
+    /// Names this view: another file, or this one opened again, has another.
+    serial: u64,
     path: RemotePath,
     /// The path as text, for the editor's syntax choice and the header.
     display: PathBuf,
@@ -65,6 +91,17 @@ pub struct RemoteFileView {
     opening: Option<RemotePath>,
     /// The server could not keep the folder this kept document came from.
     retention_lost: Option<Notice>,
+    /// The rendered face of a Markdown or HTML file.
+    markup: Option<MarkupSession>,
+    /// The read of the read-only text that face shows.
+    markup_revision: u64,
+    images: Option<ServerImages>,
+    /// Where to scroll once the document is rendered.
+    anchor: Option<String>,
+    /// The preview of the file went while it had unsaved edits: it stays open,
+    /// whatever becomes of them, until the preview is back or the user closes
+    /// it.
+    kept: bool,
 }
 
 impl std::fmt::Debug for RemoteFileView {
@@ -121,8 +158,39 @@ fn plain_lines(text: &str) -> Vec<PreviewLine> {
 impl RemoteFileView {
     /// A file view waiting for the server's first answer.
     pub fn new(path: RemotePath) -> Self {
+        Self::with_image_service(path, ImageService::shared())
+    }
+
+    /// Like [`Self::new`], with the service that loads the images of a
+    /// rendered document.
+    pub fn with_image_service(path: RemotePath, service: Arc<ImageService>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let display = display_path(&path);
+        let mut markup = None;
+        let mut images = None;
+        if let Some(kind) = MarkupKind::of_path(&display) {
+            let (queue, requests) = mpsc::channel();
+            let mut view = RenderedView::new(kind);
+            view.set_images(DocumentImages::queued(service, queue));
+            markup = Some(MarkupSession {
+                view,
+                mode: DocMode::Rendered,
+                read_only_fed: false,
+            });
+            images = Some(ServerImages {
+                requests,
+                waiting: VecDeque::new(),
+                reading: None,
+                silent: false,
+            });
+        }
         Self {
+            serial: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            markup,
+            markup_revision: 0,
+            images,
+            anchor: None,
+            kept: false,
             unsaved: UnsavedEdits::new(display.clone()),
             path,
             display,
@@ -206,9 +274,216 @@ impl RemoteFileView {
         self.editing.as_ref().map(|editing| editing.version.size)
     }
 
+    /// Names this view, see the field.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// The face of a Markdown or HTML file, `None` for any other.
+    pub fn doc_mode(&self) -> Option<DocMode> {
+        self.markup.as_ref().map(|markup| markup.mode)
+    }
+
+    /// Switches a Markdown or HTML file between its rendering and its source.
+    pub fn set_doc_mode(&mut self, mode: DocMode) {
+        if let Some(markup) = self.markup.as_mut() {
+            markup.mode = mode;
+        }
+    }
+
+    /// The rendered face of a Markdown or HTML file.
+    pub fn rendered_view(&self) -> Option<&RenderedView> {
+        self.markup.as_ref().map(|markup| &markup.view)
+    }
+
+    pub fn rendered_view_mut(&mut self) -> Option<&mut RenderedView> {
+        self.markup.as_mut().map(|markup| &mut markup.view)
+    }
+
+    /// Makes the rendered face show the document: the text the editor holds,
+    /// or the read-only text of read `revision`, and scrolls it where a link
+    /// led once it does.
+    pub fn sync_markup(&mut self, document: Option<&PreviewDocument>, revision: u64) {
+        let Some(markup) = self.markup.as_mut() else {
+            return;
+        };
+        if markup.mode == DocMode::Source {
+            // What a link led to is not waited for behind the source.
+            self.anchor = None;
+        }
+        if self.markup_revision != revision {
+            self.markup_revision = revision;
+            markup.read_only_fed = false;
+        }
+        markup.sync(
+            self.editing.as_ref().map(|editing| &editing.editor),
+            document,
+            RootGeneration::INITIAL,
+        );
+        let scrolled = self
+            .anchor
+            .as_ref()
+            .is_some_and(|anchor| markup.scroll_when_ready(anchor));
+        if scrolled {
+            self.anchor = None;
+        }
+    }
+
+    /// Whether the tab has a preview of the file now.
+    pub fn note_preview(&mut self, shown: bool) {
+        self.kept = !shown && (self.kept || self.is_dirty());
+    }
+
+    /// Whether the file stays open without a preview of it.
+    pub fn is_kept(&self) -> bool {
+        self.kept
+    }
+
+    /// Scroll to `anchor` as soon as the document is rendered.
+    pub fn scroll_to(&mut self, anchor: Option<String>) {
+        self.anchor = anchor;
+    }
+
+    /// The request for a relative link written as `raw`, `None` for a link
+    /// that is no path.
+    pub fn link_request(&self, raw: &str) -> Option<Result<LinkRequest, ProtocolError>> {
+        let written = byte_target(raw)?;
+        // An empty path, as of a link that is only a query, is the folder.
+        let path = if written.path.is_empty() {
+            b".".to_vec()
+        } else {
+            written.path
+        };
+        Some(LinkBytes::new(path).map(|target| LinkRequest {
+            document: self.path.clone(),
+            target,
+            owner: self.owner.clone(),
+            fragment: written.fragment,
+        }))
+    }
+
+    /// Ask the server for the next local image of the rendered face, inside
+    /// the root that owns the document. What can never be read is answered at
+    /// once, and so is everything while the server is not there.
+    pub fn pump_images(&mut self, workspace: &mut RemoteWorkspace) {
+        let Some(images) = self.images.as_mut() else {
+            return;
+        };
+        images.waiting.extend(images.requests.try_iter());
+        images.waiting.retain(|request| !request.is_cancelled());
+        if let Some((id, request)) = images.reading.take() {
+            if workspace.is_pending(id) {
+                images.reading = Some((id, request));
+                return;
+            }
+            // A root change dropped it: it is asked for again.
+            if !request.is_cancelled() {
+                images.waiting.push_front(request);
+            }
+        }
+        let connected = workspace.connection() == ConnectionState::Connected;
+        if connected && !images.silent && workspace.features().is_none() {
+            // The helper has not said yet what it can do.
+            return;
+        }
+        while let Some(request) = images.waiting.pop_front() {
+            if !connected || images.silent {
+                request.answer(Err(ImageFailure::NotConnected));
+                continue;
+            }
+            // A name that is too long is none on the server either.
+            let Ok(target) = LinkBytes::new(request.written()) else {
+                request.answer(Err(ImageFailure::Missing));
+                continue;
+            };
+            let failure = match workspace.read_document_image(
+                self.path.clone(),
+                target,
+                self.owner.clone(),
+            ) {
+                Ok(id) => {
+                    images.reading = Some((id, request));
+                    return;
+                }
+                // Too much is asked of the server already: later.
+                Err(ActionError::Rejected(ProtocolError::Limit)) => {
+                    images.waiting.push_front(request);
+                    return;
+                }
+                Err(ActionError::NeedsUpdatedHelper) => ImageFailure::NeedsHelper,
+                Err(ActionError::Rejected(ProtocolError::Path)) => ImageFailure::OutsideRoot,
+                Err(_) => ImageFailure::NotConnected,
+            };
+            request.answer(Err(failure));
+        }
+    }
+
+    /// The server read an image.
+    pub fn image_result(&mut self, id: u64, state: MediaState, bytes: Vec<u8>) {
+        let Some(images) = self.images.as_mut() else {
+            return;
+        };
+        if let Some((_, request)) = images.reading.take_if(|(reading, _)| *reading == id) {
+            request.answer(match state {
+                MediaState::Loaded => Ok(bytes),
+                MediaState::TooLarge => Err(ImageFailure::TooLarge),
+                MediaState::Missing => Err(ImageFailure::Missing),
+                MediaState::NotMedia | MediaState::Unreadable | MediaState::NotRegular => {
+                    Err(ImageFailure::Unreadable)
+                }
+            });
+        }
+    }
+
+    /// The image that was being read ended without an answer.
+    pub fn image_failed(&mut self, code: ErrorCode) {
+        let Some(images) = self.images.as_mut() else {
+            return;
+        };
+        images.silent |= code == ErrorCode::Timeout;
+        if let Some((_, request)) = images.reading.take() {
+            request.answer(Err(match code {
+                ErrorCode::Unauthorized => ImageFailure::OutsideRoot,
+                ErrorCode::Timeout | ErrorCode::SessionLost => ImageFailure::NotConnected,
+                _ => ImageFailure::Unreadable,
+            }));
+        }
+    }
+
+    /// Try the images that are not shown again.
+    pub fn refresh_images(&mut self) {
+        if let Some(images) = self.images.as_mut() {
+            images.silent = false;
+        }
+        if let Some(markup) = self.markup.as_mut() {
+            markup.view.refresh_images();
+        }
+    }
+
+    /// The editor, the media view and the rendered face for one frame.
+    pub(crate) fn all_parts(
+        &mut self,
+    ) -> (
+        Option<&mut EditorView>,
+        Option<&mut MediaView>,
+        Option<&mut MarkupSession>,
+    ) {
+        self.sync_svg();
+        (
+            self.editing.as_mut().map(|editing| &mut editing.editor),
+            self.media.as_mut(),
+            self.markup.as_mut(),
+        )
+    }
+
     /// The editor and the media view for one frame. An SVG's media view follows
     /// the text the editor holds.
     pub fn parts(&mut self) -> (Option<&mut EditorView>, Option<&mut MediaView>) {
+        let (editor, media, _) = self.all_parts();
+        (editor, media)
+    }
+
+    fn sync_svg(&mut self) {
         if let (Some(media), Some(editing)) = (self.media.as_mut(), self.editing.as_ref()) {
             media.sync_svg_source(
                 editing.editor.text(),
@@ -216,10 +491,6 @@ impl RemoteFileView {
                 Some(editing.version.size),
             );
         }
-        (
-            self.editing.as_mut().map(|editing| &mut editing.editor),
-            self.media.as_mut(),
-        )
     }
 
     /// Finish what the workers started: highlighting and decoding.
@@ -505,6 +776,10 @@ impl RemoteFileView {
                 .retarget(&display_path(from), &display_path(to));
             self.display = display_path(&path);
             self.path = path;
+            // Relative images are those of the new folder.
+            if let Some(markup) = self.markup.as_mut() {
+                markup.view.read_images_again();
+            }
         }
     }
 }
@@ -539,6 +814,7 @@ mod tests {
             git_diff: true,
             git_branches: true,
             git_discard: true,
+            ..RemoteFeatures::default()
         });
         workspace
     }
@@ -935,5 +1211,308 @@ mod tests {
         assert!(file.is_dirty());
         file.retarget(&path("/project/dir"), &path("/project/moved"));
         assert_eq!(file.path(), &path("/project/moved/b.txt"));
+    }
+
+    /// A rendered document whose server is answered by hand.
+    struct Rendered {
+        file: RemoteFileView,
+        workspace: RemoteWorkspace,
+        ctx: eframe::egui::Context,
+    }
+
+    impl Rendered {
+        fn new(text: &str) -> Self {
+            let ctx = eframe::egui::Context::default();
+            theme::install(&ctx);
+            let mut file = RemoteFileView::new(path("/project/docs/guide.md"));
+            file.apply_document(
+                PreviewKind::Text,
+                Some(version(text.as_bytes())),
+                true,
+                text,
+            );
+            let mut workspace = workspace();
+            let all = workspace.features().unwrap();
+            workspace.set_features(RemoteFeatures {
+                document_image: true,
+                link_resolve: true,
+                ..all
+            });
+            Self {
+                file,
+                workspace,
+                ctx,
+            }
+        }
+
+        fn frame(&mut self) {
+            self.file.sync_markup(None, 0);
+            let view = self.file.rendered_view_mut().unwrap();
+            let mut output = self.ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+                view.ui(ui, &crate::rendered_view::RenderedParams::default());
+            });
+            output.textures_delta.clear();
+        }
+
+        fn until(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !done(self) {
+                assert!(std::time::Instant::now() < limit, "{what}");
+                self.frame();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
+        /// The next read that is asked for.
+        fn asked(&mut self) -> WireEnvelope {
+            let mut asked = None;
+            self.until("a read", |doc| {
+                doc.file.pump_images(&mut doc.workspace);
+                while let Some(request) = doc.workspace.next_command() {
+                    if matches!(request.operation, Operation::DocumentImageRead { .. }) {
+                        assert!(asked.is_none(), "one at a time");
+                        asked = Some(request);
+                    }
+                }
+                asked.is_some()
+            });
+            asked.unwrap()
+        }
+
+        /// Some ticks in which nothing is asked for.
+        fn nothing_asked(&mut self) {
+            for _ in 0..40 {
+                self.frame();
+                self.file.pump_images(&mut self.workspace);
+                while let Some(request) = self.workspace.next_command() {
+                    assert!(!matches!(
+                        request.operation,
+                        Operation::DocumentImageRead { .. }
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
+        fn answer(&mut self, request: &WireEnvelope, state: MediaState, bytes: &[u8]) {
+            let Operation::DocumentImageRead {
+                document, target, ..
+            } = &request.operation
+            else {
+                panic!("a read")
+            };
+            let answered = self.workspace.accept(WireEnvelope::new(
+                request.identity.clone(),
+                request.request_id,
+                Operation::DocumentImageResult {
+                    document: document.clone(),
+                    target: target.clone(),
+                    state,
+                    size: bytes.len() as u64,
+                    offset: 0,
+                    data: made_remote::protocol::Chunk::new(bytes.to_vec()).unwrap(),
+                    done: true,
+                },
+            ));
+            let Ok(Some(crate::remote_workspace::RemoteResult::DocumentImage {
+                request_id,
+                state,
+                bytes,
+            })) = answered
+            else {
+                panic!("the image")
+            };
+            self.file.image_result(request_id, state, bytes);
+        }
+
+        fn failures(&mut self, count: usize) -> Vec<ImageFailure> {
+            self.until("the failures", |doc| {
+                doc.file.pump_images(&mut doc.workspace);
+                doc.images().failures().len() >= count
+            });
+            self.images().failures()
+        }
+
+        fn images(&self) -> &DocumentImages {
+            self.file.rendered_view().unwrap().images().unwrap()
+        }
+    }
+
+    /// The document and the image asked for, and the owning root.
+    fn named(request: &WireEnvelope) -> (String, Option<&OwningRoot>) {
+        let Operation::DocumentImageRead {
+            document,
+            target,
+            owner,
+        } = &request.operation
+        else {
+            panic!("a read")
+        };
+        let target = std::str::from_utf8(target.as_bytes()).unwrap();
+        (
+            format!("{} {target}", document.to_utf8().unwrap()),
+            owner.as_ref(),
+        )
+    }
+
+    fn png(side: u32) -> Vec<u8> {
+        resvg::tiny_skia::Pixmap::new(side, side)
+            .unwrap()
+            .encode_png()
+            .unwrap()
+    }
+
+    #[test]
+    fn images_are_asked_for_one_at_a_time_and_each_answer_is_its_own() {
+        let mut doc = Rendered::new(&format!(
+            "![a](a.png)\n\n![b](/b.png)\n\n![c]({})\n",
+            "x".repeat(made_remote::protocol::MAX_PATH_BYTES + 1)
+        ));
+        let first = doc.asked();
+        let (name, owner) = named(&first);
+        assert!(owner.is_none());
+        doc.nothing_asked();
+        // The answer to another request is not this image.
+        doc.file
+            .image_result(first.request_id + 1, MediaState::Loaded, b"not it".to_vec());
+        assert!(doc.images().is_loading());
+        doc.answer(&first, MediaState::Loaded, &png(7));
+        let second = doc.asked();
+        assert_ne!(named(&second).0, name);
+        let mut names = [name, named(&second).0];
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "/project/docs/guide.md /b.png",
+                "/project/docs/guide.md a.png"
+            ]
+        );
+        doc.answer(&second, MediaState::TooLarge, b"");
+        assert_eq!(
+            doc.failures(2)
+                .iter()
+                .filter(|f| **f == ImageFailure::Missing)
+                .count(),
+            1,
+            "a name that is too long is not asked for"
+        );
+        doc.nothing_asked();
+        doc.until("the picture", |doc| {
+            doc.images().retained_sizes() == [[7, 7]]
+        });
+    }
+
+    #[test]
+    fn a_kept_or_moved_document_asks_in_its_own_root_and_its_new_folder() {
+        let mut doc = Rendered::new("![a](a.png)\n\n![b](/b.png)\n");
+        let before = doc.asked();
+        let owner = OwningRoot {
+            generation: 1,
+            path: path("/project"),
+        };
+        // The root changes while one is asked for: it is asked for again, in
+        // the root that owns the document.
+        doc.workspace.select_root(path("/next")).unwrap();
+        while let Some(request) = doc.workspace.next_command() {
+            if let Operation::RootSelect { path } = &request.operation {
+                doc.workspace
+                    .accept(WireEnvelope::new(
+                        request.identity.clone(),
+                        request.request_id,
+                        Operation::RootResult {
+                            requested: path.clone(),
+                            path: path.clone(),
+                            generation: 2,
+                        },
+                    ))
+                    .unwrap();
+            }
+        }
+        assert_eq!(doc.workspace.root(), &path("/next"));
+        assert!(doc.file.retain(owner.clone()));
+        let again = doc.asked();
+        assert_ne!(again.request_id, before.request_id);
+        assert_eq!(named(&again), (named(&before).0, Some(&owner)));
+        doc.answer(&again, MediaState::Missing, b"");
+        let other = doc.asked();
+        assert_eq!(named(&other).1, Some(&owner));
+        assert!(named(&other).0.starts_with("/project/"));
+        doc.answer(&other, MediaState::Missing, b"");
+        doc.failures(2);
+        let link = doc.file.link_request("a.md").unwrap().unwrap();
+        assert_eq!(link.owner.as_ref(), Some(&owner));
+        assert_eq!(link.document, path("/project/docs/guide.md"));
+        // Moved: the images are those of the new folder.
+        let to = path("/project/guides/guide.md");
+        doc.file.retarget(&path("/project/docs/guide.md"), &to);
+        let mut names = Vec::new();
+        for _ in 0..2 {
+            let request = doc.asked();
+            names.push(named(&request).0);
+            doc.answer(&request, MediaState::Missing, b"");
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "/project/guides/guide.md /b.png",
+                "/project/guides/guide.md a.png"
+            ]
+        );
+        assert_eq!(doc.file.link_request("a.md").unwrap().unwrap().document, to);
+    }
+
+    #[test]
+    fn images_wait_for_the_helper_s_word_and_give_up_on_a_server_that_is_silent_or_gone() {
+        let mut doc = Rendered::new("![a](a.png)\n\n![b](b.png)\n\n![c](c.png)\n");
+        let all = doc.workspace.features().unwrap();
+        doc.workspace.disconnect();
+        doc.workspace.reattach(2).unwrap();
+        assert!(doc.workspace.features().is_none());
+        doc.nothing_asked();
+        assert!(doc.images().failures().is_empty(), "they wait");
+        doc.workspace.set_features(all);
+        // One is not answered: the others are not asked for either.
+        doc.asked();
+        doc.workspace
+            .expire(std::time::Instant::now() + made_remote::protocol::RPC_BOUND)
+            .unwrap();
+        let lost = doc.workspace.take_lost();
+        assert!(lost
+            .iter()
+            .any(|failure| { failure.kind == crate::remote_workspace::ActionKind::DocumentImage }));
+        doc.file.image_failed(ErrorCode::Timeout);
+        assert_eq!(doc.failures(3), vec![ImageFailure::NotConnected; 3]);
+        doc.nothing_asked();
+        // Until the user tries again.
+        doc.file.refresh_images();
+        let request = doc.asked();
+        doc.answer(&request, MediaState::Missing, b"");
+        let request = doc.asked();
+        doc.file.image_failed(ErrorCode::Unauthorized);
+        assert!(doc.workspace.is_pending(request.request_id));
+        // Gone while one is asked for.
+        doc.asked();
+        doc.workspace.disconnect();
+        doc.file.image_failed(ErrorCode::SessionLost);
+        let mut failures = doc.failures(3);
+        failures.sort_by_key(|failure| format!("{failure:?}"));
+        assert_eq!(
+            failures,
+            [
+                ImageFailure::Missing,
+                ImageFailure::NotConnected,
+                ImageFailure::OutsideRoot
+            ]
+        );
+        // A helper that cannot read them says so, and is not asked.
+        let mut doc = Rendered::new("![a](a.png)\n");
+        doc.workspace.set_features(RemoteFeatures {
+            document_image: false,
+            ..all
+        });
+        assert_eq!(doc.failures(1), [ImageFailure::NeedsHelper]);
+        doc.nothing_asked();
     }
 }

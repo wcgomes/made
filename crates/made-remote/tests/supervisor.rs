@@ -630,6 +630,7 @@ mod live {
                     let last = match &frame.operation {
                         Operation::DocumentResult { done, .. }
                         | Operation::MediaResult { done, .. }
+                        | Operation::DocumentImageResult { done, .. }
                         | Operation::DiffResult { done, .. }
                         | Operation::BranchListResult { done, .. } => *done,
                         _ => true,
@@ -5143,5 +5144,743 @@ mod discard {
                     .next()
             })
         }
+    }
+}
+
+/// What a rendered document reads on the server: its local images and the
+/// targets of its relative links.
+#[cfg(unix)]
+mod rendered_documents {
+    use super::*;
+    use made_remote::supervisor::write_envelope;
+    use std::{
+        fs,
+        net::TcpStream,
+        path::{Path, PathBuf},
+    };
+
+    /// A document beside `path`, and the name of `path` there.
+    fn beside(path: &Path) -> (PathBuf, Vec<u8>) {
+        let folder = path.parent().unwrap_or(path);
+        let name = path.file_name().unwrap_or("..".as_ref());
+        (folder.join("a.md"), name.as_encoded_bytes().to_vec())
+    }
+
+    fn read_of(document: &Path, target: &[u8]) -> Operation {
+        Operation::DocumentImageRead {
+            document: wire(document),
+            target: LinkBytes::new(target).unwrap(),
+            owner: None,
+        }
+    }
+
+    /// A tab whose root can change.
+    struct Tab {
+        session: live::Session,
+        stream: TcpStream,
+        identity: Identity,
+        root: PathBuf,
+        next: u64,
+    }
+
+    fn wire(path: &Path) -> RemotePath {
+        RemotePath::new(path.as_os_str().as_encoded_bytes().to_vec()).unwrap()
+    }
+
+    impl Tab {
+        /// `work` is the root, `outside` a folder beside it.
+        fn start(prepare: impl FnOnce(&Path)) -> Self {
+            let (session, stream) = live::Session::start_custom(
+                &["--noprofile", "--norc"],
+                false,
+                |_| {},
+                &[],
+                prepare,
+                None,
+            );
+            Self {
+                identity: session.identity(),
+                root: session.workspace.clone(),
+                session,
+                stream,
+                next: 1,
+            }
+        }
+
+        fn ask(&mut self, operation: Operation) -> Vec<Operation> {
+            let identity = self.identity.clone();
+            self.ask_as(identity, operation)
+        }
+
+        fn ask_as(&mut self, identity: Identity, operation: Operation) -> Vec<Operation> {
+            self.next += 1;
+            write_envelope(
+                &mut self.stream,
+                &WireEnvelope::new(identity, self.next, operation),
+            )
+            .unwrap();
+            live::reply_to(&mut self.stream, self.next)
+        }
+
+        fn owner(&self) -> OwningRoot {
+            OwningRoot {
+                generation: self.identity.generation,
+                path: wire(&self.root),
+            }
+        }
+
+        fn select(&mut self, root: &Path) {
+            let answer = self.ask(Operation::RootSelect { path: wire(root) });
+            let [Operation::RootResult { generation, .. }] = answer.as_slice() else {
+                panic!("the root was not selected")
+            };
+            self.identity.generation = *generation;
+            self.root = root.to_path_buf();
+        }
+
+        /// The image at `path`, as a document of its folder names it.
+        fn image(&mut self, path: &Path, owner: Option<OwningRoot>) -> Vec<Operation> {
+            let (document, name) = beside(path);
+            let mut read = read_of(&document, &name);
+            if let Operation::DocumentImageRead { owner: named, .. } = &mut read {
+                *named = owner;
+            }
+            self.ask(read)
+        }
+
+        /// The bytes of an image that is read.
+        fn bytes(&mut self, path: &Path, owner: Option<OwningRoot>) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            for frame in self.image(path, owner) {
+                let Operation::DocumentImageResult {
+                    state: MediaState::Loaded,
+                    document,
+                    target,
+                    size,
+                    offset,
+                    data,
+                    done,
+                } = frame
+                else {
+                    panic!("not read")
+                };
+                let (at, name) = beside(path);
+                assert_eq!(
+                    (&document, target.as_bytes()),
+                    (&wire(&at), name.as_slice())
+                );
+                assert_eq!(offset, bytes.len() as u64);
+                bytes.extend_from_slice(data.as_bytes());
+                assert_eq!(done, bytes.len() as u64 == size);
+            }
+            bytes
+        }
+
+        /// Why an image is not read, with none of its bytes.
+        fn state(&mut self, path: &Path, owner: Option<OwningRoot>) -> MediaState {
+            let answer = self.image(path, owner);
+            let [Operation::DocumentImageResult { state, data, .. }] = answer.as_slice() else {
+                panic!("not one answer")
+            };
+            assert!(data.as_bytes().is_empty());
+            *state
+        }
+
+        fn refused(&mut self, path: &Path, owner: Option<OwningRoot>) {
+            assert_eq!(
+                self.image(path, owner),
+                [Operation::Error {
+                    code: ErrorCode::Unauthorized
+                }],
+                "{}",
+                path.display()
+            );
+        }
+
+        fn close(self) {
+            self.session.close(self.stream);
+        }
+    }
+
+    fn outside(root: &Path) -> PathBuf {
+        root.parent().unwrap().join("outside")
+    }
+
+    #[test]
+    fn a_document_image_is_read_by_content_and_never_outside_the_root() {
+        if isolated(
+            "rendered_documents::a_document_image_is_read_by_content_and_never_outside_the_root",
+        ) {
+            return;
+        }
+        let mut tab = Tab::start(|root| {
+            fs::create_dir(outside(root)).unwrap();
+            fs::write(outside(root).join("secret.png"), "secret").unwrap();
+            fs::create_dir(root.join("docs")).unwrap();
+            fs::write(root.join("docs/logo.png"), "png").unwrap();
+            fs::write(root.join("badge"), "<svg/>").unwrap();
+            fs::write(root.join("logo.php"), "gif").unwrap();
+            fs::write(root.join("empty"), "").unwrap();
+            let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+            link(root.join("badge"), root.join("inside-link")).unwrap();
+            link(outside(root).join("secret.png"), root.join("escape.png")).unwrap();
+            link(outside(root), root.join("escape")).unwrap();
+            let pipe = Command::new("/usr/bin/mkfifo")
+                .arg(root.join("pipe.png"))
+                .status()
+                .unwrap();
+            assert!(pipe.success());
+            let cap = fs::File::create(root.join("cap")).unwrap();
+            cap.set_len(MAX_MEDIA_BYTES).unwrap();
+            let over = fs::File::create(root.join("over.png")).unwrap();
+            over.set_len(MAX_MEDIA_BYTES + 1).unwrap();
+            let huge = fs::File::create(root.join("huge.png")).unwrap();
+            huge.set_len(5 * MAX_MEDIA_BYTES).unwrap();
+        });
+        let root = tab.root.clone();
+        for (name, content) in [
+            ("docs/logo.png", "png"),
+            ("badge", "<svg/>"),
+            ("logo.php", "gif"),
+            ("inside-link", "<svg/>"),
+            ("empty", ""),
+        ] {
+            assert_eq!(
+                tab.bytes(&root.join(name), None),
+                content.as_bytes(),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            tab.bytes(&root.join("cap"), None).len() as u64,
+            MAX_MEDIA_BYTES
+        );
+        for (name, state) in [
+            ("over.png", MediaState::TooLarge),
+            ("missing.png", MediaState::Missing),
+            ("badge/below.png", MediaState::Missing),
+            ("docs", MediaState::NotRegular),
+            ("pipe.png", MediaState::NotRegular),
+        ] {
+            assert_eq!(tab.state(&root.join(name), None), state, "{name}");
+        }
+        // It is told for its size alone, without reading up to the bound.
+        let huge = tab.image(&root.join("huge.png"), None);
+        assert!(matches!(
+            huge.as_slice(),
+            [Operation::DocumentImageResult {
+                state: MediaState::TooLarge,
+                size,
+                ..
+            }] if *size == 5 * MAX_MEDIA_BYTES
+        ));
+        // Outside, by its path, by a symlink, by a symlink in the way, and by
+        // a path the client's own checks would never send.
+        tab.refused(&outside(&root).join("secret.png"), None);
+        tab.refused(&root.join("escape.png"), None);
+        tab.refused(&root.join("escape/secret.png"), None);
+        tab.refused(Path::new("/etc/hosts"), None);
+        // And by what it is called in a document, joined as a link is.
+        for (target, refused) in [
+            (&b"../../outside/secret.png"[..], true),
+            (b"/../outside/secret.png", true),
+            (b"../escape.png", true),
+            (b"../badge", false),
+            (b"/badge", false),
+            (b"../docs/../badge", false),
+        ] {
+            let answer = tab.ask(read_of(&root.join("docs/a.md"), target));
+            let code = ErrorCode::Unauthorized;
+            assert_eq!(answer == [Operation::Error { code }], refused);
+        }
+        let nothing = tab.ask(read_of(&root.join("docs/a.md"), b"."));
+        assert!(matches!(
+            nothing.as_slice(),
+            [Operation::DocumentImageResult {
+                state: MediaState::NotRegular,
+                ..
+            }]
+        ));
+        tab.close();
+    }
+
+    #[test]
+    fn a_retained_document_reads_its_images_only_inside_its_pinned_root() {
+        if isolated(
+            "rendered_documents::a_retained_document_reads_its_images_only_inside_its_pinned_root",
+        ) {
+            return;
+        }
+        let mut tab = Tab::start(|root| {
+            fs::create_dir(outside(root)).unwrap();
+            fs::write(outside(root).join("new.png"), "new").unwrap();
+            fs::create_dir(root.parent().unwrap().join("third")).unwrap();
+            fs::write(root.parent().unwrap().join("third/x.png"), "third").unwrap();
+            fs::write(root.join("old.png"), "old").unwrap();
+            std::os::unix::fs::symlink(outside(root), root.join("escape")).unwrap();
+        });
+        let old = tab.root.clone();
+        let new = outside(&old);
+        let third = old.parent().unwrap().join("third");
+        let owner = tab.owner();
+        let stale = tab.identity.clone();
+        assert_eq!(tab.bytes(&old.join("old.png"), Some(owner.clone())), b"old");
+        // The current root is named as it is, or not at all.
+        for forged in [
+            OwningRoot {
+                generation: owner.generation + 1,
+                ..owner.clone()
+            },
+            OwningRoot {
+                path: wire(&new),
+                ..owner.clone()
+            },
+        ] {
+            tab.refused(&old.join("old.png"), Some(forged));
+        }
+        tab.select(&new);
+        // Left, and not pinned: no longer read.
+        tab.refused(&old.join("old.png"), Some(owner.clone()));
+        tab.refused(&old.join("old.png"), None);
+        assert_eq!(
+            tab.ask(Operation::RetainRoot {
+                owner: owner.clone()
+            }),
+            [Operation::Ack]
+        );
+        tab.select(&third);
+        assert_eq!(tab.bytes(&old.join("old.png"), Some(owner.clone())), b"old");
+        assert_eq!(tab.bytes(&third.join("x.png"), None), b"third");
+        // Only inside it, and only by its own name.
+        tab.refused(&old.join("escape/new.png"), Some(owner.clone()));
+        tab.refused(&third.join("x.png"), Some(owner.clone()));
+        tab.refused(&new.join("new.png"), Some(owner.clone()));
+        for other in [
+            OwningRoot {
+                generation: 2,
+                path: wire(&new),
+            },
+            OwningRoot {
+                generation: 2,
+                ..owner.clone()
+            },
+            OwningRoot {
+                generation: 1,
+                path: wire(old.parent().unwrap()),
+            },
+        ] {
+            tab.refused(&new.join("new.png"), Some(other.clone()));
+            tab.refused(&old.join("old.png"), Some(other));
+        }
+        // A request of the generation that is gone reads nothing.
+        let answer = tab.ask_as(
+            stale,
+            Operation::DocumentImageRead {
+                document: wire(&old.join("a.md")),
+                target: LinkBytes::new("old.png").unwrap(),
+                owner: Some(owner.clone()),
+            },
+        );
+        assert_eq!(
+            answer,
+            [Operation::Error {
+                code: ErrorCode::Stale
+            }]
+        );
+        assert_eq!(tab.ask(Operation::ReleaseRoot), [Operation::Ack]);
+        tab.refused(&old.join("old.png"), Some(owner));
+        tab.close();
+    }
+
+    #[test]
+    fn a_document_image_of_another_tab_generation_or_epoch_is_refused() {
+        if isolated(
+            "rendered_documents::a_document_image_of_another_tab_generation_or_epoch_is_refused",
+        ) {
+            return;
+        }
+        let mut tab = Tab::start(|root| fs::write(root.join("a.png"), "a").unwrap());
+        let root = tab.root.clone();
+        let mut others = vec![tab.identity.clone(); 4];
+        others[0].generation += 1;
+        others[1].epoch += 1;
+        others[2].tab = TabCapability::random().unwrap();
+        others[3].authority = AuthorityId::random().unwrap();
+        for other in others {
+            let answer = tab.ask_as(other, read_of(&root.join("a.md"), b"a.png"));
+            assert_eq!(
+                answer,
+                [Operation::Error {
+                    code: ErrorCode::Stale
+                }]
+            );
+        }
+        assert_eq!(tab.bytes(&root.join("a.png"), None), b"a");
+        let answer = tab.ask(Operation::Capabilities);
+        let [Operation::CapabilitiesResult { capabilities }] = answer.as_slice() else {
+            panic!("capabilities")
+        };
+        assert!(capabilities.document_image);
+        tab.close();
+    }
+
+    fn link(document: &Path, target: &[u8], owner: Option<OwningRoot>) -> Operation {
+        Operation::LinkResolve {
+            document: wire(document),
+            target: LinkBytes::new(target).unwrap(),
+            owner,
+        }
+    }
+
+    impl Tab {
+        fn resolved(
+            &mut self,
+            document: &Path,
+            target: &[u8],
+            owner: Option<OwningRoot>,
+        ) -> LinkAnswer {
+            let answer = self.ask(link(document, target, owner));
+            let [Operation::LinkResolved {
+                document: named,
+                target: repeated,
+                answer,
+            }] = answer.as_slice()
+            else {
+                panic!("not resolved")
+            };
+            assert_eq!(named, &wire(document));
+            assert_eq!(repeated.as_bytes(), target);
+            answer.clone()
+        }
+
+        fn no_link(&mut self, document: &Path, owner: Option<OwningRoot>, code: ErrorCode) {
+            let asked = link(document, b"a.md", owner);
+            assert_eq!(self.ask(asked), [Operation::Error { code }]);
+        }
+    }
+
+    #[test]
+    fn links_are_resolved_for_the_tab_s_root_or_the_pinned_one_of_its_own_generation() {
+        if isolated(
+            "rendered_documents::links_are_resolved_for_the_tab_s_root_or_the_pinned_one_of_its_own_generation",
+        ) {
+            return;
+        }
+        let mut tab = Tab::start(|root| {
+            fs::create_dir(outside(root)).unwrap();
+            fs::write(outside(root).join("a.md"), "new").unwrap();
+            fs::create_dir(root.join("docs")).unwrap();
+            fs::write(root.join("docs/a.md"), "a").unwrap();
+            fs::write(root.join("a.md"), "a").unwrap();
+            std::os::unix::fs::symlink(outside(root), root.join("escape")).unwrap();
+        });
+        let old = tab.root.clone();
+        let new = outside(&old);
+        let document = old.join("docs/a.md");
+        let owner = tab.owner();
+        let answer = tab.ask(Operation::Capabilities);
+        let [Operation::CapabilitiesResult { capabilities }] = answer.as_slice() else {
+            panic!("capabilities")
+        };
+        assert!(capabilities.link_resolve);
+        let file = |path: &Path| LinkAnswer::File { path: wire(path) };
+        assert_eq!(
+            tab.resolved(&document, b"../a.md", None),
+            file(&old.join("a.md"))
+        );
+        assert_eq!(
+            tab.resolved(&document, b"/docs", None),
+            LinkAnswer::Folder {
+                path: wire(&old.join("docs"))
+            }
+        );
+        assert_eq!(
+            tab.resolved(&document, b"../../outside/a.md", None),
+            LinkAnswer::OutsideRoot
+        );
+        assert_eq!(
+            tab.resolved(&document, b"../escape/a.md", None),
+            LinkAnswer::OutsideRoot
+        );
+        assert_eq!(tab.resolved(&document, b"b.md", None), LinkAnswer::Missing);
+        // Another tab, generation or epoch.
+        let mut others = vec![tab.identity.clone(); 4];
+        others[0].generation += 1;
+        others[1].epoch += 1;
+        others[2].tab = TabCapability::random().unwrap();
+        others[3].authority = AuthorityId::random().unwrap();
+        for other in others {
+            assert_eq!(
+                tab.ask_as(other, link(&document, b"a.md", None)),
+                [Operation::Error {
+                    code: ErrorCode::Stale
+                }]
+            );
+        }
+        // A document outside the root, also as one of a root that is not held.
+        tab.no_link(&new.join("a.md"), None, ErrorCode::Unauthorized);
+        tab.no_link(
+            &new.join("a.md"),
+            Some(OwningRoot {
+                generation: 1,
+                path: wire(&new),
+            }),
+            ErrorCode::Unauthorized,
+        );
+        let stale = tab.identity.clone();
+        tab.select(&new);
+        tab.no_link(&document, None, ErrorCode::Unauthorized);
+        tab.no_link(&document, Some(owner.clone()), ErrorCode::Unauthorized);
+        assert_eq!(
+            tab.ask(Operation::RetainRoot {
+                owner: owner.clone()
+            }),
+            [Operation::Ack]
+        );
+        assert_eq!(
+            tab.resolved(&document, b"../a.md", Some(owner.clone())),
+            file(&old.join("a.md"))
+        );
+        assert_eq!(
+            tab.resolved(&document, b"../../outside/a.md", Some(owner.clone())),
+            LinkAnswer::OutsideRoot,
+            "the current root is not the document's"
+        );
+        assert_eq!(
+            tab.ask_as(stale, link(&document, b"a.md", Some(owner.clone()))),
+            [Operation::Error {
+                code: ErrorCode::Stale
+            }]
+        );
+        assert_eq!(tab.ask(Operation::ReleaseRoot), [Operation::Ack]);
+        tab.no_link(&document, Some(owner), ErrorCode::Unauthorized);
+        tab.close();
+    }
+
+    /// Image frames the two in the lane, the one being written and what the
+    /// sockets between hold come to.
+    const FEW_FRAMES: usize = 12;
+
+    /// What a client that reads late gets, in order, until every request of
+    /// `last` is answered: the image frames before each answer.
+    fn image_frames_before(tab: &mut Tab, marker: &str, last: &[u64]) -> Vec<(String, usize)> {
+        let mut images = 0;
+        let mut seen = Vec::new();
+        let mut waiting: Vec<u64> = last.to_vec();
+        let mut echo = String::new();
+        let limit = Instant::now() + Duration::from_secs(60);
+        while !waiting.is_empty() || !echo.contains(marker) {
+            assert!(Instant::now() < limit, "{seen:?} {waiting:?}");
+            let Ok(frame) = made_remote::supervisor::read_envelope(&mut tab.stream) else {
+                continue;
+            };
+            match &frame.operation {
+                Operation::DocumentImageResult { .. } | Operation::MediaResult { .. } => {
+                    images += 1;
+                }
+                Operation::TerminalOutput { data, .. } => {
+                    let before = echo.contains(marker);
+                    echo.push_str(&String::from_utf8_lossy(data.as_bytes()));
+                    if !before && echo.contains(marker) {
+                        seen.push(("echo".to_owned(), images));
+                    }
+                }
+                _ => {}
+            }
+            let done = match &frame.operation {
+                Operation::DocumentImageResult { done, .. }
+                | Operation::MediaResult { done, .. }
+                | Operation::DocumentResult { done, .. }
+                | Operation::Listed { done, .. } => *done,
+                _ => true,
+            };
+            if done {
+                waiting.retain(|id| {
+                    let answered = *id == frame.request_id;
+                    if answered {
+                        seen.push((format!("{id}"), images));
+                    }
+                    !answered
+                });
+            }
+        }
+        seen
+    }
+
+    /// An image on its way holds back neither what is typed nor what else is
+    /// read, however large it is and however late the client reads.
+    #[test]
+    fn an_image_on_its_way_delays_neither_the_terminal_nor_other_reads() {
+        if isolated(
+            "rendered_documents::an_image_on_its_way_delays_neither_the_terminal_nor_other_reads",
+        ) {
+            return;
+        }
+        let mut tab = Tab::start(|root| {
+            for mib in [1_usize, 5, 16] {
+                fs::write(root.join(format!("{mib}.png")), vec![7; mib << 20]).unwrap();
+            }
+            fs::write(root.join("a.md"), "x".repeat(300_000)).unwrap();
+        });
+        let root = tab.root.clone();
+        for mib in [1, 5, 16] {
+            for media in [false, true] {
+                let path = wire(&root.join(format!("{mib}.png")));
+                let marker = format!("echo-{mib}-{media}");
+                let image = if media {
+                    Operation::MediaRead { path }
+                } else {
+                    read_of(&root.join("a.md"), format!("{mib}.png").as_bytes())
+                };
+                let first = tab.next + 1;
+                tab.next += 4;
+                for (id, operation) in [
+                    (first, image),
+                    (
+                        first + 1,
+                        Operation::TerminalInput {
+                            data: Chunk::new(format!("echo {marker}\r").into_bytes()).unwrap(),
+                        },
+                    ),
+                    (first + 2, Operation::List { path: wire(&root) }),
+                    (
+                        first + 3,
+                        Operation::DocumentOpen {
+                            path: wire(&root.join("a.md")),
+                        },
+                    ),
+                ] {
+                    let identity = tab.identity.clone();
+                    write_envelope(&mut tab.stream, &WireEnvelope::new(identity, id, operation))
+                        .unwrap();
+                }
+                // Late: everything the server has to say is ready.
+                thread::sleep(Duration::from_millis(1_500));
+                let seen = image_frames_before(&mut tab, &marker, &[first, first + 2, first + 3]);
+                let total = (mib << 20) / MAX_CHUNK_BYTES;
+                let images = |name: String| seen.iter().find(|(id, _)| *id == name).unwrap().1;
+                assert_eq!(images(first.to_string()), total, "the whole image, last");
+                for other in [
+                    "echo".to_owned(),
+                    (first + 2).to_string(),
+                    (first + 3).to_string(),
+                ] {
+                    let before = images(other.clone());
+                    assert!(
+                        before <= FEW_FRAMES,
+                        "{other} after {before} of {total}: {seen:?}"
+                    );
+                }
+            }
+        }
+        tab.close();
+    }
+
+    /// A cancelled read, and one that another replaced, sends no more frames.
+    #[test]
+    fn the_rest_of_a_cancelled_or_replaced_image_is_not_sent() {
+        if isolated("rendered_documents::the_rest_of_a_cancelled_or_replaced_image_is_not_sent") {
+            return;
+        }
+        let mut tab = Tab::start(|root| {
+            fs::write(root.join("16.png"), vec![7; 16 << 20]).unwrap();
+            fs::write(root.join("small.png"), "small").unwrap();
+            fs::write(root.join("a.md"), "a").unwrap();
+        });
+        let root = tab.root.clone();
+        let big = read_of(&root.join("a.md"), b"16.png");
+        let small = read_of(&root.join("a.md"), b"small.png");
+        let media = |name: &str| Operation::MediaRead {
+            path: wire(&root.join(name)),
+        };
+        for (big, then) in [
+            (big.clone(), None),
+            (big, Some(small)),
+            (media("16.png"), None),
+            (media("16.png"), Some(media("small.png"))),
+        ] {
+            let first = tab.next + 1;
+            tab.next += 3;
+            let then = then.unwrap_or(Operation::Cancel { request_id: first });
+            for (id, operation) in [(first, big.clone()), (first + 1, then)] {
+                let identity = tab.identity.clone();
+                write_envelope(&mut tab.stream, &WireEnvelope::new(identity, id, operation))
+                    .unwrap();
+            }
+            thread::sleep(Duration::from_millis(1_000));
+            let identity = tab.identity.clone();
+            write_envelope(
+                &mut tab.stream,
+                &WireEnvelope::new(identity, first + 2, Operation::List { path: wire(&root) }),
+            )
+            .unwrap();
+            let mut frames = 0;
+            let mut ended = None;
+            let mut answered = Vec::new();
+            let limit = Instant::now() + Duration::from_secs(30);
+            let mut quiet = Instant::now();
+            while quiet.elapsed() < Duration::from_millis(700) {
+                assert!(Instant::now() < limit);
+                let Ok(frame) = made_remote::supervisor::read_envelope(&mut tab.stream) else {
+                    continue;
+                };
+                if frame.request_id < first {
+                    continue;
+                }
+                quiet = Instant::now();
+                if frame.request_id == first {
+                    match frame.operation {
+                        Operation::DocumentImageResult { .. } | Operation::MediaResult { .. } => {
+                            frames += 1;
+                        }
+                        other => ended = Some(other),
+                    }
+                } else {
+                    answered.push(frame.request_id);
+                }
+            }
+            assert!(frames <= FEW_FRAMES, "{frames} frames");
+            assert!(answered.contains(&(first + 1)) && answered.contains(&(first + 2)));
+            // Nothing follows, as it would overtake what was sent.
+            assert_eq!(ended, None);
+        }
+        tab.close();
+    }
+
+    /// The image of a document and a media file are read side by side.
+    #[test]
+    fn an_image_and_a_media_file_do_not_replace_each_other() {
+        if isolated("rendered_documents::an_image_and_a_media_file_do_not_replace_each_other") {
+            return;
+        }
+        let mut tab = Tab::start(|root| {
+            fs::write(root.join("5.png"), vec![7; 5 << 20]).unwrap();
+        });
+        let root = tab.root.clone();
+        let image = read_of(&root.join("a.md"), b"5.png");
+        let media = Operation::MediaRead {
+            path: wire(&root.join("5.png")),
+        };
+        for (one, other) in [(image.clone(), media.clone()), (media, image)] {
+            let first = tab.next + 1;
+            tab.next += 2;
+            for (id, operation) in [(first, one), (first + 1, other)] {
+                let identity = tab.identity.clone();
+                write_envelope(&mut tab.stream, &WireEnvelope::new(identity, id, operation))
+                    .unwrap();
+            }
+            let mut frames = [0, 0];
+            let limit = Instant::now() + Duration::from_secs(30);
+            while frames != [80, 80] {
+                assert!(Instant::now() < limit, "{frames:?}");
+                let Ok(frame) = made_remote::supervisor::read_envelope(&mut tab.stream) else {
+                    continue;
+                };
+                if frame.request_id >= first {
+                    frames[(frame.request_id - first) as usize] += 1;
+                }
+            }
+        }
+        tab.close();
     }
 }

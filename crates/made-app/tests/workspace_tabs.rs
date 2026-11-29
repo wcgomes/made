@@ -3235,19 +3235,8 @@ fn grok_ssh_requires_detection_and_launches_remote_grok_directly() {
     use made_remote::protocol::{Capabilities, Identity, RemotePath, RemoteTarget, TabCapability};
 
     let grok_capabilities = Capabilities {
-        target: RemoteTarget::LinuxX64,
-        tmux: false,
-        opencode: false,
-        shell_cwd: false,
-        helper_version: "probe".to_owned(),
         grok: true,
-        python3: false,
-        editing: false,
-        media: false,
-        file_ops: false,
-        git_diff: false,
-        git_branches: false,
-        git_discard: false,
+        ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
     };
     let no_grok_capabilities = Capabilities {
         grok: false,
@@ -3378,19 +3367,8 @@ fn grok_install_consent_is_explicit_bounded_and_withdrawable() {
     use made_remote::protocol::{Capabilities, RemoteTarget};
 
     let capabilities = Capabilities {
-        target: RemoteTarget::LinuxX64,
-        tmux: false,
-        opencode: false,
-        shell_cwd: false,
-        helper_version: "probe".to_owned(),
         grok: true,
-        python3: false,
-        editing: false,
-        media: false,
-        file_ops: false,
-        git_diff: false,
-        git_branches: false,
-        git_discard: false,
+        ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
     };
     let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
     let id = model
@@ -3520,19 +3498,8 @@ fn grok_install_approval_is_gated_until_the_companion_is_provisioned() {
         .hold_ssh_probe_result(
             id,
             Ok(Capabilities {
-                target: RemoteTarget::LinuxX64,
-                tmux: false,
-                opencode: false,
-                shell_cwd: false,
-                helper_version: "probe".to_owned(),
                 grok: true,
-                python3: false,
-                editing: false,
-                media: false,
-                file_ops: false,
-                git_diff: false,
-                git_branches: false,
-                git_discard: false,
+                ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
             }),
         )
         .expect("probe result records");
@@ -3574,19 +3541,8 @@ fn grok_install_attempts_stay_independent_across_servers() {
     use made_remote::protocol::{Capabilities, RemoteTarget};
 
     let capabilities = Capabilities {
-        target: RemoteTarget::LinuxX64,
-        tmux: false,
-        opencode: false,
-        shell_cwd: false,
-        helper_version: "probe".to_owned(),
         grok: true,
-        python3: false,
-        editing: false,
-        media: false,
-        file_ops: false,
-        git_diff: false,
-        git_branches: false,
-        git_discard: false,
+        ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
     };
     let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
     let server_a = model
@@ -3787,21 +3743,10 @@ fn remote_update_model_for(
         model
             .hold_ssh_probe_result(
                 id,
-                Ok(made_remote::protocol::Capabilities {
-                    target: made_remote::protocol::RemoteTarget::LinuxX64,
-                    tmux: false,
-                    opencode: false,
-                    shell_cwd: false,
-                    helper_version: "probe".to_owned(),
-                    grok: false,
-                    python3: false,
-                    editing: false,
-                    media: false,
-                    file_ops: false,
-                    git_diff: false,
-                    git_branches: false,
-                    git_discard: false,
-                }),
+                Ok(made_remote::protocol::Capabilities::new(
+                    made_remote::protocol::RemoteTarget::LinuxX64,
+                    "probe",
+                )),
             )
             .expect("probe result records");
         model
@@ -4164,21 +4109,7 @@ fn claude_ssh_requires_detection_and_launches_remote_claude_directly() {
     use made_app::ssh_servers::ServerMetadata;
     use made_remote::protocol::{Capabilities, RemoteTarget};
 
-    let capabilities = Capabilities {
-        target: RemoteTarget::LinuxX64,
-        tmux: false,
-        opencode: false,
-        shell_cwd: false,
-        helper_version: "probe".to_owned(),
-        grok: false,
-        python3: false,
-        editing: false,
-        media: false,
-        file_ops: false,
-        git_diff: false,
-        git_branches: false,
-        git_discard: false,
-    };
+    let capabilities = Capabilities::new(RemoteTarget::LinuxX64, "probe");
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
@@ -5488,19 +5419,8 @@ fn a_remote_tui_that_vanished_before_launch_fails_scoped_and_starts_nothing_loca
         .unwrap();
     // Detected earlier: the launch bar offered OpenCode on this server.
     let detected = Capabilities {
-        target: RemoteTarget::LinuxX64,
-        tmux: false,
         opencode: true,
-        shell_cwd: false,
-        helper_version: "probe".to_owned(),
-        grok: false,
-        python3: false,
-        editing: false,
-        media: false,
-        file_ops: false,
-        git_diff: false,
-        git_branches: false,
-        git_discard: false,
+        ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
     };
     model.hold_ssh_probe_result(server, Ok(detected)).unwrap();
     open(&mut model, &root);

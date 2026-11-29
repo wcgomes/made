@@ -46,6 +46,7 @@ use self::flow::{
 use self::glyphs::{char_at, char_count, for_ranges, Part};
 use self::pool::Pool;
 use crate::explorer_view::ensure_preview_contrast;
+use crate::remote_workspace::NEEDS_UPDATED_HELPER;
 use crate::render::{document_font, document_font_needs_synthetic_slant};
 use crate::rendered_images::{shown_size, DocumentImages, LocalReader, Look, Room};
 use crate::theme;
@@ -178,6 +179,8 @@ pub enum LinkActivation {
 pub struct RenderedOutput {
     /// A link activated this frame.
     pub link: Option<LinkActivation>,
+    /// Its target as written, for an owner that resolves it elsewhere.
+    pub raw: Option<Arc<str>>,
     /// Escape was pressed while the view had focus.
     pub escape: bool,
 }
@@ -629,6 +632,13 @@ impl RenderedView {
         self.images = Some(images);
     }
 
+    /// Asks for the local images again, as after a document of a server moved.
+    pub fn read_images_again(&mut self) {
+        if let Some(images) = &mut self.images {
+            images.read_again();
+        }
+    }
+
     /// Reads local images with `reader` from now on, as after the document
     /// moved.
     pub fn set_image_reader(&mut self, reader: LocalReader) {
@@ -1051,10 +1061,19 @@ impl RenderedView {
         ui.painter().rect_filled(outer, 0.0, theme::BG_CARD);
         self.poll_images(ui);
         let limited = self.images.as_ref().is_some_and(DocumentImages::is_limited);
-        if limited && outer.height() > 4.0 * NOTE_HEIGHT {
+        let helper = self
+            .images
+            .as_ref()
+            .is_some_and(DocumentImages::needs_helper);
+        if (limited || helper) && outer.height() > 4.0 * NOTE_HEIGHT {
             outer.max.y -= NOTE_HEIGHT;
             ui.set_max_height(outer.height());
-            paint_images_note(ui, outer);
+            let note = if helper {
+                format!("{IMAGES_NOTE} {NEEDS_UPDATED_HELPER}")
+            } else {
+                IMAGES_NOTE.to_owned()
+            };
+            paint_images_note(ui, outer, note);
         }
         let focus_id = self.focus_id();
         let surface = ui.interact(outer, focus_id, Sense::click_and_drag());
@@ -1242,6 +1261,7 @@ impl RenderedView {
                 }
             },
         }
+        output.raw = output.link.is_some().then(|| Arc::clone(&target.raw));
     }
 
     // ── Keyboard ────────────────────────────────────────────────────────────
@@ -3440,7 +3460,7 @@ fn paint_broken_mark(painter: &egui::Painter, center: Pos2) {
 }
 
 /// The quiet note below the document at `outer`.
-fn paint_images_note(ui: &Ui, outer: Rect) {
+fn paint_images_note(ui: &Ui, outer: Rect, note: String) {
     let painter = ui.painter();
     painter.hline(
         outer.x_range(),
@@ -3453,7 +3473,7 @@ fn paint_images_note(ui: &Ui, outer: Rect) {
             outer.bottom() + NOTE_HEIGHT / 2.0,
         ),
         egui::Align2::LEFT_CENTER,
-        IMAGES_NOTE,
+        note,
         FontId::proportional(11.5),
         theme::TEXT_TERTIARY,
     );

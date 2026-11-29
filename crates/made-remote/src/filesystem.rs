@@ -16,6 +16,7 @@ use made_explorer::{
     watch::FsWatcher,
 };
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// These lossless native conversions are platform capabilities, not display conversions.
@@ -256,30 +257,86 @@ impl Filesystem {
                 MediaLoad::Forbidden { .. } => return Err(ErrorCode::Unauthorized),
             }
         };
-        let frame = |offset: usize, piece: &[u8], done: bool| -> Result<Operation, ErrorCode> {
-            Ok(Operation::MediaResult {
-                path: path.clone(),
-                state,
-                size,
-                offset: offset as u64,
-                data: Chunk::new(piece.to_vec()).map_err(|_| ErrorCode::Limit)?,
-                done,
-            })
-        };
-        if bytes.is_empty() {
-            return Ok(vec![frame(0, &[], true)?]);
-        }
-        let mut result = Vec::with_capacity(bytes.len().div_ceil(MAX_CHUNK_BYTES));
-        let mut offset = 0;
-        for piece in bytes.chunks(MAX_CHUNK_BYTES) {
-            offset += piece.len();
-            result.push(frame(offset - piece.len(), piece, offset == bytes.len())?);
-        }
-        Ok(result)
+        chunked(&bytes, |offset, data, done| Operation::MediaResult {
+            path: path.clone(),
+            state,
+            size,
+            offset,
+            data,
+            done,
+        })
     }
 
-    /// The guard of the root a save is confined to: the current root, or the
-    /// one pinned for a document kept open. Any other root is refused.
+    /// Read the local image `target` of a rendered `document` under the media
+    /// cap, inside the current root or the pinned owning root. Its name decides
+    /// nothing: the client recognizes it by its content.
+    pub fn document_image(
+        &self,
+        document: &RemotePath,
+        target: &LinkBytes,
+        owner: Option<&OwningRoot>,
+    ) -> Result<Vec<Operation>, ErrorCode> {
+        let (guard, root) = self.document_root(document, owner)?;
+        let (state, size, bytes) = match target_of(guard, &root, document, target) {
+            Ok((_, canonical)) => read_image(&canonical),
+            Err(LinkAnswer::OutsideRoot) => return Err(ErrorCode::Unauthorized),
+            Err(LinkAnswer::Missing) => (MediaState::Missing, 0, Vec::new()),
+            Err(_) => (MediaState::Unreadable, 0, Vec::new()),
+        };
+        chunked(&bytes, |offset, data, done| {
+            Operation::DocumentImageResult {
+                document: document.clone(),
+                target: target.clone(),
+                state,
+                size,
+                offset,
+                data,
+                done,
+            }
+        })
+    }
+
+    /// What the relative link `target` of `document` leads to, inside the
+    /// current root or the pinned owning root. Nothing is opened or listed.
+    pub fn resolve_link(
+        &self,
+        document: &RemotePath,
+        target: &LinkBytes,
+        owner: Option<&OwningRoot>,
+    ) -> Result<Operation, ErrorCode> {
+        let (guard, root) = self.document_root(document, owner)?;
+        let answer = match target_of(guard, &root, document, target) {
+            Ok((path, canonical)) => match std::fs::metadata(canonical) {
+                Ok(metadata) if metadata.is_dir() => LinkAnswer::Folder { path },
+                Ok(metadata) if metadata.is_file() => LinkAnswer::File { path },
+                _ => LinkAnswer::Unsupported,
+            },
+            Err(refused) => refused,
+        };
+        Ok(Operation::LinkResolved {
+            document: document.clone(),
+            target: target.clone(),
+            answer,
+        })
+    }
+
+    /// The root a rendered document is confined to, which it is inside of.
+    fn document_root(
+        &self,
+        document: &RemotePath,
+        owner: Option<&OwningRoot>,
+    ) -> Result<(&PathGuard, RemotePath), ErrorCode> {
+        let guard = self.guard_for(owner)?;
+        let root = remote(guard.root())?;
+        if !document.is_within(&root) || document == &root {
+            return Err(ErrorCode::Unauthorized);
+        }
+        Ok((guard, root))
+    }
+
+    /// The guard of the root a save, or what a rendered document reads, is
+    /// confined to: the current root, or the one pinned for a document kept
+    /// open. Any other root is refused.
     fn guard_for(&self, owner: Option<&OwningRoot>) -> Result<&PathGuard, ErrorCode> {
         let Some(owner) = owner else {
             return Ok(&self.guard);
@@ -638,6 +695,135 @@ fn preview_result(
         offset,
         data: Chunk::new(bytes.to_vec()).map_err(|_| ErrorCode::Limit)?,
         done,
+    })
+}
+
+/// The bytes of one media answer in frames of at most one chunk each.
+fn chunked(
+    bytes: &[u8],
+    frame: impl Fn(u64, Chunk, bool) -> Operation,
+) -> Result<Vec<Operation>, ErrorCode> {
+    let chunk = |piece: &[u8]| Chunk::new(piece.to_vec()).map_err(|_| ErrorCode::Limit);
+    if bytes.is_empty() {
+        return Ok(vec![frame(0, chunk(&[])?, true)]);
+    }
+    let mut result = Vec::with_capacity(bytes.len().div_ceil(MAX_CHUNK_BYTES));
+    let mut offset = 0;
+    for piece in bytes.chunks(MAX_CHUNK_BYTES) {
+        offset += piece.len();
+        let start = (offset - piece.len()) as u64;
+        result.push(frame(start, chunk(piece)?, offset == bytes.len()));
+    }
+    Ok(result)
+}
+
+/// The names `path` is made of.
+fn names_of(path: &RemotePath) -> Vec<Vec<u8>> {
+    path.as_bytes()
+        .split(|byte| *byte == b'/')
+        .filter(|name| !name.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// Joins `target` to the folder of `document`, or to `root` for a leading
+/// slash, by its bytes: the path as named, and where it is. What leaves the
+/// root by its written form is refused before anything is looked up, so nothing
+/// tells whether it exists.
+fn target_of(
+    guard: &PathGuard,
+    root: &RemotePath,
+    document: &RemotePath,
+    target: &LinkBytes,
+) -> Result<(RemotePath, PathBuf), LinkAnswer> {
+    let refused = |error: PathError| match error {
+        PathError::OutsideRoot { .. } => LinkAnswer::OutsideRoot,
+        PathError::NotFound { .. } => LinkAnswer::Missing,
+        PathError::Unreadable { .. } | PathError::InvalidRoot { .. } => LinkAnswer::Unsupported,
+    };
+    let unsupported = |_: ErrorCode| LinkAnswer::Unsupported;
+    let joined = |names: &[Vec<u8>]| {
+        let mut path = b"/".to_vec();
+        path.extend_from_slice(&names.join(&b'/'));
+        RemotePath::new(path).map_err(|_| LinkAnswer::Unsupported)
+    };
+    let written = target.as_bytes();
+    let (mut climbs, mut names) = (0, Vec::new());
+    for name in written.split(|byte| *byte == b'/') {
+        match name {
+            b"" | b"." => {}
+            b".." => {
+                if names.pop().is_none() {
+                    climbs += 1;
+                }
+            }
+            name => names.push(name.to_vec()),
+        }
+    }
+    let mut full = names_of(root);
+    if !written.starts_with(b"/") {
+        full = names_of(document);
+        full.pop();
+        if climbs > 0 {
+            // From where the folder is, as in the local view: it may be named
+            // through a symlink.
+            let folder = native(&joined(&full)?).map_err(unsupported)?;
+            let folder = guard.resolve_existing(folder).map_err(refused)?;
+            full = names_of(&remote(&folder).map_err(unsupported)?);
+        }
+    }
+    if climbs > full.len() {
+        return Err(LinkAnswer::OutsideRoot);
+    }
+    full.truncate(full.len() - climbs);
+    full.extend(names);
+    let path = joined(&full)?;
+    if !path.is_within(root) {
+        return Err(LinkAnswer::OutsideRoot);
+    }
+    let found = guard
+        .resolve_existing(native(&path).map_err(unsupported)?)
+        .map_err(refused)?;
+    Ok((path, found))
+}
+
+/// Reads the regular file at `canonical`, a path the guard resolved. Anything
+/// else is refused before it is opened, so a pipe or a device cannot block.
+fn read_image(canonical: &Path) -> (MediaState, u64, Vec<u8>) {
+    let nothing = |state, size| (state, size, Vec::new());
+    let refuse = |metadata: &std::fs::Metadata| {
+        if !metadata.is_file() {
+            Some(nothing(MediaState::NotRegular, 0))
+        } else if metadata.len() > MAX_MEDIA_BYTES {
+            Some(nothing(MediaState::TooLarge, metadata.len()))
+        } else {
+            None
+        }
+    };
+    let read = || -> std::io::Result<_> {
+        if let Some(refused) = refuse(&std::fs::metadata(canonical)?) {
+            return Ok(refused);
+        }
+        let file = made_platform::open_regular_nonblocking(canonical)?;
+        let metadata = file.metadata()?;
+        if let Some(refused) = refuse(&metadata) {
+            return Ok(refused);
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take(MAX_MEDIA_BYTES + 1).read_to_end(&mut bytes)?;
+        let size = bytes.len() as u64;
+        Ok(if size > MAX_MEDIA_BYTES {
+            nothing(MediaState::TooLarge, size)
+        } else {
+            (MediaState::Loaded, size, bytes)
+        })
+    };
+    read().unwrap_or_else(|error| {
+        let state = match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => MediaState::Missing,
+            _ => MediaState::Unreadable,
+        };
+        nothing(state, 0)
     })
 }
 

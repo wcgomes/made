@@ -537,16 +537,27 @@ fn push_cursor(out: &mut Vec<u8>, snapshot: &TerminalSnapshot) {
     push_cup(out, cursor.row, cursor.col);
 }
 
+#[derive(Clone)]
 struct OutputQueue {
     control: SyncSender<WireEnvelope>,
     data: SyncSender<WireEnvelope>,
+    /// Streamed frames that are queued or being written.
+    streamed: Arc<AtomicUsize>,
 }
 
 impl OutputQueue {
     // The unsent frame has to travel in `TrySendError` so the caller can keep it.
     #[allow(clippy::result_large_err)]
     fn try_send(&self, frame: WireEnvelope) -> Result<(), TrySendError<WireEnvelope>> {
-        if is_data(&frame.operation) {
+        if is_streamed(&frame.operation) {
+            // Counted first: the writer may be done with it at once.
+            self.streamed.fetch_add(1, Ordering::Relaxed);
+            let sent = self.data.try_send(frame);
+            if sent.is_err() {
+                self.streamed.fetch_sub(1, Ordering::Relaxed);
+            }
+            sent
+        } else if is_data(&frame.operation) {
             self.data.try_send(frame)
         } else {
             self.control.try_send(frame)
@@ -589,6 +600,7 @@ fn is_data(operation: &Operation) -> bool {
             | Operation::PreviewResult { .. }
             | Operation::DocumentResult { .. }
             | Operation::MediaResult { .. }
+            | Operation::DocumentImageResult { .. }
             | Operation::DiffResult { .. }
             | Operation::BranchListResult { .. }
             | Operation::DiscardPart { .. }
@@ -615,7 +627,14 @@ struct Attachment {
     /// Frames of a multi-frame reply that did not fit the data lane yet, sent
     /// in order as it drains. Bounded by `MAX_PENDING_STREAM`.
     pending_stream: std::collections::VecDeque<WireEnvelope>,
+    /// Those of images, sent only when no other reply is held back. They are of
+    /// one read of each kind at a time.
+    pending_images: std::collections::VecDeque<WireEnvelope>,
 }
+
+/// Most frames of multi-frame replies in the data lane at once. Terminal output
+/// and every other reply wait behind these only, however large the rest is.
+const MAX_STREAMED: usize = 2;
 
 /// Most frames of multi-frame replies one attachment holds back. A 16 MiB
 /// media read is 257 frames, so one such reply always fits; a second large
@@ -629,8 +648,17 @@ fn is_streamed(operation: &Operation) -> bool {
         operation,
         Operation::DocumentResult { .. }
             | Operation::MediaResult { .. }
+            | Operation::DocumentImageResult { .. }
             | Operation::DiffResult { .. }
             | Operation::BranchListResult { .. }
+    )
+}
+
+/// Whether a reply operation carries the bytes of an image.
+fn is_image(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::MediaResult { .. } | Operation::DocumentImageResult { .. }
     )
 }
 
@@ -1073,6 +1101,7 @@ impl Supervisor {
         let output = OutputQueue {
             control: control_tx,
             data: data_tx,
+            streamed: Arc::default(),
         };
         let mut identity = first.identity.clone();
         identity.generation = self.filesystem.generation();
@@ -1112,7 +1141,8 @@ impl Supervisor {
                 }
             }
         });
-        thread::spawn(move || writer_loop(writer, control_rx, data_rx));
+        let streamed = Arc::clone(&output.streamed);
+        thread::spawn(move || writer_loop(writer, control_rx, data_rx, &streamed));
         // A TUI cannot be assumed to repaint from a text snapshot. A shell
         // prompt is left alone unless something full-screen runs inside it.
         self.redraw =
@@ -1135,6 +1165,7 @@ impl Supervisor {
             pending_relay: None,
             pending_control: Vec::new(),
             pending_stream: std::collections::VecDeque::new(),
+            pending_images: std::collections::VecDeque::new(),
         });
         Ok(())
     }
@@ -1311,10 +1342,16 @@ impl Supervisor {
     /// take yet. A reply that cannot be held at all is refused as one error,
     /// never delivered in part.
     fn reply_stream(&mut self, request: &WireEnvelope, replies: Vec<Operation>) {
+        let image = replies.first().is_some_and(is_image);
         let Some(attachment) = self.attachment.as_mut() else {
             return;
         };
-        if attachment.pending_stream.len() + replies.len() > MAX_PENDING_STREAM {
+        let held = if image {
+            &mut attachment.pending_images
+        } else {
+            &mut attachment.pending_stream
+        };
+        if held.len() + replies.len() > MAX_PENDING_STREAM {
             self.reply(
                 request,
                 Operation::Error {
@@ -1324,7 +1361,7 @@ impl Supervisor {
             return;
         }
         for operation in replies {
-            attachment.pending_stream.push_back(WireEnvelope::new(
+            held.push_back(WireEnvelope::new(
                 request.identity.clone(),
                 request.request_id,
                 operation,
@@ -1337,11 +1374,19 @@ impl Supervisor {
         let Some(attachment) = self.attachment.as_mut() else {
             return;
         };
-        while let Some(frame) = attachment.pending_stream.pop_front() {
+        while attachment.output.streamed.load(Ordering::Relaxed) < MAX_STREAMED {
+            let held = if attachment.pending_stream.is_empty() {
+                &mut attachment.pending_images
+            } else {
+                &mut attachment.pending_stream
+            };
+            let Some(frame) = held.pop_front() else {
+                return;
+            };
             match attachment.output.try_send(frame) {
                 Ok(()) => {}
                 Err(TrySendError::Full(frame)) => {
-                    attachment.pending_stream.push_front(frame);
+                    held.push_front(frame);
                     return;
                 }
                 Err(TrySendError::Disconnected(_)) => {
@@ -1349,6 +1394,18 @@ impl Supervisor {
                     return;
                 }
             }
+        }
+    }
+
+    /// A client reads one image of a document, and one media file, at a time:
+    /// what is still held of the read this one replaces is not sent. Nothing
+    /// says so, as that would overtake the frames of it that were.
+    fn drop_replaced_image(&mut self, request: &WireEnvelope) {
+        let media = matches!(request.operation, Operation::MediaRead { .. });
+        if let Some(attachment) = self.attachment.as_mut() {
+            attachment
+                .pending_images
+                .retain(|frame| matches!(frame.operation, Operation::MediaResult { .. }) != media);
         }
     }
 
@@ -1375,23 +1432,25 @@ impl Supervisor {
         let reply = match &request.operation {
             Capabilities => CapabilitiesResult {
                 capabilities: crate::protocol::Capabilities {
-                    target: current_target()?,
-                    tmux: false,
                     opencode: self.integration.is_some(),
                     shell_cwd: self
                         .shell_plan
                         .as_ref()
                         .is_some_and(|plan| plan.capability().is_supported()),
-                    helper_version: env!("CARGO_PKG_VERSION").into(),
                     // Honest runtime detection. tmux stays false on the wire.
                     grok: self.grok_detected,
-                    python3: false,
                     editing: true,
                     media: true,
                     file_ops: true,
                     git_diff: true,
                     git_branches: true,
                     git_discard: true,
+                    document_image: true,
+                    link_resolve: true,
+                    ..crate::protocol::Capabilities::new(
+                        current_target()?,
+                        env!("CARGO_PKG_VERSION"),
+                    )
                 },
             },
             Heartbeat => {
@@ -1433,7 +1492,27 @@ impl Supervisor {
                 Changed { path: path.clone() }
             }
             DocumentOpen { path } => return self.filesystem.document(path),
-            MediaRead { path } => return self.filesystem.media(path),
+            MediaRead { path } => {
+                self.drop_replaced_image(request);
+                return self.filesystem.media(path);
+            }
+            DocumentImageRead {
+                document,
+                target,
+                owner,
+            } => {
+                self.drop_replaced_image(request);
+                return self
+                    .filesystem
+                    .document_image(document, target, owner.as_ref());
+            }
+            LinkResolve {
+                document,
+                target,
+                owner,
+            } => self
+                .filesystem
+                .resolve_link(document, target, owner.as_ref())?,
             SaveBegin {
                 save_id,
                 path,
@@ -1639,6 +1718,12 @@ impl Supervisor {
                     self.heavy.running_cancelled = true;
                 }
                 if let Some(attachment) = &mut self.attachment {
+                    for held in [
+                        &mut attachment.pending_stream,
+                        &mut attachment.pending_images,
+                    ] {
+                        held.retain(|frame| frame.request_id != *request_id);
+                    }
                     if attachment.watch_request == Some(*request_id) {
                         attachment.watch_request = None;
                         self.filesystem.cancel_watch();
@@ -1977,10 +2062,7 @@ impl Supervisor {
         };
         if !attachment.pending_control.is_empty() {
             let pending = std::mem::take(&mut attachment.pending_control);
-            let output = OutputQueue {
-                control: attachment.output.control.clone(),
-                data: attachment.output.data.clone(),
-            };
+            let output = attachment.output.clone();
             let mut blocked = false;
             let mut rest = Vec::new();
             for frame in pending {
@@ -2115,6 +2197,7 @@ fn writer_loop(
     mut writer: TcpStream,
     control_rx: Receiver<WireEnvelope>,
     data_rx: Receiver<WireEnvelope>,
+    streamed: &AtomicUsize,
 ) {
     loop {
         let frame = match control_rx.try_recv() {
@@ -2143,6 +2226,9 @@ fn writer_loop(
         };
         if write_frame_retry(&mut writer, &frame).is_err() {
             break;
+        }
+        if is_streamed(&frame.operation) {
+            streamed.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -2274,5 +2360,56 @@ mod url_request_tests {
             retry + Duration::from_millis(100),
             || panic!("a limited request is not delivered")
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A streamed frame counts while it is in the lane or being written, and
+    /// not when the lane had no room for it.
+    #[test]
+    fn a_streamed_frame_the_lane_has_no_room_for_is_not_counted() {
+        let (control, _control_rx) = mpsc::sync_channel(1);
+        let (data, data_rx) = mpsc::sync_channel(1);
+        let output = OutputQueue {
+            control,
+            data,
+            streamed: Arc::default(),
+        };
+        let identity = Identity {
+            authority: AuthorityId([1; 16]),
+            tab: TabCapability::random().unwrap(),
+            epoch: 1,
+            generation: 1,
+        };
+        let frame = |operation| WireEnvelope::new(identity.clone(), 1, operation);
+        let streamed = || {
+            frame(Operation::DiffResult {
+                state: DiffState::Text,
+                offset: 0,
+                data: Chunk::new(Vec::new()).unwrap(),
+                done: true,
+            })
+        };
+        let terminal = || frame(live_terminal_output(b"x").unwrap());
+        let count = || output.streamed.load(Ordering::Relaxed);
+        output.try_send(terminal()).unwrap();
+        for _ in 0..3 {
+            assert!(output.try_send(streamed()).is_err());
+            assert_eq!(count(), 0);
+        }
+        data_rx.recv().unwrap();
+        output.try_send(streamed()).unwrap();
+        assert_eq!(count(), 1);
+        assert!(output.try_send(streamed()).is_err());
+        assert_eq!(count(), 1);
+        data_rx.recv().unwrap();
+        output.try_send(terminal()).unwrap();
+        assert_eq!(count(), 1, "until it is written");
+        drop(data_rx);
+        assert!(output.try_send(streamed()).is_err());
+        assert_eq!(count(), 1);
     }
 }

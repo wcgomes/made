@@ -2999,3 +2999,357 @@ mod editing {
         ));
     }
 }
+
+/// Where the relative links of a rendered document lead.
+#[cfg(unix)]
+mod links {
+    use made_remote::filesystem::{remote, Filesystem};
+    use made_remote::protocol::*;
+    use std::{
+        ffi::OsStr,
+        fs,
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{symlink, PermissionsExt},
+        },
+        path::{Path, PathBuf},
+    };
+
+    struct Bench {
+        _temp: tempfile::TempDir,
+        base: PathBuf,
+        root: PathBuf,
+        files: Filesystem,
+    }
+
+    impl Bench {
+        /// `root` with `README.md` and `docs/guide.md`, and `outside` beside it.
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(temp.path()).unwrap();
+            let root = base.join("root");
+            fs::create_dir_all(root.join("docs/images")).unwrap();
+            fs::create_dir(base.join("outside")).unwrap();
+            for file in ["root/README.md", "root/docs/guide.md", "root/docs/api.md"] {
+                fs::write(base.join(file), file).unwrap();
+            }
+            fs::write(base.join("outside/secret.md"), "secret").unwrap();
+            let files = Filesystem::new(&remote(&root).unwrap(), 1).unwrap();
+            Self {
+                _temp: temp,
+                base,
+                root,
+                files,
+            }
+        }
+
+        fn at(&self, relative: &[u8]) -> RemotePath {
+            remote(&self.root.join(OsStr::from_bytes(relative))).unwrap()
+        }
+
+        fn asked(
+            &self,
+            document: &RemotePath,
+            target: &[u8],
+            owner: Option<&OwningRoot>,
+        ) -> Result<LinkAnswer, ErrorCode> {
+            let target = LinkBytes::new(target).unwrap();
+            let answered = self.files.resolve_link(document, &target, owner)?;
+            let Operation::LinkResolved {
+                document: named,
+                target: repeated,
+                answer,
+            } = answered
+            else {
+                panic!("LinkResolved")
+            };
+            assert_eq!((&named, &repeated), (document, &target));
+            Ok(answer)
+        }
+
+        /// The answer for a link of `docs/guide.md`.
+        fn link(&self, target: &[u8]) -> LinkAnswer {
+            self.asked(&self.at(b"docs/guide.md"), target, None)
+                .unwrap()
+        }
+
+        fn file(&self, relative: &[u8]) -> LinkAnswer {
+            LinkAnswer::File {
+                path: self.at(relative),
+            }
+        }
+
+        fn folder(&self, relative: &[u8]) -> LinkAnswer {
+            LinkAnswer::Folder {
+                path: self.at(relative),
+            }
+        }
+    }
+
+    #[test]
+    fn a_target_is_joined_to_the_folder_of_its_document_or_to_the_root() {
+        let bench = Bench::new();
+        for (target, file) in [
+            ("api.md", "docs/api.md"),
+            ("./api.md", "docs/api.md"),
+            ("../README.md", "README.md"),
+            ("images/../api.md", "docs/api.md"),
+            ("images//../../docs/./api.md", "docs/api.md"),
+            ("/README.md", "README.md"),
+            ("/docs/guide.md", "docs/guide.md"),
+            ("///README.md", "README.md"),
+            ("/docs/../README.md", "README.md"),
+            // Out of the root and back in by its name, as in the local view.
+            ("../../root/README.md", "README.md"),
+            ("/../root/README.md", "README.md"),
+        ] {
+            assert_eq!(
+                bench.link(target.as_bytes()),
+                bench.file(file.as_bytes()),
+                "{target}"
+            );
+        }
+        for (target, folder) in [
+            ("images", "docs/images"),
+            ("images/", "docs/images"),
+            (".", "docs"),
+            ("./", "docs"),
+        ] {
+            assert_eq!(
+                bench.link(target.as_bytes()),
+                bench.folder(folder.as_bytes()),
+                "{target}"
+            );
+        }
+        let root = LinkAnswer::Folder {
+            path: remote(&bench.root).unwrap(),
+        };
+        assert_eq!(bench.link(b".."), root);
+        assert_eq!(bench.link(b"/"), root);
+        // A document at the root itself.
+        assert_eq!(
+            bench.asked(&bench.at(b"README.md"), b"docs/api.md", None),
+            Ok(bench.file(b"docs/api.md"))
+        );
+    }
+
+    #[test]
+    fn nothing_outside_the_root_is_answered_by_path_by_climbing_or_by_symlink() {
+        let bench = Bench::new();
+        let outside = bench.base.join("outside");
+        symlink(outside.join("secret.md"), bench.root.join("docs/escape.md")).unwrap();
+        symlink(&outside, bench.root.join("docs/escape")).unwrap();
+        symlink("..", bench.root.join("up")).unwrap();
+        for target in [
+            // Whether it is there or not.
+            "../../outside/secret.md",
+            "../../outside/nothing.md",
+            "../../nothing",
+            "../..",
+            "/..",
+            "/../outside/secret.md",
+            "../../../../../../../../../../../../etc/hosts",
+            "../../rooted/README.md",
+            "images/../../../outside/secret.md",
+            "escape.md",
+            "escape",
+            "escape/secret.md",
+            "../up/outside/secret.md",
+        ] {
+            assert_eq!(
+                bench.link(target.as_bytes()),
+                LinkAnswer::OutsideRoot,
+                "{target}"
+            );
+        }
+        // Above the top of the machine there is nothing to come back from.
+        let around = format!(
+            "{}{}/README.md",
+            "../".repeat(60),
+            &bench.root.to_str().unwrap()[1..]
+        );
+        assert_eq!(bench.link(around.as_bytes()), LinkAnswer::OutsideRoot);
+        // A path of the machine is one below the root.
+        assert_eq!(bench.link(b"/etc/hosts"), LinkAnswer::Missing);
+        // Nor is a document outside it, or one that is the root.
+        for document in [
+            remote(&outside.join("secret.md")).unwrap(),
+            remote(&bench.root).unwrap(),
+            remote(&bench.base.join("rooted/a.md")).unwrap(),
+        ] {
+            assert_eq!(
+                bench.asked(&document, b"secret.md", None),
+                Err(ErrorCode::Unauthorized)
+            );
+        }
+        // Or in a folder that leads outside.
+        assert_eq!(
+            bench.asked(&bench.at(b"docs/escape/a.md"), b"secret.md", None),
+            Ok(LinkAnswer::OutsideRoot)
+        );
+        assert_eq!(
+            bench.asked(&bench.at(b"docs/escape/a.md"), b"../../README.md", None),
+            Ok(LinkAnswer::OutsideRoot)
+        );
+        assert_eq!(
+            bench.asked(&bench.at(b"docs/escape/a.md"), b"../root/README.md", None),
+            Ok(LinkAnswer::OutsideRoot),
+            "its folder is outside, wherever it climbs to"
+        );
+        // However short or deep the folder is that it leads to.
+        let deep = outside.join("one/two/three/four");
+        fs::create_dir_all(&deep).unwrap();
+        for (name, leads_to) in [("slash", Path::new("/")), ("deep", deep.as_path())] {
+            symlink(leads_to, bench.root.join("docs").join(name)).unwrap();
+            let document = bench.at(format!("docs/{name}/a.md").as_bytes());
+            for target in [
+                &b"../README.md"[..],
+                b"../../README.md",
+                b"../../../README.md",
+            ] {
+                assert_eq!(
+                    bench.asked(&document, target, None),
+                    Ok(LinkAnswer::OutsideRoot),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_and_special_entries_are_told_apart_and_names_are_exact_bytes() {
+        let bench = Bench::new();
+        let docs = bench.root.join("docs");
+        assert!(std::process::Command::new("/usr/bin/mkfifo")
+            .arg(docs.join("pipe"))
+            .status()
+            .unwrap()
+            .success());
+        symlink("nothing", docs.join("dangling")).unwrap();
+        symlink("loop", docs.join("loop")).unwrap();
+        fs::write(docs.join("a\\b.md"), "backslash").unwrap();
+        assert_eq!(bench.link(b"missing.md"), LinkAnswer::Missing);
+        assert_eq!(bench.link(b"api.md/below"), LinkAnswer::Missing);
+        assert_eq!(bench.link(b"dangling"), LinkAnswer::Missing);
+        assert_eq!(bench.link(b"pipe"), LinkAnswer::Unsupported);
+        assert_eq!(bench.link(b"loop"), LinkAnswer::Unsupported);
+        assert_eq!(bench.link(&[b'a'; 300]), LinkAnswer::Unsupported);
+        // The target fits, the path it makes does not.
+        assert_eq!(
+            bench.link(&b"a/".repeat(MAX_PATH_BYTES / 2)),
+            LinkAnswer::Unsupported
+        );
+        assert_eq!(bench.link(b"a\\b.md"), bench.file(b"docs/a\\b.md"));
+        assert_eq!(bench.link(b"a/b.md"), LinkAnswer::Missing);
+        assert_eq!(bench.link(b"..\\README.md"), LinkAnswer::Missing);
+        // A filesystem that takes any bytes (not APFS) resolves them exactly.
+        let name = b"caf\xe9.md";
+        match fs::write(docs.join(OsStr::from_bytes(name)), "latin") {
+            Ok(()) => assert_eq!(bench.link(name), bench.file(b"docs/caf\xe9.md")),
+            Err(_) => assert!(matches!(
+                bench.link(name),
+                LinkAnswer::Missing | LinkAnswer::Unsupported
+            )),
+        }
+    }
+
+    #[test]
+    fn a_symlink_inside_the_root_answers_its_own_path_and_nothing_is_read() {
+        let bench = Bench::new();
+        let docs = bench.root.join("docs");
+        fs::create_dir_all(bench.root.join("deep/real")).unwrap();
+        fs::write(bench.root.join("deep/real/page.md"), "page").unwrap();
+        fs::write(bench.root.join("deep/other.md"), "other").unwrap();
+        symlink("api.md", docs.join("link.md")).unwrap();
+        symlink("../deep/real", docs.join("linked")).unwrap();
+        assert_eq!(bench.link(b"link.md"), bench.file(b"docs/link.md"));
+        assert_eq!(bench.link(b"linked"), bench.folder(b"docs/linked"));
+        assert_eq!(
+            bench.link(b"linked/page.md"),
+            bench.file(b"docs/linked/page.md")
+        );
+        // A document in a linked folder names its neighbors as it is named,
+        // and climbs from where the folder is, as the local view does.
+        let page = bench.at(b"docs/linked/page.md");
+        assert_eq!(
+            bench.asked(&page, b"page.md", None),
+            Ok(bench.file(b"docs/linked/page.md"))
+        );
+        assert_eq!(
+            bench.asked(&page, b"../other.md", None),
+            Ok(bench.file(b"deep/other.md"))
+        );
+        // Neither a file nor a folder is opened.
+        let locked = |path: &Path| {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        };
+        locked(&docs.join("api.md"));
+        locked(&docs.join("images"));
+        assert_eq!(bench.link(b"api.md"), bench.file(b"docs/api.md"));
+        assert_eq!(bench.link(b"images"), bench.folder(b"docs/images"));
+        assert_eq!(bench.link(b"images/a.png"), LinkAnswer::Unsupported);
+        fs::set_permissions(docs.join("images"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_link_of_a_retained_document_stays_in_its_pinned_root() {
+        let mut bench = Bench::new();
+        let owner = OwningRoot {
+            generation: 1,
+            path: remote(&bench.root).unwrap(),
+        };
+        let document = bench.at(b"docs/guide.md");
+        let outside = bench.base.join("outside");
+        bench.files.select(&remote(&outside).unwrap()).unwrap();
+        assert_eq!(
+            bench.asked(&document, b"api.md", Some(&owner)),
+            Err(ErrorCode::Unauthorized),
+            "not pinned"
+        );
+        bench.files.retain_root(&owner).unwrap();
+        assert_eq!(
+            bench.asked(&document, b"api.md", Some(&owner)),
+            Ok(bench.file(b"docs/api.md"))
+        );
+        assert_eq!(
+            bench.asked(&document, b"/README.md", Some(&owner)),
+            Ok(bench.file(b"README.md"))
+        );
+        for target in [&b"../../outside/secret.md"[..], b"/../outside/secret.md"] {
+            assert_eq!(
+                bench.asked(&document, target, Some(&owner)),
+                Ok(LinkAnswer::OutsideRoot),
+                "the current root is not its own"
+            );
+        }
+        assert_eq!(
+            bench.asked(&document, b"api.md", None),
+            Err(ErrorCode::Unauthorized)
+        );
+        let secret = remote(&outside.join("secret.md")).unwrap();
+        assert_eq!(
+            bench.asked(&secret, b"secret.md", Some(&owner)),
+            Err(ErrorCode::Unauthorized)
+        );
+        for other in [
+            OwningRoot {
+                generation: 2,
+                ..owner.clone()
+            },
+            OwningRoot {
+                path: remote(&bench.base).unwrap(),
+                ..owner.clone()
+            },
+        ] {
+            assert_eq!(
+                bench.asked(&document, b"api.md", Some(&other)),
+                Err(ErrorCode::Unauthorized)
+            );
+        }
+        bench.files.release_root();
+        assert_eq!(
+            bench.asked(&document, b"api.md", Some(&owner)),
+            Err(ErrorCode::Unauthorized)
+        );
+    }
+}

@@ -8,7 +8,8 @@ The claude-parity mode drives the same entry points with a fixture claude
 that fires the real staged native Claude Code hook (see its section below).
 
 The editing-parity mode drives the editing, media, file-operation, diff, branch
-and discard operations of the real companion over the loopback SSH harness.
+and discard operations of the real companion, and what a rendered document asks
+of it, over the loopback SSH harness.
 
 The grok-parity and grok-first-fail modes drive the real companion entry
 points (--probe, --stdio frontend, --supervisor, --install-grok-plugin) over
@@ -31,6 +32,7 @@ import select
 import selectors
 import shlex
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -3142,7 +3144,8 @@ EDIT_BOUNDARY = ('real loopback SSH plus the real companion frontend and supervi
                  'model, UI and unsaved-edit rules are model-level (crates/made-app tests); '
                  'native GUI and the live-SSH matrix are not certified here')
 GIT_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
-STREAMED = ('DocumentResult', 'MediaResult', 'DiffResult', 'BranchListResult')
+STREAMED = ('DocumentResult', 'MediaResult', 'DocumentImageResult', 'DiffResult',
+            'BranchListResult')
 
 
 def rpath(path):
@@ -3273,7 +3276,8 @@ def editing_capabilities(h, fx, workspace):
     try:
         caps = tab.answer('Capabilities')[0]['data']['capabilities']
         flags = {name: caps.get(name) for name in
-                 ('editing', 'media', 'file_ops', 'git_diff', 'git_branches', 'git_discard')}
+                 ('editing', 'media', 'file_ops', 'git_diff', 'git_branches', 'git_discard',
+                  'document_image', 'link_resolve')}
         if flags != dict.fromkeys(flags, True):
             raise AssertionError(f'the companion did not advertise every operation: {flags}')
         tab.close()
@@ -3885,7 +3889,8 @@ def editing_older_companion(h, fx, workspace):
     process.stdin.write(encode(envelope(identity, 1, 'Capabilities')))
     process.stdin.flush()
     caps = receive(process.stdout.fileno())['operation']['data']['capabilities']
-    flags = ('editing', 'media', 'file_ops', 'git_diff', 'git_branches', 'git_discard')
+    flags = ('editing', 'media', 'file_ops', 'git_diff', 'git_branches', 'git_discard',
+             'document_image', 'link_resolve')
     if any(caps.get(flag, False) for flag in flags):
         raise AssertionError(f'the stub advertised {caps}')
     # What a client that honors the absent flags sends: nothing new. What one
@@ -4537,6 +4542,227 @@ DISCARD_UNVERIFIED = (
 )
 
 
+# ── Rendered documents over SSH (git-discard-and-rich-preview G3.7 and G5.13) ─
+#
+# What a rendered document asks of the server: its local images, read inside the
+# root that owns it, and where its relative links lead. The app does not run
+# here; that it fetches the remote images itself is model-level.
+
+def companion_pids(fx):
+    """Every process of the companion under test: its frontend and its supervisor."""
+    listing = subprocess.run(['ps', '-axo', 'pid=,command='], capture_output=True, text=True,
+                             check=True).stdout
+    binary = str(fx.binary)
+    return [int(line.split(None, 1)[0]) for line in listing.splitlines()
+            if binary in line.split(None, 1)[1].split(' ')]
+
+
+def network_ends(pids):
+    """The network sockets of `pids` that are no loopback ones, as text."""
+    if not pids:
+        raise AssertionError('no companion process was found to look at')
+    ends = []
+    if pathlib.Path('/proc/net/tcp').exists():
+        for pid in pids:
+            try:
+                inodes = {os.readlink(fd) for fd in pathlib.Path(f'/proc/{pid}/fd').iterdir()}
+            except OSError:
+                continue
+            for table in ('tcp', 'tcp6', 'udp', 'udp6'):
+                for line in pathlib.Path(f'/proc/net/{table}').read_text().splitlines()[1:]:
+                    cells = line.split()
+                    remote = cells[2].rsplit(':', 1)[0]
+                    local = {'0' * 8, '0100007F', '0' * 32, '0' * 24 + '01000000',
+                             '0' * 16 + 'FFFF00000100007F'}
+                    if f'socket:[{cells[9]}]' in inodes and remote not in local:
+                        ends.append(f'{table} {cells[1]} {cells[2]}')
+        return ends
+    out = subprocess.run(['lsof', '-nP', '-a', '-i', '-p', ','.join(map(str, pids))],
+                         capture_output=True, text=True).stdout
+    for line in out.splitlines()[1:]:
+        name = line.split()[8]
+        hosts = {part.rsplit(':', 1)[0] for part in name.split('->')}
+        if not hosts <= {'127.0.0.1', '[::1]'}:
+            ends.append(name)
+    return ends
+
+
+def retain(tab, owner, root):
+    tab.answer('RetainRoot', {'owner': owner})
+    selected = tab.answer('RootSelect', {'path': rpath(root)})[0]['data']
+    tab.identity['generation'] = selected['generation']
+
+
+def document_images(h, fx, workspace):
+    work = edit_dir(fx, 'images')
+    outside = edit_dir(fx, 'images-outside')
+    png = b'\x89PNG\r\n\x1a\n' + bytes(range(200)) * 1000
+    (work / 'assets').mkdir()
+    (work / 'assets' / 'icon.png').write_bytes(png)
+    (work / 'badge').write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
+    (work / 'page.php').write_bytes(png)
+    (outside / 'secret.png').write_bytes(b'secret')
+    (work / 'escape.png').symlink_to(outside / 'secret.png')
+    (work / 'escape').symlink_to(outside, target_is_directory=True)
+    os.mkfifo(work / 'pipe.png')
+    with open(work / 'huge.png', 'wb') as handle:
+        handle.truncate(16 * 1024 * 1024 + 1)
+    # A host of the README's images that would notice any connection.
+    noticed = socket.create_server(('127.0.0.1', 0))
+    noticed.settimeout(0)
+    port = noticed.getsockname()[1]
+    (work / 'README.md').write_text(
+        f'![web](https://127.0.0.1:{port}/badge.svg) ![web](http://127.0.0.1:{port}/a.png) '
+        '![web](https://img.shields.io/badge/a-b-green) ![icon](assets/icon.png) ![b](badge)\n')
+    tab = edit_tab(h, fx, work)
+    looked = [0]
+    try:
+        def look():
+            looked[0] += 1
+            expect(network_ends(companion_pids(fx)), [], 'network connections of the companion')
+
+        def read(path, owner):
+            return {'document': rpath(path.parent / 'README.md'),
+                    'target': b64(os.fsencode(path.name)), 'owner': owner}
+
+        def image(path, owner=None):
+            frames = tab.answer('DocumentImageRead', read(path, owner))
+            look()
+            first = frames[0]['data']
+            expect((first['document'], first['target']),
+                   (rpath(path.parent / 'README.md'), b64(os.fsencode(path.name))),
+                   'what the answer repeats')
+            return first['state'], tab.stream_bytes(frames), len(frames)
+
+        def refused(path, owner=None):
+            code = tab.answer('DocumentImageRead', read(path, owner), expect='Error')
+            expect(code, 'Unauthorized', f'{path}')
+        look()
+        tab.document(work / 'README.md')
+        state, body, frames = image(work / 'assets' / 'icon.png')
+        if (state, body) != ('Loaded', png) or frames < 2:
+            raise AssertionError('the inside image was not read exactly in chunks')
+        for name, content in (('badge', b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
+                              ('page.php', png)):
+            expect(image(work / name)[:2], ('Loaded', content), name)
+        for name, wanted in (('missing.png', 'Missing'), ('assets', 'NotRegular'),
+                             ('pipe.png', 'NotRegular'), ('huge.png', 'TooLarge')):
+            expect(image(work / name)[:2], (wanted, b''), name)
+        refused(outside / 'secret.png')
+        refused(work / 'escape.png')
+        refused(work / 'escape' / 'secret.png')
+        refused(pathlib.Path('/etc/hosts'))
+        climbing = {'document': rpath(work / 'assets' / 'a.md'), 'owner': None}
+        for target, wanted in ((b'../badge', 'Loaded'), (b'/badge', 'Loaded'),
+                               (b'../../images-outside/secret.png', None)):
+            frames = tab.ask('DocumentImageRead', dict(climbing, target=b64(target)))
+            expect(frames[0]['data'].get('state'), wanted, target)
+        owner = {'generation': 1, 'path': rpath(work)}
+        refused(work / 'badge', {'generation': 7, 'path': rpath(work)})
+        retain(tab, owner, outside)
+        expect(image(work / 'badge', owner)[0], 'Loaded', 'an image of the retained root')
+        refused(work / 'badge')
+        refused(work / 'escape.png', owner)
+        refused(outside / 'secret.png', owner)
+        tab.answer('ReleaseRoot')
+        refused(work / 'badge', owner)
+        time.sleep(1)
+        look()
+        try:
+            noticed.accept()
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError('something connected to the host of the README images')
+        tab.close()
+        return 'an inside image and two without a media extension were read exactly; an outside ' \
+               'path, a symlink escape, a pipe, a folder, an over-cap file and a root that is ' \
+               'not held gave no byte; the retained root was read by its own name only; the ' \
+               f'companion had no network connection in {looked[0]} looks and the host the ' \
+               'README names saw none; ' + EDIT_BOUNDARY
+    finally:
+        noticed.close()
+        close_quietly(tab)
+
+
+def document_links(h, fx, workspace):
+    work = edit_dir(fx, 'links')
+    outside = edit_dir(fx, 'links-outside')
+    (work / 'docs' / 'images').mkdir(parents=True)
+    for name in ('README.md', 'docs/guide.md', 'docs/a\\b.md'):
+        (work / name).write_text(name)
+    (outside / 'secret.md').write_text('secret')
+    (work / 'docs' / 'escape.md').symlink_to(outside / 'secret.md')
+    (work / 'docs' / 'inside.md').symlink_to('../README.md')
+    raw_name = b'caf\xe9.md'
+    try:
+        with open(os.path.join(os.fsencode(str(work / 'docs')), raw_name), 'wb') as handle:
+            handle.write(b'latin')
+        raw_held = True
+    except OSError:
+        raw_held = False
+    guide = work / 'docs' / 'guide.md'
+    tab = edit_tab(h, fx, work)
+    try:
+        def link(target, owner=None, document=guide, expected=None):
+            data = {'document': rpath(document), 'target': b64(target), 'owner': owner}
+            answer = tab.answer('LinkResolve', data, expect=expected)
+            if expected:
+                return answer
+            answered = answer[0]['data']
+            expect((answered['document'], answered['target']),
+                   (data['document'], data['target']), 'what the answer repeats')
+            return answered['answer']
+
+        def named(kind, path):
+            return {kind: {'path': rpath(path)}}
+
+        def cases(owner):
+            for target, wanted in (
+                    (b'../README.md', named('File', work / 'README.md')),
+                    (b'/README.md', named('File', work / 'README.md')),
+                    (b'images/', named('Folder', work / 'docs' / 'images')),
+                    (b'a\\b.md', named('File', work / 'docs' / 'a\\b.md')),
+                    (b'inside.md', named('File', work / 'docs' / 'inside.md')),
+                    (b'../../links-outside/secret.md', 'OutsideRoot'),
+                    (b'../../links-outside/nothing.md', 'OutsideRoot'),
+                    (b'escape.md', 'OutsideRoot'),
+                    (b'/etc/hosts', 'Missing'),
+                    (b'missing.md', 'Missing')):
+                expect(link(target, owner), wanted, target)
+            got = link(raw_name, owner)
+            if raw_held:
+                path = list(os.path.join(os.fsencode(str(work / 'docs')), raw_name))
+                expect(got, {'File': {'path': path}}, 'a name that is not UTF-8')
+            elif got not in ('Missing', 'Unsupported'):
+                raise AssertionError(f'a name this filesystem cannot hold: {got!r}')
+        cases(None)
+        expect(link(b'secret.md', document=outside / 'secret.md', expected='Error'),
+               'Unauthorized', 'a document outside the root')
+        owner = {'generation': 1, 'path': rpath(work)}
+        tab.answer('RetainRoot', {'owner': owner})
+        retain(tab, owner, outside)
+        cases(owner)
+        expect(link(b'../README.md', expected='Error'), 'Unauthorized', 'the root that was left')
+        for other in ({'generation': 2, 'path': rpath(work)},
+                      {'generation': 1, 'path': rpath(work.parent)}):
+            expect(link(b'../README.md', other, expected='Error'), 'Unauthorized',
+                   'a root that is not held')
+        tab.identity['generation'] -= 1
+        expect(link(b'../README.md', owner, expected='Error'), 'Stale', 'an old generation')
+        tab.identity['generation'] += 1
+        tab.answer('ReleaseRoot')
+        expect(link(b'../README.md', owner, expected='Error'), 'Unauthorized', 'a released root')
+        tab.close()
+        return 'a file, a folder, a symlink inside and a name with a backslash were named as ' \
+               'inside the root, an outside path, a symlink escape and a missing entry refused, ' \
+               'for the current root and a retained one; a name that is not UTF-8 ' \
+               + ('resolved exactly' if raw_held else
+                  'cannot be held by this filesystem and was not found') + '; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(tab)
+
+
 # Combinations this mode does not execute. They are recorded, not passed: SSH-09
 # keeps full release acceptance blocked until each one runs.
 EDITING_UNVERIFIED = (
@@ -4578,6 +4804,8 @@ EDITING_SCENARIOS = (
     ('discard-connection-loss', discard_connection_loss),
     ('discard-close', discard_close),
     ('discard-typing-during-a-large-undo-all', discard_typing),
+    ('document-images', document_images),
+    ('document-links', document_links),
 )
 
 

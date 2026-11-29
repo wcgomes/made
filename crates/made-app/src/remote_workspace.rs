@@ -14,11 +14,11 @@ use made_remote::{
         decode_structured, Capabilities, Chunk, ClaudeListingResult, ClaudeSessionSnapshot,
         DeleteWire, DiffState, DirectoryEntry, DiscardItems, DiscardVerb, ErrorCode, FileFailure,
         FileOpReply, FileOpWire, FileVersionWire, GitRead, GrokEventKind, GrokSessionEvent,
-        GrokSessionInfo, GrokSessionSnapshot, Identity, MediaState, Operation, OwningRoot,
-        PreviewKind, ProtocolError, RemotePath, ReplyProgress, SaveFailure, SaveWire, WireEnvelope,
-        WriteState, CLOSE_TIMEOUT, MAX_BRANCH_WIRE_BYTES, MAX_CHUNK_BYTES, MAX_IN_FLIGHT,
-        MAX_QUEUED_CHUNKS, MAX_TREE_DEPTH, MAX_TREE_ROWS, MAX_WIRE_TEXT_BYTES, RPC_BOUND,
-        RPC_TIMEOUT, WRITE_POLL_INTERVAL,
+        GrokSessionInfo, GrokSessionSnapshot, Identity, LinkAnswer, LinkBytes, MediaState,
+        Operation, OwningRoot, PreviewKind, ProtocolError, RemotePath, ReplyProgress, SaveFailure,
+        SaveWire, WireEnvelope, WriteState, CLOSE_TIMEOUT, MAX_BRANCH_WIRE_BYTES, MAX_CHUNK_BYTES,
+        MAX_IN_FLIGHT, MAX_QUEUED_CHUNKS, MAX_TREE_DEPTH, MAX_TREE_ROWS, MAX_WIRE_TEXT_BYTES,
+        RPC_BOUND, RPC_TIMEOUT, WRITE_POLL_INTERVAL,
     },
     sanitize::sanitize_display,
 };
@@ -165,6 +165,10 @@ pub struct RemoteFeatures {
     pub git_branches: bool,
     /// Discards, with the running-write query.
     pub git_discard: bool,
+    /// Reading a local image of a rendered document.
+    pub document_image: bool,
+    /// Resolving a relative link of a rendered document.
+    pub link_resolve: bool,
 }
 
 impl RemoteFeatures {
@@ -176,6 +180,8 @@ impl RemoteFeatures {
             git_diff: capabilities.git_diff,
             git_branches: capabilities.git_branches,
             git_discard: capabilities.git_discard,
+            document_image: capabilities.document_image,
+            link_resolve: capabilities.link_resolve,
         }
     }
 }
@@ -228,6 +234,10 @@ impl From<ProtocolError> for ActionError {
 pub enum ActionKind {
     Document,
     Media,
+    /// Reading a local image of a rendered document.
+    DocumentImage,
+    /// Resolving a relative link of a rendered document.
+    Link,
     Save,
     FileOp,
     DeleteCheck,
@@ -260,6 +270,16 @@ pub struct SaveRequest {
     pub expected: FileVersionWire,
     pub overwrite: bool,
     pub owner: Option<OwningRoot>,
+}
+
+/// A relative link the user activated in a rendered document: its target as
+/// written, percent-decoded, and the root that owns a document kept open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkRequest {
+    pub document: RemotePath,
+    pub target: LinkBytes,
+    pub owner: Option<OwningRoot>,
+    pub fragment: Option<String>,
 }
 
 /// What the delete dialog of an entry is about to say.
@@ -446,6 +466,8 @@ pub fn is_action_result(result: &RemoteResult) -> bool {
         result,
         RemoteResult::Document { .. }
             | RemoteResult::Media { .. }
+            | RemoteResult::DocumentImage { .. }
+            | RemoteResult::Link { .. }
             | RemoteResult::Saved { .. }
             | RemoteResult::FileOp(_)
             | RemoteResult::DeleteChecked { .. }
@@ -462,6 +484,8 @@ fn action_kind(operation: &Operation) -> Option<ActionKind> {
     Some(match operation {
         Operation::DocumentOpen { .. } => ActionKind::Document,
         Operation::MediaRead { .. } => ActionKind::Media,
+        Operation::DocumentImageRead { .. } => ActionKind::DocumentImage,
+        Operation::LinkResolve { .. } => ActionKind::Link,
         Operation::SaveBegin { .. }
         | Operation::SaveChunk { .. }
         | Operation::SaveCommit { .. }
@@ -485,9 +509,10 @@ fn action_kind(operation: &Operation) -> Option<ActionKind> {
 fn action_failure(operation: &Operation, code: ErrorCode) -> Option<ActionFailure> {
     let kind = action_kind(operation)?;
     let (path, save_id) = match operation {
-        Operation::DocumentOpen { path } | Operation::MediaRead { path } => {
-            (Some(path.clone()), None)
-        }
+        Operation::DocumentOpen { path }
+        | Operation::MediaRead { path }
+        | Operation::DocumentImageRead { document: path, .. }
+        | Operation::LinkResolve { document: path, .. } => (Some(path.clone()), None),
         Operation::SaveBegin { save_id, .. }
         | Operation::SaveChunk { save_id, .. }
         | Operation::SaveCommit { save_id }
@@ -502,6 +527,14 @@ fn action_failure(operation: &Operation, code: ErrorCode) -> Option<ActionFailur
     })
 }
 
+/// The link activated last, until it is followed or given up.
+struct LinkJob {
+    request: LinkRequest,
+    started: Instant,
+    /// Its request, once nothing else is asked any more.
+    sent: Option<u64>,
+}
+
 /// A write being sent: chunks go out a few at a time as the server
 /// acknowledges them, then the commit.
 struct SaveJob {
@@ -514,6 +547,15 @@ struct SaveJob {
 
 /// Chunks of one save in flight at once.
 const SAVE_WINDOW: usize = 4;
+
+fn link_failure(document: RemotePath, code: ErrorCode) -> ActionFailure {
+    ActionFailure {
+        kind: ActionKind::Link,
+        code,
+        path: Some(document),
+        save_id: None,
+    }
+}
 
 /// The RPC bound of one request. A branch write's start is acknowledged within
 /// it like any other; git itself is not held to it, only the acknowledgement.
@@ -596,6 +638,19 @@ pub enum RemoteResult {
         state: MediaState,
         size: u64,
         bytes: Vec<u8>,
+    },
+    /// A local image of a rendered document, recognized by its content.
+    DocumentImage {
+        request_id: u64,
+        state: MediaState,
+        bytes: Vec<u8>,
+    },
+    /// Where the link activated last leads, inside the root that owns its
+    /// document.
+    Link {
+        document: RemotePath,
+        answer: LinkAnswer,
+        fragment: Option<String>,
     },
     Saved {
         save_id: u64,
@@ -706,6 +761,10 @@ pub struct RemoteWorkspace {
     /// The file the full-left file view shows, whose content (document or
     /// media bytes) is read again whenever its preview is.
     open_file: Option<RemotePath>,
+    link: Option<LinkJob>,
+    /// The one link request that is on its way, for that link or for one
+    /// activated before it.
+    link_on_wire: Option<u64>,
     /// The discard jobs and what writes on the server besides.
     discards: DiscardJobs,
 }
@@ -760,6 +819,8 @@ impl RemoteWorkspace {
             branch_poll: None,
             branch_polled: None,
             open_file: None,
+            link: None,
+            link_on_wire: None,
             discards: DiscardJobs::default(),
             shell: None,
             selection: None,
@@ -857,6 +918,8 @@ impl RemoteWorkspace {
                 | Operation::Close
                 | Operation::DocumentOpen { .. }
                 | Operation::MediaRead { .. }
+                | Operation::DocumentImageRead { .. }
+                | Operation::LinkResolve { .. }
                 | Operation::SaveBegin { .. }
                 | Operation::SaveChunk { .. }
                 | Operation::SaveCommit { .. }
@@ -898,6 +961,8 @@ impl RemoteWorkspace {
                 | Operation::GitRead { .. }
                 | Operation::DocumentOpen { .. }
                 | Operation::MediaRead { .. }
+                | Operation::DocumentImageRead { owner: None, .. }
+                | Operation::LinkResolve { owner: None, .. }
         ) && matches!(self.projection.root_state, Freshness::Unavailable(_))
         {
             return Err(ProtocolError::Identity);
@@ -973,6 +1038,121 @@ impl RemoteWorkspace {
         self.gate(|features| features.media)?;
         self.cancel_where(|p| matches!(p.request.operation, Operation::MediaRead { .. }))?;
         self.enqueue_action(Operation::MediaRead { path })
+    }
+
+    /// Read the local image `target` of a rendered document, as written, inside
+    /// the current root or the one that owns a document kept open.
+    pub fn read_document_image(
+        &mut self,
+        document: RemotePath,
+        target: LinkBytes,
+        owner: Option<OwningRoot>,
+    ) -> Result<u64, ActionError> {
+        self.gate(|features| features.document_image)?;
+        self.enqueue_action(Operation::DocumentImageRead {
+            document,
+            target,
+            owner,
+        })
+    }
+
+    /// Whether the answer to `request` is still to come.
+    pub fn is_pending(&self, request: u64) -> bool {
+        self.pending.contains_key(&request)
+    }
+
+    /// Ask the server where a relative link leads, in place of any link
+    /// activated before it: at most one request is on its way, so links
+    /// activated while the server is slow queue up nothing.
+    pub fn follow_link(&mut self, request: LinkRequest) -> Result<(), ActionError> {
+        self.link = None;
+        self.gate(|features| features.link_resolve)?;
+        self.link = Some(LinkJob {
+            request,
+            started: Instant::now(),
+            sent: None,
+        });
+        self.send_link()
+    }
+
+    /// Whether a link is still to be answered.
+    pub fn link_pending(&self) -> bool {
+        self.link.is_some()
+    }
+
+    fn send_link(&mut self) -> Result<(), ActionError> {
+        if self.link_on_wire.is_some() {
+            return Ok(());
+        }
+        let Some(job) = self.link.as_ref().filter(|job| job.sent.is_none()) else {
+            return Ok(());
+        };
+        let LinkRequest {
+            document,
+            target,
+            owner,
+            ..
+        } = job.request.clone();
+        let sent = self.enqueue_action(Operation::LinkResolve {
+            document,
+            target,
+            owner,
+        });
+        match sent {
+            Ok(id) => {
+                self.link_on_wire = Some(id);
+                if let Some(job) = &mut self.link {
+                    job.sent = Some(id);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.link = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// The link request `id` is over. The link it was sent for, if that still
+    /// is the one to follow; otherwise the later one is asked for.
+    fn settle_link(&mut self, id: u64) -> Option<LinkRequest> {
+        self.pending.remove(&id);
+        if self.link_on_wire == Some(id) {
+            self.link_on_wire = None;
+        }
+        let ours = self.link.as_ref().is_some_and(|job| job.sent == Some(id));
+        if ours {
+            return self.link.take().map(|job| job.request);
+        }
+        if let Some(document) = self.link.as_ref().map(|job| job.request.document.clone()) {
+            if self.send_link().is_err() {
+                self.lost
+                    .push(link_failure(document, ErrorCode::Unavailable));
+            }
+        }
+        None
+    }
+
+    /// A link request ended without an answer that can be followed.
+    fn fail_link(&mut self, id: u64, code: ErrorCode) -> Option<ActionFailure> {
+        self.settle_link(id)
+            .map(|request| link_failure(request.document, code))
+    }
+
+    /// The document is not shown any more: what was asked for it is dropped,
+    /// and the rest of an image on its way is not sent.
+    fn drop_document_requests(&mut self) {
+        self.link = None;
+        self.link_on_wire = None;
+        let of_document = |pending: &Pending| {
+            matches!(
+                pending.request.operation,
+                Operation::DocumentImageRead { .. } | Operation::LinkResolve { .. }
+            )
+        };
+        let _ = self.cancel_where(of_document);
+        // Also what there was no room to cancel.
+        self.pending.retain(|_, pending| !of_document(pending));
     }
 
     /// Write a document on the server, only if the server's file is still the
@@ -1504,7 +1684,7 @@ impl RemoteWorkspace {
         let mut lost = Vec::new();
         for pending in self.pending.values() {
             if let Some(failure) = action_failure(&pending.request.operation, code) {
-                if failure.kind == ActionKind::BranchWrite {
+                if matches!(failure.kind, ActionKind::BranchWrite | ActionKind::Link) {
                     continue;
                 }
                 if failure.save_id.is_some_and(|id| !seen_saves.insert(id)) {
@@ -1524,6 +1704,10 @@ impl RemoteWorkspace {
             }
         }
         self.saves.clear();
+        self.link_on_wire = None;
+        if let Some(job) = self.link.take() {
+            lost.push(link_failure(job.request.document, code));
+        }
         self.branch_poll = None;
         // The outcome of a branch write is unknown from here on, and only
         // reading the branches again tells.
@@ -1624,6 +1808,11 @@ impl RemoteWorkspace {
             self.pending.remove(&reply.request_id);
             self.discards
                 .no_reply(reply.request_id, ErrorCode::Unavailable, Instant::now());
+            if matches!(operation, Operation::LinkResolve { .. }) {
+                let failure = self.fail_link(reply.request_id, ErrorCode::InvalidRequest);
+                self.lost.extend(failure);
+                return Err(error);
+            }
             // A reply that cannot be trusted ends the action it answered, in
             // the safe direction: a delete is then the permanent confirmation.
             if let Some(failure) = action_failure(&operation, ErrorCode::Unavailable) {
@@ -1641,6 +1830,9 @@ impl RemoteWorkspace {
                 .reply(reply_id, &reply.operation, Instant::now());
             self.pump_discards(Instant::now());
             return Ok(None);
+        }
+        if matches!(original, Operation::LinkResolve { .. }) {
+            return self.accept_link(reply_id, &original, reply.operation);
         }
         if matches!(reply.operation, Operation::Ack) {
             self.pending.remove(&reply.request_id);
@@ -1767,6 +1959,18 @@ impl RemoteWorkspace {
                     bytes: std::mem::take(&mut pending.bytes),
                 })
             }
+            Operation::DocumentImageResult {
+                state, data, done, ..
+            } => {
+                pending.bytes.extend_from_slice(data.as_bytes());
+                // As for media, the bound is on silence.
+                pending.started = Instant::now();
+                done.then(|| RemoteResult::DocumentImage {
+                    request_id: reply_id,
+                    state,
+                    bytes: std::mem::take(&mut pending.bytes),
+                })
+            }
             Operation::SaveResult { save_id, outcome } => {
                 Some(RemoteResult::Saved { save_id, outcome })
             }
@@ -1874,6 +2078,51 @@ impl RemoteWorkspace {
             self.apply(result, &original, purpose)?;
         }
         Ok(result)
+    }
+
+    /// The answer to a link request. It is followed only when it repeats what
+    /// was asked and names a path inside the root that owns the document; the
+    /// answer to a link that was replaced by a later one is dropped.
+    fn accept_link(
+        &mut self,
+        id: u64,
+        asked: &Operation,
+        reply: Operation,
+    ) -> Result<Option<RemoteResult>, ProtocolError> {
+        let Operation::LinkResolve {
+            document,
+            target,
+            owner,
+        } = asked
+        else {
+            return Err(ProtocolError::UnexpectedResponse);
+        };
+        let (answered, answered_target, answer) = match reply {
+            Operation::LinkResolved {
+                document,
+                target,
+                answer,
+            } => (document, target, answer),
+            Operation::Error { code } => {
+                return Ok(self.fail_link(id, code).map(RemoteResult::Failed));
+            }
+            _ => return Err(ProtocolError::UnexpectedResponse),
+        };
+        let root = owner.as_ref().map_or(&self.root, |owner| &owner.path);
+        let inside = match &answer {
+            LinkAnswer::File { path } | LinkAnswer::Folder { path } => path.is_within(root),
+            LinkAnswer::OutsideRoot | LinkAnswer::Missing | LinkAnswer::Unsupported => true,
+        };
+        if &answered != document || &answered_target != target || !inside {
+            let failure = self.fail_link(id, ErrorCode::InvalidRequest);
+            self.lost.extend(failure);
+            return Err(ProtocolError::Path);
+        }
+        Ok(self.settle_link(id).map(|request| RemoteResult::Link {
+            document: request.document,
+            answer,
+            fragment: request.fragment,
+        }))
     }
 
     /// Apply an unsolicited session snapshot that was not matched to a pending
@@ -2253,6 +2502,8 @@ impl RemoteWorkspace {
             });
         }
         self.saves.clear();
+        self.link = None;
+        self.link_on_wire = None;
         self.branch_poll = None;
         self.discards.abandon(false);
         // A start whose acknowledgement was just dropped is not left
@@ -2284,12 +2535,32 @@ impl RemoteWorkspace {
                 self.follow()?;
             }
         }
+        // Each activated link has its own bound, also while it waits for the
+        // answer to one before it.
+        let overdue = |started: Instant| now.saturating_duration_since(started) >= RPC_BOUND;
+        if self.link.as_ref().is_some_and(|job| overdue(job.started)) {
+            if let Some(job) = self.link.take() {
+                self.lost
+                    .push(link_failure(job.request.document, ErrorCode::Timeout));
+            }
+        }
+        if let Some(id) = self.link_on_wire {
+            if self
+                .pending
+                .get(&id)
+                .is_none_or(|pending| overdue(pending.started))
+            {
+                self.cancel_request(id)?;
+                self.settle_link(id);
+            }
+        }
         let ids: Vec<_> = self
             .pending
             .iter()
             .filter(|(_, p)| {
-                rpc_bound(&p.request.operation)
-                    .is_some_and(|bound| now.saturating_duration_since(p.started) >= bound)
+                !matches!(p.request.operation, Operation::LinkResolve { .. })
+                    && rpc_bound(&p.request.operation)
+                        .is_some_and(|bound| now.saturating_duration_since(p.started) >= bound)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -2356,6 +2627,38 @@ impl RemoteWorkspace {
         self.projection.revision = self.projection.revision.wrapping_add(1);
         Ok(())
     }
+    /// Select `folder` in the file tree and expand what is above it. Folders
+    /// that are not listed yet are listed as requests become free.
+    pub fn reveal(&mut self, folder: &RemotePath) -> Result<(), ProtocolError> {
+        self.check_tree_path(folder)?;
+        self.projection.mode = ExplorerMode::Files;
+        let mut above = parent_path(folder);
+        while let Some(directory) = above.filter(|path| path.is_within(&self.root)) {
+            above = parent_path(&directory);
+            if directory == self.root {
+                break;
+            }
+            if !self.projection.directories.contains_key(&directory)
+                && self.projection.directories.len() < MAX_TREE_ROWS
+            {
+                self.projection.directories.insert(
+                    directory.clone(),
+                    DirectoryProjection {
+                        path: directory.clone(),
+                        entries: Vec::new(),
+                        truncated: false,
+                        freshness: Freshness::Stale,
+                    },
+                );
+            }
+            self.projection.expanded.insert(directory);
+        }
+        self.select(folder.clone())
+    }
+    /// Whether the file view can open `path`: it is inside the current root.
+    pub fn opens(&self, path: &RemotePath) -> bool {
+        self.check_tree_path(path).is_ok()
+    }
     /// Select a source-control row without changing the file-tree selection.
     pub fn select_git(&mut self, path: RemotePath) -> Result<(), ProtocolError> {
         self.check_tree_path(&path)?;
@@ -2365,6 +2668,7 @@ impl RemoteWorkspace {
     pub fn open_preview(&mut self, path: RemotePath) -> Result<u64, ProtocolError> {
         self.check_tree_path(&path)?;
         self.open_file = None;
+        self.drop_document_requests();
         self.cancel_where(|p| {
             matches!(
                 p.request.operation,
@@ -2467,6 +2771,7 @@ impl RemoteWorkspace {
     }
     pub fn close_preview(&mut self) -> Result<(), ProtocolError> {
         self.open_file = None;
+        self.drop_document_requests();
         self.cancel_where(|p| {
             matches!(
                 p.request.operation,
@@ -3123,6 +3428,8 @@ impl RemoteWorkspace {
             }
             RemoteResult::Document { .. }
             | RemoteResult::Media { .. }
+            | RemoteResult::DocumentImage { .. }
+            | RemoteResult::Link { .. }
             | RemoteResult::FileOp(_)
             | RemoteResult::Diff(_)
             | RemoteResult::Branches(_) => {}

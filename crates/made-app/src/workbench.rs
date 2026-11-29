@@ -607,7 +607,9 @@ impl RemotePreviewView {
         }
     }
 
-    fn poll(&mut self) {
+    /// `keep_text`: an editor holds the text, which a read that found none does
+    /// not replace.
+    fn poll(&mut self, keep_text: bool) {
         let mut results = Vec::new();
         if let Some(worker) = self.worker.as_ref() {
             while let Some(result) = worker.try_recv() {
@@ -616,12 +618,24 @@ impl RemotePreviewView {
         }
         for result in results {
             if self.key.as_ref() == Some(&result.key) {
-                self.document = Some(result.document);
+                let text = self.document.as_ref().is_some_and(PreviewDocument::is_text);
+                if !(keep_text && text) || result.document.is_text() {
+                    self.document = Some(result.document);
+                }
                 self.document_key = Some(result.key);
                 self.pending = None;
             }
         }
     }
+}
+
+/// How a file view opens `path`, once the unsaved-changes dialog lets it.
+struct RemoteOpenAs {
+    path: made_remote::protocol::RemotePath,
+    /// The face of a Markdown or HTML file.
+    mode: crate::rendered_view::DocMode,
+    /// The heading a link leads to.
+    anchor: Option<String>,
 }
 
 /// A hash of the last status read of the remote workspace, to notice when what
@@ -755,6 +769,10 @@ pub struct Workbench {
     /// Files to open once the unsaved-changes dialog allows it: what the
     /// file operations created.
     remote_open_after_ops: Vec<made_remote::protocol::RemotePath>,
+    /// How to show the file that is to be opened next.
+    remote_open_as: Option<RemoteOpenAs>,
+    /// A link revealed a folder: the explorer is to be shown.
+    remote_reveal_requested: bool,
     /// The change diff shown in place of a file, read on the server.
     remote_diff: Option<RemoteDiff>,
     /// The diff the unsaved-changes dialog is deciding about.
@@ -1113,6 +1131,8 @@ impl Workbench {
             remote_ops_pump: crate::explorer_file_ops::RemoteFileOpsPump::default(),
             remote_ops_generation: 0,
             remote_open_after_ops: Vec::new(),
+            remote_open_as: None,
+            remote_reveal_requested: false,
             remote_diff: None,
             remote_pending_diff: None,
             remote_branches: crate::branch_switcher::BranchSwitcher::new(),
@@ -3184,6 +3204,30 @@ impl Workbench {
         )
     }
 
+    /// Whether the open remote file outlives the preview of it: it was kept
+    /// across a root change, or had unsaved edits when the preview went.
+    fn keeps_remote_file(&self) -> bool {
+        self.remote_file
+            .as_ref()
+            .is_some_and(|file| file.owner().is_some() || file.is_kept())
+    }
+
+    /// Names what the remote file view shows: another file, a diff or nothing
+    /// has another.
+    pub(crate) fn remote_file_view_serial(&self) -> u64 {
+        if self.remote_diff.is_some() {
+            return 0;
+        }
+        self.remote_file
+            .as_ref()
+            .map_or(0, crate::remote_file_view::RemoteFileView::serial)
+    }
+
+    /// Whether a link revealed a folder the explorer should show.
+    pub(crate) fn take_remote_reveal_request(&mut self) -> bool {
+        std::mem::take(&mut self.remote_reveal_requested)
+    }
+
     pub fn remote_has_preview(&self) -> bool {
         self.remote_diff.is_some()
             || self.remote_file.is_some()
@@ -3200,8 +3244,13 @@ impl Workbench {
             return;
         };
         let projection = remote.workspace.projection();
+        if let Some(file) = self.remote_file.as_mut() {
+            file.note_preview(projection.preview.is_some());
+        }
         let Some(preview) = projection.preview.as_ref() else {
-            self.remote_preview.clear();
+            if !self.keeps_remote_file() {
+                self.remote_preview.clear();
+            }
             return;
         };
         let key = RemotePreviewKey {
@@ -3245,7 +3294,11 @@ impl Workbench {
         ui: &mut egui::Ui,
         layout: &crate::theme::Layout,
     ) -> PreviewUiAction {
-        self.remote_preview.poll();
+        let editing = self
+            .remote_file
+            .as_ref()
+            .is_some_and(crate::remote_file_view::RemoteFileView::is_dirty);
+        self.remote_preview.poll(editing);
         self.sync_remote_preview();
         if self.remote_diff.is_some() {
             return self.remote_diff_ui(ui, layout);
@@ -3254,11 +3307,9 @@ impl Workbench {
             file.poll();
         }
         // A file kept open across an automatic root change outlives the
-        // preview the workspace cleared with the old root.
-        let retained = self
-            .remote_file
-            .as_ref()
-            .is_some_and(|file| file.owner().is_some());
+        // preview the workspace cleared with the old root, and one with unsaved
+        // edits the preview a lost connection cleared.
+        let retained = self.keeps_remote_file();
         let Some(remote) = self.remote.as_ref() else {
             return PreviewUiAction::Close;
         };
@@ -3294,6 +3345,14 @@ impl Workbench {
                 error = Some(crate::remote_workspace::NEEDS_UPDATED_HELPER.to_owned());
                 loading = false;
             }
+        }
+        // Reading a shown document again does not take its rendering away.
+        if self
+            .remote_file
+            .as_ref()
+            .is_some_and(|file| file.doc_mode().is_some())
+        {
+            loading &= !has_document;
         }
         let scope = egui::Id::unique(("made-remote-preview", self.pane_id()));
         let ids = crate::explorer_view::FileViewIds {
@@ -3334,16 +3393,26 @@ impl Workbench {
             error: error.as_deref(),
             focus_pending,
         };
+        let card_open = self.document_url_card().is_some();
+        let mut link = None;
+        let mut raw = None;
         let result = if let Some(file) = self.remote_file.as_mut() {
             // A text file on a helper that cannot save says so, in words that
             // name no program.
             let helper_notice =
                 cannot_save_text.then_some(crate::unsaved::Notice::NeedsUpdatedHelper);
             let notice = file.notice().cloned().or(helper_notice);
-            let interactive = !file.blocks_input();
+            // A document link card owns the keyboard while it shows.
+            let interactive = !file.blocks_input() && !card_open;
             let read_only_label = file.read_only_text() && !file.is_editing();
             let file_size = file.file_size();
-            let (editor, media) = file.parts();
+            let revision = self
+                .remote_preview
+                .document_key
+                .as_ref()
+                .map_or(0, |key| key.revision);
+            file.sync_markup(self.remote_preview.document.as_ref(), revision);
+            let (editor, media, markup) = file.all_parts();
             crate::explorer_view::file_view_card_ui(
                 ui,
                 crate::explorer_view::FileViewCard {
@@ -3356,7 +3425,12 @@ impl Workbench {
                     paste: &paste,
                     notice: notice.as_ref(),
                     media,
-                    markup: None,
+                    markup: markup.map(|markup| crate::explorer_view::MarkupParts {
+                        view: &mut markup.view,
+                        mode: &mut markup.mode,
+                        link: &mut link,
+                        raw: Some(&mut raw),
+                    }),
                 },
                 layout,
             )
@@ -3365,6 +3439,9 @@ impl Workbench {
             crate::explorer_view::preview_card_ui(ui, base, ids.base, layout)
         };
         self.remote_preview_focus_pending = false;
+        if let Some(link) = link {
+            self.follow_remote_link(link, raw.as_deref());
+        }
         if result.copy_path {
             ui.ctx().copy_text(sanitize_display(&full, 4096));
             self.diag
@@ -3387,6 +3464,7 @@ impl Workbench {
         if result.refresh {
             match self.remote_file.as_mut() {
                 Some(file) => {
+                    file.refresh_images();
                     let outcome = file.request(crate::unsaved::Intent::Refresh);
                     close |= self.drive_remote_file(outcome);
                 }
@@ -3421,6 +3499,99 @@ impl Workbench {
             return PreviewUiAction::Close;
         }
         PreviewUiAction::None
+    }
+
+    /// Act on a link activated in the rendered remote document. A web link is
+    /// offered on the pane's card; where a relative one leads is asked of the
+    /// server, which alone can tell; anything else leaves a notice.
+    fn follow_remote_link(
+        &mut self,
+        link: crate::rendered_view::LinkActivation,
+        raw: Option<&str>,
+    ) {
+        use crate::rendered_view::LinkActivation;
+        let asked = self
+            .remote_file
+            .as_ref()
+            .zip(raw)
+            .and_then(|(file, raw)| file.link_request(raw));
+        match (asked, link) {
+            (_, LinkActivation::Web(url)) => self.offer_document_url(&url),
+            (Some(Ok(request)), _) => {
+                let sent = self
+                    .remote
+                    .as_mut()
+                    .map(|remote| remote.workspace.follow_link(request));
+                if let Some(Err(error)) = sent {
+                    self.set_notice(error.reason());
+                }
+            }
+            (_, LinkActivation::Notice(message)) => self.set_notice(message),
+            (_, LinkActivation::File(_)) => self.set_notice("This link target is not valid."),
+        }
+    }
+
+    /// Act on where a relative link of the remote document leads. The answer
+    /// was checked to be the one to its request, inside the document's root.
+    fn apply_remote_link(
+        &mut self,
+        document: &made_remote::protocol::RemotePath,
+        answer: made_remote::protocol::LinkAnswer,
+        fragment: Option<String>,
+    ) {
+        use made_remote::protocol::LinkAnswer;
+        let Some(file) = self
+            .remote_file
+            .as_mut()
+            .filter(|file| file.path() == document)
+        else {
+            return;
+        };
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        match answer {
+            LinkAnswer::File { path } if &path == document => file.scroll_to(fragment),
+            // A document kept open after the root changed: the file view opens
+            // only files of the current root.
+            LinkAnswer::File { path } | LinkAnswer::Folder { path }
+                if !remote.workspace.opens(&path) =>
+            {
+                self.set_notice(crate::explorer_view::LINK_OUTSIDE_FOLDER);
+            }
+            LinkAnswer::File { path } => {
+                self.open_remote_files(vec![RemoteOpenAs {
+                    path,
+                    mode: crate::rendered_view::DocMode::Rendered,
+                    anchor: fragment,
+                }]);
+            }
+            LinkAnswer::Folder { path } => {
+                if remote.workspace.reveal(&path).is_ok() {
+                    self.remote_reveal_requested = true;
+                }
+            }
+            LinkAnswer::OutsideRoot => {
+                self.set_notice("This link points outside the workspace and was not opened.");
+            }
+            LinkAnswer::Missing => self.set_notice("The linked file does not exist."),
+            LinkAnswer::Unsupported => self.set_notice("The linked file could not be read."),
+        }
+    }
+
+    /// Why a link of the remote document was not followed.
+    fn remote_link_failed(&mut self, code: made_remote::protocol::ErrorCode) {
+        use made_remote::protocol::ErrorCode;
+        self.set_notice(match code {
+            ErrorCode::SessionLost | ErrorCode::Timeout => {
+                crate::remote_workspace::REASON_CONNECTION_LOST
+            }
+            ErrorCode::Unauthorized => "This link points outside the workspace and was not opened.",
+            ErrorCode::InvalidRequest => {
+                "The server's answer to this link was not valid, so it was not opened."
+            }
+            _ => "The linked file could not be read.",
+        });
     }
 
     /// The diff of a remote change in the file view's place: the same card as
@@ -3465,6 +3636,7 @@ impl Workbench {
         }
         if painted.open_file {
             // The working-tree file on the server, in the file view.
+            self.remote_open_as = None;
             self.start_remote_file(path);
             return PreviewUiAction::None;
         }
@@ -3531,7 +3703,13 @@ impl Workbench {
         if remote.workspace.open_file(path.clone()).is_ok() {
             self.remote_diff = None;
             self.remote_file_root = Some(remote.workspace.owning_root());
-            self.remote_file = Some(crate::remote_file_view::RemoteFileView::new(path));
+            let open_as = self.remote_open_as.take_if(|open| open.path == path);
+            let mut file = crate::remote_file_view::RemoteFileView::new(path);
+            if let Some(open) = open_as {
+                file.set_doc_mode(open.mode);
+                file.scroll_to(open.anchor);
+            }
+            self.remote_file = Some(file);
             self.remote_preview.clear();
             self.remote_preview_focus_pending = true;
         }
@@ -3903,11 +4081,29 @@ impl Workbench {
                 );
             }
         }
+        let mut links = Vec::new();
+        let mut failed_links = Vec::new();
         for result in results {
             let Some(file) = self.remote_file.as_mut() else {
                 break;
             };
             match result {
+                RemoteResult::DocumentImage {
+                    request_id,
+                    state,
+                    bytes,
+                } => file.image_result(request_id, state, bytes),
+                RemoteResult::Link {
+                    document,
+                    answer,
+                    fragment,
+                } => links.push((document, answer, fragment)),
+                RemoteResult::Failed(failure) if failure.kind == ActionKind::DocumentImage => {
+                    file.image_failed(failure.code);
+                }
+                RemoteResult::Failed(failure) if failure.kind == ActionKind::Link => {
+                    failed_links.push(failure.code);
+                }
                 RemoteResult::Document {
                     path,
                     kind,
@@ -3942,11 +4138,45 @@ impl Workbench {
             match failure.kind {
                 ActionKind::Save => outcomes.push(file.save_failed(failure.save_id, failure.code)),
                 ActionKind::Retain => file.retention_failed(),
+                ActionKind::DocumentImage => file.image_failed(failure.code),
+                ActionKind::Link => failed_links.push(failure.code),
                 _ => {}
             }
         }
         for outcome in outcomes {
             self.drive_remote_file(outcome);
+        }
+        for code in failed_links {
+            self.remote_link_failed(code);
+        }
+        for (document, answer, fragment) in links {
+            self.apply_remote_link(&document, answer, fragment);
+        }
+        self.reopen_kept_remote_file();
+        if let (Some(file), Some(remote)) = (self.remote_file.as_mut(), self.remote.as_mut()) {
+            file.pump_images(&mut remote.workspace);
+        }
+    }
+
+    /// A file with unsaved edits lost its preview with the connection: once the
+    /// tab is attached again it is read again, so it goes on following the
+    /// server. Its edits are not touched.
+    fn reopen_kept_remote_file(&mut self) {
+        use crate::remote_workspace::{ConnectionState, Freshness};
+        let (Some(file), Some(remote)) = (self.remote_file.as_mut(), self.remote.as_mut()) else {
+            return;
+        };
+        let workspace = &mut remote.workspace;
+        file.note_preview(workspace.projection().preview.is_some());
+        if file.is_kept()
+            && file.owner().is_none()
+            && workspace.connection() == ConnectionState::Connected
+            && workspace.features().is_some()
+            && workspace.projection().root_state == Freshness::Current
+            && workspace.projection().preview.is_none()
+        {
+            // Not possible now: tried again with the next tick.
+            let _ = workspace.open_file(file.path().clone());
         }
     }
 
@@ -3989,8 +4219,17 @@ impl Workbench {
         ctx: &egui::Context,
         actions: Vec<crate::explorer_view::RemoteExplorerAction>,
     ) {
+        use crate::rendered_view::DocMode;
         let mut open_preview = false;
-        let mut open_files = std::mem::take(&mut self.remote_open_after_ops);
+        // A file the user just created is empty: it opens where it is written.
+        let mut open_files: Vec<_> = std::mem::take(&mut self.remote_open_after_ops)
+            .into_iter()
+            .map(|path| RemoteOpenAs {
+                path,
+                mode: DocMode::Source,
+                anchor: None,
+            })
+            .collect();
         let mut open_changes = Vec::new();
         let Some(remote) = self.remote.as_mut() else {
             return;
@@ -4016,7 +4255,18 @@ impl Workbench {
                     let _ = remote.workspace.select_git(path);
                 }
                 crate::explorer_view::RemoteExplorerAction::OpenPreview(path) => {
-                    open_files.push(path);
+                    open_files.push(RemoteOpenAs {
+                        path,
+                        mode: DocMode::Rendered,
+                        anchor: None,
+                    });
+                }
+                crate::explorer_view::RemoteExplorerAction::OpenConflicted(path) => {
+                    open_files.push(RemoteOpenAs {
+                        path,
+                        mode: DocMode::Source,
+                        anchor: None,
+                    });
                 }
                 crate::explorer_view::RemoteExplorerAction::OpenChange {
                     path,
@@ -4049,22 +4299,7 @@ impl Workbench {
                 }
             }
         }
-        for path in open_files {
-            // The file being replaced keeps its unsaved edits until the user
-            // chooses; the dialog opens on this file view.
-            let same = self
-                .remote_file
-                .as_ref()
-                .is_some_and(|file| file.path() == &path);
-            let outcome = match self.remote_file.as_mut() {
-                Some(file) if !same => file.request_open(path.clone()),
-                Some(file) if file.is_dirty() => crate::remote_file_view::Outcome::None,
-                _ => crate::remote_file_view::Outcome::Open(path.clone()),
-            };
-            let opened = matches!(outcome, crate::remote_file_view::Outcome::Open(_));
-            self.drive_remote_file(outcome);
-            open_preview |= opened || self.remote_file.is_some();
-        }
+        open_preview |= self.open_remote_files(open_files);
         for target in open_changes {
             // A file with unsaved edits is replaced only after the user chose.
             let display = self.remote_diff_target(&target);
@@ -4081,6 +4316,35 @@ impl Workbench {
             self.sync_terminal_visibility(ctx);
             self.remote_preview_focus_pending = true;
         }
+    }
+
+    /// Open files of the server in the file view, one after the other. The file
+    /// being replaced keeps its unsaved edits until the user chooses; the
+    /// dialog opens on this file view. Whether there is a file view.
+    fn open_remote_files(&mut self, files: Vec<RemoteOpenAs>) -> bool {
+        let mut open_preview = false;
+        for open in files {
+            let path = open.path.clone();
+            let same = self
+                .remote_file
+                .as_ref()
+                .is_some_and(|file| file.path() == &path);
+            let outcome = match self.remote_file.as_mut() {
+                Some(file) if !same => file.request_open(path),
+                Some(file) if file.is_dirty() => {
+                    if open.mode == crate::rendered_view::DocMode::Source {
+                        file.set_doc_mode(open.mode);
+                    }
+                    crate::remote_file_view::Outcome::None
+                }
+                _ => crate::remote_file_view::Outcome::Open(path),
+            };
+            self.remote_open_as = Some(open);
+            let opened = matches!(outcome, crate::remote_file_view::Outcome::Open(_));
+            self.drive_remote_file(outcome);
+            open_preview |= opened || self.remote_file.is_some();
+        }
+        open_preview
     }
 
     /// The diff target of the shared diff card for a remote change: the path
@@ -4802,6 +5066,7 @@ impl Workbench {
                         | made_remote::protocol::Operation::GitResult { done, .. }
                         | made_remote::protocol::Operation::DocumentResult { done, .. }
                         | made_remote::protocol::Operation::MediaResult { done, .. }
+                        | made_remote::protocol::Operation::DocumentImageResult { done, .. }
                         | made_remote::protocol::Operation::DiffResult { done, .. }
                         | made_remote::protocol::Operation::BranchListResult { done, .. } => *done,
                         made_remote::protocol::Operation::Changed { .. } => false,
@@ -4986,6 +5251,20 @@ impl Workbench {
                 }
                 let workspace_id = command.request_id;
                 let operation = command.operation;
+                // The client assigns its own ids, and those are the ones the
+                // server knows: what never went out needs no cancel.
+                if let made_remote::protocol::Operation::Cancel { request_id } = operation {
+                    let sent = remote
+                        .id_map
+                        .iter()
+                        .find(|(_, workspace_id)| **workspace_id == request_id)
+                        .map(|(client_id, _)| *client_id);
+                    if let Some(client_id) = sent {
+                        remote.id_map.remove(&client_id);
+                        client.cancel_request(client_id);
+                    }
+                    continue;
+                }
                 let root_select = matches!(
                     &operation,
                     made_remote::protocol::Operation::RootSelect { .. }
@@ -7766,6 +8045,12 @@ mod tests {
 
     #[test]
     fn background_shell_root_check_detects_delete_and_recovery_and_stops() {
+        // Not beside a test that moves `TMPDIR` to a folder it deletes.
+        if crate::isolated_home::isolated(
+            "workbench::tests::background_shell_root_check_detects_delete_and_recovery_and_stops",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
@@ -8541,6 +8826,8 @@ mod tests {
             remote_ops_pump: crate::explorer_file_ops::RemoteFileOpsPump::default(),
             remote_ops_generation: 0,
             remote_open_after_ops: Vec::new(),
+            remote_open_as: None,
+            remote_reveal_requested: false,
             remote_diff: None,
             remote_pending_diff: None,
             remote_branches: crate::branch_switcher::BranchSwitcher::new(),
@@ -9758,7 +10045,7 @@ mod tests {
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         while view.document.is_none() && Instant::now() < deadline {
-            view.poll();
+            view.poll(false);
             std::thread::sleep(Duration::from_millis(5));
         }
         let document = view.document.expect("worker document");
@@ -9785,7 +10072,7 @@ mod tests {
         assert!(view.request(key(1), path.clone(), PreviewKind::Text, b"aaaa".to_vec()));
         let deadline = Instant::now() + Duration::from_secs(5);
         while view.document.is_none() && Instant::now() < deadline {
-            view.poll();
+            view.poll(false);
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
@@ -9808,7 +10095,7 @@ mod tests {
             .is_some_and(|document| crate::explorer_view::document_text(document) != "bbbb")
             && Instant::now() < deadline
         {
-            view.poll();
+            view.poll(false);
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
@@ -10169,19 +10456,11 @@ mod tests {
                                 &frame,
                                 Operation::CapabilitiesResult {
                                     capabilities: made_remote::protocol::Capabilities {
-                                        target: made_remote::protocol::RemoteTarget::LinuxX64,
-                                        tmux: false,
                                         opencode: true,
-                                        shell_cwd: false,
-                                        helper_version: "test".to_owned(),
-                                        grok: false,
-                                        python3: false,
-                                        editing: false,
-                                        media: false,
-                                        file_ops: false,
-                                        git_diff: false,
-                                        git_branches: false,
-                                        git_discard: false,
+                                        ..made_remote::protocol::Capabilities::new(
+                                            made_remote::protocol::RemoteTarget::LinuxX64,
+                                            "test",
+                                        )
                                     },
                                 },
                             );
@@ -11516,21 +11795,10 @@ mod tests {
 
         fn capabilities(helper: &str) -> Operation {
             Operation::CapabilitiesResult {
-                capabilities: made_remote::protocol::Capabilities {
-                    target: made_remote::protocol::RemoteTarget::LinuxX64,
-                    tmux: false,
-                    opencode: false,
-                    shell_cwd: false,
-                    helper_version: helper.to_owned(),
-                    grok: false,
-                    python3: false,
-                    editing: false,
-                    media: false,
-                    file_ops: false,
-                    git_diff: false,
-                    git_branches: false,
-                    git_discard: false,
-                },
+                capabilities: made_remote::protocol::Capabilities::new(
+                    made_remote::protocol::RemoteTarget::LinuxX64,
+                    helper,
+                ),
             }
         }
 
@@ -12715,6 +12983,7 @@ mod tests {
                     git_diff: true,
                     git_branches: true,
                     git_discard: true,
+                    ..crate::remote_workspace::RemoteFeatures::default()
                 });
             // The attach resnapshot queued its own reads; let them go.
             bench.pump();
@@ -13921,19 +14190,16 @@ mod tests {
                         Operation::WriteQuery => Operation::WriteRunning { running: None },
                         Operation::Capabilities => Operation::CapabilitiesResult {
                             capabilities: made_remote::protocol::Capabilities {
-                                target: made_remote::protocol::RemoteTarget::LinuxX64,
-                                tmux: false,
-                                opencode: false,
-                                shell_cwd: false,
-                                helper_version: "test".to_owned(),
-                                grok: false,
-                                python3: false,
                                 editing: true,
                                 media: true,
                                 file_ops: true,
                                 git_diff: true,
                                 git_branches: true,
                                 git_discard: true,
+                                ..made_remote::protocol::Capabilities::new(
+                                    made_remote::protocol::RemoteTarget::LinuxX64,
+                                    "test",
+                                )
                             },
                         },
                         Operation::Watch { path } => Operation::Changed { path: path.clone() },
@@ -14221,6 +14487,1689 @@ mod tests {
             run(&mut bench, &mut server);
             assert!(!server.begun.contains(&DiscardVerb::Delete));
         }
+
+        /// The rendered Markdown and HTML view of a remote tab, through the
+        /// tab's real pump and its whole workspace surface.
+        mod rendered_documents {
+            use super::*;
+            use crate::remote_workspace::{NEEDS_UPDATED_HELPER, REASON_CONNECTION_LOST};
+            use crate::rendered_view::DocMode;
+            use crate::url_open::{CardSurface, UrlCardAction};
+            use made_remote::protocol::{
+                Capabilities, FileVersionWire, LinkAnswer, MediaState, OwningRoot, PreviewKind,
+                RemoteTarget, RPC_BOUND,
+            };
+            use std::collections::BTreeMap;
+
+            const ROOT: &str = "/home/vscode";
+
+            fn at(relative: &str) -> RemotePath {
+                remote_path(&format!("{ROOT}/{relative}"))
+            }
+
+            /// A tab with a server that holds `files` and answers links with
+            /// `links`, one each, or with nothing.
+            struct Docs {
+                bench: RemoteBench,
+                ctx: egui::Context,
+                files: BTreeMap<String, String>,
+                read_only: bool,
+                capabilities: Capabilities,
+                answers_links: bool,
+                answers_images: bool,
+                links: VecDeque<LinkAnswer>,
+                images: BTreeMap<String, Vec<u8>>,
+                /// Root checks, and questions what the helper can do, that are
+                /// not answered yet.
+                held_roots: Option<Vec<WireEnvelope>>,
+                asked: Vec<WireEnvelope>,
+                sent: Vec<Operation>,
+                output: egui::FullOutput,
+            }
+
+            fn everything() -> Capabilities {
+                Capabilities {
+                    editing: true,
+                    media: true,
+                    file_ops: true,
+                    git_diff: true,
+                    git_branches: true,
+                    git_discard: true,
+                    document_image: true,
+                    link_resolve: true,
+                    ..Capabilities::new(RemoteTarget::LinuxX64, "test")
+                }
+            }
+
+            impl Docs {
+                fn new(files: &[(&str, &str)]) -> Self {
+                    let mut bench = attached_bench();
+                    bench.workbench.visible = true;
+                    let ctx = egui::Context::default();
+                    crate::theme::install(&ctx);
+                    let mut docs = Self {
+                        bench,
+                        ctx,
+                        files: files
+                            .iter()
+                            .map(|(name, text)| ((*name).to_owned(), (*text).to_owned()))
+                            .collect(),
+                        read_only: false,
+                        capabilities: everything(),
+                        answers_links: true,
+                        answers_images: true,
+                        links: VecDeque::new(),
+                        images: BTreeMap::new(),
+                        held_roots: None,
+                        asked: Vec::new(),
+                        sent: Vec::new(),
+                        output: egui::FullOutput::default(),
+                    };
+                    docs.can(everything());
+                    docs
+                }
+
+                /// What the helper says it can do.
+                fn can(&mut self, capabilities: Capabilities) {
+                    self.capabilities = capabilities.clone();
+                    self.workspace().set_features(
+                        crate::remote_workspace::RemoteFeatures::from_capabilities(&capabilities),
+                    );
+                }
+
+                fn workspace(&mut self) -> &mut crate::remote_workspace::RemoteWorkspace {
+                    &mut self.bench.workbench.remote.as_mut().unwrap().workspace
+                }
+
+                fn file(&mut self) -> &mut crate::remote_file_view::RemoteFileView {
+                    self.bench.workbench.remote_file.as_mut().unwrap()
+                }
+
+                fn answer(&mut self, frame: &WireEnvelope) {
+                    let text = |path: &RemotePath, files: &BTreeMap<String, String>| {
+                        let relative = path.to_utf8().unwrap().strip_prefix("/home/vscode/");
+                        relative.and_then(|name| files.get(name).cloned())
+                    };
+                    let operation = match &frame.operation {
+                        Operation::Preview { path } | Operation::Refresh { path } => {
+                            let found = text(path, &self.files);
+                            Operation::PreviewResult {
+                                path: path.clone(),
+                                kind: match found {
+                                    Some(_) => PreviewKind::Text,
+                                    None => PreviewKind::Missing,
+                                },
+                                offset: 0,
+                                data: Chunk::new(found.unwrap_or_default().into_bytes()).unwrap(),
+                                done: true,
+                            }
+                        }
+                        Operation::DocumentOpen { path } => {
+                            let found = text(path, &self.files);
+                            Operation::DocumentResult {
+                                path: path.clone(),
+                                kind: match found {
+                                    Some(_) => PreviewKind::Text,
+                                    None => PreviewKind::Missing,
+                                },
+                                version: found.as_ref().map(|text| {
+                                    FileVersionWire::from_version(
+                                        &made_explorer::save::FileVersion::of_contents(
+                                            text.as_bytes(),
+                                            None,
+                                        ),
+                                    )
+                                }),
+                                writable: found.is_some() && !self.read_only,
+                                offset: 0,
+                                data: Chunk::new(found.unwrap_or_default().into_bytes()).unwrap(),
+                                done: true,
+                            }
+                        }
+                        Operation::List { path } => {
+                            let mut entries = BTreeMap::new();
+                            for name in self.files.keys() {
+                                let full = format!("{ROOT}/{name}");
+                                let inside = full
+                                    .strip_prefix(path.to_utf8().unwrap())
+                                    .and_then(|rest| rest.strip_prefix('/'));
+                                if let Some(rest) = inside {
+                                    let (child, kind) = match rest.split_once('/') {
+                                        Some((folder, _)) => (folder, EntryKind::Directory),
+                                        None => (rest, EntryKind::File),
+                                    };
+                                    entries.insert(
+                                        format!("{}/{child}", path.to_utf8().unwrap()),
+                                        kind,
+                                    );
+                                }
+                            }
+                            Operation::Listed {
+                                path: path.clone(),
+                                entries: entries
+                                    .into_iter()
+                                    .map(|(path, kind)| DirectoryEntry {
+                                        path: remote_path(&path),
+                                        kind,
+                                    })
+                                    .collect(),
+                                truncated: false,
+                                done: true,
+                            }
+                        }
+                        Operation::LinkResolve {
+                            document, target, ..
+                        } => {
+                            self.asked.push(frame.clone());
+                            let Some(answer) =
+                                self.links.pop_front().filter(|_| self.answers_links)
+                            else {
+                                return;
+                            };
+                            Operation::LinkResolved {
+                                document: document.clone(),
+                                target: target.clone(),
+                                answer,
+                            }
+                        }
+                        Operation::DocumentImageRead {
+                            document, target, ..
+                        } => {
+                            if !self.answers_images {
+                                return;
+                            }
+                            let name = std::str::from_utf8(target.as_bytes()).unwrap();
+                            let Some(found) = self.images.get(name) else {
+                                let missing = Operation::DocumentImageResult {
+                                    document: document.clone(),
+                                    target: target.clone(),
+                                    state: MediaState::Missing,
+                                    size: 0,
+                                    offset: 0,
+                                    data: Chunk::new(Vec::new()).unwrap(),
+                                    done: true,
+                                };
+                                self.bench.reply(frame, missing);
+                                return;
+                            };
+                            // In parts, as a large one is.
+                            let half = found.len() / 2;
+                            for (offset, part) in [(0, &found[..half]), (half, &found[half..])] {
+                                let part = Operation::DocumentImageResult {
+                                    document: document.clone(),
+                                    target: target.clone(),
+                                    state: MediaState::Loaded,
+                                    size: found.len() as u64,
+                                    offset: offset as u64,
+                                    data: Chunk::new(part.to_vec()).unwrap(),
+                                    done: offset > 0,
+                                };
+                                self.bench.reply(frame, part);
+                            }
+                            return;
+                        }
+                        Operation::RootValidate { .. } | Operation::Capabilities
+                            if self.held_roots.is_some() =>
+                        {
+                            self.held_roots.as_mut().unwrap().push(frame.clone());
+                            return;
+                        }
+                        Operation::RootValidate { path } => root_result(frame, path),
+                        Operation::RootSelect { path } => Operation::RootResult {
+                            requested: path.clone(),
+                            path: path.clone(),
+                            generation: frame.identity.generation + 1,
+                        },
+                        Operation::Capabilities => Operation::CapabilitiesResult {
+                            capabilities: self.capabilities.clone(),
+                        },
+                        // Answered where the tab attaches.
+                        Operation::Attach { .. } | Operation::Open { .. } => return,
+                        Operation::Watch { path } => Operation::Changed { path: path.clone() },
+                        Operation::RetainRoot { .. }
+                        | Operation::ReleaseRoot
+                        | Operation::SaveBegin { .. }
+                        | Operation::TerminalInput { .. }
+                        | Operation::TerminalResize { .. }
+                        | Operation::Heartbeat
+                        | Operation::Cancel { .. } => Operation::Ack,
+                        Operation::SaveChunk { data, .. } => {
+                            let saved = String::from_utf8(data.as_bytes().to_vec()).unwrap();
+                            self.files.insert("saved".to_owned(), saved);
+                            Operation::Ack
+                        }
+                        Operation::SaveCommit { save_id } => {
+                            let saved = self.files["saved"].clone();
+                            Operation::SaveResult {
+                                save_id: *save_id,
+                                outcome: made_remote::protocol::SaveWire::Saved {
+                                    version: FileVersionWire::from_version(
+                                        &made_explorer::save::FileVersion::of_contents(
+                                            saved.as_bytes(),
+                                            None,
+                                        ),
+                                    ),
+                                    recreated: false,
+                                },
+                            }
+                        }
+                        Operation::WriteQuery => Operation::WriteRunning { running: None },
+                        _ => Operation::Error {
+                            code: ErrorCode::Unavailable,
+                        },
+                    };
+                    self.bench.reply(frame, operation);
+                }
+
+                /// One tick and one painted frame.
+                fn frame(&mut self, events: Vec<egui::Event>) {
+                    self.bench.workbench.tick_remote(&self.ctx.clone());
+                    for frame in self.bench.take_written() {
+                        self.sent.push(frame.operation.clone());
+                        self.answer(&frame);
+                    }
+                    self.output = workbench_frame_sized(
+                        &self.ctx,
+                        &mut self.bench.workbench,
+                        egui::vec2(1280.0, 800.0),
+                        events,
+                    );
+                }
+
+                fn until(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !done(self) {
+                        assert!(
+                            Instant::now() < deadline,
+                            "{what}: {:?} {}",
+                            self.bench.workbench.notice(),
+                            self.text()
+                        );
+                        thread::sleep(Duration::from_millis(2));
+                        self.frame(Vec::new());
+                    }
+                }
+
+                /// Some frames in which nothing is to happen.
+                fn rest(&mut self) {
+                    for _ in 0..30 {
+                        thread::sleep(Duration::from_millis(2));
+                        self.frame(Vec::new());
+                    }
+                }
+
+                fn text(&self) -> String {
+                    rendered_text(&self.output)
+                }
+
+                fn act(&mut self, action: crate::explorer_view::RemoteExplorerAction) {
+                    self.bench
+                        .workbench
+                        .apply_remote_actions(&self.ctx.clone(), vec![action]);
+                }
+
+                fn open(&mut self, name: &str) {
+                    self.act(crate::explorer_view::RemoteExplorerAction::OpenPreview(at(
+                        name,
+                    )));
+                    self.shown(name);
+                }
+
+                /// Until the file view shows `name`, loaded.
+                fn shown(&mut self, name: &str) {
+                    self.until(name, |docs| {
+                        let loaded = docs.bench.workbench.remote_preview.document.is_some();
+                        let can_edit = docs.workspace().features().is_none_or(|f| f.editing);
+                        docs.bench
+                            .workbench
+                            .remote_file
+                            .as_ref()
+                            .is_some_and(|file| {
+                                file.path() == &at(name)
+                                    && loaded
+                                    && (file.is_editing() || !can_edit || file.doc_mode().is_none())
+                                    && file.rendered_view().is_none_or(|view| {
+                                        file.doc_mode() != Some(DocMode::Rendered)
+                                            || (view.document().is_some() && !view.is_parsing())
+                                    })
+                            })
+                    });
+                    self.rest();
+                }
+
+                fn path(&self) -> String {
+                    let file = self.bench.workbench.remote_file.as_ref().unwrap();
+                    file.path().to_utf8().unwrap().to_owned()
+                }
+
+                /// Click the link written as `raw`.
+                fn click_link(&mut self, raw: &str) {
+                    let at = self
+                        .file()
+                        .rendered_view()
+                        .unwrap()
+                        .hits()
+                        .iter()
+                        .find(|hit| hit.raw.as_ref() == raw)
+                        .unwrap_or_else(|| panic!("no link {raw}"))
+                        .rect
+                        .center();
+                    self.click(at);
+                }
+
+                fn click(&mut self, at: egui::Pos2) {
+                    for event in click_at(at) {
+                        self.frame(vec![event]);
+                    }
+                }
+
+                fn click_text(&mut self, label: &str) {
+                    let (rect, _) = text_rect(&self.output, label)
+                        .unwrap_or_else(|| panic!("no {label}: {}", self.text()));
+                    self.click(rect.center());
+                }
+
+                fn key(&mut self, key: egui::Key) {
+                    self.press(key, egui::Modifiers::NONE);
+                }
+
+                fn press(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+                    for pressed in [true, false] {
+                        self.frame(vec![egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers,
+                        }]);
+                    }
+                }
+
+                fn edit(&mut self, text: &str) {
+                    let editor = self.file().editor_mut().unwrap();
+                    editor.document_mut().text_mut().push_str(text);
+                    editor.note_document_changed();
+                    // The frame that shows it starts the parse.
+                    self.frame(Vec::new());
+                    self.until("the edit", |docs| {
+                        docs.file().is_dirty()
+                            && docs
+                                .file()
+                                .rendered_view()
+                                .is_some_and(|view| !view.is_parsing())
+                    });
+                    self.frame(Vec::new());
+                }
+
+                fn notice(&mut self, expected: &str) {
+                    let expected = expected.to_owned();
+                    self.until(&expected, |docs| {
+                        docs.bench.workbench.notice() == Some(expected.as_str())
+                    });
+                    self.bench.workbench.pending_notice = None;
+                }
+
+                fn card(&self) -> Option<&crate::url_open::UrlCard> {
+                    self.bench.workbench.document_url_card()
+                }
+            }
+
+            fn isolated(name: &str) -> bool {
+                crate::isolated_home::isolated(&format!(
+                    "workbench::tests::unsolicited_remote_snapshots::rendered_documents::{name}"
+                ))
+            }
+
+            /// Scenario `Markdown opens rendered with a source toggle`, the
+            /// rendered states of `Header label per mode`, and `Conflicted
+            /// Markdown opens as source`.
+            #[test]
+            fn markdown_and_html_open_rendered_and_a_conflicted_file_as_source() {
+                if isolated("markdown_and_html_open_rendered_and_a_conflicted_file_as_source") {
+                    return;
+                }
+                let mut docs = Docs::new(&[
+                    ("notes.md", "# Heading\n\nBody *text*\n"),
+                    (
+                        "page.html",
+                        "<h1>Page</h1><script>evil()</script><p>Para</p>",
+                    ),
+                    ("plain.txt", "plain\n"),
+                ]);
+                for (name, heading) in [("notes.md", "Heading"), ("page.html", "Page")] {
+                    docs.open(name);
+                    assert_eq!(docs.file().doc_mode(), Some(DocMode::Rendered));
+                    let text = docs.text();
+                    for label in ["PREVIEW", "Rendered", "Source", heading, "Save"] {
+                        assert!(text.contains(label), "{label}: {text}");
+                    }
+                    assert!(!text.contains("EDITOR") && !text.contains("evil"), "{text}");
+                    docs.click_text("Source");
+                    docs.rest();
+                    assert_eq!(docs.file().doc_mode(), Some(DocMode::Source));
+                    assert!(docs.text().contains("EDITOR"), "{}", docs.text());
+                    docs.click_text("Rendered");
+                    docs.rest();
+                    assert!(docs.text().contains("PREVIEW"));
+                }
+                // Each newly opened file starts rendered, whatever the last did.
+                docs.click_text("Source");
+                docs.open("notes.md");
+                assert_eq!(docs.file().doc_mode(), Some(DocMode::Rendered));
+                docs.open("plain.txt");
+                assert_eq!(docs.file().doc_mode(), None);
+                assert!(!docs.text().contains("Rendered"));
+                // Where its conflict markers are.
+                docs.act(crate::explorer_view::RemoteExplorerAction::OpenConflicted(
+                    at("notes.md"),
+                ));
+                docs.shown("notes.md");
+                assert_eq!(docs.file().doc_mode(), Some(DocMode::Source));
+                assert!(docs.text().contains("EDITOR"));
+                docs.click_text("Rendered");
+                docs.rest();
+                assert!(docs.text().contains("PREVIEW"));
+                // Also one that is open with edits.
+                docs.edit("more\n");
+                docs.act(crate::explorer_view::RemoteExplorerAction::OpenConflicted(
+                    at("notes.md"),
+                ));
+                docs.rest();
+                assert_eq!(docs.file().doc_mode(), Some(DocMode::Source));
+                assert!(docs.file().is_dirty());
+            }
+
+            #[test]
+            fn a_read_only_document_is_rendered_from_its_text() {
+                if isolated("a_read_only_document_is_rendered_from_its_text") {
+                    return;
+                }
+                let mut docs = Docs::new(&[("notes.md", "# Heading\n")]);
+                docs.read_only = true;
+                docs.open("notes.md");
+                assert!(docs.text().contains("PREVIEW") && docs.text().contains("Heading"));
+            }
+
+            /// Scenario `Unsaved Markdown edits are protected in rendered mode`
+            /// and the saving half of `Markdown opens rendered`.
+            #[test]
+            fn unsaved_edits_show_rendered_are_saved_from_it_and_prompt_before_they_go() {
+                if isolated(
+                    "unsaved_edits_show_rendered_are_saved_from_it_and_prompt_before_they_go",
+                ) {
+                    return;
+                }
+                let mut docs = Docs::new(&[
+                    ("notes.md", "# Heading\n\n[other](other.md)\n"),
+                    ("other.md", "# Other\n"),
+                ]);
+                docs.open("notes.md");
+                docs.edit("\n# Added\n");
+                docs.rest();
+                assert_eq!(docs.file().doc_mode(), Some(DocMode::Rendered));
+                let text = docs.text();
+                assert!(text.contains("Added") && text.contains("PREVIEW"), "{text}");
+                assert!(text.contains("Save"));
+                assert!(
+                    docs.ctx
+                        .read_response(
+                            egui::Id::unique((
+                                "made-remote-preview",
+                                docs.bench.workbench.pane_id()
+                            ))
+                            .with("unsaved")
+                        )
+                        .is_some(),
+                    "the unsaved dot"
+                );
+                assert!(!docs.files["notes.md"].contains("Added"));
+                // A server-side change does not replace the edits.
+                docs.files
+                    .insert("notes.md".to_owned(), "# Theirs\n".to_owned());
+                let _ = docs.workspace().refresh_preview();
+                docs.until("the notice", |docs| {
+                    docs.file().notice() == Some(&crate::unsaved::Notice::DiskChanged)
+                });
+                assert!(docs.text().contains("Added"));
+                docs.files.insert(
+                    "notes.md".to_owned(),
+                    "# Heading\n\n[other](other.md)\n".to_owned(),
+                );
+                let _ = docs.workspace().refresh_preview();
+                docs.until("the match", |docs| docs.file().notice().is_none());
+                // Another file, closing, and a link ask first; Cancel keeps it.
+                docs.act(crate::explorer_view::RemoteExplorerAction::OpenPreview(at(
+                    "other.md",
+                )));
+                docs.rest();
+                assert!(docs.bench.workbench.remote_file_prompt_view().is_some());
+                docs.bench
+                    .workbench
+                    .answer_remote_file_prompt(crate::unsaved::Choice::Cancel);
+                docs.rest();
+                docs.links.push_back(LinkAnswer::File {
+                    path: at("other.md"),
+                });
+                docs.click_link("other.md");
+                docs.until("the prompt", |docs| {
+                    docs.bench.workbench.remote_file_prompt_view().is_some()
+                });
+                docs.bench
+                    .workbench
+                    .answer_remote_file_prompt(crate::unsaved::Choice::Cancel);
+                docs.rest();
+                assert!(docs.path().ends_with("notes.md") && docs.file().is_dirty());
+                docs.click_text("Close");
+                docs.rest();
+                assert!(docs.bench.workbench.remote_file_prompt_view().is_some());
+                docs.bench
+                    .workbench
+                    .answer_remote_file_prompt(crate::unsaved::Choice::Cancel);
+                docs.rest();
+                assert!(docs.path().ends_with("notes.md") && docs.file().is_dirty());
+                // Save from the rendered face.
+                docs.press(egui::Key::S, egui::Modifiers::COMMAND);
+                docs.until("the save", |docs| !docs.file().is_dirty());
+                assert!(docs.files["saved"].ends_with("# Added\n"));
+                assert_eq!(docs.file().doc_mode(), Some(DocMode::Rendered));
+                // Don't Save follows the link.
+                docs.files
+                    .insert("notes.md".to_owned(), docs.files["saved"].clone());
+                docs.edit("gone\n");
+                docs.links.push_back(LinkAnswer::File {
+                    path: at("other.md"),
+                });
+                docs.click_link("other.md");
+                docs.until("the prompt", |docs| {
+                    docs.bench.workbench.remote_file_prompt_view().is_some()
+                });
+                docs.bench
+                    .workbench
+                    .answer_remote_file_prompt(crate::unsaved::Choice::DontSave);
+                docs.shown("other.md");
+                assert_eq!(docs.file().doc_mode(), Some(DocMode::Rendered));
+            }
+
+            #[test]
+            fn a_change_on_the_server_refreshes_the_rendering_without_taking_it_away() {
+                if isolated("a_change_on_the_server_refreshes_the_rendering_without_taking_it_away")
+                {
+                    return;
+                }
+                let mut docs = Docs::new(&[("notes.md", "# Before\n")]);
+                docs.open("notes.md");
+                docs.files
+                    .insert("notes.md".to_owned(), "# After\n".to_owned());
+                let _ = docs.workspace().refresh_preview();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !docs.text().contains("After") {
+                    docs.frame(Vec::new());
+                    let text = docs.text();
+                    assert!(text.contains("Rendered"), "{text}");
+                    assert!(!text.contains("Loading preview"), "{text}");
+                    assert!(Instant::now() < deadline, "{text}");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert!(!docs.text().contains("Before"));
+            }
+
+            /// Scenario `Link to the web asks first` and, for a remote tab,
+            /// `A document link card is keyboard operable`.
+            #[test]
+            fn a_web_link_asks_on_a_card_over_the_file_view_that_names_the_server() {
+                if isolated("a_web_link_asks_on_a_card_over_the_file_view_that_names_the_server") {
+                    return;
+                }
+                let mut docs = Docs::new(&[(
+                    "notes.md",
+                    &format!(
+                        "[web](https://example.com/docs)\n\n[two](https://two.example/)\n\n{}",
+                        "filler\n\n".repeat(200)
+                    ),
+                )]);
+                docs.open("notes.md");
+                let before = docs.sent.len();
+                docs.click_link("https://example.com/docs");
+                docs.rest();
+                let card = docs.card().expect("the card");
+                assert_eq!(card.url.as_str(), "https://example.com/docs");
+                let text = docs.text();
+                assert!(text.contains("Open link in browser?"), "{text}");
+                assert!(text.contains("from test"), "{text}");
+                assert!(text.contains("example.com"));
+                let focus = |docs: &Docs| docs.bench.workbench.document_card_focus();
+                assert_eq!(focus(&docs), Some(UrlCardAction::Dismiss));
+                docs.key(egui::Key::Tab);
+                assert_ne!(focus(&docs), Some(UrlCardAction::Dismiss));
+                docs.press(egui::Key::Tab, egui::Modifiers::SHIFT);
+                assert_eq!(focus(&docs), Some(UrlCardAction::Dismiss));
+                // The document under it takes no key and no click.
+                let view = docs.file().rendered_view().unwrap().focus_id();
+                docs.ctx.memory_mut(|memory| memory.request_focus(view));
+                docs.key(egui::Key::End);
+                docs.rest();
+                assert_eq!(docs.file().rendered_view().unwrap().scroll_offset(), 0.0);
+                docs.click_link("https://two.example/");
+                assert_eq!(
+                    docs.card().map(|card| card.url.as_str()),
+                    Some("https://example.com/docs")
+                );
+                docs.key(egui::Key::Escape);
+                docs.rest();
+                assert!(docs.card().is_none(), "nothing opened");
+                // Focus returns to the file view.
+                let focus =
+                    egui::Id::unique(("made-remote-preview", docs.bench.workbench.pane_id()))
+                        .with("preview-focus");
+                assert!(docs.ctx.memory(|memory| memory.has_focus(focus)));
+                // A card that appears again is armed again.
+                docs.click_link("https://example.com/docs");
+                let card = docs.card().expect("the card");
+                // Enter on Open acts only once armed; asked of the prompt itself,
+                // so that no browser starts.
+                let painted = card.painted_at.expect("painted");
+                docs.rest();
+                let prompt = docs.bench.workbench.url_open.prompt_mut();
+                while prompt.document_focus() != Some(UrlCardAction::Open) {
+                    prompt.move_document_focus(false);
+                }
+                assert_eq!(prompt.activate_document_focus(painted), None);
+                let armed = prompt
+                    .card_of(CardSurface::Document)
+                    .and_then(|card| card.arming_left(painted))
+                    .expect("a delay");
+                assert!(matches!(
+                    prompt.activate_document_focus(painted + armed),
+                    Some(crate::url_open::UrlEffect::Open(url))
+                        if url.as_str() == "https://example.com/docs"
+                ));
+                docs.rest();
+                assert!(docs.card().is_none());
+                // By the keyboard, from the rendered view.
+                let view = docs.file().rendered_view().unwrap().focus_id();
+                docs.ctx.memory_mut(|memory| memory.request_focus(view));
+                docs.frame(Vec::new());
+                docs.key(egui::Key::Tab);
+                docs.key(egui::Key::Enter);
+                docs.rest();
+                assert_eq!(
+                    docs.card().map(|card| card.url.as_str()),
+                    Some("https://example.com/docs")
+                );
+                // Closing the file view drops it.
+                docs.bench.workbench.close_preview();
+                docs.rest();
+                assert!(docs.card().is_none());
+                let sent = &docs.sent[before..];
+                for operation in sent {
+                    let wire = serde_json::to_string(operation).unwrap();
+                    assert!(!wire.contains("example"), "the server learns no web link");
+                }
+            }
+
+            /// Scenarios `One visible card per pane` and `Document link while a
+            /// terminal card is pending`, on a remote tab.
+            #[test]
+            fn one_card_shows_at_a_time_and_each_for_its_own_surface() {
+                if isolated("one_card_shows_at_a_time_and_each_for_its_own_surface") {
+                    return;
+                }
+                let mut docs = Docs::new(&[(
+                    "notes.md",
+                    "[web](https://example.com/a)\n\n[rel](other.md)\n",
+                )]);
+                docs.open("notes.md");
+                let login =
+                    made_platform::open_url::validate_url("https://login.example/").unwrap();
+                docs.bench.workbench.url_open.offer(
+                    login,
+                    crate::url_open::UrlOrigin::Remote("test".to_owned()),
+                    Instant::now(),
+                );
+                docs.rest();
+                assert!(!docs.text().contains("login.example"), "unseen");
+                docs.click_link("https://example.com/a");
+                docs.rest();
+                assert!(docs.text().contains("example.com/a"));
+                assert!(!docs.text().contains("login.example"));
+                assert_eq!(docs.text().matches("Open link in browser?").count(), 1);
+                // Another document in the file view drops its card.
+                docs.files
+                    .insert("other.md".to_owned(), "# Other\n".to_owned());
+                docs.open("other.md");
+                assert!(docs.card().is_none());
+                docs.bench.workbench.close_preview();
+                docs.rest();
+                let terminal = docs
+                    .bench
+                    .workbench
+                    .url_open
+                    .prompt()
+                    .card_of(CardSurface::Terminal);
+                assert!(
+                    terminal.is_some_and(
+                        |card| !card.settled(Instant::now()) || card.painted_at.is_some()
+                    )
+                );
+                assert!(docs.text().contains("login.example"), "{}", docs.text());
+            }
+
+            /// Scenario `Relative and fragment links`, on a remote tab.
+            #[test]
+            fn relative_links_open_reveal_and_scroll_and_refused_ones_say_why() {
+                if isolated("relative_links_open_reveal_and_scroll_and_refused_ones_say_why") {
+                    return;
+                }
+                let mut long = String::from("# Top\n\n");
+                for line in 0..200 {
+                    long.push_str(&format!("line {line}\n\n"));
+                }
+                long.push_str("## Errors\n\nthe end\n");
+                let guide = format!(
+                    "[up](../README.md)\n\n[api](api.md#errors)\n\n[img](images/)\n\n\
+                     [frag](#install)\n\n[out](../../outside.md)\n\n[gone](missing.md)\n\n\
+                     [file](file:///etc/passwd)\n\n[mail](mailto:a@example.com)\n\n\
+                     [odd](caf%E9.md)\n\n[nul](a%00b)\n\n{}\n## Install\n\nhere\n",
+                    "filler\n\n".repeat(200)
+                );
+                let mut docs = Docs::new(&[
+                    ("docs/guide.md", &guide),
+                    ("docs/api.md", &long),
+                    ("docs/images/a.png", ""),
+                    ("README.md", "# Readme\n"),
+                ]);
+                docs.open("docs/guide.md");
+                let asked = |docs: &Docs| {
+                    let Some(Operation::LinkResolve {
+                        document, target, ..
+                    }) = docs.asked.last().map(|frame| frame.operation.clone())
+                    else {
+                        panic!("nothing was asked")
+                    };
+                    assert_eq!(document, at("docs/guide.md"));
+                    target.as_bytes().to_vec()
+                };
+                // A fragment scrolls, and asks the server nothing.
+                docs.click_link("#install");
+                docs.until("the scroll", |docs| {
+                    docs.file().rendered_view().unwrap().scroll_offset() > 0.0
+                });
+                assert!(docs.asked.is_empty());
+                docs.open("docs/guide.md");
+                // Refused by the server, and by what they are.
+                for (raw, answer, said) in [
+                    (
+                        "../../outside.md",
+                        Some(LinkAnswer::OutsideRoot),
+                        "This link points outside the workspace and was not opened.",
+                    ),
+                    (
+                        "missing.md",
+                        Some(LinkAnswer::Missing),
+                        "The linked file does not exist.",
+                    ),
+                    (
+                        "caf%E9.md",
+                        Some(LinkAnswer::Unsupported),
+                        "The linked file could not be read.",
+                    ),
+                    (
+                        "file:///etc/passwd",
+                        None,
+                        "Links that start with file: are never opened.",
+                    ),
+                    (
+                        "mailto:a@example.com",
+                        None,
+                        "Links that start with mailto: are never opened.",
+                    ),
+                    ("a%00b", None, "This link target is not valid."),
+                ] {
+                    let before = docs.asked.len();
+                    docs.links.extend(answer.clone());
+                    docs.click_link(raw);
+                    docs.notice(said);
+                    assert_eq!(docs.asked.len() - before, usize::from(answer.is_some()));
+                    assert!(docs.path().ends_with("docs/guide.md"));
+                }
+                assert_eq!(asked(&docs), b"caf\xe9.md");
+                // A folder is revealed in the explorer, the document stays.
+                docs.bench.workbench.set_explorer_visible(false);
+                docs.links.push_back(LinkAnswer::Folder {
+                    path: at("docs/images"),
+                });
+                docs.click_link("images/");
+                docs.until("the reveal", |docs| {
+                    docs.workspace().projection().selected == Some(at("docs/images"))
+                });
+                docs.rest();
+                assert_eq!(asked(&docs), b"images/");
+                assert!(docs.bench.workbench.explorer_visible());
+                assert!(docs.workspace().projection().expanded.contains(&at("docs")));
+                assert!(docs.path().ends_with("docs/guide.md"));
+                // A file opens, at its heading.
+                docs.links.push_back(LinkAnswer::File {
+                    path: at("docs/api.md"),
+                });
+                docs.click_link("api.md#errors");
+                docs.shown("docs/api.md");
+                assert_eq!(asked(&docs), b"api.md");
+                docs.until("the heading", |docs| {
+                    docs.file().rendered_view().unwrap().scroll_offset() > 1000.0
+                });
+                // The next file opens at its top.
+                docs.open("docs/guide.md");
+                docs.links.push_back(LinkAnswer::File {
+                    path: at("README.md"),
+                });
+                docs.click_link("../README.md");
+                docs.shown("README.md");
+                assert_eq!(asked(&docs), b"../README.md");
+                assert_eq!(docs.file().rendered_view().unwrap().scroll_offset(), 0.0);
+                assert_eq!(docs.file().doc_mode(), Some(DocMode::Rendered));
+                assert!(docs.bench.workbench.notice().is_none());
+            }
+
+            /// Scenario `Remote links that cannot be followed`.
+            #[test]
+            fn links_that_cannot_be_followed_say_so_and_open_nothing_later() {
+                if isolated("links_that_cannot_be_followed_say_so_and_open_nothing_later") {
+                    return;
+                }
+                let mut docs = Docs::new(&[
+                    ("notes.md", "[a](a.md)\n\n[b](b.md)\n\n# Kept\n"),
+                    ("a.md", "a\n"),
+                    ("b.md", "b\n"),
+                ]);
+                docs.open("notes.md");
+                // An answer for another document or target, and one outside the
+                // root: a notice, and nothing is opened or revealed. The
+                // connection stays.
+                let selected = docs.workspace().projection().selected.clone();
+                docs.answers_links = false;
+                for forge in [
+                    |_: &Operation| Operation::LinkResolved {
+                        document: at("notes.md"),
+                        target: made_remote::protocol::LinkBytes::new("b.md").unwrap(),
+                        answer: LinkAnswer::File { path: at("b.md") },
+                    },
+                    |_: &Operation| Operation::LinkResolved {
+                        document: at("b.md"),
+                        target: made_remote::protocol::LinkBytes::new("a.md").unwrap(),
+                        answer: LinkAnswer::File { path: at("a.md") },
+                    },
+                    |_: &Operation| Operation::LinkResolved {
+                        document: at("notes.md"),
+                        target: made_remote::protocol::LinkBytes::new("a.md").unwrap(),
+                        answer: LinkAnswer::File {
+                            path: remote_path("/etc/passwd"),
+                        },
+                    },
+                    |_: &Operation| Operation::LinkResolved {
+                        document: at("notes.md"),
+                        target: made_remote::protocol::LinkBytes::new("a.md").unwrap(),
+                        answer: LinkAnswer::Folder {
+                            path: remote_path("/home"),
+                        },
+                    },
+                ] {
+                    let before = docs.asked.len();
+                    docs.click_link("a.md");
+                    docs.until("the request", |docs| docs.asked.len() > before);
+                    let request = docs.asked.last().unwrap().clone();
+                    docs.bench.reply(&request, forge(&request.operation));
+                    docs.notice(
+                        "The server's answer to this link was not valid, so it was not opened.",
+                    );
+                    docs.rest();
+                    assert!(docs.path().ends_with("notes.md"));
+                    assert_eq!(docs.workspace().projection().selected, selected);
+                    assert!(docs
+                        .bench
+                        .workbench
+                        .remote
+                        .as_ref()
+                        .unwrap()
+                        .client
+                        .as_ref()
+                        .unwrap()
+                        .is_connected());
+                }
+                // Not answered within the bound, without blocking a frame.
+                docs.click_link("a.md");
+                docs.until("the request", |docs| docs.workspace().link_pending());
+                let began = Instant::now();
+                docs.frame(Vec::new());
+                assert!(began.elapsed() < RPC_BOUND / 2, "no frame waits for it");
+                docs.workspace().expire(Instant::now() + RPC_BOUND).unwrap();
+                docs.notice(REASON_CONNECTION_LOST);
+                // Its late answer opens nothing.
+                let request = docs.asked.last().unwrap().clone();
+                docs.bench.reply(
+                    &request,
+                    Operation::LinkResolved {
+                        document: at("notes.md"),
+                        target: made_remote::protocol::LinkBytes::new("a.md").unwrap(),
+                        answer: LinkAnswer::File { path: at("a.md") },
+                    },
+                );
+                docs.rest();
+                assert!(docs.path().ends_with("notes.md"));
+                assert!(docs.bench.workbench.notice().is_none());
+                // Lost while it is asked, and lost before it is.
+                docs.click_link("a.md");
+                docs.until("the request", |docs| docs.workspace().link_pending());
+                docs.bench.workbench.fail_remote_transport();
+                docs.notice(REASON_CONNECTION_LOST);
+                assert!(docs.text().contains("Kept"), "{}", docs.text());
+                docs.click_link("b.md");
+                docs.notice(REASON_CONNECTION_LOST);
+                assert!(docs.text().contains("Kept"));
+                docs.answers_links = true;
+                let asked = docs.asked.len();
+                reattach(&mut docs);
+                docs.rest();
+                assert_eq!(docs.asked.len(), asked, "nothing is sent again");
+                assert!(docs
+                    .bench
+                    .workbench
+                    .remote_file
+                    .as_ref()
+                    .is_none_or(|file| file.path() == &at("notes.md")));
+            }
+
+            /// Attach the tab again, on a new connection.
+            fn reattach(docs: &mut Docs) {
+                reattach_begun(docs);
+                attached(docs);
+            }
+
+            fn attached(docs: &mut Docs) {
+                let epoch = docs.bench.identity.epoch;
+                docs.until("the attach", |docs| {
+                    docs.workspace().identity().epoch == epoch
+                        && docs.workspace().features().is_some()
+                        && docs.workspace().projection().root_state
+                            == crate::remote_workspace::Freshness::Current
+                });
+            }
+
+            fn reattach_begun(docs: &mut Docs) {
+                let identity = Identity {
+                    epoch: docs.bench.identity.epoch + 1,
+                    ..docs.bench.identity.clone()
+                };
+                docs.bench.stream = FakeRemoteStream {
+                    events: Arc::new(Mutex::new(VecDeque::new())),
+                    written: Arc::new(Mutex::new(Vec::new())),
+                };
+                docs.bench.identity = identity.clone();
+                let client = made_remote::client::RemoteClient::new(
+                    docs.bench.stream.clone(),
+                    identity.clone(),
+                    docs.bench.root.clone(),
+                )
+                .unwrap();
+                let id = client
+                    .request(Operation::Attach { rows: 24, cols: 80 }, None)
+                    .unwrap();
+                {
+                    let remote = docs.bench.workbench.remote.as_mut().unwrap();
+                    remote.id_map.clear();
+                    remote.client = Some(client);
+                    remote.session_open = crate::remote_session::SessionOpen::Reattach;
+                    remote.attach_request = Some(id);
+                }
+                let envelope = |operation| WireEnvelope::new(identity.clone(), id, operation);
+                docs.bench.send(envelope(Operation::Attached));
+                docs.bench.send(envelope(Operation::TerminalOutput {
+                    data: Chunk::new(b"live".to_vec()).unwrap(),
+                    done: true,
+                }));
+            }
+
+            /// Edits survive a lost connection and the one after it, rendered.
+            #[test]
+            fn a_lost_connection_keeps_the_rendered_edits_and_the_document_follows_again() {
+                if isolated(
+                    "a_lost_connection_keeps_the_rendered_edits_and_the_document_follows_again",
+                ) {
+                    return;
+                }
+                let mut docs = Docs::new(&[("notes.md", "# Heading\n\n[a](a.md)\n")]);
+                docs.open("notes.md");
+                docs.edit("\n# Added\n");
+                docs.bench.workbench.fail_remote_transport();
+                docs.rest();
+                for kept in ["Heading", "Added", "PREVIEW", "Save"] {
+                    assert!(docs.text().contains(kept), "{kept}: {}", docs.text());
+                }
+                reattach(&mut docs);
+                docs.until("the file again", |docs| {
+                    docs.workspace()
+                        .projection()
+                        .preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.kind.is_some())
+                });
+                docs.rest();
+                assert!(docs.file().is_dirty());
+                for kept in ["Heading", "Added"] {
+                    assert!(docs.text().contains(kept), "{kept}: {}", docs.text());
+                }
+                assert!(docs.file().notice().is_none(), "unchanged on the server");
+                // What changes there meanwhile is told.
+                docs.files
+                    .insert("notes.md".to_owned(), "# Theirs\n".to_owned());
+                let _ = docs.workspace().refresh_preview();
+                docs.until("the notice", |docs| {
+                    docs.file().notice() == Some(&crate::unsaved::Notice::DiskChanged)
+                });
+                assert!(docs.text().contains("Added"));
+                // And when it is gone, the edits stay shown.
+                docs.files.remove("notes.md");
+                let _ = docs.workspace().refresh_preview();
+                docs.until("the notice", |docs| {
+                    docs.file().notice() == Some(&crate::unsaved::Notice::Deleted)
+                });
+                docs.rest();
+                assert!(docs.text().contains("Added"), "{}", docs.text());
+                docs.file().set_doc_mode(DocMode::Source);
+                docs.rest();
+                assert!(docs.text().contains("EDITOR"), "{}", docs.text());
+                assert!(docs.file().is_dirty());
+            }
+
+            /// A document kept open across a root change stays rendered, and its
+            /// links are asked for its owning root.
+            #[test]
+            fn a_retained_document_stays_rendered_and_asks_for_its_owning_root() {
+                if isolated("a_retained_document_stays_rendered_and_asks_for_its_owning_root") {
+                    return;
+                }
+                let mut docs = Docs::new(&[
+                    ("notes.md", "# Heading\n\n[a](a.md)\n\n[n](n.md)\n"),
+                    ("next/a.md", "a\n"),
+                ]);
+                docs.open("notes.md");
+                docs.edit("\n# Added\n");
+                docs.workspace().select_root(at("next")).unwrap();
+                docs.until("the root", |docs| {
+                    docs.workspace().root() == &at("next") && docs.file().owner().is_some()
+                });
+                docs.rest();
+                for kept in ["Heading", "Added", "PREVIEW"] {
+                    assert!(docs.text().contains(kept), "{kept}: {}", docs.text());
+                }
+                // Inside its own root, which is not the current one: told, not
+                // opened.
+                docs.links.push_back(LinkAnswer::File { path: at("a.md") });
+                docs.click_link("a.md");
+                docs.notice("This link points outside the current folder and was not opened.");
+                let Some(Operation::LinkResolve { owner, .. }) =
+                    docs.asked.last().map(|frame| frame.operation.clone())
+                else {
+                    panic!("nothing was asked")
+                };
+                assert_eq!(
+                    owner,
+                    Some(OwningRoot {
+                        generation: 1,
+                        path: remote_path(ROOT),
+                    })
+                );
+                // Inside both, it opens after the prompt.
+                docs.links.push_back(LinkAnswer::File {
+                    path: at("next/a.md"),
+                });
+                docs.click_link("n.md");
+                docs.until("the prompt", |docs| {
+                    docs.bench.workbench.remote_file_prompt_view().is_some()
+                });
+                assert!(docs.file().is_dirty());
+            }
+
+            /// Late answers: another document, another root.
+            #[test]
+            fn an_answer_for_a_document_or_root_that_is_gone_is_dropped() {
+                if isolated("an_answer_for_a_document_or_root_that_is_gone_is_dropped") {
+                    return;
+                }
+                let mut docs = Docs::new(&[
+                    ("notes.md", "[a](a.md)\n"),
+                    ("a.md", "a\n"),
+                    ("b.md", "# B\n"),
+                    ("next/c.md", "c\n"),
+                ]);
+                docs.answers_links = false;
+                let late = |docs: &mut Docs| {
+                    let request = docs.asked.last().unwrap().clone();
+                    docs.bench.reply(
+                        &request,
+                        Operation::LinkResolved {
+                            document: at("notes.md"),
+                            target: made_remote::protocol::LinkBytes::new("a.md").unwrap(),
+                            answer: LinkAnswer::File { path: at("a.md") },
+                        },
+                    );
+                    docs.rest();
+                };
+                docs.open("notes.md");
+                docs.click_link("a.md");
+                docs.until("the request", |docs| docs.asked.len() == 1);
+                docs.open("b.md");
+                late(&mut docs);
+                assert!(docs.path().ends_with("b.md"));
+                // The same document, opened again.
+                docs.open("notes.md");
+                docs.click_link("a.md");
+                docs.until("the request", |docs| docs.asked.len() == 2);
+                docs.open("b.md");
+                docs.open("notes.md");
+                late(&mut docs);
+                assert!(docs.path().ends_with("notes.md"));
+                // Closed.
+                docs.click_link("a.md");
+                docs.until("the request", |docs| docs.asked.len() == 3);
+                docs.bench.workbench.close_preview();
+                late(&mut docs);
+                assert!(docs.bench.workbench.remote_file.is_none());
+                // Moved by the explorer meanwhile.
+                docs.open("notes.md");
+                docs.click_link("a.md");
+                docs.until("the request", |docs| docs.asked.len() == 4);
+                docs.file().retarget(&at("notes.md"), &at("moved.md"));
+                late(&mut docs);
+                assert!(docs.path().ends_with("moved.md"));
+                // Another root.
+                docs.open("notes.md");
+                docs.click_link("a.md");
+                docs.until("the request", |docs| docs.asked.len() == 5);
+                docs.workspace().select_root(at("next")).unwrap();
+                docs.until("the root", |docs| docs.workspace().root() == &at("next"));
+                late(&mut docs);
+                assert!(docs.bench.workbench.remote_file.is_none());
+                assert!(docs.bench.workbench.notice().is_none());
+            }
+
+            /// Scenario `Server helper without link resolution`.
+            #[test]
+            fn an_older_helper_renders_from_the_text_and_keeps_web_links_and_fragments() {
+                if isolated(
+                    "an_older_helper_renders_from_the_text_and_keeps_web_links_and_fragments",
+                ) {
+                    return;
+                }
+                let older = |editing: bool| Capabilities {
+                    editing,
+                    media: editing,
+                    ..Capabilities::new(RemoteTarget::LinuxX64, "older")
+                };
+                for editing in [false, true] {
+                    let text = format!(
+                        "# Heading\n\n[a](a.md)\n\n[w](https://example.com/)\n\n[f](#end)\n\n\
+                         ![logo](logo.png)\n\n{}\n# End\n",
+                        "filler\n\n".repeat(200)
+                    );
+                    let mut docs = Docs::new(&[("notes.md", &text), ("a.md", "a\n")]);
+                    docs.can(older(editing));
+                    docs.open("notes.md");
+                    let painted = docs.text();
+                    assert!(painted.contains("Heading") && painted.contains("PREVIEW"));
+                    assert_eq!(docs.file().is_editing(), editing);
+                    assert!(
+                        painted.contains(&format!(
+                            "Some images were not loaded. {NEEDS_UPDATED_HELPER}"
+                        )),
+                        "{painted}"
+                    );
+                    assert!(painted.contains("logo"), "its alternative text");
+                    docs.click_link("a.md");
+                    docs.notice(NEEDS_UPDATED_HELPER);
+                    docs.click_link("https://example.com/");
+                    docs.rest();
+                    assert!(docs.card().is_some());
+                    docs.key(egui::Key::Escape);
+                    docs.rest();
+                    docs.click_link("#end");
+                    docs.until("the scroll", |docs| {
+                        docs.file().rendered_view().unwrap().scroll_offset() > 0.0
+                    });
+                    docs.click_text("Source");
+                    docs.rest();
+                    let label = if editing { "EDITOR" } else { "PREVIEW" };
+                    assert!(docs.text().contains(label), "{}", docs.text());
+                    assert!(
+                        !docs.sent.iter().any(|operation| matches!(
+                            operation,
+                            Operation::LinkResolve { .. } | Operation::DocumentImageRead { .. }
+                        )),
+                        "nothing it cannot decode was sent"
+                    );
+                    assert!(docs.path().ends_with("notes.md"));
+                    for program in ["OpenCode", "Grok", "Claude"] {
+                        assert!(!painted.contains(program));
+                    }
+                }
+            }
+
+            /// Scenario `Rendered view is keyboard operable`, on a remote tab.
+            #[test]
+            fn the_rendered_view_is_operated_by_the_keyboard() {
+                if isolated("the_rendered_view_is_operated_by_the_keyboard") {
+                    return;
+                }
+                let text = format!(
+                    "[a](a.md)\n\n<details><summary>More</summary>hidden</details>\n\n{}",
+                    "filler\n\n".repeat(200)
+                );
+                let mut docs = Docs::new(&[("notes.md", &text), ("a.md", "# A\n")]);
+                docs.open("notes.md");
+                let view = docs.file().rendered_view().unwrap().focus_id();
+                docs.ctx.memory_mut(|memory| memory.request_focus(view));
+                docs.frame(Vec::new());
+                let mut rings = Vec::new();
+                for _ in 0..2 {
+                    docs.key(egui::Key::Tab);
+                    let rects = docs.file().rendered_view().unwrap().focused_rects();
+                    assert!(!rects.is_empty());
+                    rings.push(rects);
+                }
+                assert_ne!(rings[0], rings[1], "the link, then the summary");
+                docs.key(egui::Key::PageDown);
+                docs.rest();
+                let down = docs.file().rendered_view().unwrap().scroll_offset();
+                assert!(down > 0.0);
+                docs.key(egui::Key::End);
+                docs.rest();
+                assert!(docs.file().rendered_view().unwrap().scroll_offset() > down);
+                docs.key(egui::Key::Escape);
+                docs.rest();
+                let card =
+                    egui::Id::unique(("made-remote-preview", docs.bench.workbench.pane_id()))
+                        .with("preview-focus");
+                assert!(docs.ctx.memory(|memory| memory.has_focus(card)));
+                assert!(docs.path().ends_with("notes.md"), "it stays open");
+                // A link by Enter.
+                docs.ctx.memory_mut(|memory| memory.request_focus(view));
+                docs.frame(Vec::new());
+                docs.links.push_back(LinkAnswer::File { path: at("a.md") });
+                docs.key(egui::Key::Home);
+                docs.key(egui::Key::Tab);
+                docs.key(egui::Key::Enter);
+                docs.shown("a.md");
+            }
+
+            /// Scenario `Remote workspace images`, through the tab's real pump.
+            #[test]
+            fn the_places_of_local_images_are_filled_by_the_server_and_web_ones_never_reach_it() {
+                if isolated(
+                    "the_places_of_local_images_are_filled_by_the_server_and_web_ones_never_reach_it",
+                ) {
+                    return;
+                }
+                use crate::rendered_view::ImageLook;
+                let png = |side| {
+                    resvg::tiny_skia::Pixmap::new(side, side)
+                        .unwrap()
+                        .encode_png()
+                        .unwrap()
+                };
+                let mut docs = Docs::new(&[(
+                    "docs/notes.md",
+                    "![a](a.png)\n\n![b](/b)\n\n![c](../../c.png)\n\n![d](gone.png)\n\n\
+                     ![web](https://example.com/web.png)\n",
+                )]);
+                docs.images.insert("a.png".to_owned(), png(7));
+                docs.images.insert("/b".to_owned(), png(9));
+                docs.open("docs/notes.md");
+                docs.until("the images", |docs| {
+                    let view = docs.file().rendered_view().unwrap();
+                    let looks = view.painted_images();
+                    looks.len() == 5 && looks.iter().all(|image| image.look != ImageLook::Waiting)
+                });
+                let view = docs.file().rendered_view().unwrap();
+                let shown: Vec<bool> = view
+                    .painted_images()
+                    .iter()
+                    .map(|image| matches!(image.look, ImageLook::Shown(_)))
+                    .collect();
+                assert_eq!(shown, [true, true, false, false, false]);
+                assert_eq!(view.images().unwrap().retained_sizes(), [[7, 7], [9, 9]]);
+                let reads: Vec<String> = docs
+                    .sent
+                    .iter()
+                    .filter_map(|operation| match operation {
+                        Operation::DocumentImageRead {
+                            document,
+                            owner: None,
+                            ..
+                        } => Some(document.to_utf8().unwrap().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(reads.len(), 4, "{reads:?}");
+                assert!(reads.iter().all(|path| path.ends_with("docs/notes.md")));
+                for operation in &docs.sent {
+                    let wire = serde_json::to_string(operation).unwrap();
+                    assert!(!wire.contains("example.com"));
+                }
+                assert!(!docs.text().contains(NEEDS_UPDATED_HELPER));
+                // Refresh reads what failed again.
+                docs.images.insert("gone.png".to_owned(), png(5));
+                docs.click_text("Refresh");
+                docs.until("the image", |docs| {
+                    let view = docs.file().rendered_view().unwrap();
+                    view.images().unwrap().retained_sizes() == [[7, 7], [9, 9], [5, 5]]
+                });
+                // A server that lets one go unanswered is asked for no other.
+                docs.answers_images = false;
+                docs.file().rendered_view_mut().unwrap().read_images_again();
+                let reads = |docs: &Docs| {
+                    docs.sent
+                        .iter()
+                        .filter(|operation| {
+                            matches!(operation, Operation::DocumentImageRead { .. })
+                        })
+                        .count()
+                };
+                let before = reads(&docs);
+                docs.until("a read", |docs| reads(docs) > before);
+                docs.workspace().expire(Instant::now() + RPC_BOUND).unwrap();
+                docs.until("the end", |docs| {
+                    let view = docs.file().rendered_view().unwrap();
+                    !view.images().unwrap().is_loading()
+                });
+                docs.rest();
+                assert_eq!(reads(&docs), before + 1);
+            }
+
+            fn reads(sent: &[Operation]) -> usize {
+                sent.iter()
+                    .filter(|operation| {
+                        matches!(
+                            operation,
+                            Operation::Preview { .. }
+                                | Operation::Refresh { .. }
+                                | Operation::DocumentOpen { .. }
+                        )
+                    })
+                    .count()
+            }
+
+            /// Only a file whose preview went with unsaved edits is read again.
+            #[test]
+            fn a_clean_file_is_not_read_again_after_the_connection_nor_a_retained_one() {
+                if isolated(
+                    "a_clean_file_is_not_read_again_after_the_connection_nor_a_retained_one",
+                ) {
+                    return;
+                }
+                let mut docs = Docs::new(&[("next/notes.md", "# Heading\n")]);
+                docs.open("next/notes.md");
+                docs.bench.workbench.fail_remote_transport();
+                docs.rest();
+                assert!(docs.text().contains("Heading"));
+                let sent = docs.sent.len();
+                reattach(&mut docs);
+                docs.rest();
+                assert_eq!(reads(&docs.sent[sent..]), 0);
+                assert!(docs.bench.workbench.remote_file.is_none(), "it went");
+                // Nor in a tab that is not shown, where it is still open.
+                docs.open("next/notes.md");
+                docs.bench.workbench.visible = false;
+                docs.bench.workbench.fail_remote_transport();
+                let sent = docs.sent.len();
+                reattach(&mut docs);
+                docs.rest();
+                assert_eq!(reads(&docs.sent[sent..]), 0);
+                docs.bench.workbench.visible = true;
+                docs.rest();
+                assert!(docs.bench.workbench.remote_file.is_none());
+                // Retained, also when its path is inside the new root.
+                docs.open("next/notes.md");
+                docs.edit("more\n");
+                docs.workspace().select_root(at("next")).unwrap();
+                docs.until("the root", |docs| {
+                    docs.workspace().root() == &at("next") && docs.file().owner().is_some()
+                });
+                let sent = docs.sent.len();
+                docs.rest();
+                assert_eq!(reads(&docs.sent[sent..]), 0);
+                assert!(docs.text().contains("Heading"));
+            }
+
+            /// What keeps the file view open without a preview is not undone by
+            /// the edits going: undo and Reload lead back to the file.
+            #[test]
+            fn a_file_kept_without_its_preview_stays_when_its_edits_go() {
+                if isolated("a_file_kept_without_its_preview_stays_when_its_edits_go") {
+                    return;
+                }
+                let mut docs = Docs::new(&[("notes.md", "# Heading\n")]);
+                for reload in [false, true] {
+                    docs.open("notes.md");
+                    docs.edit("\n# Added\n");
+                    docs.bench.workbench.fail_remote_transport();
+                    // Attached again, and the root not answered yet.
+                    docs.held_roots = Some(Vec::new());
+                    reattach_begun(&mut docs);
+                    docs.until("the preview to go", |docs| {
+                        docs.workspace().projection().preview.is_none()
+                    });
+                    docs.rest();
+                    assert!(docs.file().is_kept() && docs.text().contains("Added"));
+                    if reload {
+                        let outcome = docs.file().request(crate::unsaved::Intent::Refresh);
+                        docs.bench.workbench.drive_remote_file(outcome);
+                        docs.bench
+                            .workbench
+                            .answer_remote_file_prompt(crate::unsaved::Choice::DontSave);
+                    } else {
+                        let editor = docs.file().editor_mut().unwrap();
+                        editor.document_mut().discard_edits();
+                        editor.note_document_changed();
+                    }
+                    assert!(!docs.file().is_dirty());
+                    docs.rest();
+                    assert!(docs.path().ends_with("notes.md"), "it stays open");
+                    assert!(docs.text().contains("Heading"));
+                    // What the helper can do is known last: until then it is not
+                    // asked for the document.
+                    let (roots, rest): (Vec<_>, Vec<_>) = docs
+                        .held_roots
+                        .take()
+                        .unwrap()
+                        .into_iter()
+                        .partition(|frame| {
+                            matches!(frame.operation, Operation::RootValidate { .. })
+                        });
+                    assert!(!rest.is_empty());
+                    let sent = docs.sent.len();
+                    roots.iter().for_each(|frame| docs.answer(frame));
+                    docs.rest();
+                    assert_eq!(reads(&docs.sent[sent..]), 0);
+                    rest.iter().for_each(|frame| docs.answer(frame));
+                    attached(&mut docs);
+                    docs.until("the preview", |docs| !docs.file().is_kept());
+                    docs.until("the document", |docs| !docs.text().contains("Added"));
+                    assert!(docs.text().contains("Heading"));
+                    docs.bench.workbench.close_preview();
+                    docs.rest();
+                }
+                // Closing is the user's, kept or not.
+                docs.open("notes.md");
+                docs.edit("\n# Added\n");
+                docs.bench.workbench.close_preview();
+                docs.rest();
+                assert!(docs.bench.workbench.remote_file.is_none());
+            }
+
+            /// A clean document that is gone from the server says so.
+            #[test]
+            fn a_clean_document_that_is_gone_is_not_shown_any_more() {
+                if isolated("a_clean_document_that_is_gone_is_not_shown_any_more") {
+                    return;
+                }
+                let mut docs = Docs::new(&[("notes.md", "# Heading\n")]);
+                docs.open("notes.md");
+                docs.files.remove("notes.md");
+                let _ = docs.workspace().refresh_preview();
+                docs.until("the message", |docs| !docs.text().contains("Heading"));
+                assert!(docs.file().doc_mode().is_some() && !docs.file().is_editing());
+            }
+
+            /// How a file was to be opened does not outlive the answer that kept
+            /// the one before it.
+            #[test]
+            fn a_cancelled_open_leaves_nothing_for_the_next_one() {
+                if isolated("a_cancelled_open_leaves_nothing_for_the_next_one") {
+                    return;
+                }
+                let mut docs = Docs::new(&[("notes.md", "# Notes\n"), ("other.md", "# Other\n")]);
+                docs.open("notes.md");
+                docs.edit("more\n");
+                docs.act(crate::explorer_view::RemoteExplorerAction::OpenConflicted(
+                    at("other.md"),
+                ));
+                docs.rest();
+                docs.bench
+                    .workbench
+                    .answer_remote_file_prompt(crate::unsaved::Choice::Cancel);
+                docs.file().request(crate::unsaved::Intent::Close);
+                docs.bench
+                    .workbench
+                    .answer_remote_file_prompt(crate::unsaved::Choice::DontSave);
+                docs.rest();
+                docs.act(crate::explorer_view::RemoteExplorerAction::OpenChange {
+                    path: at("other.md"),
+                    title: crate::worktree::GROUP_CHANGES,
+                    original: None,
+                    deleted: false,
+                });
+                docs.rest();
+                docs.click_text("Open file");
+                docs.shown("other.md");
+                assert_eq!(docs.file().doc_mode(), Some(DocMode::Rendered));
+            }
+
+            /// A cancelled request is named to the server as it knows it: the
+            /// watch of the root, whose own id the tab's request has, stays.
+            #[test]
+            fn a_cancel_names_the_request_the_server_knows() {
+                if isolated("a_cancel_names_the_request_the_server_knows") {
+                    return;
+                }
+                let mut docs = Docs::new(&[("a.md", "a\n"), ("b.md", "b\n")]);
+                docs.rest();
+                docs.workspace().select_root(remote_path(ROOT)).unwrap();
+                let mut frames: Vec<WireEnvelope> = Vec::new();
+                let mut pump = |docs: &mut Docs, hold: bool| {
+                    docs.bench.workbench.tick_remote(&docs.ctx.clone());
+                    for frame in docs.bench.take_written() {
+                        let held = hold
+                            && matches!(
+                                frame.operation,
+                                Operation::Preview { .. } | Operation::DocumentOpen { .. }
+                            );
+                        if !held {
+                            docs.answer(&frame);
+                        }
+                        frames.push(frame);
+                    }
+                    thread::sleep(Duration::from_millis(3));
+                };
+                for _ in 0..60 {
+                    pump(&mut docs, false);
+                }
+                docs.bench.workbench.start_remote_file(at("a.md"));
+                for _ in 0..20 {
+                    pump(&mut docs, true);
+                }
+                docs.bench.workbench.start_remote_file(at("b.md"));
+                for _ in 0..40 {
+                    pump(&mut docs, true);
+                }
+                let id_of = |wanted: &dyn Fn(&Operation) -> bool| {
+                    frames
+                        .iter()
+                        .filter(|frame| wanted(&frame.operation))
+                        .map(|frame| frame.request_id)
+                        .collect::<Vec<_>>()
+                };
+                let of_a = id_of(
+                    &|operation| matches!(operation, Operation::Preview { path } | Operation::DocumentOpen { path } if path == &at("a.md")),
+                );
+                assert_eq!(of_a.len(), 2);
+                let watches = id_of(&|operation| matches!(operation, Operation::Watch { .. }));
+                assert!(!watches.is_empty());
+                let mut cancelled = Vec::new();
+                for frame in &frames {
+                    if let Operation::Cancel { request_id } = frame.operation {
+                        assert!(!watches.contains(&request_id), "the watch stays");
+                        cancelled.push(request_id);
+                    }
+                }
+                for id in &of_a {
+                    assert!(cancelled.contains(id), "{of_a:?} {cancelled:?}");
+                }
+                // Their late answers are drained, and the tab goes on.
+                for frame in frames.clone() {
+                    if of_a.contains(&frame.request_id) {
+                        docs.answer(&frame);
+                    }
+                }
+                docs.rest();
+                let remote = docs.bench.workbench.remote.as_ref().unwrap();
+                assert!(remote.client.as_ref().unwrap().is_connected());
+                // Nothing is left of them to map a later answer to.
+                assert!(of_a.iter().all(|id| !remote.id_map.contains_key(id)));
+            }
+
+            /// How another file was to be opened is nothing to this one.
+            #[test]
+            fn a_file_is_not_opened_as_another_one_was_to_be() {
+                if isolated("a_file_is_not_opened_as_another_one_was_to_be") {
+                    return;
+                }
+                let text = format!("# Top\n\n{}\n# End\n", "filler\n\n".repeat(200));
+                let mut docs = Docs::new(&[("a.md", &text), ("b.md", &text)]);
+                let hint = |path: &str, mode| RemoteOpenAs {
+                    path: at(path),
+                    mode,
+                    anchor: Some("end".to_owned()),
+                };
+                docs.open("a.md");
+                for mode in [DocMode::Source, DocMode::Rendered] {
+                    docs.bench.workbench.remote_open_as = Some(hint("a.md", mode));
+                    docs.bench.workbench.start_remote_file(at("b.md"));
+                    docs.shown("b.md");
+                    assert_eq!(docs.file().doc_mode(), Some(DocMode::Rendered));
+                    assert_eq!(docs.file().rendered_view().unwrap().scroll_offset(), 0.0);
+                }
+                // Its own is.
+                docs.bench.workbench.remote_open_as = Some(hint("b.md", DocMode::Rendered));
+                docs.bench.workbench.start_remote_file(at("b.md"));
+                docs.until("the heading", |docs| {
+                    docs.file().rendered_view().unwrap().scroll_offset() > 1000.0
+                });
+            }
+
+            /// The remote file view reads nothing of this machine.
+            #[test]
+            fn the_remote_document_has_no_way_to_a_host_path() {
+                let source = include_str!("remote_file_view.rs");
+                for host in [
+                    "std::fs",
+                    "resolve_file",
+                    "root_reader",
+                    "PathGuard",
+                    "File::",
+                ] {
+                    assert!(!source.contains(host), "{host}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -14470,21 +16419,7 @@ mod tests {
 
         fn report() -> crate::ssh_servers::ProbeReport {
             crate::ssh_servers::ProbeReport {
-                capabilities: Capabilities {
-                    target: RemoteTarget::LinuxX64,
-                    tmux: false,
-                    opencode: false,
-                    shell_cwd: false,
-                    helper_version: "probe".to_owned(),
-                    grok: false,
-                    python3: false,
-                    editing: false,
-                    media: false,
-                    file_ops: false,
-                    git_diff: false,
-                    git_branches: false,
-                    git_discard: false,
-                },
+                capabilities: Capabilities::new(RemoteTarget::LinuxX64, "probe"),
                 claude: false,
             }
         }

@@ -10815,19 +10815,8 @@ fn remote_grok_diagnostics_follow_the_tab_tier_and_server_state() {
     };
 
     let grok_capabilities = Capabilities {
-        target: RemoteTarget::LinuxX64,
-        tmux: false,
-        opencode: false,
-        shell_cwd: false,
-        helper_version: "probe".to_owned(),
         grok: true,
-        python3: false,
-        editing: false,
-        media: false,
-        file_ops: false,
-        git_diff: false,
-        git_branches: false,
-        git_discard: false,
+        ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
     };
     let no_grok_capabilities = Capabilities {
         grok: false,
@@ -11081,19 +11070,8 @@ fn grok_ssh_menu_row_and_consent_card_follow_per_server_detection() {
     use made_remote::protocol::{Capabilities, RemoteTarget};
 
     let capabilities = Capabilities {
-        target: RemoteTarget::LinuxX64,
-        tmux: false,
-        opencode: false,
-        shell_cwd: false,
-        helper_version: "probe".to_owned(),
         grok: true,
-        python3: false,
-        editing: false,
-        media: false,
-        file_ops: false,
-        git_diff: false,
-        git_branches: false,
-        git_discard: false,
+        ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
     };
     let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
     let with_grok = model

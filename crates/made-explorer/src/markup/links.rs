@@ -114,12 +114,57 @@ pub fn classify(raw: &str) -> LinkTarget {
     }
 }
 
-fn classify_kind(raw: &str) -> TargetKind {
+/// `raw` without the tabs, newlines and surrounding space that a browser drops.
+fn cleaned(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
         .collect();
-    let cleaned = cleaned.trim_matches(|c: char| c <= ' ');
+    cleaned.trim_matches(|c: char| c <= ' ').to_owned()
+}
+
+/// A relative target as bytes, for a machine whose names are bytes: a
+/// backslash is an ordinary one, and nothing has to be UTF-8.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteTarget {
+    /// The percent-decoded path as written, without query and fragment.
+    pub path: Vec<u8>,
+    /// Percent-decoded fragment, if any.
+    pub fragment: Option<String>,
+}
+
+/// The relative target of a link, or `None` for any that [`classify`] does not
+/// take for a path, and for one with control characters.
+#[must_use]
+pub fn byte_target(raw: &str) -> Option<ByteTarget> {
+    if !matches!(
+        classify_kind(raw),
+        TargetKind::File(_) | TargetKind::Invalid
+    ) {
+        return None;
+    }
+    let cleaned = cleaned(raw);
+    let (before_fragment, fragment) = match cleaned.split_once('#') {
+        Some((before, fragment)) => (before, Some(percent_decode_lossy(fragment))),
+        None => (cleaned.as_str(), None),
+    };
+    let path = before_fragment
+        .split_once('?')
+        .map_or(before_fragment, |(path, _query)| path);
+    let path = percent_decode_bytes(path);
+    let control = match std::str::from_utf8(&path) {
+        Ok(text) => text.chars().any(char::is_control),
+        Err(_) => path.iter().any(u8::is_ascii_control),
+    };
+    (!control).then_some(ByteTarget {
+        path,
+        fragment: fragment.filter(|f| !f.is_empty()),
+    })
+}
+
+fn classify_kind(raw: &str) -> TargetKind {
+    let cleaned = cleaned(raw);
+    let cleaned = cleaned.as_str();
     if cleaned.is_empty() {
         return TargetKind::Empty;
     }

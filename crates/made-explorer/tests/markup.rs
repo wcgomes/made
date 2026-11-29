@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use made_explorer::markup::links::{
-    classify, resolve_file, slug, FileRef, PathBase, Resolution, Slugger, TargetKind,
+    byte_target, classify, resolve_file, slug, FileRef, PathBase, Resolution, Slugger, TargetKind,
 };
 use made_explorer::markup::model::{
     Align, Block, Dimension, Document, Image, Inline, ParseKey, MAX_DEPTH,
@@ -1289,6 +1289,46 @@ fn resolve(guard: &PathGuard, document: &str, target: &str) -> Resolution {
         panic!("{target} is not a file target");
     };
     resolve_file(guard, &guard.root().join(document), &file)
+}
+
+#[test]
+fn a_target_for_a_machine_whose_names_are_bytes_keeps_them() {
+    let bytes = |raw: &str| byte_target(raw).map(|target| (target.path, target.fragment));
+    for (raw, path, fragment) in [
+        ("api.md", &b"api.md"[..], None),
+        ("../README.md#top", b"../README.md", Some("top")),
+        ("/docs/a%20b.md?raw=1#x%20y", b"/docs/a b.md", Some("x y")),
+        ("a\\b.md", b"a\\b.md", None),
+        ("..\\x", b"..\\x", None),
+        ("caf%E9.md", b"caf\xe9.md", None),
+        ("caf%C3%A9.md#", b"caf\xc3\xa9.md", None),
+        ("./", b"./", None),
+        ("?page=2", b"", None),
+        (" a\tb.md ", b"ab.md", None),
+    ] {
+        assert_eq!(
+            bytes(raw),
+            Some((path.to_vec(), fragment.map(str::to_owned))),
+            "{raw}"
+        );
+    }
+    for raw in [
+        "",
+        "#top",
+        "https://example.com/a",
+        "//host/a",
+        "\\\\host\\a",
+        "C:\\x",
+        "file:///etc/passwd",
+        "java\nscript:alert(1)",
+        "mailto:a@example.com",
+        "data:text/html,x",
+        "a%00b",
+        "a%0Ab",
+        "caf%E9%07.md",
+    ] {
+        assert_eq!(bytes(raw), None, "{raw:?}");
+    }
 }
 
 #[test]

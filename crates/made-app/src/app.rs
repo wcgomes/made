@@ -4955,21 +4955,7 @@ mod tests {
     }
 
     fn capabilities() -> Capabilities {
-        Capabilities {
-            target: RemoteTarget::LinuxX64,
-            tmux: false,
-            opencode: false,
-            shell_cwd: false,
-            helper_version: "probe".to_owned(),
-            grok: false,
-            python3: false,
-            editing: false,
-            media: false,
-            file_ops: false,
-            git_diff: false,
-            git_branches: false,
-            git_discard: false,
-        }
+        Capabilities::new(RemoteTarget::LinuxX64, "probe")
     }
 
     fn prompt(id: u64, text: &str) -> PromptRequest {

@@ -41,19 +41,10 @@ fn metadata(host: &str) -> ServerMetadata {
 }
 fn capabilities() -> Capabilities {
     Capabilities {
-        target: RemoteTarget::LinuxX64,
         tmux: true,
         opencode: true,
         shell_cwd: true,
-        helper_version: "1".into(),
-        grok: false,
-        python3: false,
-        editing: false,
-        media: false,
-        file_ops: false,
-        git_diff: false,
-        git_branches: false,
-        git_discard: false,
+        ..Capabilities::new(RemoteTarget::LinuxX64, "1")
     }
 }
 

@@ -73,6 +73,10 @@ struct State {
     data: VecDeque<WireEnvelope>,
     pending: HashMap<u64, Pending>,
     terminal_pending: HashSet<u64>,
+    /// The requests cancelled, or ended by an error, last: an error overtakes
+    /// the frames of its reply, so what the server still says to them is
+    /// drained, not treated as forged.
+    ended_early: VecDeque<u64>,
     replies: VecDeque<WireEnvelope>,
     roots: VecDeque<RootResolution>,
     sessions: VecDeque<WireEnvelope>,
@@ -371,6 +375,9 @@ impl State {
         {
             return Ok(());
         }
+        if self.ended_early.contains(&correlated.request_id) {
+            return Ok(());
+        }
         let pending = self
             .pending
             .get_mut(&correlated.request_id)
@@ -387,9 +394,13 @@ impl State {
             ) && !matches!(correlated.operation, Operation::Attached);
         let id = correlated.request_id;
         let closed = matches!(correlated.operation, Operation::Closed { .. });
+        let error = matches!(correlated.operation, Operation::Error { .. });
         self.deliver(correlated)?;
         if done {
             self.pending.remove(&id);
+            if error {
+                self.note_ended_early(id);
+            }
             if attachment_failed {
                 self.attach_request = None;
             }
@@ -405,6 +416,12 @@ impl State {
         }
         Ok(())
     }
+    fn note_ended_early(&mut self, id: u64) {
+        if self.ended_early.len() >= MAX_QUEUED_CHUNKS {
+            self.ended_early.pop_front();
+        }
+        self.ended_early.push_back(id);
+    }
     fn cancel(&mut self, id: u64) {
         let Some(pending) = self.pending.remove(&id) else {
             return;
@@ -412,6 +429,7 @@ impl State {
         if self.attach_request == Some(id) {
             self.attach_request = None;
         }
+        self.note_ended_early(id);
         let unsent = self.control.iter().any(|f| f.request_id == id);
         self.control.retain(|f| f.request_id != id);
         if !unsent
@@ -460,6 +478,7 @@ impl RemoteClient {
             data: VecDeque::new(),
             pending: HashMap::new(),
             terminal_pending: HashSet::new(),
+            ended_early: VecDeque::new(),
             replies: VecDeque::new(),
             roots: VecDeque::new(),
             sessions: VecDeque::new(),
@@ -1002,6 +1021,109 @@ mod tests {
         assert!(
             state.receive(late_internal).is_ok(),
             "late heartbeat/cancel replies must also be drained"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_request_frees_its_place_and_its_late_reply_is_drained() {
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client = RemoteClient::new(NullStream, identity(), root).unwrap();
+        let ask = || {
+            client.request(
+                Operation::GitRead {
+                    command: GitRead::Status,
+                },
+                None,
+            )
+        };
+        let ids: Vec<_> = (0..MAX_IN_FLIGHT).map(|_| ask().unwrap()).collect();
+        assert_eq!(ask(), Err(ProtocolError::Limit));
+        client.cancel_request(ids[0]);
+        let mut state = client.state.lock().unwrap();
+        let reply = |request_id, identity: &Identity| {
+            WireEnvelope::new(
+                identity.clone(),
+                request_id,
+                Operation::GitResult {
+                    command: GitRead::Status,
+                    offset: 0,
+                    data: Chunk::new(Vec::new()).unwrap(),
+                    done: true,
+                },
+            )
+        };
+        let identity = state.identity.clone();
+        for _ in 0..2 {
+            assert_eq!(state.receive(reply(ids[0], &identity)), Ok(()));
+        }
+        assert!(state.replies.is_empty(), "drained");
+        state.receive(reply(ids[1], &identity)).unwrap();
+        assert_eq!(state.replies.len(), 1);
+        // One that was never asked stays forged.
+        let never = reply(ids[ids.len() - 1] + 1, &identity);
+        assert_eq!(state.receive(never), Err(ProtocolError::Identity));
+    }
+
+    /// An error is sent on the lane of its own and overtakes frames of the same
+    /// reply: what comes after it is drained, and the next reply is taken.
+    #[test]
+    fn frames_that_an_error_of_their_reply_overtook_are_drained() {
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client = RemoteClient::new(NullStream, identity(), root).unwrap();
+        let read = |name: &str| {
+            client
+                .request(
+                    Operation::DocumentImageRead {
+                        document: RemotePath::new(b"/project/a.md".to_vec()).unwrap(),
+                        target: LinkBytes::new(name).unwrap(),
+                        owner: None,
+                    },
+                    None,
+                )
+                .unwrap()
+        };
+        let (first, second) = (read("a.png"), read("b.png"));
+        let mut state = client.state.lock().unwrap();
+        let identity = state.identity.clone();
+        let frame = |id, name: &str, offset| {
+            WireEnvelope::new(
+                identity.clone(),
+                id,
+                Operation::DocumentImageResult {
+                    document: RemotePath::new(b"/project/a.md".to_vec()).unwrap(),
+                    target: LinkBytes::new(name).unwrap(),
+                    state: MediaState::Loaded,
+                    size: 100,
+                    offset,
+                    data: Chunk::new(vec![7]).unwrap(),
+                    done: false,
+                },
+            )
+        };
+        for offset in 0..7 {
+            state.receive(frame(first, "a.png", offset)).unwrap();
+        }
+        let stale = Operation::Error {
+            code: ErrorCode::Stale,
+        };
+        state
+            .receive(WireEnvelope::new(identity.clone(), first, stale))
+            .unwrap();
+        assert_eq!(state.replies.len(), 8);
+        assert_eq!(state.receive(frame(first, "a.png", 7)), Ok(()));
+        assert_eq!(state.replies.len(), 8, "drained");
+        state.receive(frame(second, "b.png", 0)).unwrap();
+        assert_eq!(state.replies.len(), 9);
+        // A reply that ended as it should is not continued.
+        let mut whole = frame(second, "b.png", 1);
+        if let Operation::DocumentImageResult { data, done, .. } = &mut whole.operation {
+            *data = Chunk::new(vec![7; 99]).unwrap();
+            *done = true;
+        }
+        state.receive(whole).unwrap();
+        assert_eq!(
+            state.receive(frame(second, "b.png", 2)),
+            Err(ProtocolError::Identity)
         );
     }
 

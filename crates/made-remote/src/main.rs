@@ -109,19 +109,17 @@ fn capabilities() -> io::Result<Capabilities> {
     let environment = Environment::current();
     let grok = grok::detect_on_path(&environment, "grok").is_some();
     Ok(Capabilities {
-        target,
-        tmux: false,
         opencode,
-        shell_cwd: false,
-        helper_version: env!("CARGO_PKG_VERSION").into(),
         grok,
-        python3: false,
         editing: true,
         media: true,
         file_ops: true,
         git_diff: true,
         git_branches: true,
         git_discard: true,
+        document_image: true,
+        link_resolve: true,
+        ..Capabilities::new(target, env!("CARGO_PKG_VERSION"))
     })
 }
 fn run() -> io::Result<()> {

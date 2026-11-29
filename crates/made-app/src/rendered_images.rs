@@ -33,7 +33,9 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureId, TextureOptions, Vec2};
-use made_explorer::markup::links::{resolve_file, FileRef, LinkTarget, Resolution, TargetKind};
+use made_explorer::markup::links::{
+    byte_target, resolve_file, FileRef, LinkTarget, Resolution, TargetKind,
+};
 use made_explorer::media::decode::{decode, Decoded as DecodedMedia, FailureKind, MediaOutcome};
 use made_explorer::media::{ImageFormat, MediaFile, MediaKind, MAX_IMAGE_SIDE, MEDIA_SIZE_LIMIT};
 use made_explorer::paths::PathGuard;
@@ -83,7 +85,13 @@ pub(crate) struct ImageSource {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Origin {
-    Local(FileRef),
+    Local {
+        /// `None` for a name that is not text, which no path of this machine
+        /// is resolved from.
+        file: Option<FileRef>,
+        /// The path as bytes, for a machine whose names are bytes.
+        written: Vec<u8>,
+    },
     /// An absolute URL without its fragment, which is never sent.
     Web(Arc<str>),
     Data(Arc<str>),
@@ -95,8 +103,15 @@ impl ImageSource {
     pub(crate) fn of(target: &LinkTarget) -> Option<Self> {
         let origin = match &target.kind {
             TargetKind::File(file) if !file.directory_hint && !file.path.is_empty() => {
-                Origin::Local(file.clone())
+                Origin::Local {
+                    file: Some(file.clone()),
+                    written: byte_target(&target.raw)?.path,
+                }
             }
+            TargetKind::Invalid => Origin::Local {
+                file: None,
+                written: byte_target(&target.raw)?.path,
+            },
             TargetKind::Web { url } => {
                 // The classifier drops tabs and newlines, as a browser does; a
                 // URL written with one is not requested.
@@ -112,8 +127,7 @@ impl ImageSource {
             | TargetKind::Data { image: false }
             | TargetKind::Fragment(_)
             | TargetKind::Other { .. }
-            | TargetKind::Empty
-            | TargetKind::Invalid => return None,
+            | TargetKind::Empty => return None,
         };
         Some(Self {
             key: Sha256::digest(target.raw.as_bytes()).into(),
@@ -151,6 +165,10 @@ pub enum ImageFailure {
     Replaced,
     /// Remote images are not loaded by this process.
     RemoteOff,
+    /// The server's helper cannot read the images of a document.
+    NeedsHelper,
+    /// The server that holds the document is not connected or does not answer.
+    NotConnected,
     /// The fetch failed.
     Fetch(FetchError),
     /// The worker, or the process that drew it, stopped.
@@ -169,6 +187,54 @@ impl ImageFailure {
 
 /// Reads a local image on a worker.
 pub type LocalReader = Arc<dyn Fn(&FileRef) -> Result<Vec<u8>, ImageFailure> + Send + Sync>;
+
+/// Where the local images of a document come from.
+#[derive(Clone)]
+enum Reader {
+    Worker(LocalReader),
+    /// Whoever holds the other end reads them, in its own time: no worker waits
+    /// for it.
+    Queue(Sender<ImageRequest>),
+}
+
+/// A local image that the owner of the document is asked to read, as from a
+/// server. Dropped without an answer, the image fails.
+pub struct ImageRequest {
+    service: Arc<ImageService>,
+    job: Job,
+    written: Vec<u8>,
+}
+
+impl std::fmt::Debug for ImageRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageRequest").finish_non_exhaustive()
+    }
+}
+
+impl ImageRequest {
+    /// What the document names: the percent-decoded path as written.
+    #[must_use]
+    pub fn written(&self) -> &[u8] {
+        &self.written
+    }
+
+    /// Whether nobody waits for the image any more.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.job.cancelled()
+    }
+
+    /// Hands over what was read. It is recognized and decoded on a worker.
+    pub fn answer(mut self, read: Result<Vec<u8>, ImageFailure>) {
+        match read {
+            Ok(bytes) => {
+                self.job.bytes = Some(Arc::new(bytes));
+                self.service.submit(Lane::Decode, self.job);
+            }
+            Err(failure) => self.job.finish(Err(failure.into())),
+        }
+    }
+}
 
 /// A reader of the images of `document`, a file of this machine, that reads
 /// only regular files inside the root of `guard`.
@@ -522,11 +588,11 @@ struct Job {
     /// It was cancelled for another size of the same image.
     resized: Arc<AtomicBool>,
     source: Arc<ImageSource>,
-    reader: LocalReader,
+    reader: Reader,
     wanted: Wanted,
     /// A larger picture of an image that is shown: never downloaded again.
     again: bool,
-    /// What was downloaded for it.
+    /// What was downloaded, or read elsewhere, for it.
     bytes: Option<Arc<Vec<u8>>>,
     done: Option<Sender<Done>>,
     ctx: egui::Context,
@@ -549,7 +615,7 @@ impl Job {
     fn url(&self) -> Option<&Arc<str>> {
         match &self.source.origin {
             Origin::Web(url) => Some(url),
-            Origin::Local(_) | Origin::Data(_) => None,
+            Origin::Local { .. } | Origin::Data(_) => None,
         }
     }
 }
@@ -906,7 +972,25 @@ impl ImageService {
         }
         let source = Arc::clone(&job.source);
         let bytes = match &source.origin {
-            Origin::Local(file) => (job.reader)(file).map(Arc::new),
+            Origin::Local { file, written } => match (&job.reader, job.bytes.take()) {
+                (_, Some(bytes)) => Ok(bytes),
+                (Reader::Worker(read), None) => file
+                    .as_ref()
+                    .ok_or(ImageFailure::Missing)
+                    .and_then(|file| read(file))
+                    .map(Arc::new),
+                (Reader::Queue(queue), None) => {
+                    let (queue, ctx) = (queue.clone(), job.ctx.clone());
+                    // With nobody to read it, it is dropped and fails.
+                    drop(queue.send(ImageRequest {
+                        service: Arc::clone(self),
+                        written: written.clone(),
+                        job,
+                    }));
+                    ctx.request_repaint();
+                    return;
+                }
+            },
             Origin::Data(raw) => data_bytes(raw).map(Arc::new),
             Origin::Web(url) => {
                 let known = job.bytes.take().or_else(|| locked(&self.cache).get(url));
@@ -1229,7 +1313,7 @@ pub struct ImageStats {
 /// The images of one rendered document.
 pub struct DocumentImages {
     service: Arc<ImageService>,
-    reader: LocalReader,
+    reader: Reader,
     owner: Arc<Owner>,
     entries: Vec<Entry>,
     /// The document names more images than it may load.
@@ -1270,6 +1354,17 @@ impl DocumentImages {
     /// The images of a document whose local ones `reader` reads.
     #[must_use]
     pub fn new(service: Arc<ImageService>, reader: LocalReader) -> Self {
+        Self::with_reader(service, Reader::Worker(reader))
+    }
+
+    /// The images of a document whose local ones are read by whoever takes
+    /// the requests from `queue`.
+    #[must_use]
+    pub fn queued(service: Arc<ImageService>, queue: Sender<ImageRequest>) -> Self {
+        Self::with_reader(service, Reader::Queue(queue))
+    }
+
+    fn with_reader(service: Arc<ImageService>, reader: Reader) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let (sender, receiver) = mpsc::channel();
         Self {
@@ -1355,14 +1450,28 @@ impl DocumentImages {
                 .any(|entry| matches!(entry.state, State::Withheld))
     }
 
+    /// Whether a local image was not read for the server's helper.
+    #[must_use]
+    pub fn needs_helper(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry.state, State::Failed(ImageFailure::NeedsHelper)))
+    }
+
     /// Reads local images with `reader` from now on, as after the document
     /// moved: they are asked for again, and answers of the one before it are
     /// dropped. The others stay as they are.
     pub fn set_reader(&mut self, reader: LocalReader) {
-        self.reader = reader;
+        self.reader = Reader::Worker(reader);
+        self.read_again();
+    }
+
+    /// Asks for the local images again, as after a document of a server moved:
+    /// answers to what was asked for before are dropped.
+    pub fn read_again(&mut self) {
         self.epoch += 1;
         for entry in &mut self.entries {
-            if !matches!(entry.source.origin, Origin::Local(_)) {
+            if !matches!(entry.source.origin, Origin::Local { .. }) {
                 continue;
             }
             if let Some(request) = cancel(entry) {
@@ -1597,7 +1706,7 @@ impl DocumentImages {
                 drawing: Arc::clone(&request.drawing),
                 resized: Arc::clone(&request.resized),
                 source: Arc::clone(&entry.source),
-                reader: Arc::clone(&self.reader),
+                reader: self.reader.clone(),
                 wanted,
                 again: again && entry.again != Again::Download,
                 bytes: None,

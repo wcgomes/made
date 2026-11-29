@@ -215,6 +215,69 @@ impl fmt::Debug for Chunk {
     }
 }
 
+/// The relative target of a link as written, percent-decoded: bytes, not a
+/// path of either side. Base64 on the wire; bounded like a path.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LinkBytes(Vec<u8>);
+impl LinkBytes {
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Result<Self, ProtocolError> {
+        let bytes = bytes.into();
+        if bytes.len() > MAX_PATH_BYTES {
+            return Err(ProtocolError::Limit);
+        }
+        if bytes.is_empty() || bytes.contains(&0) {
+            return Err(ProtocolError::Path);
+        }
+        Ok(Self(bytes))
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl TryFrom<String> for LinkBytes {
+    type Error = ProtocolError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        use base64::Engine;
+        if value.len() > MAX_PATH_BYTES.div_ceil(3) * 4 {
+            return Err(ProtocolError::Limit);
+        }
+        Self::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(value)
+                .map_err(|_| ProtocolError::Malformed)?,
+        )
+    }
+}
+impl From<LinkBytes> for String {
+    fn from(value: LinkBytes) -> Self {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(value.0)
+    }
+}
+impl fmt::Debug for LinkBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LinkBytes(<{} bytes>)", self.0.len())
+    }
+}
+
+/// What a relative link leads to. A path is named as inside the root, not as
+/// the target of a symlink.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LinkAnswer {
+    File {
+        path: RemotePath,
+    },
+    Folder {
+        path: RemotePath,
+    },
+    OutsideRoot,
+    Missing,
+    /// Neither a regular file nor a folder, or it could not be looked at.
+    Unsupported,
+}
+
 /// Wire selection of the existing eight read-only Git operations, not argv.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GitRead {
@@ -319,6 +382,35 @@ pub struct Capabilities {
     /// query. A client sends none of their operations without it.
     #[serde(default)]
     pub git_discard: bool,
+    /// Reading a local image of a rendered document.
+    #[serde(default)]
+    pub document_image: bool,
+    /// Resolving a relative link of a rendered document.
+    #[serde(default)]
+    pub link_resolve: bool,
+}
+impl Capabilities {
+    /// A helper that claims nothing: a literal built on this names only what
+    /// it sets.
+    pub fn new(target: RemoteTarget, helper_version: impl Into<String>) -> Self {
+        Self {
+            target,
+            tmux: false,
+            opencode: false,
+            shell_cwd: false,
+            helper_version: helper_version.into(),
+            grok: false,
+            python3: false,
+            editing: false,
+            media: false,
+            file_ops: false,
+            git_diff: false,
+            git_branches: false,
+            git_discard: false,
+            document_image: false,
+            link_resolve: false,
+        }
+    }
 }
 
 /// Bounded Grok activity vocabulary shared by snapshots and events; mirrors the
@@ -901,6 +993,37 @@ pub enum Operation {
         data: Chunk,
         done: bool,
     },
+    /// Read the local image `target` of the rendered `document` under the same
+    /// cap, whatever its name says it is: it is recognized by its content on
+    /// the client. `target` and `owner` are as in `LinkResolve`.
+    DocumentImageRead {
+        document: RemotePath,
+        target: LinkBytes,
+        owner: Option<OwningRoot>,
+    },
+    DocumentImageResult {
+        document: RemotePath,
+        target: LinkBytes,
+        state: MediaState,
+        /// As in `MediaResult`.
+        size: u64,
+        offset: u64,
+        data: Chunk,
+        done: bool,
+    },
+    /// What the relative link `target` of `document` leads to. `owner` names
+    /// the root of a retained document as in `SaveBegin`. Nothing is read.
+    LinkResolve {
+        document: RemotePath,
+        target: LinkBytes,
+        owner: Option<OwningRoot>,
+    },
+    /// Repeats what was asked: the client follows it only for that.
+    LinkResolved {
+        document: RemotePath,
+        target: LinkBytes,
+        answer: LinkAnswer,
+    },
     /// Begin a save. The bytes follow in `SaveChunk` frames and the save runs
     /// on `SaveCommit`. `owner` names the root that owned a document kept open
     /// across an automatic root change; `None` is the tab's current root.
@@ -1184,7 +1307,20 @@ impl Operation {
                     return Err(ProtocolError::Limit);
                 }
             }
+            // No image is refused for its name.
+            Self::DocumentImageResult {
+                state: MediaState::NotMedia,
+                ..
+            } => return Err(ProtocolError::Malformed),
             Self::MediaResult {
+                state,
+                size,
+                offset,
+                data,
+                done,
+                ..
+            }
+            | Self::DocumentImageResult {
                 state,
                 size,
                 offset,
@@ -1271,9 +1407,13 @@ impl Operation {
             Self::BranchWriteStart { write } if !branch_write_bounded(write) => {
                 return Err(ProtocolError::Limit)
             }
-            Self::RetainRoot { owner } if owner.generation == 0 => {
-                return Err(ProtocolError::Identity)
+            Self::RetainRoot { owner }
+            | Self::DocumentImageRead {
+                owner: Some(owner), ..
             }
+            | Self::LinkResolve {
+                owner: Some(owner), ..
+            } if owner.generation == 0 => return Err(ProtocolError::Identity),
             Self::BranchWriteStarted { write_id: 0, .. }
             | Self::BranchWriteStatus { write_id: 0 }
             | Self::BranchWriteState { write_id: 0, .. } => return Err(ProtocolError::Identity),
@@ -1490,9 +1630,20 @@ impl WireEnvelope {
                     return Err(ProtocolError::Path);
                 }
             }
-            // A save is confined to the tab's current root or, for a document
-            // kept open across an automatic root change, the root that owned it.
-            SaveBegin { path, owner, .. } => {
+            // A save, and what a rendered document reads, is confined to the
+            // tab's current root or, for a document kept open across an
+            // automatic root change, the root that owned it.
+            SaveBegin { path, owner, .. }
+            | DocumentImageRead {
+                document: path,
+                owner,
+                ..
+            }
+            | LinkResolve {
+                document: path,
+                owner,
+                ..
+            } => {
                 if !path.is_within(owner.as_ref().map_or(root, |owner| &owner.path)) {
                     return Err(ProtocolError::Path);
                 }
@@ -1607,14 +1758,28 @@ impl WireEnvelope {
                 | ReleaseRoot,
                 Ack,
             ) => true,
-            (DiscardStart { .. }, DiscardStarted { .. }) | (WriteQuery, WriteRunning { .. }) => {
-                true
-            }
+            // Whether it is the answer to what was asked is checked where it is
+            // followed, so that one that is not is refused with a notice.
+            (LinkResolve { .. }, LinkResolved { .. })
+            | (DiscardStart { .. }, DiscardStarted { .. })
+            | (WriteQuery, WriteRunning { .. }) => true,
             (DiscardStatus { job_id: a }, DiscardState { job_id: b, .. }) => a == b,
             (
                 DiscardRead { job_id: a, part: c },
                 DiscardPart {
                     job_id: b, part: d, ..
+                },
+            ) => a == b && c == d,
+            (
+                DocumentImageRead {
+                    document: a,
+                    target: c,
+                    ..
+                },
+                DocumentImageResult {
+                    document: b,
+                    target: d,
+                    ..
                 },
             ) => a == b && c == d,
             (SaveCommit { save_id: a }, SaveResult { save_id: b, .. }) => a == b,
@@ -1802,6 +1967,8 @@ impl ReplyProgress {
                 | UploadAbort { .. }
                 | DocumentOpen { .. }
                 | MediaRead { .. }
+                | DocumentImageRead { .. }
+                | LinkResolve { .. }
                 | SaveBegin { .. }
                 | SaveChunk { .. }
                 | SaveCommit { .. }
@@ -1941,6 +2108,14 @@ impl ReplyProgress {
                 self.done = *done;
             }
             Operation::MediaResult {
+                state,
+                size,
+                offset,
+                data,
+                done,
+                ..
+            }
+            | Operation::DocumentImageResult {
                 state,
                 size,
                 offset,

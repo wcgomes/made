@@ -154,6 +154,7 @@ impl Remote {
             git_diff: true,
             git_branches: true,
             git_discard: true,
+            ..RemoteFeatures::default()
         }
     }
 

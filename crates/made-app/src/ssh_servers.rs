@@ -875,19 +875,9 @@ pub fn parse_probe_report(bytes: &[u8]) -> Result<ProbeReport, ErrorCode> {
     };
     Ok(ProbeReport {
         capabilities: Capabilities {
-            target,
-            tmux: false,
             opencode: detected(opencode),
-            shell_cwd: false,
-            helper_version: "probe".to_owned(),
             grok: detected(grok),
-            python3: false,
-            editing: false,
-            media: false,
-            file_ops: false,
-            git_diff: false,
-            git_branches: false,
-            git_discard: false,
+            ..Capabilities::new(target, "probe")
         },
         claude: detected(claude),
     })

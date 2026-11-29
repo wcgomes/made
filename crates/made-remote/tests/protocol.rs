@@ -3635,3 +3635,476 @@ mod discard {
         }
     }
 }
+
+// ── Capability constructor and rendered documents (git-discard-and-rich-preview G0, G3, G5) ──
+
+mod rendered_documents {
+    use super::*;
+
+    #[test]
+    fn the_capability_constructor_claims_nothing_and_encodes_like_a_literal() {
+        let built = Capabilities::new(RemoteTarget::LinuxArm64, "1.2.3");
+        let literal = Capabilities {
+            target: RemoteTarget::LinuxArm64,
+            tmux: false,
+            opencode: false,
+            shell_cwd: false,
+            helper_version: "1.2.3".into(),
+            grok: false,
+            python3: false,
+            editing: false,
+            media: false,
+            file_ops: false,
+            git_diff: false,
+            git_branches: false,
+            git_discard: false,
+            document_image: false,
+            link_resolve: false,
+        };
+        assert_eq!(built, literal);
+        assert_eq!(
+            serde_json::to_string(&built).unwrap(),
+            serde_json::to_string(&literal).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_rendered_document_flags_are_absent_from_an_older_companion() {
+        let legacy = r#"{"target":"LinuxX64","tmux":false,"opencode":false,"shell_cwd":true,"helper_version":"0.2.0","editing":true,"media":true,"git_discard":true}"#;
+        let older: Capabilities = serde_json::from_str(legacy).unwrap();
+        assert!(!older.document_image && !older.link_resolve);
+        for (image, link) in [(true, false), (false, true), (true, true)] {
+            let stated = Capabilities {
+                document_image: image,
+                link_resolve: link,
+                ..Capabilities::new(RemoteTarget::MacosArm64, "1")
+            };
+            let wire = serde_json::to_string(&stated).unwrap();
+            assert_eq!(serde_json::from_str::<Capabilities>(&wire).unwrap(), stated);
+        }
+        assert_eq!(PROTOCOL_MAJOR, 1);
+        // What an older client does with a newer helper: the frame with a flag
+        // it does not know is malformed.
+        let newer = legacy.replace('}', r#","a_later_flag":true}"#);
+        assert!(serde_json::from_str::<Capabilities>(&newer).is_err());
+        let asked = request(Operation::Capabilities);
+        let mut answer = serde_json::to_value(response(
+            &asked,
+            Operation::CapabilitiesResult {
+                capabilities: older,
+            },
+        ))
+        .unwrap();
+        answer["operation"]["data"]["capabilities"]["a_later_flag"] = true.into();
+        let payload = serde_json::to_vec(&answer).unwrap();
+        let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(payload);
+        assert_eq!(
+            FrameDecoder::new().push(&bytes),
+            Err(ProtocolError::Malformed)
+        );
+    }
+
+    fn owner(generation: u64, root: &str) -> Option<OwningRoot> {
+        Some(OwningRoot {
+            generation,
+            path: path(root),
+        })
+    }
+
+    fn image(
+        asked: &WireEnvelope,
+        state: MediaState,
+        size: u64,
+        offset: u64,
+        data: &[u8],
+        done: bool,
+    ) -> WireEnvelope {
+        response(
+            asked,
+            Operation::DocumentImageResult {
+                document: path("/root/a.md"),
+                target: bytes(b"badge"),
+                state,
+                size,
+                offset,
+                data: chunk(data),
+                done,
+            },
+        )
+    }
+
+    #[test]
+    fn a_document_image_is_read_by_any_name_inside_the_current_or_the_owning_root() {
+        let root = path("/root");
+        let read = |document: &str, target: &[u8], owner: Option<OwningRoot>| {
+            request(Operation::DocumentImageRead {
+                document: path(document),
+                target: bytes(target),
+                owner,
+            })
+        };
+        // Of a document of the current root, whatever the target says: that is
+        // the server's to judge, and its name says nothing.
+        for target in [
+            &b"a.png"[..],
+            b"badge",
+            b"../logo.php",
+            b"a\\b",
+            b"caf\xe9.png",
+        ] {
+            let asked = read("/root/docs/a.md", target, None);
+            asked.validate_request(&root, None).unwrap();
+            let wire = encode(&asked).unwrap();
+            let (_, decoded) = FrameDecoder::new().push(&wire).unwrap();
+            assert_eq!(decoded.unwrap().operation, asked.operation);
+        }
+        for outside in ["/etc/a.md", "/rooted/a.md", "/"] {
+            assert_eq!(
+                read(outside, b"a.png", None).validate_request(&root, None),
+                Err(ProtocolError::Path),
+                "{outside}"
+            );
+        }
+        // Of one of the owning root of a retained document, and only there.
+        read("/old/a.md", b"a.png", owner(1, "/old"))
+            .validate_request(&root, None)
+            .unwrap();
+        for outside in ["/root/a.md", "/older/a.md", "/a.md"] {
+            assert_eq!(
+                read(outside, b"a.png", owner(1, "/old")).validate_request(&root, None),
+                Err(ProtocolError::Path),
+                "{outside}"
+            );
+        }
+        assert_eq!(
+            read("/old/a.md", b"a.png", owner(0, "/old")).validate(),
+            Err(ProtocolError::Identity)
+        );
+        // A document that climbs, a target that is none, a field unseen.
+        for raw in [
+            r#"{"op":"DocumentImageRead","data":{"document":[47,97,47,46,46,47,98],"target":"YQ==","owner":null}}"#,
+            r#"{"op":"DocumentImageRead","data":{"document":[97],"target":"YQ==","owner":null}}"#,
+            r#"{"op":"DocumentImageRead","data":{"document":[47,97],"target":"","owner":null}}"#,
+            r#"{"op":"DocumentImageRead","data":{"document":[47,97],"target":"AA==","owner":null}}"#,
+            r#"{"op":"DocumentImageRead","data":{"document":[47,97],"target":"YQ==","owner":null,"url":"https://x"}}"#,
+            r#"{"op":"DocumentImageResult","data":{"document":[47,97],"target":"YQ==","state":"Loaded","size":0,"offset":0,"data":"","done":true,"kind":"png"}}"#,
+        ] {
+            assert!(serde_json::from_str::<Operation>(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_document_image_answer_is_bounded_in_order_and_for_its_request() {
+        let asked = request(Operation::DocumentImageRead {
+            document: path("/root/a.md"),
+            target: bytes(b"badge"),
+            owner: None,
+        });
+        let loaded = |size, offset, data: &[u8], done| {
+            image(&asked, MediaState::Loaded, size, offset, data, done)
+        };
+        let mut progress = ReplyProgress::new(asked.clone()).unwrap();
+        progress.accept(&loaded(6, 0, b"abc", false)).unwrap();
+        progress.accept(&loaded(6, 3, b"def", true)).unwrap();
+        progress.finish().unwrap();
+        assert_eq!(progress.received_bytes(), 6);
+        // Cut short, restated, out of order, past its size.
+        let refused = |frames: &[WireEnvelope]| {
+            let mut progress = ReplyProgress::new(asked.clone()).unwrap();
+            let last = frames.len() - 1;
+            for frame in &frames[..last] {
+                progress.accept(frame).unwrap();
+            }
+            progress.accept(&frames[last]).unwrap_err()
+        };
+        refused(&[loaded(6, 0, b"abc", false), loaded(6, 3, b"de", true)]);
+        refused(&[loaded(6, 0, b"abc", false), loaded(9, 3, b"def", false)]);
+        refused(&[
+            loaded(6, 0, b"abc", false),
+            image(&asked, MediaState::Missing, 0, 0, b"", true),
+        ]);
+        refused(&[loaded(6, 3, b"def", true)]);
+        refused(&[loaded(6, 0, b"", false)]);
+        refused(&[loaded(6, 0, b"abcdefg", true)]);
+        // Nothing past the cap is loaded, and only the refusal of it travels.
+        assert_eq!(
+            loaded(MAX_MEDIA_BYTES + 1, 0, b"x", false).validate(),
+            Err(ProtocolError::Limit)
+        );
+        for state in [
+            MediaState::TooLarge,
+            MediaState::Missing,
+            MediaState::Unreadable,
+            MediaState::NotRegular,
+        ] {
+            image(&asked, state, 20 << 20, 0, b"", true)
+                .validate()
+                .unwrap();
+            for (data, done) in [(&b"x"[..], true), (b"", false)] {
+                assert_eq!(
+                    image(&asked, state, 20 << 20, 0, data, done).validate(),
+                    Err(ProtocolError::Limit)
+                );
+            }
+        }
+        // Its name decides nothing, so it is never refused for it.
+        assert_eq!(
+            image(&asked, MediaState::NotMedia, 0, 0, b"", true).validate(),
+            Err(ProtocolError::Malformed)
+        );
+        // The largest image arrives in parts that each fit a frame.
+        let mut full = ReplyProgress::new(asked.clone()).unwrap();
+        let part = vec![0xff; MAX_CHUNK_BYTES];
+        let mut offset = 0;
+        while offset < MAX_MEDIA_BYTES {
+            let end = offset + MAX_CHUNK_BYTES as u64;
+            let frame = loaded(MAX_MEDIA_BYTES, offset, &part, end == MAX_MEDIA_BYTES);
+            assert!(encode(&frame).unwrap().len() <= MAX_FRAME_BYTES + 4);
+            full.accept(&frame).unwrap();
+            offset = end;
+        }
+        full.finish().unwrap();
+        assert_eq!(
+            Chunk::new(vec![0; MAX_CHUNK_BYTES + 1]),
+            Err(ProtocolError::Limit)
+        );
+        // An answer about another file, to another request or of another kind.
+        let good = loaded(0, 0, b"", true);
+        good.validate_reply(&asked).unwrap();
+        let mut other = good.clone();
+        other.request_id += 1;
+        assert_eq!(other.validate_reply(&asked), Err(ProtocolError::Identity));
+        let mut other = good.clone();
+        other.identity.generation += 1;
+        assert_eq!(other.validate_reply(&asked), Err(ProtocolError::Identity));
+        let mut other = good.clone();
+        other.identity.epoch += 1;
+        assert_eq!(other.validate_reply(&asked), Err(ProtocolError::Identity));
+        for (document, target) in [("/root/b.md", b"badge"), ("/root/a.md", b"other")] {
+            let mut elsewhere = asked.clone();
+            elsewhere.operation = Operation::DocumentImageRead {
+                document: path(document),
+                target: bytes(target),
+                owner: None,
+            };
+            assert_eq!(
+                good.validate_reply(&elsewhere),
+                Err(ProtocolError::UnexpectedResponse)
+            );
+        }
+        let mut media = asked.clone();
+        media.operation = Operation::MediaRead {
+            path: path("/root/badge"),
+        };
+        assert_eq!(
+            good.validate_reply(&media),
+            Err(ProtocolError::UnexpectedResponse)
+        );
+        // An answer is never a request.
+        assert_eq!(
+            good.validate_request(&path("/root"), None),
+            Err(ProtocolError::UnexpectedResponse)
+        );
+        assert!(ReplyProgress::new(good).is_err());
+    }
+
+    fn bytes(target: &[u8]) -> LinkBytes {
+        LinkBytes::new(target.to_vec()).unwrap()
+    }
+
+    fn resolve(document: &str, target: &[u8], owner: Option<OwningRoot>) -> WireEnvelope {
+        request(Operation::LinkResolve {
+            document: path(document),
+            target: bytes(target),
+            owner,
+        })
+    }
+
+    #[test]
+    fn a_link_target_is_bounded_bytes_carried_as_they_are() {
+        assert_eq!(LinkBytes::new(Vec::new()), Err(ProtocolError::Path));
+        assert_eq!(LinkBytes::new(b"a\0b".to_vec()), Err(ProtocolError::Path));
+        LinkBytes::new(vec![b'a'; MAX_PATH_BYTES]).unwrap();
+        assert_eq!(
+            LinkBytes::new(vec![b'a'; MAX_PATH_BYTES + 1]),
+            Err(ProtocolError::Limit)
+        );
+        for target in [
+            &b"a\\b.md"[..],
+            b"caf\xe9.md",
+            b"\xff\xfe",
+            b"../../x",
+            b"/a",
+            b"a\nb",
+            b"--option",
+        ] {
+            let asked = resolve("/root/a.md", target, None);
+            let wire = encode(&asked).unwrap();
+            let (_, decoded) = FrameDecoder::new().push(&wire).unwrap();
+            let Operation::LinkResolve { target: got, .. } = decoded.unwrap().operation else {
+                panic!("LinkResolve")
+            };
+            assert_eq!(got.as_bytes(), target);
+        }
+        // The same bounds where it is decoded, before it is allocated.
+        let raw = |target: &str| {
+            format!(
+                r#"{{"op":"LinkResolve","data":{{"document":[47,97],"target":"{target}","owner":null}}}}"#
+            )
+        };
+        assert!(serde_json::from_str::<Operation>(&raw("YQ==")).is_ok());
+        let long = String::from(Chunk::new(vec![b'a'; MAX_PATH_BYTES + 1]).unwrap());
+        for refused in [
+            "",
+            "AA==",
+            "YQA=",
+            "not base64",
+            &long,
+            &"A".repeat(1 << 20),
+        ] {
+            assert!(serde_json::from_str::<Operation>(&raw(refused)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_link_is_asked_for_a_document_of_the_current_or_the_owning_root() {
+        let root = path("/root");
+        // The target is the server's to judge, whatever it says.
+        for target in [&b"b.md"[..], b"../../etc/passwd", b"/etc/passwd", b"."] {
+            resolve("/root/docs/a.md", target, None)
+                .validate_request(&root, None)
+                .unwrap();
+        }
+        for outside in ["/etc/a.md", "/rooted/a.md"] {
+            assert_eq!(
+                resolve(outside, b"b.md", None).validate_request(&root, None),
+                Err(ProtocolError::Path)
+            );
+        }
+        resolve("/old/a.md", b"b.md", owner(1, "/old"))
+            .validate_request(&root, None)
+            .unwrap();
+        for outside in ["/root/a.md", "/older/a.md"] {
+            assert_eq!(
+                resolve(outside, b"b.md", owner(1, "/old")).validate_request(&root, None),
+                Err(ProtocolError::Path)
+            );
+        }
+        assert_eq!(
+            resolve("/old/a.md", b"b.md", owner(0, "/old")).validate(),
+            Err(ProtocolError::Identity)
+        );
+        // The longest request and answer fit a frame.
+        let long = [b"/root/".as_slice(), &[0xff; MAX_PATH_BYTES - 6]].concat();
+        let asked = request(Operation::LinkResolve {
+            document: RemotePath::new(long.clone()).unwrap(),
+            target: bytes(&[0xff; MAX_PATH_BYTES]),
+            owner: Some(OwningRoot {
+                generation: u64::MAX,
+                path: RemotePath::new(long.clone()).unwrap(),
+            }),
+        });
+        assert!(encode(&asked).unwrap().len() <= MAX_FRAME_BYTES);
+        let answer = request(Operation::LinkResolved {
+            document: RemotePath::new(long.clone()).unwrap(),
+            target: bytes(&[0xff; MAX_PATH_BYTES]),
+            answer: LinkAnswer::File {
+                path: RemotePath::new(long).unwrap(),
+            },
+        });
+        assert!(encode(&answer).unwrap().len() <= MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn a_link_answer_names_a_path_only_for_a_file_or_a_folder() {
+        let asked = resolve("/root/a.md", b"b.md", None);
+        for answer in [
+            LinkAnswer::File {
+                path: path("/root/b.md"),
+            },
+            LinkAnswer::Folder {
+                path: path("/root/b.md"),
+            },
+            LinkAnswer::OutsideRoot,
+            LinkAnswer::Missing,
+            LinkAnswer::Unsupported,
+        ] {
+            let reply = response(
+                &asked,
+                Operation::LinkResolved {
+                    document: path("/root/a.md"),
+                    target: bytes(b"b.md"),
+                    answer,
+                },
+            );
+            let mut progress = ReplyProgress::new(asked.clone()).unwrap();
+            progress.accept(&reply).unwrap();
+            progress.finish().unwrap();
+            let wire = serde_json::to_string(&reply.operation).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Operation>(&wire).unwrap(),
+                reply.operation
+            );
+            // One answer, to this request only, and never a request.
+            assert!(progress.accept(&reply).is_err());
+            let mut other = reply.clone();
+            other.request_id += 1;
+            assert_eq!(other.validate_reply(&asked), Err(ProtocolError::Identity));
+            let mut other = reply.clone();
+            other.identity.generation += 1;
+            assert_eq!(other.validate_reply(&asked), Err(ProtocolError::Identity));
+            let mut other = reply.clone();
+            other.identity.epoch += 1;
+            assert_eq!(other.validate_reply(&asked), Err(ProtocolError::Identity));
+            let mut listing = asked.clone();
+            listing.operation = Operation::List {
+                path: path("/root"),
+            };
+            assert_eq!(
+                reply.validate_reply(&listing),
+                Err(ProtocolError::UnexpectedResponse)
+            );
+            assert_eq!(
+                reply.validate_request(&path("/root"), None),
+                Err(ProtocolError::UnexpectedResponse)
+            );
+            assert!(ReplyProgress::new(reply).is_err());
+        }
+        let raw = |answer: &str| {
+            format!(
+                r#"{{"op":"LinkResolved","data":{{"document":[47,97],"target":"YQ==","answer":{answer}}}}}"#
+            )
+        };
+        for good in [
+            r#""Missing""#,
+            r#"{"File":{"path":[47,97]}}"#,
+            r#"{"Folder":{"path":[47,97]}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Operation>(&raw(good)).is_ok(),
+                "{good}"
+            );
+        }
+        for bad in [
+            r#"{"Missing":{"path":[47,97]}}"#,
+            r#"{"OutsideRoot":{"path":[47,97]}}"#,
+            r#"{"File":{}}"#,
+            r#""File""#,
+            r#"{"File":{"path":[97]}}"#,
+            r#"{"File":{"path":[47,97,47,46,46]}}"#,
+            r#"{"File":{"path":[47,97],"open":true}}"#,
+            r#""Web""#,
+            r#"null"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Operation>(&raw(bad)).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(serde_json::from_str::<Operation>(
+            r#"{"op":"LinkResolved","data":{"document":[47,97],"answer":"Missing"}}"#
+        )
+        .is_err());
+    }
+}
