@@ -3606,6 +3606,9 @@ mod tests {
         writes: Arc<Mutex<Vec<u8>>>,
         /// What each spawned child prints.
         output: fn() -> Box<dyn Read + Send>,
+        /// When set, the child's reader waits for this channel (a message, or
+        /// the sender dropping) before it returns the first byte.
+        output_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         clipboard_fault: ClipboardFault,
     }
 
@@ -3651,6 +3654,7 @@ mod tests {
             Ok(Box::new(TestPtySession {
                 writes: self.writes.clone(),
                 output: self.output,
+                gate: Mutex::new(self.output_gate.lock().unwrap().take()),
             }))
         }
     }
@@ -3658,11 +3662,35 @@ mod tests {
     struct TestPtySession {
         writes: Arc<Mutex<Vec<u8>>>,
         output: fn() -> Box<dyn Read + Send>,
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    /// A reader that waits for its gate before the first read.
+    struct GatedReader {
+        gate: Option<std::sync::mpsc::Receiver<()>>,
+        inner: Box<dyn Read + Send>,
+    }
+
+    impl Read for GatedReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if let Some(gate) = self.gate.take() {
+                // A message or the sender dropping, on a failed test, releases it.
+                let _ = gate.recv();
+            }
+            self.inner.read(buffer)
+        }
     }
 
     impl PtySession for TestPtySession {
         fn take_reader(&self) -> Result<Box<dyn Read + Send>, PlatformError> {
-            Ok((self.output)())
+            let inner = (self.output)();
+            Ok(match self.gate.lock().unwrap().take() {
+                Some(gate) => Box::new(GatedReader {
+                    gate: Some(gate),
+                    inner,
+                }),
+                None => inner,
+            })
         }
 
         fn take_writer(&self) -> Result<Box<dyn Write + Send>, PlatformError> {
@@ -3731,6 +3759,7 @@ mod tests {
             paths: test_app_paths(temp.path()),
             writes: Arc::new(Mutex::new(Vec::new())),
             output: || Box::new(io::empty()),
+            output_gate: Mutex::new(None),
             clipboard_fault: ClipboardFault::None,
         }
     }
@@ -3849,6 +3878,56 @@ mod tests {
             platform.writes.lock().unwrap().is_empty(),
             "no OSC 52 reply"
         );
+        pane.terminate(&mut log);
+    }
+
+    /// Output the child printed before it exited, still on its way through the
+    /// reader thread when the exit is recorded, is not lost: the pane reports
+    /// the exit only once that output has arrived.
+    #[test]
+    fn output_in_flight_when_the_child_exits_still_reaches_the_terminal() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut platform = test_platform(&temp, TestClipboardState::default());
+        platform.output = || {
+            Box::new(io::Cursor::new(
+                b"\x1b]52;c;bG9jYWwgdHVpIGNvcHk=\x07".to_vec(),
+            ))
+        };
+        let (release, gate) = std::sync::mpsc::channel();
+        *platform.output_gate.lock().unwrap() = Some(gate);
+        // The test child exits at once; a stall of the test thread must not
+        // turn the wait for the held output into the ceiling.
+        let mut pane = TerminalPane::spawn(
+            &platform,
+            PtyOptions::new(&platform.paths.temp_dir)
+                .with_size(PtySize { rows: 24, cols: 80 })
+                .with_exit_output_ceiling(Duration::from_secs(3600)),
+        )
+        .expect("spawn test PTY");
+        let ctx = egui::Context::default();
+        let mut log = DiagnosticLog::new();
+        // Wait until the exit is recorded while the reader still holds the
+        // output back.
+        pane.pty
+            .as_ref()
+            .expect("a local child")
+            .wait_timeout(Some(Duration::from_secs(30)))
+            .expect("the child exits");
+        pane.pump(&mut log);
+        assert!(
+            pane.exit.is_none(),
+            "the exit must wait for the output still in flight"
+        );
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let copied = || platform.clipboard.lock().unwrap().text.clone();
+        while copied().as_deref() != Ok("local tui copy") || pane.exit.is_none() {
+            assert!(Instant::now() < deadline, "output or exit never arrived");
+            pane.pump(&mut log);
+            pane.apply_clipboard_store(&platform, &ctx, &mut log);
+            std::thread::sleep(Duration::from_millis(2));
+        }
         pane.terminate(&mut log);
     }
 

@@ -37,6 +37,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -47,6 +48,16 @@ use made_platform::{
 };
 
 const READ_BUFFER: usize = 16 * 1024;
+/// How long after the child's exit its output may still be in flight before
+/// `poll` reports the exit anyway, for a PTY a background process holds open.
+const DEFAULT_EXIT_OUTPUT_CEILING: Duration = Duration::from_millis(500);
+/// Where the reader never reaches EOF after the exit (ConPTY), how long both
+/// the exit and the output must have been quiet before `poll` reports it.
+///
+/// ConPTY gives no flush or EOF signal, so this is an empirical, conservative
+/// guess at how long its output can lag the child's exit. It has not been
+/// measured on a real ConPTY from this repository's development machines.
+const DEFAULT_EXIT_OUTPUT_QUIET: Duration = Duration::from_millis(150);
 const DEFAULT_CHANNEL_CAPACITY: usize = 256;
 /// Maximum bytes in one queued write chunk.
 pub const WRITE_CHUNK_MAX: usize = 16 * 1024;
@@ -76,6 +87,19 @@ pub struct PtyOptions {
     /// Bounded input queue capacity in chunks (each chunk is at most
     /// [`WRITE_CHUNK_MAX`] bytes).
     pub write_queue_capacity: usize,
+    /// The longest `poll` holds `Exited` back for the child's output still in
+    /// flight, counted from the exit. Output normally ends first (the reader
+    /// reaches EOF); this bounds the wait when a process the child left behind
+    /// keeps the PTY open. It is a best-effort bound: while output keeps
+    /// flowing faster than the consumer polls, the queue can look empty at the
+    /// wrong moment (unchanged from before this option existed), but bytes the
+    /// reader already holds are never abandoned to it. `Duration::ZERO`
+    /// reports an exit as soon as it is recorded and the queue is empty.
+    pub exit_output_ceiling: Duration,
+    /// For a session whose reader never ends by itself (ConPTY): how long both
+    /// the exit and the output must have been quiet before `poll` reports the
+    /// exit. Unused where the reader ends with the child.
+    pub exit_output_quiet: Duration,
 }
 
 impl fmt::Debug for PtyOptions {
@@ -89,6 +113,8 @@ impl fmt::Debug for PtyOptions {
             .field("size", &self.size)
             .field("channel_capacity", &self.channel_capacity)
             .field("write_queue_capacity", &self.write_queue_capacity)
+            .field("exit_output_ceiling", &self.exit_output_ceiling)
+            .field("exit_output_quiet", &self.exit_output_quiet)
             .finish()
     }
 }
@@ -119,6 +145,8 @@ impl PtyOptions {
             size: PtySize::default(),
             channel_capacity: DEFAULT_CHANNEL_CAPACITY,
             write_queue_capacity: DEFAULT_WRITE_QUEUE_CAPACITY,
+            exit_output_ceiling: DEFAULT_EXIT_OUTPUT_CEILING,
+            exit_output_quiet: DEFAULT_EXIT_OUTPUT_QUIET,
         }
     }
 
@@ -159,6 +187,20 @@ impl PtyOptions {
     /// Set the bounded input queue capacity in chunks.
     pub fn with_write_queue_capacity(mut self, capacity: usize) -> Self {
         self.write_queue_capacity = capacity.max(1);
+        self
+    }
+
+    /// Set the longest `poll` waits for in-flight output before reporting an
+    /// exit (see [`PtyOptions::exit_output_ceiling`]).
+    pub fn with_exit_output_ceiling(mut self, ceiling: Duration) -> Self {
+        self.exit_output_ceiling = ceiling;
+        self
+    }
+
+    /// Set the quiet window of a reader that never ends (see
+    /// [`PtyOptions::exit_output_quiet`]).
+    pub fn with_exit_output_quiet(mut self, quiet: Duration) -> Self {
+        self.exit_output_quiet = quiet;
         self
     }
 }
@@ -260,6 +302,9 @@ pub struct PtyProcess {
     options: PtyOptions,
     data_rx: Receiver<PtyEvent>,
     exit: Arc<ExitState>,
+    /// When the reader last handed over output, for sessions whose reader
+    /// never ends.
+    output: Arc<OutputClock>,
     reader_thread: Option<thread::JoinHandle<()>>,
     monitor_thread: Option<thread::JoinHandle<()>>,
     writer_thread: Option<thread::JoinHandle<()>>,
@@ -326,7 +371,8 @@ impl PtyProcess {
         let exit = Arc::new(ExitState::default());
         let write_queue = Arc::new(WriteQueue::new(options.write_queue_capacity.max(1)));
 
-        let reader_thread = match spawn_reader(reader, data_tx) {
+        let output = Arc::new(OutputClock::new());
+        let reader_thread = match spawn_reader(reader, data_tx, output.clone()) {
             Ok(handle) => handle,
             Err(error) => {
                 let _ = session.kill();
@@ -355,6 +401,7 @@ impl PtyProcess {
             options,
             data_rx,
             exit,
+            output,
             reader_thread: Some(reader_thread),
             monitor_thread: Some(monitor_thread),
             writer_thread: Some(writer_thread),
@@ -410,17 +457,61 @@ impl PtyProcess {
     /// keeps `poll`, [`Self::recv_timeout`], [`Self::is_running`], and
     /// [`Self::wait_timeout`] consistent when the reader reaches EOF before the
     /// monitor failure is observed.
+    ///
+    /// `Exited` is only reported once the output the child left behind has been
+    /// delivered, so the last bytes of a short-lived command are never lost to
+    /// a reader thread that lags the exit monitor:
+    ///
+    /// - the reader has ended and its queue is drained (the channel is
+    ///   disconnected), the normal case where the platform's reader ends with
+    ///   the child; or
+    /// - the session's reader never ends by itself (ConPTY), and both the exit
+    ///   and the output have been quiet for [`PtyOptions::exit_output_quiet`]; or
+    /// - the exit is older than [`PtyOptions::exit_output_ceiling`], which
+    ///   bounds the wait when a process the child left behind keeps the PTY
+    ///   open.
+    ///
+    /// Neither the quiet window nor the ceiling settles an exit while the
+    /// reader holds bytes it has read and the consumer has not yet received
+    /// (a full queue under back-pressure looks quiet).
     pub fn poll(&self) -> Option<PtyEvent> {
         match self.data_rx.try_recv() {
-            Ok(event) => Some(self.bias_monitor_event(event)),
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
-                if let Some(error) = self.monitor_error() {
-                    Some(PtyEvent::MonitorError(error))
-                } else {
-                    self.exit_status().map(PtyEvent::Exited)
-                }
-            }
+            Ok(event) => Some(self.bias_monitor_event(self.received(event))),
+            Err(TryRecvError::Disconnected) => self.exit_event(true),
+            Err(TryRecvError::Empty) => self.exit_event(false),
         }
+    }
+
+    /// Count `event` as received by the consumer.
+    fn received(&self, event: PtyEvent) -> PtyEvent {
+        if matches!(event, PtyEvent::Data(_)) {
+            self.output.received_one();
+        }
+        event
+    }
+
+    /// What to report when the queue has no output: an exit once it has
+    /// settled, otherwise nothing.
+    fn exit_event(&self, reader_ended: bool) -> Option<PtyEvent> {
+        if let Some(error) = self.monitor_error() {
+            return Some(PtyEvent::MonitorError(error));
+        }
+        if !reader_ended && !self.exit_settled() {
+            return None;
+        }
+        self.exit_status().map(PtyEvent::Exited)
+    }
+
+    /// Whether an exit may be reported although the reader has not ended.
+    fn exit_settled(&self) -> bool {
+        if self.output.in_flight() {
+            return false;
+        }
+        let since_exit = self.exit.exited_for();
+        since_exit >= self.options.exit_output_ceiling
+            || (!self.session.reader_ends_with_child()
+                && since_exit >= self.options.exit_output_quiet
+                && self.output.quiet_for() >= self.options.exit_output_quiet)
     }
 
     /// Wait for the next output event.
@@ -433,7 +524,7 @@ impl PtyProcess {
         // Preserve already-buffered data, but if the monitor has already failed
         // and only an EOF remains, do not let the EOF hide the failure.
         match self.data_rx.try_recv() {
-            Ok(event) => return self.monitor_result(event),
+            Ok(event) => return self.monitor_result(self.received(event)),
             Err(TryRecvError::Disconnected) => {
                 return match self.monitor_error() {
                     Some(error) => Err(PtyError::Monitor(error)),
@@ -447,7 +538,7 @@ impl PtyProcess {
         }
 
         match self.data_rx.recv_timeout(timeout) {
-            Ok(event) => self.monitor_result(event),
+            Ok(event) => self.monitor_result(self.received(event)),
             Err(RecvTimeoutError::Timeout) => match self.monitor_error() {
                 Some(error) => Err(PtyError::Monitor(error)),
                 None => Err(PtyError::Timeout),
@@ -632,6 +723,7 @@ impl Drop for PtyProcess {
 fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
     sender: SyncSender<PtyEvent>,
+    output: Arc<OutputClock>,
 ) -> Result<thread::JoinHandle<()>, PtyError> {
     thread::Builder::new()
         .name("made-pty-reader".into())
@@ -644,6 +736,7 @@ fn spawn_reader(
                         break;
                     }
                     Ok(read) => {
+                        output.read_one();
                         if sender
                             .send(PtyEvent::Data(buffer[..read].to_vec()))
                             .is_err()
@@ -828,6 +921,53 @@ impl WriteQueue {
     }
 }
 
+/// What the reader thread has read, for deciding when output has stopped.
+struct OutputClock {
+    started: Instant,
+    /// When output last arrived, in milliseconds since `started`.
+    last_ms: AtomicU64,
+    /// Chunks the reader has read, counted before it queues them.
+    read: AtomicU64,
+    /// Chunks the consumer has received.
+    received: AtomicU64,
+}
+
+impl OutputClock {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last_ms: AtomicU64::new(0),
+            read: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+        }
+    }
+
+    /// The reader read a chunk; called before it is queued.
+    fn read_one(&self) {
+        let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // Nothing else is published through the clock.
+        self.last_ms.store(now, Ordering::Relaxed);
+        self.read.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The consumer received a chunk.
+    fn received_one(&self) {
+        self.received.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Whether a chunk has been read that the consumer has not received: held
+    /// by the reader behind a full queue, or queued.
+    fn in_flight(&self) -> bool {
+        self.read.load(Ordering::Acquire) > self.received.load(Ordering::Acquire)
+    }
+
+    /// How long no output has arrived.
+    fn quiet_for(&self) -> Duration {
+        let last = Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+        self.started.elapsed().saturating_sub(last)
+    }
+}
+
 #[derive(Default)]
 struct ExitState {
     inner: Mutex<ExitInner>,
@@ -837,6 +977,7 @@ struct ExitState {
 #[derive(Default)]
 struct ExitInner {
     status: Option<ExitStatus>,
+    exited_at: Option<Instant>,
     error: Option<String>,
 }
 
@@ -857,9 +998,17 @@ impl ExitState {
         Ok(inner.status.is_none())
     }
 
+    /// How long ago the exit was recorded; zero while the child has not exited.
+    fn exited_for(&self) -> Duration {
+        self.lock()
+            .exited_at
+            .map_or(Duration::ZERO, |at| at.elapsed())
+    }
+
     fn set_status(&self, status: ExitStatus) {
         let mut inner = self.lock();
         inner.status = Some(status);
+        inner.exited_at = Some(Instant::now());
         drop(inner);
         self.changed.notify_all();
     }

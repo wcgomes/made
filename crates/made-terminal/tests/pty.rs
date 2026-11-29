@@ -1141,3 +1141,403 @@ fn launch_boundary_keeps_resolved_arguments_environment_and_rebuilds_resources()
     drop(pty);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+// ── Exit and output in flight ───────────────────────────────────────────────
+
+/// What `poll` delivered up to and including the exit.
+struct UntilExit {
+    output: Vec<u8>,
+    /// Whether `Eof` was reported before `Exited`.
+    eof_first: bool,
+    /// How long after the spawn `Exited` came.
+    exited_after: Duration,
+}
+
+/// Poll until `Exited`, answering the console host's queries, and fail if it
+/// does not come within `timeout`.
+fn until_exit(pty: &mut PtyProcess, started: Instant, timeout: Duration) -> UntilExit {
+    let mut output = Vec::new();
+    let mut carry = Vec::new();
+    let mut eof_first = false;
+    let deadline = Instant::now() + timeout;
+    loop {
+        while let Some(event) = pty.poll() {
+            match event {
+                PtyEvent::Data(bytes) => {
+                    let _ = answer_console_dsr(pty, &bytes, &mut carry);
+                    output.extend_from_slice(&bytes);
+                }
+                PtyEvent::Eof => eof_first = true,
+                PtyEvent::Exited(_) => {
+                    return UntilExit {
+                        output,
+                        eof_first,
+                        exited_after: started.elapsed(),
+                    }
+                }
+                PtyEvent::ReadError(message) | PtyEvent::MonitorError(message) => {
+                    panic!("the PTY failed: {message}")
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no exit within {timeout:?}; output so far: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A child's last output arrives before its exit, and the exit follows the
+/// reader's end rather than waiting out the ceiling: the ceiling is set so far
+/// away that only a prompt exit can pass.
+#[cfg(unix)]
+#[test]
+fn output_then_exit_delivers_the_data_first_and_the_exit_after_eof() {
+    let cwd = unique_temp("exit-after-eof");
+    let started = Instant::now();
+    let mut pty = PtyProcess::spawn(
+        &host_platform(),
+        options(&cwd)
+            .with_shell("/bin/sh")
+            .with_args(["-c", "printf made-last-words; exit 0"])
+            .with_exit_output_ceiling(Duration::from_secs(120)),
+    )
+    .expect("spawn");
+    let seen = until_exit(&mut pty, started, Duration::from_secs(30));
+    assert!(
+        String::from_utf8_lossy(&seen.output).contains("made-last-words"),
+        "{:?}",
+        String::from_utf8_lossy(&seen.output)
+    );
+    assert!(seen.eof_first, "the exit follows the end of the output");
+    let _ = pty.terminate();
+}
+
+/// A scripted child: its output is whatever the test sends, its reader ends
+/// when the test says so (or never), and it exits when the test says so.
+mod scripted {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+
+    /// One step of the child's output.
+    pub enum Output {
+        Bytes(&'static [u8]),
+        End,
+    }
+
+    struct Reader(Receiver<Output>);
+
+    impl Read for Reader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            match self.0.recv() {
+                Ok(Output::Bytes(bytes)) => {
+                    buffer[..bytes.len()].copy_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                Ok(Output::End) | Err(_) => Ok(0),
+            }
+        }
+    }
+
+    struct Session {
+        reader: Mutex<Option<Receiver<Output>>>,
+        exited: Arc<AtomicBool>,
+        reader_ends: bool,
+    }
+
+    impl PtySession for Session {
+        fn reader_ends_with_child(&self) -> bool {
+            self.reader_ends
+        }
+
+        fn take_reader(&self) -> Result<Box<dyn Read + Send>, PlatformError> {
+            let receiver = self.reader.lock().unwrap().take().expect("one reader");
+            Ok(Box::new(Reader(receiver)))
+        }
+
+        fn take_writer(&self) -> Result<Box<dyn Write + Send>, PlatformError> {
+            Ok(Box::new(io::sink()))
+        }
+
+        fn resize(&self, _size: PtySize) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn size(&self) -> Result<PtySize, PlatformError> {
+            Ok(PtySize::default())
+        }
+
+        fn try_wait(&self) -> Result<Option<ExitStatus>, PlatformError> {
+            Ok(self.exited.load(Ordering::SeqCst).then_some(ExitStatus {
+                code: 0,
+                signal: None,
+            }))
+        }
+
+        fn kill(&self) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn pid(&self) -> Option<u32> {
+            Some(4242)
+        }
+    }
+
+    struct ScriptedPlatform {
+        session: Mutex<Option<Session>>,
+    }
+
+    impl Platform for ScriptedPlatform {
+        fn family(&self) -> PlatformFamily {
+            PlatformFamily::current()
+        }
+
+        fn resolve_shell(&self, _requested: Option<&OsStr>) -> Result<ShellSpec, PlatformError> {
+            Ok(ShellSpec::new("/bin/sh"))
+        }
+
+        fn environment(
+            &self,
+            _overrides: &[(OsString, OsString)],
+            _removed: &[OsString],
+        ) -> Environment {
+            Environment::from_pairs([("PATH", "/bin")])
+        }
+
+        fn app_paths(&self) -> Result<made_platform::AppPaths, PlatformError> {
+            Err(PlatformError::message("not used"))
+        }
+
+        fn clipboard(&self) -> Result<Box<dyn Clipboard>, PlatformError> {
+            Err(PlatformError::message("not used"))
+        }
+
+        fn spawn_pty(&self, _request: &PtyRequest) -> Result<Box<dyn PtySession>, PlatformError> {
+            Ok(Box::new(
+                self.session.lock().unwrap().take().expect("one spawn"),
+            ))
+        }
+    }
+
+    /// The child's controls.
+    pub struct Script {
+        pub output: Sender<Output>,
+        exited: Arc<AtomicBool>,
+    }
+
+    impl Script {
+        /// The child exits now; the monitor records it shortly after.
+        pub fn exit(&self) {
+            self.exited.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn spawn(reader_ends: bool, options: PtyOptions) -> (PtyProcess, Script) {
+        let (sender, receiver) = channel();
+        let exited = Arc::new(AtomicBool::new(false));
+        let platform = ScriptedPlatform {
+            session: Mutex::new(Some(Session {
+                reader: Mutex::new(Some(receiver)),
+                exited: exited.clone(),
+                reader_ends,
+            })),
+        };
+        let pty = PtyProcess::spawn(&platform, options).expect("spawn the scripted child");
+        (
+            pty,
+            Script {
+                output: sender,
+                exited,
+            },
+        )
+    }
+}
+
+/// Wait until the monitor has recorded the exit.
+fn exit_recorded(pty: &PtyProcess) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while pty.exit_status().is_none() {
+        assert!(Instant::now() < deadline, "the exit was never recorded");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Output still in flight when the exit is recorded is delivered before the
+/// exit, which waits for the reader to end (the ceiling is far away).
+#[test]
+fn an_exit_waits_for_output_still_in_flight_and_follows_eof() {
+    use scripted::Output;
+    let (mut pty, script) = scripted::spawn(
+        true,
+        PtyOptions::new("/work").with_exit_output_ceiling(Duration::from_secs(3600)),
+    );
+    script.exit();
+    exit_recorded(&pty);
+    assert!(
+        pty.poll().is_none(),
+        "the exit is held back while the reader is open"
+    );
+    script.output.send(Output::Bytes(b"late output")).unwrap();
+    script.output.send(Output::End).unwrap();
+    let seen = until_exit(&mut pty, Instant::now(), Duration::from_secs(30));
+    assert_eq!(seen.output, b"late output");
+    assert!(seen.eof_first, "the exit follows the end of the output");
+}
+
+/// A reader that never ends (a process holding the PTY open) cannot hold the
+/// exit past the ceiling.
+#[test]
+fn a_reader_that_never_ends_holds_the_exit_for_the_ceiling_only() {
+    let ceiling = Duration::from_millis(300);
+    let (mut pty, script) = scripted::spawn(
+        true,
+        PtyOptions::new("/work").with_exit_output_ceiling(ceiling),
+    );
+    let exited_at = Instant::now();
+    script.exit();
+    let seen = until_exit(&mut pty, exited_at, Duration::from_secs(30));
+    assert!(
+        seen.exited_after >= ceiling,
+        "reported after {:?}, before the ceiling {ceiling:?}",
+        seen.exited_after
+    );
+    assert!(!seen.eof_first);
+}
+
+/// Where the reader cannot end by itself (ConPTY), quiet output after the exit
+/// is enough: the exit does not wait for the far-away ceiling, and the output
+/// comes first.
+#[test]
+fn where_the_reader_never_ends_quiet_output_reports_the_exit() {
+    use scripted::Output;
+    let (mut pty, script) = scripted::spawn(
+        false,
+        PtyOptions::new("/work")
+            .with_exit_output_ceiling(Duration::from_secs(3600))
+            .with_exit_output_quiet(Duration::from_millis(100)),
+    );
+    script.output.send(Output::Bytes(b"last words")).unwrap();
+    script.exit();
+    let seen = until_exit(&mut pty, Instant::now(), Duration::from_secs(30));
+    assert_eq!(seen.output, b"last words");
+    assert!(!seen.eof_first);
+    assert!(seen.exited_after < Duration::from_secs(30));
+}
+
+/// On Windows the reader never ends by itself, so an exit comes from the
+/// output going quiet: with the ceiling far away, a clean `cmd /c` exit still
+/// arrives, after its output.
+#[cfg(windows)]
+#[test]
+fn a_clean_exit_is_reported_after_its_output_without_waiting_for_the_ceiling() {
+    let cwd = unique_temp("exit-conpty");
+    let started = Instant::now();
+    let mut pty = PtyProcess::spawn(
+        &host_platform(),
+        options(&cwd)
+            .with_shell("cmd.exe")
+            .with_args(["/c", "echo made-last-words"])
+            .with_exit_output_ceiling(Duration::from_secs(120)),
+    )
+    .expect("spawn");
+    let seen = until_exit(&mut pty, started, Duration::from_secs(60));
+    assert!(
+        String::from_utf8_lossy(&seen.output).contains("made-last-words"),
+        "{:?}",
+        String::from_utf8_lossy(&seen.output)
+    );
+    let _ = pty.terminate();
+}
+
+/// Output that keeps arriving after the exit, at intervals shorter than the
+/// quiet window, all comes before the exit even when the stream outlasts the
+/// window: the window counts quiet, not time since the exit.
+#[test]
+fn where_the_reader_never_ends_output_after_the_exit_keeps_the_exit_waiting() {
+    use scripted::Output;
+    const WINDOW: Duration = Duration::from_millis(500);
+    const CHUNKS: [&[u8]; 14] = [
+        b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"a", b"b", b"c", b"d",
+    ];
+    let (mut pty, script) = scripted::spawn(
+        false,
+        PtyOptions::new("/work")
+            .with_exit_output_ceiling(Duration::from_secs(3600))
+            .with_exit_output_quiet(WINDOW),
+    );
+    script.exit();
+    let mut seen = Vec::new();
+    for chunk in CHUNKS {
+        script.output.send(Output::Bytes(chunk)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        while let Some(event) = pty.poll() {
+            match event {
+                PtyEvent::Data(bytes) => seen.extend_from_slice(&bytes),
+                other => panic!("{other:?} before the stream ended"),
+            }
+        }
+    }
+    let rest = until_exit(&mut pty, Instant::now(), Duration::from_secs(30));
+    seen.extend_from_slice(&rest.output);
+    assert_eq!(seen, CHUNKS.concat());
+}
+
+/// The exit still waits the window out when the output was quiet long before
+/// it: output arriving soon after the exit is delivered first.
+#[test]
+fn where_the_reader_never_ends_the_exit_waits_a_window_after_the_exit_itself() {
+    use scripted::Output;
+    const WINDOW: Duration = Duration::from_millis(600);
+    let (mut pty, script) = scripted::spawn(
+        false,
+        PtyOptions::new("/work")
+            .with_exit_output_ceiling(Duration::from_secs(3600))
+            .with_exit_output_quiet(WINDOW),
+    );
+    script.output.send(Output::Bytes(b"early")).unwrap();
+    // Let the output go quiet for longer than the window, then exit.
+    std::thread::sleep(WINDOW + Duration::from_millis(150));
+    let mut seen = Vec::new();
+    while let Some(PtyEvent::Data(bytes)) = pty.poll() {
+        seen.extend_from_slice(&bytes);
+    }
+    assert_eq!(seen, b"early");
+    script.exit();
+    exit_recorded(&pty);
+    assert!(
+        pty.poll().is_none(),
+        "the exit is held for the window even though the output was already quiet"
+    );
+    script.output.send(Output::Bytes(b"late")).unwrap();
+    let rest = until_exit(&mut pty, Instant::now(), Duration::from_secs(30));
+    assert_eq!(rest.output, b"late");
+}
+
+/// A reader blocked behind a full queue holds bytes it has already read: a
+/// stalled consumer does not let the ceiling abandon them. The queue holds one
+/// chunk and the reader another, and the consumer only starts after the ceiling
+/// has passed; each round gives a wrong answer a chance to show, as the reader
+/// needs a moment to move its chunk into the queue the consumer just emptied.
+#[test]
+fn bytes_held_behind_a_full_queue_are_delivered_before_the_exit() {
+    use scripted::Output;
+    for round in 0..12 {
+        let (mut pty, script) = scripted::spawn(
+            true,
+            PtyOptions::new("/work")
+                .with_channel_capacity(1)
+                .with_exit_output_ceiling(Duration::from_millis(50)),
+        );
+        script.output.send(Output::Bytes(b"held-1 ")).unwrap();
+        script.output.send(Output::Bytes(b"held-2")).unwrap();
+        script.exit();
+        exit_recorded(&pty);
+        // Past the ceiling, with one chunk queued and one in the reader's hand.
+        std::thread::sleep(Duration::from_millis(150));
+        let seen = until_exit(&mut pty, Instant::now(), Duration::from_secs(30));
+        assert_eq!(seen.output, b"held-1 held-2", "round {round}");
+    }
+}
