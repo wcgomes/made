@@ -24,10 +24,12 @@ use crate::open_workspace::{
     ConnectionState as HostConnection, HostButton, HostId, LaunchKind, OpenWorkspace,
 };
 use crate::ssh_servers::{PrivateMetadataStorage, ProbeAttempt, ServerMetadata, ServerRegistry};
+use crate::tab_strip::{Slot, TabStrip};
 use crate::theme;
 use crate::tui::TerminalTarget;
 use crate::ui;
 use crate::updates::{UpdateAction, UpdatePanel, UpdateScheduler};
+use crate::window_chrome::{self, ChromeLayout, ViewportFacts, WindowRequest};
 use crate::workbench::{platform_family_label, RunningWrites, Workbench};
 use crate::workspace::{
     LaunchPlan, WorkspaceError, WorkspaceLaunch, WorkspaceSelection, WorkspaceSource,
@@ -56,13 +58,34 @@ pub fn app_icon() -> egui::IconData {
 /// `clipboard_shortcuts` must stay disabled: egui-winit otherwise consumes
 /// Ctrl/Cmd+C/X/V before the terminal input encoder sees them.
 pub fn native_options() -> eframe::NativeOptions {
+    native_options_for(PlatformFamily::current())
+}
+
+/// [`native_options`] for one platform family.
+///
+/// The main window shows no operating-system title bar: the header band is the
+/// title bar (`window_chrome`). macOS keeps its decorations, so the native
+/// traffic lights, resize edges and fullscreen stay, and extends the content
+/// under a transparent title bar with the title text hidden. Windows and Linux
+/// have no decorations and draw their own caption buttons and resize ring. The
+/// window keeps the title `Made` on every family so the task bar and window
+/// switchers name it.
+fn native_options_for(family: PlatformFamily) -> eframe::NativeOptions {
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Made")
+        .with_icon(app_icon())
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([720.0, 480.0])
+        .with_transparent(theme::TRANSLUCENT_WINDOW);
+    let viewport = match family {
+        PlatformFamily::MacOs => viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false),
+        PlatformFamily::Windows | PlatformFamily::Linux => viewport.with_decorations(false),
+    };
     eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Made")
-            .with_icon(app_icon())
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([720.0, 480.0])
-            .with_transparent(theme::TRANSLUCENT_WINDOW),
+        viewport,
         clipboard_shortcuts: false,
         wgpu_options: wgpu_options(),
         ..Default::default()
@@ -172,7 +195,6 @@ impl Default for AppOptions {
 /// The owning remote tab's Grok Build row from resolved per-server state plus
 /// the tab's own remote state. The host detection phase never applies.
 fn remote_grok_row_for(
-    consented: bool,
     install: Option<crate::diagnostics::RemoteGrokInstallOutcome>,
     workbench: &Workbench,
 ) -> crate::integrations::grok::diagnostics::GrokDiagnosticsRow {
@@ -182,7 +204,6 @@ fn remote_grok_row_for(
         workbench.remote_failure_detail(),
         workbench.remote_grok_detected(),
         install,
-        consented,
         workbench.remote_grok_running(),
     );
     crate::integrations::grok::diagnostics::GrokDiagnosticsRow {
@@ -191,7 +212,7 @@ fn remote_grok_row_for(
     }
 }
 
-/// Recorded outcome of one server's consented remote Grok plugin install.
+/// Recorded outcome of one server's automatic remote Grok plugin install.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteGrokInstallState {
     /// The bounded install attempt is still running.
@@ -227,6 +248,21 @@ fn known_install_reason(reason: &str) -> Option<&'static str> {
     }
 }
 
+/// Map a failed install attempt's SSH failure class to a bounded reason.
+/// The raw failure detail is never reported.
+fn install_error_reason(class: crate::remote_session::SshFailureClass) -> &'static str {
+    use crate::remote_session::SshFailureClass;
+    match class {
+        SshFailureClass::Timeout => "timeout",
+        SshFailureClass::Cancelled => "cancelled",
+        SshFailureClass::AuthFailed => "auth-failed",
+        SshFailureClass::UnknownHost | SshFailureClass::ChangedHostKey => "host-key-unverified",
+        SshFailureClass::MissingCapability
+        | SshFailureClass::UpdateRequired
+        | SshFailureClass::Other => "ssh-failed",
+    }
+}
+
 impl RemoteGrokInstallState {
     /// Diagnostics outcome for the owning tab's Grok Build row.
     pub fn outcome(self) -> crate::diagnostics::RemoteGrokInstallOutcome {
@@ -254,7 +290,7 @@ struct SmokeState {
 
 /// Stable process-local workspace identity; never reused after close.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WorkspaceId(u64);
+pub struct WorkspaceId(pub(crate) u64);
 
 impl WorkspaceId {
     /// Numeric identity for diagnostics and widget scopes.
@@ -319,6 +355,17 @@ fn load_ssh_registry() -> Result<ServerRegistry<PrivateMetadataStorage>, String>
 pub struct AppModel {
     launch: WorkspaceLaunch,
     workspaces: Vec<(WorkspaceId, Workbench)>,
+    /// Strip order and groups of the open workspaces; `workspaces` keeps
+    /// creation order.
+    tab_strip: TabStrip,
+    /// The platform family whose window chrome is drawn; tests set it to
+    /// exercise every family on any host.
+    chrome_family: PlatformFamily,
+    /// Measured macOS strip inset; `None` until the traffic lights have been
+    /// positioned and read, then the fallback span applies.
+    traffic_light_inset: Option<f32>,
+    /// Requests for the native window, drained by the shell after the frame.
+    window_requests: Vec<WindowRequest>,
     workspace_sources: Vec<(WorkspaceId, WorkspaceSource)>,
     active: Option<WorkspaceId>,
     next_workspace: u64,
@@ -337,10 +384,10 @@ pub struct AppModel {
     compatible_tui_receiver: Option<Receiver<Vec<IntegrationRef>>>,
     // BEGIN remote-path (AIA-02)
     /// Per-server remote Grok plugin install outcome, from the bounded
-    /// consented attempt or a test hold.
+    /// automatic attempt or a test hold.
     remote_grok_installs: Vec<(made_remote::protocol::AuthorityId, RemoteGrokInstallState)>,
     /// In-flight remote Grok install SSH attempts, at most one per authority.
-    /// Attempts are independent: approving one server never cancels or
+    /// Attempts are independent: starting one server's never cancels or
     /// replaces another server's attempt.
     remote_grok_install_attempts: Vec<(
         made_remote::protocol::AuthorityId,
@@ -349,11 +396,11 @@ pub struct AppModel {
     )>,
     /// Authorities whose private companion was staged or verified in this
     /// session. The Grok plugin installer needs that helper on the server, so
-    /// approval stays unavailable until this set contains the authority.
+    /// the automatic install starts only when an authority joins this set.
     remote_grok_provisioned: Vec<made_remote::protocol::AuthorityId>,
-    /// Servers whose install was refused this session. Refusal is the absence
-    /// of consent and is never persisted as approval.
-    remote_grok_install_refusals: Vec<made_remote::protocol::AuthorityId>,
+    /// How many automatic installs were started per authority, observable by
+    /// tests that assert the trigger without an SSH server.
+    remote_grok_install_requests: Vec<(made_remote::protocol::AuthorityId, u32)>,
     // END remote-path
     /// The integrations this model was built with, in catalog order.
     integrations: IntegrationList,
@@ -498,6 +545,10 @@ impl AppModel {
         Self {
             launch,
             workspaces: Vec::new(),
+            tab_strip: TabStrip::default(),
+            chrome_family: PlatformFamily::current(),
+            traffic_light_inset: None,
+            window_requests: Vec::new(),
             workspace_sources: Vec::new(),
             active: None,
             next_workspace: 1,
@@ -520,7 +571,7 @@ impl AppModel {
             remote_grok_installs: Vec::new(),
             remote_grok_install_attempts: Vec::new(),
             remote_grok_provisioned: Vec::new(),
-            remote_grok_install_refusals: Vec::new(),
+            remote_grok_install_requests: Vec::new(),
             // END remote-path
             terminal_target: TerminalTarget::Shell,
             smoke,
@@ -617,9 +668,47 @@ impl AppModel {
         self.workspace_mut(id)
     }
 
-    /// All live workspace identities, in tab order.
+    /// All live workspace identities, in creation order. The strip order is
+    /// [`Self::tab_slots`].
     pub fn workspace_ids(&self) -> impl Iterator<Item = WorkspaceId> + '_ {
         self.workspaces.iter().map(|(id, _)| *id)
+    }
+
+    /// The tabs of the strip in order: plain workspaces and groups.
+    pub fn tab_slots(&self) -> &[Slot] {
+        self.tab_strip.slots()
+    }
+
+    /// Move the tab at `slot` before the tab at `before` (`tab_slots().len()`
+    /// for the end). Presentation only: no workspace or selection changes.
+    pub fn reorder_tab(&mut self, slot: usize, before: usize) -> bool {
+        self.tab_strip.reorder(slot, before)
+    }
+
+    /// Merge the tab at `source` into the tab at `target`. The selected
+    /// workspace stays focused in its group.
+    pub fn group_tabs(&mut self, source: usize, target: usize) -> bool {
+        self.tab_strip.group(source, target, self.active)
+    }
+
+    /// Move one member of a group into the tab at `target`.
+    pub fn join_tab_group(&mut self, member: WorkspaceId, target: usize) -> bool {
+        self.tab_strip.join(member, target, self.active)
+    }
+
+    /// Make a group member a plain tab before the tab at `before`.
+    pub fn extract_tab_member(&mut self, member: WorkspaceId, before: usize) -> bool {
+        self.tab_strip.extract(member, before)
+    }
+
+    /// Make a group member a plain tab right after its group.
+    pub fn remove_from_group(&mut self, member: WorkspaceId) -> bool {
+        self.tab_strip.remove_from_group(member)
+    }
+
+    /// Turn the group at `slot` into plain tabs in member order.
+    pub fn ungroup_tab(&mut self, slot: usize) -> bool {
+        self.tab_strip.ungroup(slot)
     }
 
     /// Number of live workspace owners.
@@ -677,22 +766,6 @@ impl AppModel {
         Ok(registry.can_launch_claude(id))
     }
 
-    /// Grant or withdraw the per-server/version Grok plugin install consent.
-    ///
-    /// Test-only seam: the product flow arrives through the consent card
-    /// ([`Self::approve_remote_grok_install`] / [`Self::withdraw_remote_grok_install`]).
-    pub fn hold_grok_install_consent(
-        &mut self,
-        id: made_remote::protocol::AuthorityId,
-        granted: bool,
-    ) -> Result<(), String> {
-        let registry = self.ssh.as_mut().map_err(|error| error.clone())?;
-        let version = granted.then(|| crate::APP_VERSION.to_owned());
-        registry
-            .set_grok_consent(id, version)
-            .map_err(|error| error.to_string())
-    }
-
     /// Hold the remote Grok plugin install outcome for one server.
     ///
     /// Test-only seam: the product flow arrives through
@@ -740,16 +813,6 @@ impl AppModel {
         Ok(snapshot.server().allows_provision(crate::APP_VERSION))
     }
 
-    /// Whether the per-server/version Grok install consent is granted.
-    pub fn remote_grok_consent_granted(
-        &self,
-        id: made_remote::protocol::AuthorityId,
-    ) -> Result<bool, String> {
-        let registry = self.ssh.as_ref().map_err(|error| error.clone())?;
-        let snapshot = registry.snapshot(id).map_err(|error| error.to_string())?;
-        Ok(snapshot.server().allows_grok_install(crate::APP_VERSION))
-    }
-
     /// Recorded remote Grok install outcome for one server, if any.
     pub fn remote_grok_install_state(
         &self,
@@ -768,77 +831,85 @@ impl AppModel {
             .any(|(authority, ..)| *authority == id)
     }
 
-    /// Whether this session observed a successfully staged or reused private
-    /// companion for this server. The official installer execs that helper, so
-    /// approval must not start it before the helper exists.
-    pub fn remote_grok_install_ready(&self, id: made_remote::protocol::AuthorityId) -> bool {
-        self.remote_grok_provisioned.contains(&id)
+    /// How many automatic Grok installs were started for this server in this
+    /// session. A failed install is never retried in a loop, so a server's
+    /// count grows only by a later explicit attach or companion verification.
+    #[doc(hidden)]
+    pub fn remote_grok_install_requests(&self, id: made_remote::protocol::AuthorityId) -> u32 {
+        self.remote_grok_install_requests
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map_or(0, |(_, count)| *count)
     }
 
-    /// Test-only seam: record a successfully provisioned/reused companion.
-    /// Production records this from the owning remote tab's completed stage.
-    pub fn hold_remote_companion_provisioned(&mut self, id: made_remote::protocol::AuthorityId) {
-        if !self.remote_grok_provisioned.contains(&id) {
-            self.remote_grok_provisioned.push(id);
-        }
-    }
-
-    /// Whether this server's install was refused in this session. Refusal is
-    /// the absence of consent and is never persisted as approval.
-    pub fn remote_grok_install_refused(&self, id: made_remote::protocol::AuthorityId) -> bool {
-        self.remote_grok_install_refusals.contains(&id)
-    }
-
-    /// Approve the per-server/version Grok plugin install: persist the consent
-    /// and start the bounded official-installer attempt against the server's
-    /// already provisioned or reused private companion. Nothing is staged,
-    /// invoked, or written under this approval, and a server whose companion
-    /// has not been provisioned in this session cannot be approved.
-    pub fn approve_remote_grok_install(
+    /// Record that a server's private companion was staged or verified, or
+    /// that it no longer is (for example a same-version mismatch awaiting
+    /// `Update companion`).
+    ///
+    /// Test-only seam for the owning tab's companion state: it applies this
+    /// server's own probe detection and target, as the product flow applies
+    /// the tab's. Production records this from the owning remote tab's
+    /// completed stage in [`Self::push_integration_diagnostics`].
+    pub fn hold_remote_companion_provisioned(
         &mut self,
         id: made_remote::protocol::AuthorityId,
-    ) -> Result<(), String> {
-        let registry = self.ssh.as_mut().map_err(|error| error.clone())?;
-        let snapshot = registry.snapshot(id).map_err(|error| error.to_string())?;
-        let target = match registry.probe_state(id) {
-            crate::ssh_servers::ProbeState::Complete(capabilities) if capabilities.grok => {
-                match capabilities.target {
+        provisioned: bool,
+    ) {
+        if !provisioned {
+            self.remote_grok_provisioned.retain(|key| *key != id);
+            return;
+        }
+        if self.remote_grok_provisioned.contains(&id) {
+            return;
+        }
+        self.remote_grok_provisioned.push(id);
+        let target = match self.ssh.as_ref().map(|registry| registry.probe_state(id)) {
+            Ok(crate::ssh_servers::ProbeState::Complete(capabilities)) if capabilities.grok => {
+                Some(match capabilities.target {
                     made_remote::protocol::RemoteTarget::LinuxX64 => "x86_64-unknown-linux-gnu",
                     made_remote::protocol::RemoteTarget::LinuxArm64 => "aarch64-unknown-linux-gnu",
                     made_remote::protocol::RemoteTarget::MacosX64 => "x86_64-apple-darwin",
                     made_remote::protocol::RemoteTarget::MacosArm64 => "aarch64-apple-darwin",
-                }
+                })
             }
-            _ => {
-                return Err(
-                    "Grok SSH stays hidden until this server's own detection succeeds.".to_owned(),
-                )
-            }
+            _ => None,
         };
-        if !self.remote_grok_provisioned.contains(&id) {
-            return Err(
-                "Open this server's remote workspace first so Made can provision or verify its private companion; the Grok plugin install needs that staged helper."
-                    .to_owned(),
-            );
+        if let Some(target) = target {
+            self.start_remote_grok_install(id, target);
         }
-        registry
-            .set_grok_consent(id, Some(crate::APP_VERSION.to_owned()))
-            .map_err(|error| error.to_string())?;
-        self.remote_grok_install_refusals.retain(|key| *key != id);
-        let metadata = snapshot.server().metadata().clone();
-        // Re-approving this server replaces only its own attempt. Another
-        // server's in-flight attempt is never cancelled or overwritten.
-        if let Some((_, previous, _)) = self
+    }
+
+    /// Start the official Grok plugin install for one server on a worker, as
+    /// soon as the owning tab's companion was staged or verified and its own
+    /// detection found grok. There is no prompt or approval: staging consent
+    /// already authorized the private companion, and a server whose consent
+    /// was refused or whose update is unapproved never reaches this. The
+    /// remote side is idempotent and failure is recorded, not retried here.
+    fn start_remote_grok_install(&mut self, id: made_remote::protocol::AuthorityId, target: &str) {
+        if self
             .remote_grok_install_attempts
-            .iter_mut()
-            .find(|(key, ..)| *key == id)
+            .iter()
+            .any(|(key, ..)| *key == id)
         {
-            previous.cancel();
+            return;
         }
-        self.remote_grok_install_attempts
-            .retain(|(key, ..)| *key != id);
-        self.drop_card(|card| card.install() == Some(id));
-        self.upsert_remote_grok_install(id, RemoteGrokInstallState::Running);
+        let Some(metadata) = self
+            .ssh
+            .as_ref()
+            .ok()
+            .and_then(|registry| registry.snapshot(id).ok())
+            .map(|snapshot| snapshot.server().metadata().clone())
+        else {
+            return;
+        };
+        // A re-run only re-verifies: an installed plugin is never shown as
+        // installing again. Only a missing or failed outcome becomes Running.
+        if !matches!(
+            self.remote_grok_install_state(id),
+            Some(RemoteGrokInstallState::Succeeded)
+        ) {
+            self.upsert_remote_grok_install(id, RemoteGrokInstallState::Running);
+        }
         let secret = crate::credential_cache::AttemptSecret::new(
             crate::credential_cache::CacheKey::new(id, &metadata),
         );
@@ -851,36 +922,16 @@ impl AppModel {
             ),
             secret,
         ));
-        self.push_integration_diagnostics();
-        self.ssh_info(
-            "Approved for this server and version. Installing the official Grok Build plugin.",
-        );
-        Ok(())
-    }
-
-    /// Refuse the Grok plugin install for this session: no consent is stored,
-    /// nothing is staged or invoked, and the inventory tier keeps working.
-    pub fn refuse_remote_grok_install(&mut self, id: made_remote::protocol::AuthorityId) {
-        if !self.remote_grok_install_refusals.contains(&id) {
-            self.remote_grok_install_refusals.push(id);
+        if let Some((_, count)) = self
+            .remote_grok_install_requests
+            .iter_mut()
+            .find(|(key, _)| *key == id)
+        {
+            *count = count.saturating_add(1);
+        } else {
+            self.remote_grok_install_requests.push((id, 1));
         }
-        self.ssh_info(
-            "Refused. Nothing was installed or written; session follow uses the remote inventory.",
-        );
-    }
-
-    /// Withdraw a previously granted per-server/version consent. No further
-    /// install may start; an already-installed plugin is never uninstalled.
-    pub fn withdraw_remote_grok_install(
-        &mut self,
-        id: made_remote::protocol::AuthorityId,
-    ) -> Result<(), String> {
-        let registry = self.ssh.as_mut().map_err(|error| error.clone())?;
-        registry
-            .set_grok_consent(id, None)
-            .map_err(|error| error.to_string())?;
-        self.ssh_info("Consent withdrawn. Nothing was uninstalled; no further install can start.");
-        Ok(())
+        self.push_integration_diagnostics();
     }
 
     fn upsert_remote_grok_install(
@@ -899,83 +950,93 @@ impl AppModel {
         }
     }
 
+    /// Record a finished attempt's outcome. A failed re-verification never
+    /// overwrites a recorded success: Made never uninstalls, so the plugin an
+    /// earlier run installed is still there.
+    fn record_remote_grok_install_result(
+        &mut self,
+        id: made_remote::protocol::AuthorityId,
+        state: RemoteGrokInstallState,
+    ) {
+        if matches!(state, RemoteGrokInstallState::Failed { .. })
+            && matches!(
+                self.remote_grok_install_state(id),
+                Some(RemoteGrokInstallState::Succeeded)
+            )
+        {
+            return;
+        }
+        self.upsert_remote_grok_install(id, state);
+    }
+
     /// Poll every bounded remote Grok install attempt without waiting for any.
     /// Attempts are per-authority and independent: one finishing, prompting,
     /// or failing never touches another server's attempt or recorded outcome.
+    /// The outcome is reported only through the Grok diagnostics row.
     fn poll_remote_grok_install(&mut self) {
-        if self.ssh_card.is_none() {
-            // One auth card slot per frame; other attempts keep their prompts
-            // queued until the slot frees.
-            for (authority, attempt, _) in &self.remote_grok_install_attempts {
-                if let Some(prompt) = attempt.poll_prompt() {
-                    self.ssh_card = Some(PromptCard::Install(*authority, prompt));
-                    break;
-                }
+        // A background install never asks the user anything and never takes
+        // the SSH card slot: a cached server password answers its own login,
+        // and any other prompt (key passphrase, host key, one-time code)
+        // cancels it with a bounded reason.
+        let mut interactive = Vec::new();
+        for (authority, attempt, secret) in &mut self.remote_grok_install_attempts {
+            let Some(prompt) = attempt.poll_prompt() else {
+                continue;
+            };
+            if let Some(answer) = secret.on_prompt(&prompt) {
+                attempt.answer(prompt.id, Some(answer));
+            } else {
+                attempt.cancel();
+                interactive.push(*authority);
             }
         }
         let mut finished = Vec::new();
         self.remote_grok_install_attempts
-            .retain_mut(|(authority, attempt, secret)| match attempt.poll() {
-                Some(result) => {
-                    // A typed password is cached only after authentication.
-                    match &result {
-                        Ok(_) => secret.authenticated(),
-                        Err(error) => secret.failed(Some(error.class)),
-                    }
-                    finished.push((*authority, result));
-                    false
+            .retain_mut(|(authority, attempt, secret)| {
+                if interactive.contains(authority) {
+                    secret.failed(None);
+                    return false;
                 }
-                None => true,
+                match attempt.poll() {
+                    Some(result) => {
+                        // A typed password is cached only after authentication.
+                        match &result {
+                            Ok(_) => secret.authenticated(),
+                            Err(error) => secret.failed(Some(error.class)),
+                        }
+                        finished.push((*authority, result));
+                        false
+                    }
+                    None => true,
+                }
             });
-        let any_finished = !finished.is_empty();
+        let any_finished = !finished.is_empty() || !interactive.is_empty();
+        for authority in interactive {
+            self.record_remote_grok_install_result(
+                authority,
+                RemoteGrokInstallState::Failed {
+                    reason: Some("needs-interactive-auth"),
+                },
+            );
+        }
         for (authority, result) in finished {
-            self.drop_card(|card| card.install() == Some(authority));
-            match result {
-                Ok(report) => {
-                    let state = match report.outcome {
-                        crate::ssh_servers::GrokInstallOutcome::Installed
-                        | crate::ssh_servers::GrokInstallOutcome::Skipped => {
-                            RemoteGrokInstallState::Succeeded
-                        }
-                        crate::ssh_servers::GrokInstallOutcome::Failed => {
-                            RemoteGrokInstallState::Failed {
-                                reason: report.reason.as_deref().and_then(known_install_reason),
-                            }
-                        }
-                    };
-                    let reason_text = match (&report.reason, report.outcome) {
-                        (Some(reason), _) => format!(" The server reported: {reason}."),
-                        (None, crate::ssh_servers::GrokInstallOutcome::Failed) => String::new(),
-                        _ => String::new(),
-                    };
-                    let notice = match state {
-                    RemoteGrokInstallState::Succeeded => format!(
-                        "The Grok Build plugin is installed. Plugin hooks apply only to Grok sessions started after the install.{reason_text}"
-                    ),
-                    RemoteGrokInstallState::Failed { .. } => format!(
-                        "The Grok Build plugin install failed. Session follow keeps the remote inventory tier.{reason_text}"
-                    ),
-                    RemoteGrokInstallState::Running => String::new(),
-                };
-                    let info = !matches!(state, RemoteGrokInstallState::Failed { .. });
-                    self.upsert_remote_grok_install(authority, state);
-                    if info {
-                        self.ssh_info(notice)
-                    } else {
-                        self.ssh_notice = Some(notice)
+            let state = match result {
+                Ok(report) => match report.outcome {
+                    crate::ssh_servers::GrokInstallOutcome::Installed
+                    | crate::ssh_servers::GrokInstallOutcome::Skipped => {
+                        RemoteGrokInstallState::Succeeded
                     }
-                }
-                Err(error) => {
-                    self.upsert_remote_grok_install(
-                        authority,
-                        RemoteGrokInstallState::Failed { reason: None },
-                    );
-                    self.ssh_notice = Some(format!(
-                    "The Grok Build plugin install failed. Session follow keeps the remote inventory tier. {}",
-                    error.detail
-                ));
-                }
-            }
+                    crate::ssh_servers::GrokInstallOutcome::Failed => {
+                        RemoteGrokInstallState::Failed {
+                            reason: report.reason.as_deref().and_then(known_install_reason),
+                        }
+                    }
+                },
+                Err(error) => RemoteGrokInstallState::Failed {
+                    reason: Some(install_error_reason(error.class)),
+                },
+            };
+            self.record_remote_grok_install_result(authority, state);
         }
         if any_finished {
             self.push_integration_diagnostics();
@@ -992,27 +1053,28 @@ impl AppModel {
     pub(crate) fn push_integration_diagnostics(&mut self) {
         let mut provisioned = Vec::new();
         let mut unprovisioned = Vec::new();
+        // Tabs whose staged or verified companion and own grok detection make
+        // the automatic install applicable, with the tab's own target.
+        let mut installable = Vec::new();
         for (id, workbench) in &mut self.workspaces {
             if workbench.is_remote() {
                 // BEGIN remote-path (AIA-02)
                 if let Some(authority) = workbench.remote_authority() {
                     if workbench.remote_companion_provisioned() {
                         provisioned.push(authority);
+                        if workbench.remote_grok_detected() {
+                            if let Some(target) = workbench.remote_target() {
+                                installable.push((authority, target.to_owned()));
+                            }
+                        }
                     } else {
                         unprovisioned.push(authority);
                     }
                 }
                 // A remote tab's Grok Build row is driven by its own server
                 // state: its launch detection, this tab's transport and the
-                // per-server install outcome and consent. The host phase never
-                // applies to it.
-                let consented = workbench
-                    .remote_authority()
-                    .and_then(|authority| {
-                        let snapshot = self.ssh.as_ref().ok()?.snapshot(authority).ok()?;
-                        Some(snapshot.server().allows_grok_install(crate::APP_VERSION))
-                    })
-                    .unwrap_or(false);
+                // per-server install outcome. The host phase never applies
+                // to it.
                 let install = workbench
                     .remote_authority()
                     .and_then(|authority| {
@@ -1022,7 +1084,7 @@ impl AppModel {
                             .map(|(_, state)| *state)
                     })
                     .map(RemoteGrokInstallState::outcome);
-                workbench.set_remote_grok_row(remote_grok_row_for(consented, install, workbench));
+                workbench.set_remote_grok_row(remote_grok_row_for(install, workbench));
                 // END remote-path
                 continue;
             }
@@ -1036,9 +1098,20 @@ impl AppModel {
         self.remote_grok_provisioned.retain(|authority| {
             !unprovisioned.contains(authority) || provisioned.contains(authority)
         });
+        let mut newly_provisioned = Vec::new();
         for authority in provisioned {
             if !self.remote_grok_provisioned.contains(&authority) {
                 self.remote_grok_provisioned.push(authority);
+                newly_provisioned.push(authority);
+            }
+        }
+        // The install follows a newly staged or verified companion only, so a
+        // failed attempt is never retried in a loop; a later attach or
+        // verification that provisions the companion again may run it once
+        // more, and the remote side skips it when nothing is missing.
+        for (authority, target) in installable {
+            if newly_provisioned.contains(&authority) {
+                self.start_remote_grok_install(authority, &target);
             }
         }
         // END remote-path
@@ -1059,10 +1132,6 @@ impl AppModel {
         let notice = notice.into();
         self.ssh_info = Some(notice.clone());
         self.ssh_notice = Some(notice);
-    }
-
-    pub(crate) fn ssh_registry(&self) -> Result<&ServerRegistry<PrivateMetadataStorage>, &str> {
-        self.ssh.as_ref().map_err(String::as_str)
     }
 
     pub fn ssh_notice(&self) -> Option<&str> {
@@ -1383,21 +1452,6 @@ impl AppModel {
         let text = std::mem::take(&mut self.prompt_draft);
         let reply = CardReply::new(card.prompt(), accept, &text);
         match card {
-            PromptCard::Install(owner, prompt) => {
-                if let Some((_, attempt, attempt_secret)) = self
-                    .remote_grok_install_attempts
-                    .iter_mut()
-                    .find(|(key, ..)| *key == owner)
-                {
-                    // Held only once the install took it; cached on success.
-                    if reply.live && attempt.answer(prompt.id, reply.answer) && reply.typed {
-                        attempt_secret.typed(&prompt, &text);
-                    }
-                    if reply.stop {
-                        attempt.cancel();
-                    }
-                }
-            }
             PromptCard::Probe(ticket, prompt) => {
                 self.answer_probe_card(
                     ticket,
@@ -1638,11 +1692,17 @@ impl AppModel {
         if self.workspace(id).is_none() {
             return false;
         }
+        // Every selection path keeps a group's selected member focused.
+        self.tab_strip.focus(id);
         if self.workspace(id).is_some_and(Workbench::is_remote) {
             if let Some(workbench) = self.workbench_mut() {
                 workbench.set_visible(false);
             }
             self.active = Some(id);
+            // A remote tab has no local launch plan to restore, so leaving
+            // the picker surface is explicit: otherwise `launch` stays on the
+            // picker and the Open workspace card never closes.
+            self.leave_picker_for_remote();
             self.reset_ui_focus = true;
             if let Some(workbench) = self.workbench_mut() {
                 workbench.set_visible(true);
@@ -1703,6 +1763,7 @@ impl AppModel {
             return false;
         };
         let (_, mut workbench) = self.workspaces.remove(index);
+        let outcome = self.tab_strip.close(id);
         self.workspace_sources.retain(|(key, _)| *key != id);
         if let Some(watch) = workbench.take_remote_close() {
             self.remote_closes.push(watch);
@@ -1716,11 +1777,8 @@ impl AppModel {
         if self.active == Some(id) {
             self.reset_ui_focus = true;
             self.active = None;
-            if let Some((next, _)) = self
-                .workspaces
-                .get(index.min(self.workspaces.len().saturating_sub(1)))
-            {
-                self.switch_workspace(*next);
+            if let Some(next) = outcome.selected_after {
+                self.switch_workspace(next);
             } else {
                 self.begin_new_workspace();
             }
@@ -1745,13 +1803,6 @@ impl AppModel {
             .expect("workspace identity exhausted");
         if workbench.is_remote() {
             // BEGIN remote-path (AIA-02)
-            let consented = workbench
-                .remote_authority()
-                .and_then(|authority| {
-                    let snapshot = self.ssh.as_ref().ok()?.snapshot(authority).ok()?;
-                    Some(snapshot.server().allows_grok_install(crate::APP_VERSION))
-                })
-                .unwrap_or(false);
             let install = workbench
                 .remote_authority()
                 .and_then(|authority| {
@@ -1761,7 +1812,7 @@ impl AppModel {
                         .map(|(_, state)| *state)
                 })
                 .map(RemoteGrokInstallState::outcome);
-            workbench.set_remote_grok_row(remote_grok_row_for(consented, install, &workbench));
+            workbench.set_remote_grok_row(remote_grok_row_for(install, &workbench));
             // END remote-path
         } else {
             for state in self.app_states.iter() {
@@ -1775,6 +1826,7 @@ impl AppModel {
         workbench.set_visible(false);
         workbench.set_visible(true);
         self.workspaces.push((id, workbench));
+        self.tab_strip.open(id);
         self.workspace_sources.push((id, source));
         self.active = Some(id);
         self.reset_ui_focus = true;
@@ -1798,6 +1850,35 @@ impl AppModel {
     /// Store the one-shot native backdrop result supplied by the window shell.
     pub fn set_native_backdrop(&mut self, status: NativeBackdropStatus) {
         self.native_backdrop = status;
+    }
+
+    /// The family whose title-bar chrome is drawn. Tests set another family to
+    /// exercise the caption buttons and the resize ring on any host.
+    pub fn set_chrome_family(&mut self, family: PlatformFamily) {
+        self.chrome_family = family;
+    }
+
+    /// Publish the measured macOS strip inset (`window_chrome::traffic_light_inset`).
+    pub fn set_traffic_light_inset(&mut self, inset: f32) {
+        self.traffic_light_inset = Some(inset);
+    }
+
+    /// The title-bar geometry of this frame, from the window size and state.
+    pub fn chrome_layout(&self, ctx: &egui::Context) -> ChromeLayout {
+        let window = ctx.content_rect();
+        let layout = theme::Layout::for_window(window.width(), window.height());
+        ChromeLayout::new(
+            self.chrome_family,
+            window,
+            &layout,
+            ViewportFacts::read(ctx),
+            self.traffic_light_inset,
+        )
+    }
+
+    /// Drain the requests that need the native window (zoom on macOS).
+    pub fn take_window_requests(&mut self) -> Vec<WindowRequest> {
+        std::mem::take(&mut self.window_requests)
     }
 
     /// Open an already validated plan, for example a selected picker entry.
@@ -2349,13 +2430,28 @@ impl AppModel {
         theme::sync_text_color_transfer(ui.ctx());
         ui::install_ssh_field_focus(ui.ctx());
         self.sync_screen(ui.ctx());
+        let chrome = self.chrome_layout(ui.ctx());
+        window_chrome::paint_outline(ui, &chrome);
+        self.screen_ui(ui, &chrome);
+        // Registered last, so the ring beats whatever card, tab or terminal
+        // reaches into its 6px; popups and tooltips sit in higher layers.
+        window_chrome::resize_ring(ui, &chrome);
+    }
+
+    /// The current screen under the title bar.
+    fn screen_ui(&mut self, ui: &mut egui::Ui, chrome: &ChromeLayout) {
         if self.is_picker() {
             ui::picker_ui(self, ui);
+            self.finish_band(ui, chrome, &[]);
             return;
         }
-        if ui::workspace_strip(self, ui) {
+        let strip = ui::workspace_strip(self, ui, chrome);
+        if strip.about {
             self.show_about = !self.show_about;
         }
+        // The caption buttons follow the strip, so they come after the
+        // Explorer toggle in Tab order.
+        self.finish_band(ui, chrome, &strip.extents);
         self.sync_screen(ui.ctx());
         if self.is_picker() {
             return;
@@ -2389,6 +2485,13 @@ impl AppModel {
         if !actions.is_empty() {
             let ctx = ui.ctx().clone();
             self.handle_update_actions(&ctx, &actions);
+        }
+    }
+
+    /// Register the window-drag handles and the caption buttons.
+    fn finish_band(&mut self, ui: &mut egui::Ui, chrome: &ChromeLayout, extents: &[egui::Rect]) {
+        if let Some(request) = window_chrome::after_strip(ui, chrome, extents) {
+            self.window_requests.push(request);
         }
     }
 
@@ -4439,7 +4542,6 @@ impl AppModel {
                 PromptCard::Probe(ticket, prompt) => {
                     (0, ticket.authority, ticket.attempt, prompt.id)
                 }
-                PromptCard::Install(authority, prompt) => (1, *authority, 0, prompt.id),
             });
         }
         let screen = self.screen.as_ref()?;
@@ -4566,34 +4668,25 @@ impl AppModel {
     }
 }
 
-/// The SSH card shown for a connection test or an install, always with the
-/// attempt that emitted it: no card exists without its owner.
+/// The SSH card shown for a connection test, always with the attempt that
+/// emitted it: no card exists without its owner.
 enum PromptCard {
     /// Emitted by the connection test with this ticket.
     Probe(
         crate::ssh_servers::ProbeTicket,
         made_platform::ssh_askpass::PromptRequest,
     ),
-    /// Emitted by this server's install attempt.
-    Install(AuthorityId, made_platform::ssh_askpass::PromptRequest),
 }
 
 impl PromptCard {
     fn prompt(&self) -> &made_platform::ssh_askpass::PromptRequest {
         match self {
-            Self::Probe(_, prompt) | Self::Install(_, prompt) => prompt,
+            Self::Probe(_, prompt) => prompt,
         }
     }
 
     fn is_probe(&self) -> bool {
         matches!(self, Self::Probe(..))
-    }
-
-    fn install(&self) -> Option<AuthorityId> {
-        match self {
-            Self::Install(authority, _) => Some(*authority),
-            Self::Probe(..) => None,
-        }
     }
 }
 
@@ -4603,9 +4696,6 @@ type PromptIdentity = (u8, AuthorityId, u64, u64);
 /// How one answer to a card is delivered.
 struct CardReply {
     class: crate::remote_session::SshPromptClass,
-    /// The prompt is still within its deadline; an expired one is never
-    /// answered.
-    live: bool,
     answer: Option<made_platform::ssh_askpass::PromptAnswer>,
     /// A typed password the owner may cache once it authenticates.
     typed: bool,
@@ -4626,7 +4716,6 @@ impl CardReply {
         let secret = matches!(class, SshPromptClass::Secret { .. });
         let live = !crate::credential_cache::expired(prompt);
         Self {
-            live,
             answer: given
                 .then(|| made_platform::ssh_askpass::PromptAnswer::new(answer).ok())
                 .flatten(),
@@ -4839,6 +4928,63 @@ mod tests {
     use super::*;
     use made_platform::native_backdrop::NativeBackdropKind;
 
+    const FAMILIES: [PlatformFamily; 3] = [
+        PlatformFamily::MacOs,
+        PlatformFamily::Windows,
+        PlatformFamily::Linux,
+    ];
+
+    #[test]
+    fn native_options_macos_keeps_the_frame_and_extends_content_under_a_transparent_title_bar() {
+        let viewport = native_options_for(PlatformFamily::MacOs).viewport;
+        assert_ne!(viewport.decorations, Some(false), "the traffic lights stay");
+        assert_eq!(viewport.fullsize_content_view, Some(true));
+        assert_eq!(
+            viewport.titlebar_shown,
+            Some(false),
+            "a transparent title bar"
+        );
+        assert_eq!(
+            viewport.title_shown,
+            Some(false),
+            "the title text is hidden"
+        );
+        assert_ne!(viewport.titlebar_buttons_shown, Some(false));
+    }
+
+    #[test]
+    fn native_options_windows_and_linux_have_no_decorations() {
+        for family in [PlatformFamily::Windows, PlatformFamily::Linux] {
+            let viewport = native_options_for(family).viewport;
+            assert_eq!(viewport.decorations, Some(false), "{family:?}");
+            assert_eq!(viewport.fullsize_content_view, None, "{family:?}");
+            assert_eq!(viewport.titlebar_shown, None, "{family:?}");
+            assert_eq!(viewport.title_shown, None, "{family:?}");
+        }
+    }
+
+    #[test]
+    fn native_options_every_family_keeps_the_title_size_and_transparency() {
+        for family in FAMILIES {
+            let options = native_options_for(family);
+            let viewport = &options.viewport;
+            assert_eq!(viewport.title.as_deref(), Some("Made"), "{family:?}");
+            assert_eq!(viewport.min_inner_size, Some(egui::vec2(720.0, 480.0)));
+            assert_eq!(viewport.inner_size, Some(egui::vec2(1280.0, 800.0)));
+            assert_eq!(viewport.transparent, Some(theme::TRANSLUCENT_WINDOW));
+            assert!(viewport.icon.is_some());
+            assert!(!options.clipboard_shortcuts);
+        }
+        // The shipped options are the current family's.
+        let current = native_options();
+        let expected = native_options_for(PlatformFamily::current());
+        assert_eq!(current.viewport.decorations, expected.viewport.decorations);
+        assert_eq!(
+            current.viewport.fullsize_content_view,
+            expected.viewport.fullsize_content_view
+        );
+    }
+
     #[test]
     fn native_backdrop_status_is_stored_and_exposed() {
         if crate::isolated_home::isolated(
@@ -4880,6 +5026,68 @@ mod tests {
         assert_eq!(model.native_backdrop().reason(), "test status");
 
         model.shutdown();
+    }
+
+    #[test]
+    fn the_remote_cleanup_notice_floats_in_the_corner_not_in_the_strip() {
+        if crate::isolated_home::isolated(
+            "app::tests::the_remote_cleanup_notice_floats_in_the_corner_not_in_the_strip",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let picker = crate::WorkspacePicker::new(temp.path()).unwrap();
+        let mut model = AppModel::from_launch(
+            crate::workspace::WorkspaceLaunch::Picker {
+                picker,
+                error: None,
+            },
+            AppOptions::new(),
+        );
+        let (sender, watch) = mpsc::channel();
+        model.remote_closes.push(watch);
+        sender
+            .send(crate::remote_session::CloseReport::Unconfirmed)
+            .unwrap();
+        model.poll_remote_closes();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        // The first pass only sizes the floating area.
+        let mut output = ctx.run_ui(raw.clone(), |ui| {
+            let chrome = model.chrome_layout(ui.ctx());
+            crate::ui::workspace_strip(&mut model, ui, &chrome);
+        });
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(raw, |ui| {
+            let chrome = model.chrome_layout(ui.ctx());
+            crate::ui::workspace_strip(&mut model, ui, &chrome);
+        });
+        output.textures_delta.clear();
+        fn find(shape: &egui::Shape) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == "remote cleanup unconfirmed" => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                _ => None,
+            }
+        }
+        let rect = output
+            .shapes
+            .iter()
+            .find_map(|clipped| find(&clipped.shape))
+            .expect("the notice is painted");
+        assert!(
+            rect.top() > 700.0 && rect.left() < 100.0,
+            "the notice sits in the bottom-left corner, not under the tab strip: {rect:?}"
+        );
     }
 
     #[test]
@@ -5463,6 +5671,58 @@ mod tests {
         assert!(painted(&mut fixture).iter().any(|text| text == EMPTY));
     }
 
+    /// Open workspace over a server already running a remote tab, folder
+    /// browsed: the close control and Escape both return to that tab.
+    #[test]
+    fn open_workspace_over_a_used_ssh_server_closes_with_the_control_and_escape() {
+        if crate::isolated_home::isolated(
+            "app::tests::open_workspace_over_a_used_ssh_server_closes_with_the_control_and_escape",
+        ) {
+            return;
+        }
+        use crate::remote_workspace::RemoteWorkspace;
+        use made_remote::protocol::{Identity, TabCapability};
+
+        let mut fixture = Fixture::opened(None, Some("/home/me"));
+        fixture.list("/home/me", &["/home/me/app"]);
+        let workspace = RemoteWorkspace::new(
+            Identity {
+                authority: fixture.id,
+                tab: TabCapability::random().unwrap(),
+                epoch: 1,
+                generation: 1,
+            },
+            path("/home/me/app"),
+        )
+        .unwrap();
+        fixture
+            .model
+            .attach_remote_model(fixture.id, workspace, false)
+            .unwrap();
+        let remote = fixture.model.active_workspace_id().unwrap();
+        assert!(!fixture.model.is_picker());
+
+        for escape in [false, true] {
+            fixture.model.begin_new_workspace();
+            fixture.sync();
+            assert!(fixture.model.is_picker());
+            fixture.model.screen_select_host(HostId::Ssh(fixture.id));
+            fixture.sync();
+            frame(&mut fixture, Vec::new());
+            if escape {
+                press(&mut fixture, egui::Key::Escape);
+            } else {
+                assert!(fixture.model.close_picker());
+                frame(&mut fixture, Vec::new());
+            }
+            assert!(
+                !fixture.model.is_picker(),
+                "the card closes (escape: {escape})"
+            );
+            assert_eq!(fixture.model.active_workspace_id(), Some(remote));
+        }
+    }
+
     #[test]
     fn a_connection_failure_dismisses_with_escape_and_clears_on_host_change_or_success() {
         if crate::isolated_home::isolated("app::tests::a_connection_failure_dismisses_with_escape_and_clears_on_host_change_or_success") {
@@ -5604,10 +5864,8 @@ mod tests {
         fixture.model.screen_test_host(fixture.id);
         fixture.model.cancel_ssh_probe();
         assert_eq!(fixture.model.screen_test_report(), None);
-        fixture.model.refuse_remote_grok_install(fixture.id);
-        assert_eq!(fixture.model.screen_test_report(), None);
         let text = frame_text(&mut fixture, Vec::new());
-        for wording in ["cancelled", "Refused", "approved", "forgotten"] {
+        for wording in ["cancelled", "approved", "forgotten"] {
             assert!(!text.contains(wording), "{wording}: {text}");
         }
         // A failure afterwards is still shown.
@@ -5838,6 +6096,33 @@ mod tests {
         frame(&mut fixture, vec![enter(false)]);
         assert_eq!(fixture.model.screen_test_report(), None);
         assert!(fixture.model.is_picker());
+    }
+
+    #[test]
+    fn enter_in_the_password_field_submits_like_continue() {
+        if crate::isolated_home::isolated(
+            "app::tests::enter_in_the_password_field_submits_like_continue",
+        ) {
+            return;
+        }
+        let mut fixture = Fixture::staging(None);
+        fixture.stage().prompts.send(prompt(1, PASSWORD)).unwrap();
+        for _ in 0..2 {
+            frame(&mut fixture, Vec::new());
+        }
+        assert!(fixture.model.screen_prompt().is_some());
+        *fixture.model.prompt_draft() = "secret".to_owned();
+        let field = crate::ui::ssh_field_id("screen-prompt");
+        fixture.ctx.memory_mut(|memory| memory.request_focus(field));
+        frame(&mut fixture, Vec::new());
+        assert_eq!(
+            fixture.stage().answer(),
+            None,
+            "nothing is sent before Enter"
+        );
+        press(&mut fixture, egui::Key::Enter);
+        assert_eq!(fixture.stage().answer(), Some((1, true)));
+        assert!(fixture.model.screen_prompt().is_none());
     }
 
     #[test]
@@ -6578,67 +6863,6 @@ mod tests {
     }
 
     #[test]
-    fn an_install_prompt_is_answered_by_its_install_never_the_pending_probe() {
-        if crate::isolated_home::isolated(
-            "app::tests::an_install_prompt_is_answered_by_its_install_never_the_pending_probe",
-        ) {
-            return;
-        }
-        let mut fixture = Fixture::new(None, false);
-        // A connection test for X is pending.
-        fixture.model.screen_select_host(HostId::Ssh(fixture.id));
-        assert!(fixture.model.probe.is_some());
-        // An install on another server Y holds the shown password prompt.
-        let other = AuthorityId([0x59; 16]);
-        fixture.model.ssh_card = Some(PromptCard::Install(other, prompt(7, PASSWORD)));
-        *fixture.model.prompt_draft() = "secret of y".to_owned();
-        fixture.model.submit_ssh_prompt(true);
-        assert_eq!(
-            fixture.probe().answer(),
-            None,
-            "Y's password never reaches X's probe"
-        );
-        fixture
-            .probe()
-            .done
-            .send(Ok(ProbeReport {
-                capabilities: capabilities(),
-                claude: false,
-            }))
-            .unwrap();
-        fixture.model.poll_ssh_probe();
-        assert!(
-            !crate::credential_cache::cached(fixture.id),
-            "Y's password is never cached under X"
-        );
-        // Host-key answers route by owner too: refusing Y's key leaves X's
-        // probe alone.
-        let mut fixture = Fixture::new(None, false);
-        fixture.model.screen_select_host(HostId::Ssh(fixture.id));
-        fixture.model.ssh_card = Some(PromptCard::Install(
-            other,
-            prompt(
-                8,
-                "The authenticity of host 'y.invalid' can't be established.",
-            ),
-        ));
-        fixture.model.submit_ssh_prompt(false);
-        assert!(fixture.model.probe.is_some(), "X's probe keeps running");
-        assert!(!fixture.probe().cancelled.load(Ordering::Acquire));
-        assert_eq!(fixture.probe().answer(), None);
-        fixture.model.ssh_card = Some(PromptCard::Install(
-            other,
-            prompt(
-                9,
-                "@@@@@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @",
-            ),
-        ));
-        fixture.model.submit_ssh_prompt(false);
-        assert!(fixture.model.probe.is_some(), "X's probe keeps running");
-        assert!(!fixture.probe().cancelled.load(Ordering::Acquire));
-    }
-
-    #[test]
     fn a_stale_card_of_a_replaced_probe_is_never_answered_or_cached() {
         if crate::isolated_home::isolated(
             "app::tests::a_stale_card_of_a_replaced_probe_is_never_answered_or_cached",
@@ -6687,60 +6911,226 @@ mod tests {
         assert!(fixture.model.ssh_card.is_none());
     }
 
-    #[test]
-    fn an_install_card_left_by_an_ended_install_never_reaches_the_probe() {
-        if crate::isolated_home::isolated(
-            "app::tests::an_install_card_left_by_an_ended_install_never_reaches_the_probe",
-        ) {
-            return;
-        }
-        let mut fixture = Fixture::new(None, false);
-        // A connection test for X is pending.
-        fixture.model.screen_select_host(HostId::Ssh(fixture.id));
-        let other = AuthorityId([0x59; 16]);
-        // Y's install shows a card, then finishes or is re-approved: the
-        // install path drops its card and draft in the same place.
-        fixture.model.ssh_card = Some(PromptCard::Install(other, prompt(7, PASSWORD)));
-        *fixture.model.prompt_draft() = "half of y".to_owned();
+    /// Register a scripted background install for the fixture's server.
+    fn scripted_install(
+        fixture: &mut Fixture,
+    ) -> crate::ssh_servers::ScriptedAttempt<crate::ssh_servers::GrokInstallReport> {
+        let (attempt, script) = crate::ssh_servers::scripted_grok_install();
+        let secret = crate::credential_cache::AttemptSecret::new(fixture.key());
         fixture
             .model
-            .drop_card(|card| card.install() == Some(other));
-        assert!(fixture.model.screen_prompt().is_none(), "the card is gone");
-        assert!(fixture.model.prompt_draft().is_empty());
-        // Even had the card stayed, its answer has only its install to go to.
-        fixture.model.ssh_card = Some(PromptCard::Install(other, prompt(8, PASSWORD)));
-        *fixture.model.prompt_draft() = "secret of y".to_owned();
-        fixture.model.screen_answer_prompt(true);
-        assert_eq!(fixture.probe().answer(), None, "X's probe got nothing");
+            .remote_grok_install_attempts
+            .push((fixture.id, attempt, secret));
         fixture
-            .probe()
-            .done
-            .send(Ok(ProbeReport {
-                capabilities: capabilities(),
-                claude: false,
-            }))
-            .unwrap();
-        fixture.model.poll_ssh_probe();
-        assert!(!crate::credential_cache::cached(fixture.id));
+            .model
+            .upsert_remote_grok_install(fixture.id, RemoteGrokInstallState::Running);
+        script
     }
 
     #[test]
-    fn declining_an_install_card_leaves_the_connection_test_running() {
+    fn a_background_install_never_shows_a_card_and_fails_on_an_unanswerable_prompt() {
+        if crate::isolated_home::isolated("app::tests::a_background_install_never_shows_a_card_and_fails_on_an_unanswerable_prompt") {
+            return;
+        }
+        for text in [
+            "Enter passphrase for key '/home/me/.ssh/id_ed25519': ",
+            "The authenticity of host 'lab.invalid' can't be established.",
+            "Verification code: ",
+        ] {
+            let mut fixture = Fixture::new(None, false);
+            let script = scripted_install(&mut fixture);
+            script.prompts.send(prompt(1, text)).unwrap();
+            fixture.model.poll_remote_grok_install();
+            assert!(
+                fixture.model.ssh_card.is_none(),
+                "{text}: the install never takes the card slot"
+            );
+            assert!(
+                fixture.model.screen_prompt().is_none(),
+                "{text}: no prompt reaches the user"
+            );
+            assert!(
+                script.cancelled.load(Ordering::Acquire),
+                "{text}: the attempt is cancelled"
+            );
+            assert!(!fixture.model.remote_grok_install_running(fixture.id));
+            assert_eq!(
+                fixture.model.remote_grok_install_state(fixture.id),
+                Some(RemoteGrokInstallState::Failed {
+                    reason: Some("needs-interactive-auth")
+                }),
+                "{text}"
+            );
+            assert_eq!(script.answer(), None, "{text}: nothing is answered");
+        }
+    }
+
+    #[test]
+    fn a_background_install_answers_its_login_from_the_password_cache_without_a_card() {
+        if crate::isolated_home::isolated("app::tests::a_background_install_answers_its_login_from_the_password_cache_without_a_card") {
+            return;
+        }
+        let mut fixture = Fixture::new(None, false);
+        crate::credential_cache::remember(&fixture.key(), "cached");
+        let script = scripted_install(&mut fixture);
+        script.prompts.send(prompt(1, PASSWORD)).unwrap();
+        fixture.model.poll_remote_grok_install();
+        assert!(fixture.model.ssh_card.is_none());
+        assert_eq!(script.answer(), Some((1, true)), "the cached password");
+        assert!(fixture.model.remote_grok_install_running(fixture.id));
+        // A second password prompt means the cached value was rejected: the
+        // install fails instead of asking.
+        script.prompts.send(prompt(2, PASSWORD)).unwrap();
+        fixture.model.poll_remote_grok_install();
+        assert!(fixture.model.ssh_card.is_none());
+        assert_eq!(
+            fixture.model.remote_grok_install_state(fixture.id),
+            Some(RemoteGrokInstallState::Failed {
+                reason: Some("needs-interactive-auth")
+            })
+        );
+        crate::credential_cache::forget_server(fixture.id);
+    }
+
+    #[test]
+    fn a_failed_install_attempt_records_a_bounded_reason_never_the_detail() {
         if crate::isolated_home::isolated(
-            "app::tests::declining_an_install_card_leaves_the_connection_test_running",
+            "app::tests::a_failed_install_attempt_records_a_bounded_reason_never_the_detail",
+        ) {
+            return;
+        }
+        for (class, reason) in [
+            (SshFailureClass::Timeout, "timeout"),
+            (SshFailureClass::Cancelled, "cancelled"),
+            (SshFailureClass::AuthFailed, "auth-failed"),
+            (SshFailureClass::UnknownHost, "host-key-unverified"),
+            (SshFailureClass::ChangedHostKey, "host-key-unverified"),
+            (SshFailureClass::Other, "ssh-failed"),
+        ] {
+            let mut fixture = Fixture::new(None, false);
+            let script = scripted_install(&mut fixture);
+            script
+                .done
+                .send(Err(AttemptError {
+                    class,
+                    detail: "raw detail at /home/me with secret".to_owned(),
+                    fingerprint: None,
+                }))
+                .unwrap();
+            fixture.model.poll_remote_grok_install();
+            assert_eq!(
+                fixture.model.remote_grok_install_state(fixture.id),
+                Some(RemoteGrokInstallState::Failed {
+                    reason: Some(reason)
+                }),
+                "{class:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_reverification_keeps_a_recorded_success() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_failed_reverification_keeps_a_recorded_success",
         ) {
             return;
         }
         let mut fixture = Fixture::new(None, false);
-        fixture.model.screen_select_host(HostId::Ssh(fixture.id));
-        let other = AuthorityId([0x5a; 16]);
-        fixture.model.ssh_card = Some(PromptCard::Install(other, prompt(3, PASSWORD)));
-        fixture.model.screen_answer_prompt(false);
-        assert!(fixture.model.probe.is_some(), "X's test keeps running");
-        assert!(!fixture.probe().cancelled.load(Ordering::Acquire));
-        fixture.sync();
-        assert_eq!(fixture.connection(), HostConnection::Connecting);
-        assert!(fixture.model.ssh_card.is_none());
+        let id = fixture.id;
+        fixture
+            .model
+            .hold_remote_grok_install(id, crate::app::RemoteGrokInstallHold::Succeeded);
+        // The re-run fails with an SSH error, a companion failure report and
+        // an unanswerable prompt: none of them changes the recorded success.
+        let script = scripted_install(&mut fixture);
+        fixture
+            .model
+            .upsert_remote_grok_install(id, RemoteGrokInstallState::Succeeded);
+        script
+            .done
+            .send(Err(AttemptError {
+                class: SshFailureClass::Timeout,
+                detail: String::new(),
+                fingerprint: None,
+            }))
+            .unwrap();
+        fixture.model.poll_remote_grok_install();
+        assert_eq!(
+            fixture.model.remote_grok_install_state(id),
+            Some(RemoteGrokInstallState::Succeeded)
+        );
+        let script = scripted_install(&mut fixture);
+        fixture
+            .model
+            .upsert_remote_grok_install(id, RemoteGrokInstallState::Succeeded);
+        script
+            .prompts
+            .send(prompt(1, "Enter passphrase for key 'k': "))
+            .unwrap();
+        fixture.model.poll_remote_grok_install();
+        assert_eq!(
+            fixture.model.remote_grok_install_state(id),
+            Some(RemoteGrokInstallState::Succeeded)
+        );
+        // A failure after a failure still records the latest reason.
+        fixture
+            .model
+            .upsert_remote_grok_install(id, RemoteGrokInstallState::Failed { reason: None });
+        let script = scripted_install(&mut fixture);
+        fixture
+            .model
+            .upsert_remote_grok_install(id, RemoteGrokInstallState::Failed { reason: None });
+        script
+            .done
+            .send(Err(AttemptError {
+                class: SshFailureClass::Timeout,
+                detail: String::new(),
+                fingerprint: None,
+            }))
+            .unwrap();
+        fixture.model.poll_remote_grok_install();
+        assert_eq!(
+            fixture.model.remote_grok_install_state(id),
+            Some(RemoteGrokInstallState::Failed {
+                reason: Some("timeout")
+            })
+        );
+    }
+
+    #[test]
+    fn a_rerun_never_demotes_an_installed_outcome_but_retries_a_failed_one() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_rerun_never_demotes_an_installed_outcome_but_retries_a_failed_one",
+        ) {
+            return;
+        }
+        let mut fixture = Fixture::new(None, false);
+        let id = fixture.id;
+        fixture
+            .model
+            .hold_remote_grok_install(id, crate::app::RemoteGrokInstallHold::Succeeded);
+        fixture
+            .model
+            .start_remote_grok_install(id, "x86_64-unknown-linux-gnu");
+        assert!(fixture.model.remote_grok_install_running(id));
+        assert_eq!(
+            fixture.model.remote_grok_install_state(id),
+            Some(RemoteGrokInstallState::Succeeded),
+            "a re-verification is not an install in progress"
+        );
+        // A failed outcome does become Running again on the next run.
+        fixture.model.remote_grok_install_attempts.clear();
+        fixture.model.hold_remote_grok_install(
+            id,
+            crate::app::RemoteGrokInstallHold::Failed { reason: None },
+        );
+        fixture
+            .model
+            .start_remote_grok_install(id, "x86_64-unknown-linux-gnu");
+        assert_eq!(
+            fixture.model.remote_grok_install_state(id),
+            Some(RemoteGrokInstallState::Running)
+        );
     }
 
     #[test]
@@ -6847,30 +7237,15 @@ mod tests {
         *fixture.model.prompt_draft() = "for two".to_owned();
         fixture.sync();
         fixture.model.screen.as_mut().unwrap().prompt = None;
-        fixture.model.ssh_card = Some(PromptCard::Install(
-            AuthorityId([0x61; 16]),
+        fixture.model.ssh_card = Some(PromptCard::Probe(
+            crate::ssh_servers::ProbeTicket {
+                authority: AuthorityId([0x61; 16]),
+                attempt: 1,
+            },
             prompt(2, PASSWORD),
         ));
         fixture.sync();
         assert!(fixture.model.prompt_draft().is_empty());
-    }
-
-    #[test]
-    fn an_install_prompt_password_is_not_cached_before_authentication() {
-        if crate::isolated_home::isolated(
-            "app::tests::an_install_prompt_password_is_not_cached_before_authentication",
-        ) {
-            return;
-        }
-        let mut fixture = Fixture::new(None, true);
-        fixture.model.ssh_selected = Some(fixture.id);
-        fixture.model.ssh_card = Some(PromptCard::Install(fixture.id, prompt(1, PASSWORD)));
-        *fixture.model.prompt_draft() = "typed".to_owned();
-        fixture.model.submit_ssh_prompt(true);
-        assert!(
-            !crate::credential_cache::cached(fixture.id),
-            "the install attempt has not authenticated"
-        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# 0013: Editable Preview and the First Workspace and Git Writes
+# 0014: Editable Preview and the First Workspace and Git Writes
 
 **Status:** Accepted 2026-11-28 (change still active). Contract: the change [`explorer-editing-and-git-actions`](../../specs/changes/explorer-editing-and-git-actions/spec.md); alternatives and reasoning are in its [design](../../specs/changes/explorer-editing-and-git-actions/design.md) and [proposal](../../specs/changes/explorer-editing-and-git-actions/proposal.md).
 

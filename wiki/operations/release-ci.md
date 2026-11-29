@@ -48,22 +48,22 @@ DISPLAY=127.0.0.1:99 LIBGL_ALWAYS_SOFTWARE=1 WINIT_UNIX_BACKEND=x11 \
 
 ## Releases
 
-Releases are produced only by pushing a `v<major>.<minor>.<patch>` tag; branch pushes and pull requests never create or modify a release. `[workspace.package].version` in `Cargo.toml` is the single version source, and `ci.yml` fails on any drift of the other sites.
+Releases are produced only by pushing a `v<major>.<minor>.<patch>` tag; branch pushes and pull requests never create or modify a release. `[workspace.package].version` in `Cargo.toml` is the single version source, and `ci.yml` fails on any drift of the other sites. Committed sources always carry the placeholder `0.0.0-dev` at every version site; a release takes its version from the tag alone and no version is ever committed.
 
-### Bump and release
+### Cut a release
 
-Every release, including one that only ships companion changes, must bump the version: the client sends the SSH Claude Code operations to any supervisor whose `helper_version` is at least its own, so a same-version supervisor started from older artifacts would pass that gate (accepted residual, see [Claude Code SSH](../integration/claude-code.md#ssh)).
+Releases are strictly increasing, so a supervisor staged from an older release is always older than the app (see [Claude Code SSH](../integration/claude-code.md#ssh)); the tag decides the version, so there is no bump pull request.
 
-`main` accepts changes only through pull requests, so a release bump is a pull request too:
-
-1. Create a branch from `main` and run `scripts/bump-version.sh X.Y.Z` (stable versions only). It rewrites the workspace version, `plugins/opencode-made/package.json` and `package-lock.json` (through `npm version`), the plugin's `PLUGIN_VERSION`, `plugins/grok-made/plugin.json` and the README `appVersion` example, refreshes `Cargo.lock` through cargo and runs `.github/scripts/check-versions.py`.
-2. Commit, push the branch and open a pull request against `main`; merge it once its checks are green.
-3. On the updated `main`, tag the merge commit and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-4. CI then runs, in order: the version gate (`release-gate.py`: refuses prerelease or build tags, a version not greater than the newest published stable release, an already published tag, or any version-site disagreement); the SSH companions and the release build and Velopack pack for Windows x64, macOS arm64, macOS x64 and Linux x64 with the glibc 2.35, `NEEDED`, import and minimum-OS checks; the installed-layout smoke of every target and macOS form; then the publish job waits for approval in the `release` environment.
+1. Merge the release content to `main` through a pull request, as for any change.
+2. Wait until CI on that merge commit is green. The gate does not check CI status; this wait is the maintainer's responsibility.
+3. Tag that commit and push the tag: `git tag vX.Y.Z <sha> && git push origin vX.Y.Z` (stable versions only; `<sha>` must be on `main`).
+4. CI then runs, in order: the version gate (`release-gate.py`: refuses prerelease or build tags, a tag whose commit is not an ancestor of `origin/main`, a version not greater than the newest published stable release, an already published tag, or any version-site disagreement); the SSH companions and the release build and Velopack pack for Windows x64, macOS arm64, macOS x64 and Linux x64 with the glibc 2.35, `NEEDED`, import and minimum-OS checks; the installed-layout smoke of every target and macOS form; then the publish job waits for approval in the `release` environment.
 5. Approve the pending `release` deployment (the run's **Review deployments** button). Publish then removes any stale draft, creates the draft with every asset and `SHA256SUMS` and notes from `.github/release-notes.md`, publishes it with `make_latest=true`, and runs the post-publish upgrade check from the previous release. A failure before publish leaves at most an unpublished draft.
 6. A failed upgrade check is remedied by publishing a fixed, newer release. The failing release is never modified or replaced.
 
-If the gate refuses the tag, read its message, fix the sites with the bump script (through a pull request) or choose a higher version, then delete the refused tag locally and remotely (`git tag -d vX.Y.Z && git push origin :refs/tags/vX.Y.Z`) before tagging again. Never re-tag a version that was published.
+Stamping: `.github/scripts/stamp-release-version.sh` runs `scripts/bump-version.sh` with the tag's version inside the runner checkout, then `check-versions.py --tag`. It runs in every release job that builds, packs or gates (the `release.yml` gate, build and publish jobs, and the `ci-ssh-remote.yml` companion jobs when `inputs.release` is set) and is never committed or pushed. `bump-version.sh` is a CI stamping tool: maintainers do not run it and open no bump pull request. A prerelease or build tag fails at the stamp step with the script's usage message.
+
+If the gate refuses the tag, read its message, then delete the refused tag locally and remotely (`git tag -d vX.Y.Z && git push origin :refs/tags/vX.Y.Z`) and tag again: a commit not yet on `main` needs merging first, a version that is not greater needs a higher one. Never re-tag a version that was published.
 
 ### App icon
 

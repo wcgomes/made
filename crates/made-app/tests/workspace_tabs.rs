@@ -3358,136 +3358,15 @@ fn grok_ssh_requires_detection_and_launches_remote_grok_directly() {
     );
 }
 
-#[test]
-fn grok_install_consent_is_explicit_bounded_and_withdrawable() {
-    if isolated("grok_install_consent_is_explicit_bounded_and_withdrawable") {
-        return;
-    }
+/// A grok-capable saved server whose own probe detected grok.
+fn grok_server(model: &mut AppModel, name: &str, grok: bool) -> made_remote::protocol::AuthorityId {
     use made_app::ssh_servers::ServerMetadata;
     use made_remote::protocol::{Capabilities, RemoteTarget};
 
-    let capabilities = Capabilities {
-        grok: true,
-        ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
-    };
-    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
     let id = model
         .add_ssh_metadata(ServerMetadata {
-            display_name: "Grok server".into(),
-            host: "grok-server".into(),
-            user: None,
-            port: None,
-            key_file: None,
-            initial_directory: None,
-        })
-        .expect("server metadata saves");
-    model
-        .hold_ssh_probe_result(id, Ok(capabilities))
-        .expect("probe result records");
-
-    let ctx = egui::Context::default();
-    let poll_until = |model: &mut AppModel, ready: &dyn Fn(&AppModel) -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            model.logic(&ctx);
-            if ready(model) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("the model did not reach the expected state");
-    };
-
-    // Before any approval nothing is installed and no attempt is running.
-    assert!(!model.remote_grok_consent_granted(id).unwrap());
-    assert!(model.remote_grok_install_state(id).is_none());
-    assert!(!model.remote_grok_install_running(id));
-
-    // Refusal stores nothing and starts nothing.
-    model.refuse_remote_grok_install(id);
-    assert!(model.remote_grok_install_refused(id));
-    assert!(!model.remote_grok_consent_granted(id).unwrap());
-    assert!(model.remote_grok_install_state(id).is_none());
-
-    // A fresh server has no staged helper, so approval stays gated until this
-    // session verifies a provisioned or reused companion.
-    assert!(!model.remote_grok_install_ready(id));
-    assert!(model.approve_remote_grok_install(id).is_err());
-    assert!(!model.remote_grok_install_running(id));
-    assert!(!model.remote_grok_consent_granted(id).unwrap());
-    model.hold_remote_companion_provisioned(id);
-    assert!(model.remote_grok_install_ready(id));
-
-    // Approval persists the per-server/version consent and starts the bounded
-    // attempt. In this environment the attempt fails closed (no packaged
-    // askpass); the failure is honest and consent stays recorded.
-    model.approve_remote_grok_install(id).expect("approve");
-    assert!(
-        model.remote_grok_consent_granted(id).unwrap(),
-        "approval persists the consent"
-    );
-    assert!(
-        model.remote_grok_install_running(id),
-        "the bounded attempt starts only after approval"
-    );
-    poll_until(&mut model, &|model: &AppModel| {
-        !matches!(
-            model.remote_grok_install_state(id),
-            Some(made_app::app::RemoteGrokInstallState::Running)
-        )
-    });
-    assert!(
-        matches!(
-            model.remote_grok_install_state(id),
-            Some(made_app::app::RemoteGrokInstallState::Failed { .. })
-        ),
-        "the attempt fails closed without the packaged helper: {:?}",
-        model.remote_grok_install_state(id)
-    );
-    assert!(
-        model.remote_grok_consent_granted(id).unwrap(),
-        "a failed install never revokes the recorded approval"
-    );
-    let notice = model.ssh_notice().unwrap_or_default();
-    assert!(
-        notice.contains("install failed"),
-        "the failure is disclosed honestly: {notice}"
-    );
-
-    // Withdrawal removes the consent; no further install may start.
-    model.withdraw_remote_grok_install(id).expect("withdraw");
-    assert!(!model.remote_grok_consent_granted(id).unwrap());
-    assert!(!model.remote_grok_install_refused(id));
-
-    // A server without detected grok refuses approval outright.
-    let other = model
-        .add_ssh_metadata(ServerMetadata {
-            display_name: "Plain server".into(),
-            host: "plain-server".into(),
-            user: None,
-            port: None,
-            key_file: None,
-            initial_directory: None,
-        })
-        .expect("server metadata saves");
-    assert!(model.approve_remote_grok_install(other).is_err());
-    assert!(!model.remote_grok_consent_granted(other).unwrap());
-    assert!(model.remote_grok_install_state(other).is_none());
-}
-
-#[test]
-fn grok_install_approval_is_gated_until_the_companion_is_provisioned() {
-    if isolated("grok_install_approval_is_gated_until_the_companion_is_provisioned") {
-        return;
-    }
-    use made_app::ssh_servers::ServerMetadata;
-    use made_remote::protocol::{Capabilities, RemoteTarget};
-
-    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
-    let id = model
-        .add_ssh_metadata(ServerMetadata {
-            display_name: "Grok server".into(),
-            host: "grok-server".into(),
+            display_name: name.into(),
+            host: name.into(),
             user: None,
             port: None,
             key_file: None,
@@ -3498,79 +3377,22 @@ fn grok_install_approval_is_gated_until_the_companion_is_provisioned() {
         .hold_ssh_probe_result(
             id,
             Ok(Capabilities {
-                grok: true,
+                grok,
                 ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
             }),
         )
         .expect("probe result records");
-
-    // A fresh server has no helper for `GrokPluginInstall` to exec.
-    assert!(!model.remote_grok_install_ready(id));
-    let error = model
-        .approve_remote_grok_install(id)
-        .expect_err("a missing companion must gate approval");
-    assert!(
-        error.contains("private companion"),
-        "the gate names the missing requirement: {error}"
-    );
-    assert!(!model.remote_grok_consent_granted(id).unwrap());
-    assert!(!model.remote_grok_install_running(id));
-    assert!(model.remote_grok_install_state(id).is_none());
-
-    // A provisioned or reused companion makes this authority independently
-    // approvable and starts the bounded fixed install.
-    model.hold_remote_companion_provisioned(id);
-    assert!(model.remote_grok_install_ready(id));
-    model
-        .approve_remote_grok_install(id)
-        .expect("a provisioned companion allows approval");
-    assert!(model.remote_grok_consent_granted(id).unwrap());
-    assert!(model.remote_grok_install_running(id));
-    assert!(matches!(
-        model.remote_grok_install_state(id),
-        Some(made_app::app::RemoteGrokInstallState::Running)
-    ));
+    id
 }
 
 #[test]
-fn grok_install_attempts_stay_independent_across_servers() {
-    if isolated("grok_install_attempts_stay_independent_across_servers") {
+fn grok_install_starts_automatically_once_per_staged_or_reused_companion() {
+    if isolated("grok_install_starts_automatically_once_per_staged_or_reused_companion") {
         return;
     }
-    use made_app::ssh_servers::ServerMetadata;
-    use made_remote::protocol::{Capabilities, RemoteTarget};
-
-    let capabilities = Capabilities {
-        grok: true,
-        ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
-    };
     let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
-    let server_a = model
-        .add_ssh_metadata(ServerMetadata {
-            display_name: "Grok A".into(),
-            host: "grok-a".into(),
-            user: None,
-            port: None,
-            key_file: None,
-            initial_directory: None,
-        })
-        .expect("server metadata saves");
-    model
-        .hold_ssh_probe_result(server_a, Ok(capabilities.clone()))
-        .expect("probe result records");
-    let server_b = model
-        .add_ssh_metadata(ServerMetadata {
-            display_name: "Grok B".into(),
-            host: "grok-b".into(),
-            user: None,
-            port: None,
-            key_file: None,
-            initial_directory: None,
-        })
-        .expect("server metadata saves");
-    model
-        .hold_ssh_probe_result(server_b, Ok(capabilities))
-        .expect("probe result records");
+    let id = grok_server(&mut model, "grok-server", true);
+    let plain = grok_server(&mut model, "plain-server", false);
 
     let ctx = egui::Context::default();
     let poll_until = |model: &mut AppModel, ready: &dyn Fn(&AppModel) -> bool| {
@@ -3585,23 +3407,97 @@ fn grok_install_attempts_stay_independent_across_servers() {
         panic!("the model did not reach the expected state");
     };
 
-    // Approving A starts A's own bounded attempt once its companion is
-    // provisioned or verified in this session.
-    model.hold_remote_companion_provisioned(server_a);
-    model
-        .approve_remote_grok_install(server_a)
-        .expect("approve A");
+    // Nothing is installed and no attempt runs before a companion exists:
+    // a refused or cancelled staging consent never provisions one.
+    for _ in 0..3 {
+        model.logic(&ctx);
+    }
+    assert_eq!(model.remote_grok_install_requests(id), 0);
+    assert!(model.remote_grok_install_state(id).is_none());
+    assert!(!model.remote_grok_install_running(id));
+
+    // A staged or reused companion plus detected grok starts the bounded
+    // attempt by itself: no approval, no stored consent, no card. In this
+    // environment it fails closed (no packaged askpass), honestly.
+    model.hold_remote_companion_provisioned(id, true);
+    assert_eq!(model.remote_grok_install_requests(id), 1);
+    assert!(model.remote_grok_install_running(id));
+    assert!(matches!(
+        model.remote_grok_install_state(id),
+        Some(made_app::app::RemoteGrokInstallState::Running)
+    ));
+    poll_until(&mut model, &|model: &AppModel| {
+        !model.remote_grok_install_running(id)
+    });
+    assert!(
+        matches!(
+            model.remote_grok_install_state(id),
+            Some(made_app::app::RemoteGrokInstallState::Failed { .. })
+        ),
+        "the attempt fails closed without the packaged helper: {:?}",
+        model.remote_grok_install_state(id)
+    );
+
+    // The failure is not retried in a loop: frames and repeated verification
+    // of the same provisioned companion start nothing.
+    for _ in 0..5 {
+        model.logic(&ctx);
+    }
+    model.hold_remote_companion_provisioned(id, true);
+    assert_eq!(model.remote_grok_install_requests(id), 1);
+    assert!(!model.remote_grok_install_running(id));
+
+    // Only a later explicit attach or verification, after the companion was
+    // not provisioned (for example an awaiting update), may run it again.
+    model.hold_remote_companion_provisioned(id, false);
+    model.logic(&ctx);
+    assert_eq!(model.remote_grok_install_requests(id), 1);
+    model.hold_remote_companion_provisioned(id, true);
+    assert_eq!(model.remote_grok_install_requests(id), 2);
+    poll_until(&mut model, &|model: &AppModel| {
+        !model.remote_grok_install_running(id)
+    });
+
+    // No detected grok means nothing to install into.
+    model.hold_remote_companion_provisioned(plain, true);
+    model.logic(&ctx);
+    assert_eq!(model.remote_grok_install_requests(plain), 0);
+    assert!(model.remote_grok_install_state(plain).is_none());
+    assert!(!model.remote_grok_install_running(plain));
+}
+
+#[test]
+fn grok_install_attempts_stay_independent_across_servers() {
+    if isolated("grok_install_attempts_stay_independent_across_servers") {
+        return;
+    }
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    let server_a = grok_server(&mut model, "grok-a", true);
+    let server_b = grok_server(&mut model, "grok-b", true);
+
+    let ctx = egui::Context::default();
+    let poll_until = |model: &mut AppModel, ready: &dyn Fn(&AppModel) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            model.logic(&ctx);
+            if ready(model) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the model did not reach the expected state");
+    };
+
+    // Each server's own companion starts its own bounded attempt.
+    model.hold_remote_companion_provisioned(server_a, true);
     assert!(model.remote_grok_install_running(server_a));
 
-    // Approving B must not cancel or overwrite A's in-flight attempt: SSH
+    // Provisioning B must not cancel or overwrite A's in-flight attempt: SSH
     // tabs are independent servers.
-    model.hold_remote_companion_provisioned(server_b);
-    model
-        .approve_remote_grok_install(server_b)
-        .expect("approve B");
+    model.hold_remote_companion_provisioned(server_b, true);
     assert!(
         model.remote_grok_install_running(server_a),
-        "approving B must not cancel A's in-flight attempt"
+        "B's install must not cancel A's in-flight attempt"
     );
     assert!(model.remote_grok_install_running(server_b));
     assert!(
@@ -3609,24 +3505,15 @@ fn grok_install_attempts_stay_independent_across_servers() {
             model.remote_grok_install_state(server_a),
             Some(made_app::app::RemoteGrokInstallState::Running)
         ),
-        "A's record stays honest while B is approved: {:?}",
+        "A's record stays honest while B starts: {:?}",
         model.remote_grok_install_state(server_a)
     );
-    assert!(model.remote_grok_consent_granted(server_a).unwrap());
-    assert!(model.remote_grok_consent_granted(server_b).unwrap());
 
     // Both attempts finish on their own, each result recorded against its
     // own authority. In this environment both fail closed (no packaged
-    // askpass); the failure is honest and both consents stay recorded.
+    // askpass).
     poll_until(&mut model, &|model: &AppModel| {
-        !matches!(
-            model.remote_grok_install_state(server_a),
-            Some(made_app::app::RemoteGrokInstallState::Running)
-        ) && !matches!(
-            model.remote_grok_install_state(server_b),
-            Some(made_app::app::RemoteGrokInstallState::Running)
-        ) && !model.remote_grok_install_running(server_a)
-            && !model.remote_grok_install_running(server_b)
+        !model.remote_grok_install_running(server_a) && !model.remote_grok_install_running(server_b)
     });
     for (server, name) in [(server_a, "A"), (server_b, "B")] {
         assert!(
@@ -3637,35 +3524,16 @@ fn grok_install_attempts_stay_independent_across_servers() {
             "{name}'s attempt fails closed without the packaged helper: {:?}",
             model.remote_grok_install_state(server)
         );
-        assert!(
-            model.remote_grok_consent_granted(server).unwrap(),
-            "{name}'s failed install never revokes its recorded approval"
-        );
+        assert_eq!(model.remote_grok_install_requests(server), 1);
     }
 
-    // Withdrawing A touches neither B's consent nor B's recorded outcome.
-    model
-        .withdraw_remote_grok_install(server_a)
-        .expect("withdraw A");
-    assert!(!model.remote_grok_consent_granted(server_a).unwrap());
-    assert!(
-        model.remote_grok_consent_granted(server_b).unwrap(),
-        "withdrawing A must not withdraw B"
-    );
-    assert!(matches!(
-        model.remote_grok_install_state(server_b),
-        Some(made_app::app::RemoteGrokInstallState::Failed { .. })
-    ));
-
-    // Re-approving B replaces only B's own attempt; A's outcome stays.
-    model
-        .approve_remote_grok_install(server_b)
-        .expect("re-approve B");
+    // Re-verifying B alone runs B's attempt again and leaves A's outcome.
+    model.hold_remote_companion_provisioned(server_b, false);
+    model.hold_remote_companion_provisioned(server_b, true);
     assert!(model.remote_grok_install_running(server_b));
-    assert!(
-        !model.remote_grok_install_running(server_a),
-        "A has no attempt after it finished"
-    );
+    assert!(!model.remote_grok_install_running(server_a));
+    assert_eq!(model.remote_grok_install_requests(server_a), 1);
+    assert_eq!(model.remote_grok_install_requests(server_b), 2);
     assert!(matches!(
         model.remote_grok_install_state(server_a),
         Some(made_app::app::RemoteGrokInstallState::Failed { .. })
@@ -3673,10 +3541,6 @@ fn grok_install_attempts_stay_independent_across_servers() {
     poll_until(&mut model, &|model: &AppModel| {
         !model.remote_grok_install_running(server_b)
     });
-    assert!(matches!(
-        model.remote_grok_install_state(server_b),
-        Some(made_app::app::RemoteGrokInstallState::Failed { .. })
-    ));
 }
 
 fn remote_update_model(
@@ -3686,12 +3550,13 @@ fn remote_update_model(
     made_remote::protocol::AuthorityId,
     made_app::app::WorkspaceId,
 ) {
-    remote_update_model_for(name, false)
+    remote_update_model_for(name, false, false)
 }
 
 fn remote_update_model_for(
     name: &str,
     claude: bool,
+    grok: bool,
 ) -> (
     AppModel,
     made_remote::protocol::AuthorityId,
@@ -3739,16 +3604,21 @@ fn remote_update_model_for(
         RemotePath::new(b"/project".to_vec()).unwrap(),
     )
     .unwrap();
-    if claude {
+    if claude || grok {
         model
             .hold_ssh_probe_result(
                 id,
-                Ok(made_remote::protocol::Capabilities::new(
-                    made_remote::protocol::RemoteTarget::LinuxX64,
-                    "probe",
-                )),
+                Ok(made_remote::protocol::Capabilities {
+                    grok,
+                    ..made_remote::protocol::Capabilities::new(
+                        made_remote::protocol::RemoteTarget::LinuxX64,
+                        "probe",
+                    )
+                }),
             )
             .expect("probe result records");
+    }
+    if claude {
         model
             .hold_ssh_claude_detection(id, true)
             .expect("detection records");
@@ -3781,11 +3651,9 @@ fn same_version_update_waits_for_separate_approval_and_reports_the_real_reason()
     if isolated("same_version_update_waits_for_separate_approval_and_reports_the_real_reason") {
         return;
     }
-    let (mut model, authority, remote_id) = remote_update_model("update-boundary");
-    // An earlier successful stage is no longer a usable install path once this
-    // attempt reports the same-version mismatch.
-    model.hold_remote_companion_provisioned(authority);
-    assert!(model.remote_grok_install_ready(authority));
+    let (mut model, authority, remote_id) = remote_update_model_for("update-boundary", false, true);
+    assert!(model.remote_grok_detected_on(authority).unwrap());
+    assert_eq!(model.remote_grok_install_requests(authority), 0);
     model
         .workspace_mut(remote_id)
         .unwrap()
@@ -3812,7 +3680,10 @@ fn same_version_update_waits_for_separate_approval_and_reports_the_real_reason()
         "the actual companion update reason must survive: {:?}",
         workbench.remote_detail()
     );
-    assert!(!model.remote_grok_install_ready(authority));
+    // The staged package is not trusted while the update is unapproved, so
+    // the automatic Grok install has not been requested.
+    assert_eq!(model.remote_grok_install_requests(authority), 0);
+    assert!(model.remote_grok_install_state(authority).is_none());
 
     // A pre-attach stage failure has no tree to show and must not spin.
     let projection = workbench.remote_workspace().unwrap().projection();
@@ -3876,10 +3747,12 @@ fn same_version_update_waits_for_separate_approval_and_reports_the_real_reason()
         &mut model,
         made_app::integrations::grok::GrokDiagnosticsHold::NotOnPath,
     );
-    assert!(
-        model.remote_grok_install_ready(authority),
-        "a successful matching update stage makes the current path install-ready"
+    assert_eq!(
+        model.remote_grok_install_requests(authority),
+        1,
+        "the approved update, once swapped and verified, requests the install once"
     );
+    assert!(model.remote_grok_install_running(authority));
     // Release the queued attach result now that the stage-success transition
     // has been observed; the frame loop consumes it and the thread exits.
     model.logic(&ctx);
@@ -3897,11 +3770,63 @@ fn same_version_update_waits_for_separate_approval_and_reports_the_real_reason()
 }
 
 #[test]
+fn staged_or_reused_companion_requests_the_grok_install_only_when_grok_was_detected() {
+    if isolated("staged_or_reused_companion_requests_the_grok_install_only_when_grok_was_detected")
+    {
+        return;
+    }
+    use made_app::integrations::grok::{hold_diagnostics, GrokDiagnosticsHold};
+
+    // Staged (or exactly reused: the stage reports the same success) with
+    // detected grok: one request, with no approval anywhere.
+    let (mut model, authority, remote_id) = remote_update_model_for("grok-staged", false, true);
+    assert!(model.remote_grok_detected_on(authority).unwrap());
+    hold_diagnostics(&mut model, GrokDiagnosticsHold::NotOnPath);
+    assert_eq!(
+        model.remote_grok_install_requests(authority),
+        0,
+        "nothing is installed before the companion is staged or verified"
+    );
+    model
+        .workspace_mut(remote_id)
+        .unwrap()
+        .deliver_stage_result(Ok(()));
+    hold_diagnostics(&mut model, GrokDiagnosticsHold::NotOnPath);
+    assert_eq!(model.remote_grok_install_requests(authority), 1);
+    assert!(model.remote_grok_install_running(authority));
+    // Further frames with the same provisioned companion never re-request.
+    hold_diagnostics(&mut model, GrokDiagnosticsHold::NotOnPath);
+    assert_eq!(model.remote_grok_install_requests(authority), 1);
+    drop(model);
+
+    // Refused or cancelled staging consent: no companion, no request.
+    let (mut model, authority, _remote_id) = remote_update_model_for("grok-refused", false, true);
+    model.deny_remote_provision();
+    hold_diagnostics(&mut model, GrokDiagnosticsHold::NotOnPath);
+    assert_eq!(model.remote_grok_install_requests(authority), 0);
+    assert!(model.remote_grok_install_state(authority).is_none());
+    assert!(!model.remote_grok_install_running(authority));
+    drop(model);
+
+    // No detected grok: a staged companion has nothing to install into.
+    let (mut model, authority, remote_id) = remote_update_model("grok-absent");
+    assert!(!model.remote_grok_detected_on(authority).unwrap_or(false));
+    model
+        .workspace_mut(remote_id)
+        .unwrap()
+        .deliver_stage_result(Ok(()));
+    hold_diagnostics(&mut model, GrokDiagnosticsHold::NotOnPath);
+    assert_eq!(model.remote_grok_install_requests(authority), 0);
+    assert!(model.remote_grok_install_state(authority).is_none());
+    drop(model);
+}
+
+#[test]
 fn update_refusal_writes_nothing_and_failed_update_keeps_retry_actionable() {
     if isolated("update_refusal_writes_nothing_and_failed_update_keeps_retry_actionable") {
         return;
     }
-    let (mut model, authority, remote_id) = remote_update_model("update-refusal");
+    let (mut model, authority, remote_id) = remote_update_model_for("update-refusal", false, true);
     model
         .workspace_mut(remote_id)
         .unwrap()
@@ -3912,7 +3837,7 @@ fn update_refusal_writes_nothing_and_failed_update_keeps_retry_actionable() {
     assert!(!workbench.remote_needs_update());
     assert!(!workbench.remote_update_approved());
     assert!(!workbench.companion_spawn_requested());
-    assert!(!model.remote_grok_install_ready(authority));
+    assert_eq!(model.remote_grok_install_requests(authority), 0);
     assert!(
         workbench
             .remote_detail()
@@ -4193,7 +4118,7 @@ fn claude_ssh_against_an_out_of_date_companion_requires_the_ssh_06_update() {
     if isolated("claude_ssh_against_an_out_of_date_companion_requires_the_ssh_06_update") {
         return;
     }
-    let (mut model, authority, remote_id) = remote_update_model_for("claude-update", true);
+    let (mut model, authority, remote_id) = remote_update_model_for("claude-update", true, false);
     assert_eq!(
         model.workspace(remote_id).unwrap().terminal_target(),
         TerminalTarget::RemoteClaude { authority },

@@ -69,12 +69,26 @@ pub struct ClaudeDiagnosticsInputs {
     /// A session-level `app=claude-code` emission arrived since that Claude
     /// Code started. A capability probe alone does not count.
     pub protocol_observed: bool,
+    /// A remote tab attached to a Claude Code session that was already live
+    /// before the attach. Always false for a local tab and for a remote
+    /// Claude Code that started after the attach.
+    pub live_at_attach: bool,
+    /// How long ago the first hook-derived event arrived after that attach;
+    /// `None` until one does.
+    pub hook_event_age: Option<std::time::Duration>,
 }
 
 /// The Claude Code row: the first state that applies.
 pub fn claude_diagnostics_row(inputs: &ClaudeDiagnosticsInputs) -> ClaudeDiagnosticsReport {
     use crate::diagnostics::DiagnosticsPill::{Degraded, Inactive, Ready};
     const HOOKS: &str = "Claude Code session-status hooks are unavailable.";
+    // A session live before the attach emits nothing until its next state
+    // change; the wait ends at a protocol status, or one grace period after
+    // the first hook-derived event of the attachment.
+    let awaiting_status = inputs.live_at_attach
+        && inputs.live_session
+        && !inputs.protocol_observed
+        && inputs.hook_event_age.is_none_or(|age| age < CLAUDE_GRACE);
     let waiting = !inputs.live_session || !inputs.protocol_observed;
     let (pill, sentence) = match inputs.phase {
         ClaudeDiagnosticsPhase::Checking => (Inactive, "Checking for Claude Code."),
@@ -83,6 +97,10 @@ pub fn claude_diagnostics_row(inputs: &ClaudeDiagnosticsInputs) -> ClaudeDiagnos
         ClaudeDiagnosticsPhase::Available if !inputs.present => {
             (Inactive, "Claude Code is not running.")
         }
+        ClaudeDiagnosticsPhase::Available if awaiting_status => (
+            Inactive,
+            "Waiting for Claude Code status; it appears after the next interaction.",
+        ),
         ClaudeDiagnosticsPhase::Available if waiting && inputs.present_for < CLAUDE_GRACE => {
             (Inactive, "Claude Code is starting.")
         }

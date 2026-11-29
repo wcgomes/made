@@ -1,7 +1,8 @@
 //! Install the shipped `grok-made` package after PATH detection reports grok.
 //!
-//! The lookup itself stays metadata-only. This worker compares dotted numeric
-//! `plugin.json` versions and, when the installed copy is missing or older,
+//! The lookup itself stays metadata-only. This worker compares `plugin.json`
+//! versions by their dotted numeric core (a prerelease or build suffix is
+//! ignored) and, when the installed copy is missing or older,
 //! runs `grok plugin install <absolute shipped path> --trust`. It never edits
 //! `config.toml` and never runs from an explicit catalog.
 
@@ -153,7 +154,9 @@ fn install_shipped_plugin(grok: &Path, package: &Path) -> bool {
 }
 
 fn parse_dotted_version(text: &str) -> Option<Vec<u64>> {
-    let text = text.trim();
+    // A pre-release or build suffix (the `0.0.0-dev` development placeholder)
+    // does not change the numeric core that orders versions.
+    let text = text.trim().split(['-', '+']).next()?;
     if text.is_empty() {
         return None;
     }
@@ -212,7 +215,14 @@ mod tests {
         assert_eq!(cmp_dotted(&older, &shipped), Ordering::Less);
         assert_eq!(cmp_dotted(&equal_short, &shipped), Ordering::Equal);
         assert_eq!(cmp_dotted(&newer, &shipped), Ordering::Greater);
-        assert!(parse_dotted_version("0.10.0-beta").is_none());
+        // The development placeholder and other suffixes order by their core.
+        assert_eq!(parse_dotted_version("0.0.0-dev").unwrap(), vec![0, 0, 0]);
+        assert_eq!(
+            parse_dotted_version("0.10.0-beta+7").unwrap(),
+            vec![0, 10, 0]
+        );
+        assert!(parse_dotted_version("-dev").is_none());
+        assert!(parse_dotted_version("beta").is_none());
         assert!(parse_dotted_version("").is_none());
     }
 

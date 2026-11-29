@@ -874,8 +874,8 @@ pub struct RemoteOpenCodeReport {
 /// Derive the owning tab's Grok Build row.
 ///
 /// Every value comes from the owning tab's own remote state: its launch
-/// detection, the per-server install outcome, the per-server/version consent,
-/// the tab's transport attachment and its own failure detail. A failure while
+/// detection, the per-server automatic install outcome, the tab's transport
+/// attachment and its own failure detail. A failure while
 /// probing, staging, opening the companion or launching outranks the generic
 /// transport row so the row names what actually failed; a later transport loss
 /// while the tab was attached is still reported as transport. When nothing is
@@ -887,7 +887,6 @@ pub fn remote_grok_row(
     failed_detail: Option<&str>,
     detected: bool,
     install: Option<RemoteGrokInstallOutcome>,
-    consented: bool,
     running_or_open: bool,
 ) -> RemoteGrokReport {
     use crate::integrations::grok::diagnostics::GrokDiagnosticsRow;
@@ -915,17 +914,24 @@ pub fn remote_grok_row(
     if !running_or_open {
         return RemoteGrokReport::from(GrokDiagnosticsRow::NOT_RUNNING);
     }
-    // A successful install stays ready even if consent was later withdrawn:
-    // Made never uninstalls, so the hooks remain in the user's Grok home.
-    if matches!(install, Some(RemoteGrokInstallOutcome::Succeeded)) {
-        return RemoteGrokReport::from(GrokDiagnosticsRow::READY);
-    }
     match install {
-        Some(RemoteGrokInstallOutcome::Failed { .. }) => {
-            RemoteGrokReport::from(GrokDiagnosticsRow::REMOTE_INSTALL_FAILED)
+        Some(RemoteGrokInstallOutcome::Succeeded) => {
+            RemoteGrokReport::from(GrokDiagnosticsRow::REMOTE_READY)
         }
-        _ if consented => RemoteGrokReport::from(GrokDiagnosticsRow::REMOTE_INSTALL_PENDING),
-        _ => RemoteGrokReport::from(GrokDiagnosticsRow::REMOTE_HOOKS_NOT_APPROVED),
+        Some(RemoteGrokInstallOutcome::Failed { reason }) => {
+            let mut report = RemoteGrokReport::from(GrokDiagnosticsRow::REMOTE_INSTALL_FAILED);
+            // The reason is a bounded machine label, never raw failure text.
+            if let Some(reason) = reason {
+                report.sentence.push_str(&format!(" Reason: {reason}."));
+                if reason == "needs-interactive-auth" {
+                    report.sentence.push_str(
+                        " The automatic install needs a non-interactive login: an ssh-agent key or the password entered this session.",
+                    );
+                }
+            }
+            report
+        }
+        _ => RemoteGrokReport::from(GrokDiagnosticsRow::REMOTE_INSTALL_PENDING),
     }
 }
 

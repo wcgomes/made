@@ -2002,7 +2002,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "made-app"
-version = "0.2.0"
+version = "0.0.0-dev"
 dependencies = [
  "eframe",
  "egui_extras",
@@ -2023,7 +2023,7 @@ dependencies = [
 
 [[package]]
 name = "made-bridge"
-version = "0.2.0"
+version = "0.0.0-dev"
 dependencies = [
  "getrandom 0.4.3",
  "serde",
@@ -2036,7 +2036,7 @@ dependencies = [
 
 [[package]]
 name = "made-claude-hook"
-version = "0.2.0"
+version = "0.0.0-dev"
 dependencies = [
  "libc",
  "made-hook-common",
@@ -2046,7 +2046,7 @@ dependencies = [
 
 [[package]]
 name = "made-explorer"
-version = "0.2.0"
+version = "0.0.0-dev"
 dependencies = [
  "comrak",
  "html5gum",
@@ -2062,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "made-grok-hook"
-version = "0.2.0"
+version = "0.0.0-dev"
 dependencies = [
  "made-hook-common",
  "serde_json",
@@ -2071,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "made-hook-common"
-version = "0.2.0"
+version = "0.0.0-dev"
 dependencies = [
  "serde_json",
  "windows-sys 0.61.2",
@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "made-platform"
-version = "0.2.0"
+version = "0.0.0-dev"
 dependencies = [
  "arboard",
  "getrandom 0.4.3",
@@ -2105,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "made-remote"
-version = "0.2.0"
+version = "0.0.0-dev"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -2125,7 +2125,7 @@ dependencies = [
 
 [[package]]
 name = "made-terminal"
-version = "0.2.0"
+version = "0.0.0-dev"
 dependencies = [
  "alacritty_terminal",
  "made-platform",

@@ -116,7 +116,7 @@ For supported launch-local shell integration, Made MUST follow real directory ch
 
 ### Requirement: Independent Workspace Tabs
 
-Made MUST let users open an additional workspace folder in a new tab, switch workspace tabs, and close a tab in the same native window. Each tab MUST own its shell/process lifecycle, terminal state, explorer/root generations, shell cwd, bridge/connection state including the connected view directory, OpenCode session map, preview selection/mode, explorer visibility/width and focus state. Switching tabs MUST retain live shell and OpenCode processes and MUST NOT leak cwd, preview content, selection, connection state, shortcuts or focus between tabs. Workspace tab and optional OpenCode session-map presentation are owned by the UI spec; this requirement owns tab lifecycle, ownership, and isolation. Closing a tab MUST terminate/reap only its owned processes and release its watcher, bridge, queues, secrets and bootstrap resources; late results MUST NOT reach a surviving or newly created tab. Closing the last tab MUST return to the folder picker. When a local tab's terminal child exits with status 0 and neither its output nor its monitor failed, Made MUST NOT show an exit banner. A tab whose terminal child is a TUI, whether launched from the `+` menu or at startup, MUST then start the interactive shell Made starts for a plain terminal tab in the same terminal pane, keeping the screen and scrollback the TUI left (for example its last printed lines) above the new prompt, leaving the alternate screen and the input modes the TUI set, and using the pane's current size. The shell MUST start in the tab's current explorer root, after the directory reports the TUI made before it exited are applied, or in the tab's launch folder when that root is no longer a usable directory. The exited TUI's per-terminal integration state and its directory follow MUST be released, so no status, session dots or follow of that TUI attach to the new shell, and the tab presents as a plain terminal tab; state carried by a session channel, such as OpenCode's connection, active session and session map, is released when the integration observes the disconnect, a moment later. A plain shell tab whose shell exits with status 0 MUST close exactly as its close action closes it, including returning to the folder picker when it was the last tab. A non-zero exit, a signal, a monitor or output failure, or output that closes without an exit status MUST keep the tab open with the exit banner that names the program and what ended it, and its Restart action. Remote (SSH) tabs are not covered by this rule and keep their exit banner and Reconnect action. No tab persistence across app restart is required.
+Made MUST let users open an additional workspace folder in a new tab, switch workspace tabs, and close a tab in the same native window. Each tab MUST own its shell/process lifecycle, terminal state, explorer/root generations, shell cwd, bridge/connection state including the connected view directory, OpenCode session map, preview selection/mode, explorer visibility/width and focus state. Switching tabs MUST retain live shell and OpenCode processes and MUST NOT leak cwd, preview content, selection, connection state, shortcuts or focus between tabs. Workspace tab and optional OpenCode session-map presentation are owned by the UI spec; this requirement owns tab lifecycle, ownership, and isolation. Reordering and grouping tabs (`Workspace Tab Reordering` and `Workspace Tab Groups` in the UI spec) change presentation order and membership only: they MUST NOT start, stop, restart, hide, show or otherwise change any workspace's processes, terminal, explorer, bridge, session state or focus target, and a workspace that is a non-focused member of a group is an inactive workspace like any hidden tab, with bounded background work, no painting and no input. Closing a group's tab, by its close action or Delete or Backspace on it, MUST close only its focused member; the next member in member order, wrapping, MUST take focus and, when the group was selected, become the selected workspace; closing a non-focused member MUST change only the group's member icons; and a group left with one member MUST present as a plain tab. Every automatic close below, including a clean shell exit, MUST follow these same rules. Closing a tab MUST terminate/reap only its owned processes and release its watcher, bridge, queues, secrets and bootstrap resources; late results MUST NOT reach a surviving or newly created tab. Closing the last workspace, whether a plain tab or the only remaining member of a group, MUST return to the folder picker. When the closed workspace was the selected one and other tabs remain, the selection MUST move to the tab that follows its slot in strip order, else the tab that precedes it, and a group tab selects its focused member. When a local tab's terminal child exits with status 0 and neither its output nor its monitor failed, Made MUST NOT show an exit banner. A tab whose terminal child is a TUI, whether launched from the `+` menu or at startup, MUST then start the interactive shell Made starts for a plain terminal tab in the same terminal pane, keeping the screen and scrollback the TUI left (for example its last printed lines) above the new prompt, leaving the alternate screen and the input modes the TUI set, and using the pane's current size. The shell MUST start in the tab's current explorer root, after the directory reports the TUI made before it exited are applied, or in the tab's launch folder when that root is no longer a usable directory. The exited TUI's per-terminal integration state and its directory follow MUST be released, so no status, session dots or follow of that TUI attach to the new shell, and the tab presents as a plain terminal tab; state carried by a session channel, such as OpenCode's connection, active session and session map, is released when the integration observes the disconnect, a moment later. A plain shell tab whose shell exits with status 0 MUST close exactly as its close action closes it, including returning to the folder picker when it was the last tab. A non-zero exit, a signal, a monitor or output failure, or output that closes without an exit status MUST keep the tab open with the exit banner that names the program and what ended it, and its Restart action. Remote (SSH) tabs follow the corresponding rule of `Remote terminal and clipboard parity (SSH-05)` in `specs/ssh-remote-workspaces.md`, which applies this same behavior to a remote TUI, offers the exit banner's `Open shell` action for unclean ends while the SSH transport is connected, and keeps the Reconnect action when the transport is lost. No tab persistence across app restart is required; tab order and groups MUST NOT be persisted either, and a new run starts with every tab ungrouped in opening order.
 
 #### Scenario: Open and switch independent workspaces
 
@@ -165,6 +165,24 @@ Made MUST let users open an additional workspace folder in a new tab, switch wor
 - Given an inactive workspace produces sustained terminal output and connection changes
 - When another tab is used and the inactive tab is later selected
 - Then output and connection state have progressed with bounded queues/scrollback, no hidden grid was painted, no input was sent to the inactive tab, and current state is displayed without an unbounded replay
+
+#### Scenario: Selection after closing follows strip order
+
+- Given the strip order B, A, C (opened A, B, C, then B dragged to the front) with A selected, and a second run with the strip B, (A focused and selected, D), C
+- When the user closes A in each run, and in the first run then closes C, the last slot
+- Then the first run selects C, the tab that follows A's slot, and after C closes selects B, the tab that precedes the last slot; in the second run D takes focus and is selected and the group becomes D's plain tab
+
+#### Scenario: Closing and exiting inside a group
+
+- Given a group (A focused and selected, B, C) of local shell tabs
+- When A is closed by its close action, then B exits with status 0, then C exits with status 0
+- Then each close releases only that workspace's resources, focus rotates to the next member in member order with the selection, the group becomes C's plain tab after B exits, and C's exit returns to the folder picker as closing the last workspace does
+
+#### Scenario: Reordering and grouping leave workspaces untouched
+
+- Given three live workspaces with running shells and different cwds
+- When the user reorders, groups, extracts a member, ungroups and cancels a drag
+- Then no process, terminal state, cwd, explorer, preview, bridge or session map of any workspace changes and no hidden member paints or receives input
 
 ### Requirement: Active Session Follow
 
@@ -602,7 +620,7 @@ Made MUST bound the app-generated PNGs kept under `clipboard-images/`. After eac
 
 ### Requirement: Cross-Platform Delivery
 
-Made MUST build from one source tree for macOS arm64, macOS x64, Linux x64 on X11 and Wayland, and Windows x64 using the native OpenCode v2 distribution. Platform-specific behavior MUST be isolated so the observable workflow is the same on every supported platform. The UI structure and responsive presentation are owned by the UI spec. CI MUST produce development artifacts for every supported target.
+Made MUST build from one source tree for macOS arm64, macOS x64, Linux x64 on X11 and Wayland, and Windows x64 using the native OpenCode v2 distribution. Platform-specific behavior MUST be isolated so the observable workflow is the same on every supported platform. The UI structure and responsive presentation are owned by the UI spec. The window frame is the one deliberate per-OS difference: the native macOS traffic lights over the integrated title bar versus the app-drawn Windows and Linux caption buttons (`Integrated Window Title Bar` in the UI spec); every panel, workflow and session-follow behavior stays the same. CI MUST produce development artifacts for every supported target.
 
 #### Scenario: CI builds all targets
 
@@ -614,7 +632,7 @@ Made MUST build from one source tree for macOS arm64, macOS x64, Linux x64 on X1
 
 - Given a Linux x64 build
 - When it runs under X11 and under Wayland
-- Then the app starts, the terminal runs OpenCode, and session follow works in both display-server sessions
+- Then the app starts, the terminal runs OpenCode, and session follow works in both display-server sessions, and the integrated title bar drags, maximizes and restores, and the window resizes from every edge, in both
 
 #### Scenario: Windows native OpenCode
 
@@ -632,7 +650,7 @@ Made MUST build from one source tree for macOS arm64, macOS x64, Linux x64 on X1
 
 - Given the supported platform builds
 - When their UI is compared
-- Then the same panels, workflows, and session-follow behavior are present, with no per-OS UI rewrite
+- Then the same panels, workflows, and session-follow behavior are present, with no per-OS UI rewrite, and the only difference is the window frame: native traffic lights on macOS, app-drawn caption buttons on Windows and Linux
 
 ### Requirement: Security and Local-Only Integration
 

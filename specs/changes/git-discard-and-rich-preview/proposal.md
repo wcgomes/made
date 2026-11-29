@@ -43,7 +43,7 @@ Undo stays inside the git view as one row action whose meaning follows the secti
 Conflicts with descriptive knowledge, flagged and not silently preferred (the wiki is not edited by this change):
 
 - `wiki/security.md` "Private state and lifecycle" says the only outbound request is the release update check; automatic remote images add requests to third-party hosts.
-- `wiki/decisions/0013-editable-preview-and-branch-writes.md` and `wiki/security.md` describe the git write set as the three branch writes; this change adds two discard writes.
+- `wiki/decisions/0014-editable-preview-and-branch-writes.md` and `wiki/security.md` describe the git write set as the three branch writes; this change adds two discard writes.
 - `wiki/security.md` says media decoding runs off the UI thread; SVGs and opened fonts now run in a separate process, and Made starts processes of its own executable.
 - `README.md` claims "Made never writes to git", a read-only preview and a read-only source-control view; these are already stale after the other change and become more so. A task updates them; the "no webview" claim stays.
 - `specs/ssh-remote-workspaces.md` Purpose says "read-only Git" (already flagged by the other change for its archive).

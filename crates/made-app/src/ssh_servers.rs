@@ -94,25 +94,12 @@ pub struct ProvisionConsent {
     pub version: String,
 }
 
-/// Explicit SSH-10 approval to run the official Grok plugin installer for one
-/// shipped plugin version on this server. Refusal is the absence of consent;
-/// it is never recorded as approval and no secret is persisted here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GrokInstallConsent {
-    pub version: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedServer {
     id: AuthorityId,
     metadata: ServerMetadata,
     consent: Option<ProvisionConsent>,
-    /// Distinct per-server/version consent kind. `#[serde(default)]` keeps
-    /// schema-v1 documents written before this kind loading with it absent.
-    #[serde(default)]
-    grok_consent: Option<GrokInstallConsent>,
 }
 impl SavedServer {
     pub fn id(&self) -> AuthorityId {
@@ -124,16 +111,8 @@ impl SavedServer {
     pub fn consent(&self) -> Option<&ProvisionConsent> {
         self.consent.as_ref()
     }
-    pub fn grok_consent(&self) -> Option<&GrokInstallConsent> {
-        self.grok_consent.as_ref()
-    }
     pub fn allows_provision(&self, version: &str) -> bool {
         self.consent
-            .as_ref()
-            .is_some_and(|consent| consent.version == version)
-    }
-    pub fn allows_grok_install(&self, version: &str) -> bool {
-        self.grok_consent
             .as_ref()
             .is_some_and(|consent| consent.version == version)
     }
@@ -403,7 +382,7 @@ impl<S: ServerStorage> ServerRegistry<S> {
                     return Err(RegistryError::Limit);
                 }
                 // Inspect version first so a future schema is not mislabelled corrupt.
-                let value: serde_json::Value =
+                let mut value: serde_json::Value =
                     serde_json::from_slice(&bytes).map_err(|_| RegistryError::Corrupt)?;
                 let version = value
                     .get("schema_version")
@@ -412,6 +391,20 @@ impl<S: ServerStorage> ServerRegistry<S> {
                     .ok_or(RegistryError::Corrupt)?;
                 if version != REGISTRY_SCHEMA {
                     return Err(RegistryError::Version(version));
+                }
+                // The per-server Grok install approval is retired (SSH-10):
+                // records written by earlier builds may still carry it, and
+                // whatever it holds has no effect, so it is dropped before the
+                // closed schema is applied.
+                if let Some(servers) = value
+                    .get_mut("servers")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for server in servers {
+                        if let Some(server) = server.as_object_mut() {
+                            server.remove("grok_consent");
+                        }
+                    }
                 }
                 let document: Document =
                     serde_json::from_value(value).map_err(|_| RegistryError::Corrupt)?;
@@ -428,9 +421,6 @@ impl<S: ServerStorage> ServerRegistry<S> {
                         return Err(RegistryError::Corrupt);
                     }
                     if let Some(consent) = &server.consent {
-                        validate_version(&consent.version).map_err(|_| RegistryError::Corrupt)?;
-                    }
-                    if let Some(consent) = &server.grok_consent {
                         validate_version(&consent.version).map_err(|_| RegistryError::Corrupt)?;
                     }
                 }
@@ -563,7 +553,6 @@ impl<S: ServerStorage> ServerRegistry<S> {
             id,
             metadata,
             consent: None,
-            grok_consent: None,
         });
         self.persist(servers)?;
         Ok(id)
@@ -583,7 +572,6 @@ impl<S: ServerStorage> ServerRegistry<S> {
             .ok_or(RegistryError::NotFound)?;
         server.metadata = metadata;
         server.consent = None;
-        server.grok_consent = None;
         self.persist(servers)?;
         Ok(self.invalidate_probe(id))
     }
@@ -611,25 +599,6 @@ impl<S: ServerStorage> ServerRegistry<S> {
             .find(|s| s.id == id)
             .ok_or(RegistryError::NotFound)?
             .consent = version.map(|version| ProvisionConsent { version });
-        self.persist(servers)
-    }
-    /// Grant or withdraw the separate SSH-10 Grok plugin install consent for
-    /// one server and shipped plugin version. `None` is a withdrawal; a
-    /// refusal is simply never granted and never stored as approval.
-    pub fn set_grok_consent(
-        &mut self,
-        id: AuthorityId,
-        version: Option<String>,
-    ) -> Result<(), RegistryError> {
-        if let Some(v) = &version {
-            validate_version(v)?;
-        }
-        let mut servers = self.servers.clone();
-        servers
-            .iter_mut()
-            .find(|s| s.id == id)
-            .ok_or(RegistryError::NotFound)?
-            .grok_consent = version.map(|version| GrokInstallConsent { version });
         self.persist(servers)
     }
     fn invalidate_probe(&mut self, id: AuthorityId) -> Option<ProbeTicket> {
@@ -1239,6 +1208,21 @@ pub(crate) fn scripted_probe(ticket: ProbeTicket) -> (ProbeAttempt, ScriptedAtte
     )
 }
 
+/// A [`GrokInstallAttempt`] driven by the returned script; no SSH runs.
+#[cfg(test)]
+pub(crate) fn scripted_grok_install() -> (GrokInstallAttempt, ScriptedAttempt<GrokInstallReport>) {
+    let (script, ends) = scripted();
+    (
+        GrokInstallAttempt {
+            prompts: ends.prompts,
+            answers: ends.answers,
+            cancel: ends.cancel,
+            done: ends.done,
+        },
+        script,
+    )
+}
+
 /// Stage only after explicit consent. The payload must already include the
 /// platform staging header. This does not start a host shell.
 pub fn spawn_stage(metadata: ServerMetadata, payload: Vec<u8>) -> StageAttempt {
@@ -1529,7 +1513,7 @@ fn spawn_stage_attempt(
     }
 }
 
-/// The desktop-side outcome of one consented remote Grok plugin install. The
+/// The desktop-side outcome of one automatic remote Grok plugin install. The
 /// companion prints exactly one bounded honest JSON report line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrokInstallOutcome {
@@ -1637,8 +1621,8 @@ impl GrokInstallAttempt {
     }
 }
 
-/// Start the consented install on a worker. The caller must already have
-/// persisted the per-server/version consent and resolved the staged target.
+/// Start the automatic install on a worker. The caller must already have
+/// staged or verified the companion and resolved its target.
 /// Missing OpenSSH or askpass fails closed; nothing is executed locally.
 pub fn spawn_grok_install(
     metadata: ServerMetadata,
@@ -1743,17 +1727,24 @@ fn run_grok_install(
 #[derive(Clone, Default)]
 pub struct SshFailureSlot {
     failure: std::sync::Arc<std::sync::Mutex<Option<made_platform::ssh::SshFailure>>>,
+    /// ssh's last stderr lines for a generic I/O failure; log use only.
+    tail: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl SshFailureSlot {
     pub fn take(&self) -> Option<made_platform::ssh::SshFailure> {
         self.failure.lock().ok().and_then(|mut slot| slot.take())
     }
+
+    pub fn take_tail(&self) -> Option<String> {
+        self.tail.lock().ok().and_then(|mut slot| slot.take())
+    }
 }
 
 struct ObservingStream {
     inner: made_platform::ssh::SshProcess,
     failure: std::sync::Arc<std::sync::Mutex<Option<made_platform::ssh::SshFailure>>>,
+    tail: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl made_remote::client::ClientStream for ObservingStream {
@@ -1763,6 +1754,12 @@ impl made_remote::client::ClientStream for ObservingStream {
     fn poll(&mut self) -> Option<made_platform::ssh::SshEvent> {
         match self.inner.poll() {
             Some(made_platform::ssh::SshEvent::Failed(failure)) => {
+                if failure.kind() == made_platform::ssh::SshFailureKind::Io {
+                    let tail = self.inner.stderr_tail();
+                    if let (false, Ok(mut slot)) = (tail.is_empty(), self.tail.lock()) {
+                        *slot = Some(tail);
+                    }
+                }
                 if let Ok(mut slot) = self.failure.lock() {
                     *slot = Some(failure);
                 }
@@ -1848,6 +1845,7 @@ pub fn connect_companion(
         ObservingStream {
             inner: process,
             failure: std::sync::Arc::clone(&failures.failure),
+            tail: std::sync::Arc::clone(&failures.tail),
         },
         identity,
         root,

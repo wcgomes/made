@@ -1,4 +1,4 @@
-//! Companion Grok ingestion and the consented installer (SSH-10, tasks
+//! Companion Grok ingestion and the automatic installer (SSH-10, tasks
 //! 2.38/2.40). Every fixture is a temp directory or a fake process chain; no
 //! live grok install, no server execution, no Grok-home writes.
 use made_remote::grok::{self, GrokFiles, GrokSources, GrokTracker, INVENTORY_CADENCE};
@@ -1006,7 +1006,7 @@ fn hooks_arm_after_the_install_completes_without_replaying_history() {
     let before = tracker.tick(clock.now(), true);
     assert!(events(&before).is_empty(), "tier one applies no hook data");
     assert!(!snapshot_of(&before).unwrap().hooks_ready);
-    // The consented install lands while the tab is running.
+    // The automatic install lands while the tab is running.
     write_manifest(&home.join("installed-plugins/grok-made"), "0.1.0");
     let armed = tracker.tick(clock.step(INVENTORY_CADENCE), true);
     assert!(
@@ -1378,6 +1378,88 @@ fn install_never_edits_config_toml_or_redirects_grok_home() {
     }
 }
 
+/// Every file under `dir` with its bytes, for byte-identical comparisons.
+#[cfg(unix)]
+fn snapshot_tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                files.push((path, bytes));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+// POSIX-only: drives a /bin/sh fake grok.
+#[cfg(unix)]
+#[test]
+fn failed_and_unreached_installs_change_nothing_in_the_grok_home() {
+    let root = tempfile::tempdir().unwrap();
+    let home = grok_home(root.path());
+    std::fs::write(home.join("config.toml"), b"# user configuration\n").unwrap();
+    std::fs::write(home.join("sessions.db"), b"unrelated-bytes").unwrap();
+    let staged = root.path().join("staged/grok-made");
+    write_manifest(&staged, "0.1.0");
+    let before = snapshot_tree(&home);
+
+    // Failed: the official command exits non-zero without writing, so the
+    // companion adds nothing of its own and stays honest about the failure.
+    let failing_root = root.path().join("failing");
+    std::fs::create_dir_all(&failing_root).unwrap();
+    let failing = FakeGrok::new(&failing_root, "exit 1");
+    let report = install_retrying_busy(&failing, &home, &staged, INSTALL_BUDGET);
+    assert_eq!(report.outcome, InstallOutcome::Failed);
+    assert_eq!(report.reason, Some("install-failed"));
+    assert!(!report.new_sessions_only, "a failure claims no new hooks");
+    assert_eq!(snapshot_tree(&home), before, "a failure writes nothing");
+
+    // Unreached: with no staged package (a refused or cancelled staging
+    // consent leaves none) or no detected grok, the command never runs.
+    let fake = installer_fake(root.path(), &home);
+    let mut inputs = install_inputs(&fake, &home, &staged, INSTALL_BUDGET);
+    inputs.staged = None;
+    let report = grok::install_grok_plugin(inputs);
+    assert_eq!(report.outcome, InstallOutcome::Failed);
+    assert_eq!(report.reason, Some("staged-plugin-missing"));
+    let mut inputs = install_inputs(&fake, &home, &staged, INSTALL_BUDGET);
+    inputs.grok = None;
+    let report = grok::install_grok_plugin(inputs);
+    assert_eq!(report.reason, Some("grok-missing"));
+    assert!(fake.argv().is_empty(), "the installer never ran");
+    assert_eq!(
+        snapshot_tree(&home),
+        before,
+        "an unreached install writes nothing"
+    );
+
+    // Success: only the official installer's own grok-made files appear;
+    // `config.toml` and every unrelated file stay byte-identical.
+    let report = install_retrying_busy(&fake, &home, &staged, INSTALL_BUDGET);
+    assert_eq!(report.outcome, InstallOutcome::Installed);
+    let after = snapshot_tree(&home);
+    for (path, bytes) in &before {
+        assert!(after.contains(&(path.clone(), bytes.clone())), "{path:?}");
+    }
+    let added: Vec<_> = after
+        .iter()
+        .filter(|(path, _)| !before.iter().any(|(old, _)| old == path))
+        .map(|(path, _)| path.strip_prefix(&home).unwrap().to_path_buf())
+        .collect();
+    assert_eq!(
+        added,
+        vec![PathBuf::from("installed-plugins/grok-made/plugin.json")],
+        "only the installer's own grok-made files were added"
+    );
+}
+
 // POSIX-only: drives a /bin/sh fake grok.
 #[cfg(unix)]
 #[test]
@@ -1477,4 +1559,142 @@ fn grok_files_resolve_the_fixed_home_layout() {
         ]))
         .is_none()
     );
+}
+
+// POSIX-only: drives a fake grok under a user-owned install directory.
+#[cfg(unix)]
+#[test]
+fn grok_detection_falls_back_to_user_install_dirs_outside_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join(".grok/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let executable = bin.join("grok");
+    std::fs::write(&executable, b"#!/bin/sh\n").unwrap();
+    let environment = |path: &str| {
+        made_platform::Environment::from_pairs([
+            ("PATH", std::ffi::OsString::from(path)),
+            ("HOME", root.path().as_os_str().to_os_string()),
+        ])
+    };
+    assert!(
+        grok::detect_grok(&environment("/nonexistent")).is_none(),
+        "a non-executable file is not detected"
+    );
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        grok::detect_grok(&environment("/nonexistent")),
+        Some(executable),
+        "~/.grok/bin is found although the non-interactive PATH lacks it"
+    );
+    assert!(
+        grok::detect_grok(&made_platform::Environment::from_pairs([("PATH", "")])).is_none(),
+        "without HOME and PATH nothing is detected"
+    );
+}
+
+// POSIX-only: runs the real companion in install mode with grok only in the
+// user install dir, as under a non-interactive SSH command.
+#[cfg(unix)]
+#[test]
+fn install_mode_finds_grok_in_user_install_dir_outside_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let bin = home.join(".grok/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("grok");
+    std::fs::write(&fake, b"#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_made-remote"))
+        .arg("--install-grok-plugin")
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    let line = String::from_utf8_lossy(&output.stdout);
+    let value: serde_json::Value = serde_json::from_str(line.trim()).expect("one JSON line");
+    assert_ne!(
+        value["reason"], "grok-missing",
+        "grok in ~/.grok/bin must be detected: {line}"
+    );
+}
+
+// POSIX-only: fake executables in the PATH directory and the three install dirs.
+#[cfg(unix)]
+#[test]
+fn grok_detection_prefers_path_then_tries_install_dirs_in_order() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let make = |relative: &str| {
+        let dir = root.path().join(relative);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("grok");
+        std::fs::write(&file, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, file)
+    };
+    let (path_dir, path_grok) = make("path-bin");
+    let (_, cargo) = make(".cargo/bin");
+    let (_, local) = make(".local/bin");
+    let (_, grok_home) = make(".grok/bin");
+    let environment = |path: &std::ffi::OsStr| {
+        made_platform::Environment::from_pairs([
+            ("PATH", path.to_os_string()),
+            ("HOME", root.path().as_os_str().to_os_string()),
+        ])
+    };
+    let nowhere = std::ffi::OsString::from("/nonexistent");
+    assert_eq!(
+        grok::detect_grok(&environment(path_dir.as_os_str())),
+        Some(path_grok),
+        "PATH wins over every install dir"
+    );
+    assert_eq!(
+        grok::detect_grok(&environment(&nowhere)),
+        Some(grok_home.clone())
+    );
+    std::fs::remove_file(&grok_home).unwrap();
+    assert_eq!(
+        grok::detect_grok(&environment(&nowhere)),
+        Some(local.clone())
+    );
+    std::fs::remove_file(&local).unwrap();
+    assert_eq!(grok::detect_grok(&environment(&nowhere)), Some(cargo));
+}
+
+/// The follow-up shell replaces the exited Grok child: its sessions and its
+/// running flag are the old child's, never the new shell's.
+#[test]
+fn rebinding_to_the_follow_up_shell_drops_the_old_childs_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    let home = grok_home(root.path());
+    inventory(
+        &home,
+        &format!(
+            "[{}]",
+            owned_row(10, "direct", "/direct", "2024-01-01T00:00:02Z")
+        ),
+    );
+    let mut tracker = tracker(
+        Some(home),
+        None,
+        Some(10),
+        true,
+        Box::new(parent_chain(vec![])),
+    );
+    let mut clock = Clock::start();
+    let first = snapshot_of(&tracker.tick(clock.now(), true)).expect("initial snapshot");
+    assert!(first.running);
+    assert_eq!(session_ids(&first), vec!["direct"]);
+
+    // The shell that replaced it is another process; Grok's file still lists
+    // the old row until Grok cleans it up.
+    tracker.rebind(Some(20), false);
+    let after = snapshot_of(&tracker.tick(clock.step(INVENTORY_CADENCE), true))
+        .expect("the change is pushed");
+    assert!(!after.running, "a shell is not a running Grok child");
+    assert!(after.sessions.is_empty(), "{:?}", session_ids(&after));
+    assert!(after.revision > first.revision);
 }

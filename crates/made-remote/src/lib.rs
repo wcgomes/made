@@ -14,6 +14,7 @@ pub mod git_discard;
 pub mod git_recoverable;
 pub mod grok;
 pub mod integration;
+pub mod launch;
 pub mod protocol;
 pub mod sanitize;
 pub mod supervisor;

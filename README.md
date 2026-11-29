@@ -74,7 +74,7 @@ Made checks GitHub Releases at launch and once a day, downloads a newer release 
 
 Each release lists the SHA-256 of every file in `SHA256SUMS`. A matching digest shows a download is not corrupted; it does not prove who published it.
 
-Maintainers: the bump-and-release procedure is in [`wiki/operations/release-ci.md`](wiki/operations/release-ci.md).
+Maintainers: the release procedure is in [`wiki/operations/release-ci.md`](wiki/operations/release-ci.md).
 
 ## Quick start
 

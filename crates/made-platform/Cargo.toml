@@ -62,10 +62,13 @@ trash = { version = "5.4", optional = true }
 objc2 = { version = "0.6", optional = true }
 objc2-app-kit = { version = "0.3.2", default-features = false, optional = true, features = [
     "std",
+    "NSButton",
+    "NSControl",
     "NSGraphics",
     "NSResponder",
     "NSView",
     "NSVisualEffectView",
+    "NSWindow",
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

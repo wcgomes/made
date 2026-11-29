@@ -13,7 +13,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+# Development placeholder: release CI stamps the tag's version before building
+# (scripts/bump-version.sh); a release never commits a version bump.
+version = "0.0.0-dev"
 edition = "2021"
 license = "MIT"
 publish = false

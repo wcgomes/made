@@ -1,9 +1,11 @@
-//! Bounded companion-side Grok Build ingestion and the consented installer.
+//! Bounded companion-side Grok Build ingestion and the automatic installer.
 //!
 //! Ingestion reads only the two Grok-native files named by SSH-10 under the
 //! remote user's existing Grok home (`$GROK_HOME`, else `~/.grok`):
 //! `active_sessions.json` about once a second, and `made-grok-status.jsonl`
-//! by append offset once — and only once — the consented install completed.
+//! by append offset once — and only once — a grok-made equal to or newer than
+//! the shipped one is installed, whether Made's automatic install or the user
+//! put it there.
 //! A row or event belongs to this tab only when its process id is the tab's
 //! managed PTY child or a live descendant of it. Hook lines carry the Grok
 //! parent pid the hook ran under, so owned events apply immediately, while
@@ -11,12 +13,13 @@
 //! There is no Grok-home write here, no host-style path canonicalization, and
 //! no other file access.
 //!
-//! The consented installer is a separate explicit mode: it needs no
-//! interpreter, compares dotted numeric `plugin.json` versions, skips equal or
-//! newer installs, and runs the official `grok plugin install <staged>
-//! --trust` exactly once per missing/older version under a private lock and a
-//! hard time bound. It never edits `config.toml` and never redirects
-//! `GROK_HOME`.
+//! The automatic installer is a separate explicit mode the desktop starts after
+//! the companion is staged or verified: it needs no interpreter, compares
+//! `plugin.json` versions by their dotted numeric core (a prerelease or build
+//! suffix is ignored), skips equal or newer installs, and runs the official
+//! `grok plugin install <staged> --trust` exactly once per missing/older
+//! version under a private lock and a hard time bound. It never edits
+//! `config.toml` and never redirects `GROK_HOME`.
 use crate::protocol::{
     GrokActivity, GrokEventKind, GrokSessionEvent, GrokSessionInfo, GrokSessionSnapshot, Operation,
     RemotePath, MAX_PATH_BYTES,
@@ -61,7 +64,7 @@ const ANCESTRY_MAX_HOPS: usize = 32;
 const SESSION_HINTS_MAX: usize = 512;
 /// Bounded installer poll interval.
 const INSTALL_POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// Total consented-install bound, including the private-lock wait.
+/// Total install bound, including the private-lock wait.
 pub const INSTALL_BUDGET: Duration = Duration::from_secs(120);
 
 /// The complete shipped grok-made package the companion stages beside
@@ -116,6 +119,25 @@ pub type ParentOf = dyn FnMut(u32) -> Option<u32> + Send;
 pub fn detect_on_path(environment: &Environment, name: &str) -> Option<PathBuf> {
     let path = environment.get("PATH")?;
     find_executable_on_path(OsStr::new(name), path)
+}
+
+/// Grok detection: `PATH` first, then the fixed user-owned install locations
+/// (`~/.grok/bin` is added to `PATH` only by interactive rc files, which a
+/// non-interactive SSH command never reads). Metadata-only like `detect_on_path`.
+pub fn detect_grok(environment: &Environment) -> Option<PathBuf> {
+    if let Some(found) = detect_on_path(environment, "grok") {
+        return Some(found);
+    }
+    let home = environment.get("HOME")?;
+    let home = Path::new(&home);
+    if !home.is_absolute() {
+        return None;
+    }
+    [".grok/bin", ".local/bin", ".cargo/bin"]
+        .iter()
+        .find_map(|relative| {
+            find_executable_on_path(OsStr::new("grok"), home.join(relative).as_os_str())
+        })
 }
 
 #[derive(Clone)]
@@ -189,6 +211,21 @@ impl GrokTracker {
             last_alive: true,
             last_built_alive: None,
         }
+    }
+
+    /// The managed child was replaced (by the follow-up shell). Sessions of
+    /// the old child are not the new child's: the inventory is rebuilt for
+    /// `child`, and the next pass pushes the result.
+    pub fn rebind(&mut self, child: Option<u32>, grok_target: bool) {
+        self.child = child;
+        self.grok_target = grok_target;
+        self.rows.clear();
+        self.activities.clear();
+        self.cwds.clear();
+        self.ended.clear();
+        self.last_alive = true;
+        self.last_built_alive = None;
+        self.last_inventory = None;
     }
 
     /// A new attachment discards revision history so the client applies a
@@ -816,7 +853,8 @@ fn read_limited(path: &Path) -> Option<String> {
 }
 
 /// The shipped manifest must name grok-made and carry a dotted numeric
-/// version, exactly like the local installer comparison.
+/// core version (a prerelease or build suffix is ignored), exactly like the
+/// local installer comparison.
 fn manifest_version(path: &Path) -> Option<Vec<u64>> {
     let text = read_limited(path)?;
     if json_string(&text, "name").as_deref() != Some("grok-made") {
@@ -848,7 +886,9 @@ fn installed_grok_made_version(home: &Path) -> Option<Vec<u64>> {
 }
 
 fn parse_dotted_version(text: &str) -> Option<Vec<u64>> {
-    let text = text.trim();
+    // A pre-release or build suffix (the `0.0.0-dev` development placeholder)
+    // does not change the numeric core that orders versions.
+    let text = text.trim().split(['-', '+']).next()?;
     if text.is_empty() {
         return None;
     }
@@ -879,7 +919,7 @@ fn cmp_dotted(left: &[u64], right: &[u64]) -> Ordering {
 
 // -------------------------------------------------------------- installer
 
-/// One bounded consented install attempt. Every input is resolved by the
+/// One bounded install attempt. Every input is resolved by the
 /// caller; the function never reads the process environment.
 pub struct InstallInputs {
     pub grok: Option<PathBuf>,
@@ -911,7 +951,7 @@ impl InstallReport {
     pub fn failed(&self) -> bool {
         self.outcome == InstallOutcome::Failed
     }
-    /// One bounded JSON line on stdout for the consent command's consumer.
+    /// One bounded JSON line on stdout for the install command's consumer.
     pub fn line(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{\"outcome\":\"failed\"}".to_owned())
     }
@@ -1009,5 +1049,21 @@ pub fn install_grok_plugin(inputs: InstallInputs) -> InstallReport {
                 return failed("install-failed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn a_suffixed_version_orders_by_its_numeric_core() {
+        assert_eq!(parse_dotted_version("0.0.0-dev").unwrap(), vec![0, 0, 0]);
+        assert_eq!(
+            parse_dotted_version("0.10.0-beta+7").unwrap(),
+            vec![0, 10, 0]
+        );
+        assert!(parse_dotted_version("-dev").is_none());
+        assert!(parse_dotted_version("beta").is_none());
     }
 }

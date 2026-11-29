@@ -100,6 +100,12 @@
 //! glass. The module never uses the undocumented `SetWindowCompositionAttribute`
 //! acrylic path.
 //!
+//! # Window chrome
+//!
+//! `window_chrome` (desktop feature) holds the window request that needs AppKit
+//! itself: zooming the window from a title-bar double-click on macOS. Every
+//! other window request goes through egui viewport commands in the app crate.
+//!
 //! # Compatible TUIs
 //!
 //! [`detect_programs`] performs a metadata-only `PATH` lookup for the program
@@ -166,6 +172,8 @@ pub mod render_child;
 pub mod trash;
 #[cfg(feature = "desktop")]
 pub mod update;
+#[cfg(feature = "desktop")]
+pub mod window_chrome;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
@@ -212,6 +220,10 @@ pub fn hide_console_window(command: &mut std::process::Command) -> &mut std::pro
     }
     command
 }
+
+/// Whether the file-watching backend restarts its platform stream for every
+/// watch it adds or drops, losing events in the gap (macOS FSEvents).
+pub const WATCH_BACKEND_RESTARTS_STREAM: bool = cfg!(target_os = "macos");
 
 /// Environment variable that overrides the app-owned plugin directory.
 ///
@@ -611,6 +623,20 @@ pub trait PtySession: Send + Sync {
 
     /// Poll for child exit without blocking. Also reaps the child.
     fn try_wait(&self) -> Result<Option<ExitStatus>, PlatformError>;
+
+    /// Whether the output stream from [`PtySession::take_reader`] ends by
+    /// itself once the child and everything attached to the PTY are gone.
+    ///
+    /// True where the master reads EOF when the last holder of the slave side
+    /// closes it (Unix; a surviving descendant that keeps the slave open can
+    /// still keep the reader open, so callers keep a ceiling), and for
+    /// sessions that read a finite stream. False on Windows: the ConPTY output
+    /// pipe stays open until the pseudoconsole is closed, so the reader never
+    /// reaches EOF after the child exits, and a caller can only tell that the
+    /// output has stopped by it being quiet.
+    fn reader_ends_with_child(&self) -> bool {
+        true
+    }
 
     /// Terminate the child.
     ///
@@ -2974,6 +3000,11 @@ impl PortablePtySession {
 }
 
 impl PtySession for PortablePtySession {
+    fn reader_ends_with_child(&self) -> bool {
+        // ConPTY's output pipe closes with the pseudoconsole, not the child.
+        !cfg!(windows)
+    }
+
     fn take_reader(&self) -> Result<Box<dyn Read + Send>, PlatformError> {
         if self.reader_taken.swap(true, Ordering::SeqCst) {
             return Err(PlatformError::message("PTY reader was already taken"));

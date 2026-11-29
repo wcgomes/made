@@ -8,11 +8,11 @@ This specification owns how Made is released, installed and kept up to date: tag
 
 ### Requirement: Tag-triggered release with per-target assets (REL-01)
 
-Pushing a tag named `v<version>` MUST produce one GitHub Release for that version whose assets are built with the release profile for aarch64-apple-darwin, x86_64-apple-darwin, x86_64-unknown-linux-gnu and x86_64-pc-windows-msvc. Each target MUST have its end-user downloads plus the update payload and update metadata that REL-06 to REL-09 consume: for Windows x64, an installer; for macOS arm64 and for macOS x64, separately, an installer package and a portable app archive; for Linux x64, one AppImage, which is the only Linux format. Every end-user download's file name MUST identify the version and the OS/architecture, so an end user can pick the right download without reading build details; update metadata files MAY use fixed names. Each release MUST publish a `SHA256SUMS` file listing the SHA-256 digest of every other asset in that release; it detects corruption and does not establish publisher authenticity. The release MUST become publicly visible only when every target's assets were built, packaged and passed REL-03 checks; a failure for any target MUST leave no partially published release visible to end users or update clients. Re-running the pipeline for a tag whose release is already published MUST fail rather than replace or delete published assets; re-running for a tag whose earlier run failed MUST discard that run's unpublished draft and MUST NOT publish its assets. Releases are stable versions only: a tag whose version carries a semantic-version prerelease suffix, or whose version is not greater than the newest published stable release, MUST be refused before anything is published, and each published release MUST be marked as the repository's latest release explicitly. creating, updating and deleting `v*` tags MUST be restricted to maintainers, publishing MUST pass a maintainer approval gate, and release builds MUST NOT restore build caches and MUST use third-party build steps pinned to immutable versions. Release notes MUST include the per-OS install and first-run steps required by REL-05.
+Pushing a tag named `v<version>` MUST produce one GitHub Release for that version whose assets are built with the release profile for aarch64-apple-darwin, x86_64-apple-darwin, x86_64-unknown-linux-gnu and x86_64-pc-windows-msvc. Each target MUST have its end-user downloads plus the update payload and update metadata that REL-06 to REL-09 consume: for Windows x64, an installer; for macOS arm64 and for macOS x64, separately, an installer package and a portable app archive; for Linux x64, one AppImage, which is the only Linux format. Every end-user download's file name MUST identify the version and the OS/architecture, so an end user can pick the right download without reading build details; update metadata files MAY use fixed names. Each release MUST publish a `SHA256SUMS` file listing the SHA-256 digest of every other asset in that release; it detects corruption and does not establish publisher authenticity. The release MUST become publicly visible only when every target's assets were built, packaged and passed REL-03 checks; a failure for any target MUST leave no partially published release visible to end users or update clients. Re-running the pipeline for a tag whose release is already published MUST fail rather than replace or delete published assets; re-running for a tag whose earlier run failed MUST discard that run's unpublished draft and MUST NOT publish its assets. Releases are stable versions only: a tag whose version carries a semantic-version prerelease suffix, whose version is not greater than the newest published stable release, or whose commit is not an ancestor of the repository's `main` branch, MUST be refused before anything is published, and each published release MUST be marked as the repository's latest release explicitly. creating, updating and deleting `v*` tags MUST be restricted to maintainers, publishing MUST pass a maintainer approval gate, and release builds MUST NOT restore build caches and MUST use third-party build steps pinned to immutable versions. Release notes MUST include the per-OS install and first-run steps required by REL-05.
 
 #### Scenario: Tag produces a complete release
 
-- Given the single version (REL-02) is `0.2.0` and the commit is tagged `v0.2.0`
+- Given a commit on `main`, whose sources carry the placeholder version (REL-02), is tagged `v0.2.0`
 - When the tag is pushed
 - Then one GitHub Release `v0.2.0` appears with release-profile downloads for Windows x64, macOS arm64 and macOS x64 (installer package and portable archive each) and a Linux x64 AppImage, plus update data for all four targets; each download name shows `0.2.0` and its OS/architecture; and the notes contain per-OS install and first-run steps
 
@@ -48,9 +48,15 @@ Pushing a tag named `v<version>` MUST produce one GitHub Release for that versio
 
 #### Scenario: Prerelease tag refused
 
-- Given the single version is `0.3.0-beta.1` and the commit is tagged `v0.3.0-beta.1`
+- Given a commit on `main` is tagged `v0.3.0-beta.1`
 - When the tag is pushed
 - Then the pipeline fails before publishing and no GitHub Release or prerelease is created
+
+#### Scenario: Tag on a commit outside main refused
+
+- Given a commit that is not an ancestor of `origin/main`, such as one on an unmerged branch, is tagged `v0.2.0`
+- When the tag is pushed
+- Then the pipeline refuses the tag before publishing, names the missing ancestry and publishes nothing
 
 #### Scenario: Non-tag pushes publish nothing
 
@@ -60,13 +66,13 @@ Pushing a tag named `v<version>` MUST produce one GitHub Release for that versio
 
 ### Requirement: Single version source and release version consistency (REL-02)
 
-The single source of Made's version MUST be `[workspace.package].version` in the workspace `Cargo.toml`. Every other version site, namely the `version` in `plugins/opencode-made/package.json` and its tooling-maintained `plugins/opencode-made/package-lock.json`, the version constant the OpenCode plugin reports to Made, and the `version` in `plugins/grok-made/plugin.json`, MUST equal it. Bumping the version MUST require exactly one maintainer action that takes only the new version as input and updates every version site, with any `Cargo.lock` and `package-lock.json` refresh done by normal cargo and npm tooling; no other manual edit MAY be needed. CI on every push to main and every pull request MUST fail on any mismatch, naming each disagreeing site and version. The release pipeline MUST refuse a tag before publishing anything when the tag version, the workspace version or any other version site disagree, or when the version is not a valid semantic version. The installed app MUST report that same version in About and Diagnostics and to the update client, every per-target asset of the release MUST carry that same version, and release build metadata MUST identify the release profile and MUST NOT state that no installer or auto-update exists.
+The single source of Made's version MUST be `[workspace.package].version` in the workspace `Cargo.toml`. Every other version site, namely the `version` in `plugins/opencode-made/package.json` and its tooling-maintained `plugins/opencode-made/package-lock.json`, the version constant the OpenCode plugin reports to Made, and the `version` in `plugins/grok-made/plugin.json`, MUST equal it. Committed sources on `main` SHOULD carry the placeholder `0.0.0-dev` at every version site and no release version SHOULD be committed; CI does not enforce this, and release stamping makes the committed value irrelevant to releases. A release job that builds, packs or gates MUST first stamp its runner checkout with the version of the tag being released, through one action that takes only that version as input and updates every version site (with any `Cargo.lock` and `package-lock.json` refresh done by normal cargo and npm tooling), and MUST NOT commit or push the result; no manual edit MAY be needed. Maintainers MUST NOT need to run that action or open a version pull request to release. CI on every push to main and every pull request MUST fail on any mismatch, naming each disagreeing site and version. The release pipeline MUST refuse a tag before publishing anything when the tag version is not a stable semantic version, or when, after stamping, the tag version, the workspace version or any other version site disagree. The installed app MUST report that same version in About and Diagnostics and to the update client, every per-target asset of the release MUST carry that same version, and release build metadata MUST identify the release profile and MUST NOT state that no installer or auto-update exists.
 
-#### Scenario: One action bumps every version site
+#### Scenario: Release stamps every version site from the tag
 
-- Given every version site is `0.1.0`
-- When the maintainer performs the bump action with `0.2.0` and makes no other edit
-- Then the workspace version, both plugin manifests, the OpenCode plugin's `package-lock.json` and the plugin's reported version constant read `0.2.0`, and the CI version check passes
+- Given `main` carries `0.0.0-dev` at every version site
+- When tag `v0.2.0` is pushed on a commit on `main` and the release jobs run
+- Then each job that builds, packs or gates stamps its checkout so the workspace version, both plugin manifests, the OpenCode plugin's `package-lock.json` and the plugin's reported version constant read `0.2.0`, the CI version check passes, nothing is committed or pushed, and `main` still reads `0.0.0-dev`
 
 #### Scenario: Plugin manifest drifts in a pull request
 
@@ -76,13 +82,13 @@ The single source of Made's version MUST be `[workspace.package].version` in the
 
 #### Scenario: Tag and workspace version mismatch
 
-- Given `[workspace.package].version` and both plugin manifests are `0.1.0`
-- When tag `v0.2.0` is pushed
+- Given a release job whose checkout was not stamped with the tag version, so `[workspace.package].version` and both plugin manifests still read `0.0.0-dev`
+- When the gate compares them with tag `v0.2.0`
 - Then the pipeline fails with a message naming both versions and no release is published
 
 #### Scenario: Tag refused on plugin mismatch
 
-- Given the tag and workspace version are `0.2.0` but `plugins/opencode-made/package.json` is `0.1.0`
+- Given the tag and workspace version are `0.2.0` but, after stamping, `plugins/opencode-made/package.json` is not `0.2.0`
 - When the tag is pushed
 - Then the pipeline refuses the tag, names the disagreeing manifest and publishes nothing
 

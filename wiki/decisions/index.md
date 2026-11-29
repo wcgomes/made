@@ -12,4 +12,5 @@
 - [0010: Bundled DejaVu Terminal Font](0010-bundled-dejavu-terminal-font.md) — terminal font, DejaVu, glyph coverage — Bundled DejaVu Sans Mono plus Iosevka symbols for the terminal grid.
 - [0011: BROWSER Helper and URL Socket](0011-browser-helper-url-socket.md) — BROWSER, made-open, URL card — Ask-before-open URL routing via helper and same-user socket.
 - [0012: Open Workspace Screen](0012-open-workspace-screen.md) — Open workspace, picker, SSH hosts — One screen replaces picker, plus menu and SSH window.
-- [0013: Editable Preview and Branch Writes](0013-editable-preview-and-branch-writes.md) — editing, save, branch writes, trash — First workspace and git writes, all user-initiated.
+- [0013: Integrated Title Bar and Tab Groups](0013-integrated-title-bar-and-tab-groups.md) — title bar, tab groups, caption buttons — Per-OS integrated header band and presentation-only tab groups.
+- [0014: Editable Preview and Branch Writes](0014-editable-preview-and-branch-writes.md) — editing, save, branch writes, trash — First workspace and git writes, all user-initiated.
