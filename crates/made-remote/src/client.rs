@@ -77,6 +77,9 @@ struct State {
     /// the frames of its reply, so what the server still says to them is
     /// drained, not treated as forged.
     ended_early: VecDeque<u64>,
+    /// The requests that say which root the server keeps for a document, until
+    /// the root has changed.
+    declared: HashSet<u64>,
     replies: VecDeque<WireEnvelope>,
     roots: VecDeque<RootResolution>,
     sessions: VecDeque<WireEnvelope>,
@@ -100,6 +103,7 @@ impl State {
         self.data.clear();
         self.pending.clear();
         self.terminal_pending.clear();
+        self.declared.clear();
         self.replies.clear();
         self.roots.clear();
         self.sessions.clear();
@@ -108,6 +112,26 @@ impl State {
         self.prompt.take();
         self.answer.take();
         self.attach_request = None;
+    }
+    /// Drop what was asked under the old root, but for what is `declared`.
+    fn reset_pending(&mut self) {
+        self.discard_through = self.external_id;
+        self.discard_internal_through = self.internal_id;
+        if self
+            .attach_request
+            .is_some_and(|id| self.pending.contains_key(&id))
+        {
+            self.attach_request = None;
+        }
+        let declared = &self.declared;
+        self.control.retain(|f| declared.contains(&f.request_id));
+        self.data.clear();
+        self.pending.retain(|id, _| declared.contains(id));
+        self.terminal_pending.clear();
+        self.replies.retain(|f| declared.contains(&f.request_id));
+        self.roots.clear();
+        self.sessions.clear();
+        self.resnapshot_done = false;
     }
     /// A new child runs in this terminal: the old child's exit is history,
     /// and the terminal takes input and resizes again.
@@ -139,7 +163,9 @@ impl State {
             return Err(ProtocolError::Identity);
         }
         frame.validate_request(&self.root, grant)?;
-        if self.pending.len() >= MAX_IN_FLIGHT || self.control.len() >= MAX_IN_FLIGHT {
+        // A close has room of its own behind a full queue.
+        let room = MAX_IN_FLIGHT + usize::from(matches!(frame.operation, Operation::Close));
+        if self.pending.len() >= room || self.control.len() >= room {
             return Err(ProtocolError::Limit);
         }
         let _ = encode(&frame)?;
@@ -163,6 +189,12 @@ impl State {
         );
         if attach_request {
             self.attach_request = Some(frame.request_id);
+        }
+        if matches!(
+            frame.operation,
+            Operation::RetainRoot { .. } | Operation::ReleaseRoot
+        ) {
+            self.declared.insert(frame.request_id);
         }
         self.control.push_back(frame);
         Ok(())
@@ -468,6 +500,23 @@ impl State {
     }
 }
 
+/// Whether an operation completes or stops a write that the user confirmed.
+/// The steps before it, such as the chunks of a save, are no use alone: what
+/// follows them is asked for when they are answered.
+pub const fn confirmed_write(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::SaveCommit { .. }
+            | Operation::FileCreate { .. }
+            | Operation::FileRename { .. }
+            | Operation::FileMove { .. }
+            | Operation::DeletePermanent { .. }
+            | Operation::BranchWriteStart { .. }
+            | Operation::DiscardStart { .. }
+            | Operation::DiscardCancel { .. }
+    )
+}
+
 /// Cloneable handles share exactly one tab, one transport and bounded queues.
 #[derive(Clone)]
 pub struct RemoteClient {
@@ -499,6 +548,7 @@ impl RemoteClient {
             pending: HashMap::new(),
             terminal_pending: HashSet::new(),
             ended_early: VecDeque::new(),
+            declared: HashSet::new(),
             replies: VecDeque::new(),
             roots: VecDeque::new(),
             sessions: VecDeque::new(),
@@ -545,25 +595,26 @@ impl RemoteClient {
     }
     /// Discard every queued and pending old-root request without sending
     /// Cancel frames. A root transition resets here before RootSelect so the
-    /// old root's full in-flight queue cannot starve the transition.
+    /// old root's full in-flight queue cannot starve the transition. What the
+    /// server is told to keep and to drop for a document that outlives its root
+    /// is about the change, not of the old root: sent or not, it goes out once,
+    /// in order and ahead of the RootSelect, and is answered.
     pub fn reset_pending(&self) -> Result<(), ProtocolError> {
         let mut state = self.state.lock().map_err(|_| ProtocolError::Identity)?;
-        state.discard_through = state.external_id;
-        state.discard_internal_through = state.internal_id;
-        if state
-            .attach_request
-            .is_some_and(|id| state.pending.contains_key(&id))
-        {
-            state.attach_request = None;
-        }
-        state.control.clear();
-        state.data.clear();
-        state.pending.clear();
-        state.terminal_pending.clear();
-        state.replies.clear();
-        state.roots.clear();
-        state.sessions.clear();
-        state.resnapshot_done = false;
+        state.reset_pending();
+        Ok(())
+    }
+
+    /// Discard everything before a Close, except for the writes the user
+    /// confirmed that were not sent yet: they go out once, in order and ahead
+    /// of it. Nothing waits for their answers, or for any other.
+    pub fn reset_for_close(&self) -> Result<(), ProtocolError> {
+        let mut state = self.state.lock().map_err(|_| ProtocolError::Identity)?;
+        let mut writes = std::mem::take(&mut state.control);
+        writes.retain(|frame| confirmed_write(&frame.operation));
+        state.declared.clear();
+        state.reset_pending();
+        state.control = writes;
         Ok(())
     }
 
@@ -586,6 +637,7 @@ impl RemoteClient {
         state.data.clear();
         state.pending.clear();
         state.terminal_pending.clear();
+        state.declared.clear();
         state.replies.clear();
         state.roots.clear();
         state.sessions.clear();

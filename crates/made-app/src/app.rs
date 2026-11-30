@@ -2513,10 +2513,15 @@ impl AppModel {
         }
         self.shutdown_done = true;
         self.cancel_pending_start();
+        // Every SSH tab is closed at the same time and has the time of one:
+        // the process ends with the threads that close them.
+        let closed_by = Instant::now() + crate::remote_session::CLOSE_TIMEOUT;
         for (_, workbench) in &mut self.workspaces {
             if let Some(watch) = workbench.take_remote_close() {
                 self.remote_closes.push(watch);
             }
+        }
+        for (_, workbench) in &mut self.workspaces {
             // Quitting is the only place a running branch write is stopped.
             workbench.abandon_branch_writes();
             workbench.abandon_discard_writes();
@@ -2528,8 +2533,23 @@ impl AppModel {
         for state in self.app_states.iter_mut() {
             state.shutdown();
         }
-        self.poll_remote_closes();
+        self.await_remote_closes(closed_by);
         let _ = made_platform::host_platform().cleanup();
+    }
+
+    /// Wait for the closes of SSH tabs that are under way, also of tabs closed
+    /// before, all together and until `limit` at the latest. Until its close is
+    /// sent, a server goes on with a deletion that quitting must stop.
+    fn await_remote_closes(&mut self, limit: Instant) {
+        use crate::remote_session::CloseReport;
+        for watch in std::mem::take(&mut self.remote_closes) {
+            let left = limit.saturating_duration_since(Instant::now());
+            let report = watch.recv_timeout(left).unwrap_or(CloseReport::Unconfirmed);
+            if report != CloseReport::Confirmed {
+                self.remote_close_notice = Some(report.label().to_owned());
+                self.ssh_notice = Some(report.label().to_owned());
+            }
+        }
     }
 
     /// Number of frames processed. Used by the smoke marker and performance
@@ -7308,5 +7328,461 @@ mod tests {
             .unwrap();
         fixture.model.poll_ssh_probe();
         assert!(!crate::credential_cache::cached(fixture.id));
+    }
+
+    // ── Quitting with SSH tabs: the close reaches the server ────────────────
+
+    mod quitting_remote_tabs {
+        use super::*;
+        use crate::remote_session::CLOSE_TIMEOUT;
+        use crate::workbench::{client_of, remote_workbench_over, start_attach};
+        use made_platform::ssh::SshEvent;
+        use made_remote::protocol::{
+            encode, FrameDecoder, Operation, RemotePath, WireEnvelope, MAX_IN_FLIGHT,
+        };
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Wire {
+            written: Vec<u8>,
+            events: VecDeque<SshEvent>,
+            detached: bool,
+        }
+
+        /// A connection that takes bytes from `open` on, or never, records them
+        /// and answers a close unless it is `silent`.
+        #[derive(Clone)]
+        struct Recording {
+            wire: Arc<Mutex<Wire>>,
+            open: Option<Instant>,
+            silent: bool,
+        }
+
+        impl Recording {
+            fn new(open: Option<Instant>) -> Self {
+                Self {
+                    wire: Arc::default(),
+                    open,
+                    silent: false,
+                }
+            }
+
+            fn sent(&self) -> Vec<WireEnvelope> {
+                let wire = self.wire.lock().unwrap();
+                let mut decoder = FrameDecoder::new();
+                let mut frames = Vec::new();
+                let mut at = 0;
+                while at < wire.written.len() {
+                    let (taken, frame) = decoder.push(&wire.written[at..]).unwrap();
+                    at += taken;
+                    frames.extend(frame);
+                }
+                frames
+            }
+
+            fn closes(&self) -> usize {
+                self.sent()
+                    .iter()
+                    .filter(|frame| matches!(frame.operation, Operation::Close))
+                    .count()
+            }
+        }
+
+        impl made_remote::client::ClientStream for Recording {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+                if self.open.is_none_or(|open| Instant::now() < open) {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                self.wire.lock().unwrap().written.extend_from_slice(bytes);
+                if let Some(close) = self
+                    .sent()
+                    .into_iter()
+                    .find(|frame| matches!(frame.operation, Operation::Close))
+                    .filter(|_| !self.silent)
+                {
+                    let closed = WireEnvelope::new(
+                        close.identity,
+                        close.request_id,
+                        Operation::Closed {
+                            confirmed: true,
+                            write_continues: false,
+                        },
+                    );
+                    let bytes = encode(&closed).unwrap();
+                    self.wire
+                        .lock()
+                        .unwrap()
+                        .events
+                        .push_back(SshEvent::Data(bytes));
+                }
+                Ok(())
+            }
+            fn poll(&mut self) -> Option<SshEvent> {
+                self.wire.lock().unwrap().events.pop_front()
+            }
+            fn detach(&mut self) {
+                self.wire.lock().unwrap().detached = true;
+            }
+        }
+
+        fn model(temp: &Path) -> AppModel {
+            AppModel::from_launch(
+                WorkspaceLaunch::Picker {
+                    picker: crate::WorkspacePicker::new(temp).unwrap(),
+                    error: None,
+                },
+                AppOptions::new(),
+            )
+        }
+
+        fn open_tab(model: &mut AppModel, stream: &Recording) -> WorkspaceId {
+            let root = RemotePath::new("/home/vscode").unwrap();
+            let (workbench, _) = remote_workbench_over(stream.clone(), root);
+            model.insert_workbench(workbench, WorkspaceSource::Picker);
+            model.workspaces.last().unwrap().0
+        }
+
+        fn soon() -> Option<Instant> {
+            Some(Instant::now() + Duration::from_millis(700))
+        }
+
+        /// Scenario `Closing a tab or quitting during a remote discard`: the
+        /// server learns that the application quits, on every tab, before the
+        /// process can end.
+        #[test]
+        fn the_close_of_every_tab_is_sent_before_shutdown_returns() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::the_close_of_every_tab_is_sent_before_shutdown_returns") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let mut model = model(temp.path());
+            let streams = [Recording::new(soon()), Recording::new(soon())];
+            for stream in &streams {
+                open_tab(&mut model, stream);
+            }
+            model.shutdown();
+            for stream in &streams {
+                assert_eq!(stream.closes(), 1, "the server was not told");
+            }
+            assert_eq!(model.remote_close_notice(), None, "both were confirmed");
+        }
+
+        /// A tab that was closed just before is not forgotten, and closing it
+        /// waited for nothing.
+        #[test]
+        fn a_tab_closed_just_before_quitting_is_waited_for_too() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::a_tab_closed_just_before_quitting_is_waited_for_too") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let mut model = model(temp.path());
+            let stream = Recording::new(soon());
+            let id = open_tab(&mut model, &stream);
+            assert!(model.close_workspace(id));
+            assert!(stream.sent().is_empty(), "closing a tab waited");
+            model.shutdown();
+            assert_eq!(stream.closes(), 1);
+        }
+
+        /// A connection that takes nothing, or never answers, holds quitting up
+        /// for the time one tab may take, however many there are.
+        #[test]
+        fn dead_connections_hold_quitting_up_once_for_all_tabs() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::dead_connections_hold_quitting_up_once_for_all_tabs") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let mut model = model(temp.path());
+            let mut silent = Recording::new(Some(Instant::now()));
+            silent.silent = true;
+            let dead = Recording::new(None);
+            for stream in [&dead, &silent, &dead.clone(), &silent.clone()] {
+                open_tab(&mut model, stream);
+            }
+            // Nor does a close that never reports at all.
+            let (_reports, watch) = mpsc::channel();
+            model.remote_closes.push(watch);
+            let began = Instant::now();
+            model.shutdown();
+            let took = began.elapsed();
+            assert!(took >= CLOSE_TIMEOUT, "gave up early: {took:?}");
+            assert!(took < CLOSE_TIMEOUT * 2, "waited tab by tab: {took:?}");
+            assert_eq!(
+                model.remote_close_notice(),
+                Some("remote cleanup unconfirmed")
+            );
+        }
+
+        /// Requests that wait for a busy server leave no room for another: the
+        /// close is sent all the same, and nothing queued goes before it.
+        #[test]
+        fn a_close_finds_room_when_every_request_slot_is_taken() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::a_close_finds_room_when_every_request_slot_is_taken") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            for quits in [true, false] {
+                let mut model = model(temp.path());
+                let stream = Recording::new(soon());
+                let id = open_tab(&mut model, &stream);
+                let client = client_of(model.workbench().unwrap());
+                for _ in 0..MAX_IN_FLIGHT {
+                    client.request(Operation::WriteQuery, None).unwrap();
+                }
+                assert!(
+                    client.request(Operation::WriteQuery, None).is_err(),
+                    "control"
+                );
+                drop(client);
+                if quits {
+                    model.shutdown();
+                } else {
+                    assert!(model.close_workspace(id));
+                    model.await_remote_closes(Instant::now() + CLOSE_TIMEOUT);
+                }
+                assert_eq!(stream.closes(), 1, "quits: {quits}");
+                let before = stream
+                    .sent()
+                    .iter()
+                    .take_while(|frame| !matches!(frame.operation, Operation::Close))
+                    .count();
+                assert!(before <= 1, "{before} requests went before the close");
+                model.shutdown();
+            }
+        }
+
+        /// Closes that never report end in the time of one, not each in its own.
+        #[test]
+        fn closes_that_never_report_hold_quitting_up_for_the_time_of_one() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::closes_that_never_report_hold_quitting_up_for_the_time_of_one") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let mut model = model(temp.path());
+            let mut never = Vec::new();
+            for _ in 0..2 {
+                let (reports, watch) = mpsc::channel();
+                never.push(reports);
+                model.remote_closes.push(watch);
+            }
+            let began = Instant::now();
+            model.shutdown();
+            let took = began.elapsed();
+            assert!(took >= CLOSE_TIMEOUT, "gave up early: {took:?}");
+            assert!(took < CLOSE_TIMEOUT * 2, "waited one by one: {took:?}");
+        }
+
+        /// What the user confirmed and a slow link has not taken yet goes out
+        /// before the close, once and in order, as far as the link takes it in
+        /// time; what was only asked to be read does not.
+        #[test]
+        fn confirmed_writes_that_wait_go_out_before_the_close() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::confirmed_writes_that_wait_go_out_before_the_close") {
+                return;
+            }
+            let folder = RemotePath::new("/home/vscode").unwrap();
+            let create = |name: String| Operation::FileCreate {
+                folder: folder.clone(),
+                name,
+                directory: false,
+            };
+            let temp = tempfile::tempdir().unwrap();
+            for (quits, writes) in [(true, 2), (false, 2), (true, 15), (false, 15)] {
+                let mut model = model(temp.path());
+                let stream = Recording::new(soon());
+                let id = open_tab(&mut model, &stream);
+                let client = client_of(model.workbench().unwrap());
+                // What is being sent; the rest waits behind it.
+                client.request(Operation::WriteQuery, None).unwrap();
+                thread::sleep(Duration::from_millis(50));
+                for at in 0..writes {
+                    if writes < 3 {
+                        client.request(Operation::BranchRead, None).unwrap();
+                    }
+                    client.request(create(at.to_string()), None).unwrap();
+                }
+                // One more, after a read, that the client was not handed yet.
+                let workbench = model.workbench_mut().unwrap();
+                let workspace = workbench.remote_workspace_mut().unwrap();
+                workspace.load_directory(folder.clone()).unwrap();
+                workspace.set_features(crate::remote_workspace::RemoteFeatures {
+                    file_ops: true,
+                    ..Default::default()
+                });
+                workspace.create_entry(&folder, "last", false).unwrap();
+                drop(client);
+                if quits {
+                    model.shutdown();
+                } else {
+                    assert!(model.close_workspace(id));
+                    model.await_remote_closes(Instant::now() + CLOSE_TIMEOUT);
+                }
+                let sent: Vec<_> = stream.sent().into_iter().map(|f| f.operation).collect();
+                let mut wanted = vec![Operation::WriteQuery];
+                wanted.extend((0..writes).map(|at| create(at.to_string())));
+                wanted.push(create("last".to_owned()));
+                wanted.push(Operation::Close);
+                assert_eq!(sent, wanted, "quits: {quits}, {writes} writes");
+                assert_eq!(model.remote_close_notice(), None);
+                model.shutdown();
+            }
+        }
+
+        /// A link that takes nothing keeps no one waiting for what is queued.
+        #[test]
+        fn confirmed_writes_do_not_hold_up_the_close_of_a_dead_connection() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::confirmed_writes_do_not_hold_up_the_close_of_a_dead_connection") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let mut model = model(temp.path());
+            let stream = Recording::new(None);
+            open_tab(&mut model, &stream);
+            let client = client_of(model.workbench().unwrap());
+            let folder = RemotePath::new("/home/vscode").unwrap();
+            while client
+                .request(
+                    Operation::FileCreate {
+                        folder: folder.clone(),
+                        name: "x".to_owned(),
+                        directory: false,
+                    },
+                    None,
+                )
+                .is_ok()
+            {}
+            drop(client);
+            let began = Instant::now();
+            model.shutdown();
+            let took = began.elapsed();
+            assert!(
+                took < CLOSE_TIMEOUT + Duration::from_millis(500),
+                "{took:?}"
+            );
+            assert!(stream.sent().is_empty());
+            assert_eq!(
+                model.remote_close_notice(),
+                Some("remote cleanup unconfirmed")
+            );
+        }
+
+        /// What is being attached goes out before the close, which would mean
+        /// nothing without it.
+        #[test]
+        fn a_tab_that_is_attaching_sends_its_attachment_first() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::a_tab_that_is_attaching_sends_its_attachment_first") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let mut model = model(temp.path());
+            let stream = Recording::new(soon());
+            open_tab(&mut model, &stream);
+            // It waits behind a frame that the connection has not taken yet.
+            let client = client_of(model.workbench().unwrap());
+            client.request(Operation::WriteQuery, None).unwrap();
+            drop(client);
+            thread::sleep(Duration::from_millis(50));
+            start_attach(model.workbench_mut().unwrap());
+            model.shutdown();
+            let sent = stream.sent();
+            let at = |wanted: fn(&Operation) -> bool| {
+                sent.iter().position(|frame| wanted(&frame.operation))
+            };
+            let attach = at(|operation| matches!(operation, Operation::Attach { .. }));
+            let close = at(|operation| matches!(operation, Operation::Close));
+            assert!(attach.is_some(), "the attachment was dropped");
+            assert!(attach < close, "{attach:?} {close:?}");
+        }
+
+        /// Every way to quit tells the server first: the window's close request
+        /// (its button, the caption's Close and the platform's quit key), the
+        /// answer of the quit prompt, the end of the event loop and the drop of
+        /// the model.
+        #[test]
+        fn every_way_to_quit_sends_the_close_first() {
+            if crate::isolated_home::isolated(
+                "app::tests::quitting_remote_tabs::every_way_to_quit_sends_the_close_first",
+            ) {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            type Quit = fn(AppModel);
+            let ways: [(&str, Quit); 3] = [
+                ("the window is asked to close", |mut model| {
+                    let ctx = egui::Context::default();
+                    let mut raw = egui::RawInput::default();
+                    let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+                    viewport.events.push(egui::ViewportEvent::Close);
+                    let mut output = ctx.run_ui(raw, |ui| model.poll_quit(ui.ctx()));
+                    output.textures_delta.clear();
+                    assert!(model.shutdown_done);
+                    std::mem::forget(model);
+                }),
+                ("the quit prompt is answered", |mut model| {
+                    model.quit = Some(QuitPrompt::Asking);
+                    model.answer_quit(&egui::Context::default(), QuitChoice::DontSave);
+                    assert!(model.shutdown_done);
+                    std::mem::forget(model);
+                }),
+                ("the model goes", drop),
+            ];
+            for (way, quit) in ways {
+                let mut model = model(temp.path());
+                let stream = Recording::new(soon());
+                open_tab(&mut model, &stream);
+                quit(model);
+                assert_eq!(stream.closes(), 1, "{way}");
+            }
+        }
+
+        /// The updater that a restart hands over to finds the close sent.
+        #[test]
+        fn a_restart_to_update_sends_the_close_before_it_hands_over() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::a_restart_to_update_sends_the_close_before_it_hands_over") {
+                return;
+            }
+            use crate::updates::{Restarter, UpdateCapability, UpdateFailure};
+
+            struct Ready {
+                stream: Recording,
+                closes: Arc<Mutex<Option<usize>>>,
+            }
+            impl UpdateCapability for Ready {
+                fn kept(&mut self) -> Option<String> {
+                    Some("99.0.0".to_owned())
+                }
+                fn check(&mut self) -> Result<Option<String>, UpdateFailure> {
+                    Ok(None)
+                }
+                fn download(&mut self, version: &str) -> Result<String, UpdateFailure> {
+                    Ok(version.to_owned())
+                }
+                fn restarter(&self) -> Restarter {
+                    let (stream, closes) = (self.stream.clone(), Arc::clone(&self.closes));
+                    Box::new(move |_| {
+                        *closes.lock().unwrap() = Some(stream.closes());
+                        Ok(())
+                    })
+                }
+            }
+
+            let temp = tempfile::tempdir().unwrap();
+            let mut model = model(temp.path());
+            let closes = Arc::default();
+            let mut stream = Recording::new(None);
+            let ready = Ready {
+                stream: stream.clone(),
+                closes: Arc::clone(&closes),
+            };
+            let mut scheduler = UpdateScheduler::start(Box::new(ready), false, Instant::now());
+            scheduler.run_until_idle(Instant::now);
+            assert!(scheduler.ready_version().is_some(), "control");
+            model.set_updates(scheduler, None);
+            stream.open = soon();
+            open_tab(&mut model, &stream);
+            model.restart_to_update(&egui::Context::default());
+            assert_eq!(*closes.lock().unwrap(), Some(1));
+        }
     }
 }

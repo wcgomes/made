@@ -2857,8 +2857,17 @@ impl RemoteWorkspace {
                 });
             }
         }
-        self.pending.clear();
-        self.outbox.clear();
+        // Which root the server keeps for a document is about the change, not
+        // of the old root: another change before it was sent or answered keeps
+        // it, in order.
+        let declares = |request: &WireEnvelope| {
+            matches!(
+                request.operation,
+                Operation::RetainRoot { .. } | Operation::ReleaseRoot
+            )
+        };
+        self.pending.retain(|_, pending| declares(&pending.request));
+        self.outbox.retain(declares);
         self.follow_request = None;
     }
 

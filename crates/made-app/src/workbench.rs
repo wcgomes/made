@@ -3163,6 +3163,17 @@ impl Workbench {
         }
         let (tx, rx) = mpsc::channel();
         if let Some(client) = remote.client.take() {
+            // Only what the user confirmed goes before the close, and requests
+            // that a busy server has not answered leave it room. An attachment
+            // goes out first: a close means nothing without it.
+            if remote.attach_request.is_none() {
+                let _ = client.reset_for_close();
+                while let Some(command) = remote.workspace.next_command() {
+                    if made_remote::client::confirmed_write(&command.operation) {
+                        let _ = client.request(command.operation, None);
+                    }
+                }
+            }
             let _ = thread::Builder::new()
                 .name("made-ssh-close".to_owned())
                 .spawn(move || {
@@ -5648,9 +5659,6 @@ impl Workbench {
             let Some(client) = remote.client.clone() else {
                 return;
             };
-            // The declaration of a root, sent just before the RootSelect that
-            // leaves it: the reset the RootSelect makes would drop it unsent.
-            let mut declared_root: Option<(u64, made_remote::protocol::Operation)> = None;
             while let Some(command) = remote.workspace.next_command() {
                 if remote.workspace.connection()
                     != crate::remote_workspace::ConnectionState::Connected
@@ -5688,38 +5696,21 @@ impl Workbench {
                     // The transition already dropped the workspace's old-root
                     // work silently. Reset the client's bounded queues and id
                     // map too, so old pending requests cannot consume the
-                    // in-flight slots the RootSelect needs.
-                    remote.id_map.clear();
+                    // in-flight slots the RootSelect needs. What the workspace
+                    // still waits for is which root the server keeps.
+                    let workspace = &remote.workspace;
+                    remote.id_map.retain(|_, id| workspace.is_pending(*id));
                     if client.reset_pending().is_err() {
                         remote.workspace.disconnect();
                         break;
-                    }
-                    if let Some((declared_id, declaration)) = declared_root.take() {
-                        match client.request(declaration, None) {
-                            Ok(client_id) => {
-                                remote.id_map.insert(client_id, declared_id);
-                            }
-                            Err(_) => {
-                                remote.workspace.disconnect();
-                                break;
-                            }
-                        }
                     }
                     // BEGIN remote-path (AIA-02)
                     rearm_claude_state(remote, &client);
                     // END remote-path
                 }
-                let declaration = matches!(
-                    &operation,
-                    made_remote::protocol::Operation::RetainRoot { .. }
-                )
-                .then(|| operation.clone());
                 match client.request(operation.clone(), grant.as_ref()) {
                     Ok(client_id) => {
                         remote.id_map.insert(client_id, workspace_id);
-                        if let Some(declaration) = declaration {
-                            declared_root = Some((workspace_id, declaration));
-                        }
                     }
                     // The client's in-flight window is full: back-pressure,
                     // not a broken link. Keep the command and its place in
@@ -8572,6 +8563,12 @@ fn operation_name(operation: &made_remote::protocol::Operation) -> &'static str 
     }
 }
 
+/// What the tests of the application build SSH tabs with.
+#[cfg(test)]
+pub(crate) use tests::unsolicited_remote_snapshots::{
+    client_of, remote_workbench_over, start_attach,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10840,7 +10837,7 @@ mod tests {
             "bbbb"
         );
     }
-    mod unsolicited_remote_snapshots {
+    pub(crate) mod unsolicited_remote_snapshots {
         use super::*;
         use crate::remote_workspace::{IntegrationState as RemoteIntegrationState, RootSource};
         use made_platform::ssh::SshEvent;
@@ -10855,10 +10852,15 @@ mod tests {
         struct FakeRemoteStream {
             events: Arc<Mutex<VecDeque<SshEvent>>>,
             written: Arc<Mutex<Vec<u8>>>,
+            /// Takes nothing for now.
+            stalled: Arc<std::sync::atomic::AtomicBool>,
         }
 
         impl made_remote::client::ClientStream for FakeRemoteStream {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+                if self.stalled.load(Ordering::Relaxed) {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
                 self.written.lock().unwrap().extend_from_slice(bytes);
                 Ok(())
             }
@@ -10992,7 +10994,11 @@ mod tests {
             remote_bench_at(remote_path("/home/vscode"))
         }
 
-        fn remote_bench_at(root: RemotePath) -> RemoteBench {
+        /// A tab of an SSH workspace at `root` whose client talks to `stream`.
+        pub(crate) fn remote_workbench_over(
+            stream: impl made_remote::client::ClientStream,
+            root: RemotePath,
+        ) -> (Workbench, Identity) {
             let mut registry =
                 crate::ssh_servers::ServerRegistry::load(MemoryServerStorage(None)).unwrap();
             let authority = registry
@@ -11023,17 +11029,33 @@ mod tests {
             // A shown tab: a hidden one only marks changes (see
             // `a_hidden_remote_tab_reloads_what_changed_when_shown`).
             workbench.visible = true;
+            let client =
+                made_remote::client::RemoteClient::new(stream, identity.clone(), root).unwrap();
+            workbench.remote.as_mut().unwrap().client = Some(client);
+            (workbench, identity)
+        }
+
+        /// The client of the tab's connection.
+        pub(crate) fn client_of(workbench: &Workbench) -> made_remote::client::RemoteClient {
+            let remote = workbench.remote.as_ref().unwrap();
+            remote.client.clone().unwrap()
+        }
+
+        /// Ask to attach to the tab's session, as a reconnect does.
+        pub(crate) fn start_attach(workbench: &mut Workbench) {
+            let id = client_of(workbench)
+                .request(Operation::Attach { rows: 24, cols: 80 }, None)
+                .unwrap();
+            workbench.remote.as_mut().unwrap().attach_request = Some(id);
+        }
+
+        fn remote_bench_at(root: RemotePath) -> RemoteBench {
             let stream = FakeRemoteStream {
                 events: Arc::new(Mutex::new(VecDeque::new())),
                 written: Arc::new(Mutex::new(Vec::new())),
+                stalled: Arc::default(),
             };
-            let client = made_remote::client::RemoteClient::new(
-                stream.clone(),
-                identity.clone(),
-                root.clone(),
-            )
-            .unwrap();
-            workbench.remote.as_mut().unwrap().client = Some(client);
+            let (workbench, identity) = remote_workbench_over(stream.clone(), root.clone());
             RemoteBench {
                 workbench,
                 stream,
@@ -14983,6 +15005,157 @@ mod tests {
             );
         }
 
+        /// What a link that takes nothing for a while does to a declaration: it
+        /// goes out once, whatever root changes follow it meanwhile.
+        #[test]
+        fn a_declared_root_reaches_the_server_once_over_a_stalled_link() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_declared_root_reaches_the_server_once_over_a_stalled_link") {
+                return;
+            }
+            for (reply, kept) in [
+                (Operation::Ack, true),
+                (
+                    Operation::Error {
+                        code: ErrorCode::Unauthorized,
+                    },
+                    false,
+                ),
+            ] {
+                let mut bench = ready_bench();
+                let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                let owner = workspace.owning_root();
+                workspace.keep_document_root(Some(owner.clone()));
+                bench.stream.stalled.store(true, Ordering::Relaxed);
+                // What is being sent when the link stalls.
+                let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                workspace
+                    .load_directory(remote_path("/home/vscode"))
+                    .unwrap();
+                for _ in 0..3 {
+                    bench.pump();
+                    thread::sleep(Duration::from_millis(5));
+                }
+                for root in ["/home/vscode/next", "/home/vscode/third"] {
+                    let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                    workspace.select_root(remote_path(root)).unwrap();
+                    for _ in 0..5 {
+                        bench.pump();
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                bench.stream.stalled.store(false, Ordering::Relaxed);
+                let mut log = Vec::new();
+                pump_until(&mut bench, |bench, frame| {
+                    let Some(frame) = frame else {
+                        let workspace = bench.workbench.remote_workspace().unwrap();
+                        return workspace.root() == &remote_path("/home/vscode/third");
+                    };
+                    match &frame.operation {
+                        Operation::RetainRoot { .. } => {
+                            log.push("retain".to_owned());
+                            bench.reply(&frame, reply.clone());
+                        }
+                        Operation::RootSelect { path } => {
+                            let mut answer = root_result(&frame, path);
+                            if let Operation::RootResult { generation, .. } = &mut answer {
+                                *generation += 1;
+                            }
+                            bench.reply(&frame, answer);
+                            log.push(format!(
+                                "select {}",
+                                String::from_utf8_lossy(path.as_bytes())
+                            ));
+                        }
+                        _ => {}
+                    }
+                    false
+                });
+                // Answered: it does not run out of time later.
+                let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                workspace
+                    .expire(Instant::now() + made_remote::protocol::RPC_BOUND)
+                    .unwrap();
+                assert!(!workspace
+                    .take_lost()
+                    .iter()
+                    .any(|lost| lost.kind == crate::remote_workspace::ActionKind::Retain));
+                let workspace = bench.workbench.remote_workspace().unwrap();
+                assert_eq!(workspace.root_declared(&owner), kept);
+                assert_eq!(
+                    log.iter().filter(|entry| *entry == "retain").count(),
+                    1,
+                    "{log:?}"
+                );
+                assert_eq!(log[0], "retain", "{log:?}");
+            }
+        }
+
+        /// A tab is closed with every request slot taken by what was said about
+        /// the kept root, none of it answered: the close goes out at once.
+        #[test]
+        fn unanswered_kept_roots_neither_delay_nor_block_the_close_of_a_tab() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::unanswered_kept_roots_neither_delay_nor_block_the_close_of_a_tab") {
+                return;
+            }
+            use made_remote::protocol::MAX_IN_FLIGHT;
+            let mut bench = ready_bench();
+            let owner = bench.workbench.remote_workspace().unwrap().owning_root();
+            let client = client_of(&bench.workbench);
+            while client
+                .request(
+                    Operation::RetainRoot {
+                        owner: owner.clone(),
+                    },
+                    None,
+                )
+                .is_ok()
+            {}
+            // A root change does not free the slots: they are still waited for.
+            client.reset_pending().unwrap();
+            let mut taken = 0;
+            while client.request(Operation::ReleaseRoot, None).is_ok() {
+                taken += 1;
+            }
+            assert!(taken < MAX_IN_FLIGHT);
+            // Nor do they take the room of a write that waits.
+            let workspace = bench.workbench.remote_workspace_mut().unwrap();
+            workspace
+                .create_entry(&remote_path("/home/vscode"), "new", false)
+                .unwrap();
+            let mut created = 0;
+            let report = bench.workbench.take_remote_close().unwrap();
+            drop(client);
+            let started = Instant::now();
+            let close = loop {
+                let sent = bench.take_written();
+                let is_close = |frame: &&WireEnvelope| matches!(frame.operation, Operation::Close);
+                created += sent
+                    .iter()
+                    .filter(|frame| matches!(frame.operation, Operation::FileCreate { .. }))
+                    .count();
+                if let Some(close) = sent.iter().find(is_close) {
+                    break close.clone();
+                }
+                assert!(
+                    started.elapsed() < crate::remote_session::CLOSE_TIMEOUT,
+                    "the close was never sent"
+                );
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(created, 1, "the write went first");
+            bench.reply(
+                &close,
+                Operation::Closed {
+                    confirmed: true,
+                    write_continues: false,
+                },
+            );
+            assert_eq!(
+                report.recv_timeout(crate::remote_session::CLOSE_TIMEOUT),
+                Ok(crate::remote_session::CloseReport::Confirmed)
+            );
+        }
+
         #[test]
         fn a_refused_declaration_of_the_kept_root_is_shown_and_saving_is_refused() {
             if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_refused_declaration_of_the_kept_root_is_shown_and_saving_is_refused") {
@@ -16091,6 +16264,163 @@ mod tests {
                 .projection()
                 .branch_write
                 .is_none());
+        }
+
+        /// Scenario `Older companion without branch support`, the branch list: it
+        /// opens from the head line, says in words that name no program why it
+        /// is empty, and the server is asked nothing it cannot decode.
+        #[test]
+        fn the_branch_list_of_an_older_helper_says_it_needs_the_updated_server_helper() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::the_branch_list_of_an_older_helper_says_it_needs_the_updated_server_helper") {
+                return;
+            }
+            use made_remote::protocol::GitRead;
+            let mut bench = remote_bench();
+            let attach = bench.attach();
+            bench.send(WireEnvelope::new(
+                bench.identity.clone(),
+                attach,
+                Operation::Attached,
+            ));
+            bench.send(WireEnvelope::new(
+                bench.identity.clone(),
+                attach,
+                Operation::TerminalOutput {
+                    data: Chunk::new(b"live".to_vec()).unwrap(),
+                    done: true,
+                },
+            ));
+            let root = bench.root.clone();
+            let scope = egui::Id::unique("bench-explorer");
+            let head = crate::branch_switcher::BranchIds::new(scope).head();
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let layout = crate::theme::Layout::for_window(900.0, 600.0);
+            let mut seen = Vec::new();
+            let mut tick = |bench: &mut RemoteBench| {
+                bench.workbench.tick_remote(&ctx);
+                for frame in bench.take_written() {
+                    seen.push(frame.operation.clone());
+                    let reply = match &frame.operation {
+                        Operation::GitRead { command } => Operation::GitResult {
+                            command: *command,
+                            offset: 0,
+                            data: Chunk::new(
+                                match command {
+                                    GitRead::ShowToplevel => &b"/home/vscode\n"[..],
+                                    GitRead::Branch => b"main\n",
+                                    GitRead::GitDir | GitRead::CommonDir => b"/home/vscode/.git\n",
+                                    GitRead::Status => b" M a.txt\0",
+                                    _ => b"x\n",
+                                }
+                                .to_vec(),
+                            )
+                            .unwrap(),
+                            done: true,
+                        },
+                        Operation::RootValidate { path } => {
+                            bench.reply(&frame, root_result(&frame, path));
+                            continue;
+                        }
+                        Operation::List { path } => {
+                            bench.reply(&frame, listed(path));
+                            continue;
+                        }
+                        Operation::Watch { path } => Operation::Changed { path: path.clone() },
+                        Operation::SessionState | Operation::GrokState => Operation::Error {
+                            code: ErrorCode::Unavailable,
+                        },
+                        // What an older helper says of itself: no flag at all.
+                        Operation::Capabilities => Operation::CapabilitiesResult {
+                            capabilities: serde_json::from_value(serde_json::json!({
+                                "target": "LinuxX64",
+                                "tmux": false,
+                                "opencode": false,
+                                "shell_cwd": false,
+                                "helper_version": "0.1.0",
+                            }))
+                            .unwrap(),
+                        },
+                        _ => continue,
+                    };
+                    bench.reply(&frame, reply);
+                }
+                thread::sleep(Duration::from_millis(5));
+            };
+            for _ in 0..600 {
+                tick(&mut bench);
+                let workspace = &bench.workbench.remote.as_ref().unwrap().workspace;
+                if workspace.features().is_some() && workspace.projection().git_view.is_some() {
+                    break;
+                }
+            }
+            let workspace = &mut bench.workbench.remote.as_mut().unwrap().workspace;
+            assert_eq!(
+                workspace.features(),
+                Some(crate::remote_workspace::RemoteFeatures::default())
+            );
+            workspace.set_mode(crate::remote_workspace::ExplorerMode::Git);
+            let mut time = 1.0;
+            let mut paint = |bench: &mut RemoteBench, events: Vec<egui::Event>| {
+                time += 0.05;
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(420.0, 600.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut painted = ctx.run_ui(raw, |ui| {
+                    bench
+                        .workbench
+                        .remote_explorer_ui(ui, &root, &layout, scope, false);
+                });
+                painted.textures_delta.clear();
+                rendered_text(&painted)
+            };
+            let text = paint(&mut bench, vec![]);
+            assert!(text.contains("a.txt"), "the git view works: {text}");
+            assert!(!text.contains(crate::remote_workspace::NEEDS_UPDATED_HELPER));
+            let at = ctx
+                .read_response(head)
+                .expect("the head line")
+                .rect
+                .center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            paint(&mut bench, vec![egui::Event::PointerMoved(at)]);
+            paint(&mut bench, vec![button(true)]);
+            paint(&mut bench, vec![button(false)]);
+            for _ in 0..20 {
+                tick(&mut bench);
+            }
+            paint(&mut bench, vec![]);
+            let text = paint(&mut bench, vec![]);
+            assert!(bench.workbench.remote_branches.is_open());
+            assert!(
+                text.contains("This needs the updated server helper."),
+                "{text}"
+            );
+            for _ in 0..20 {
+                tick(&mut bench);
+            }
+            assert!(
+                !seen.iter().any(|operation| matches!(
+                    operation,
+                    Operation::BranchRead
+                        | Operation::BranchWriteStart { .. }
+                        | Operation::BranchWriteStatus { .. }
+                        | Operation::WriteQuery
+                        | Operation::DiscardBegin { .. }
+                )),
+                "an operation the helper cannot decode was sent: {seen:?}"
+            );
         }
 
         /// Undo in the remote git view, through the real pump and client: it is
@@ -17465,6 +17795,7 @@ mod tests {
                 docs.bench.stream = FakeRemoteStream {
                     events: Arc::new(Mutex::new(VecDeque::new())),
                     written: Arc::new(Mutex::new(Vec::new())),
+                    stalled: Arc::default(),
                 };
                 docs.bench.identity = identity.clone();
                 let client = made_remote::client::RemoteClient::new(
@@ -20244,6 +20575,79 @@ mod tests {
                 "the file put back is noticed"
             );
             assert!(bench.workbench.has_unsaved_edits());
+        }
+
+        /// The root changes twice before anything of the first change was sent,
+        /// with unsaved edits open: they are still saved to the folder they came
+        /// from, on the server's own file system.
+        #[cfg(unix)]
+        #[test]
+        fn edits_are_saved_to_their_folder_after_two_fast_root_changes_through_a_real_supervisor() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::edits_are_saved_to_their_folder_after_two_fast_root_changes_through_a_real_supervisor") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(temp.path()).unwrap();
+            let workspace = base.join("work");
+            let on_disk = workspace.join("one.txt");
+            for folder in ["work", "next", "third"] {
+                std::fs::create_dir(base.join(folder)).unwrap();
+            }
+            std::fs::write(&on_disk, "1\n").unwrap();
+            let remote = |path: &std::path::Path| {
+                RemotePath::new(path.as_os_str().as_encoded_bytes().to_vec()).unwrap()
+            };
+            let root = remote(&workspace);
+            let third = remote(&base.join("third"));
+            let mut bench = remote_bench_at(root.clone());
+            let _companion = loopback_companion(&bench, &workspace);
+            let _ = bench.attach();
+            let wait = Duration::from_secs(120);
+            assert!(run_for(&mut bench, wait, |bench| {
+                let workspace = bench.workbench.remote_workspace().unwrap();
+                bench.workbench.remote.as_ref().unwrap().attached_once
+                    && workspace.features().is_some()
+                    && workspace.projection().directories.contains_key(&root)
+            }));
+            bench.workbench.start_remote_file(remote(&on_disk));
+            assert!(run_for(&mut bench, wait, |bench| {
+                let file = bench.workbench.remote_file.as_ref();
+                file.is_some_and(crate::remote_file_view::RemoteFileView::is_editing)
+            }));
+            let file = bench.workbench.remote_file.as_mut().unwrap();
+            let editor = file.editor_mut().unwrap();
+            editor.document_mut().text_mut().push_str("edited\n");
+            editor.note_document_changed();
+            // A tick notices the edits; then both changes come in one.
+            bench.workbench.process_remote_file();
+            let workspace = bench.workbench.remote_workspace_mut().unwrap();
+            workspace.select_root(remote(&base.join("next"))).unwrap();
+            workspace.select_root(third.clone()).unwrap();
+            assert!(run_for(&mut bench, wait, |bench| {
+                let workspace = bench.workbench.remote_workspace().unwrap();
+                workspace.root() == &third
+                    && workspace.projection().root_state
+                        == crate::remote_workspace::Freshness::Current
+            }));
+            let file = bench.workbench.remote_file.as_mut().expect("kept open");
+            assert_eq!(file.owner().map(|owner| &owner.path), Some(&root));
+            let outcome = file.save_requested();
+            bench.workbench.drive_remote_file(outcome);
+            assert!(
+                run_for(&mut bench, wait, |bench| {
+                    let file = bench.workbench.remote_file.as_ref().unwrap();
+                    !file.is_dirty() || file.notice().is_some()
+                }),
+                "the save was answered"
+            );
+            let file = bench.workbench.remote_file.as_ref().unwrap();
+            assert_eq!(file.notice(), None);
+            assert!(!file.is_dirty());
+            assert!(std::fs::read_to_string(&on_disk)
+                .unwrap()
+                .contains("edited"));
+            assert_eq!(std::fs::read_dir(base.join("next")).unwrap().count(), 0);
+            assert_eq!(std::fs::read_dir(base.join("third")).unwrap().count(), 0);
         }
 
         /// An open diff over a quiet repository stays as it is through Git

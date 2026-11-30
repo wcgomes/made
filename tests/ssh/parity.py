@@ -3147,7 +3147,7 @@ EDIT_BOUNDARY = ('real loopback SSH plus the real companion frontend and supervi
                  'model, UI and unsaved-edit rules are model-level (crates/made-app tests); '
                  'native GUI and the live-SSH matrix are not certified here')
 GIT_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
-STREAMED = ('DocumentResult', 'MediaResult', 'DocumentImageResult', 'DiffResult',
+STREAMED = ('GitResult', 'DocumentResult', 'MediaResult', 'DocumentImageResult', 'DiffResult',
             'BranchListResult')
 
 
@@ -4032,7 +4032,8 @@ def skipped(reason):
 
 
 def porcelain(work):
-    out = run_git(work, '-c', 'core.hooksPath=/dev/null', 'status', '--porcelain', '-z',
+    # Without its locks: writing the index would run the fixture's own hooks.
+    out = run_git(work, '--no-optional-locks', 'status', '--porcelain', '-z',
                   '--untracked-files=all').stdout
     return sorted(line for line in out.split(b'\0') if line)
 
@@ -4059,9 +4060,36 @@ def discard_repo(work, files, marker=None):
         run_git(work, 'config', 'hook.mark.event', 'post-index-change')
 
 
-def discard_sections(h, fx, workspace):
-    work = edit_dir(fx, 'discard')
-    marker = work.parent / 'discard-hook-marker'
+def listed(tab):
+    """The rows of the git view as the companion reads them."""
+    out = tab.stream_bytes(tab.answer('GitRead', {'command': 'Status'}))
+    return sorted(line for line in out.split(b'\0') if line)
+
+
+def shows_the_disk(tab, work, what):
+    rows = listed(tab)
+    expect(rows, porcelain(work), f'{what}: the git view')
+    return rows
+
+
+def discard_inherited_variables(h, fx, workspace):
+    other = edit_dir(fx, 'discard-inherited')
+    discard_repo(other, ('changed', 'both', 'old', 'gone', 'only'))
+    (other / 'only').write_text('edited\n')
+    index = other.parent / 'discard-inherited-index'
+    shutil.copyfile(other / '.git' / 'index', index)
+    before = (tree_bytes(other), index.read_bytes())
+    evidence = discard_sections(h, fx, workspace, name='discard-variables', variables={
+        'GIT_DIR': str(other / '.git'), 'GIT_INDEX_FILE': str(index)})
+    if (tree_bytes(other), index.read_bytes()) != before:
+        raise AssertionError('the repository or the index of the inherited variables changed')
+    return 'with GIT_DIR and GIT_INDEX_FILE of another repository in the environment of the ' \
+           'companion, which its terminal child sees: ' + evidence
+
+
+def discard_sections(h, fx, workspace, name='discard', variables=None):
+    work = edit_dir(fx, name)
+    marker = work.parent / f'{name}-hook-marker'
     discard_repo(work, ('changed', 'both', 'old', 'gone'), marker)
     (work / 'changed').write_text('edited\n')
     (work / 'both').write_text('staged\n')
@@ -4074,8 +4102,12 @@ def discard_sections(h, fx, workspace):
     (work / 'dir' / 'untracked').write_text('x\n')
     (work / 'link').symlink_to(work / 'changed')
     marker.unlink(missing_ok=True)
-    tab = discard_tab(h, fx, work, git=True)
+    tab = discard_tab(h, fx, work, git=True, extra=variables)
     try:
+        for variable, value in (variables or {}).items():
+            tab.type(f'printf "<%s>\\n" "${variable}"\r')
+            tab.wait_terminal('<' + re.escape(value) + '>')
+        shows_the_disk(tab, work, 'before')
         expect(tab.run('Check', []), 'Allowed', 'the check')
         expect(tab.run('Submodules', [{'p': git_b64('changed')}])['Submodules']['paths'], [],
                'the submodules')
@@ -4093,6 +4125,7 @@ def discard_sections(h, fx, workspace):
         if not (work / 'dir').is_dir() or (work / 'link').is_symlink():
             raise AssertionError('a folder went, or the link stayed')
         expect((work / 'changed').read_text(), 'changed\n', 'the target of the deleted link')
+        shows_the_disk(tab, work, 'after')
         if marker.exists():
             raise AssertionError('a repository hook ran on the server')
         # The repository's own filter refuses a restore, not an unstage.
@@ -4219,12 +4252,33 @@ def discard_missing_object(h, fx, workspace):
             if got[0] not in (skipped('MissingContent'), skipped('UnknownContent')):
                 raise AssertionError(f'{url}: {got}')
             expect((work / 'a').read_text(), 'edited\n', 'the file without content')
+            # The reads: the changed file needs the missing object, the staged
+            # one needs none.
+            rows = listed(tab)
+            expect([row[-1:] for row in rows], [b'a', b'b'], f'{url}: the status')
+            for side, name in (('WorkingTree', 'a'), ('Staged', 'b')):
+                tab.ask('DiffRead', {'side': side, 'path': rpath(work / name), 'original': None})
+            tab.answer('BranchRead')
+            for name in ('a', 'b'):
+                tab.answer('DeleteCheck', {'path': rpath(work / name)})
+            tab.run('Submodules', [{'p': git_b64('a')}])
             tab.run('Unstage', tab.unstage_items([('b', 'M')]))
             if marker.exists():
                 raise AssertionError(f'a transport helper ran for {url}')
+            # Control: a plain git does run it in this repository.
+            env = dict(os.environ, PATH=f'{helpers}:{GIT_PATH}', GIT_CONFIG_GLOBAL='/dev/null',
+                       GIT_CONFIG_SYSTEM='/dev/null')
+            subprocess.run(['git', '-C', str(work), 'cat-file', '-p', blob], env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True)
+            if not marker.exists():
+                raise AssertionError(f'the fixture never runs a helper for {url}')
+            marker.unlink()
+            run_git(work, 'add', 'b')
         tab.close()
-        return 'a restore whose content is not there wrote nothing and neither a custom nor an ' \
-               'empty-named transport helper of the repository ran; ' + EDIT_BOUNDARY
+        return 'a restore whose content is not there wrote nothing, and neither a custom nor an ' \
+               'empty-named transport helper of the repository ran for it or for the status, ' \
+               'diff, branch list and recoverability reads, though a plain git runs both; ' + \
+               EDIT_BOUNDARY
     finally:
         close_quietly(tab)
 
@@ -4442,6 +4496,7 @@ def discard_close(h, fx, workspace):
     slow = slow_discard_dir(fx, RESTORE_PATTERN, 'close')
     tab = discard_tab(h, fx, work, extra={'PATH': f'{slow}:{GIT_PATH}'})
     many = None
+    again = None
     try:
         tab.start('Restore', tab.restore_items([('a', 'M')]))
         wait_for(slow / 'started')
@@ -4454,6 +4509,13 @@ def discard_close(h, fx, workspace):
                 raise TimeoutError('git did not finish after the close')
             time.sleep(0.1)
         expect(porcelain(work), [b'M  s'], 'no later step')
+        # The next attach, to the same folder, shows what is on the disk.
+        again = discard_tab(h, fx, work, git=True)
+        expect(shows_the_disk(again, work, 'after the restore'), [b'M  s'], 'the next attach')
+        expect(again.outcomes('Unstage', again.unstage_items([('s', 'M')])), ['Done'],
+               'a write of the next attach')
+        expect(shows_the_disk(again, work, 'after its write'), [b' M s'], 'its write')
+        again.close()
 
         files = edit_dir(fx, 'discard-close-many')
         discard_repo(files, ('keep',))
@@ -4480,10 +4542,17 @@ def discard_close(h, fx, workspace):
         gone = len(names) - left
         for name in names[gone:]:
             expect((files / name).read_text(), 'x\n', name)
+        again = discard_tab(h, fx, files, git=True)
+        rows = shows_the_disk(again, files, 'after the deletion')
+        expect(rows, [b'?? ' + name.encode() for name in names[gone:]], 'the next attach')
+        expect(len(list((files / 'u').iterdir())), left, 'files after the next attach')
+        again.close()
         return f'closing the tab let a running restore finish and said so, and stopped a ' \
-               f'deletion after {gone} of {len(names)} files with the rest untouched (quitting ' \
-               'sends the same close); ' + EDIT_BOUNDARY
+               f'deletion after {gone} of {len(names)} files with the rest untouched; the next ' \
+               'attach to each folder listed exactly what is on the disk, and could write ' \
+               '(quitting sends the same close); ' + EDIT_BOUNDARY
     finally:
+        close_quietly(again)
         close_quietly(many)
         close_quietly(tab)
 
@@ -4798,6 +4867,7 @@ EDITING_SCENARIOS = (
     ('connection-loss-mid-operation', editing_connection_loss),
     ('older-companion', editing_older_companion),
     ('discard-each-section', discard_sections),
+    ('discard-inherited-git-variables', discard_inherited_variables),
     ('discard-undo-all', discard_undo_all),
     ('discard-something-in-the-way', discard_in_the_way),
     ('discard-missing-object-and-transports', discard_missing_object),

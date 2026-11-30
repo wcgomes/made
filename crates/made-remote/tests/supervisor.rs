@@ -491,6 +491,20 @@ mod live {
             let workspace = std::fs::canonicalize(temp.path()).unwrap().join("work");
             std::fs::create_dir_all(&workspace).unwrap();
             prepare(&workspace);
+            Self::start_in(temp, workspace, args, claude_spool, plant, extra, tune)
+        }
+
+        /// A session of its own in `workspace`, whatever ran there before;
+        /// `temp` holds its runtime.
+        pub fn start_in(
+            temp: tempfile::TempDir,
+            workspace: PathBuf,
+            args: &[&str],
+            claude_spool: bool,
+            plant: impl FnOnce(&Path),
+            extra: &[(&str, &str)],
+            tune: impl FnOnce(Supervisor) -> Supervisor,
+        ) -> (Self, TcpStream) {
             let runtime = temp.path().join("remote/runtime/sha256-0123456789abcdef");
             made_platform::ensure_private_directory(&runtime).unwrap();
             plant(runtime.parent().unwrap());
@@ -2600,6 +2614,48 @@ mod discard {
             Self::start(prepare, |_, supervisor| supervisor)
         }
 
+        /// A new tab on the folder of one that ended.
+        fn again(root: &Path) -> Self {
+            let (session, stream) = live::Session::start_in(
+                tempfile::tempdir().unwrap(),
+                root.to_path_buf(),
+                &["--noprofile", "--norc"],
+                false,
+                |_| {},
+                &[],
+                |supervisor| supervisor,
+            );
+            Self {
+                root: root.to_path_buf(),
+                toplevel: root.to_path_buf(),
+                generation: session.identity().generation,
+                epoch: 1,
+                session,
+                stream,
+                next: 10,
+                _base: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        /// The changes as the server reads them for the git view.
+        fn listed(&mut self) -> String {
+            let identity = self.identity();
+            let id = self.send_as(
+                identity,
+                Operation::GitRead {
+                    command: GitRead::Status,
+                },
+            );
+            let mut bytes = Vec::new();
+            for frame in live::reply_to(&mut self.stream, id) {
+                let Operation::GitResult { data, .. } = frame else {
+                    panic!("{frame:?}")
+                };
+                bytes.extend_from_slice(data.as_bytes());
+            }
+            String::from_utf8(bytes).unwrap().replace('\0', "\n")
+        }
+
         fn base(&self) -> PathBuf {
             self._base.path().to_path_buf()
         }
@@ -4505,6 +4561,24 @@ mod discard {
         }
         assert!(!runtime.exists());
         assert!(!root.join(".git/index.lock").exists());
+
+        // The next attach finds no session: it starts one, which shows what is
+        // on the disk, runs nothing of the old one and can write again.
+        let disk = status(&root);
+        assert_eq!(disk.lines().count(), names.len(), "control");
+        let mut again = Peer::again(&root);
+        assert_eq!(again.running(), None);
+        assert_eq!(again.listed(), disk);
+        assert_eq!(running().len(), 2, "the old discard went on");
+        let rows = again.recorded(&lettered(&[(names[0].as_str(), 'M')]));
+        assert_eq!(
+            again.write(DiscardVerb::Restore, &rows),
+            [OutcomeWire::Done]
+        );
+        let disk = status(&root);
+        assert_eq!(disk.lines().count(), names.len() - 1);
+        assert_eq!(again.listed(), disk);
+        again.close();
     }
 
     #[test]

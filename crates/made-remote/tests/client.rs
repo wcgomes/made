@@ -598,6 +598,216 @@ fn unsolicited_grok_pushes_go_to_the_sink_and_grok_state_replies_stay_correlated
     assert!(sink.poll().is_none(), "correlated replies own the id map");
 }
 
+fn sent_frames(fake: &Arc<Mutex<FakeState>>) -> Vec<WireEnvelope> {
+    let sent = std::mem::take(&mut fake.lock().unwrap().sent);
+    let mut decoder = FrameDecoder::new();
+    let mut frames = Vec::new();
+    let mut at = 0;
+    while at < sent.len() {
+        let (taken, frame) = decoder.push(&sent[at..]).unwrap();
+        at += taken;
+        frames.extend(frame);
+    }
+    frames
+}
+
+/// Ask for something and leave it half sent, so that what follows is queued.
+fn stall(client: &RemoteClient, fake: &Arc<Mutex<FakeState>>) {
+    fake.lock().unwrap().blocked = true;
+    client.request(Operation::GrokState, None).unwrap();
+    thread::sleep(Duration::from_millis(20));
+}
+
+fn retain(client: &RemoteClient) -> u64 {
+    let owner = OwningRoot {
+        generation: 1,
+        path: RemotePath::new(b"/project".to_vec()).unwrap(),
+    };
+    client
+        .request(Operation::RetainRoot { owner }, None)
+        .unwrap()
+}
+
+/// Which root the server keeps is about the root change: it outlives the reset
+/// the change makes, once and in order, while everything else goes.
+#[test]
+fn a_root_change_keeps_what_was_said_about_the_kept_root_in_order() {
+    let (client, fake) = client();
+    stall(&client, &fake);
+    let git = || {
+        client
+            .request(
+                Operation::GitRead {
+                    command: GitRead::Status,
+                },
+                None,
+            )
+            .unwrap()
+    };
+    git();
+    let first = retain(&client);
+    git();
+    let release = client.request(Operation::ReleaseRoot, None).unwrap();
+    client.reset_pending().unwrap();
+    let second = retain(&client);
+    client.reset_pending().unwrap();
+    let next = RemotePath::new(b"/next".to_vec()).unwrap();
+    let select = client
+        .request(Operation::RootSelect { path: next.clone() }, Some(&next))
+        .unwrap();
+    fake.lock().unwrap().blocked = false;
+    let mut ids = Vec::new();
+    wait(|| {
+        ids.extend(sent_frames(&fake).into_iter().map(|f| f.request_id));
+        ids.contains(&select)
+    });
+    assert_eq!(ids[1..], [first, release, second, select]);
+
+    // Their answers are taken, refused or not, and one that is already there
+    // outlives a change.
+    push(&fake, client.identity(), first, Operation::Ack);
+    push(
+        &fake,
+        client.identity(),
+        second,
+        Operation::Error {
+            code: ErrorCode::Unauthorized,
+        },
+    );
+    thread::sleep(Duration::from_millis(30));
+    client.reset_pending().unwrap();
+    push(&fake, client.identity(), release, Operation::Ack);
+    let mut answered = Vec::new();
+    wait(|| {
+        answered.extend(std::iter::from_fn(|| client.poll_reply()));
+        answered.len() == 3
+    });
+    let answers: Vec<_> = answered
+        .iter()
+        .map(|reply| (reply.request_id, reply.operation.clone()))
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            (first, Operation::Ack),
+            (
+                second,
+                Operation::Error {
+                    code: ErrorCode::Unauthorized
+                }
+            ),
+            (release, Operation::Ack),
+        ]
+    );
+    assert!(client.is_connected());
+}
+
+/// A close keeps nothing: what was said about the kept root, sent or not and
+/// in every slot there is, neither waits before it nor takes its room.
+#[test]
+fn a_full_window_of_kept_roots_neither_delays_nor_blocks_the_close() {
+    let (client, fake) = client();
+    // Sent and never answered.
+    retain(&client);
+    wait(|| !sent_frames(&fake).is_empty());
+    stall(&client, &fake);
+    while client.request(Operation::ReleaseRoot, None).is_ok() {}
+    client.reset_pending().unwrap();
+    for _ in 0..MAX_IN_FLIGHT {
+        let _ = client.request(Operation::ReleaseRoot, None);
+    }
+    assert_eq!(
+        client.request(Operation::ReleaseRoot, None),
+        Err(ProtocolError::Limit)
+    );
+    client.reset_for_close().unwrap();
+    let close = client.request(Operation::Close, None).unwrap();
+    fake.lock().unwrap().blocked = false;
+    let mut sent = Vec::new();
+    wait(|| {
+        sent.extend(sent_frames(&fake));
+        sent.iter().any(|frame| frame.request_id == close)
+    });
+    let between: Vec<_> = sent.iter().map(|frame| &frame.operation).collect();
+    assert_eq!(
+        between,
+        [&Operation::GrokState, &Operation::Close],
+        "nothing but what was being sent goes before it"
+    );
+}
+
+/// A close lets what the user confirmed go first: queued writes stay, once and
+/// in order; what reads, what a save only begins and what is said about the
+/// kept root goes. Close finds room behind a full queue.
+#[test]
+fn a_close_lets_queued_writes_go_first() {
+    let folder = RemotePath::new(b"/project".to_vec()).unwrap();
+    let create = |name: &str| Operation::FileCreate {
+        folder: folder.clone(),
+        name: name.to_owned(),
+        directory: false,
+    };
+    let (client, fake) = client();
+    stall(&client, &fake);
+    client.request(Operation::BranchRead, None).unwrap();
+    client.request(create("a"), None).unwrap();
+    retain(&client);
+    client.request(Operation::WriteQuery, None).unwrap();
+    client
+        .request(
+            Operation::SaveChunk {
+                save_id: 1,
+                offset: 0,
+                data: Chunk::new(b"x".to_vec()).unwrap(),
+            },
+            None,
+        )
+        .unwrap();
+    client
+        .request(Operation::SaveCommit { save_id: 1 }, None)
+        .unwrap();
+    client.request(Operation::ReleaseRoot, None).unwrap();
+    client.reset_for_close().unwrap();
+    while client.request(create("more"), None).is_ok() {}
+    let close = client.request(Operation::Close, None).unwrap();
+    // There is room for the close alone.
+    assert_eq!(
+        client.request(create("late"), None),
+        Err(ProtocolError::Limit)
+    );
+    fake.lock().unwrap().blocked = false;
+    let mut sent = Vec::new();
+    wait(|| {
+        sent.extend(sent_frames(&fake));
+        sent.iter().any(|frame| frame.request_id == close)
+    });
+    assert_eq!(sent[0].operation, Operation::GrokState);
+    assert_eq!(sent[1].operation, create("a"));
+    assert_eq!(sent[2].operation, Operation::SaveCommit { save_id: 1 });
+    let (last, more) = sent[3..].split_last().unwrap();
+    assert_eq!(last.operation, Operation::Close);
+    assert!(more.iter().all(|frame| frame.operation == create("more")));
+    assert!(!more.is_empty());
+    // An answer to what was asked before is drained.
+    push(&fake, client.identity(), sent[1].request_id, Operation::Ack);
+    push(
+        &fake,
+        client.identity(),
+        close,
+        Operation::Closed {
+            confirmed: true,
+            write_continues: false,
+        },
+    );
+    let mut answers = Vec::new();
+    wait(|| {
+        answers.extend(std::iter::from_fn(|| client.poll_reply()));
+        !answers.is_empty()
+    });
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].request_id, close);
+}
+
 #[test]
 fn after_reset_only_current_attach_grok_pushes_bypass_the_discard_window() {
     let (client, fake) = client();

@@ -10,6 +10,54 @@ use made_remote::protocol::{
     Operation, PreviewKind, RemotePath, TabCapability, WireEnvelope, MAX_IN_FLIGHT,
 };
 
+thread_local! {
+    static ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts the allocations of each thread, so that a test can bound the work of
+/// what it runs.
+struct Counting;
+
+impl Counting {
+    fn count() {
+        // No thread-local left means that the thread ends: not a test's work.
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+    }
+}
+
+// SAFETY: every call forwards to `System` unchanged; the counter is a plain
+// cell that neither allocates nor has a destructor.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        Self::count();
+        std::alloc::System.alloc(layout)
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        Self::count();
+        std::alloc::System.alloc_zeroed(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        std::alloc::System.dealloc(ptr, layout);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        Self::count();
+        std::alloc::System.realloc(ptr, layout, new_size)
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// What `run` returns and how many allocations it made on this thread.
+fn allocations<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let before = ALLOCATIONS.with(std::cell::Cell::get);
+    let result = run();
+    (result, ALLOCATIONS.with(std::cell::Cell::get) - before)
+}
+
 fn path(value: &str) -> RemotePath {
     RemotePath::new(value.as_bytes().to_vec()).unwrap()
 }
@@ -3651,6 +3699,59 @@ mod editing {
         assert!(!workspace.root_declared(&owner));
     }
 
+    /// What was asked of the server about the root it keeps, and which root was
+    /// selected, as it is sent.
+    fn root_frames(workspace: &mut RemoteWorkspace) -> Vec<String> {
+        let mut frames = Vec::new();
+        while let Some(request) = workspace.next_command() {
+            frames.push(match &request.operation {
+                Operation::RetainRoot { owner } => format!("retain {}", owner.generation),
+                Operation::ReleaseRoot => "release".to_owned(),
+                Operation::RootSelect { path } => {
+                    format!("select {}", String::from_utf8_lossy(path.as_bytes()))
+                }
+                other => panic!("unexpected {other:?}"),
+            });
+        }
+        frames
+    }
+
+    /// Root changes before anything was sent: what is said about the kept root
+    /// goes out once, in the order it was decided and ahead of the last change.
+    #[test]
+    fn the_kept_root_is_declared_and_released_in_order_across_root_changes_not_sent_yet() {
+        let mut workspace = capable(1);
+        let owner = workspace.owning_root();
+        workspace.keep_document_root(Some(owner.clone()));
+        workspace.select_root(path("/project/next")).unwrap();
+        workspace.select_root(path("/project/third")).unwrap();
+        assert!(workspace.root_declared(&owner));
+        assert_eq!(
+            root_frames(&mut workspace),
+            ["retain 1", "select /project/third"]
+        );
+
+        let mut workspace = capable(1);
+        workspace.keep_document_root(Some(owner.clone()));
+        workspace.select_root(path("/project/next")).unwrap();
+        workspace.release_root().unwrap();
+        workspace.select_root(path("/project/third")).unwrap();
+        workspace.select_root(path("/project/last")).unwrap();
+        assert!(workspace.root_declared(&owner));
+        assert_eq!(
+            root_frames(&mut workspace),
+            ["retain 1", "release", "retain 1", "select /project/last"]
+        );
+        workspace.keep_document_root(None);
+        workspace.release_root().unwrap();
+        workspace.select_root(path("/project/next")).unwrap();
+        assert!(!workspace.root_declared(&owner));
+        assert_eq!(
+            root_frames(&mut workspace),
+            ["release", "select /project/next"]
+        );
+    }
+
     #[test]
     fn a_save_during_disconnection_fails_with_the_ssh_09_reason_keeps_the_edits_and_replays_nothing(
     ) {
@@ -6867,6 +6968,132 @@ mod discard {
         }
     }
 
+    /// Scenario `A large remote Undo all does not delay the terminal`, the
+    /// dialog: an Undo all of 40,000 rows is asked, recorded, sent and answered
+    /// with the same work per frame as a small one, except for the few frames
+    /// that make a request or take an answer. Work is counted in allocations of
+    /// this thread, which a list built or cut again takes one by one.
+    #[test]
+    fn the_frames_of_a_large_undo_all_do_the_work_of_a_small_one() {
+        use eframe::egui;
+        use made_app::git_discard_view::DiscardIds;
+
+        /// Allocations of a frame that looks at no list: far more than any
+        /// takes, far fewer than rows.
+        const LIGHT: usize = 1_000;
+        const ROWS: usize = 40_000;
+
+        struct Frames {
+            syncs: Vec<usize>,
+            answers: Vec<usize>,
+            paints: Vec<usize>,
+            shapes: Vec<usize>,
+        }
+
+        fn run(rows: usize) -> Frames {
+            let mut status = Vec::new();
+            for at in 0..rows {
+                let letters = if at % 10 == 0 { "??" } else { " M" };
+                status.extend_from_slice(format!("{letters} d/{at:05}\0").as_bytes());
+            }
+            let mut tab = Tab::new(&status);
+            for _ in 0..40 {
+                tab.settle();
+                if !tab.undo.rows().is_empty() && tab.undo.rows()[0].offers_undo() {
+                    break;
+                }
+            }
+            assert_eq!(tab.undo.rows().len(), rows);
+            tab.open_all();
+            let ctx = egui::Context::default();
+            made_app::theme::install(&ctx);
+            let layout = made_app::theme::Layout::for_window(900.0, 600.0);
+            let ids = DiscardIds::new(egui::Id::unique("git"));
+            let size = egui::vec2(900.0, 600.0);
+            let mut frames = Frames {
+                syncs: Vec::new(),
+                answers: Vec::new(),
+                paints: Vec::new(),
+                shapes: Vec::new(),
+            };
+            let mut time = 1.0;
+            for _ in 0..8_000 {
+                let (_, work) = allocations(|| {
+                    tab.undo.sync(&mut tab.ws, None, tab.now);
+                });
+                frames.syncs.push(work);
+                // One exchange per frame: the server is not this thread.
+                let requests: Vec<_> = std::iter::from_fn(|| tab.ws.next_command()).collect();
+                for request in requests {
+                    if let Operation::GitRead { command } = request.operation {
+                        tab.serve_git(&request, command);
+                        continue;
+                    }
+                    let Some(answer) = tab.answer(&request) else {
+                        continue;
+                    };
+                    let answer = reply(&request, answer);
+                    let (_, work) = allocations(|| {
+                        let _ = tab.ws.accept(answer);
+                    });
+                    frames.answers.push(work);
+                }
+                tab.now += Duration::from_millis(100);
+                time += 0.1;
+                let open = tab.undo.model().dialog_open();
+                if open {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        time: Some(time),
+                        ..Default::default()
+                    };
+                    let (mut output, work) = allocations(|| {
+                        ctx.run_ui(raw, |ui| {
+                            let body = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                            tab.undo.model_mut().dialog_ui(ui, body, &layout, &ids);
+                        })
+                    });
+                    output.textures_delta.clear();
+                    frames.paints.push(work);
+                    frames.shapes.push(output.shapes.len());
+                    if tab.undo.model().is_armed() {
+                        assert!(tab.undo.model_mut().confirm_undo_all());
+                    }
+                } else if !tab.undo.model().is_busy() {
+                    break;
+                }
+            }
+            assert!(tab.undo.model().result().unwrap().is_complete());
+            let written: usize = tab.writes().iter().map(|(_, names)| names.len()).sum();
+            assert_eq!(written, rows);
+            frames
+        }
+
+        let small = run(40);
+        let large = run(ROWS);
+        let heavy = |frames: &[usize]| frames.iter().filter(|work| **work > LIGHT).count();
+        assert!(
+            large.syncs.len() > 200,
+            "the transfer took {} frames: nothing is proven",
+            large.syncs.len()
+        );
+        // One for each request that is made or answer that is taken: the
+        // recording, the check, and the restore and the deletion.
+        assert!(heavy(&large.syncs) <= 6, "{:?}", heavy(&large.syncs));
+        assert!(heavy(&large.answers) <= 4, "{:?}", heavy(&large.answers));
+        assert!(large.answers.len() > 200);
+        // The dialog is the same whatever it is about, but for its numbers.
+        let most = |frames: &[usize]| frames.iter().copied().max().unwrap();
+        assert!(large.paints.len() >= small.paints.len());
+        assert!(
+            most(&large.paints[2..]) <= most(&small.paints[2..]) + 100,
+            "{} against {}",
+            most(&large.paints[2..]),
+            most(&small.paints[2..])
+        );
+        assert_eq!(most(&large.shapes), most(&small.shapes));
+    }
+
     /// A part that is late, repeated, of another job or out of order is not
     /// taken, and its write is unknown, never done.
     #[test]
@@ -7098,6 +7325,89 @@ mod discard {
         assert!(lines.contains(OTHER_PLACE), "{lines}");
         assert!(lines.contains("Staged Changes: not attempted"), "{lines}");
         assert_eq!(tab.writes().len(), 1);
+    }
+
+    /// Scenario `Held confirmed step of another repository` over SSH, with a
+    /// branch write: it starts on the server between two steps of an Undo all,
+    /// the root moves while the next step waits, and the branch write ends.
+    #[test]
+    fn a_step_behind_a_branch_write_is_dropped_when_the_root_moves() {
+        // The next step was refused for the branch write, or is still on its
+        // way when the root moves.
+        for refused in [true, false] {
+            let mut tab = Tab::new(MIXED);
+            tab.server.held = vec![DiscardVerb::Restore];
+            tab.undo_all();
+            tab.until_running(DiscardVerb::Restore);
+            if !refused {
+                tab.server.meddle = Box::new(|operation| {
+                    matches!(operation, Operation::DiscardChunk { .. }).then_some(None)
+                });
+            }
+            tab.server.finish();
+            tab.server.running = Some(RunningWrite {
+                write_id: 9,
+                kind: WriteKind::Branch,
+            });
+            let begun = |tab: &Tab| {
+                tab.server.log.iter().any(|operation| {
+                    matches!(
+                        operation,
+                        Operation::DiscardBegin {
+                            verb: DiscardVerb::Unstage,
+                            ..
+                        }
+                    )
+                })
+            };
+            for _ in 0..50 {
+                if begun(&tab) && (!refused || !tab.undo.model().is_busy()) {
+                    break;
+                }
+                tab.turn();
+            }
+            assert!(begun(&tab), "the next step was not on its way");
+            assert_eq!(tab.undo.model().is_busy(), !refused, "control");
+            let sent = tab.sent.len();
+            tab.select("/project/sub");
+            tab.server.status = b"M  sub/x\0?? sub/y\0".to_vec();
+            tab.server.meddle = Box::new(|_| None);
+            tab.settle();
+            assert_eq!(tab.ws.root(), &path("/project/sub"));
+            assert!(!tab.undo.model().is_busy());
+            let at = RemotePath::new("/project/sub/y").unwrap();
+            let row = tab
+                .undo
+                .rows()
+                .iter()
+                .find(|row| row.is_server_row(Section::Untracked.title(), &at))
+                .unwrap()
+                .clone();
+            if refused {
+                assert!(tab.ws.writes_elsewhere(), "the branch write still runs");
+                assert!(!tab.undo.model_mut().ask(&row));
+            }
+            tab.server.running = None;
+            tab.settle();
+            assert!(!tab.ws.writes_elsewhere());
+            assert_eq!(
+                tab.writes().len(),
+                1,
+                "only the restore of the old root was written"
+            );
+            assert!(
+                !tab.sent[sent..].iter().any(|request| matches!(
+                    &request.operation,
+                    Operation::DiscardBegin { verb, .. } if verb.write().is_some()
+                )),
+                "the dropped step was sent again"
+            );
+            assert!(tab.undo.model_mut().ask(&row), "the controls are back");
+            assert!(tab
+                .ws
+                .start_branch_write(BranchWrite::Create { name: "x".into() })
+                .is_ok());
+        }
     }
 
     /// A branch write and a discard exclude each other, as locally.
