@@ -35,7 +35,7 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 ## macOS pipe inheritance
 
 - std creates pipes non-atomically on macOS (`pipe()`, then a later `CLOEXEC`), so a process spawned concurrently by another thread can inherit another child's pipe write end. The pipe then never reaches EOF while that process lives, and a runner that waits for EOF stalls to its deadline though the child exited.
-- `GitRunner` and the two `claude agents --json` runners (`run_with_timeout` in `claude.rs` and in the app's `agents.rs`) therefore read through `ChildPipe` until the child exits and drain what is left instead of waiting for EOF. Another EOF-waiting spawn site is still exposed: `probe_opencode_version` in `detach.rs` joins a `read_to_end` reader after the child exits, so a holder of its pipe stalls it.
+- `GitRunner` and the two `claude agents --json` runners (`run_with_timeout` in `claude.rs` and in the app's `agents.rs`) therefore read through `ChildPipe` until the child exits and drain what is left instead of waiting for EOF (on Unix; elsewhere the EOF is still awaited). Another EOF-waiting spawn site is still exposed: `probe_opencode_version` in `detach.rs` joins a `read_to_end` reader after the child exits, so a holder of its pipe stalls it.
 - Source: [`git.rs`](../../crates/made-remote/src/git.rs) `Capture`, [`claude.rs`](../../crates/made-remote/src/claude.rs) and [`agents.rs`](../../crates/made-app/src/integrations/claude_code/agents.rs) `run_with_timeout`, [`pipe.rs`](../../crates/made-platform/src/pipe.rs) `ChildPipe`.
 
 ## macOS FSEvents pre-stream events

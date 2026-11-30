@@ -130,6 +130,7 @@ Explorer selection -> canonical path guard -> loader/refresh -> full-left file v
 - The app event loop owns UI state; background workers report through bounded channels.
 - PTY reads and VT parsing run off the UI thread. Each pane is budgeted per frame; inactive workspaces consume bounded output but do not paint grids.
 - The explorer tree keeps its listings on a watcher `Created` event and schedules their reload, because late FSEvents name paths that are already listed ([`tree.rs`](../crates/made-explorer/src/tree.rs)); the cached listings stay visible until the reload lands.
+- The explorer tree's reloads wait in one queue ([`explorer_view.rs`](../crates/made-app/src/explorer_view.rs) `reload_queue`): at most 64 start per tick, and only while no request waits for the worker; a request the worker's backlog drops goes back to the queue, and a folder is wanted when it is loaded, expanded or in `pending_expand`.
 - Tree loads and preview reads run off the UI thread, are cancellable, and carry root generations. Git status runs off the UI thread on `made-git-status` and is generation-gated; the path-prefix rule is under Git observation.
 - Active repaint cadence is 14 ms. Paint timing uses an end-of-pass callback so activation, cwd, preview, and layout metrics end at the first submitted paint pass.
 - Bridge socket/accept threads never block the event loop. One pending state snapshot per authenticated epoch is kept and replaced in place; lifecycle events outrank best-effort notices.

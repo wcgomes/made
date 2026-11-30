@@ -84,6 +84,8 @@ Do not set `TMPDIR` (or other app-path variables) for the whole test process: `I
 
 Frames the client queues are written by another thread: a test that drains the written frames after a pump must first wait for the frame it means to drop (`pump_until` in the `workbench.rs` remote tests), or one still on its way is left for the test to answer or not.
 
+Test-module conventions the scans rely on: `#[cfg(test)]` directly followed by `mod tests`, and that module last in its file, so no production code follows it unscanned (`app_data_isolation.rs`, `integration_modules.rs`). The tests of `made-remote`'s `git.rs` live in [`tests/git_pipes`](../../crates/made-remote/tests/git_pipes/mod.rs) and are pulled in by `#[path]`, because the scope audit allows exactly one `Command::new(` in the git sources (`scope_boundary.rs`). In fixtures with a `post-index-change` hook, read status with `--no-optional-locks`: a plain status writes the index and would run the hook.
+
 Guard the guard with the non-destructive canary: re-run one helper in a child whose HOME is a disposable directory but with the isolation marker removed, then assert that the helper panics and that no registry file exists anywhere under that canary root. This detects ambient writes without touching the developer's real registry; the canary must never call the unisolated helper in the parent process, and a full workspace run must still leave the real registry unchanged.
 
 ## Current status
