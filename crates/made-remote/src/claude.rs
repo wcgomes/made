@@ -22,11 +22,11 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use made_platform::Environment;
+use made_platform::{ChildPipe, Environment};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
@@ -1248,7 +1248,8 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(2);
 /// A published listing whose run started longer ago than this is not used.
 const MAX_LISTING_AGE_MS: u64 = 5_000;
 
-/// How long the output reader may still take once the run has exited.
+/// How long the output may still take to end once the run has exited, where
+/// its end of file is awaited.
 const EXIT_GRACE: Duration = Duration::from_millis(200);
 
 /// Granularity of every wait, and so of reacting to a stop.
@@ -1643,10 +1644,12 @@ fn take_due(due: &mut Vec<Instant>, now: Instant) {
 }
 
 /// Standard output of a successful run of `program`, or `None` when it fails
-/// to start, exits unsuccessfully, outlives `timeout`, `stop` answers yes or
-/// its output is not complete shortly after it exits. The run leads its own
-/// process group, which is killed with it on timeout or stop, and what is left
-/// of it when the output stays held open after the run exits.
+/// to start, exits unsuccessfully, outlives `timeout` or `stop` answers yes.
+/// The run leads its own process group, which is killed with it on timeout or
+/// stop, and what is left of it when the output pipe is still held open after
+/// the run exits. What the run wrote before it exited is its whole output,
+/// held pipe or not; only where the end of file is awaited (see [`ChildPipe`])
+/// an output not complete shortly after the exit is dropped.
 fn run_with_timeout(
     program: &Path,
     args: &[&str],
@@ -1662,29 +1665,32 @@ fn run_with_timeout(
         .stderr(Stdio::null());
     made_platform::own_process_group(&mut command);
     let mut child = command.spawn().ok()?;
-    let stdout = child.stdout.take();
-    let (sender, receiver) = mpsc::channel();
-    let reader = stdout.and_then(|stdout| {
-        thread::Builder::new()
-            .name("made-remote-claude-agents-read".to_owned())
-            .spawn(move || {
-                let mut bytes = Vec::new();
-                let read = stdout.take(MAX_OUTPUT_BYTES).read_to_end(&mut bytes);
-                let _ = sender.send(read.ok().map(|_| bytes));
-            })
-            .ok()
-    });
-    if reader.is_none() {
+    let pipe = child
+        .stdout
+        .take()
+        .and_then(|stdout| ChildPipe::stdout(stdout).ok());
+    let Some(pipe) = pipe else {
         made_platform::kill_child_and_group(&mut child);
         return None;
-    }
+    };
+    let mut output = Output {
+        pipe: Some(pipe),
+        bytes: Vec::new(),
+    };
     let status = loop {
         if stop() {
             break None;
         }
+        let Ok(progressed) = output.read_available() else {
+            break None;
+        };
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(STEP),
+            Ok(None) if Instant::now() < deadline => {
+                if !progressed {
+                    output.wait_readable(STEP);
+                }
+            }
             _ => break None,
         }
     };
@@ -1692,13 +1698,68 @@ fn run_with_timeout(
         made_platform::kill_child_and_group(&mut child);
         return None;
     };
-    let output = match receiver.recv_timeout(EXIT_GRACE) {
-        Ok(output) => output,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            made_platform::kill_reaped_child_group(child.id());
-            return None;
+    // Everything the run wrote before it exited is in the pipe by now. Take it
+    // without waiting for an end of file where that is not needed: a process
+    // left behind holds the pipe open.
+    let grace = Instant::now() + EXIT_GRACE;
+    let read = loop {
+        match output.read_available() {
+            Ok(_) if output.settled() || Instant::now() >= grace => break true,
+            Ok(_) => output.wait_readable(STEP),
+            Err(_) => break false,
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => None,
     };
-    status.success().then_some(output).flatten()
+    if output.open() {
+        made_platform::kill_reaped_child_group(child.id());
+    }
+    (read && output.settled() && status.success()).then_some(output.bytes)
+}
+
+/// The standard output of one run, read by the polling loop of
+/// [`run_with_timeout`]: at most `MAX_OUTPUT_BYTES`, after which the pipe is
+/// closed so that the run is stopped by a broken pipe.
+struct Output {
+    pipe: Option<ChildPipe>,
+    bytes: Vec<u8>,
+}
+
+impl Output {
+    /// Take what the pipe holds now. Returns whether anything was read.
+    fn read_available(&mut self) -> io::Result<bool> {
+        let Some(pipe) = self.pipe.as_mut() else {
+            return Ok(false);
+        };
+        let bytes = &mut self.bytes;
+        let mut full = false;
+        let read = pipe.read_available(|chunk| {
+            let room = MAX_OUTPUT_BYTES as usize - bytes.len();
+            bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            full = bytes.len() as u64 >= MAX_OUTPUT_BYTES;
+            if full {
+                Err(io::Error::other("output limit"))
+            } else {
+                Ok(())
+            }
+        });
+        if full {
+            self.pipe = None;
+            return Ok(true);
+        }
+        read
+    }
+
+    /// Whether the output is complete once the run has exited.
+    fn settled(&self) -> bool {
+        self.pipe.as_ref().is_none_or(ChildPipe::settled)
+    }
+
+    /// Whether the end of file was not reached and the pipe is still open.
+    fn open(&self) -> bool {
+        self.pipe.as_ref().is_some_and(|pipe| !pipe.ended())
+    }
+
+    fn wait_readable(&self, timeout: Duration) {
+        let pipes: Vec<_> = self.pipe.iter().collect();
+        ChildPipe::wait_readable(&pipes, timeout);
+    }
 }
