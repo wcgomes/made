@@ -259,6 +259,11 @@ const DISCARD_CONFIG: &[&str] = &["core.protectNTFS=true", "core.protectHFS=true
 /// left of its process group is killed.
 const PIPE_GRACE: Duration = Duration::from_millis(200);
 
+/// How much one pass takes from one pipe before git's exit, the abort and the
+/// deadline are looked at again: whoever fills the pipe faster than it is read
+/// would otherwise hide them.
+const PASS_BYTES: usize = 1024 * 1024;
+
 /// How long to wait for the pipes after git exited before giving up on them.
 const PIPE_ABANDON: Duration = Duration::from_secs(2);
 
@@ -1198,7 +1203,6 @@ impl GitRunner {
         let mut status = None;
         let mut exited_at: Option<Instant> = None;
         let mut swept = false;
-        let mut reported = false;
         let mut wait_failed = false;
         let aborted = || {
             run.abort
@@ -1224,16 +1228,13 @@ impl GitRunner {
             // Everything git wrote before it exited is in the pipes by now, so
             // what is read after the exit was seen is the whole output. No end
             // of file is awaited for that where it is not needed: any other
-            // process holding a write end keeps one from coming.
-            let stop = || {
-                aborted()
-                    || deadline.is_some_and(|limit| Instant::now() >= limit)
-                    || exited_at.is_some_and(|at| at.elapsed() >= PIPE_ABANDON)
-            };
+            // process holding a write end keeps one from coming. It can also
+            // keep the pipe from ever being dry, so a pass ends after a fixed
+            // amount and everything else is looked at between two of them.
             let mut progressed = false;
             let mut dry = true;
             for capture in captures.iter_mut() {
-                match capture.read_available(run.max_output_bytes, run.truncate_output, &stop) {
+                match capture.read_available(run.max_output_bytes, run.truncate_output) {
                     Ok(read) => {
                         progressed |= read.progressed;
                         dry &= read.dry;
@@ -1295,13 +1296,10 @@ impl GitRunner {
                 }
                 // A started write is never killed for taking long: say so
                 // once, then wait for git.
-                if !reported {
-                    reported = true;
-                    if let Some(on_deadline) = run.on_deadline {
-                        on_deadline();
-                    }
-                }
                 deadline = None;
+                if let Some(on_deadline) = run.on_deadline {
+                    on_deadline();
+                }
             }
             if !progressed {
                 let pipes: Vec<_> = captures.iter().filter_map(|c| c.pipe.as_ref()).collect();
@@ -1311,8 +1309,9 @@ impl GitRunner {
         // Signal git's process group only for a deadline, an abort or a read
         // that must stop, and only through the platform helpers, which never
         // signal Made's own group. Git that already exited was reaped, so only
-        // what holds its pipes is swept; nothing is signalled after a normal
-        // exit, whatever its status.
+        // what holds its pipes is swept. After a normal exit, whatever its
+        // status, nothing more is signalled here: what was left of the group
+        // and held a pipe has been swept above.
         let stop = match &result {
             Err(GitRunError::Aborted) => true,
             // Git could not be waited for: reap it through the platform helper
@@ -1641,16 +1640,15 @@ impl Drop for StartedGit<'_> {
     fn drop(&mut self) {
         // Every ordinary way out has reaped git already or killed it.
         while let Ok(None) = self.child.try_wait() {
-            let quitting = || {
-                self.abort
-                    .is_some_and(|abort| abort.load(std::sync::atomic::Ordering::SeqCst))
-            };
-            if quitting() || !self.write {
+            let quitting = self
+                .abort
+                .is_some_and(|abort| abort.load(std::sync::atomic::Ordering::SeqCst));
+            if quitting || !self.write {
                 made_platform::kill_child_and_group(&mut self.child);
                 return;
             }
             for capture in &mut self.captures {
-                let _ = capture.read_available(Some(0), true, &quitting);
+                let _ = capture.read_available(Some(0), true);
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -1720,8 +1718,8 @@ struct Drained {
 
 /// Why a pass over a pipe ended before the pipe was dry.
 enum Interrupted {
-    /// The caller has something else to look at first.
-    Stopped,
+    /// It took [`PASS_BYTES`]: the caller has something else to look at first.
+    Full,
     Failed(GitRunError),
 }
 
@@ -1741,6 +1739,10 @@ impl Capture {
 
     /// Whether the output is complete once git has exited and the pipe is dry.
     fn settled(&self) -> bool {
+        #[cfg(test)]
+        if tests::awaits_the_end() {
+            return self.ended();
+        }
         self.pipe.as_ref().is_none_or(ChildPipe::settled)
     }
 
@@ -1754,14 +1756,13 @@ impl Capture {
     }
 
     /// Take what the pipe holds now, appending it to `bytes`, until it is dry
-    /// or `stop` answers yes. Past the output cap the first bytes are kept and
+    /// or [`PASS_BYTES`] were taken. Past the output cap the first bytes are kept and
     /// the rest is read and dropped with `truncate`, for a write that must not
     /// be killed halfway for being chatty; without it the cap is an error.
     fn read_available(
         &mut self,
         max_output_bytes: Option<u64>,
         truncate: bool,
-        stop: &dyn Fn() -> bool,
     ) -> Result<Drained, GitRunError> {
         let Some(pipe) = self.pipe.as_mut() else {
             return Ok(Drained {
@@ -1770,7 +1771,11 @@ impl Capture {
             });
         };
         let bytes = &mut self.bytes;
+        let mut taken = 0;
         let read = pipe.read_available(|chunk| {
+            #[cfg(test)]
+            tests::after_chunk();
+            taken += chunk.len();
             bytes.extend_from_slice(chunk);
             if let Some(limit) = max_output_bytes.filter(|limit| bytes.len() as u64 > *limit) {
                 if !truncate {
@@ -1778,8 +1783,8 @@ impl Capture {
                 }
                 bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
             }
-            if stop() {
-                return Err(Interrupted::Stopped);
+            if taken >= PASS_BYTES {
+                return Err(Interrupted::Full);
             }
             Ok(())
         });
@@ -1788,7 +1793,7 @@ impl Capture {
                 progressed,
                 dry: true,
             }),
-            Err(Interrupted::Stopped) => Ok(Drained {
+            Err(Interrupted::Full) => Ok(Drained {
                 progressed: true,
                 dry: false,
             }),
@@ -2474,3 +2479,8 @@ fn read_pointer(path: &Path) -> Option<String> {
         .ok()?;
     text.lines().next().map(str::to_owned)
 }
+
+// Beside the sources: they start other programs than git.
+#[cfg(test)]
+#[path = "../tests/git_pipes/mod.rs"]
+mod tests;

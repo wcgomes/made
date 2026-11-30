@@ -705,6 +705,21 @@ fn every_git_process_disallows_every_transport_by_an_unpredictable_name() {
     assert!(git.contains("\"GIT_REDIRECT_\""));
 }
 
+/// The sources above are the whole git layer: the only module they take from
+/// another place is the unit tests of the runner, which no release contains.
+#[test]
+fn the_git_sources_take_in_only_the_tests_of_the_runner() {
+    for (name, source) in GIT_SOURCES {
+        let expected = usize::from(*name == "git.rs");
+        assert_eq!(source.matches("#[path").count(), expected, "{name}");
+    }
+    let (_, git) = GIT_SOURCES[0];
+    assert!(
+        git.contains("\n#[cfg(test)]\n#[path = "),
+        "the module from another place is not only for tests"
+    );
+}
+
 /// Write forms of the verbs the read set uses, and verbs that touch the index,
 /// refs, notes, submodules or large-file state, stay out of every source and
 /// out of the allowlists; `spawn` takes a typed template, not argument text.

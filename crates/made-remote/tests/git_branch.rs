@@ -2000,6 +2000,90 @@ fn a_started_write_is_never_killed_for_taking_long_and_is_reported_pending() {
     assert_eq!(head(&repository), "main");
 }
 
+/// What a write prints past the cap is read and dropped: git is never cut by a
+/// full or a closed pipe.
+#[cfg(unix)]
+#[test]
+fn a_write_that_prints_past_the_cap_is_not_cut() {
+    if isolated("a_write_that_prints_past_the_cap_is_not_cut") {
+        return;
+    }
+    for limits in [GitLimits::BOUNDED, GitLimits::UNBOUNDED] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let repository = fixture(&base);
+        let chatty = script(
+            &base,
+            "chatty-git.sh",
+            "#!/bin/sh\ncase \"$*\" in *' branch '*) head -c 9000000 /dev/zero || exit 9; head -c 9000000 /dev/zero >&2 || exit 9 ;; esac\nexec git \"$@\"\n",
+        );
+        let runner = GitRunner::with_limits(&chatty, limits);
+        assert_eq!(
+            runner.write_branch(&repository, &delete("fix-b")),
+            BranchOutcome::Done
+        );
+        assert!(!branches(&repository).contains("fix-b"));
+    }
+}
+
+/// What a write leaves in its group has a moment to end by itself before it is
+/// swept.
+#[cfg(unix)]
+#[test]
+fn a_write_s_leftover_gets_a_moment_to_end_by_itself() {
+    if isolated("a_write_s_leftover_gets_a_moment_to_end_by_itself") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let ended = base.join("ended");
+    let leaving = script(
+        &base,
+        "leaving-git.sh",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *' branch '*) (sleep 0.1; : > '{}') & ;; esac\nexec git \"$@\"\n",
+            ended.display()
+        ),
+    );
+    let runner = GitRunner::with_limits(&leaving, GitLimits::BOUNDED);
+    assert_eq!(
+        runner.write_branch(&repository, &delete("fix-b")),
+        BranchOutcome::Done
+    );
+    assert!(ended.exists(), "the leftover was not waited for");
+}
+
+/// A write past its soft deadline is reported once, however long it goes on.
+#[cfg(unix)]
+#[test]
+fn a_write_past_its_soft_deadline_is_reported_once() {
+    if isolated("a_write_past_its_soft_deadline_is_reported_once") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let slow = script(
+        &base,
+        "talking-git.sh",
+        "#!/bin/sh\ncase \"$*\" in *' branch '*) for n in 1 2 3 4 5 6 7 8; do echo $n; sleep 0.1; done ;; esac\nexec git \"$@\"\n",
+    );
+    let reported = std::cell::Cell::new(0);
+    let on_pending = || reported.set(reported.get() + 1);
+    let control = WriteControl {
+        soft_deadline: Some(Duration::from_millis(100)),
+        on_pending: Some(&on_pending),
+        abort: None,
+    };
+    let runner = GitRunner::with_limits(&slow, GitLimits::BOUNDED);
+    assert_eq!(
+        runner.write_branch_with(&repository, &delete("fix-b"), &control),
+        BranchOutcome::Done
+    );
+    assert_eq!(reported.get(), 1);
+}
+
 /// A caller that panics while a write runs leaves nothing that stops git: its
 /// output is still read, more of it than a pipe holds included.
 #[cfg(unix)]
