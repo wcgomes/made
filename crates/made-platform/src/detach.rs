@@ -429,10 +429,12 @@ pub fn kill_child_and_group(child: &mut std::process::Child) {
 /// that still hold its output open. Made's own process group is never
 /// signalled. Does nothing on Windows.
 ///
-/// Safe only while some process of that group is still alive, so the group id
-/// cannot have been reused; a reader still blocked on the child's output
-/// implies that, unless the holder is a descendant that left the group (for
-/// example with `setsid`), which this does not reach.
+/// The caller knows only that the leader has been reaped and the output has
+/// not ended. The holder may therefore be outside the group (a process that
+/// inherited the pipe, or a descendant that left the group, for example with
+/// `setsid`), which this does not reach, and the group may already be empty:
+/// the signal then fails with `ESRCH`, unless the id was reused since the
+/// reap. Only a live member keeps the id from being reused.
 pub fn kill_reaped_child_group(pid: u32) {
     #[cfg(unix)]
     kill_foreign_group(pid);
