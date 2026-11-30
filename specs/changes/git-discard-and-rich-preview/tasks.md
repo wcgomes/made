@@ -10,7 +10,7 @@ Facts for a coordinator resuming from the files alone; not requirements, and no 
 
 ### 1. Tree
 - [v] Branch `claude/file-viewer-improvements-88f3ee`. All phases (A to H, with G0 to G6) are reviewed PASS and committed locally (the file lists below say where each lives); nothing is pushed.
-- [v] Merged and fixed since: `1b81cf9` merges `main`, `cabaf12` lets the remote tests build PNGs without naming the renderer, `cece3de` stops endless reads of deleted files and keeps open diffs and images fresh (G7). `16031aa`, `39b2054` and `7baa06f` hold G7.5 to G7.12, and `6809e8a` merges `main` again (child output read without waiting for the end of its pipe). [r] The harness run is done: `parity.py editing-parity` over a loopback SSH server of its own on this code line (uncommitted on `6809e8a`), 28 cases, 28 PASS, three times, macOS arm64, git 2.54, no container; it includes every discard case (D2.5, `discard-inherited-git-variables` among them), document-images (G3.7) and document-links (G5.13). [v] `ci-ssh-remote.yml` has an `editing-parity` step in the working tree, not yet run. [v] The seven gaps of Checkpoint D are closed in the working tree (G8); [r] independently reviewed PASS. Remaining: the first Linux run of that step and the other CI records, the manual checks of `tests/e2e/ux_validation.md`, the decision on third-party notices, and the archive. [r] The side-by-side comparison of README.md with github.com is done; the user asked for the work that makes this change archivable, so tables and inline-code padding were fixed (G7.8, G7.9, `7baa06f`). Nothing private is kept in this file or in the commits.
+- [v] Merged and fixed since: `1b81cf9` merges `main`, `cabaf12` lets the remote tests build PNGs without naming the renderer, `cece3de` stops endless reads of deleted files and keeps open diffs and images fresh (G7). `16031aa`, `39b2054` and `7baa06f` hold G7.5 to G7.12, and `6809e8a` merges `main` again (child output read without waiting for the end of its pipe). [r] The harness run is done: `parity.py editing-parity` over a loopback SSH server of its own on the committed code, 28 cases, 28 PASS, macOS arm64, git 2.54, no container; it includes every discard case (D2.5, `discard-inherited-git-variables` among them), document-images (G3.7) and document-links (G5.13). [v] `c1a939c` adds an `editing-parity` step to `ci-ssh-remote.yml`; it has not run yet. [v] The seven gaps of Checkpoint D are closed: `90daaae` (close, quit and kept roots, with the parity cases) and `bc3e972` (git runner) hold G8, `30d0f44` the spec text and `9c5c644` the wiki; [r] independently reviewed PASS. [r] Gate on that tree: two full suites, each 3811 passed, 0 failed, 20 ignored, and `editing-parity` 28 of 28. What is open is in section 6. [r] The side-by-side comparison of README.md with github.com is done; the user asked for the work that makes this change archivable, so tables and inline-code padding were fixed (G7.8, G7.9, `7baa06f`). Nothing private is kept in this file or in the commits.
 - [v] Phase A (label and branch rows): `crates/made-app/src/file_view_label.rs` (new), `crates/made-app/tests/file_view_label.rs` (new), `branch_switcher.rs` and its test, part of `explorer_view.rs`.
 - [v] Phase B (discard core): `crates/made-remote/src/git_discard.rs` (new), `crates/made-remote/tests/git_discard.rs` (new), `crates/made-remote/src/{git,git_branch,lib}.rs`, `crates/made-remote/Cargo.toml`, `crates/made-remote/tests/{git,git_branch,git_diff,git_recoverable}.rs`, `crates/made-platform/src/{entry_state,os_bytes,private_input,windows_names}.rs` (new), `crates/made-platform/src/lib.rs`, `crates/made-app/src/worktree.rs` and its test, `crates/made-app/tests/scope_boundary.rs`.
 - [v] Phase C (local Undo): `crates/made-app/src/{git_discard_view,discard_support}.rs` (new), `crates/made-app/tests/git_discard.rs` (new), `crates/made-app/src/{app,explorer_file_ops,theme,ui,workbench}.rs`, `crates/made-app/tests/{explorer_file_ops,recoverable_delete}.rs`, `crates/made-app/tests/git_pane/`, part of `explorer_view.rs` and `branch_switcher.rs`.
@@ -48,7 +48,7 @@ Facts for a coordinator resuming from the files alone; not requirements, and no 
 - [r] D2 notes, answers: `Stale` drops the held step; `Invalid` means another repository or outside the root; `fresh: false` gives the running write's id, what runs then is followed by asking `WriteQuery` until nothing does; the tab's own branch write by `BranchWriteStatus`, its own discard by `DiscardStatus`.
 - [r] D2 notes, lifetime: reads and recordings die on disconnect or root change, a write's result survives until read; after a reconnect send `WriteQuery`, again until nothing runs, then the changes are read again.
 - [r] D2 notes, quit: quitting must send `Close` for a deletion to stop; `DiscardRecord` is opaque, valid for the same path and the same supervisor only; the steps of an Undo all are separate client jobs.
-- [r] Not started: the manual checks. The harness run is done and the CI step is added (section 1). The README comparison is done and what it found in tables and inline-code padding is fixed, because the user asked for the work that makes this change archivable; the wiki ingest is done (`e0b0a33`).
+- [r] Not started: the manual checks. The harness run is done and the CI step is added (section 1). The README comparison is done and what it found in tables and inline-code padding is fixed, because the user asked for the work that makes this change archivable; the wiki ingest is done (`e0b0a33`, `9c5c644`).
 - [r] Licence check of the new crates and fonts: done; each has a permissive licence. Third-party notices are not shipped in the packages, an existing gap whose decision by the user is pending. Advisory check: partial (`ttf-parser` and `rustybuzz` unmaintained, informational); there is no `deny.toml`.
 
 ### 3. Open findings
@@ -77,12 +77,13 @@ Facts for a coordinator resuming from the files alone; not requirements, and no 
 - [r] Never set test child markers by hand, never touch the real Trash, and ask the user before any download not made by cargo (asked, approved and done: Inter 4.1, DejaVu 2.37).
 - [r] Leave the user's Made.app, its SSH sessions and other sessions alone; delete or change user files only with the user's yes.
 
-### 6. Next, in order
-- [r] Security-review D1 and decide (c) and (d).
-- [r] Review the wiring of G2 that G6 keeps.
-- [r] Local phases are committed (done).
-- [r] Finish the syntect line cost, then G6 (hostile SVGs and the font freeze); both approved by the user. The G2 and G4 follow-ups (G2.4, G2.5, G4.2 to G4.4) come before G6.
-- [r] Done: an open remote diff is cleared on a root change (G7.5 to G7.7, `Git change diff view` unchanged), tables and inline-code padding (G7.8, G7.9), the explorer tree fix (G7.10 to G7.12). Next: the CI run of `editing-parity`, the suite on the G8 code and its commit, native check by the user, archive, PR on request.
+### 6. Open, in order
+- [v] `explorer-editing-and-git-actions`: G2 (EG-M02, EG-M11 to EG-M15) and the Checkpoint G line.
+- [v] This change: the CI record of Checkpoint G6 (limits on Linux and Windows, the Windows job, no crash report on macOS and Linux, no error dialog on Windows).
+- [v] This change: Checkpoint H, with EG-M05, and EG-M01 and EG-M03 to EG-M10.
+- [v] The first Linux run of `editing-parity` in CI.
+- [r] The user's decision on third-party notices.
+- [r] Then, each only on the user's confirmation: archive `explorer-editing-and-git-actions`, then this change. A PR only on request.
 
 Items pending with the user are kept outside the repository; ask the user.
 
@@ -471,7 +472,7 @@ G7.1 to G7.4 were found by the verification after the merge and fixed in `cece3d
 
 ### G8. Closing, quitting and the git runner
 
-In the working tree on `6809e8a`, found by closing the gaps of Checkpoint D. Ticked for what the tree holds, by reading it; [r] independently reviewed PASS. The checkpoint waits for a suite result on this code.
+In `90daaae` and `bc3e972`, found by closing the gaps of Checkpoint D. Ticked for what the commits hold, by reading them; [r] independently reviewed PASS. The checkpoint's evidence is below.
 
 - [x] G8.1 Send the close of every SSH tab at quit and wait for all together within the time of one, with the tests of `quitting_remote_tabs` (path: crates/made-app/src/app.rs)
 - [x] G8.2 Hand the confirmed writes that wait to the client before a close, keep the declaration of a kept root through the reset of a root change, and the tests of both over a stalled link and a real supervisor, and of the branch list of an older helper (path: crates/made-app/src/workbench.rs)
