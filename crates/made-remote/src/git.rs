@@ -1,4 +1,5 @@
 //! Shared read-only Git observer. No mutation or arbitrary argv entry point.
+use made_platform::ChildPipe;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -6,8 +7,6 @@ use std::{
     io::{self, Read},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -354,6 +353,12 @@ impl From<GitRunError> for io::Error {
     }
 }
 
+impl From<io::Error> for GitRunError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 /// Metadata availability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataStatus {
@@ -689,79 +694,59 @@ impl GitRunner {
             .stderr
             .take()
             .ok_or_else(|| GitRunError::Io(io::Error::other("git stderr missing")))?;
-        let (tx, rx) = mpsc::sync_channel(2);
-        for (is_stdout, stream) in [
-            (true, Box::new(stdout) as Box<dyn Read + Send>),
-            (false, Box::new(stderr) as Box<dyn Read + Send>),
-        ] {
-            let tx = tx.clone();
-            let max_output_bytes = self.limits.max_output_bytes;
-            thread::spawn(move || {
-                let mut stream = stream;
-                let mut bytes = Vec::new();
-                let result = match max_output_bytes {
-                    Some(limit) => {
-                        match stream
-                            .by_ref()
-                            .take(limit.saturating_add(1))
-                            .read_to_end(&mut bytes)
-                        {
-                            Ok(_) if bytes.len() as u64 > limit => Err(GitRunError::OutputLimit),
-                            Ok(_) => Ok(bytes),
-                            Err(error) => Err(GitRunError::Io(error)),
-                        }
-                    }
-                    None => match stream.read_to_end(&mut bytes) {
-                        Ok(_) => Ok(bytes),
-                        Err(error) => Err(GitRunError::Io(error)),
-                    },
-                };
-                let _ = tx.send((is_stdout, result));
-            });
-        }
-        drop(tx);
-        let mut output = None;
-        let mut error_output = None;
-        let mut streams = 0;
-        let mut status = None;
-        let result = loop {
-            match rx.try_recv() {
-                Ok((is_stdout, Ok(bytes))) => {
-                    streams += 1;
-                    if is_stdout {
-                        output = Some(bytes);
-                    } else {
-                        error_output = Some(bytes);
-                    }
+        let pipes =
+            ChildPipe::stdout(stdout).and_then(|stdout| Ok((stdout, ChildPipe::stderr(stderr)?)));
+        let (mut output, mut error_output) = match pipes {
+            Ok((stdout, stderr)) => (Capture::new(stdout), Capture::new(stderr)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(GitRunError::Io(error));
+            }
+        };
+        let max_output_bytes = self.limits.max_output_bytes;
+        let result = 'read: loop {
+            let mut progressed = false;
+            for capture in [&mut output, &mut error_output] {
+                match capture.read_available(max_output_bytes, deadline) {
+                    Ok(read) => progressed |= read,
+                    Err(error) => break 'read Err(error),
                 }
-                Ok((_, Err(error))) => break Err(error),
-                Err(_) => {}
             }
             match child.try_wait() {
-                Ok(Some(value)) => status = Some(value),
+                Ok(Some(status)) => {
+                    // Everything Git wrote before it exited is in the pipes by
+                    // now. Take it without waiting for an end of file: any
+                    // other process holding a write end keeps one from coming.
+                    for capture in [&mut output, &mut error_output] {
+                        if let Err(error) = capture.read_available(max_output_bytes, deadline) {
+                            break 'read Err(error);
+                        }
+                    }
+                    if output.settled() && error_output.settled() {
+                        break if status.success() {
+                            Ok(GitOutput {
+                                stdout: output.bytes,
+                            })
+                        } else {
+                            Err(GitRunError::Failed {
+                                code: status.code(),
+                                stderr: String::from_utf8_lossy(&error_output.bytes)
+                                    .trim()
+                                    .to_owned(),
+                            })
+                        };
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => break Err(GitRunError::Io(error)),
-            }
-            if streams == 2 {
-                if let Some(status) = status {
-                    break if status.success() {
-                        Ok(GitOutput {
-                            stdout: output.unwrap_or_default(),
-                        })
-                    } else {
-                        Err(GitRunError::Failed {
-                            code: status.code(),
-                            stderr: String::from_utf8_lossy(&error_output.unwrap_or_default())
-                                .trim()
-                                .to_owned(),
-                        })
-                    };
-                }
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 break Err(GitRunError::Deadline);
             }
-            thread::sleep(Duration::from_millis(5));
+            if !progressed {
+                ChildPipe::wait_readable(&[&output.pipe, &error_output.pipe], POLL_INTERVAL);
+            }
         };
         if result.is_err() {
             let _ = child.kill();
@@ -945,6 +930,55 @@ fn rejects_show_scope(error: &GitRunError) -> bool {
 struct GitOutput {
     stdout: Vec<u8>,
 }
+
+/// One output pipe of a Git child, read by the polling loop of
+/// [`GitRunner::spawn`]. Once Git has exited and the pipe is read dry, the
+/// output is complete without an end of file on Unix; see [`ChildPipe`].
+struct Capture {
+    pipe: ChildPipe,
+    bytes: Vec<u8>,
+}
+
+impl Capture {
+    fn new(pipe: ChildPipe) -> Self {
+        Self {
+            pipe,
+            bytes: Vec::new(),
+        }
+    }
+
+    fn settled(&self) -> bool {
+        self.pipe.settled()
+    }
+
+    /// Take what the pipe holds now, appending it to `bytes`. Returns whether
+    /// anything was read; fails at the output cap, the deadline (not once the
+    /// pipe has ended), or a read error.
+    fn read_available(
+        &mut self,
+        max_output_bytes: Option<u64>,
+        deadline: Option<Instant>,
+    ) -> Result<bool, GitRunError> {
+        let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        if !self.pipe.ended() && expired() {
+            return Err(GitRunError::Deadline);
+        }
+        let bytes = &mut self.bytes;
+        self.pipe.read_available(|chunk| {
+            bytes.extend_from_slice(chunk);
+            if max_output_bytes.is_some_and(|limit| bytes.len() as u64 > limit) {
+                return Err(GitRunError::OutputLimit);
+            }
+            if expired() {
+                return Err(GitRunError::Deadline);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// How long the polling loop waits for output before looking at Git again.
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Read metadata with the environment-configured runner.
 pub fn read_metadata(directory: impl AsRef<Path>) -> WorktreeMetadata {

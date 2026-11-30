@@ -300,20 +300,27 @@ fn status_filters_ignored_and_outside_rows_and_keeps_partial_staging() {
     }
 }
 
-/// The error of a call that must fail, retried while the freshly written
-/// script is still open for writing in a sibling thread's forked child
-/// (ETXTBSY, a race between parallel tests, not a runner behavior).
-// POSIX-only: it supports the /bin/sh script runner test.
+/// The result of a call, retried while the freshly written script is still
+/// open for writing in a sibling thread's forked child (ETXTBSY, a race
+/// between parallel tests, not a runner behavior).
+// POSIX-only: it supports the /bin/sh script runner tests.
+#[cfg(unix)]
+fn retrying_busy<T>(call: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..50 {
+        match call() {
+            Err(error) if error.to_string().contains("Text file busy") => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+    call()
+}
+
+/// The error of a call that must fail, see [`retrying_busy`].
 #[cfg(unix)]
 fn err_retrying_busy<T: std::fmt::Debug>(call: impl Fn() -> io::Result<T>) -> io::Error {
-    for _ in 0..50 {
-        let error = call().unwrap_err();
-        if !error.to_string().contains("Text file busy") {
-            return error;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    call().unwrap_err()
+    retrying_busy(call).unwrap_err()
 }
 
 #[cfg(unix)]
@@ -399,6 +406,55 @@ fn runner_bounds_output_and_time_and_reports_failures_honestly() {
         .reason
         .as_deref()
         .is_some_and(|reason| reason.to_lowercase().contains("permission denied")));
+}
+
+/// Git has exited and written everything, but another process still holds a
+/// write end of its pipes, as a sibling spawn does when it inherits them
+/// (std creates pipes non-atomically on macOS) or a helper Git left behind
+/// does. The output is complete then, and no end of file will come.
+// POSIX-only: it needs a /bin/sh script that leaves a background process.
+#[cfg(unix)]
+#[test]
+fn output_is_read_when_git_exits_though_another_process_holds_its_pipes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let holder = temp.path().join("holder.sh");
+    fs::write(
+        &holder,
+        "#!/bin/sh\ncase \"$*\" in *--get-regexp*) exit 1 ;; esac\nsleep 30 &\nprintf ' M held.txt\\0'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&holder, fs::Permissions::from_mode(0o700)).unwrap();
+    // The holder outlives the nine-second bound, so a runner that waits for
+    // the end of file fails here.
+    let runner = GitRunner::with_limits(&holder, GitLimits::BOUNDED);
+
+    let bytes = retrying_busy(|| runner.read_bytes(GitCommand::Status, temp.path())).unwrap();
+    assert_eq!(bytes, b" M held.txt\0");
+
+    let mut status = runner.read_status(temp.path(), Some(temp.path()));
+    for _ in 0..50 {
+        let busy = matches!(
+            &status,
+            GitStatusRead::Unavailable { reason } if reason.contains("Text file busy")
+        );
+        if !busy {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        status = runner.read_status(temp.path(), Some(temp.path()));
+    }
+    let GitStatusRead::Ready(grouped) = status else {
+        panic!("a status whose Git exited successfully must be read");
+    };
+    let rows: Vec<_> = grouped
+        .groups
+        .iter()
+        .flat_map(|group| &group.rows)
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].path.ends_with("held.txt"));
 }
 
 #[test]

@@ -30,6 +30,17 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 - FSEvents reports access/atime and metadata-only changes (`INODE_META_MOD`), including chmod and touch. Preview refresh ignores both, so permission-only changes do not re-read while content writes still do. This is intentional; the preview can remain stale until the next content event or explicit refresh.
 - Source: [`preview_refresh.rs`](../../crates/made-explorer/src/preview_refresh.rs) `is_content_event`; tests: [`preview_refresh.rs`](../../crates/made-explorer/tests/preview_refresh.rs).
 
+## macOS pipe inheritance
+
+- std creates pipes non-atomically on macOS (`pipe()`, then a later `CLOEXEC`), so a process spawned concurrently by another thread can inherit another child's pipe write end. The pipe then never reaches EOF while that process lives, and a runner that waits for EOF stalls to its deadline though the child exited.
+- `GitRunner` therefore reads until git exits and drains what is left instead of waiting for EOF. Other EOF-waiting spawn sites are still exposed: `run_with_timeout` in `claude.rs` joins a `read_to_end` reader and gives up after `EXIT_GRACE`.
+- Source: [`git.rs`](../../crates/made-remote/src/git.rs) `Capture`, [`claude.rs`](../../crates/made-remote/src/claude.rs) `run_with_timeout`.
+
+## macOS FSEvents pre-stream events
+
+- FSEvents can deliver events for changes made just before a stream opened (a just-created tree's events were seen about 150 ms later) to the new stream, so a rescan-count test must not assume silence. First settle the tree: write a marker under a subscribed directory and wait for its event, which arrives after everything created before it.
+- Example: [`watch_dirs.rs`](../../crates/made-remote/tests/watch_dirs.rs) `a_burst_of_registrations_is_followed_by_one_rescan`.
+
 ## Canonical path spelling
 
 - `canonicalize` yields `/private/var` on macOS and `\\?\C:\...` on Windows, while watcher events may use `/var` or plain `C:\...`; normalize event paths to the canonical root before comparing, including deletion events (canonicalize the parent plus file name).
