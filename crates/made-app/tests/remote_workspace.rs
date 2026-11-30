@@ -5406,7 +5406,7 @@ mod drawn_media {
                 media.ui(ui);
             });
             output.textures_delta.clear();
-            let texts: Vec<String> = output
+            let mut texts: Vec<String> = output
                 .shapes
                 .iter()
                 .filter_map(|clipped| match &clipped.shape {
@@ -5414,6 +5414,10 @@ mod drawn_media {
                     _ => None,
                 })
                 .collect();
+            // The file view paints an SVG's facts in its one thin row.
+            if media.svg().is_some() {
+                texts.extend(media.info_line());
+            }
             let waits = |text: &String| text.contains("Loading") || text.contains("Rendering");
             if !texts.is_empty() && !texts.iter().any(waits) {
                 return (texts, media.font().map(|font| font.title()));

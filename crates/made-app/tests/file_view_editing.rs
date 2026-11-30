@@ -1467,6 +1467,7 @@ fn the_editor_keeps_text_and_gutter_in_step_at_rest_and_while_scrolling() {
 }
 
 /// The x of the first gutter number and of the text shape holding `needle`.
+#[cfg(unix)]
 fn code_start(output: &egui::FullOutput, needle: &str) -> (f32, f32) {
     let shapes = text_shapes(output);
     let gutter = shapes
@@ -2251,4 +2252,1133 @@ fn an_svg_is_a_preview_rendered_and_the_editor_in_source_even_when_edited() {
 /// longer than the time limit, and these tests assert colors.
 fn no_time_limit() -> Highlighter {
     Highlighter::new().with_time_limit(Duration::MAX)
+}
+
+// ── The one thin row of Markdown, HTML and SVG ──────────────────────────────
+
+/// The info text at the left and the `Rendered`/`Source` toggle at the right
+/// end of the same row, in both modes and at every width, with the content
+/// right below it. These read what a frame painted: text shapes and their
+/// rectangles.
+mod info_row {
+    use eframe::egui::{self, Key, Modifiers, Rect};
+    use made_app::media_view::SvgMode;
+    use made_app::rendered_view::DocMode;
+
+    use std::fs;
+    use std::time::Duration;
+
+    use made_app::unsaved::{Notice, NoticeAction};
+
+    use super::{output_text, workspace, PaneHarness};
+
+    /// The pane reloads a file once more soon after it opens (the watcher), and
+    /// while it loads no toggle is painted. Everything here reads a frame only
+    /// when the pane is not loading, so a reload never lands in a reading.
+    trait Settled {
+        fn busy(&self) -> bool;
+        /// A frame in which nothing is loading.
+        fn render_loaded(&mut self) -> egui::FullOutput;
+        /// The same, with the toggle painted as well.
+        fn render_toggle(&mut self) -> egui::FullOutput;
+        /// The same with `events` in it, the events sent again for every try.
+        fn frame_loaded(&mut self, events: &dyn Fn() -> Vec<egui::Event>) -> egui::FullOutput;
+        /// Frames, until forty in a row are quiet: a reload that starts after
+        /// the open has begun by then.
+        fn quiet(&mut self);
+    }
+
+    impl Settled for PaneHarness {
+        fn busy(&self) -> bool {
+            self.pane.preview_loading()
+                || self
+                    .pane
+                    .media()
+                    .is_some_and(|media| media.is_loading() || media.is_refreshing())
+        }
+
+        fn render_loaded(&mut self) -> egui::FullOutput {
+            self.frame_loaded(&Vec::new)
+        }
+
+        fn render_toggle(&mut self) -> egui::FullOutput {
+            let started = std::time::Instant::now();
+            loop {
+                let output = self.render_loaded();
+                let top = self.layout.card_header_height;
+                if text_shapes(&output)
+                    .iter()
+                    .any(|(text, rect)| text == "Rendered" && rect.center().y > top)
+                {
+                    return output;
+                }
+                assert!(started.elapsed() < Duration::from_secs(20), "no toggle");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn frame_loaded(&mut self, events: &dyn Fn() -> Vec<egui::Event>) -> egui::FullOutput {
+            let started = std::time::Instant::now();
+            loop {
+                let output = self.frame(events());
+                if !self.busy() {
+                    return output;
+                }
+                assert!(started.elapsed() < Duration::from_secs(20), "still loading");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn quiet(&mut self) {
+            let started = std::time::Instant::now();
+            let mut quiet = 0;
+            while quiet < 40 {
+                self.render();
+                quiet = if self.busy() { 0 } else { quiet + 1 };
+                assert!(started.elapsed() < Duration::from_secs(20), "never quiet");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// The most a "thin" row may be: no taller than the tree rows and buttons
+    /// of the app.
+    const THIN: f32 = 26.0;
+    const WIDTHS: [f32; 5] = [900.0, 720.0, 480.0, 340.0, 260.0];
+    const HEIGHTS: [f32; 2] = [700.0, 480.0];
+
+    const MARKDOWN: &[u8] = b"# Notes\n\nSome text.\n\n- one\n- two\n";
+    const HTML: &[u8] = b"<h1>Title</h1><p>Some text.</p>";
+    const SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"80\"><rect width=\"120\" height=\"80\" fill=\"#cc2222\"/></svg>";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Kind {
+        Markdown,
+        Html,
+        Svg,
+    }
+
+    impl Kind {
+        const ALL: [Self; 3] = [Self::Markdown, Self::Html, Self::Svg];
+
+        fn file(self) -> (&'static str, &'static [u8]) {
+            match self {
+                Self::Markdown => ("notes.md", MARKDOWN),
+                Self::Html => ("page.html", HTML),
+                Self::Svg => ("pic.svg", SVG),
+            }
+        }
+    }
+
+    fn text_shapes(output: &egui::FullOutput) -> Vec<(String, Rect)> {
+        fn visit(shape: &egui::Shape, into: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => into.push((
+                    text.galley.job.text.clone(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| visit(shape, into)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            visit(&clipped.shape, &mut found);
+        }
+        found
+    }
+
+    fn open(kind: Kind, width: f32, height: f32) -> (tempfile::TempDir, PaneHarness) {
+        open_with(kind, width, height, false)
+    }
+
+    fn open_with(
+        kind: Kind,
+        width: f32,
+        height: f32,
+        read_only: bool,
+    ) -> (tempfile::TempDir, PaneHarness) {
+        made_app::isolated_render::set_program(env!("CARGO_BIN_EXE_made-app").into());
+        let temp = tempfile::tempdir().unwrap();
+        let (name, bytes) = kind.file();
+        let root = workspace(temp.path(), "root", &[(name, bytes)]);
+        if read_only {
+            let file = root.join(name);
+            let mut permissions = fs::metadata(&file).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&file, permissions).unwrap();
+        }
+        let mut harness = PaneHarness::new(&root, width, height);
+        harness.pane.open_preview(root.join(name));
+        harness.pump_until(|harness| {
+            let ready = !harness.pane.preview_loading()
+                && harness.pane.preview_document().is_some()
+                && harness
+                    .pane
+                    .media()
+                    .is_none_or(|media| !media.is_loading() && !media.is_refreshing());
+            let drawn = match kind {
+                Kind::Svg => harness.pane.editor_text().is_some(),
+                _ => harness.pane.rendered_view().is_some_and(|view| {
+                    view.document()
+                        .is_some_and(|document| document.is_current(view.current_key()))
+                }),
+            };
+            ready && drawn
+        });
+        harness.settle();
+        harness.quiet();
+        (temp, harness)
+    }
+
+    fn set_mode(harness: &mut PaneHarness, kind: Kind, source: bool) {
+        match kind {
+            Kind::Svg => harness.pane.set_svg_mode(if source {
+                SvgMode::Source
+            } else {
+                SvgMode::Rendered
+            }),
+            _ => harness.pane.set_doc_mode(if source {
+                DocMode::Source
+            } else {
+                DocMode::Rendered
+            }),
+        }
+        // A rendering is drawn away from the frame: wait for it.
+        harness.pump_until(|harness| {
+            harness.pane.media().is_none_or(|media| {
+                media.svg().is_none()
+                    || source
+                    || media
+                        .info_line()
+                        .is_some_and(|line| line.contains('\u{d7}'))
+            })
+        });
+        harness.settle();
+        harness.settle();
+    }
+
+    struct Row {
+        info: Vec<(String, Rect)>,
+        rendered: Rect,
+        source: Option<Rect>,
+        header_bottom: f32,
+        /// The top of the row: the header, and the notice band when there is one.
+        top: f32,
+        /// The vertical center of the selected button's fill.
+        fill_center: Option<f32>,
+        /// The top of the first text of the content, when there is one.
+        content_top: Option<f32>,
+    }
+
+    /// The height of the notice band of a stale, conflicting or lost document.
+    const NOTICE_BAND: f32 = 30.0;
+
+    fn read_row(harness: &mut PaneHarness) -> Row {
+        read_row_below(harness, 0.0)
+    }
+
+    fn read_row_below(harness: &mut PaneHarness, band: f32) -> Row {
+        let output = harness.render_toggle();
+        let shapes = text_shapes(&output);
+        let header_bottom = harness.layout.card_header_height;
+        let top = header_bottom + band;
+        let find = |label: &str| {
+            shapes
+                .iter()
+                .find(|(text, rect)| text == label && rect.center().y > top)
+                .map(|(_, rect)| *rect)
+        };
+        let rendered =
+            find("Rendered").unwrap_or_else(|| panic!("no Rendered toggle in {shapes:?}"));
+        let source = find("Source");
+        let info: Vec<(String, Rect)> = shapes
+            .iter()
+            .filter(|(text, rect)| text.contains(" \u{b7} ") && rect.center().y > top)
+            .cloned()
+            .collect();
+        let content_top = shapes
+            .iter()
+            .filter(|(text, rect)| {
+                text != "Rendered"
+                    && text != "Source"
+                    && !text.contains(" \u{b7} ")
+                    && rect.top() > top + THIN - 6.0
+            })
+            .map(|(_, rect)| rect.top())
+            .fold(None, |least: Option<f32>, top| {
+                Some(least.map_or(top, |least| least.min(top)))
+            });
+        // Only the selected button paints a fill.
+        let fill_center = output
+            .shapes
+            .iter()
+            .flat_map(|clipped| rects(&clipped.shape))
+            .filter(|rect| rect.height() < 24.0 && rect.height() > 12.0)
+            .find(|rect| {
+                rect.contains_rect(rendered) || source.is_some_and(|s| rect.contains_rect(s))
+            })
+            .map(|rect| rect.center().y);
+        Row {
+            info,
+            rendered,
+            source,
+            header_bottom,
+            top,
+            fill_center,
+            content_top,
+        }
+    }
+
+    #[track_caller]
+    fn check(row: &Row, width: f32, what: &str) {
+        let toggle_right = row.source.unwrap_or(row.rendered).right();
+        // One row: the toggle sits in the thin band right below the header
+        // (and the notice band, when there is one).
+        assert!(
+            row.rendered.top() >= row.top - 0.5 && row.rendered.bottom() <= row.top + THIN + 0.5,
+            "{what}: the toggle is not in one thin row below the header: {:?}",
+            row.rendered
+        );
+        assert_eq!(
+            row.info.len(),
+            1,
+            "{what}: one info text, got {:?}",
+            row.info
+        );
+        let (_, info) = &row.info[0];
+        // One vertical center for the info text, the labels and the fill.
+        let center = row.rendered.center().y;
+        assert!(
+            (info.center().y - center).abs() <= 0.5,
+            "{what}: info {info:?} and toggle {:?} do not share a center",
+            row.rendered
+        );
+        if let Some(source) = row.source {
+            assert!((source.center().y - center).abs() <= 0.5, "{what}");
+        }
+        let fill = row.fill_center.unwrap_or_else(|| panic!("{what}: no fill"));
+        assert!(
+            (fill - center).abs() <= 0.5,
+            "{what}: the fill is centered at {fill}, the labels at {center}"
+        );
+        // Right aligned, inside the card.
+        assert!(
+            toggle_right <= width && toggle_right >= width - 40.0,
+            "{what}: toggle ends at {toggle_right}, card is {width} wide"
+        );
+        // Nothing overlaps.
+        assert!(
+            info.right() <= row.rendered.left() - 2.0,
+            "{what}: info {info:?} overlaps the toggle {:?}",
+            row.rendered
+        );
+        if let Some(source) = row.source {
+            assert!(
+                row.rendered.right() <= source.left(),
+                "{what}: the toggle buttons overlap"
+            );
+        }
+        assert!(info.left() >= 0.0 && row.rendered.left() >= 0.0, "{what}");
+        // The content starts right below the row.
+        if let Some(top) = row.content_top {
+            assert!(
+                top <= row.top + THIN + 18.0,
+                "{what}: the content starts at {top}, the row ends at {}",
+                row.top + THIN
+            );
+        }
+    }
+
+    #[test]
+    fn the_info_and_the_toggle_share_one_thin_row_at_every_width_in_both_modes() {
+        for kind in Kind::ALL {
+            for height in HEIGHTS {
+                for width in WIDTHS {
+                    let (_temp, mut harness) = open(kind, width, height);
+                    for source in [false, true] {
+                        set_mode(&mut harness, kind, source);
+                        let row = read_row(&mut harness);
+                        check(
+                            &row,
+                            width,
+                            &format!("{kind:?} {width}x{height} source={source}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_toggle_does_not_move_between_rendered_and_source() {
+        for kind in Kind::ALL {
+            for width in WIDTHS {
+                let (_temp, mut harness) = open(kind, width, 700.0);
+                set_mode(&mut harness, kind, false);
+                let rendered = read_row(&mut harness);
+                set_mode(&mut harness, kind, true);
+                let source = read_row(&mut harness);
+                assert_eq!(
+                    (rendered.rendered, rendered.source),
+                    (source.rendered, source.source),
+                    "{kind:?} at {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_svg_shows_one_info_text_that_follows_the_mode() {
+        let (_temp, mut harness) = open(Kind::Svg, 900.0, 700.0);
+        set_mode(&mut harness, Kind::Svg, false);
+        let rendered = read_row(&mut harness);
+        assert_eq!(rendered.info.len(), 1, "{:?}", rendered.info);
+        let text = &rendered.info[0].0;
+        assert!(
+            text.contains("SVG") && text.contains("120\u{d7}80") && text.contains(" B"),
+            "the picture facts in Rendered, got {text:?}"
+        );
+        set_mode(&mut harness, Kind::Svg, true);
+        let source = read_row(&mut harness);
+        assert_eq!(source.info.len(), 1, "{:?}", source.info);
+        let text = &source.info[0].0;
+        assert!(
+            text.contains("line") && !text.contains("SVG ") && !text.contains('\u{d7}'),
+            "the text facts in Source, got {text:?}"
+        );
+        assert_eq!(
+            text.matches(" B").count(),
+            1,
+            "the byte count appears once: {text:?}"
+        );
+    }
+
+    #[test]
+    fn nothing_else_is_painted_in_the_row() {
+        // No second row: only the info and the toggle are painted in the band.
+        for kind in [Kind::Markdown, Kind::Html] {
+            let (_temp, mut harness) = open(kind, 900.0, 700.0);
+            set_mode(&mut harness, kind, true);
+            let output = harness.render_loaded();
+            let header_bottom = harness.layout.card_header_height;
+            let strays: Vec<_> = text_shapes(&output)
+                .into_iter()
+                .filter(|(text, rect)| {
+                    rect.top() > header_bottom
+                        && rect.bottom() < header_bottom + THIN
+                        && text != "Rendered"
+                        && text != "Source"
+                        && !text.contains(" \u{b7} ")
+                })
+                .collect();
+            assert!(strays.is_empty(), "{kind:?}: {strays:?}");
+        }
+    }
+
+    const _: () = assert!(made_app::explorer_view::FILE_INFO_ROW_HEIGHT <= THIN);
+    const _: () = assert!(made_app::explorer_view::FILE_INFO_ROW_HEIGHT >= 24.0);
+
+    fn rects(shape: &egui::Shape) -> Vec<Rect> {
+        match shape {
+            egui::Shape::Rect(rect) => vec![rect.rect],
+            egui::Shape::Vec(shapes) => shapes.iter().flat_map(rects).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_selected_segment_paints_a_fill_lower_than_the_old_24px_button() {
+        let (_temp, mut harness) = open(Kind::Markdown, 900.0, 700.0);
+        let output = harness.render_loaded();
+        let rendered = text_shapes(&output)
+            .into_iter()
+            .find(|(text, _)| text == "Rendered")
+            .unwrap()
+            .1;
+        let fills: Vec<Rect> = output
+            .shapes
+            .iter()
+            .flat_map(|clipped| rects(&clipped.shape))
+            .filter(|rect| rect.contains_rect(rendered) && rect.height() < 24.0)
+            .collect();
+        assert!(
+            !fills.is_empty(),
+            "no fill under the Rendered label is thinner than 24"
+        );
+    }
+
+    #[test]
+    fn the_toggle_works_from_the_keyboard_with_a_24px_target() {
+        let (_temp, mut harness) = open(Kind::Markdown, 900.0, 700.0);
+        let source = read_row(&mut harness).source.unwrap();
+        let mut reached = false;
+        for _ in 0..16 {
+            harness.key(Key::Tab, Modifiers::NONE);
+            let focused = harness.ctx.memory(|memory| memory.focused());
+            if let Some(response) = focused.and_then(|id| harness.ctx.read_response(id)) {
+                if response.rect.contains(source.center()) {
+                    assert!(
+                        response.rect.height() >= 24.0 && response.rect.width() >= 24.0,
+                        "{:?}",
+                        response.rect
+                    );
+                    reached = true;
+                    break;
+                }
+            }
+        }
+        assert!(reached, "Tab never reached the Source button");
+        harness.key(Key::Enter, Modifiers::NONE);
+        harness.settle();
+        assert_eq!(harness.pane.doc_mode(), Some(DocMode::Source));
+    }
+
+    #[test]
+    fn a_file_without_a_toggle_keeps_its_single_info_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = workspace(temp.path(), "root", &[("a.txt", b"hello\nworld\n")]);
+        let mut harness = PaneHarness::new(&root, 900.0, 700.0);
+        harness.open(&root.join("a.txt"));
+        harness.quiet();
+        let output = harness.render_loaded();
+        let shapes = text_shapes(&output);
+        assert!(!shapes
+            .iter()
+            .any(|(text, _)| text == "Rendered" || text == "Source"));
+        let header_bottom = harness.layout.card_header_height;
+        let info: Vec<_> = shapes
+            .iter()
+            .filter(|(text, _)| text.contains(" \u{b7} "))
+            .collect();
+        assert_eq!(info.len(), 1, "{info:?}");
+        assert!(
+            (info[0].1.center().y - (header_bottom + 9.0)).abs() < 1.0,
+            "{:?}",
+            info[0].1
+        );
+    }
+
+    /// A document that changed on disk, one whose save found a conflict, and a
+    /// read-only one: the notice bands keep their place and the row is below.
+    #[test]
+    fn the_row_sits_below_a_stale_notice_and_a_conflict_band() {
+        for kind in [Kind::Markdown, Kind::Svg] {
+            for width in [900.0, 480.0, 340.0] {
+                let (temp, mut harness) = open(kind, width, 700.0);
+                set_mode(&mut harness, kind, true);
+                harness.focus_editor();
+                harness.type_text("<!-- mine -->");
+                let file = temp.path().join("root").join(kind.file().0);
+                fs::write(&file, b"theirs, by someone else\n").unwrap();
+                harness.pump_until(|harness| harness.pane.notice() == Some(&Notice::DiskChanged));
+                harness.settle();
+                for source in [true, false] {
+                    set_mode(&mut harness, kind, source);
+                    let row = read_row_below(&mut harness, NOTICE_BAND);
+                    check(
+                        &row,
+                        width,
+                        &format!("{kind:?} stale {width} source={source}"),
+                    );
+                    assert_band_above(&mut harness, &row, "changed on disk");
+                }
+
+                harness.pane.answer_notice(NoticeAction::KeepMyEdits);
+                harness.save_shortcut();
+                harness.pump_until(|harness| harness.pane.notice() == Some(&Notice::Conflict));
+                harness.settle();
+                for source in [true, false] {
+                    set_mode(&mut harness, kind, source);
+                    let row = read_row_below(&mut harness, NOTICE_BAND);
+                    check(
+                        &row,
+                        width,
+                        &format!("{kind:?} conflict {width} source={source}"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The band's text is painted inside the band, above the row, and does not
+    /// reach into it.
+    #[track_caller]
+    fn assert_band_above(harness: &mut PaneHarness, row: &Row, words: &str) {
+        let output = harness.render_loaded();
+        let band: Vec<_> = text_shapes(&output)
+            .into_iter()
+            .filter(|(text, rect)| {
+                rect.top() >= row.header_bottom && rect.center().y < row.top && !text.is_empty()
+            })
+            .collect();
+        assert!(
+            band.iter().any(|(text, _)| text.contains(words)),
+            "no band saying {words:?}: {band:?}"
+        );
+        assert!(band.iter().all(|(_, rect)| rect.bottom() <= row.top + 0.5));
+    }
+
+    #[test]
+    fn a_read_only_document_has_its_row_right_below_the_header() {
+        for kind in [Kind::Markdown, Kind::Html] {
+            for width in [900.0, 340.0] {
+                let (_temp, mut harness) = open_with(kind, width, 700.0, true);
+                for source in [false, true] {
+                    set_mode(&mut harness, kind, source);
+                    let row = read_row(&mut harness);
+                    check(
+                        &row,
+                        width,
+                        &format!("{kind:?} read-only {width} source={source}"),
+                    );
+                    let text = output_text(&harness.render_loaded());
+                    assert!(text.contains("read-only"), "{text}");
+                }
+            }
+        }
+    }
+
+    // ── The segmented control ───────────────────────────────────────────────
+
+    /// Every shape with the clip rectangle it is painted under.
+    fn flat(output: &egui::FullOutput) -> Vec<(Rect, egui::Shape)> {
+        fn visit(clip: Rect, shape: &egui::Shape, into: &mut Vec<(Rect, egui::Shape)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| visit(clip, s, into)),
+                other => into.push((clip, other.clone())),
+            }
+        }
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            visit(clipped.clip_rect, &clipped.shape, &mut found);
+        }
+        found
+    }
+
+    struct Segmented {
+        outline: Rect,
+        dividers: Vec<f32>,
+        fills: Vec<(Rect, egui::Color32)>,
+        labels: Vec<(String, Rect, egui::Color32, f32)>,
+    }
+
+    fn read_segmented(harness: &mut PaneHarness) -> Segmented {
+        let output = harness.render_toggle();
+        segmented_from(&output, harness.layout.card_header_height)
+    }
+
+    fn segmented_from(output: &egui::FullOutput, top: f32) -> Segmented {
+        let shapes = flat(output);
+        let in_row = |rect: Rect| rect.top() >= top && rect.bottom() <= top + THIN;
+        let outlines: Vec<Rect> = shapes
+            .iter()
+            .filter_map(|(_, shape)| match shape {
+                egui::Shape::Rect(rect)
+                    if rect.stroke.color == made_app::theme::BORDER_CONTROL
+                        && rect.fill == egui::Color32::TRANSPARENT
+                        && in_row(rect.rect) =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outlines.len(), 1, "one outline, got {outlines:?}");
+        let dividers = shapes
+            .iter()
+            .filter_map(|(_, shape)| match shape {
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.color == made_app::theme::BORDER_CONTROL
+                        && points[0].x == points[1].x
+                        && in_row(Rect::from_two_pos(points[0], points[1])) =>
+                {
+                    Some(points[0].x)
+                }
+                _ => None,
+            })
+            .collect();
+        let fills = shapes
+            .iter()
+            .filter_map(|(clip, shape)| match shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill != egui::Color32::TRANSPARENT
+                        && rect.stroke.width == 0.0
+                        && in_row(rect.rect) =>
+                {
+                    Some((*clip, rect.fill))
+                }
+                _ => None,
+            })
+            .collect();
+        let labels = shapes
+            .iter()
+            .filter_map(|(_, shape)| match shape {
+                egui::Shape::Text(text)
+                    if (text.galley.job.text == "Rendered" || text.galley.job.text == "Source")
+                        && text.galley.rect.translate(text.pos.to_vec2()).center().y > top =>
+                {
+                    let format = &text.galley.job.sections[0].format;
+                    Some((
+                        text.galley.job.text.clone(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                        format.color,
+                        format.font_id.size,
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        Segmented {
+            outline: outlines[0],
+            dividers,
+            fills,
+            labels,
+        }
+    }
+
+    fn luminance(color: egui::Color32) -> f32 {
+        let channel = |value: u8| {
+            let value = f32::from(value) / 255.0;
+            if value <= 0.03928 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    }
+
+    fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+        let (high, low) = (
+            luminance(a).max(luminance(b)),
+            luminance(a).min(luminance(b)),
+        );
+        (high + 0.05) / (low + 0.05)
+    }
+
+    #[test]
+    fn the_toggle_is_one_outlined_box_with_one_divider_and_no_gap() {
+        use made_app::theme;
+        for kind in Kind::ALL {
+            for source_shown in [false, true] {
+                let (_temp, mut harness) = open(kind, 900.0, 700.0);
+                set_mode(&mut harness, kind, source_shown);
+                let toggle = read_segmented(&mut harness);
+                let what = format!("{kind:?} source={source_shown}");
+                let find = |name: &str| toggle.labels.iter().find(|label| label.0 == name).unwrap();
+                let (rendered, source) = (find("Rendered"), find("Source"));
+                // One outline, low and discreet, around both labels.
+                assert!(
+                    (toggle.outline.height() - theme::SEGMENT_BOX_HEIGHT).abs() < 0.1
+                        && theme::SEGMENT_BOX_HEIGHT <= 16.0,
+                    "{what}: {:?}",
+                    toggle.outline
+                );
+                assert!(
+                    toggle.outline.contains_rect(rendered.1.shrink(0.5)),
+                    "{what}"
+                );
+                assert!(toggle.outline.contains_rect(source.1.shrink(0.5)), "{what}");
+                // One divider, at the boundary of the two segments, no gap.
+                assert_eq!(toggle.dividers.len(), 1, "{what}: {:?}", toggle.dividers);
+                let divider = toggle.dividers[0];
+                assert!(
+                    rendered.1.right() < divider && divider < source.1.left(),
+                    "{what}"
+                );
+                assert!(
+                    ((divider - rendered.1.right()) - (source.1.left() - divider)).abs() <= 0.5,
+                    "{what}: the labels are not centered in their segments"
+                );
+                assert!(
+                    (rendered.1.center().x - (toggle.outline.left() + divider) / 2.0).abs() <= 0.5
+                        && (source.1.center().x - (divider + toggle.outline.right()) / 2.0).abs()
+                            <= 0.5,
+                    "{what}: a label is off the center of its segment"
+                );
+                // The segments fill the box: no padding strip beyond the labels.
+                assert!(
+                    ((rendered.1.left() - toggle.outline.left())
+                        - (toggle.outline.right() - source.1.right()))
+                    .abs()
+                        <= 0.5,
+                    "{what}"
+                );
+                // Sizes: the project's smallest text, one center for everything.
+                assert!(
+                    rendered.3 == theme::SEGMENT_FONT && theme::SEGMENT_FONT >= 10.0,
+                    "{what}: {}",
+                    rendered.3
+                );
+                let center = toggle.outline.center().y;
+                assert!(
+                    (rendered.1.center().y - center).abs() <= 0.5
+                        && (source.1.center().y - center).abs() <= 0.5,
+                    "{what}"
+                );
+                // The selected segment: a brighter label and a soft fill that is
+                // clipped to its side of the box, and only that one.
+                let (selected, other) = if source_shown {
+                    (source, rendered)
+                } else {
+                    (rendered, source)
+                };
+                assert_eq!(selected.2, theme::TEXT_PRIMARY, "{what}");
+                assert_eq!(other.2, theme::TEXT_TERTIARY, "{what}");
+                assert_eq!(toggle.fills.len(), 1, "{what}: {:?}", toggle.fills);
+                let (clip, fill) = toggle.fills[0];
+                assert_eq!(fill, theme::BG_SELECTED, "{what}: a very soft fill");
+                if source_shown {
+                    assert!((clip.left() - divider).abs() <= 0.5, "{what}: {clip:?}");
+                    assert!(clip.right() >= toggle.outline.right() - 0.5, "{what}");
+                } else {
+                    assert!((clip.right() - divider).abs() <= 0.5, "{what}: {clip:?}");
+                    assert!(clip.left() <= toggle.outline.left() + 0.5, "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_muted_labels_keep_a_4_5_to_1_contrast() {
+        use made_app::theme;
+        let soft = theme::BG_SELECTED;
+        assert!(contrast(theme::TEXT_TERTIARY, theme::BG_CARD) >= 4.5);
+        assert!(contrast(theme::TEXT_TERTIARY, soft) >= 4.5);
+        assert!(contrast(theme::TEXT_SECONDARY, soft) >= 4.5);
+        assert!(contrast(theme::TEXT_PRIMARY, soft) >= 4.5);
+        assert!(
+            contrast(theme::TEXT_PRIMARY, soft) > contrast(theme::TEXT_TERTIARY, soft),
+            "the selected label is brighter"
+        );
+    }
+
+    #[test]
+    fn every_segment_is_a_24px_target_and_the_focus_ring_stays_inside_the_outline() {
+        let (_temp, mut harness) = open(Kind::Markdown, 900.0, 700.0);
+        let before = read_segmented(&mut harness);
+        for label in ["Rendered", "Source"] {
+            let at = before
+                .labels
+                .iter()
+                .find(|l| l.0 == label)
+                .unwrap()
+                .1
+                .center();
+            let mut reached = None;
+            for _ in 0..16 {
+                harness.key(Key::Tab, Modifiers::NONE);
+                let focused = harness.ctx.memory(|memory| memory.focused());
+                if let Some(response) = focused.and_then(|id| harness.ctx.read_response(id)) {
+                    if response.rect.contains(at) {
+                        reached = Some(response.rect);
+                        break;
+                    }
+                }
+            }
+            let target = reached.unwrap_or_else(|| panic!("Tab never reached {label}"));
+            assert!(
+                target.height() >= 24.0 && target.width() >= 24.0,
+                "{label}: {target:?}"
+            );
+            let output = harness.render_loaded();
+            let ring: Vec<Rect> = flat(&output)
+                .into_iter()
+                .filter_map(|(_, shape)| match shape {
+                    egui::Shape::Rect(rect) if rect.stroke.color == made_app::theme::FOCUS => {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .filter(|rect| rect.center().y > harness.layout.card_header_height)
+                .collect();
+            assert!(
+                ring.iter().any(|rect| before.outline.contains_rect(*rect)),
+                "{label}: no focus ring inside the outline {:?}: {ring:?}",
+                before.outline
+            );
+        }
+    }
+
+    #[test]
+    fn the_outline_is_pinned_to_the_right_end_in_both_modes() {
+        for width in [900.0, 340.0] {
+            let (_temp, mut harness) = open(Kind::Markdown, width, 700.0);
+            let rendered = read_segmented(&mut harness).outline;
+            set_mode(&mut harness, Kind::Markdown, true);
+            let source = read_segmented(&mut harness).outline;
+            assert_eq!(rendered, source, "{width}");
+            let pad = harness.layout.header_padding_x;
+            assert!(
+                (rendered.right() - (width - pad)).abs() <= 0.5,
+                "{width}: {rendered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_with_only_one_mode_shows_no_divider_and_no_dead_segment() {
+        made_app::isolated_render::set_program(env!("CARGO_BIN_EXE_made-app").into());
+        let temp = tempfile::tempdir().unwrap();
+        let mut source = String::from(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\"/><!--",
+        );
+        source.push_str(&"x".repeat(3 * 1024 * 1024));
+        source.push_str("--></svg>");
+        let root = workspace(temp.path(), "root", &[("big.svg", source.as_bytes())]);
+        let mut harness = PaneHarness::new(&root, 900.0, 700.0);
+        harness.pane.open_preview(root.join("big.svg"));
+        harness.pump_until(|harness| {
+            harness.pane.media().is_some_and(|media| {
+                !media.is_loading() && media.info_line().is_some_and(|l| l.contains('\u{d7}'))
+            }) && !harness.pane.preview_loading()
+        });
+        harness.settle();
+        harness.quiet();
+        let toggle = read_segmented(&mut harness);
+        assert!(toggle.dividers.is_empty(), "{:?}", toggle.dividers);
+        assert_eq!(toggle.labels.len(), 1, "{:?}", toggle.labels);
+        assert_eq!(toggle.fills.len(), 1);
+        let label = &toggle.labels[0];
+        assert!(
+            toggle.outline.contains_rect(label.1)
+                && toggle.outline.width() < label.1.width() + 24.0,
+            "{:?} around {:?}",
+            toggle.outline,
+            label.1
+        );
+    }
+
+    // ── Long info, accessibility, content top, hover, drawing order ──────────
+
+    #[test]
+    fn a_long_info_text_is_elided_and_never_under_the_toggle() {
+        let temp = tempfile::tempdir().unwrap();
+        // About 400 KB of short lines: "405.0 KB · Markdown · 135001 lines".
+        let big = "ab\n".repeat(135_000);
+        let root = workspace(temp.path(), "root", &[("big.md", big.as_bytes())]);
+        for width in [300.0, 240.0, 200.0] {
+            let mut harness = PaneHarness::new(&root, width, 700.0);
+            harness.pane.open_preview(root.join("big.md"));
+            harness.pump_until(|harness| {
+                harness.pane.preview_document().is_some() && !harness.pane.preview_loading()
+            });
+            harness.pane.set_doc_mode(DocMode::Source);
+            harness.settle();
+            harness.quiet();
+            let row = read_row(&mut harness);
+            check(&row, width, &format!("400 KB at {width}"));
+            let output = harness.render_loaded();
+            let elided = flat(&output).into_iter().any(|(_, shape)| match shape {
+                egui::Shape::Text(text) => {
+                    text.galley.job.text.contains(" lines")
+                        && text.galley.rows[0]
+                            .glyphs
+                            .last()
+                            .is_some_and(|g| g.chr == '\u{2026}')
+                }
+                _ => false,
+            });
+            let info = text_shapes(&output)
+                .into_iter()
+                .find(|(text, _)| text.contains(" lines"));
+            // At 300 the compact text still fits; below that it must be cut.
+            assert_eq!(elided, width < 300.0, "elision at {width}: {info:?}");
+        }
+    }
+
+    #[test]
+    fn the_segments_are_radio_buttons_with_a_label_and_a_selected_state() {
+        use egui::accesskit::{Role, Toggled};
+        let (_temp, mut harness) = open(Kind::Markdown, 900.0, 700.0);
+        harness.ctx.enable_accesskit();
+        let mut state = std::collections::BTreeMap::new();
+        for source in [false, true] {
+            set_mode(&mut harness, Kind::Markdown, source);
+            for _ in 0..2 {
+                let output = harness.render_loaded();
+                let Some(update) = output.platform_output.accesskit_update else {
+                    continue;
+                };
+                for (_, node) in update.nodes {
+                    if let Some(label) = node.label() {
+                        if label == "Rendered" || label == "Source" {
+                            state.insert(label.to_owned(), (node.role(), node.toggled()));
+                        }
+                    }
+                }
+            }
+            let expect = |name: &str, on: bool| {
+                let (role, toggled) = state[name];
+                assert_eq!(role, Role::RadioButton, "{name}");
+                assert_eq!(
+                    toggled,
+                    Some(if on { Toggled::True } else { Toggled::False }),
+                    "{name} with source={source}"
+                );
+            };
+            expect("Rendered", !source);
+            expect("Source", source);
+        }
+    }
+
+    /// The smallest top of any clip rectangle that starts below the header: the
+    /// top of what the card shows as its content.
+    fn content_top(harness: &mut PaneHarness) -> f32 {
+        let output = harness.render_loaded();
+        let header = harness.layout.card_header_height;
+        flat(&output)
+            .into_iter()
+            .map(|(clip, _)| clip)
+            .filter(|clip| clip.top() > header + 1.0 && clip.height() > 50.0)
+            .map(|clip| clip.top())
+            .fold(f32::MAX, f32::min)
+    }
+
+    #[test]
+    fn the_content_starts_exactly_below_the_row_and_other_files_are_unchanged() {
+        for kind in Kind::ALL {
+            for height in [700.0, 480.0] {
+                let (_temp, mut harness) = open(kind, 900.0, height);
+                let header = harness.layout.card_header_height;
+                set_mode(&mut harness, kind, true);
+                assert_eq!(
+                    content_top(&mut harness),
+                    header + made_app::explorer_view::FILE_INFO_ROW_HEIGHT,
+                    "{kind:?} source at {height}"
+                );
+            }
+        }
+        // A text file: the 18px meta row and 6px inset, none of it at 480 high.
+        let temp = tempfile::tempdir().unwrap();
+        let root = workspace(temp.path(), "root", &[("a.txt", b"hello\nworld\n")]);
+        for (height, below) in [(700.0, 18.0 + 6.0), (480.0, 6.0)] {
+            let mut harness = PaneHarness::new(&root, 900.0, height);
+            harness.open(&root.join("a.txt"));
+            harness.quiet();
+            let header = harness.layout.card_header_height;
+            assert_eq!(
+                content_top(&mut harness),
+                header + below,
+                "text at {height}"
+            );
+        }
+    }
+
+    #[test]
+    fn hover_softens_the_other_segment_and_shows_the_pointer() {
+        use made_app::theme;
+        let (_temp, mut harness) = open(Kind::Markdown, 900.0, 700.0);
+        let at = read_segmented(&mut harness)
+            .labels
+            .iter()
+            .find(|label| label.0 == "Source")
+            .unwrap()
+            .1
+            .center();
+        harness.frame_loaded(&|| vec![egui::Event::PointerMoved(at)]);
+        let output = harness.frame_loaded(&|| vec![egui::Event::PointerMoved(at)]);
+        assert_eq!(
+            output.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand
+        );
+        let toggle = read_segmented_of(&harness_output(&mut harness, at), &harness);
+        assert_eq!(toggle.fills.len(), 2, "{:?}", toggle.fills);
+        let colors: Vec<_> = toggle.fills.iter().map(|(_, color)| *color).collect();
+        assert!(colors.contains(&theme::BG_SELECTED), "{colors:?}");
+        assert!(
+            colors.contains(&theme::BG_SELECTED.gamma_multiply(0.5)),
+            "hover is half of the selected fill: {colors:?}"
+        );
+        let source = toggle
+            .labels
+            .iter()
+            .find(|label| label.0 == "Source")
+            .unwrap();
+        assert_eq!(
+            source.2,
+            theme::TEXT_SECONDARY,
+            "the hovered label brightens"
+        );
+    }
+
+    /// One frame with the pointer at `at`.
+    fn harness_output(harness: &mut PaneHarness, at: egui::Pos2) -> egui::FullOutput {
+        harness.frame_loaded(&|| vec![egui::Event::PointerMoved(at)])
+    }
+
+    fn read_segmented_of(output: &egui::FullOutput, harness: &PaneHarness) -> Segmented {
+        segmented_from(output, harness.layout.card_header_height)
+    }
+
+    /// In every painted frame, the size of the SVG is in the info text exactly
+    /// when its picture is shown; while the drawing is pending a repaint is
+    /// asked for soon, and at rest none is. The card takes the drawing once per
+    /// frame, before it builds the info text, so this holds whenever the drawing
+    /// lands. Without that first take the frame that takes the drawing in
+    /// `MediaView::ui` has no size in its info text yet.
+    #[test]
+    fn in_every_frame_the_size_is_in_the_info_exactly_when_the_picture_is_shown() {
+        made_app::isolated_render::set_program(env!("CARGO_BIN_EXE_made-app").into());
+        let temp = tempfile::tempdir().unwrap();
+        let (name, bytes) = Kind::Svg.file();
+        let root = workspace(temp.path(), "root", &[(name, bytes)]);
+        let mut harness = PaneHarness::new(&root, 900.0, 700.0);
+        harness.pane.open_preview(root.join(name));
+        let started = std::time::Instant::now();
+        let mut frames_with_the_toggle = 0;
+        loop {
+            let output = harness.render_loaded();
+            let texts = text_shapes(&output);
+            let says = |needle: &str| texts.iter().any(|(text, _)| text.contains(needle));
+            let delay = output
+                .viewport_output
+                .values()
+                .map(|viewport| viewport.repaint_delay)
+                .min()
+                .unwrap();
+            if says("Rendered") {
+                frames_with_the_toggle += 1;
+                let pending = says("Rendering");
+                assert_eq!(
+                    says("\u{d7}"),
+                    !pending,
+                    "a frame showed the picture without its size or the size without the picture"
+                );
+                if pending {
+                    assert!(
+                        delay <= Duration::from_millis(100),
+                        "no repaint asked: {delay:?}"
+                    );
+                } else {
+                    break;
+                }
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "never drawn");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(frames_with_the_toggle >= 1);
+        // At rest nothing asks for another frame: fades and the like end, and
+        // nothing keeps repainting once the drawing is taken.
+        let mut delay = Duration::ZERO;
+        for _ in 0..400 {
+            delay = harness
+                .render()
+                .viewport_output
+                .values()
+                .map(|viewport| viewport.repaint_delay)
+                .min()
+                .unwrap();
+            if delay > Duration::from_secs(3600) {
+                break;
+            }
+            // Timers of the pane (such as its refresh poll) run on real time.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            delay > Duration::from_secs(3600),
+            "repaints at rest: {delay:?}"
+        );
+    }
 }

@@ -153,6 +153,7 @@ Key opaque-surface ratios: primary/card 14.21:1; secondary/card 9.73:1; tertiary
 | Open workspace folder/worktree row | transparent | borderless radius-6 `BG_HOVER` | inset radius-6 `BG_SELECTED`; primary text; thin stroked chevron; no border, accent bar, or focus outline |
 | Explorer splitter | paints nothing; 6 px hit area centered on the 4 px gap | filled, fully rounded 2×32 capsule fades in at partial-opacity `BORDER_CONTROL` over 0.14 s | drag: same capsule in restrained `ACCENT` |
 | Open workspace launch button | borderless `BG_SELECTED`; secondary label | `ACCENT_TINT`; primary label | pressed `BG_HOVER`; all buttons share this style, no accent fill |
+| File view `Rendered`/`Source` toggle (`row_segmented`) | one 16 px outlined box in the 24 px row, radius 5; outline and divider `BORDER_CONTROL`; 10 px labels, tertiary | soft fill of that half at half the selected strength; secondary label | selected half `BG_SELECTED`; primary label; inside 1.5 px `FOCUS` ring |
 | Primary action | `ACCENT` | `ACCENT_HOVER` | `ACCENT_PRESSED` |
 
 - Focus is a 2px surface-colored gap plus 2px `FOCUS` outside ring; inside clipped scroll areas use a 1.5px inside ring. Never rely on fill change alone. Deliberate exception: Explorer tree rows/container and Open workspace folder/worktree rows paint no focus ring; their focus/selection is the inset `BG_SELECTED` fill plus primary text. All other controls keep their rings; the workspace-tab close uses an inside ring.

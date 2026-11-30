@@ -1069,15 +1069,108 @@ fn an_svg_is_drawn_away_from_the_frame_that_shows_it() {
             break;
         }
         assert!(says(&texts, "Rendering"), "{texts:?}");
-        assert!(!says(&texts, "\u{d7}"), "no size before it is known");
+        assert!(
+            !view.info_line().unwrap().contains('\u{d7}'),
+            "no size before it is known"
+        );
         waited += 1;
         assert!(waited < 10_000);
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(waited >= 1, "the first frame does not wait for the drawing");
     assert_eq!(view.svg().unwrap().render_count(), 1);
-    let (texts, picture) = painted(&ctx, &mut view);
-    assert!(picture && says(&texts, "800\u{d7}800"), "{texts:?}");
+    let (_, picture) = painted(&ctx, &mut view);
+    // The file view paints the size in its one thin row, from this line.
+    assert!(
+        picture && view.info_line().unwrap().contains("800\u{d7}800"),
+        "{:?}",
+        view.info_line()
+    );
+}
+
+#[test]
+fn a_drawing_that_lands_between_prepare_and_ui_is_taken_in_the_next_pass() {
+    if in_child("a_drawing_that_lands_between_prepare_and_ui_is_taken_in_the_next_pass") {
+        return;
+    }
+    // The file view card calls `prepare` and builds its info text from
+    // `info_line`, then calls `ui`. The drawing finishes in between (the sleep):
+    // `ui` must not take it, or the picture shows with no size in the info.
+    let ctx = egui::Context::default();
+    let (_dir, mut view) = view_of(&quick_svg("#cc2222"));
+    let started = Instant::now();
+    loop {
+        let mut info = None;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            view.prepare(ui.ctx());
+            info = view.info_line();
+            std::thread::sleep(Duration::from_millis(100));
+            view.ui(ui);
+        });
+        output.textures_delta.clear();
+        let mut pictures = 0;
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut texts, &mut pictures);
+        }
+        let picture = pictures > 0;
+        assert_eq!(
+            info.as_deref().is_some_and(|line| line.contains('\u{d7}')),
+            picture,
+            "the info and the picture come from different states: {info:?} {texts:?}"
+        );
+        let delay = output
+            .viewport_output
+            .values()
+            .map(|viewport| viewport.repaint_delay)
+            .min()
+            .unwrap();
+        if picture {
+            break;
+        }
+        assert!(says(&texts, "Rendering"), "{texts:?}");
+        assert!(
+            delay <= Duration::from_millis(100),
+            "no repaint asked while pending: {delay:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(30), "never drawn");
+    }
+    // At rest nothing asks for another frame.
+    let mut delay = Duration::ZERO;
+    for _ in 0..3 {
+        delay = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                view.ui(ui);
+            })
+            .viewport_output
+            .values()
+            .map(|viewport| viewport.repaint_delay)
+            .min()
+            .unwrap();
+    }
+    assert!(
+        delay > Duration::from_secs(3600),
+        "repaints at rest: {delay:?}"
+    );
+}
+
+fn collect(shape: &egui::Shape, texts: &mut Vec<String>, pictures: &mut usize) {
+    match shape {
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, texts, pictures)),
+        egui::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
+        egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => *pictures += 1,
+        egui::Shape::Rect(rect) => {
+            *pictures += usize::from(rect.fill_texture_id() != egui::TextureId::default());
+        }
+        _ => {}
+    }
 }
 
 #[test]

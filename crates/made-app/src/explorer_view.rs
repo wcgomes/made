@@ -120,6 +120,11 @@ impl PreviewAction {
 /// The complete file view action set.
 pub const PREVIEW_ACTIONS: [PreviewAction; 4] = PreviewAction::ALL;
 
+/// The height of the one thin row under the header of a Markdown, HTML or SVG
+/// file: the info text at the left and the `Rendered`/`Source` toggle at the
+/// right end. It keeps the 24px target of the buttons in it.
+pub const FILE_INFO_ROW_HEIGHT: f32 = 24.0;
+
 /// Resolve a keyboard shortcut for the file view.
 ///
 /// Cmd+S on macOS and Ctrl+S elsewhere (egui's `command` modifier) is Save,
@@ -5266,7 +5271,7 @@ pub(crate) fn file_view_card_ui(
         interactive,
         paste,
         notice,
-        media,
+        mut media,
         mut markup,
     } = card;
     let ids = all_ids.base;
@@ -5484,8 +5489,18 @@ pub(crate) fn file_view_card_ui(
         );
         result.notice_action = notice_band_ui(ui, band_rect, notice, ids.focus, layout);
     }
-    // The media view paints its own meta line beside its controls.
-    let meta_height = if layout.hide_preview_meta || media.is_some() {
+    // Markdown, HTML and SVG share one thin row: the info text at the left and
+    // the `Rendered`/`Source` toggle at the right end. Raster images and fonts
+    // paint their own meta line.
+    let toggle_face = match media.as_deref() {
+        Some(media) => media
+            .svg()
+            .map(|svg| (svg.mode() == SvgMode::Source, svg.source_available())),
+        None => markup_mode.map(|mode| (mode == DocMode::Source, true)),
+    };
+    let meta_height = if toggle_face.is_some() {
+        FILE_INFO_ROW_HEIGHT
+    } else if layout.hide_preview_meta || media.is_some() {
         0.0
     } else {
         18.0
@@ -5496,9 +5511,64 @@ pub(crate) fn file_view_card_ui(
     );
     let body_top = meta_rect.bottom();
     let body_rect = egui::Rect::from_min_max(egui::pos2(card_rect.left(), body_top), card_rect.max);
-    let mut body =
-        ui.new_child(UiBuilder::new().max_rect(body_rect.shrink2(egui::vec2(10.0, 6.0))));
-    if !layout.hide_preview_meta {
+    // The content starts right below the thin row.
+    let body_inset_top = if toggle_face.is_some() { 0.0 } else { 6.0 };
+    let mut body = ui.new_child(UiBuilder::new().max_rect(egui::Rect::from_min_max(
+        egui::pos2(body_rect.left() + 10.0, body_rect.top() + body_inset_top),
+        egui::pos2(body_rect.right() - 10.0, body_rect.bottom() - 6.0),
+    )));
+    if let Some((source_shown, source_available)) = toggle_face {
+        if let Some(media) = media.as_deref_mut() {
+            // So that the info text has the size of what is shown.
+            media.prepare(ui.ctx());
+        }
+        let toggle = file_toggle_ui(
+            ui,
+            meta_rect,
+            layout.header_padding_x,
+            ids.focus,
+            source_shown,
+            source_available,
+        );
+        if let Some(source) = toggle.clicked {
+            match (
+                media.as_deref_mut().and_then(MediaView::svg_mut),
+                markup.as_mut(),
+            ) {
+                (Some(svg), _) => svg.set_mode(if source {
+                    SvgMode::Source
+                } else {
+                    SvgMode::Rendered
+                }),
+                (None, Some(parts)) => {
+                    *parts.mode = if source {
+                        DocMode::Source
+                    } else {
+                        DocMode::Rendered
+                    };
+                }
+                (None, None) => {}
+            }
+        }
+        let toggle_left = toggle.left;
+        let info = file_info_text(
+            state.document,
+            editor.as_deref(),
+            media.as_deref_mut(),
+            layout.compact,
+            file_size,
+        );
+        if let Some(info) = info {
+            let info_rect = egui::Rect::from_min_max(
+                egui::pos2(meta_rect.left() + layout.header_padding_x, meta_rect.top()),
+                egui::pos2(
+                    (toggle_left - 8.0).max(meta_rect.left() + layout.header_padding_x),
+                    meta_rect.bottom(),
+                ),
+            );
+            paint_info_text(ui, info_rect, ids.focus.with("info"), &info);
+        }
+    } else if !layout.hide_preview_meta {
         if let Some(document) = state.document {
             let meta = match editor.as_deref() {
                 Some(editor) => {
@@ -5568,14 +5638,7 @@ pub(crate) fn file_view_card_ui(
     let Some(document) = state.document else {
         return result;
     };
-    if let (Some(parts), Some(mode)) = (markup.as_mut(), markup_mode) {
-        body.horizontal(|ui| {
-            for (face, label) in [(DocMode::Rendered, "Rendered"), (DocMode::Source, "Source")] {
-                if theme::ghost_button(ui, label, mode == face, 24.0).clicked() {
-                    *parts.mode = face;
-                }
-            }
-        });
+    if let (Some(parts), Some(_)) = (markup.as_mut(), markup_mode) {
         if *parts.mode == DocMode::Rendered {
             let produced = parts.view.ui(&mut body, &RenderedParams { interactive });
             if produced.link.is_some() {
@@ -5611,6 +5674,81 @@ pub(crate) fn file_view_card_ui(
         FileViewMode::ReadOnly => preview_code_ui(&mut body, document),
     }
     result
+}
+
+/// The info text of the thin row, on one line in `rect`, elided with `…` where
+/// it does not fit. It is placed by the center of its box, the way the
+/// toggle's labels are, so that they share one vertical center.
+fn paint_info_text(ui: &mut Ui, rect: egui::Rect, id: egui::Id, text: &str) {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat::simple(FontId::monospace(10.5), theme::TEXT_TERTIARY),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+    let galley = ui.painter().layout_job(job);
+    let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+    let shown = egui::Rect::from_min_size(pos, galley.size());
+    ui.painter().galley(pos, galley, theme::TEXT_TERTIARY);
+    ui.interact(shown.intersect(rect), id, Sense::hover())
+        .on_hover_text(text);
+}
+
+/// What the toggle of the thin row reports for a frame.
+struct ToggleOutcome {
+    /// The face the user asked for: `true` for `Source`.
+    clicked: Option<bool>,
+    /// The left edge of the toggle, where the info text must end.
+    left: f32,
+}
+
+/// The `Rendered` | `Source` segmented control at the right end of the thin
+/// row `row`. Both segments keep their place whichever is selected; `Source`
+/// is left out when the file has no source to show.
+fn file_toggle_ui(
+    ui: &mut Ui,
+    row: egui::Rect,
+    pad: f32,
+    salt: egui::Id,
+    source_shown: bool,
+    source_available: bool,
+) -> ToggleOutcome {
+    let labels: &[&str] = if source_available {
+        &["Rendered", "Source"]
+    } else {
+        &["Rendered"]
+    };
+    let ids: Vec<egui::Id> = labels.iter().map(|label| salt.with(label)).collect();
+    let selected = usize::from(source_shown && source_available);
+    let outcome = theme::row_segmented(ui, row, row.right() - pad, &ids, labels, selected);
+    ToggleOutcome {
+        clicked: outcome.clicked.map(|index| index == 1),
+        left: outcome.left,
+    }
+}
+
+/// The one info text of the thin row. Text files and Markdown or HTML show
+/// the text facts. An SVG shows its picture facts while rendered and the text
+/// facts beside its source.
+fn file_info_text(
+    document: Option<&PreviewDocument>,
+    editor: Option<&EditorView>,
+    media: Option<&mut MediaView>,
+    compact: bool,
+    file_size: Option<u64>,
+) -> Option<String> {
+    let text_facts = || {
+        document.map(|document| match editor {
+            Some(editor) => preview_meta_with(document, compact, editor.line_count(), file_size),
+            None => preview_meta(document, compact),
+        })
+    };
+    match media {
+        Some(media) => match media.svg().map(crate::media_view::SvgContent::mode) {
+            Some(SvgMode::Source) => text_facts().or_else(|| media.info_line()),
+            _ => media.info_line(),
+        },
+        None => text_facts(),
+    }
 }
 
 /// The state of the file view body, for its header label.
@@ -6323,8 +6461,7 @@ fn preview_code_ui(ui: &mut Ui, document: &PreviewDocument) {
             let origin = ui.max_rect().min;
             let first = ((viewport.min.y / ROW_HEIGHT).floor().max(0.0) as usize).min(total);
             let last = (((viewport.max.y / ROW_HEIGHT).ceil().max(0.0) as usize) + 1).min(total);
-            for index in first..last {
-                let line = &document.lines[index];
+            for (index, line) in document.lines.iter().enumerate().take(last).skip(first) {
                 let mut job = LayoutJob::default();
                 job.wrap.max_width = f32::INFINITY;
                 if line.spans.is_empty() {

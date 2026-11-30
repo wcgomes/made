@@ -709,6 +709,8 @@ pub struct MediaView {
     size: Option<u64>,
     content: Content,
     task: Option<MediaTask>,
+    /// The egui pass in which [`MediaView::prepare`] last ran.
+    prepared: Option<u64>,
 }
 
 impl MediaView {
@@ -723,6 +725,7 @@ impl MediaView {
             size: None,
             content: Content::Loading,
             task: Some(task),
+            prepared: None,
         }
     }
 
@@ -753,6 +756,7 @@ impl MediaView {
                     size: None,
                     content: Content::Loading,
                     task: Some(task),
+                    prepared: None,
                 };
             }
             MediaState::TooLarge => (
@@ -790,6 +794,7 @@ impl MediaView {
             size: failure.size,
             content: Content::Failed(failure),
             task: None,
+            prepared: None,
         }
     }
 
@@ -947,6 +952,34 @@ impl MediaView {
         self.meta_so_far()
     }
 
+    /// Polls the loader and starts or takes the drawing of an SVG in `Rendered`
+    /// mode, so that [`MediaView::info_line`] has the size of what is shown.
+    ///
+    /// A drawing is taken once per egui pass: [`MediaView::ui`] takes it itself
+    /// unless this ran in the same pass, so that what the caller built from
+    /// [`MediaView::info_line`] and the picture `ui` shows are one state. A
+    /// drawing that lands in between is taken in the next pass, which `ui` asks
+    /// for while it is pending.
+    pub fn prepare(&mut self, ctx: &egui::Context) {
+        self.prepared = Some(ctx.cumulative_pass_nr());
+        self.poll();
+        if self.task.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if let Content::Svg(svg) = &mut self.content {
+            if svg.mode == SvgMode::Rendered {
+                svg.draw(Some(ctx));
+            }
+        }
+    }
+
+    /// The meta line as far as it is known: the dimensions of an SVG show once
+    /// it is drawn, and never beside its source. Unlike [`MediaView::meta_line`]
+    /// it does not wait for a drawing.
+    pub fn info_line(&self) -> Option<String> {
+        self.meta_so_far()
+    }
+
     /// The meta line, with the dimensions of an SVG once it is drawn.
     fn meta_so_far(&self) -> Option<String> {
         let size = theme::format_bytes(self.size?);
@@ -1034,25 +1067,19 @@ impl MediaView {
     }
 
     /// Paints the view in `ui` and returns what the caller must do.
+    ///
+    /// An SVG shows no toggle and no meta line here: the file view card paints
+    /// both in its one thin row, from [`MediaView::info_line`].
     pub fn ui(&mut self, ui: &mut egui::Ui) -> MediaUiOutput {
-        self.poll();
-        if self.task.is_some() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(50));
+        if self.prepared != Some(ui.ctx().cumulative_pass_nr()) {
+            self.prepare(ui.ctx());
         }
         let mut output = MediaUiOutput::default();
-        // First, so that the meta line has the size of what is shown.
-        if let Content::Svg(svg) = &mut self.content {
-            if svg.mode == SvgMode::Rendered {
-                svg.draw(Some(ui.ctx()));
-            }
-        }
-        let meta = self.meta_so_far();
         if self.svg().is_some() {
-            output.source_requested = self.svg_ui(ui, meta.as_deref());
+            output.source_requested = self.svg_ui(ui);
             return output;
         }
-        if let Some(meta) = meta {
+        if let Some(meta) = self.meta_so_far() {
             ui.label(theme::micro(meta));
         }
         match &mut self.content {
@@ -1067,23 +1094,10 @@ impl MediaView {
         output
     }
 
-    fn svg_ui(&mut self, ui: &mut egui::Ui, meta: Option<&str>) -> bool {
+    fn svg_ui(&mut self, ui: &mut egui::Ui) -> bool {
         let Content::Svg(svg) = &mut self.content else {
             return false;
         };
-        ui.horizontal(|ui| {
-            for (mode, label) in [(SvgMode::Rendered, "Rendered"), (SvgMode::Source, "Source")] {
-                if mode == SvgMode::Source && !svg.source_available() {
-                    continue;
-                }
-                if theme::ghost_button(ui, label, svg.mode == mode, 24.0).clicked() {
-                    svg.set_mode(mode);
-                }
-            }
-            if let Some(meta) = meta {
-                ui.label(theme::micro(meta));
-            }
-        });
         if svg.mode == SvgMode::Source {
             return true;
         }
