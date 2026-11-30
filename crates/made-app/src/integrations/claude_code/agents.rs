@@ -9,7 +9,8 @@
 //! happen. One app-wide worker thread does the runs (never through a shell,
 //! never two at once, never two starts closer than [`MIN_RUN_GAP`], in its own
 //! process group that is killed after a short timeout, when the worker is
-//! stopped, or when the output stays held open after the run exits) and
+//! stopped, or, once the run has exited, when its output is still held open;
+//! what the run wrote before exiting is its listing even then) and
 //! publishes the latest snapshot, tagged with the burst it served; tabs match
 //! it to their owned Claude Code pids. Every failure leaves the previous
 //! snapshot in place, a snapshot older than a few seconds is not used, and the
@@ -29,14 +30,15 @@
 //! discarded, and nothing is logged.
 
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use made_platform::ChildPipe;
 
 pub(crate) use made_remote::claude::{background_cwd_for_name, cwd_for_pid, normalize_title};
 pub use made_remote::claude::{parse_agents, AgentCwd};
@@ -60,7 +62,8 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(2);
 /// A snapshot whose run started longer ago than this is not used.
 const MAX_SNAPSHOT_AGE: Duration = Duration::from_secs(5);
 
-/// How long the output reader may still take once the run has exited.
+/// How long the output may still take to end once the run has exited, where
+/// its end of file is awaited.
 const EXIT_GRACE: Duration = Duration::from_millis(200);
 
 /// Granularity of every wait, and so of reacting to [`shutdown`].
@@ -88,8 +91,9 @@ struct Poller {
     last_started: Option<Instant>,
     running: bool,
     worker: Option<JoinHandle<()>>,
-    /// The output reader of the latest run. No run starts while it is alive.
-    reader: Option<JoinHandle<()>>,
+    /// The output pipe of the latest run where its end of file is still to be
+    /// waited for. No run starts before it has ended.
+    reader: Option<ChildPipe>,
     snapshot: Option<Arc<AgentSnapshot>>,
 }
 
@@ -204,7 +208,7 @@ pub(crate) fn shutdown() {
 }
 
 /// Serve the pending burst runs, then stop. A run due while the previous run's
-/// output reader is still alive is skipped.
+/// output pipe has not ended, where that is waited for, is skipped.
 fn work(generation: u64) {
     let stop = || stopped(generation);
     loop {
@@ -222,7 +226,7 @@ fn work(generation: u64) {
                 Err(next - now)
             } else {
                 take_due(&mut poller.due, now);
-                let idle = poller.reader.as_ref().is_none_or(JoinHandle::is_finished);
+                let idle = poller.reader.as_mut().is_none_or(reader_ended);
                 if idle {
                     poller.last_started = Some(now);
                 }
@@ -250,7 +254,7 @@ fn work(generation: u64) {
 fn publish(
     poller: &mut Poller,
     stop: &dyn Fn() -> bool,
-    reader: Option<JoinHandle<()>>,
+    reader: Option<ChildPipe>,
     entries: Option<Vec<AgentCwd>>,
     started_at: Instant,
     burst: u64,
@@ -281,12 +285,16 @@ fn pause(duration: Duration, stop: &dyn Fn() -> bool) {
     }
 }
 
+/// Whether a previous run's output pipe has ended; what it still delivers is
+/// dropped.
+fn reader_ended(pipe: &mut ChildPipe) -> bool {
+    pipe.read_available(|_| Ok::<_, io::Error>(()))
+        .map_or(true, |_| pipe.ended())
+}
+
 /// Run `<absolute claude> agents --json` once, without a shell. `reader`
-/// receives the run's output reader thread.
-fn run_agents(
-    reader: &mut Option<JoinHandle<()>>,
-    stop: &dyn Fn() -> bool,
-) -> Option<Vec<AgentCwd>> {
+/// receives the run's output pipe if it is still to be waited for.
+fn run_agents(reader: &mut Option<ChildPipe>, stop: &dyn Fn() -> bool) -> Option<Vec<AgentCwd>> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let program = made_platform::find_executable_on_path(
         OsStr::new(CLAUDE_CODE.descriptor().program),
@@ -297,17 +305,19 @@ fn run_agents(
 }
 
 /// Standard output of a successful run of `program`, or `None` when it fails
-/// to start, exits unsuccessfully, outlives `timeout`, `stop` answers yes or
-/// its output is not complete shortly after it exits. The run leads its own
-/// process group: on timeout or stop the group is killed with the run, and when
-/// the output is still held open after the run exits, what is left of the
-/// group is killed. `reader` receives the output reader thread, which may
-/// outlive the call.
+/// to start, exits unsuccessfully, outlives `timeout` or `stop` answers yes.
+/// The run leads its own process group: on timeout or stop the group is killed
+/// with the run, and when the output pipe is still held open after the run
+/// exits, what is left of the group is killed. What the run wrote before it
+/// exited is its whole output, held pipe or not; only where the end of file is
+/// awaited (see [`ChildPipe`]) an output not complete shortly after the exit is
+/// dropped. `reader` receives the output pipe when it is still to be waited
+/// for, which only is the case there; it may outlive the call.
 fn run_with_timeout(
     program: &Path,
     args: &[&str],
     timeout: Duration,
-    reader: &mut Option<JoinHandle<()>>,
+    reader: &mut Option<ChildPipe>,
     stop: &dyn Fn() -> bool,
 ) -> Option<Vec<u8>> {
     let deadline = Instant::now() + timeout;
@@ -320,45 +330,111 @@ fn run_with_timeout(
     made_platform::own_process_group(&mut command);
     made_platform::hide_console_window(&mut command);
     let mut child = command.spawn().ok()?;
-    let stdout = child.stdout.take();
-    let (sender, receiver) = mpsc::channel();
-    *reader = stdout.and_then(|stdout| {
-        thread::Builder::new()
-            .name("made-claude-agents-read".to_owned())
-            .spawn(move || {
-                let mut bytes = Vec::new();
-                let read = stdout.take(MAX_OUTPUT_BYTES).read_to_end(&mut bytes);
-                let _ = sender.send(read.ok().map(|_| bytes));
-            })
-            .ok()
-    });
-    if reader.is_none() {
+    let pipe = child
+        .stdout
+        .take()
+        .and_then(|stdout| ChildPipe::stdout(stdout).ok());
+    let Some(pipe) = pipe else {
         made_platform::kill_child_and_group(&mut child);
         return None;
-    }
+    };
+    let mut output = Output {
+        pipe: Some(pipe),
+        bytes: Vec::new(),
+    };
     let status = loop {
         if stop() {
             break None;
         }
+        let Ok(progressed) = output.read_available() else {
+            break None;
+        };
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(STEP),
+            Ok(None) if Instant::now() < deadline => {
+                if !progressed {
+                    output.wait_readable(STEP);
+                }
+            }
             _ => break None,
         }
     };
     let Some(status) = status else {
         made_platform::kill_child_and_group(&mut child);
+        *reader = output.unfinished();
         return None;
     };
-    let output = match receiver.recv_timeout(EXIT_GRACE) {
-        Ok(output) => output,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            made_platform::kill_reaped_child_group(child.id());
-            return None;
+    // Everything the run wrote before it exited is in the pipe by now. Take it
+    // without waiting for an end of file where that is not needed: a process
+    // left behind holds the pipe open.
+    let grace = Instant::now() + EXIT_GRACE;
+    let read = loop {
+        match output.read_available() {
+            Ok(_) if output.settled() || Instant::now() >= grace => break true,
+            Ok(_) => output.wait_readable(STEP),
+            Err(_) => break false,
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => None,
     };
-    status.success().then_some(output).flatten()
+    if output.open() {
+        made_platform::kill_reaped_child_group(child.id());
+    }
+    let complete = read && output.settled() && status.success();
+    *reader = output.unfinished();
+    complete.then_some(output.bytes)
+}
+
+/// The standard output of one run, read by the polling loop of
+/// [`run_with_timeout`]: at most `MAX_OUTPUT_BYTES`, after which the pipe is
+/// closed so that the run is stopped by a broken pipe.
+struct Output {
+    pipe: Option<ChildPipe>,
+    bytes: Vec<u8>,
+}
+
+impl Output {
+    /// Take what the pipe holds now. Returns whether anything was read.
+    fn read_available(&mut self) -> io::Result<bool> {
+        let Some(pipe) = self.pipe.as_mut() else {
+            return Ok(false);
+        };
+        let bytes = &mut self.bytes;
+        let mut full = false;
+        let read = pipe.read_available(|chunk| {
+            let room = MAX_OUTPUT_BYTES as usize - bytes.len();
+            bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            full = bytes.len() as u64 >= MAX_OUTPUT_BYTES;
+            if full {
+                Err(io::Error::other("output limit"))
+            } else {
+                Ok(())
+            }
+        });
+        if full {
+            self.pipe = None;
+            return Ok(true);
+        }
+        read
+    }
+
+    /// Whether the output is complete once the run has exited.
+    fn settled(&self) -> bool {
+        self.pipe.as_ref().is_none_or(ChildPipe::settled)
+    }
+
+    /// Whether the end of file was not reached and the pipe is still open.
+    fn open(&self) -> bool {
+        self.pipe.as_ref().is_some_and(|pipe| !pipe.ended())
+    }
+
+    fn wait_readable(&self, timeout: Duration) {
+        let pipes: Vec<_> = self.pipe.iter().collect();
+        ChildPipe::wait_readable(&pipes, timeout);
+    }
+
+    /// The pipe, if its end of file is still to be waited for.
+    fn unfinished(&mut self) -> Option<ChildPipe> {
+        self.pipe.take().filter(|pipe| !pipe.settled())
+    }
 }
 
 #[cfg(test)]
@@ -424,10 +500,9 @@ mod tests {
         (program, pid_file)
     }
 
-    /// Wait for the run's process group to be empty and its output reader to
-    /// finish. Returns whether both happened.
+    /// Wait for the run's process group to be empty. Returns whether it is.
     #[cfg(unix)]
-    fn group_and_reader_gone(pid_file: &Path, reader: Option<JoinHandle<()>>) -> bool {
+    fn group_gone(pid_file: &Path) -> bool {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !pid_file.exists() && Instant::now() < deadline {
             thread::sleep(STEP);
@@ -441,11 +516,10 @@ mod tests {
                 .unwrap()
                 .success()
         };
-        let reader = reader.expect("a reader thread");
-        while (group_alive() || !reader.is_finished()) && Instant::now() < deadline {
+        while group_alive() && Instant::now() < deadline {
             thread::sleep(STEP);
         }
-        !group_alive() && reader.is_finished()
+        !group_alive()
     }
 
     #[cfg(unix)]
@@ -458,7 +532,8 @@ mod tests {
             false
         });
         assert_eq!(output, None);
-        assert!(group_and_reader_gone(&pid_file, reader));
+        assert!(reader.is_none(), "no reader is left to wait for");
+        assert!(group_gone(&pid_file));
     }
 
     #[cfg(unix)]
@@ -475,20 +550,108 @@ mod tests {
         });
         assert_eq!(output, None);
         assert!(started.elapsed() < Duration::from_secs(30));
-        assert!(group_and_reader_gone(&pid_file, reader));
+        assert!(reader.is_none(), "no reader is left to wait for");
+        assert!(group_gone(&pid_file));
     }
 
     #[cfg(unix)]
     #[test]
-    fn output_held_open_after_the_run_exits_kills_the_rest_of_its_group() {
+    fn output_held_open_after_the_run_exits_is_kept_and_kills_the_rest_of_its_group() {
         let temp = tempfile::tempdir().unwrap();
         let (program, pid_file) = group_script(temp.path(), "printf '[]'\nexit 0");
         let mut reader = None;
         let output = run_with_timeout(&program, &[], Duration::from_secs(30), &mut reader, &|| {
             false
         });
-        assert_eq!(output, None);
-        assert!(group_and_reader_gone(&pid_file, reader));
+        assert_eq!(output.as_deref(), Some(&b"[]"[..]));
+        assert!(reader.is_none(), "no reader is left to wait for");
+        assert!(group_gone(&pid_file));
+    }
+
+    /// Kills the holder the script recorded in `holder`, passing or not.
+    #[cfg(unix)]
+    struct Holder(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            if let Some(pid) = holder_alive(&self.0) {
+                let _ = Command::new("kill").arg(pid).status();
+            }
+        }
+    }
+
+    /// The pid recorded in `holder`, if that process still runs.
+    #[cfg(unix)]
+    fn holder_alive(holder: &Path) -> Option<String> {
+        let pid = std::fs::read_to_string(holder).ok()?.trim().to_owned();
+        let output = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&output.stdout);
+        (!state.trim().is_empty() && !state.trim().starts_with('Z')).then_some(pid)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_held_open_by_a_process_in_another_group_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let program = temp.path().join("run");
+        let holder = temp.path().join("holder");
+        let fifo = temp.path().join("left-the-group");
+        // The script waits on the fifo until the holder has left the group: it
+        // opens the fifo for writing and keeps it only up to the `exec`.
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nmkfifo '{fifo}'\n\
+                 perl -MPOSIX -e 'POSIX::setsid(); open(F, \">\", $ARGV[0]); exec \"sleep\", \"30\"' '{fifo}' &\n\
+                 echo $! > '{holder}'\nread _ < '{fifo}'\nprintf '[]'\n",
+                fifo = fifo.display(),
+                holder = holder.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _holder = Holder(holder.clone());
+        let mut reader = None;
+        let output = run_with_timeout(&program, &[], Duration::from_secs(30), &mut reader, &|| {
+            false
+        });
+        assert_eq!(output.as_deref(), Some(&b"[]"[..]));
+        assert!(reader.is_none(), "no reader is left to wait for");
+        assert!(
+            holder_alive(&holder).is_some(),
+            "the holder is out of the group's reach"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_is_kept_up_to_the_limit_and_cut_beyond_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let limit = MAX_OUTPUT_BYTES as usize;
+        for (extra, label) in [(0, "at the limit"), (1, "beyond the limit")] {
+            let program = temp.path().join(format!("big-{extra}"));
+            std::fs::write(
+                &program,
+                format!(
+                    "#!/bin/sh\ntrap '' PIPE\nhead -c {} /dev/zero\nexit 0\n",
+                    limit + extra
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut reader = None;
+            let output =
+                run_with_timeout(&program, &[], Duration::from_secs(30), &mut reader, &|| {
+                    false
+                });
+            assert_eq!(output.map(|bytes| bytes.len()), Some(limit), "{label}");
+        }
     }
 
     #[cfg(unix)]
@@ -545,12 +708,23 @@ mod tests {
             reader: None,
             snapshot: None,
         };
-        let finished = || thread::spawn(|| {});
+        // The output pipe of a child that listed its tests and exited.
+        let pipe = || {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .arg("--list")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pipe = ChildPipe::stdout(child.stdout.take().unwrap()).unwrap();
+            child.wait().unwrap();
+            pipe
+        };
         let entries = || Some(vec![interactive(1, "/work")]);
         assert!(!publish(
             &mut poller,
             &|| true,
-            Some(finished()),
+            Some(pipe()),
             entries(),
             Instant::now(),
             1
@@ -559,7 +733,7 @@ mod tests {
         assert!(publish(
             &mut poller,
             &|| false,
-            Some(finished()),
+            Some(pipe()),
             entries(),
             Instant::now(),
             1
