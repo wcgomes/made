@@ -23,10 +23,10 @@ export LDFLAGS="${LDFLAGS:+$LDFLAGS }-mmacosx-version-min=12.0"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 
-cargo test -p made-remote --locked --target "$target"
-cargo test -p made-platform --test headless --locked --no-default-features --target "$target"
-cargo test -p made-grok-hook --locked --target "$target"
-cargo test -p made-claude-hook --locked --target "$target"
+cargo test -p made-remote --locked --no-fail-fast --target "$target"
+cargo test -p made-platform --test headless --locked --no-fail-fast --no-default-features --target "$target"
+cargo test -p made-grok-hook --locked --no-fail-fast --target "$target"
+cargo test -p made-claude-hook --locked --no-fail-fast --target "$target"
 cargo build -p made-remote --locked --release --target "$target"
 # The native session-status hook ships beside the companion in the staged
 # grok-made package and is built for the same deployment target.
