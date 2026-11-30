@@ -894,9 +894,9 @@ impl AttemptError {
         match self.class {
             SshFailureClass::Timeout => ErrorCode::Timeout,
             SshFailureClass::Cancelled => ErrorCode::Cancelled,
-            SshFailureClass::MissingCapability | SshFailureClass::UpdateRequired => {
-                ErrorCode::Unavailable
-            }
+            SshFailureClass::MissingCapability
+            | SshFailureClass::UpdateRequired
+            | SshFailureClass::SessionUnavailable => ErrorCode::Unavailable,
             SshFailureClass::AuthFailed => ErrorCode::Unauthorized,
             SshFailureClass::UnknownHost
             | SshFailureClass::ChangedHostKey
@@ -1738,6 +1738,12 @@ pub struct SshFailureSlot {
 }
 
 impl SshFailureSlot {
+    /// What the observing stream records when ssh ends.
+    #[cfg(test)]
+    pub fn put(&self, failure: made_platform::ssh::SshFailure) {
+        *self.failure.lock().unwrap() = Some(failure);
+    }
+
     pub fn take(&self) -> Option<made_platform::ssh::SshFailure> {
         self.failure.lock().ok().and_then(|mut slot| slot.take())
     }

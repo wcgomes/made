@@ -201,6 +201,9 @@ pub struct TerminalPane {
     input_submitted: bool,
     pending_input: PendingInput,
     input_notice: Option<String>,
+    /// Whether keys refused while input is closed leave a notice. A silent
+    /// reconnection turns it off for the time it runs.
+    input_notices: bool,
     /// OSC 52 store taken from a core replaced by a resnapshot before
     /// [`TerminalPane::apply_clipboard_store`] ran.
     carried_clipboard_store: Option<String>,
@@ -278,6 +281,7 @@ impl TerminalPane {
             input_submitted: false,
             pending_input: PendingInput::default(),
             input_notice: None,
+            input_notices: true,
             carried_clipboard_store: None,
             focus_on_next_frame: false,
             wrote_input: false,
@@ -345,6 +349,7 @@ impl TerminalPane {
             input_submitted: false,
             pending_input: PendingInput::default(),
             input_notice: None,
+            input_notices: true,
             carried_clipboard_store: None,
             focus_on_next_frame: false,
             wrote_input: false,
@@ -402,8 +407,28 @@ impl TerminalPane {
         self.input_paused = false;
     }
 
+    /// Close input while the session is reconnected. The screen stays as it
+    /// is: nothing queued is kept, and later keys, pastes and focus reports
+    /// are refused before they reach the lost transport.
+    pub fn pause_input(&mut self) {
+        self.input_paused = true;
+        self.pending_input.clear();
+        self.pending_image_png = None;
+    }
+
     pub fn input_paused(&self) -> bool {
         self.input_paused
+    }
+
+    /// Whether a notice about refused input waits to be shown.
+    #[cfg(test)]
+    pub fn has_input_notice(&self) -> bool {
+        self.input_notice.is_some()
+    }
+
+    /// Whether keys refused while input is closed leave a notice.
+    pub fn set_input_notices(&mut self, on: bool) {
+        self.input_notices = on;
     }
 
     pub fn take_pending_image(&mut self) -> Option<Vec<u8>> {
@@ -746,7 +771,7 @@ impl TerminalPane {
             cols: cols.clamp(2, u16::MAX as usize) as u16,
         };
         if let Err(error) = self.resize_io(requested.rows, requested.cols) {
-            if self.pty.is_some() || self.remote_transport.is_some() {
+            if self.pty.is_some() || (self.remote_transport.is_some() && !self.input_paused) {
                 log.record(LogLevel::Warn, format!("terminal resize failed: {error}"));
             }
         }
@@ -828,9 +853,12 @@ impl TerminalPane {
         }
         if self.input_paused {
             self.pending_input.clear();
-            self.input_notice = Some(
-                "Remote terminal input is paused until the session snapshot is applied.".to_owned(),
-            );
+            if self.input_notices {
+                self.input_notice = Some(
+                    "Remote terminal input is paused until the session snapshot is applied."
+                        .to_owned(),
+                );
+            }
             return false;
         }
         let written = self.write_raw(bytes, log);
@@ -1138,6 +1166,11 @@ impl TerminalPane {
     }
 
     fn queue_remote_image(&mut self, image: &ClipboardImage) -> bool {
+        // While a silent reconnection runs, input is refused without a word.
+        if self.input_paused && !self.input_notices {
+            self.pending_image_png = None;
+            return false;
+        }
         if self.input_paused || self.pending_image_png.is_some() || self.remote_transport.is_none()
         {
             self.fail_remote_image_paste();
@@ -4814,6 +4847,29 @@ mod tests {
         let second = pane.take_pending_image().expect("path chord queues a PNG");
         assert!(second.starts_with(b"\x89PNG"));
         assert!(!writes.lock().unwrap().contains(&0x16));
+    }
+
+    #[test]
+    fn an_image_pasted_while_input_notices_are_off_leaves_no_notice() {
+        let mut pane = remote_test_pane();
+        let mut log = DiagnosticLog::new();
+        let temp = tempfile::tempdir().unwrap();
+        let platform = test_platform(
+            &temp,
+            TestClipboardState {
+                text: Ok(String::new()),
+                image: Ok(Some(test_image(1, 1))),
+            },
+        );
+        assert!(pane.input_paused());
+        pane.set_input_notices(false);
+        assert!(!pane.paste_clipboard_with_mode(&platform, &mut log, PasteMode::Native));
+        assert!(!pane.has_input_notice());
+        assert!(pane.take_pending_image().is_none());
+        // With the notices back on, the refusal says so, as before.
+        pane.set_input_notices(true);
+        assert!(!pane.paste_clipboard_with_mode(&platform, &mut log, PasteMode::Native));
+        assert!(pane.has_input_notice());
     }
 
     #[test]
