@@ -784,6 +784,8 @@ pub struct RemoteWorkspace {
     /// until that is taken.
     diff_path: Option<RemotePath>,
     diff_due: Option<DiffDue>,
+    /// How often the root became another folder.
+    root_moves: u64,
     /// When the last Git refresh started, to bound the rate under a burst.
     git_started: Option<Instant>,
     /// Safety-net timers: the next full pass, and the next one that also
@@ -982,6 +984,7 @@ impl RemoteWorkspace {
             preview_unverified: false,
             diff_path: None,
             diff_due: None,
+            root_moves: 0,
             git_started: None,
             net_at: None,
             net_slow_at: None,
@@ -2023,6 +2026,12 @@ impl RemoteWorkspace {
                     return Err(ProtocolError::Path);
                 }
                 if matches!(pending.request.operation, Operation::RootSelect { .. }) {
+                    if self.root != path {
+                        // A diff belongs to the root it was read under.
+                        self.diff_path = None;
+                        self.diff_due = None;
+                        self.root_moves = self.root_moves.wrapping_add(1);
+                    }
                     self.root = path.clone();
                     self.identity.generation = generation;
                 }
@@ -2700,6 +2709,11 @@ impl RemoteWorkspace {
     /// Why the shown diff should be read again, once.
     pub fn take_diff_due(&mut self) -> Option<DiffDue> {
         self.diff_due.take()
+    }
+    /// How often the root became another folder. Reading the same one again,
+    /// as a new connection does, is no change.
+    pub fn root_moves(&self) -> u64 {
+        self.root_moves
     }
     /// How many Git refreshes were answered.
     pub fn git_reads(&self) -> u64 {

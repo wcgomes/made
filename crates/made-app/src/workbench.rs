@@ -631,6 +631,8 @@ struct RemoteDiffTarget {
 struct RemoteDiff {
     view: crate::diff_view::DiffView,
     target: RemoteDiffTarget,
+    /// The root it was opened under (see `RemoteWorkspace::root_moves`).
+    root: u64,
     /// Hash of the status read the diff was last read under, so a changed
     /// status reads it again. `None` until there is one.
     status: Option<u64>,
@@ -676,7 +678,6 @@ impl RemoteDiff {
 }
 
 const DIFF_UNREAD: &str = "The diff could not be read.";
-const DIFF_OUTSIDE: &str = "This file is outside the current folder and its diff was not read.";
 /// How long a diff that was not answered in time rests, doubling up to the
 /// second.
 const DIFF_REST: Duration = Duration::from_secs(30);
@@ -4282,6 +4283,10 @@ impl Workbench {
                 .filter(|file| file.is_dirty() || file.owner().is_some())
                 .and(self.remote_file_root.clone()),
         );
+        // A diff goes with the root it was read under, and so does an answer
+        // that arrived with the change.
+        let root = remote.workspace.root_moves();
+        self.remote_diff.take_if(|diff| diff.root != root);
         let mut outcomes = Vec::new();
         for result in &results {
             if let Some(diff) = self.remote_diff.as_mut() {
@@ -4455,7 +4460,8 @@ impl Workbench {
         if due == DiffDue::Changed {
             diff.view.begin_refresh();
         }
-        if diff.awaits_git.is_none() && diff.reading.is_none() {
+        // A root change under way drops what is asked for before it.
+        if diff.awaits_git.is_none() && workspace.root_settled() && diff.reading.is_none() {
             let target = &diff.target;
             let read =
                 workspace.read_diff(target.side, target.path.clone(), target.original.clone());
@@ -4464,13 +4470,9 @@ impl Workbench {
                     diff.reading = Some(id);
                     diff.due = None;
                 }
-                // Refused for good, as under a new root that leaves it out.
+                // Refused for good.
                 Err(ActionError::Rejected(error)) if error != ProtocolError::Limit => {
-                    diff.fail(if error == ProtocolError::Path {
-                        DIFF_OUTSIDE
-                    } else {
-                        DIFF_UNREAD
-                    });
+                    diff.fail(DIFF_UNREAD);
                     diff.due = None;
                 }
                 Err(_) => {}
@@ -4731,6 +4733,7 @@ impl Workbench {
         self.remote_diff = Some(RemoteDiff {
             view,
             target,
+            root: remote.workspace.root_moves(),
             status,
             reading,
             due: None,
@@ -14235,7 +14238,16 @@ mod tests {
                     done: true,
                 },
             ));
-            wait_for_attach(&mut bench);
+            // The attach resnapshot queued its own reads; let them go. They are
+            // written by another thread, so they are waited for: one that was
+            // still on its way would be left for the test to answer or not.
+            let mut validated = false;
+            pump_until(&mut bench, |bench, frame| {
+                validated |= frame
+                    .is_some_and(|frame| matches!(frame.operation, Operation::RootValidate { .. }));
+                let remote = bench.workbench.remote.as_ref().unwrap();
+                validated && remote.attach_request.is_none() && remote.attached_once
+            });
             bench
                 .workbench
                 .remote
@@ -14251,9 +14263,6 @@ mod tests {
                     git_discard: true,
                     ..crate::remote_workspace::RemoteFeatures::default()
                 });
-            // The attach resnapshot queued its own reads; let them go.
-            bench.pump();
-            let _ = bench.take_written();
             bench
         }
 
@@ -14375,8 +14384,19 @@ mod tests {
             }
             use crate::remote_workspace::Freshness;
             let mut bench = ready_bench();
+            // The safety net runs over a root that was read.
+            bench
+                .workbench
+                .remote_workspace_mut()
+                .unwrap()
+                .begin_resnapshot()
+                .unwrap();
             let pic = remote_path("/home/vscode/deep/pic.png");
             bench.workbench.start_remote_file(pic.clone());
+            let png = made_platform::ClipboardImage::new(37, 23, vec![0x7F; 37 * 23 * 4])
+                .unwrap()
+                .to_png()
+                .unwrap();
             let mut media = 0;
             let read = |bench: &mut RemoteBench, media: &mut u32| {
                 let wanted = *media + 1;
@@ -14405,9 +14425,9 @@ mod tests {
                             Some(Operation::MediaResult {
                                 path: path.clone(),
                                 state: made_remote::protocol::MediaState::Loaded,
-                                size: 1,
+                                size: png.len() as u64,
                                 offset: 0,
-                                data: Chunk::new(b"x".to_vec()).unwrap(),
+                                data: Chunk::new(png.clone()).unwrap(),
                                 done: true,
                             })
                         }
@@ -14435,16 +14455,37 @@ mod tests {
                     bench.workbench.remote_preview_ui(ui, &layout);
                 });
                 output.textures_delta.clear();
-                rendered_text(&output)
+                let text = rendered_text(&output);
+                // The picture as it is painted: its texture and its size.
+                let textures = ctx.tex_manager();
+                let painted: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect) => Some((rect.fill_texture_id(), rect.rect.size())),
+                        _ => None,
+                    })
+                    .filter(|(texture, _)| {
+                        let textures = textures.read();
+                        let meta = textures.meta(*texture);
+                        meta.is_some_and(|meta| meta.name == "media-image")
+                    })
+                    .collect();
+                (text.contains(PREVIEW_STALE), painted)
             };
             // Its picture shows: what is stale without one says so anyway.
             let deadline = Instant::now() + Duration::from_secs(5);
-            while bench.workbench.remote_preview.document.is_none() {
-                assert!(Instant::now() < deadline, "the preview was never shown");
+            while bench.workbench.remote_preview.document.is_none()
+                || shown(&mut bench).1.is_empty()
+            {
+                assert!(Instant::now() < deadline, "the picture was never shown");
                 shown(&mut bench);
                 thread::sleep(Duration::from_millis(5));
             }
-            assert!(!shown(&mut bench).contains(PREVIEW_STALE));
+            let (stale, picture) = shown(&mut bench);
+            assert!(!stale);
+            assert_eq!(picture.len(), 1);
+            assert_eq!(picture[0].1, egui::vec2(37.0, 23.0));
             let start = Instant::now();
             for seconds in [0, 3] {
                 bench
@@ -14453,7 +14494,13 @@ mod tests {
                     .unwrap()
                     .refresh_safety_net(start + Duration::from_secs(seconds));
             }
-            assert!(shown(&mut bench).contains(PREVIEW_STALE));
+            // Stale, and the same picture under it, as long as it is.
+            for _ in 0..20 {
+                bench.pump();
+                bench.workbench.process_remote_file();
+                assert_eq!(shown(&mut bench), (true, picture.clone()));
+                thread::sleep(Duration::from_millis(5));
+            }
             bench
                 .workbench
                 .remote_workspace_mut()
@@ -14461,7 +14508,7 @@ mod tests {
                 .refresh_preview()
                 .unwrap();
             read(&mut bench, &mut media);
-            assert!(!shown(&mut bench).contains(PREVIEW_STALE));
+            assert!(!shown(&mut bench).0);
         }
 
         #[test]
@@ -15795,34 +15842,127 @@ mod tests {
             }
         }
 
-        /// A root change that leaves the file of an open diff out says so.
-        #[test]
-        fn a_remote_diff_outside_the_new_root_says_so() {
-            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_remote_diff_outside_the_new_root_says_so") {
-                return;
+        /// Select `root` as the tab's and answer it, with every Git and diff
+        /// read. Answers how many diff reads were sent.
+        fn move_root(bench: &mut RemoteBench, root: &RemotePath) -> u32 {
+            let workspace = bench.workbench.remote_workspace_mut().unwrap();
+            workspace.select_root(root.clone()).unwrap();
+            let mut reads = 0;
+            // Asked for with the answer pending: it would be dropped with it.
+            for _ in 0..3 {
+                bench.workbench.process_remote_file();
             }
-            let (mut bench, _) = settled_diff(b" M src/lib.rs\0");
-            let other = remote_path("/home/vscode/other");
-            bench
-                .workbench
-                .remote_workspace_mut()
-                .unwrap()
-                .select_root(other.clone())
-                .unwrap();
-            pump_until(&mut bench, |bench, frame| {
+            pump_until(bench, |bench, frame| {
                 bench.workbench.process_remote_file();
                 if let Some(frame) = frame {
                     if matches!(frame.operation, Operation::RootSelect { .. }) {
-                        let mut answer = root_result(&frame, &other);
+                        assert_eq!(reads, 0, "the root is being changed");
+                        let mut answer = root_result(&frame, root);
                         if let Operation::RootResult { generation, .. } = &mut answer {
                             *generation += 1;
                         }
                         bench.reply(&frame, answer);
+                    } else {
+                        answer_diff(bench, &frame, b" M src/lib.rs\0", &mut reads);
                     }
                     return false;
                 }
-                unread_diff(bench) == Some(DIFF_OUTSIDE)
+                let workspace = bench.workbench.remote_workspace().unwrap();
+                workspace.root_settled() && status_is_current(bench)
             });
+            for _ in 0..20 {
+                bench.pump();
+                bench.workbench.process_remote_file();
+                for frame in bench.take_written() {
+                    answer_diff(bench, &frame, b" M src/lib.rs\0", &mut reads);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            reads
+        }
+
+        /// A root change closes an open diff, as it does locally: nothing of it
+        /// is kept, read or applied under the new root, whether the file is in
+        /// it or not, nor when the old one is back.
+        #[test]
+        fn a_root_change_clears_a_remote_diff_and_drops_its_late_answer() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_root_change_clears_a_remote_diff_and_drops_its_late_answer") {
+                return;
+            }
+            let home = remote_path("/home/vscode");
+            let outside = remote_path("/home/other");
+            let inside = remote_path("/home/vscode/src");
+            let (mut bench, _) = settled_diff(b" M src/lib.rs\0");
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            for other in [outside, inside] {
+                assert!(bench.workbench.remote_has_preview());
+                // A read is in flight, and one after it is due, and rests.
+                let diff = bench.workbench.remote_diff.as_mut().unwrap();
+                diff.timeouts = 5;
+                diff.due = Some(crate::remote_workspace::DiffDue::Changed);
+                bench.workbench.process_remote_file();
+                let mut late = None;
+                pump_until(&mut bench, |_, frame| {
+                    late = frame.filter(|f| matches!(f.operation, Operation::DiffRead { .. }));
+                    late.is_some()
+                });
+                let late = late.unwrap();
+                let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                workspace.note_written().unwrap();
+
+                assert_eq!(move_root(&mut bench, &other), 0);
+                assert!(bench.workbench.remote_diff.is_none());
+                assert!(!bench.workbench.remote_has_preview());
+                let mut surface = PreviewUiAction::None;
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let layout = crate::theme::Layout::for_window(900.0, 600.0);
+                    surface = bench.workbench.remote_preview_ui(ui, &layout);
+                });
+                output.textures_delta.clear();
+                assert_eq!(surface, PreviewUiAction::Close);
+                // The late answer names a request nobody waits for.
+                let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                assert!(workspace
+                    .accept(WireEnvelope::new(
+                        late.identity.clone(),
+                        late.request_id,
+                        Operation::DiffResult {
+                            state: made_remote::protocol::DiffState::Text,
+                            offset: 0,
+                            data: Chunk::new(DIFF_TEXT.as_bytes().to_vec()).unwrap(),
+                            done: true,
+                        },
+                    ))
+                    .is_err());
+                assert_eq!(workspace.take_diff_due(), None);
+                // Nor does a change of the file it showed say anything.
+                workspace.note_written().unwrap();
+                assert_eq!(workspace.take_diff_due(), None);
+
+                // The old root is back, and the diff is when it is opened.
+                assert_eq!(move_root(&mut bench, &home), 0);
+                assert!(bench.workbench.remote_diff.is_none());
+                bench.workbench.apply_remote_actions(
+                    &ctx,
+                    vec![change_action(crate::worktree::GROUP_CHANGES)],
+                );
+                let mut reads = 0;
+                settle_diff(&mut bench, b" M src/lib.rs\0", &mut reads);
+                assert!(reads >= 1);
+                let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                assert_eq!((diff.timeouts, diff.rest_until), (0, None));
+                assert!(matches!(
+                    diff.view.body(),
+                    crate::diff_view::DiffBody::Ready(_)
+                ));
+            }
+            // The same folder selected again is no change: what it shows is
+            // read again.
+            assert!(move_root(&mut bench, &home) >= 1);
+            let diff = bench.workbench.remote_diff.as_ref().unwrap();
+            assert!(!diff.view.is_refreshing());
+            assert_eq!(unread_diff(&bench), None);
         }
 
         #[test]

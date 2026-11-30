@@ -90,6 +90,11 @@ impl Tab {
                     path: path.clone(),
                     generation: request.identity.generation,
                 },
+                Operation::RootSelect { path } => Operation::RootResult {
+                    requested: path.clone(),
+                    path: path.clone(),
+                    generation: request.identity.generation + 1,
+                },
                 Operation::List { path } => Operation::Listed {
                     path: path.clone(),
                     entries: self
@@ -1149,6 +1154,35 @@ fn the_folder_of_a_shown_diff_is_subscribed_and_its_changes_are_told() {
     }
 }
 
+/// A diff goes with its root: nothing is subscribed or kept for it under
+/// another one. The same root selected again is no change.
+#[test]
+fn a_root_change_forgets_the_followed_diff() {
+    let mut tab = Tab::new(true);
+    tab.workspace
+        .follow_diff(Some(&path("/project/sub/a/f.txt")));
+    tab.serve();
+    let moves = tab.workspace.root_moves();
+    tab.workspace.select_root(path("/project")).unwrap();
+    tab.serve();
+    assert_eq!(tab.workspace.root_moves(), moves);
+    assert!(tab.workspace.is_watched(&path("/project/sub/a")));
+    assert_eq!(tab.workspace.take_diff_due(), Some(DiffDue::Check));
+
+    // Its file is inside the new root too.
+    tab.changed("/project/sub/a", "/project/sub/a/f.txt");
+    tab.workspace.select_root(path("/project/sub")).unwrap();
+    let sent = tab.serve();
+    assert_eq!(tab.workspace.root_moves(), moves + 1);
+    assert!(!sent.iter().any(|request| matches!(
+        &request.operation,
+        Operation::WatchDir { path: p } if *p == path("/project/sub/a")
+    )));
+    assert_eq!(tab.workspace.take_diff_due(), None);
+    tab.workspace.note_written().unwrap();
+    assert_eq!(tab.workspace.take_diff_due(), None);
+}
+
 /// M3: an unsubscribed preview folder is reread by the safety net.
 #[test]
 fn the_safety_net_rereads_a_preview_no_subscription_covers() {
@@ -1205,11 +1239,16 @@ fn preview_freshness(tab: &Tab) -> Freshness {
     projection.preview.as_ref().unwrap().freshness
 }
 
-/// Where no subscription covers its folder, an open image is marked stale: not
-/// read again by the timer, and not shown as current either.
+/// Where no subscription covers its folder, an open image or font is marked
+/// stale: not read again by the timer, and not shown as current either.
 #[test]
 fn an_open_image_no_subscription_covers_is_marked_stale_without_a_read() {
-    for file in ["/project/icon.png", "/project/icon.svg"] {
+    for file in [
+        "/project/icon.png",
+        "/project/icon.svg",
+        "/project/font.ttf",
+        "/project/font.woff2",
+    ] {
         let mut tab = Tab::new(false);
         tab.workspace.set_features(RemoteFeatures {
             media: true,
