@@ -274,6 +274,10 @@ pub(super) struct FlowTable {
     pub(super) samples: Vec<[u32; COLUMN_SAMPLES]>,
     /// The images in those cells, whose sizes its columns depend on.
     pub(super) images: Vec<u32>,
+    /// The first part of the table it is a part of, which may be itself.
+    pub(super) whole: u32,
+    /// The rows of that table, in [`Flow::rows`]; none in a cell.
+    pub(super) rows: Range<u32>,
 }
 
 /// A flattened document.
@@ -945,6 +949,7 @@ impl Builder {
             return;
         }
         let mut widest = vec![[(0.0_f32, NONE); COLUMN_SAMPLES]; columns];
+        let first_row = self.flow.rows.len() as u32;
         // A row too big to be one splits the table: the parts have the same
         // columns, and each scrolls on its own.
         let mut parts: Vec<u32> = Vec::new();
@@ -973,6 +978,8 @@ impl Builder {
                         columns: columns as u32,
                         samples: Vec::new(),
                         images: Vec::new(),
+                        whole: parts[0],
+                        rows: 0..0,
                     });
                     part
                 }
@@ -986,10 +993,12 @@ impl Builder {
             .map(|samples| samples.map(|(_, cell)| cell))
             .collect();
         let images = self.sample_images(&samples);
+        let rows = first_row..self.flow.rows.len() as u32;
         for part in parts {
             let part = &mut self.flow.tables[part as usize];
             part.samples.clone_from(&samples);
             part.images.clone_from(&images);
+            part.rows = rows.clone();
         }
     }
 

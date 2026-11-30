@@ -22,6 +22,7 @@ mod glyphs;
 pub(crate) mod pool;
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, LazyLock};
@@ -40,8 +41,8 @@ use made_explorer::markup::{parse_html, parse_markdown};
 use made_explorer::root_switch::RootGeneration;
 
 use self::flow::{
-    columns, flag, grapheme_floor, Action, Code, DetailsInfo, Flow, Kind, MarkerKind, Row, Slot,
-    Style, NONE,
+    columns, flag, grapheme_floor, Action, Code, DetailsInfo, Flow, FlowTable, Kind, MarkerKind,
+    Row, Slot, Style, NONE,
 };
 use self::glyphs::{char_at, char_count, for_ranges, Part};
 use self::pool::Pool;
@@ -70,12 +71,24 @@ const QUOTE_INDENT: f32 = 16.0;
 const BULLET_INDENT: f32 = 22.0;
 const DISCLOSURE_INDENT: f32 = 18.0;
 const FOOTNOTE_INDENT: f32 = 28.0;
-const TABLE_CELL_PAD_X: f32 = 10.0;
-const TABLE_CELL_PAD_Y: f32 = 5.0;
+const TABLE_CELL_PAD_X: f32 = 13.0;
+const TABLE_CELL_PAD_Y: f32 = 6.0;
+/// A cell has a border on its left and above it. The last ones of a table have
+/// one on their other sides as well.
+const TABLE_BORDER: f32 = 1.0;
 const TABLE_COLUMN_MIN: f32 = 40.0;
+/// Widest a column is made for the sake of a word in it.
 const TABLE_COLUMN_MAX: f32 = 420.0;
-/// A cell estimated wider than this is as wide as a column gets.
-const TABLE_SAMPLE_MAX: f32 = 900.0;
+/// Narrowest a column is made for the sake of the others.
+const TABLE_COLUMN_LEAST: f32 = 120.0;
+/// Text of a table, in bytes from its start, whose words are measured so that
+/// its columns are not too narrow for them. A cell counts for some as well.
+const TABLE_WORDS: usize = 64 * 1024;
+const TABLE_WORDS_CELL: usize = 16;
+/// A cell estimated wider than this is not measured: one of a table with few
+/// columns, and one of any other.
+const TABLE_SAMPLE_MAX: f32 = 2.0 * COLUMN_MAX_WIDTH;
+const TABLE_SAMPLE_MANY: f32 = 900.0;
 /// A table with more columns lays out only the ones on screen.
 const TABLE_COLUMNS_ALL: u32 = 16;
 const CODE_PAD: f32 = 10.0;
@@ -89,6 +102,8 @@ const INLINE_CODE_SCALE: f32 = 0.85;
 const KEY_CAP_SCALE: f32 = 0.8;
 /// Space inside an inline code or key cap chip, at body size.
 const CHIP_PAD: f32 = 4.5;
+/// Text with chips of more lines than this, by estimate, is laid out once.
+const CHIP_LINES: f32 = 8.0;
 const IMAGE_GAP: f32 = 6.0;
 /// Height of the place of an image of unknown size, and size of the mark in
 /// the place of one that is not shown.
@@ -103,7 +118,9 @@ const HEADING_RULE: f32 = 7.0;
 /// The mark of a link back to a footnote reference.
 const BACK_ARROW: &str = "\u{2191}";
 /// Text, in bytes, laid out for the first time in one frame. The rows that do
-/// not fit wait for the next one.
+/// not fit wait for the next one. The row that uses the last of it up may take
+/// more, and no more than one row does: one that is bigger than all of it, or
+/// whose text is laid out again for its chips.
 pub const FRAME_TEXT: usize = 16 * 1024;
 /// Code blocks highlighted by one job.
 const HIGHLIGHT_BATCH: usize = 24;
@@ -230,6 +247,8 @@ pub struct RenderStats {
     pub blocks_measured_last_frame: usize,
     /// Text, in bytes, of those rows.
     pub text_laid_out: usize,
+    /// Text, in bytes, whose words were measured for the columns of tables.
+    pub column_text: usize,
     /// Code blocks and tables that scroll horizontally.
     pub hscroll_regions: usize,
 }
@@ -335,8 +354,26 @@ struct PaintedText {
     /// Characters of the text before this piece of it.
     start: usize,
     origin: Pos2,
+    /// Its area, as far as it is on screen; negative when it is not.
     rect: Rect,
     galley: Arc<egui::Galley>,
+}
+
+/// A text or a table cell, by its index.
+#[derive(Debug, Clone, Copy)]
+enum Painted {
+    Text(usize),
+    Cell(usize),
+}
+
+/// A table cell painted in the last frame. The cells in it come after it.
+struct PaintedCell {
+    /// Its area between its borders, as far as it is on screen.
+    rect: Rect,
+    /// The texts in it, those of the cells in it included.
+    texts: Range<usize>,
+    /// Where the cells in it end.
+    cells_end: usize,
 }
 
 /// Heights of the rows, with the sum of any number of them at hand.
@@ -429,14 +466,45 @@ enum Laid {
     Images(Vec<(u32, u32, f32)>),
     Code,
     Rule,
-    Table(Vec<LaidCell>),
+    /// Its cells, and where the columns start and the last one ends.
+    Table(Vec<LaidCell>, Arc<[f32]>),
 }
 
 struct LaidCell {
     index: u32,
     x: f32,
+    /// Top of its content in its row.
+    y: f32,
     width: f32,
+    /// Height of its content.
+    height: f32,
     rows: Vec<Placed>,
+}
+
+/// What a column of a table needs.
+#[derive(Debug, Clone, Copy)]
+struct Need {
+    /// When nothing in it wraps.
+    natural: f32,
+    /// When only what cannot wrap does not.
+    least: f32,
+}
+
+/// How wide the ASCII characters are in a font of some text, as far as they
+/// were asked for.
+struct Advances {
+    /// The style, weight and scale of the text in it.
+    key: (Style, bool, u32),
+    font: FontId,
+    ascii: [f32; 128],
+}
+
+/// The columns of a table.
+struct Columns {
+    needs: Arc<[Need]>,
+    /// The width they were placed in, and where each of them starts and the
+    /// last one ends.
+    placed: Option<(f32, Arc<[f32]>)>,
 }
 
 /// A row laid out and placed.
@@ -488,8 +556,10 @@ pub struct RenderedView {
     toggled: HashMap<(Arc<str>, u32), bool>,
     heights: Heights,
     pixels_per_point: f32,
+    /// Text of a row that was laid out for a second time.
+    laid_again: usize,
     faces: HashMap<(u16, u32), Face>,
-    table_widths: HashMap<u32, Arc<[f32]>>,
+    table_widths: HashMap<u32, Columns>,
     /// When an image last changed the columns of a table.
     table_changes: HashMap<u32, u64>,
     code_advance: f32,
@@ -509,6 +579,9 @@ pub struct RenderedView {
     hits: Vec<Hit>,
     next_hits: Vec<Hit>,
     texts: Vec<PaintedText>,
+    cells: Vec<PaintedCell>,
+    /// How many cells what is painted is in.
+    cell_depth: usize,
     selection: Option<Selection>,
     focus: Option<u32>,
     keyboard_nav: bool,
@@ -589,6 +662,7 @@ impl RenderedView {
             toggled: HashMap::new(),
             heights: Heights::default(),
             pixels_per_point: 0.0,
+            laid_again: 0,
             faces: HashMap::new(),
             table_widths: HashMap::new(),
             table_changes: HashMap::new(),
@@ -603,6 +677,8 @@ impl RenderedView {
             hits: Vec::new(),
             next_hits: Vec::new(),
             texts: Vec::new(),
+            cells: Vec::new(),
+            cell_depth: 0,
             selection: None,
             focus: None,
             keyboard_nav: false,
@@ -884,6 +960,7 @@ impl RenderedView {
         self.highlight_spent = Duration::ZERO;
         self.hits.clear();
         self.texts.clear();
+        self.cells.clear();
         self.laid_rows.clear();
         self.selection = None;
         self.focus = None;
@@ -1127,6 +1204,7 @@ impl RenderedView {
         self.stats = RenderStats::default();
         self.next_hits.clear();
         self.texts.clear();
+        self.cells.clear();
         self.painted_images.clear();
         self.highlight_wanted.clear();
         self.paint_document(ui, &content.flow, outer);
@@ -1409,22 +1487,55 @@ impl RenderedView {
         }
     }
 
-    /// The place in the text nearest to `pos`.
+    /// The place in the text nearest to `pos`. In a table that is in the cell
+    /// nearest to it, wherever the text of that cell is.
     fn text_at(&self, pos: Pos2) -> Option<TextPos> {
-        let distance = |rect: &Rect| {
+        let (mut texts, mut cells) = (0..self.texts.len(), 0..self.cells.len());
+        loop {
+            match self.nearest(pos, texts, cells)? {
+                Painted::Text(text) => {
+                    let text = &self.texts[text];
+                    return Some(TextPos {
+                        row: text.row,
+                        part: text.part,
+                        at: text.start + char_at(&text.galley, pos - text.origin),
+                    });
+                }
+                Painted::Cell(cell) => {
+                    let inner = &self.cells[cell];
+                    texts = inner.texts.clone();
+                    cells = cell + 1..inner.cells_end;
+                }
+            }
+        }
+    }
+
+    /// What is nearest to `pos` among `texts`, those of a cell or of the whole
+    /// document, and `cells`, which are the cells there. A text in one of them
+    /// is not looked at.
+    fn nearest(&self, pos: Pos2, texts: Range<usize>, cells: Range<usize>) -> Option<Painted> {
+        let mut best: Option<((f32, f32), Painted)> = None;
+        let mut offer = |rect: Rect, painted: Painted| {
             let y = (rect.top() - pos.y).max(pos.y - rect.bottom()).max(0.0);
             let x = (rect.left() - pos.x).max(pos.x - rect.right()).max(0.0);
-            (y, x)
+            if best.is_none_or(|(nearest, _)| (y, x) < nearest) {
+                best = Some(((y, x), painted));
+            }
         };
-        let nearest = self.texts.iter().min_by(|a, b| {
-            let (a, b) = (distance(&a.rect), distance(&b.rect));
-            a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
-        })?;
-        Some(TextPos {
-            row: nearest.row,
-            part: nearest.part,
-            at: nearest.start + char_at(&nearest.galley, pos - nearest.origin),
-        })
+        let (mut text, mut cell) = (texts.start, cells.start);
+        loop {
+            let inner = self.cells.get(cell).filter(|_| cell < cells.end);
+            for index in text..inner.map_or(texts.end, |inner| inner.texts.start) {
+                offer(self.texts[index].rect, Painted::Text(index));
+            }
+            let Some(inner) = inner else {
+                return best.map(|(_, painted)| painted);
+            };
+            if !inner.texts.is_empty() {
+                offer(inner.rect, Painted::Cell(cell));
+            }
+            (text, cell) = (inner.texts.end, inner.cells_end);
+        }
     }
 
     /// The selected text, as copied.
@@ -1663,7 +1774,8 @@ impl RenderedView {
             }
             Kind::Rule => RULE_HEIGHT,
             Kind::Table { row, .. } => {
-                flow.table_rows[row as usize].lines * line_height(1.0) + 2.0 * TABLE_CELL_PAD_Y
+                let row = &flow.table_rows[row as usize];
+                row.lines * line_height(1.0) + 2.0 * TABLE_CELL_PAD_Y + row_borders(row.last)
             }
         };
         row.gap + height
@@ -1777,6 +1889,7 @@ impl RenderedView {
         let mut settled = self.settled(flow, index as usize);
         let mut stamp = self.images.as_ref().map_or(0, DocumentImages::epoch);
         let outdated = self.heights.known[index as usize] && !settled;
+        let mut charged = false;
         if new || outdated {
             let cost = flow.cost(&row);
             if cost > *left && self.stats.blocks_measured_last_frame > 0 {
@@ -1789,13 +1902,19 @@ impl RenderedView {
                 stamp = self.heights.stamps[index as usize];
                 ui.ctx().request_repaint();
             } else {
+                charged = true;
                 *left = left.saturating_sub(cost);
                 self.stats.blocks_measured_last_frame += 1;
                 self.stats.text_laid_out += cost;
             }
         }
         let known = settled.then(|| self.heights.extents[index as usize] - row.gap);
+        self.laid_again = 0;
         let placed = self.lay(ui, flow, &row, index, width, known);
+        if charged {
+            *left = left.saturating_sub(self.laid_again);
+            self.stats.text_laid_out += self.laid_again;
+        }
         self.heights
             .set(index as usize, placed.row.gap + placed.height, stamp);
         Some(placed)
@@ -1843,7 +1962,7 @@ impl RenderedView {
                 if let (Some(Region::Table(table)), Some(offsets)) = (
                     region,
                     region.and_then(|region| match region {
-                        Region::Table(table) => self.table_widths.get(&table).cloned(),
+                        Region::Table(table) => self.placed_columns(table),
                         Region::Code(_) => None,
                     }),
                 ) {
@@ -1929,7 +2048,7 @@ impl RenderedView {
             ),
             Kind::Rule => (Laid::Rule, RULE_HEIGHT),
             Kind::Table { table, row: index } => {
-                let offsets = self.column_offsets(ui, flow, table);
+                let offsets = self.column_offsets(ui, flow, table, inner);
                 let last = flow.table_rows[index as usize].last;
                 if last && offsets.last().is_some_and(|end| *end > inner + 0.5) {
                     lane = SCROLL_LANE;
@@ -1943,15 +2062,17 @@ impl RenderedView {
                     };
                     (from - inner, from + 2.0 * inner)
                 });
-                let cells = self.lay_cells(ui, flow, table, index, main, visible);
-                let tallest = cells
-                    .iter()
-                    .map(|cell| cell.rows.last().map_or(0.0, |last| last.y + last.height))
-                    .fold(0.0, f32::max);
+                let mut cells = self.lay_cells(ui, flow, &offsets, index, main, visible);
+                let tallest = cells.iter().map(|cell| cell.height).fold(0.0, f32::max);
+                let borders = row_borders(last);
                 let height = known.unwrap_or_else(|| {
-                    (tallest + 2.0 * TABLE_CELL_PAD_Y).max(line_height(1.0)) + lane
+                    (tallest + 2.0 * TABLE_CELL_PAD_Y).max(line_height(1.0)) + borders + lane
                 });
-                (Laid::Table(cells), height)
+                for cell in &mut cells {
+                    let room = height - lane - borders - cell.height;
+                    cell.y = TABLE_BORDER + (room / 2.0).max(0.0);
+                }
+                (Laid::Table(cells, offsets), height)
             }
         };
         Placed {
@@ -1968,45 +2089,56 @@ impl RenderedView {
         &mut self,
         ui: &mut Ui,
         flow: &Flow,
-        table: u32,
+        offsets: &[f32],
         row: u32,
         main: u32,
         visible: Option<(f32, f32)>,
     ) -> Vec<LaidCell> {
-        let offsets = self.column_offsets(ui, flow, table);
-        let cells = flow.table_rows[row as usize].cells.clone();
+        let info = &flow.table_rows[row as usize];
+        let cells = info.cells.clone();
+        let align = info.header.then_some(ModelAlign::Center);
         let mut laid = Vec::new();
         for (index, id) in cells.enumerate() {
             let (x, end) = (offsets[index], offsets[index + 1]);
             if visible.is_some_and(|(from, to)| end < from || x > to) {
                 continue;
             }
-            let width = (end - x - 2.0 * TABLE_CELL_PAD_X).max(20.0);
+            let closed = index + 2 == offsets.len();
+            let end = if closed { end - TABLE_BORDER } else { end };
+            let x = x + TABLE_BORDER + TABLE_CELL_PAD_X;
+            let width = (end - TABLE_CELL_PAD_X - x).max(20.0);
             let range = flow.cells[id as usize].rows.clone();
-            let rows = self.lay_rows(ui, flow, range, main, width);
+            let rows = self.lay_rows(ui, flow, range, main, width, align);
             laid.push(LaidCell {
                 index: index as u32,
-                x: x + TABLE_CELL_PAD_X,
+                x,
+                y: 0.0,
                 width,
+                height: rows.last().map_or(0.0, |last| last.y + last.height),
                 rows,
             });
         }
         laid
     }
 
-    /// Lays out the rows of a cell one below the other.
+    /// Lays out the rows of a cell one below the other. Text without an
+    /// alignment or indent of its own has that of the cell, `align`.
     fn lay_rows(
         &mut self,
         ui: &mut Ui,
         flow: &Flow,
-        range: std::ops::Range<u32>,
+        range: Range<u32>,
         main: u32,
         width: f32,
+        align: Option<ModelAlign>,
     ) -> Vec<Placed> {
         let mut rows = Vec::with_capacity(range.len());
         let mut y = 0.0;
         for index in range {
-            let row = flow.cell_rows[index as usize];
+            let mut row = flow.cell_rows[index as usize];
+            if row.left == 0.0 {
+                row.align = row.align.or(align);
+            }
             if !self.shown(flow, row.details) {
                 continue;
             }
@@ -2019,63 +2151,251 @@ impl RenderedView {
         rows
     }
 
-    /// Where each column of `table` starts, and where the last one ends.
-    fn column_offsets(&mut self, ui: &mut Ui, flow: &Flow, table: u32) -> Arc<[f32]> {
-        if let Some(offsets) = self.table_widths.get(&table) {
-            return Arc::clone(offsets);
+    /// Where each column of `table`, in a place `inner` wide, starts, and where
+    /// the last one ends.
+    fn column_offsets(&mut self, ui: &mut Ui, flow: &Flow, table: u32, inner: f32) -> Arc<[f32]> {
+        if let Some(Columns {
+            placed: Some((width, offsets)),
+            ..
+        }) = self.table_widths.get(&table)
+        {
+            if *width == inner {
+                return Arc::clone(offsets);
+            }
+        }
+        let needs = self.column_needs(ui, flow, table);
+        let offsets = place_columns(&needs, inner);
+        let placed = Some((inner, Arc::clone(&offsets)));
+        self.table_widths.insert(table, Columns { needs, placed });
+        offsets
+    }
+
+    /// Where the columns of `table` were placed.
+    fn placed_columns(&self, table: u32) -> Option<Arc<[f32]>> {
+        let (_, offsets) = self.table_widths.get(&table)?.placed.as_ref()?;
+        Some(Arc::clone(offsets))
+    }
+
+    /// What each column of `table` needs, its left border included. The parts of
+    /// a table need the same.
+    fn column_needs(&mut self, ui: &mut Ui, flow: &Flow, table: u32) -> Arc<[Need]> {
+        if let Some(columns) = self.table_widths.get(&table) {
+            return Arc::clone(&columns.needs);
         }
         let info = &flow.tables[table as usize];
+        if info.whole != table {
+            let needs = self.column_needs(ui, flow, info.whole);
+            let columns = Columns {
+                needs: Arc::clone(&needs),
+                placed: None,
+            };
+            self.table_widths.insert(table, columns);
+            return needs;
+        }
         let samples = if info.columns > 64 {
             1
         } else {
             flow::COLUMN_SAMPLES
         };
-        let mut offsets = Vec::with_capacity(info.columns as usize + 1);
-        let mut x = 0.0;
-        offsets.push(x);
+        let measured = if info.columns > TABLE_COLUMNS_ALL {
+            TABLE_SAMPLE_MANY
+        } else {
+            TABLE_SAMPLE_MAX
+        };
+        let around = TABLE_BORDER + 2.0 * TABLE_CELL_PAD_X + 1.0;
+        let mut advances = Vec::new();
+        let mut needs = Vec::with_capacity(info.columns as usize);
         for cells in &info.samples {
-            let mut width = TABLE_COLUMN_MIN;
+            let mut need = Need {
+                natural: TABLE_COLUMN_MIN,
+                least: TABLE_COLUMN_LEAST,
+            };
             for cell in cells.iter().take(samples).filter(|cell| **cell != NONE) {
                 let rows = flow.cells[*cell as usize].rows.clone();
                 for index in rows {
-                    let natural = self.natural_width(ui, flow, index);
-                    width = width.max((natural + 2.0 * TABLE_CELL_PAD_X + 1.0).ceil());
+                    let own = self.cell_row_need(ui, flow, index, measured, &mut advances);
+                    need.natural = need.natural.max((own.natural + around).ceil());
+                    need.least = need.least.max((own.least + around).ceil());
                 }
             }
-            x += width.min(TABLE_COLUMN_MAX);
-            offsets.push(x);
+            needs.push(need);
         }
-        let offsets: Arc<[f32]> = offsets.into();
-        self.table_widths.insert(table, Arc::clone(&offsets));
-        offsets
+        for (column, word) in self.table_words(ui, flow, info, &mut advances) {
+            let need: &mut Need = &mut needs[column];
+            let least = (word + around).ceil();
+            need.natural = need.natural.max(least);
+            need.least = need.least.max(least);
+        }
+        for need in &mut needs {
+            need.least = need.least.min(need.natural).min(TABLE_COLUMN_MAX);
+        }
+        let needs: Arc<[Need]> = needs.into();
+        let columns = Columns {
+            needs: Arc::clone(&needs),
+            placed: None,
+        };
+        self.table_widths.insert(table, columns);
+        needs
     }
 
-    /// The width cell row `index` takes when nothing wraps.
-    fn natural_width(&mut self, ui: &mut Ui, flow: &Flow, index: u32) -> f32 {
-        let row = flow.cell_rows[index as usize];
-        if row.width * row.scale > TABLE_SAMPLE_MAX {
-            return TABLE_COLUMN_MAX;
-        }
-        let inner = match row.kind {
-            Kind::Text { start, end } => {
-                let row = Row { align: None, ..row };
-                self.text_galley(ui, flow, &row, (start, end), f32::INFINITY)
-                    .size()
-                    .x
+    /// The longest word of each cell of `table`, with its column, as far as they
+    /// are looked at: those of all parts of the table, from its start.
+    fn table_words(
+        &mut self,
+        ui: &Ui,
+        flow: &Flow,
+        table: &FlowTable,
+        advances: &mut Vec<Advances>,
+    ) -> Vec<(usize, f32)> {
+        let rows = table.rows.start as usize..table.rows.end as usize;
+        let mut words = Vec::new();
+        let mut left = TABLE_WORDS;
+        for row in &flow.rows[rows] {
+            if left == 0 {
+                break;
             }
-            Kind::Images { start, end } => flow.slots[start as usize..end as usize]
-                .iter()
-                .map(|slot| self.slot_size(slot, TABLE_COLUMN_MAX).x + IMAGE_GAP)
-                .sum(),
-            Kind::Code { code, .. } => self.code_width(ui, flow, code),
-            Kind::Rule => 0.0,
-            Kind::Table { table, .. } => self
-                .column_offsets(ui, flow, table)
-                .last()
-                .copied()
-                .unwrap_or(0.0),
+            left = left.saturating_sub(TABLE_WORDS_CELL);
+            // Between its parts are the rows that do not fit in one, and they
+            // may hold tables of their own.
+            let Kind::Table { table: part, row } = row.kind else {
+                continue;
+            };
+            if flow.tables[part as usize].whole != table.whole {
+                continue;
+            }
+            let cells = flow.table_rows[row as usize].cells.clone();
+            for (column, cell) in cells.enumerate() {
+                left = left.saturating_sub(TABLE_WORDS_CELL);
+                for index in flow.cells[cell as usize].rows.clone() {
+                    let row = flow.cell_rows[index as usize];
+                    if let Kind::Text { start, end } = row.kind {
+                        left = left.saturating_sub(flow.span_text(start, end).len());
+                        let word = self.longest_word(ui, flow, &row, (start, end), advances);
+                        words.push((column, row.left + word));
+                    }
+                }
+            }
+        }
+        words
+    }
+
+    /// The width of the longest part of spans `range` of `row` that no line is
+    /// to be broken in, chips included.
+    fn longest_word(
+        &mut self,
+        ui: &Ui,
+        flow: &Flow,
+        row: &Row,
+        range: (u32, u32),
+        advances: &mut Vec<Advances>,
+    ) -> f32 {
+        self.stats.column_text += flow.span_text(range.0, range.1).len();
+        let bold = row.has(flag::BOLD);
+        let mut longest = 0.0_f32;
+        let mut word = 0.0;
+        for span in &flow.spans[range.0 as usize..range.1 as usize] {
+            let key = (span.style, bold, row.scale.to_bits());
+            let known = advances.iter().position(|known| known.key == key);
+            let known = known.unwrap_or_else(|| {
+                let font = self.face(ui, span.style, bold, row.scale).id;
+                let ascii = [f32::NAN; 128];
+                advances.push(Advances { key, font, ascii });
+                advances.len() - 1
+            });
+            let Advances { font, ascii, .. } = &mut advances[known];
+            let mut advance = |c: char| {
+                let measure = || ui.fonts_mut(|fonts| fonts.glyph_width(font, c));
+                match ascii.get_mut(c as usize) {
+                    Some(advance) => {
+                        if advance.is_nan() {
+                            *advance = measure();
+                        }
+                        *advance
+                    }
+                    None => measure(),
+                }
+            };
+            let chip = if is_chip(span.style) {
+                2.0 * CHIP_PAD * row.scale
+            } else {
+                0.0
+            };
+            // What the chip of this span adds to the word.
+            let mut around = chip;
+            for c in flow.text[span.start as usize..span.end as usize].chars() {
+                let space = c.is_whitespace() && c != '\u{a0}';
+                if space || flow::wide(c) {
+                    longest = longest.max(word);
+                    (word, around) = (0.0, chip);
+                }
+                if space {
+                    continue;
+                }
+                word += advance(c) + std::mem::take(&mut around);
+                if c == '-' || flow::wide(c) {
+                    longest = longest.max(word);
+                    (word, around) = (0.0, chip);
+                }
+            }
+        }
+        longest.max(word)
+    }
+
+    /// What cell row `index` needs. Text estimated wider than `measured` is
+    /// not laid out for that.
+    fn cell_row_need(
+        &mut self,
+        ui: &mut Ui,
+        flow: &Flow,
+        index: u32,
+        measured: f32,
+        advances: &mut Vec<Advances>,
+    ) -> Need {
+        let row = flow.cell_rows[index as usize];
+        let estimate = row.width * row.scale;
+        let whole = |width: f32| Need {
+            natural: width,
+            least: width,
         };
-        row.left + inner
+        let need = match row.kind {
+            Kind::Text { start, end } => Need {
+                natural: if estimate > measured {
+                    estimate
+                } else {
+                    let row = Row { align: None, ..row };
+                    let galley = self.text_galley(ui, flow, &row, (start, end), f32::INFINITY);
+                    let chips = chip_ranges(flow, (start, end));
+                    chip_lines(&galley, &chips, CHIP_PAD * row.scale)
+                        .iter()
+                        .map(|line| line.right)
+                        .fold(galley.size().x, f32::max)
+                },
+                least: self.longest_word(ui, flow, &row, (start, end), advances),
+            },
+            Kind::Images { start, end } => Need {
+                natural: flow.slots[start as usize..end as usize]
+                    .iter()
+                    .map(|slot| {
+                        let room = match slot.width {
+                            Some(Dimension::Percent(_)) => TABLE_COLUMN_MAX,
+                            _ => COLUMN_MAX_WIDTH,
+                        };
+                        self.slot_size(slot, room).x + IMAGE_GAP
+                    })
+                    .sum(),
+                least: 0.0,
+            },
+            Kind::Code { code, .. } => whole(self.code_width(ui, flow, code)),
+            Kind::Rule => whole(0.0),
+            Kind::Table { table, .. } => {
+                let needs = self.column_needs(ui, flow, table);
+                whole(needs.iter().map(|need| need.natural).sum::<f32>() + TABLE_BORDER)
+            }
+        };
+        Need {
+            natural: row.left + need.natural,
+            least: row.left + need.least,
+        }
     }
 
     /// The font of text in `style`, with its metrics.
@@ -2130,8 +2450,43 @@ impl RenderedView {
         face
     }
 
-    /// Lays out spans `range` of `row`.
+    /// Lays out spans `range` of `row`. A chip at either end of a line is in
+    /// `width` with the space inside it.
     fn text_galley(
+        &mut self,
+        ui: &Ui,
+        flow: &Flow,
+        row: &Row,
+        range: (u32, u32),
+        width: f32,
+    ) -> Arc<egui::Galley> {
+        let chips = chip_ranges(flow, range);
+        if chips.is_empty() {
+            return self.line_galley(ui, flow, row, range, width);
+        }
+        // The layout knows that space only within a line. Text with a line that
+        // is too long with it is laid out again, in a width any line fits in.
+        // Text of many lines has one such line anyway.
+        let pad = CHIP_PAD * row.scale;
+        let narrower = (width - 2.0 * pad - 0.5).max(1.0);
+        if row.width * row.scale > CHIP_LINES * width {
+            let galley = self.line_galley(ui, flow, row, range, narrower);
+            let lines = chip_lines(&galley, &chips, pad);
+            return shift_chip_lines(galley, &lines, to_align(row.align));
+        }
+        let mut galley = self.line_galley(ui, flow, row, range, width);
+        let mut lines = chip_lines(&galley, &chips, pad);
+        let reach = |line: &ChipLine| line.right - line.left.min(0.0);
+        if lines.iter().any(|line| reach(line) > width + 0.5) {
+            galley = self.line_galley(ui, flow, row, range, narrower);
+            lines = chip_lines(&galley, &chips, pad);
+            self.laid_again += flow.cost(row);
+        }
+        shift_chip_lines(galley, &lines, to_align(row.align))
+    }
+
+    /// Lays out spans `range` of `row`, and nothing but their fonts counts.
+    fn line_galley(
         &mut self,
         ui: &Ui,
         flow: &Flow,
@@ -2150,6 +2505,7 @@ impl RenderedView {
             .iter()
             .any(|row| row.row.size.y + 0.5 < line && !row.row.glyphs.is_empty())
         {
+            self.laid_again += flow.cost(row);
             let job = self.text_job(ui, flow, row, range, width, true);
             return ui.painter().layout_job(job);
         }
@@ -2185,7 +2541,7 @@ impl RenderedView {
         let mut formats: Vec<(Style, TextFormat)> = Vec::new();
         let mut pad = 0.0;
         for span in spans {
-            let chip = span.style.has(Style::CODE) || span.style.has(Style::KBD);
+            let chip = is_chip(span.style);
             let before = pad;
             pad = if chip { CHIP_PAD * row.scale } else { 0.0 };
             let known = formats.iter().position(|(style, _)| *style == span.style);
@@ -2224,9 +2580,13 @@ impl RenderedView {
                     format
                 }
             };
+            // The layout takes space before the first text of a paragraph for
+            // room of its first line alone, and even gives that line up.
+            let at = span.start as usize - base;
+            let first = job.text[..at].chars().next_back().is_none_or(|c| c == '\n');
             job.sections.push(egui::text::LayoutSection {
-                leading_space: before + pad,
-                byte_range: egui::text::ByteIndex(span.start as usize - base)
+                leading_space: if first { 0.0 } else { before + pad },
+                byte_range: egui::text::ByteIndex(at)
                     ..egui::text::ByteIndex(span.end as usize - base),
                 format,
             });
@@ -2249,6 +2609,169 @@ fn line_box(face: &Face, line: f32, baseline: f32) -> (f32, Align) {
         let own = 2.0 * (face.ascent + line - baseline) - face.height;
         (own.clamp(1.0, line), Align::Max)
     }
+}
+
+/// Whether text in `style` is on a chip.
+fn is_chip(style: Style) -> bool {
+    style.has(Style::CODE) || style.has(Style::KBD)
+}
+
+/// The characters on chips among those of spans `range`.
+fn chip_ranges(flow: &Flow, range: (u32, u32)) -> Vec<(usize, usize, ())> {
+    let spans = &flow.spans[range.0 as usize..range.1 as usize];
+    if !spans.iter().any(|span| is_chip(span.style)) {
+        return Vec::new();
+    }
+    let mut chars = 0;
+    let mut chips = Vec::new();
+    for span in spans {
+        let from = chars;
+        chars += flow.text[span.start as usize..span.end as usize]
+            .chars()
+            .count();
+        if is_chip(span.style) {
+            chips.push((from, chars, ()));
+        }
+    }
+    chips
+}
+
+/// A line of a galley with a chip at an end of it.
+struct ChipLine {
+    row: usize,
+    /// Where it starts and ends, the space inside the chip included.
+    left: f32,
+    right: f32,
+}
+
+/// Where the visible text of a line starts and ends. A space at its end is
+/// beyond it.
+fn line_ends(line: &egui::epaint::text::PlacedRow) -> Option<(f32, f32)> {
+    let glyphs = &line.row.glyphs;
+    let first = glyphs.first()?;
+    let last = glyphs
+        .iter()
+        .rfind(|glyph| !glyph.chr.is_whitespace())
+        .or(glyphs.last())?;
+    Some((line.pos.x + first.pos.x, line.pos.x + last.max_x()))
+}
+
+/// The line of `galley` with text whose top is `top`.
+fn line_at(galley: &egui::Galley, top: f32) -> Option<usize> {
+    let from = galley.rows.partition_point(|row| row.pos.y < top - 0.01);
+    (from..galley.rows.len()).find(|row| !galley.rows[*row].row.glyphs.is_empty())
+}
+
+/// The lines of `galley` that start or end with one of `chips`, which have
+/// `pad` inside them.
+fn chip_lines(galley: &egui::Galley, chips: &[(usize, usize, ())], pad: f32) -> Vec<ChipLine> {
+    let mut lines: Vec<ChipLine> = Vec::new();
+    for_ranges(galley, chips, &mut |(), part| {
+        let Some(row) = line_at(galley, part.rect.top()) else {
+            return;
+        };
+        let Some((left, right)) = line_ends(&galley.rows[row]) else {
+            return;
+        };
+        let starts = part.room < left - galley.rows[row].pos.x + 0.5;
+        let ends = part.rect.right() > right - 0.5 && part.rect.left() < right;
+        if !starts && !ends {
+            return;
+        }
+        let index = match lines.iter().rposition(|line| line.row == row) {
+            Some(index) => index,
+            None => {
+                lines.push(ChipLine { row, left, right });
+                lines.len() - 1
+            }
+        };
+        let line = &mut lines[index];
+        if starts {
+            line.left = left - pad;
+        }
+        if ends {
+            line.right = right + pad;
+        }
+    });
+    lines
+}
+
+/// Moves `lines` of `galley` to where they are aligned with the space inside
+/// their chips.
+fn shift_chip_lines(
+    galley: Arc<egui::Galley>,
+    lines: &[ChipLine],
+    align: Align,
+) -> Arc<egui::Galley> {
+    let pixels = galley.pixels_per_point;
+    let shift = |line: &ChipLine| match align {
+        Align::Min => (-line.left * pixels).ceil().max(0.0) / pixels,
+        Align::Center => (-0.5 * (line.left + line.right) * pixels).round() / pixels,
+        Align::Max => (-line.right * pixels).floor() / pixels,
+    };
+    if lines.iter().all(|line| shift(line) == 0.0) {
+        return galley;
+    }
+    let mut galley = Arc::unwrap_or_clone(galley);
+    for line in lines {
+        galley.rows[line.row].pos.x += shift(line);
+    }
+    galley.rect = Rect::ZERO;
+    galley.mesh_bounds = Rect::NOTHING;
+    for row in &galley.rows {
+        galley.rect |= row.rect();
+        galley.mesh_bounds |= row.row.visuals.mesh_bounds.translate(row.pos.to_vec2());
+    }
+    Arc::new(galley)
+}
+
+/// The height of the borders of a table row, the `last` one or another.
+fn row_borders(last: bool) -> f32 {
+    if last {
+        2.0 * TABLE_BORDER
+    } else {
+        TABLE_BORDER
+    }
+}
+
+/// Where columns that need `needs` start in a place `inner` wide, and where the
+/// last one ends, its right border included.
+///
+/// Columns are as wide as their content while that fits. Else they share the
+/// place, as they do on a web page: each has what it needs at least, and the
+/// rest goes to those that would need more. Where even that least does not fit,
+/// the table is wider than its place.
+fn place_columns(needs: &[Need], inner: f32) -> Arc<[f32]> {
+    let sum = |width: &dyn Fn(&Need) -> f32| needs.iter().map(width).sum::<f32>();
+    let room = inner - TABLE_BORDER;
+    let mut offsets = Vec::with_capacity(needs.len() + 1);
+    let mut x = 0.0;
+    offsets.push(x);
+    if sum(&|need| need.natural) <= room {
+        for need in needs {
+            x += need.natural;
+            offsets.push(x);
+        }
+    } else if sum(&|need| need.least) <= room {
+        let more = sum(&|need| need.natural - need.least);
+        let share = (room - sum(&|need| need.least)) / more;
+        for need in needs {
+            x += need.least + (need.natural - need.least) * share;
+            offsets.push(x.round());
+        }
+        if let Some(end) = offsets.last_mut() {
+            *end = room;
+        }
+    } else {
+        for need in needs {
+            x += need.least;
+            offsets.push(x);
+        }
+    }
+    if let Some(end) = offsets.last_mut() {
+        *end += TABLE_BORDER;
+    }
+    offsets.into()
 }
 
 fn to_align(align: Option<ModelAlign>) -> Align {
@@ -2342,13 +2865,9 @@ impl RenderedView {
                 top: area.top,
                 width: (area.width - first.row.left).max(20.0),
             };
-            let content = match first.row.kind {
-                Kind::Table { table, .. } => self
-                    .column_offsets(ui, flow, table)
-                    .last()
-                    .copied()
-                    .unwrap_or(0.0),
-                Kind::Code { code, .. } => {
+            let content = match (&first.laid, first.row.kind) {
+                (Laid::Table(_, offsets), _) => offsets.last().copied().unwrap_or(0.0),
+                (_, Kind::Code { code, .. }) => {
                     paint_code_background(ui, flow, group, inner);
                     self.code_width(ui, flow, code)
                 }
@@ -2574,7 +3093,9 @@ impl RenderedView {
                     theme::BORDER,
                 );
             }
-            Laid::Table(cells) => self.paint_cells(ui, flow, placed, cells, area, part),
+            Laid::Table(cells, offsets) => {
+                self.paint_cells(ui, flow, placed, (cells, offsets), area, part);
+            }
         }
     }
 
@@ -2583,58 +3104,60 @@ impl RenderedView {
         ui: &mut Ui,
         flow: &Flow,
         placed: &Placed,
-        cells: &[LaidCell],
+        (cells, offsets): (&[LaidCell], &[f32]),
         area: Area,
         part: &mut u64,
     ) {
-        let Kind::Table { table, row } = placed.row.kind else {
+        let Kind::Table { row, .. } = placed.row.kind else {
             return;
         };
         let info = &flow.table_rows[row as usize];
-        let width = self
-            .column_offsets(ui, flow, table)
-            .last()
-            .copied()
-            .unwrap_or(0.0);
+        let width = offsets.last().copied().unwrap_or(0.0);
         let rect = Rect::from_min_size(
             Pos2::new(area.left, area.top),
             egui::vec2(width, placed.height - placed.lane),
         );
-        let fill = if info.header {
-            theme::BG_ELEVATED
-        } else if info.striped {
-            theme::BG_DEEP
-        } else {
-            Color32::TRANSPARENT
-        };
-        if fill != Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, 0.0, fill);
+        if info.striped && !info.header {
+            ui.painter().rect_filled(rect, 0.0, theme::BG_ELEVATED);
         }
-        ui.painter().rect_filled(
-            Rect::from_min_size(
-                rect.left_bottom() - egui::vec2(0.0, 1.0),
-                egui::vec2(width, 1.0),
-            ),
-            0.0,
-            theme::BORDER,
-        );
+        paint_cell_borders(ui, rect, offsets, info);
         let outer = *part;
         for cell in cells {
             *part = cell_part(*part, outer, cell.index);
             let area = Area {
                 left: area.left + cell.x,
-                top: area.top + TABLE_CELL_PAD_Y,
+                top: area.top + cell.y,
                 width: cell.width,
             };
             let first = *part;
+            let around = Rect::from_min_max(
+                Pos2::new(area.left, rect.top()),
+                Pos2::new(area.left + area.width, rect.bottom()),
+            );
+            let reach = egui::vec2(TABLE_CELL_PAD_X, 0.0);
+            let on_screen = around.expand2(reach).intersect(ui.clip_rect());
+            let index = self.cells.len();
+            let texts = self.texts.len();
+            self.cells.push(PaintedCell {
+                rect: on_screen,
+                texts: texts..texts,
+                cells_end: index,
+            });
+            self.cell_depth += 1;
             self.paint_list(ui, flow, &cell.rows, area, part);
             if *part == first {
-                let rect = Rect::from_min_max(
-                    Pos2::new(area.left, rect.top()),
-                    Pos2::new(area.left + area.width, rect.bottom()),
-                );
-                self.remember_empty(ui, placed.main, first, rect);
+                self.remember_empty(ui, placed.main, first, around);
             }
+            self.cell_depth -= 1;
+            if !on_screen.is_positive() {
+                self.texts.truncate(texts);
+                self.cells.truncate(index);
+                continue;
+            }
+            let (texts_end, cells_end) = (self.texts.len(), self.cells.len());
+            let painted = &mut self.cells[index];
+            painted.texts.end = texts_end;
+            painted.cells_end = cells_end;
         }
     }
 
@@ -2673,7 +3196,7 @@ impl RenderedView {
             let text = &flow.text[span.start as usize..span.end as usize];
             let from = chars;
             chars += text.chars().count();
-            let chip = span.style.has(Style::CODE) || span.style.has(Style::KBD);
+            let chip = is_chip(span.style);
             let underline = span.style.has(Style::LINK) || span.style.has(Style::UNDERLINE);
             if chip || underline {
                 let mark = Mark {
@@ -2708,11 +3231,22 @@ impl RenderedView {
                 return;
             }
             let painter = ui.painter();
+            // A space where a line was broken is not on the chip.
+            let end = line_at(galley, part.rect.top())
+                .and_then(|line| line_ends(&galley.rows[line]))
+                .map_or(rect.right(), |(_, end)| end + origin.x);
+            let text = rect.with_max_x(rect.right().min(end));
+            let chip = text
+                .is_positive()
+                .then(|| chip_rect(text, baseline, &part, row.scale, area));
             if mark.style.has(Style::KBD) {
-                paint_key_cap(painter, rect, baseline, &part, row.scale);
+                if let Some(cap) = chip {
+                    paint_key_cap(painter, cap);
+                }
             } else if mark.style.has(Style::CODE) {
-                let chip = chip_rect(rect, baseline, &part, row.scale);
-                painter.rect_filled(chip, CornerRadius::same(4), theme::BG_SELECTED);
+                if let Some(chip) = chip {
+                    painter.rect_filled(chip, CornerRadius::same(4), theme::BG_SELECTED);
+                }
             }
             if link || mark.style.has(Style::UNDERLINE) {
                 let y = baseline + (part.height * 0.12).max(1.5);
@@ -2752,9 +3286,10 @@ impl RenderedView {
         );
     }
 
+    /// Text that is off screen counts in a cell only, whose blank may be on it.
     fn remember_text(&mut self, ui: &Ui, mut text: PaintedText) {
         text.rect = text.rect.intersect(ui.clip_rect());
-        if text.rect.is_positive() {
+        if text.rect.is_positive() || self.cell_depth > 0 {
             self.texts.push(text);
         }
     }
@@ -3192,6 +3727,42 @@ fn paint_quote_bars(ui: &Ui, flow: &Flow, list: &[Placed], area: Area) {
     }
 }
 
+/// Paints the borders of the cells of a table row, as far as they are on
+/// screen. `rect` is the row and `offsets` are its columns.
+fn paint_cell_borders(ui: &Ui, rect: Rect, offsets: &[f32], row: &flow::TableRow) {
+    let painter = ui.painter();
+    let across = |top: f32| {
+        let line = Rect::from_min_size(
+            Pos2::new(rect.left(), top),
+            egui::vec2(rect.width(), TABLE_BORDER),
+        );
+        painter.rect_filled(line, 0.0, theme::BORDER);
+    };
+    across(rect.top());
+    if row.last {
+        across(rect.bottom() - TABLE_BORDER);
+    }
+    let down = |x: f32| {
+        let line = Rect::from_min_size(
+            Pos2::new(rect.left() + x, rect.top()),
+            egui::vec2(TABLE_BORDER, rect.height()),
+        );
+        painter.rect_filled(line, 0.0, theme::BORDER);
+    };
+    // A row may have fewer cells than the table has columns.
+    let Some((end, starts)) = offsets.split_last() else {
+        return;
+    };
+    let starts = &starts[..starts.len().min(row.cells.len() + 1)];
+    let clip = painter.clip_rect();
+    let from = starts.partition_point(|x| rect.left() + x + TABLE_BORDER < clip.left());
+    let to = starts.partition_point(|x| rect.left() + x <= clip.right());
+    for x in starts.iter().take(to).skip(from) {
+        down(*x);
+    }
+    down(end - TABLE_BORDER);
+}
+
 /// Paints the background of the rows `group` of one code block.
 fn paint_code_background(ui: &Ui, flow: &Flow, group: &[Placed], area: Area) {
     let (Some(head), Some(tail)) = (group.first(), group.last()) else {
@@ -3222,19 +3793,19 @@ fn paint_code_background(ui: &Ui, flow: &Flow, group: &[Placed], area: Area) {
     );
 }
 
-/// The chip around inline code or a key cap.
-fn chip_rect(rect: Rect, baseline: f32, part: &Part, scale: f32) -> Rect {
+/// The chip around inline code or a key cap, in the place its text has.
+fn chip_rect(text: Rect, baseline: f32, part: &Part, scale: f32, area: Area) -> Rect {
     let top = baseline - part.ascent;
-    // Text that a line wrapped to the edge of its column stays inside it.
-    let left = (CHIP_PAD * scale).min(part.room.max(1.0));
+    let pad = CHIP_PAD * scale;
+    let left = (text.left() - pad).max(area.left.min(text.left()));
+    let right = (text.right() + pad).min((area.left + area.width).max(text.right()));
     Rect::from_min_max(
-        Pos2::new(rect.left() - left, top - 1.5),
-        Pos2::new(rect.right() + CHIP_PAD * scale, top + part.height + 1.5),
+        Pos2::new(left, top - 1.5),
+        Pos2::new(right, top + part.height + 1.5),
     )
 }
 
-fn paint_key_cap(painter: &egui::Painter, rect: Rect, baseline: f32, part: &Part, scale: f32) {
-    let cap = chip_rect(rect, baseline, part, scale);
+fn paint_key_cap(painter: &egui::Painter, cap: Rect) {
     painter.rect(
         cap,
         CornerRadius::same(5),

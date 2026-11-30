@@ -662,10 +662,10 @@ fn table_columns_align_per_their_markers_and_the_header_is_distinct() {
 }
 
 #[test]
-fn a_table_wider_than_the_pane_scrolls_horizontally_without_wrapping_cells() {
+fn a_table_whose_words_do_not_fit_the_pane_scrolls_horizontally_without_breaking_them() {
     let mut source = String::from("|");
     for column in 0..6 {
-        source.push_str(&format!(" column number {column} heading |"));
+        source.push_str(&format!(" column_number_{column}_heading |"));
     }
     source.push_str("\n|");
     for _ in 0..6 {
@@ -673,17 +673,556 @@ fn a_table_wider_than_the_pane_scrolls_horizontally_without_wrapping_cells() {
     }
     source.push_str("\n|");
     for column in 0..6 {
-        source.push_str(&format!(" a fairly long cell value {column} |"));
+        source.push_str(&format!(" a_fairly_long_cell_value_{column} |"));
     }
     source.push('\n');
     let bench = Bench::new(MarkupKind::Markdown, &source, 400.0, 600.0);
     assert!(bench.view.stats().hscroll_regions >= 1);
-    let cell = bench.text("a fairly long cell value 5");
-    assert_eq!(cell.text.lines().count(), 1);
+    let cell = bench.text("a_fairly_long_cell_value_5");
+    assert!(cell.rect.height() < 25.0, "one line: {:?}", cell.rect);
     assert!(
         cell.rect.right() > 400.0,
         "the last column is off screen to the right"
     );
+}
+
+/// Where a line of `item` ends inside a word.
+fn broken_word(item: &TextItem) -> Option<String> {
+    item.glyphs
+        .windows(2)
+        .position(|pair| {
+            let wrapped = pair[1].1.y > pair[0].1.y + 8.0 && pair[1].1.x < pair[0].1.x;
+            wrapped && !pair[0].0.is_whitespace() && pair[0].0 != '-'
+        })
+        .map(|at| item.glyphs.iter().map(|(c, _)| *c).take(at + 2).collect())
+}
+
+/// How wide the table of `source` and the column are in `pane`, and whether
+/// the table scrolls sideways.
+fn table_in(source: &str, pane: f32) -> (f32, f32, bool, Bench) {
+    let bench = Bench::new(MarkupKind::Markdown, source, pane, 2_000.0);
+    let (_, _, all) = grid(&bench);
+    let scrolls = bench.view.stats().hscroll_regions > 0;
+    (all.width(), bench.content_rect().width(), scrolls, bench)
+}
+
+#[test]
+fn a_table_wraps_to_the_column_of_a_narrow_pane_while_its_words_fit() {
+    let readme = "| System | Download |\n|---|---|\n| Windows 10 (1809 or later) and Windows 11, x64 | `made-<version>-windows-x64-setup.exe` |\n| macOS 12 or later, Apple silicon / Intel | `made-<version>-macos-arm64.pkg` / `made-<version>-macos-x64.pkg` (installer), or the `.zip` portable app |\n| Linux x64 with glibc 2.35 or later (Ubuntu 22.04, Ubuntu 24.04, current Fedora) | `made-<version>-linux-x64.AppImage` |\n";
+    let sentences = format!(
+        "|{}\n|{}\n|{}\n",
+        " a heading |".repeat(4),
+        "---|".repeat(4),
+        " some rather short words in a cell that go on for a while |".repeat(4)
+    );
+    for (source, narrowest) in [(readme, 300), (sentences.as_str(), 540)] {
+        for pane in (narrowest..960).step_by(11) {
+            let (table, column, scrolls, bench) = table_in(source, pane as f32);
+            assert!(!scrolls, "in {pane}");
+            assert!(
+                (table - column).abs() < 0.6,
+                "{table} of {column} in {pane}"
+            );
+            for item in &bench.last.texts {
+                assert_eq!(broken_word(item), None, "in {pane}");
+            }
+        }
+    }
+    // Below what its columns need at least, it scrolls instead, and no word is
+    // broken there either.
+    for (source, pane) in [(readme, 280), (sentences.as_str(), 500)] {
+        let (table, column, scrolls, bench) = table_in(source, pane as f32);
+        assert!(scrolls && table > column, "{table} of {column} in {pane}");
+        assert!(table < column + 80.0, "no wider than it has to be: {table}");
+        for item in &bench.last.texts {
+            assert_eq!(broken_word(item), None, "in {pane}");
+        }
+    }
+}
+
+#[test]
+fn no_cell_of_a_column_has_its_words_broken_by_the_others() {
+    // The longest word is in a cell that is far from the widest of its column,
+    // in each way a word can be written.
+    let words = "some rather short words that go on for a good while ".repeat(5);
+    for (cell, piece) in [
+        ("a_really_long_identifier_name_of_a_thing", false),
+        ("`a_really_long_identifier_of_code`", true),
+        ("**a_really_long_identifier_in_bold**", false),
+        ("a_really_**long**_identifier_`of`_parts", true),
+        ("see [a_really_long_identifier_link](u)", false),
+    ] {
+        let mut source = String::from("| k | v |\n|---|---|\n");
+        for at in 0..40 {
+            let cell = if at == 30 { cell } else { words.as_str() };
+            source += &format!("| {words} | {cell} |\n");
+        }
+        // In the first, the column is as narrow as it gets.
+        for pane in [300.0, 520.0, 640.0, 900.0] {
+            let bench = Bench::new(MarkupKind::Markdown, &source, pane, 60_000.0);
+            let scrolls = bench.view.stats().hscroll_regions > 0;
+            assert_eq!(scrolls, pane < 500.0, "{cell} in {pane}");
+            let item = bench.text("a_really");
+            assert_eq!(broken_word(item), None, "{cell} in {pane}");
+            let chips = bench.last.rects.iter();
+            let chips = chips.filter(|item| item.fill == theme::BG_SELECTED).count();
+            assert_eq!(chips > 0, piece, "{cell}");
+        }
+    }
+    // That of a header is bold.
+    let heading = "a_mmmmmmmmmmmmmmmmmm_word";
+    let rows = format!("| {words} | {words} |\n").repeat(4);
+    let source = format!("| k | {heading} |\n|---|---|\n{rows}");
+    let bench = Bench::new(MarkupKind::Markdown, &source, 300.0, 9_000.0);
+    assert_eq!(broken_word(bench.text(heading)), None);
+    // Text written without spaces may be broken anywhere, as elsewhere.
+    let cjk = "\u{6f22}\u{5b57}".repeat(60);
+    let source = format!("| k | v |\n|---|---|\n| {cjk} | {cjk} |\n");
+    let (table, column, scrolls, _) = table_in(&source, 400.0);
+    assert!(!scrolls && (table - column).abs() < 0.6, "{table} {column}");
+}
+
+#[test]
+fn a_word_longer_than_a_column_may_get_is_broken_and_scrolls_no_further() {
+    let word = "x".repeat(300);
+    let source = format!("| k | v |\n|---|---|\n| {word} | {word} |\n");
+    let (table, _, scrolls, _) = table_in(&source, 500.0);
+    assert!(scrolls && (839.0..845.0).contains(&table), "{table}");
+    let (table, column, scrolls, _) = table_in(&source, 1_000.0);
+    assert!(!scrolls && (table - column).abs() < 0.6, "{table} {column}");
+}
+
+#[test]
+fn looking_for_the_longest_word_of_a_column_is_bounded() {
+    // A table of the largest text a document may have: opening it and going
+    // through it lays out no more than any other document.
+    let row = format!("| {} | {} |\n", "word ".repeat(40), "word ".repeat(40));
+    let word = "| a_word_that_the_column_is_not_too_narrow_for | x |\n";
+    let source = format!("| k | v |\n|---|---|\n{word}{}", row.repeat(5_000));
+    assert!(source.len() > 1_900_000 && source.len() < 2 * 1024 * 1024 + 100_000);
+    let mut bench = Bench::unsettled(MarkupKind::Markdown, &source, 440.0, 900.0);
+    bench.wait_for_document(|bench| {
+        assert!(bench.view.stats().text_laid_out <= FRAME_TEXT + 6_000);
+    });
+    // Words are looked at up to a bound and one row, in the frame that needs
+    // the columns, and not again.
+    let seen = bench.view.stats().column_text;
+    assert!((50 * 1024..=72 * 1024).contains(&seen), "{seen}");
+    bench.frame(Vec::new());
+    assert_eq!(bench.view.stats().column_text, 0);
+    let widths = |bench: &Bench| grid(bench).0;
+    bench.settle();
+    let first = widths(&bench);
+    bench.focus_view();
+    bench.key(Key::End);
+    for _ in 0..6 {
+        bench.frame(Vec::new());
+    }
+    assert!(bench.view.scroll_offset() > 100_000.0);
+    assert_eq!(widths(&bench), first, "the same columns from end to end");
+    // Also when they are measured anew there.
+    for scale in [2.0, 1.0] {
+        bench.ctx.set_pixels_per_point(scale);
+        for _ in 0..4 {
+            bench.frame(Vec::new());
+        }
+    }
+    assert!(bench.view.scroll_offset() > 100_000.0);
+    assert_eq!(widths(&bench), first);
+}
+
+#[test]
+fn the_parts_of_a_table_split_by_a_big_row_have_the_same_columns() {
+    // A row too big to be one splits the table, and only one of the parts has
+    // the long words.
+    let word = "a_really_long_identifier_of_a_thing";
+    let words = "some rather short words ".repeat(12);
+    let rows = format!("| {words} | {words} |\n").repeat(5);
+    let big = format!("| {} | {words} |\n", "word ".repeat(1_250));
+    for (before, after) in [(word, "x"), ("x", word)] {
+        for pane in [300.0, 440.0, 900.0] {
+            let source = format!(
+                "| k | v |\n|---|---|\n| {before} | x |\n{rows}{big}| x | {after} |\n{rows}{big}| {after} | y |\n"
+            );
+            let mut bench = Bench::unsettled(MarkupKind::Markdown, &source, pane, 24_000.0);
+            let mut seen = 0;
+            bench.wait_for_document(|bench| seen += bench.view.stats().column_text);
+            for _ in 0..30 {
+                bench.frame(Vec::new());
+                seen += bench.view.stats().column_text;
+            }
+            let (columns, _, all) = grid(&bench);
+            assert_eq!(columns.len(), 3, "{before} in {pane}: {columns:?}");
+            // Its words are looked at for all the parts together.
+            let text = 2 * rows.len();
+            assert!((text / 2..text * 3 / 2).contains(&seen), "{seen} of {text}");
+            let down = |item: &&RectItem| item.fill == theme::BORDER && item.rect.width() == 1.0;
+            let mut tops: Vec<f32> = bench
+                .last
+                .rects
+                .iter()
+                .filter(down)
+                .filter(|item| item.rect.left() == columns[1])
+                .map(|item| item.rect.top())
+                .collect();
+            tops.sort_by(f32::total_cmp);
+            let parts = 1 + tops
+                .windows(2)
+                .filter(|pair| pair[1] - pair[0] > 1_000.0)
+                .count();
+            assert_eq!(parts, 3, "{tops:?} of {all:?}");
+            for item in &bench.last.texts {
+                assert_eq!(broken_word(item), None, "{before} in {pane}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_table_in_a_big_row_is_no_part_of_the_table_the_row_splits() {
+    let words = "some rather short words ".repeat(12);
+    let big = "word ".repeat(1_300);
+    let nested = "<table><tr><td>a_word_of_the_nested_table_that_is_long</td><td>n2</td><td>n3</td></tr></table>";
+    let rows = format!("<tr><td>{words}</td><td>{words}</td></tr>").repeat(5);
+    let source = format!(
+        "<table><tr><td>x</td><td>{words}</td></tr><tr><td>{big}{nested}</td></tr>{rows}<tr><td>a_really_long_identifier</td><td>y</td></tr></table>"
+    );
+    let bench = Bench::new(MarkupKind::Html, &source, 300.0, 24_000.0);
+    assert!(bench.last.has_text("n3"));
+    let lefts = |needle: &str| bench.text(needle).rect.left();
+    // The word of the last part makes the column as wide in the first one, and
+    // that of the nested table does not.
+    assert_eq!(lefts("x"), lefts("a_really"));
+    assert_eq!(broken_word(bench.text("a_really")), None);
+    let (columns, _, _) = grid(&bench);
+    let first = bench.text("a_really").rect;
+    let edge = columns.iter().copied().filter(|x| *x > first.right());
+    let edge = edge.fold(f32::MAX, f32::min);
+    assert!(edge - first.right() < 20.0, "{first:?} to {edge}");
+}
+
+#[test]
+fn words_joined_by_a_space_that_does_not_break_are_one() {
+    let joined = "some words that belong together".replace(' ', "\u{a0}");
+    let words = "some rather short words that go on ".repeat(6);
+    let source = format!("| k | v |\n|---|---|\n| {words} | {words} |\n| x | {joined} |\n");
+    for pane in [300.0, 420.0, 900.0] {
+        let bench = Bench::new(MarkupKind::Markdown, &source, pane, 4_000.0);
+        let item = bench.text("belong");
+        assert!(item.text.contains('\u{a0}'), "{:?}", item.text);
+        assert!(item.rect.height() < 25.0, "in {pane}: {:?}", item.rect);
+    }
+}
+
+#[test]
+fn the_last_row_of_a_table_that_scrolls_has_a_lane_for_the_bar() {
+    let table = |rows: usize| wide_table(rows) + "\nafter it\n";
+    let gap = |bench: &Bench| {
+        let (_, rows, all) = grid(bench);
+        // The rows end where their last border is, the lane is below it.
+        assert!((rows.last().unwrap() + 1.0 - all.bottom()).abs() < 0.1);
+        bench.text("after it").rect.top() - all.bottom()
+    };
+    // The same table, in a pane it fits in and in one it does not.
+    let wide = Bench::new(MarkupKind::Markdown, &table(3), 1_000.0, 900.0);
+    assert_eq!(wide.view.stats().hscroll_regions, 0);
+    let mut narrow = Bench::new(MarkupKind::Markdown, &table(3), 400.0, 900.0);
+    assert_eq!(narrow.view.stats().hscroll_regions, 1);
+    const LANE: f32 = 10.0;
+    assert!((gap(&narrow) - gap(&wide) - LANE).abs() < 0.2);
+    // The last row is as tall as the ones before it, and its cells are
+    // centered in it without the lane.
+    let (_, rows, all) = grid(&narrow);
+    let heights: Vec<f32> = rows.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!((heights[3] - heights[2]).abs() < 0.2, "{heights:?}");
+    let link = link_rect(&narrow, "u2").center().y;
+    assert!(
+        (link - (rows[3] + 1.0 + rows[4]) / 2.0).abs() < 1.5,
+        "{link}"
+    );
+    // The bar is in the lane and nowhere else.
+    let at = Pos2::new(200.0, all.bottom() + LANE / 2.0);
+    for _ in 0..30 {
+        narrow.frame(vec![egui::Event::PointerMoved(at)]);
+    }
+    let bars: Vec<Rect> = narrow
+        .last
+        .rects
+        .iter()
+        .filter(|item| item.fill != Color32::TRANSPARENT && item.rect.width() > 40.0)
+        .map(|item| item.rect)
+        .filter(|rect| rect.center().y > all.bottom() && rect.height() < 100.0)
+        .collect();
+    assert!(!bars.is_empty());
+    for bar in bars {
+        assert!(bar.top() >= all.bottom() - 0.1, "{bar:?} below {all:?}");
+        assert!(bar.bottom() <= all.bottom() + LANE + 0.1, "{bar:?}");
+    }
+}
+
+#[test]
+fn text_that_is_laid_out_again_for_its_chips_counts_as_work_of_the_frame() {
+    // Cells whose chip has no place in their line, so that they take two or
+    // three layouts each.
+    let mut source = format!("|{}\n|{}\n", " h |".repeat(100), "---|".repeat(100));
+    for row in 0..60 {
+        let cells = (0..100).map(|column| format!(" some w{row}_{column} `x` |"));
+        source += &format!("|{}\n", cells.collect::<String>());
+    }
+    let mut bench = Bench::unsettled(MarkupKind::Markdown, &source, 900.0, 900.0);
+    let mut most = 0;
+    bench.wait_for_document(|bench| most = most.max(bench.view.stats().text_laid_out));
+    for _ in 0..20 {
+        bench.frame(Vec::new());
+        most = most.max(bench.view.stats().text_laid_out);
+    }
+    // It is used up, and then no row is laid out but the one that did.
+    assert!(most > FRAME_TEXT - 4_000, "{most}");
+    assert!(most < FRAME_TEXT + 8_000, "{most}");
+}
+
+/// The borders of a table: where its vertical ones are, left to right, where
+/// its horizontal ones are, top to bottom, and all they cover.
+fn grid(bench: &Bench) -> (Vec<f32>, Vec<f32>, Rect) {
+    let mut columns = Vec::new();
+    let mut rows = Vec::new();
+    let mut all = Rect::NOTHING;
+    for item in &bench.last.rects {
+        let size = item.rect.size();
+        if item.fill != theme::BORDER || size.x.min(size.y) != 1.0 {
+            continue;
+        }
+        all |= item.rect;
+        if size.x == 1.0 {
+            columns.push(item.rect.left());
+        } else {
+            rows.push(item.rect.top());
+        }
+    }
+    for edges in [&mut columns, &mut rows] {
+        edges.sort_by(f32::total_cmp);
+        edges.dedup_by(|a, b| (*a - *b).abs() < 0.1);
+    }
+    (columns, rows, all)
+}
+
+/// The fill of the widest rectangle behind `rect`, when there is one.
+fn fill_behind(bench: &Bench, rect: Rect) -> Option<Color32> {
+    bench
+        .last
+        .rects
+        .iter()
+        .filter(|item| item.rect.contains_rect(rect) && item.rect.height() < 100.0)
+        .filter(|item| item.fill != Color32::TRANSPARENT)
+        .max_by(|a, b| a.rect.width().total_cmp(&b.rect.width()))
+        .map(|item| item.fill)
+}
+
+/// Space inside a table cell and width of the border around it.
+const CELL_PAD: egui::Vec2 = egui::vec2(13.0, 6.0);
+const CELL_BORDER: f32 = 1.0;
+
+#[test]
+fn a_table_is_a_full_grid_of_padded_cells() {
+    let bench = Bench::markdown(
+        "| one | two | three |\n|:--|:--|:--|\n| a | b | c |\n| d | e | f |\n| g | h | i |\n",
+    );
+    let (columns, rows, all) = grid(&bench);
+    assert_eq!(columns.len(), 4, "{columns:?}");
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    // Every border goes from one end of the table to the other, the outer
+    // ones included.
+    assert_eq!(all.left(), bench.content_rect().left());
+    assert_eq!((columns[0], rows[0]), (all.left(), all.top()));
+    assert_eq!(columns[3] + CELL_BORDER, all.right());
+    assert!((rows[4] + CELL_BORDER - all.bottom()).abs() < 0.1);
+    let covered = |at: f32, vertical: bool| -> f32 {
+        let mut spans: Vec<(f32, f32)> = bench
+            .last
+            .rects
+            .iter()
+            .filter(|item| item.fill == theme::BORDER)
+            .map(|item| item.rect)
+            .filter(|rect| {
+                if vertical {
+                    rect.width() == 1.0 && (rect.left() - at).abs() < 0.1
+                } else {
+                    rect.height() == 1.0 && (rect.top() - at).abs() < 0.1
+                }
+            })
+            .map(|rect| match vertical {
+                true => (rect.top(), rect.bottom()),
+                false => (rect.left(), rect.right()),
+            })
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(
+            spans.windows(2).all(|pair| pair[1].0 <= pair[0].1 + 0.1),
+            "no gap: {spans:?}"
+        );
+        spans.last().unwrap().1 - spans[0].0
+    };
+    for at in &columns {
+        assert!((covered(*at, true) - all.height()).abs() < 0.1, "{at}");
+    }
+    for at in &rows {
+        assert!((covered(*at, false) - all.width()).abs() < 0.1, "{at}");
+    }
+    // The text of a cell is inside its borders by the padding of a cell.
+    for (needle, column, row) in [("one", 0, 0), ("two", 1, 0), ("c", 2, 1), ("g", 0, 3)] {
+        let rect = bench.exact(needle).rect;
+        let left = columns[column] + CELL_BORDER + CELL_PAD.x;
+        assert!((rect.left() - left).abs() < 0.6, "{needle}: {rect:?}");
+        let top = rows[row] + CELL_BORDER + CELL_PAD.y;
+        assert!((rect.top() - top).abs() < 0.6, "{needle}: {rect:?}");
+        let bottom = rows[row + 1] - CELL_PAD.y;
+        assert!((rect.bottom() - bottom).abs() < 0.6, "{needle}: {rect:?}");
+    }
+    // The widest cell of a column leaves the same on its other side.
+    let three = bench.exact("three").rect;
+    let right = columns[3] - CELL_PAD.x;
+    assert!((0.0..=2.5).contains(&(right - three.right())), "{three:?}");
+}
+
+#[test]
+fn a_header_is_centered_unless_aligned_and_every_second_body_row_is_tinted() {
+    let source = "| a wide heading | a wide heading | a wide heading | a wide heading |\n|---|:---|:---:|---:|\n| d1 | l1 | c1 | r1 |\n| d2 | l2 | c2 | r2 |\n| d3 | l3 | c3 | r3 |\n\n| h | a much wider cell | x |\n|---|---|---|\n| a much wider cell | y | z |\n";
+    let bench = Bench::markdown(source);
+    // The body of a column without alignment stays on the left.
+    let heads: Vec<Rect> = bench
+        .last
+        .texts
+        .iter()
+        .filter(|item| item.text == "a wide heading")
+        .map(|item| item.rect)
+        .collect();
+    assert!((bench.exact("d1").rect.left() - heads[0].left()).abs() < 2.0);
+    assert!((bench.exact("l1").rect.left() - heads[1].left()).abs() < 1.5);
+    assert!((bench.exact("c1").rect.center().x - heads[2].center().x).abs() < 1.5);
+    assert!((bench.exact("r1").rect.right() - heads[3].right()).abs() < 1.5);
+    let head = bench.exact("h").rect;
+    let cell = bench
+        .last
+        .texts
+        .iter()
+        .filter(|item| item.text == "a much wider cell")
+        .map(|item| item.rect)
+        .max_by(|a, b| a.top().total_cmp(&b.top()))
+        .unwrap();
+    assert!(
+        (head.center().x - cell.center().x).abs() < 1.5,
+        "{head:?} over {cell:?}"
+    );
+    // Explicit alignment wins in the header too.
+    let aligned = Bench::markdown(
+        "| l | c | r |\n|:---|:---:|---:|\n| a much wider cell | and another one | and one more |\n",
+    );
+    let head = |needle: &str| aligned.exact(needle).rect;
+    let cell = |needle: &str| aligned.exact(needle).rect;
+    assert!((head("l").left() - cell("a much wider cell").left()).abs() < 1.5);
+    assert!((head("c").center().x - cell("and another one").center().x).abs() < 1.5);
+    assert!((head("r").right() - cell("and one more").right()).abs() < 1.5);
+    // The second body row is the tinted one, not the header.
+    for (needle, tint) in [("d1", false), ("d2", true), ("d3", false)] {
+        let fill = fill_behind(
+            &bench,
+            bench.exact(needle).rect.shrink2(egui::vec2(0.0, 2.0)),
+        );
+        assert_eq!(fill, tint.then_some(theme::BG_ELEVATED), "{needle}");
+    }
+    assert_eq!(
+        fill_behind(&bench, heads[0].shrink2(egui::vec2(0.0, 2.0))),
+        None
+    );
+}
+
+#[test]
+fn cells_are_centered_vertically_in_their_row() {
+    let words = "word ".repeat(60);
+    let bench = Bench::markdown(&format!(
+        "| k | v |\n|---|---|\n| short | {words} |\n| `code` | {words} |\n"
+    ));
+    let (_, rows, _) = grid(&bench);
+    for (needle, row) in [("short", 1), ("code", 2)] {
+        let rect = bench.exact(needle).rect;
+        let middle = (rows[row] + CELL_BORDER + rows[row + 1]) / 2.0;
+        assert!((rect.center().y - middle).abs() < 1.0, "{rect:?} {middle}");
+        assert!(rows[row + 1] - rows[row] > 3.0 * rect.height(), "{rows:?}");
+        // The tallest cell fills the row but for its padding.
+        let tall = bench
+            .last
+            .texts
+            .iter()
+            .filter(|item| item.text.starts_with("word"))
+            .map(|item| item.rect)
+            .nth(row - 1)
+            .unwrap();
+        assert!((tall.top() - rows[row] - CELL_BORDER - CELL_PAD.y).abs() < 0.6);
+    }
+}
+
+#[test]
+fn a_table_is_as_wide_as_its_content_up_to_the_column() {
+    let width = |source: &str, pane: f32| {
+        let bench = Bench::new(MarkupKind::Markdown, source, pane, 900.0);
+        assert_eq!(bench.view.stats().hscroll_regions, 0, "{source}");
+        let (_, _, all) = grid(&bench);
+        (all.width(), bench.content_rect().width(), bench)
+    };
+    // It fits: as wide as its text.
+    let (table, column, _) = width("| a | b |\n|---|---|\n| c | d |\n", 900.0);
+    assert!(table < column / 4.0, "{table}");
+    // One line as long as it fits, however wide a single column gets.
+    let long = "a description that is a good deal wider than any column used to get at all";
+    let source = format!("| k | v |\n|---|---|\n| x | {long} |\n");
+    let (table, column, bench) = width(&source, 900.0);
+    assert!(table < column, "{table} of {column}");
+    let rect = bench.text(long).rect;
+    assert!(rect.width() > 430.0 && rect.height() < 25.0, "{rect:?}");
+    // Content that has to wrap has the whole column, whatever its width.
+    let words = "some words of a cell ".repeat(12);
+    let longer = format!("{long}, whatever it says");
+    for (cell, other) in [
+        ("x", words.as_str()),
+        (words.as_str(), words.as_str()),
+        (
+            "Linux x64 with glibc 2.35 or later (Ubuntu 22.04, Ubuntu 24.04, current Fedora)",
+            longer.as_str(),
+        ),
+    ] {
+        for pane in [900.0, 905.5, 940.0, 1400.0] {
+            let source = format!("| k | v |\n|---|---|\n| {cell} | {other} |\n");
+            let (table, column, bench) = width(&source, pane);
+            assert!(
+                (table - column).abs() < 0.6,
+                "{table} of {column} in {pane}"
+            );
+            let (columns, _, _) = grid(&bench);
+            // The wider content gets the wider column.
+            let first = columns[1] - columns[0];
+            let second = columns[2] - columns[1];
+            assert!(first <= second + 1.5, "{first} {second}");
+            assert!(first >= 40.0, "{first}");
+        }
+    }
+    // A short column beside a long one is not broken inside its words.
+    let source = format!("| identifier | v |\n|---|---|\n| x | {words} |\n");
+    let (_, _, bench) = width(&source, 900.0);
+    assert!(bench.exact("identifier").rect.height() < 25.0);
+}
+
+#[test]
+fn only_the_borders_on_screen_are_painted() {
+    let columns = 100;
+    let mut source = format!("|{}\n|{}\n", " h |".repeat(columns), "---|".repeat(columns));
+    for _ in 0..3 {
+        source += &format!("|{}\n", " x |".repeat(columns));
+    }
+    let bench = Bench::markdown(&source);
+    assert_eq!(bench.view.stats().hscroll_regions, 1);
+    let borders = |item: &&RectItem| item.fill == theme::BORDER;
+    let count = bench.last.rects.iter().filter(borders).count();
+    assert!((20..100).contains(&count), "{count} borders");
 }
 
 // ── Scenario: README HTML subset ────────────────────────────────────────────
@@ -808,6 +1347,153 @@ fn inline_code_is_a_padded_chip_on_the_baseline_of_its_line() {
     let only = bench.text("only code").rect.height();
     let text = bench.text("Run").rect.height();
     assert!((only - text).abs() < 0.6, "{only} vs {text}");
+}
+
+/// The space inside a chip, and how exactly it is kept: positions are rounded
+/// to pixels.
+const CHIP_SPACE: f32 = 4.5;
+const CHIP_SLACK: f32 = 0.6;
+
+/// Checks every chip on text of `item`, between `left` and `right`, and returns
+/// how many there are. A glyph of inline code is a little over 7 wide.
+fn check_chips(bench: &Bench, item: &TextItem, left: f32, right: f32, case: &str) -> usize {
+    let mut chips = 0;
+    for chip in bench
+        .last
+        .rects
+        .iter()
+        .filter(|chip| chip.fill == theme::BG_SELECTED)
+    {
+        let inside: Vec<Pos2> = item
+            .glyphs
+            .iter()
+            .filter(|(c, at)| !c.is_whitespace() && chip.rect.contains(*at))
+            .map(|(_, at)| *at)
+            .collect();
+        let Some(first) = inside.iter().map(|at| at.x).reduce(f32::min) else {
+            continue;
+        };
+        let last = inside.iter().map(|at| at.x).reduce(f32::max).unwrap();
+        chips += 1;
+        let rect = chip.rect;
+        assert!(
+            (first - rect.left() - CHIP_SPACE).abs() < CHIP_SLACK + 1.0
+                && first - rect.left() > CHIP_SPACE - CHIP_SLACK,
+            "{case}: text at {first} in {rect:?}"
+        );
+        assert!(
+            rect.right() - last > 5.0 + CHIP_SPACE,
+            "{case}: text ends after {last} in {rect:?}"
+        );
+        assert!(
+            rect.right() - last < 8.0 + CHIP_SPACE + 1.0,
+            "{case}: no space where a line is broken, after {last} in {rect:?}"
+        );
+        assert!(rect.left() >= left - 0.01, "{case}: {rect:?} from {left}");
+        assert!(rect.right() <= right + 0.01, "{case}: {rect:?} to {right}");
+    }
+    chips
+}
+
+#[test]
+fn a_chip_at_either_end_of_a_line_stays_in_the_column_with_its_space() {
+    // Words without spaces, so that a chip starts and ends lines at many
+    // widths, and one long enough to be broken itself.
+    let words: String = (0..14)
+        .map(|at| format!("`code_{}` and ", "x".repeat(at % 5 + 1)))
+        .collect();
+    let long = "`a rather long piece of inline code with spaces that has to wrap somewhere`";
+    let content = format!("`first` {words}{long} `{}` end `tail`", "y".repeat(90));
+    let cases = [
+        ("paragraph", format!("{content}\n"), 0.0),
+        ("item", format!("- {content}\n"), 22.0),
+        ("quote", format!("> {content}\n"), 16.0),
+        ("bold", format!("**{content}**\n"), 0.0),
+    ];
+    for (name, source, indent) in &cases {
+        let (mut starts, mut ends) = (0, 0);
+        for pane in (180..700).step_by(13) {
+            let bench = Bench::new(MarkupKind::Markdown, source, pane as f32, 3_000.0);
+            let column = bench.content_rect();
+            let (left, right) = (column.left() + indent, column.right());
+            let case = format!("{name} in {pane}");
+            let item = bench.text("first");
+            assert!(check_chips(&bench, item, left, right, &case) > 14, "{case}");
+            for chip in bench.last.rects.iter() {
+                if chip.fill == theme::BG_SELECTED {
+                    starts += usize::from((chip.rect.left() - left).abs() < CHIP_SLACK);
+                    ends += usize::from(right - chip.rect.right() < 8.0);
+                }
+            }
+        }
+        assert!(starts > 40 && ends > 5, "{name}: {starts} and {ends}");
+    }
+}
+
+#[test]
+fn a_chip_in_a_table_cell_stays_in_the_cell_whatever_its_alignment() {
+    for (marker, align) in [(":--", "left"), (":-:", "center"), ("--:", "right")] {
+        let cell = "`made-<version>-macos-arm64.pkg` / `made-<version>-macos-x64.pkg` (installer), or the `.zip` portable app and `one_more_of_them_here` `last`";
+        let source =
+            format!("| k | v |\n|{marker}|{marker}|\n| `{align}` | {cell} |\n| b | {cell} |\n");
+        for pane in (600..960).step_by(17) {
+            let bench = Bench::new(MarkupKind::Markdown, &source, pane as f32, 1_000.0);
+            let (columns, _, _) = grid(&bench);
+            let case = format!("{align} in {pane}");
+            let item = bench.text("installer");
+            let left = columns[1] + CELL_BORDER + CELL_PAD.x;
+            let right = columns[2] - CELL_PAD.x;
+            assert!(check_chips(&bench, item, left, right, &case) >= 5, "{case}");
+            let item = bench.exact(align);
+            let left = columns[0] + CELL_BORDER + CELL_PAD.x;
+            let right = columns[1] - CELL_PAD.x;
+            assert_eq!(check_chips(&bench, item, left, right, &case), 1, "{case}");
+        }
+        // Where nothing has to wrap, the space of the chips is part of the
+        // width of the column: none of them is moved to another line.
+        let source = format!("| k |\n|{marker}|\n| `only` |\n| `a` b `c` |\n");
+        let bench = Bench::markdown(&source);
+        assert!(bench.exact("only").rect.height() < 25.0);
+        assert!(bench.exact("a b c").rect.height() < 25.0);
+        let (columns, _, _) = grid(&bench);
+        let left = columns[0] + CELL_BORDER + CELL_PAD.x;
+        let right = columns[1] - CELL_PAD.x;
+        assert_eq!(
+            check_chips(&bench, bench.exact("a b c"), left, right, align),
+            2
+        );
+    }
+}
+
+#[test]
+fn links_selection_and_copy_follow_the_text_of_a_chip_that_starts_a_line() {
+    let source = "Some text before it that is long [`linked_code`](target) after and `more_code_here` to end.\n";
+    let mut started = 0;
+    for pane in (200..520).step_by(9) {
+        let mut bench = Bench::new(MarkupKind::Markdown, source, pane as f32, 600.0);
+        let item = bench.text("linked_code").clone();
+        let at = item.text.find("linked").unwrap();
+        let glyphs: Vec<Pos2> = item.glyphs.iter().map(|(_, at)| *at).collect();
+        assert_eq!(glyphs.len(), item.text.chars().count());
+        let (first, last) = (glyphs[at], glyphs[at + "linked_code".len() - 1]);
+        started += usize::from(first.y > glyphs[at - 2].y + 1.0);
+        // The area of the link is that of its glyphs.
+        let hit = link_rect(&bench, "target");
+        if first.y == last.y {
+            assert!((hit.left() - first.x).abs() < 0.6, "{hit:?} at {first:?}");
+            assert!(hit.right() > last.x + 5.0 && hit.right() < last.x + 12.0);
+        }
+        bench.click_at(Pos2::new(first.x + 1.0, first.y - 3.0));
+        assert!(bench.link.is_some(), "{pane}: the first glyph opens it");
+        // Selecting from glyph to glyph copies what is between them.
+        let to = glyphs[item.text.find("more_code").unwrap() + 4];
+        bench.drag(
+            Pos2::new(first.x + 0.5, first.y - 3.0),
+            Pos2::new(to.x + 0.5, to.y - 3.0),
+        );
+        assert_eq!(bench.copy().as_deref(), Some("linked_code after and more"));
+    }
+    assert!(started > 3, "it started a line {started} times");
 }
 
 #[test]
@@ -2152,6 +2838,210 @@ fn dragging_over_text_selects_it_and_copy_takes_it() {
     bench.click_at(Pos2::new(400.0, 500.0));
     assert_eq!(bench.view.selected_text(), None);
     assert_eq!(bench.copy(), None);
+}
+
+/// The cell of the grid at `column` and `row`, inside its borders.
+fn cell_rect(bench: &Bench, column: usize, row: usize) -> Rect {
+    let (columns, rows, _) = grid(bench);
+    Rect::from_min_max(
+        Pos2::new(columns[column] + 1.0, rows[row] + 1.0),
+        Pos2::new(columns[column + 1], rows[row + 1]),
+    )
+}
+
+#[test]
+fn a_press_anywhere_in_a_cell_is_in_the_text_of_that_cell() {
+    let long = "words of a long cell ".repeat(30);
+    let long = long.trim_end();
+    let source =
+        format!("| k | v |\n|---|---|\n| short | {long} |\n| [other](u) | {long} |\n\nAfter it.\n");
+    for pane in [700.0, 900.0] {
+        let mut bench = Bench::new(MarkupKind::Markdown, &source, pane, 1_200.0);
+        let cell = cell_rect(&bench, 0, 1);
+        let text = bench.exact("short").rect;
+        assert!(cell.height() > 2.0 * text.height() + 20.0, "{cell:?}");
+        let end = cell_rect(&bench, 1, 2).right_bottom() - egui::vec2(2.0, 2.0);
+        let all = format!("short\t{long}\nother\t{long}");
+        // Above its text, from the top of the cell down, the press is before
+        // it, wherever across.
+        for x in [cell.left() + 2.0, text.left() + 6.0, cell.right() - 2.0] {
+            for y in [cell.top() + 1.0, text.top() - 12.0] {
+                bench.drag(Pos2::new(x, y), end);
+                assert_eq!(bench.copy().as_deref(), Some(all.as_str()), "{x} {y}");
+            }
+        }
+        // Below it, it is after it.
+        for y in [text.bottom() + 12.0, cell.bottom() - 1.0] {
+            let at = Pos2::new(text.center().x, y);
+            bench.drag(at, end);
+            let rest = format!("\t{long}\nother\t{long}");
+            assert_eq!(bench.copy().as_deref(), Some(rest.as_str()), "{y}");
+            let start = bench.exact("k").rect.left_center();
+            bench.drag(start, at);
+            assert_eq!(bench.copy().as_deref(), Some("k\tv\nshort"), "{y}");
+        }
+        // A link is clicked where it is, not in the blank of its cell.
+        let blank = cell_rect(&bench, 0, 2);
+        let link = link_rect(&bench, "u");
+        assert!(link.height() < 25.0, "{link:?}");
+        for y in [blank.top() + 3.0, blank.bottom() - 3.0] {
+            bench.link = None;
+            bench.click_at(Pos2::new(link.center().x, y));
+            assert!(bench.link.is_none());
+        }
+        bench.click_at(link.center());
+        assert!(bench.link.is_some());
+    }
+}
+
+#[test]
+fn a_drag_across_uneven_cells_takes_all_of_them() {
+    let long = "<p>one line</p>".repeat(8);
+    let lines = ["one line"; 8].join("\n");
+    let source = format!(
+        "<table><tr><td>a1</td><td>{long}</td><td>c1</td></tr><tr><td>{long}</td><td></td><td>c2</td></tr><tr><td>a3</td><td><img src=x></td><td>{long}</td></tr></table>"
+    );
+    let mut bench = Bench::new(MarkupKind::Html, &source, 900.0, 1_600.0);
+    let first = cell_rect(&bench, 0, 0);
+    let last = cell_rect(&bench, 2, 2);
+    let copied = format!("a1\t{lines}\tc1\n{lines}\t\tc2\na3\t\t{lines}");
+    // Also from a corner of the table and from a little outside of it.
+    for out in [-2.0, 1.0, 8.0] {
+        let out = egui::vec2(out, out);
+        bench.drag(first.min + out, last.max - out);
+        assert_eq!(bench.copy().as_deref(), Some(copied.as_str()), "{out:?}");
+    }
+    // Between two of its texts, a press is in that cell as well.
+    let cell = cell_rect(&bench, 1, 0);
+    let mut tops: Vec<Rect> = bench
+        .last
+        .texts
+        .iter()
+        .filter(|item| cell.contains(item.rect.center()))
+        .map(|item| item.rect)
+        .collect();
+    tops.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    assert_eq!(tops.len(), 8);
+    let between = (tops[2].bottom() + tops[3].top()) / 2.0;
+    assert!(tops[3].top() - tops[2].bottom() > 2.0);
+    bench.drag(
+        Pos2::new(tops[2].left() + 1.0, tops[2].center().y),
+        Pos2::new(tops[2].right(), between),
+    );
+    let taken = bench.copy().expect("a selection");
+    assert!("one line\none line".starts_with(&taken), "{taken:?}");
+}
+
+#[test]
+fn a_press_in_a_cell_of_a_nested_table_is_in_that_cell() {
+    let long = "<p>one line</p>".repeat(6);
+    let lines = ["one line"; 6].join("\n");
+    let source = format!(
+        "<table><tr><td>o1</td><td><table><tr><td>n1</td><td>{long}</td></tr></table></td><td>{long}{long}</td></tr></table>"
+    );
+    let mut bench = Bench::new(MarkupKind::Html, &source, 900.0, 1_200.0);
+    let text = bench.exact("n1").rect;
+    // Above its text in the nested cell, and above the nested table in the
+    // cell that holds it.
+    let end = bench.exact("n1").rect.right_center() + egui::vec2(300.0, 0.0);
+    let outer = cell_rect_around(&bench, text);
+    for y in [text.top() - 20.0, outer.top() + 4.0] {
+        bench.drag(
+            Pos2::new(text.left() + 4.0, y),
+            Pos2::new(end.x.min(outer.right() - 4.0), outer.bottom() - 4.0),
+        );
+        let expected = format!("n1\t{lines}");
+        assert_eq!(bench.copy().as_deref(), Some(expected.as_str()), "{y}");
+    }
+}
+
+#[test]
+fn a_drag_to_the_side_of_a_scrolled_table_ends_in_what_is_on_screen() {
+    let cells = |text: &str| -> String { (0..8).map(|i| format!(" {text}{i} |")).collect() };
+    let source = format!(
+        "|{}\n|{}\n|{}\n",
+        cells("a_long_heading_"),
+        "---|".repeat(8),
+        cells("cell_")
+    );
+    let mut bench = Bench::new(MarkupKind::Markdown, &source, 500.0, 300.0);
+    let row = bench.text("cell_0").rect.center().y;
+    for _ in 0..6 {
+        bench.frame(vec![
+            egui::Event::PointerMoved(Pos2::new(250.0, row)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(-60.0, 0.0),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            },
+        ]);
+    }
+    for _ in 0..10 {
+        bench.frame(Vec::new());
+    }
+    let hidden = bench.last.texts.iter().find(|item| item.text == "cell_0");
+    assert!(hidden.is_none_or(|item| item.rect.right() < 24.0));
+    let shown = |needle: &str| bench.last.texts.iter().any(|item| item.text == needle);
+    assert!(shown("cell_3"));
+    let from = bench.exact("cell_3").rect.right_center();
+    assert!(from.x < 476.0, "{from:?}");
+    bench.drag(from, Pos2::new(-900.0, row));
+    let taken = bench.copy().expect("a selection");
+    assert!(
+        taken.ends_with("cell_3") && !taken.contains("cell_0") && !taken.contains("cell_1"),
+        "{taken:?}"
+    );
+}
+
+/// The outermost cell around `text`: the borders farthest from it above and
+/// below, and nearest on either side that are as tall as the table.
+fn cell_rect_around(bench: &Bench, text: Rect) -> Rect {
+    let (_, _, all) = grid(bench);
+    let edges: Vec<f32> = bench
+        .last
+        .rects
+        .iter()
+        .filter(|item| item.fill == theme::BORDER && item.rect.width() == 1.0)
+        .filter(|item| (item.rect.height() - all.height()).abs() < 2.0)
+        .map(|item| item.rect.left())
+        .collect();
+    let left = edges.iter().copied().filter(|x| *x < text.left());
+    let right = edges.iter().copied().filter(|x| *x > text.right());
+    Rect::from_min_max(
+        Pos2::new(left.fold(f32::MIN, f32::max) + 1.0, all.top() + 1.0),
+        Pos2::new(right.fold(f32::MAX, f32::min), all.bottom() - 1.0),
+    )
+}
+
+#[test]
+fn a_press_in_a_cell_whose_text_is_off_screen_is_in_that_cell() {
+    let long = "words of a long cell ".repeat(150);
+    let source = format!("| k | v |\n|---|---|\n| short | {long} |\n\nAfter it.\n");
+    let mut bench = Bench::new(MarkupKind::Markdown, &source, 500.0, 400.0);
+    let (columns, rows, _) = grid(&bench);
+    assert!(bench.exact("short").rect.top() > 420.0, "off screen");
+    let blank = Pos2::new((columns[0] + columns[1]) / 2.0, rows[1] + 60.0);
+    let into = Pos2::new(columns[1] + 60.0, rows[1] + 60.0);
+    bench.drag(blank, into);
+    let taken = bench.copy().expect("a selection");
+    assert!(taken.starts_with("short\twords of"), "{taken:?}");
+    // Past it, the press is after it.
+    bench.frame(vec![egui::Event::PointerMoved(into)]);
+    bench.focus_view();
+    for _ in 0..3 {
+        bench.key(Key::PageDown);
+    }
+    for _ in 0..30 {
+        bench.frame(Vec::new());
+    }
+    let near = bench.last.texts.iter().find(|item| item.text == "short");
+    assert!(near.is_none_or(|item| item.rect.bottom() < 0.0), "{near:?}");
+    let blank = Pos2::new(blank.x, 150.0);
+    bench.drag(blank, Pos2::new(into.x, 250.0));
+    let taken = bench.copy().expect("a selection");
+    assert!(taken.starts_with("\twords of"), "{taken:?}");
 }
 
 #[test]
