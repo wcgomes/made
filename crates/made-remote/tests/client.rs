@@ -410,6 +410,114 @@ fn second_done_true_is_not_applied() {
 }
 
 #[test]
+fn late_replies_to_a_cancelled_request_are_dropped_and_the_attachment_stays() {
+    let (client, fake) = client();
+    let identity = client.identity();
+    let root = RemotePath::new(b"/project".to_vec()).unwrap();
+    let cancelled = client
+        .request(Operation::List { path: root.clone() }, None)
+        .unwrap();
+    // The request has gone out; only then can its answer arrive late.
+    wait(|| !fake.lock().unwrap().sent.is_empty());
+    client.cancel_request(cancelled);
+    // The listing was already on its way: every one of its frames arrives late.
+    for done in [false, true] {
+        push(
+            &fake,
+            identity.clone(),
+            cancelled,
+            Operation::Listed {
+                path: root.clone(),
+                entries: vec![DirectoryEntry {
+                    path: RemotePath::new(b"/project/a".to_vec()).unwrap(),
+                    kind: EntryKind::File,
+                }],
+                truncated: false,
+                done,
+            },
+        );
+    }
+    // A later request is still answered, so the late frames were all read first.
+    let next = client.request(Operation::Capabilities, None).unwrap();
+    push(
+        &fake,
+        identity,
+        next,
+        Operation::Error {
+            code: ErrorCode::Io,
+        },
+    );
+    let mut answered = None;
+    wait(|| {
+        answered = answered.take().or_else(|| client.poll_reply());
+        answered.is_some() || !client.is_connected()
+    });
+    assert!(
+        client.is_connected(),
+        "a late reply must not end the attachment"
+    );
+    assert_eq!(answered.map(|reply| reply.request_id), Some(next));
+    assert!(
+        client.poll_reply().is_none(),
+        "late frames are not delivered"
+    );
+}
+
+#[test]
+fn a_reply_for_an_id_this_client_never_cancelled_still_ends_the_attachment() {
+    let identity_of = |remote: &RemoteClient| remote.identity();
+    let error = || Operation::Error {
+        code: ErrorCode::Io,
+    };
+    // An id beyond everything issued so far.
+    let (remote, fake) = client();
+    let issued = remote.request(Operation::Capabilities, None).unwrap();
+    push(&fake, identity_of(&remote), issued + 5, error());
+    wait(|| !remote.is_connected());
+    // An internal id no frame of this client ever carried.
+    let (remote, fake) = client();
+    remote.request(Operation::Capabilities, None).unwrap();
+    push(&fake, identity_of(&remote), (1u64 << 63) + 40, error());
+    wait(|| !remote.is_connected());
+    // A second reply to a request that completed normally, not cancelled.
+    let (remote, fake) = client();
+    let completed = remote.request(Operation::Capabilities, None).unwrap();
+    push(&fake, identity_of(&remote), completed, error());
+    wait(|| remote.poll_reply().is_some());
+    assert!(remote.is_connected());
+    push(&fake, identity_of(&remote), completed, error());
+    wait(|| !remote.is_connected());
+}
+
+#[test]
+fn a_reply_delivered_with_the_end_of_the_stream_is_still_delivered() {
+    let (client, fake) = client();
+    let id = client.request(Operation::Close, None).unwrap();
+    let closed = encode(&WireEnvelope::new(
+        client.identity(),
+        id,
+        Operation::Closed { confirmed: true },
+    ))
+    .unwrap();
+    // The data and the end arrive in the same pass of the client's thread.
+    {
+        let mut state = fake.lock().unwrap();
+        state.received.push_back(SshEvent::Data(closed));
+        state.received.push_back(SshEvent::Eof);
+    }
+    let mut reply = None;
+    wait(|| {
+        reply = reply.take().or_else(|| client.poll_reply());
+        reply.is_some()
+    });
+    assert!(matches!(
+        reply.map(|reply| reply.operation),
+        Some(Operation::Closed { confirmed: true })
+    ));
+    wait(|| !client.is_connected());
+}
+
+#[test]
 fn heartbeat_is_not_stuck_behind_a_full_control_queue() {
     assert!(made_remote::client::heartbeat_ready(
         true,

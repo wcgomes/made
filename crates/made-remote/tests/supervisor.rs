@@ -8,16 +8,18 @@ use made_remote::supervisor::NativeSession;
 use made_remote::{
     protocol::*,
     supervisor::{
-        generation_exempt, live_terminal_output, next_snapshot_frame, transport_matches, Lease,
-        VtState, SCROLLBACK_LINES,
+        generation_exempt, live_terminal_output, next_snapshot_frame, reply_frame,
+        transport_matches, writer_loop, Lease, VtState, SCROLLBACK_LINES,
     },
 };
 #[cfg(unix)]
 use made_terminal::PtyOptions;
 use made_terminal::{MouseMode, TerminalCore, TerminalSize};
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::process::Command;
-#[cfg(unix)]
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -71,6 +73,96 @@ fn resnapshot_ends_with_one_done_before_live_output() {
 
 fn only_empty(operation: &Operation) -> bool {
     matches!(operation, Operation::TerminalOutput { data, done: true } if data.as_bytes().is_empty())
+}
+
+fn repeated_claude_session_id() -> Operation {
+    let session = ClaudeSessionInfo {
+        session_id: "twin".into(),
+        pid: 20,
+        cwd: None,
+        activity: ClaudeActivity::Idle,
+        title: String::new(),
+        recency: 1,
+        nested: false,
+    };
+    Operation::ClaudeEvent {
+        snapshot: ClaudeSessionSnapshot {
+            revision: 1,
+            hooks_available: true,
+            sessions: vec![session.clone(), session],
+        },
+    }
+}
+
+fn test_identity() -> Identity {
+    Identity {
+        authority: AuthorityId([3; 16]),
+        tab: TabCapability::random().unwrap(),
+        epoch: 1,
+        generation: 1,
+    }
+}
+
+#[test]
+fn a_frame_the_wire_refuses_is_skipped_and_the_attachment_keeps_writing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (control_tx, control_rx) = mpsc::sync_channel(8);
+    let (data_tx, data_rx) = mpsc::sync_channel(8);
+    let writer = thread::spawn(move || writer_loop(server, control_rx, data_rx));
+    let identity = test_identity();
+    for (id, operation) in [
+        (1, Operation::Ack),
+        (2, repeated_claude_session_id()),
+        (3, Operation::Ack),
+    ] {
+        control_tx
+            .send(WireEnvelope::new(identity.clone(), id, operation))
+            .unwrap();
+    }
+    let mut decoder = FrameDecoder::new();
+    let mut seen = Vec::new();
+    let mut buffer = [0; 4096];
+    while seen.len() < 2 {
+        let read = peer
+            .read(&mut buffer)
+            .expect("the attachment ended after one refused frame");
+        assert!(read > 0, "the attachment ended after one refused frame");
+        let mut offset = 0;
+        while offset < read {
+            let (used, frame) = decoder.push(&buffer[offset..read]).unwrap();
+            offset += used;
+            seen.extend(frame.map(|frame| frame.request_id));
+        }
+    }
+    assert_eq!(seen, [1, 3]);
+    assert!(!writer.is_finished());
+    drop((control_tx, data_tx));
+    writer.join().unwrap();
+}
+
+#[test]
+fn a_reply_the_wire_refuses_becomes_an_error_for_its_request() {
+    let identity = test_identity();
+    let request = WireEnvelope::new(identity.clone(), 9, Operation::ClaudeState);
+    let (frame, as_given) = reply_frame(&request, Operation::Ack);
+    assert!(as_given);
+    assert_eq!(frame.operation, Operation::Ack);
+    let (frame, as_given) = reply_frame(&request, repeated_claude_session_id());
+    assert!(!as_given);
+    assert_eq!(frame.request_id, 9);
+    assert_eq!(
+        frame.operation,
+        Operation::Error {
+            code: ErrorCode::Io
+        }
+    );
+    frame
+        .validate_reply(&request)
+        .expect("the client accepts the Error as the reply");
+    encode(&frame).expect("and it is a frame the wire carries");
 }
 
 #[test]
@@ -161,6 +253,190 @@ fn primary_scrollback_survives_alternate_screen_resnapshot() {
         "primary scrollback missing after resnapshot: screen {:?} history {history:?}",
         restored.screen_text()
     );
+}
+
+// The terminal core enters the alternate screen on `?1049` only; `?47` and
+// `?1047` are ignored by it, so only `?1049` sequences are asserted to enter.
+// `the_primary_is_kept_for_every_mode_the_core_enters_the_alternate_screen_on`
+// compares the retention with the core itself, so a core that starts to honour
+// another mode fails there.
+
+/// What a client that applied `owner`'s resnapshot shows once the program
+/// leaves the alternate screen again: its primary screen and scrollback.
+fn primary_after_leaving(owner: &VtState) -> (String, Vec<String>) {
+    let mut restored =
+        TerminalCore::with_size(TerminalSize { rows: 4, cols: 20 }, SCROLLBACK_LINES);
+    restored.feed(&owner.resnapshot());
+    assert!(
+        restored.alternate_screen(),
+        "the resnapshot must still be on the alternate screen"
+    );
+    restored.feed(b"\x1b[?1049l");
+    assert!(!restored.alternate_screen());
+    let history = restored
+        .history(SCROLLBACK_LINES)
+        .into_iter()
+        .map(|line| line.text)
+        .collect();
+    (restored.screen_text(), history)
+}
+
+fn assert_primary_kept(owner: &VtState, context: &str) {
+    assert!(
+        owner.alternate_screen(),
+        "{context}: the sequence must enter the alternate screen"
+    );
+    let (screen, history) = primary_after_leaving(owner);
+    assert!(
+        screen.contains("line-5") && history.iter().any(|line| line.contains("line-0")),
+        "{context}: primary lost, screen {screen:?} history {history:?}"
+    );
+}
+
+const PRIMARY_TEXT: &[u8] = b"line-0\r\nline-1\r\nline-2\r\nline-3\r\nline-4\r\nline-5";
+
+#[test]
+fn every_sequence_that_enters_the_alternate_screen_keeps_the_primary() {
+    for sequence in [
+        &b"\x1b[?1049h"[..],
+        b"\x1b[?1;1049h",
+        b"\x1b[?1049;1h",
+        b"\x1b[?47;1049h",
+        b"\x1b[?1047;1049;1h",
+        b"\x1b[?1000;1006;1049h",
+        b"\x1b[?001049h",
+        // CAN aborts the first sequence; the second one starts afresh.
+        b"\x1b[?25\x18\x1b[?1049h",
+        // A C0 control runs inside a sequence without ending it.
+        b"\x1b[?10\x0749h",
+    ] {
+        let mut owner = VtState::new(4, 20);
+        owner.feed(PRIMARY_TEXT);
+        owner.feed(sequence);
+        owner.feed(b"ALT");
+        assert_primary_kept(&owner, &format!("{sequence:?}"));
+    }
+}
+
+#[test]
+fn the_primary_is_kept_for_every_mode_the_core_enters_the_alternate_screen_on() {
+    let mut entering = Vec::new();
+    for mode in 0..=2100u32 {
+        for sequence in [
+            format!("\x1b[?{mode}h"),
+            format!("\x1b[?1;{mode}h"),
+            format!("\x1b[?{mode};25h"),
+        ] {
+            let mut core =
+                TerminalCore::with_size(TerminalSize { rows: 4, cols: 20 }, SCROLLBACK_LINES);
+            core.feed(PRIMARY_TEXT);
+            core.feed(sequence.as_bytes());
+            let mut owner = VtState::new(4, 20);
+            owner.feed(PRIMARY_TEXT);
+            owner.feed(sequence.as_bytes());
+            assert_eq!(owner.alternate_screen(), core.alternate_screen());
+            if core.alternate_screen() {
+                entering.push(mode);
+                assert_primary_kept(&owner, &sequence);
+            }
+        }
+    }
+    entering.dedup();
+    assert!(entering.contains(&1049), "{entering:?}");
+}
+
+#[test]
+fn a_sequence_split_at_every_byte_still_keeps_the_primary() {
+    for sequence in [
+        &b"\x1b[?1049h"[..],
+        b"\x1b[?1;1049h",
+        b"\x1b[?25;47;1049;1h",
+    ] {
+        for split in 0..=sequence.len() {
+            let mut owner = VtState::new(4, 20);
+            owner.feed(PRIMARY_TEXT);
+            owner.feed(&sequence[..split]);
+            owner.feed(&sequence[split..]);
+            owner.feed(b"ALT");
+            assert_primary_kept(&owner, &format!("{sequence:?} split at {split}"));
+        }
+        // One byte per read, as a slow pipe delivers it.
+        let mut owner = VtState::new(4, 20);
+        owner.feed(PRIMARY_TEXT);
+        for byte in sequence {
+            owner.feed(&[*byte]);
+        }
+        assert_primary_kept(&owner, &format!("{sequence:?} byte by byte"));
+    }
+}
+
+#[test]
+fn several_enter_and_exit_pairs_in_one_buffer_keep_the_primary_of_the_last_entry() {
+    let mut owner = VtState::new(4, 20);
+    let mut buffer = Vec::new();
+    buffer.extend_from_slice(b"first-0\r\nfirst-1\r\nfirst-2\r\n");
+    buffer.extend_from_slice(b"\x1b[?1049hALT-ONE\x1b[?1049l");
+    buffer.extend_from_slice(b"second-0\r\nsecond-1\r\n");
+    buffer.extend_from_slice(b"\x1b[?1;1049hALT-TWO\x1b[?1049l");
+    buffer.extend_from_slice(b"line-0\r\nline-1\r\nline-2\r\nline-3\r\nline-4\r\nline-5");
+    buffer.extend_from_slice(b"\x1b[?1;1049hALT-THREE");
+    owner.feed(&buffer);
+    assert_primary_kept(&owner, "last of three pairs");
+    let (screen, history) = primary_after_leaving(&owner);
+    assert!(
+        !screen.contains("ALT") && !history.iter().any(|line| line.contains("ALT")),
+        "alternate-screen content must not reach the primary: {screen:?} {history:?}"
+    );
+    assert!(
+        history.iter().any(|line| line.contains("first-0")),
+        "output from before the earlier pairs stays in the scrollback: {history:?}"
+    );
+}
+
+#[test]
+fn resnapshot_on_the_primary_screen_holds_what_was_printed_since_the_last_escape() {
+    let mut owner = VtState::new(4, 20);
+    owner.feed(b"\x1b[1mhead\x1b[0m\r\n");
+    owner.feed(b"plain tail without any escape");
+    let mut restored =
+        TerminalCore::with_size(TerminalSize { rows: 4, cols: 20 }, SCROLLBACK_LINES);
+    restored.feed(&owner.resnapshot());
+    assert!(!restored.alternate_screen());
+    let screen = restored.screen_text();
+    assert!(
+        screen.contains("head") && screen.contains("plain tail"),
+        "got {screen:?}"
+    );
+}
+
+/// One 64 KiB read of syntax-highlighted output holds thousands of escape
+/// sequences. Each used to copy the whole scrollback, which held the single
+/// supervisor loop for minutes while heartbeats and input waited.
+#[test]
+fn feeding_thousands_of_escapes_over_a_full_scrollback_does_not_stall() {
+    let mut owner = VtState::new(40, 120);
+    let mut history = Vec::new();
+    for line in 0..12_000 {
+        history.extend_from_slice(
+            format!("conversation line {line} with some words in it\r\n").as_bytes(),
+        );
+    }
+    owner.feed(&history);
+    let mut read = Vec::new();
+    for word in 0..2_000 {
+        read.extend_from_slice(
+            format!("\x1b[38;5;{}mword{word}\x1b[39m ", 16 + word % 200).as_bytes(),
+        );
+    }
+    // Timed on a thread so a regression fails after 5 s instead of minutes.
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        owner.feed(&read);
+        let _ = done.send(());
+    });
+    finished
+        .recv_timeout(Duration::from_secs(5))
+        .expect("feeding 4,000 escape sequences stalled for over 5 s");
 }
 
 #[test]
@@ -1115,4 +1391,420 @@ fn browser_reaches_the_attached_client_and_is_dropped_while_detached() {
     }
     assert!(resnapshot_done, "the reattach resnapshot completed");
     session.close(stream);
+}
+
+#[cfg(unix)]
+mod frontend_exit {
+    //! The real `made-remote --stdio` frontend between a pipe pair (what sshd
+    //! provides) and a real supervisor.
+    use super::*;
+    use made_remote::supervisor::{
+        capability_bytes, read_envelope, runtime_directory, write_envelope, ChildLaunch, Endpoint,
+        Supervisor,
+    };
+    use std::ffi::OsString;
+    use std::path::Path;
+    use std::process::{Child, ChildStdin, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    struct Setup {
+        _temp: tempfile::TempDir,
+        identity: Identity,
+        endpoint: Endpoint,
+        runner: Option<thread::JoinHandle<Result<(), ErrorCode>>>,
+        home: std::path::PathBuf,
+    }
+
+    struct Frontend {
+        child: Child,
+        stdin: Option<ChildStdin>,
+        stdout: Arc<Mutex<Vec<u8>>>,
+        reader: Option<thread::JoinHandle<()>>,
+        stderr: std::path::PathBuf,
+    }
+
+    fn raw_attach(setup: &Setup, epoch: u64) -> TcpStreamGuard {
+        use std::io::Write;
+        let mut identity = setup.identity.clone();
+        identity.epoch = epoch;
+        let mut stream = std::net::TcpStream::connect(setup.endpoint.addr).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .write_all(&capability_bytes(&identity).unwrap())
+            .unwrap();
+        stream.write_all(&identity.authority.0).unwrap();
+        stream.write_all(&identity.epoch.to_be_bytes()).unwrap();
+        let first = if epoch == 1 {
+            Operation::Open {
+                directory: RemotePath::new(
+                    setup
+                        .home
+                        .join("work")
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .to_vec(),
+                )
+                .unwrap(),
+                target: LaunchTarget::Shell,
+                rows: 24,
+                cols: 80,
+            }
+        } else {
+            Operation::Attach { rows: 24, cols: 80 }
+        };
+        write_envelope(&mut stream, &WireEnvelope::new(identity, 1, first)).unwrap();
+        loop {
+            let frame = read_envelope(&mut stream).expect("attach reply");
+            if matches!(frame.operation, Operation::Attached) {
+                break;
+            }
+        }
+        TcpStreamGuard(stream)
+    }
+
+    struct TcpStreamGuard(std::net::TcpStream);
+
+    fn setup() -> Setup {
+        let temp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(temp.path()).unwrap();
+        let workspace = home.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        // The frontend resolves its data directory from this HOME alone.
+        let mut inputs =
+            made_platform::PathsInputs::from_env(made_platform::PlatformFamily::current());
+        inputs.home = Some(home.clone());
+        inputs.xdg_data_home = None;
+        inputs.xdg_state_home = None;
+        inputs.xdg_config_home = None;
+        inputs.xdg_runtime_dir = None;
+        let paths = made_platform::AppPaths::resolve(&inputs).unwrap();
+        let identity = Identity {
+            authority: AuthorityId::random().unwrap(),
+            tab: TabCapability::random().unwrap(),
+            epoch: 1,
+            generation: 1,
+        };
+        let runtime = runtime_directory(&paths.data_dir, &identity).unwrap();
+        made_platform::ensure_private_directory(&runtime).unwrap();
+        let first = WireEnvelope::new(
+            identity.clone(),
+            1,
+            Operation::Open {
+                directory: RemotePath::new(workspace.as_os_str().as_encoded_bytes().to_vec())
+                    .unwrap(),
+                target: LaunchTarget::Shell,
+                rows: 24,
+                cols: 80,
+            },
+        );
+        let env: Vec<(OsString, OsString)> = vec![
+            ("HOME".into(), home.clone().into()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("TERM".into(), "xterm-256color".into()),
+        ];
+        let supervisor = Supervisor::create(
+            &first,
+            runtime.clone(),
+            &paths.data_dir,
+            Path::new(env!("CARGO_BIN_EXE_made-remote")),
+            ChildLaunch {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "printf LAST-BYTES; sleep 60".into()],
+                cwd: workspace,
+                env,
+            },
+            None,
+        )
+        .expect("supervisor create");
+        let runner = thread::spawn(move || supervisor.run());
+        let limit = Instant::now() + Duration::from_secs(15);
+        let endpoint: Endpoint = loop {
+            assert!(Instant::now() < limit, "endpoint.json was never published");
+            if let Ok(bytes) = std::fs::read(runtime.join("endpoint.json")) {
+                break serde_json::from_slice(&bytes).expect("endpoint");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let setup = Setup {
+            _temp: temp,
+            identity,
+            endpoint,
+            runner: Some(runner),
+            home,
+        };
+        // The first attachment Opens the session and then goes away.
+        drop(raw_attach(&setup, 1));
+        thread::sleep(Duration::from_millis(200));
+        setup
+    }
+
+    impl Setup {
+        /// Starts the real frontend and waits until it is attached.
+        fn frontend(&self, epoch: u64) -> Frontend {
+            let stderr = self.home.join(format!("frontend-{epoch}.err"));
+            let mut child = Command::new(env!("CARGO_BIN_EXE_made-remote"))
+                .arg("--stdio")
+                .env_clear()
+                .env("HOME", &self.home)
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(std::fs::File::create(&stderr).unwrap())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+            let mut identity = self.identity.clone();
+            identity.epoch = epoch;
+            write_envelope(
+                &mut stdin,
+                &WireEnvelope::new(identity, 1, Operation::Attach { rows: 24, cols: 80 }),
+            )
+            .unwrap();
+            let collected = Arc::new(Mutex::new(Vec::new()));
+            let sink = collected.clone();
+            let reader = thread::spawn(move || {
+                use std::io::Read;
+                let mut buffer = [0u8; 8192];
+                while let Ok(read) = stdout.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    sink.lock().unwrap().extend_from_slice(&buffer[..read]);
+                }
+            });
+            let frontend = Frontend {
+                child,
+                stdin: Some(stdin),
+                stdout: collected,
+                reader: Some(reader),
+                stderr,
+            };
+            let limit = Instant::now() + Duration::from_secs(15);
+            while !frontend.frames().iter().any(|frame| {
+                matches!(
+                    frame.operation,
+                    Operation::TerminalOutput { done: true, .. }
+                )
+            }) {
+                assert!(
+                    Instant::now() < limit,
+                    "the frontend never finished attaching"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            frontend
+        }
+
+        fn close(mut self, stream: TcpStreamGuard) {
+            let mut stream = stream.0;
+            let mut identity = self.identity.clone();
+            identity.epoch = 3;
+            let _ = write_envelope(
+                &mut stream,
+                &WireEnvelope::new(identity, 9_999, Operation::Close),
+            );
+            if let Some(runner) = self.runner.take() {
+                let _ = runner.join();
+            }
+        }
+    }
+
+    impl Frontend {
+        fn frames(&self) -> Vec<WireEnvelope> {
+            let bytes = self.stdout.lock().unwrap().clone();
+            let mut decoder = FrameDecoder::new();
+            let mut frames = Vec::new();
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let Ok((used, frame)) = decoder.push(&bytes[offset..]) else {
+                    break;
+                };
+                offset += used;
+                frames.extend(frame);
+            }
+            frames
+        }
+
+        /// How the frontend ended within `within`, with whatever it wrote to
+        /// stderr; `None` when it is still running.
+        fn ended_within(&mut self, within: Duration) -> Option<(Option<i32>, String)> {
+            let limit = Instant::now() + within;
+            while Instant::now() < limit {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    let stderr = std::fs::read_to_string(&self.stderr).unwrap_or_default();
+                    return Some((status.code(), stderr));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            None
+        }
+
+        fn finish(mut self) -> Vec<WireEnvelope> {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+            self.frames()
+        }
+    }
+
+    #[test]
+    fn the_frontend_ends_promptly_when_the_supervisor_closes_the_socket() {
+        let setup = setup();
+        let mut frontend = setup.frontend(2);
+        // A newer attachment replaces this one: the supervisor closes its
+        // socket. The client writes nothing more and its stdin stays open.
+        let newer = raw_attach(&setup, 3);
+        let ended = frontend.ended_within(Duration::from_secs(1));
+        let stdin_open = frontend.stdin.is_some();
+        let frames = frontend.finish();
+        let (code, stderr) = ended.expect("the frontend stayed up after the supervisor closed it");
+        assert!(stdin_open);
+        assert_eq!(code, Some(1));
+        assert!(
+            stderr.contains("attachment ended: supervisor closed, UnexpectedEof"),
+            "{stderr:?}"
+        );
+        assert!(
+            made_platform::ssh::classify_ssh_stderr(stderr.as_bytes()).kind()
+                == made_platform::ssh::SshFailureKind::Io
+        );
+        // Everything sent before the close reached stdout.
+        let output: Vec<u8> = frames
+            .iter()
+            .filter_map(|frame| match &frame.operation {
+                Operation::TerminalOutput { data, .. } => Some(data.as_bytes().to_vec()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(output.windows(10).any(|window| window == b"LAST-BYTES"));
+        setup.close(newer);
+    }
+
+    #[test]
+    fn a_confirmed_close_ends_the_frontend_cleanly_without_a_client_write_after_it() {
+        let setup = setup();
+        let mut frontend = setup.frontend(2);
+        let mut identity = setup.identity.clone();
+        identity.epoch = 2;
+        let mut stdin = frontend.stdin.take().unwrap();
+        write_envelope(
+            &mut stdin,
+            &WireEnvelope::new(identity, 2, Operation::Close),
+        )
+        .unwrap();
+        // stdin stays open: only the supervisor's end can finish the frontend.
+        let ended = frontend.ended_within(Duration::from_secs(2));
+        let frames = frontend.finish();
+        drop(stdin);
+        let (code, stderr) = ended.expect("the frontend stayed up after Closed");
+        assert_eq!(code, Some(0), "{stderr:?}");
+        assert_eq!(stderr, "");
+        assert!(frames
+            .iter()
+            .any(|frame| matches!(frame.operation, Operation::Closed { confirmed: true })));
+    }
+
+    #[test]
+    fn a_session_that_is_gone_ends_the_attach_with_its_own_exit_code_and_marker() {
+        let home = tempfile::tempdir().unwrap();
+        let identity = Identity {
+            authority: AuthorityId::random().unwrap(),
+            tab: TabCapability::random().unwrap(),
+            epoch: 2,
+            generation: 1,
+        };
+        let mut child = Command::new(env!("CARGO_BIN_EXE_made-remote"))
+            .arg("--stdio")
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        write_envelope(
+            &mut stdin,
+            &WireEnvelope::new(identity, 1, Operation::Attach { rows: 24, cols: 80 }),
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(76));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.trim(), "MADE-SESSION-UNAVAILABLE");
+        assert_eq!(
+            made_platform::ssh::classify_ssh_stderr(stderr.as_bytes()).kind(),
+            made_platform::ssh::SshFailureKind::SessionUnavailable
+        );
+    }
+
+    #[test]
+    fn only_a_missing_endpoint_of_an_attach_is_a_gone_session() {
+        let home = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(home.path()).unwrap();
+        let mut inputs =
+            made_platform::PathsInputs::from_env(made_platform::PlatformFamily::current());
+        inputs.home = Some(home_path.clone());
+        inputs.xdg_data_home = None;
+        inputs.xdg_state_home = None;
+        inputs.xdg_config_home = None;
+        inputs.xdg_runtime_dir = None;
+        let paths = made_platform::AppPaths::resolve(&inputs).unwrap();
+        let identity = Identity {
+            authority: AuthorityId::random().unwrap(),
+            tab: TabCapability::random().unwrap(),
+            epoch: 2,
+            generation: 1,
+        };
+        // The endpoint is a symlink: the private reader refuses it, which is
+        // an error and not an absent endpoint.
+        let runtime = runtime_directory(&paths.data_dir, &identity).unwrap();
+        made_platform::ensure_private_directory(&runtime).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", runtime.join("endpoint.json")).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_made-remote"))
+            .arg("--stdio")
+            .env_clear()
+            .env("HOME", &home_path)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        write_envelope(
+            &mut stdin,
+            &WireEnvelope::new(identity, 1, Operation::Attach { rows: 24, cols: 80 }),
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("MADE-SESSION-UNAVAILABLE"));
+    }
+
+    #[test]
+    fn the_client_ending_stdin_still_flushes_and_exits_cleanly() {
+        let setup = setup();
+        let mut frontend = setup.frontend(2);
+        drop(frontend.stdin.take());
+        let (code, stderr) = frontend
+            .ended_within(Duration::from_secs(2))
+            .expect("the frontend ignored the end of stdin");
+        assert_eq!(code, Some(0), "{stderr:?}");
+        assert_eq!(stderr, "");
+        let frames = frontend.finish();
+        assert!(frames
+            .iter()
+            .any(|frame| matches!(frame.operation, Operation::Attached)));
+        let keeper = raw_attach(&setup, 3);
+        setup.close(keeper);
+    }
 }
