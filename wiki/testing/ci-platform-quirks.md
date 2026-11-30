@@ -6,7 +6,9 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 
 - conhost and PowerShell emit a cursor-position DSR (`ESC[6n`) at startup and block until the terminal replies `ESC[1;1R`; answer every query, including ones that arrive after commands are queued, or the shell never reaches a prompt. Scan with a carry buffer across reads so a query split between reads is not missed.
 - Whole-line harness input uses CRLF on Windows; the product's physical-Enter encoding is one `\r`. Keep the test submission distinct from the product encoding.
-- Coverage: [`pty.rs`](../../crates/made-terminal/tests/pty.rs) `answer_console_dsr`/`settle_console`, [`shell_integration.rs`](../../crates/made-platform/tests/shell_integration.rs), [`contract.rs`](../../crates/made-platform/tests/contract.rs).
+- The ConPTY output pipe stays open until the pseudoconsole closes, so the reader gets no EOF after the child exits (`PtySession::reader_ends_with_child` is false on Windows, [`lib.rs`](../../crates/made-platform/src/lib.rs)); `PtyProcess::poll` in [`pty.rs`](../../crates/made-terminal/src/pty.rs) therefore reports `Exited` once output has been quiet for `exit_output_quiet` (150 ms) after the exit, never while a read chunk is still in flight. Do not drop this wait as redundant with the exit monitor: output still in flight would be lost.
+- `exit_output_ceiling` (500 ms, all platforms) caps the wait for any reader that stays open after the exit (a surviving descendant on Unix, continuous output on ConPTY), and applies only once nothing is in flight. Output can still be cut when it arrives past the ceiling, or after a quiet gap longer than `exit_output_quiet` on ConPTY. The 150 ms is empirical: exercised only on Windows CI runners, not native interactive use.
+- Coverage: [`pty.rs`](../../crates/made-terminal/tests/pty.rs) `answer_console_dsr`/`settle_console`, [`shell_integration.rs`](../../crates/made-platform/tests/shell_integration.rs), [`contract.rs`](../../crates/made-platform/tests/contract.rs). Exit settling: scripted non-ending-reader tests `a_reader_that_never_ends_*`/`where_the_reader_never_ends_*` (all platforms) and the Windows-only real-ConPTY `a_clean_exit_is_reported_after_its_output_without_waiting_for_the_ceiling` in [`tests/pty.rs`](../../crates/made-terminal/tests/pty.rs).
 
 ## Windows GUI subsystem
 
@@ -29,6 +31,17 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 
 - FSEvents reports access/atime and metadata-only changes (`INODE_META_MOD`), including chmod and touch. Preview refresh ignores both, so permission-only changes do not re-read while content writes still do. This is intentional; the preview can remain stale until the next content event or explicit refresh.
 - Source: [`preview_refresh.rs`](../../crates/made-explorer/src/preview_refresh.rs) `is_content_event`; tests: [`preview_refresh.rs`](../../crates/made-explorer/tests/preview_refresh.rs).
+
+## macOS pipe inheritance
+
+- std creates pipes non-atomically on macOS (`pipe()`, then a later `CLOEXEC`), so a process spawned concurrently by another thread can inherit another child's pipe write end. The pipe then never reaches EOF while that process lives, and a runner that waits for EOF stalls to its deadline though the child exited.
+- `GitRunner` and the two `claude agents --json` runners (`run_with_timeout` in `claude.rs` and in the app's `agents.rs`) therefore read through `ChildPipe` until the child exits and drain what is left instead of waiting for EOF. Another EOF-waiting spawn site is still exposed: `probe_opencode_version` in `detach.rs` joins a `read_to_end` reader after the child exits, so a holder of its pipe stalls it.
+- Source: [`git.rs`](../../crates/made-remote/src/git.rs) `Capture`, [`claude.rs`](../../crates/made-remote/src/claude.rs) and [`agents.rs`](../../crates/made-app/src/integrations/claude_code/agents.rs) `run_with_timeout`, [`pipe.rs`](../../crates/made-platform/src/pipe.rs) `ChildPipe`.
+
+## macOS FSEvents pre-stream events
+
+- FSEvents can deliver events for changes made just before a stream opened (a just-created tree's events were seen about 150 ms later) to the new stream, so a rescan-count test must not assume silence. First settle the tree: write a marker under a subscribed directory and wait for its event, which arrives after everything created before it.
+- Example: [`watch_dirs.rs`](../../crates/made-remote/tests/watch_dirs.rs) `a_burst_of_registrations_is_followed_by_one_rescan`.
 
 ## Canonical path spelling
 

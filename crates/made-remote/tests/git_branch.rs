@@ -2000,6 +2000,39 @@ fn a_started_write_is_never_killed_for_taking_long_and_is_reported_pending() {
     assert_eq!(head(&repository), "main");
 }
 
+/// A caller that panics while a write runs leaves nothing that stops git: its
+/// output is still read, more of it than a pipe holds included.
+#[cfg(unix)]
+#[test]
+fn a_write_whose_caller_panics_is_not_cut_short_by_its_output() {
+    if isolated("a_write_whose_caller_panics_is_not_cut_short_by_its_output") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repository = fixture(&base);
+    let chatty = script(
+        &base,
+        "chatty-git.sh",
+        "#!/bin/sh\ncase \"$*\" in *' branch '*) sleep 0.6; head -c 300000 /dev/zero || exit 9; head -c 300000 /dev/zero >&2 || exit 9 ;; esac\nexec git \"$@\"\n",
+    );
+    let runner = GitRunner::with_limits(&chatty, GitLimits::UNBOUNDED);
+    let on_pending = || panic!("the caller fails");
+    let control = WriteControl {
+        soft_deadline: Some(Duration::from_millis(200)),
+        on_pending: Some(&on_pending),
+        abort: None,
+    };
+    let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runner.write_branch_with(&repository, &delete("fix-b"), &control)
+    }));
+    assert!(written.is_err(), "{written:?}");
+    assert!(
+        !branches(&repository).contains("fix-b"),
+        "git was cut short"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn shutdown_abandons_a_running_write_by_killing_its_whole_process_group() {
@@ -2565,15 +2598,16 @@ fn a_descendant_holding_git_s_pipes_stalls_neither_a_read_nor_a_write() {
     assert!(pid_is_gone(&write_pid), "the write's holder survived");
 }
 
-// --- round four: incomplete output, quitting during the reads before a write ----------
+// --- round four: pipe holders outside git's group, quitting during the reads before a write ----------
 
-/// A pipe holder in its own session (so the sweep of git's process group
-/// misses it) makes a read fail rather than look like an empty success, and
-/// a write keep git's exit status with a note that its output is incomplete.
+/// A pipe holder in its own session, which the sweep of git's process group
+/// misses, as a process another thread starts is when it inherits the pipes:
+/// what git wrote before it exited is the whole output, of a read and of a
+/// write, and nobody waits for the holder.
 #[cfg(unix)]
 #[test]
-fn a_pipe_holder_outside_git_s_group_fails_a_read_and_flags_a_write() {
-    if isolated("a_pipe_holder_outside_git_s_group_fails_a_read_and_flags_a_write") {
+fn a_pipe_holder_outside_git_s_group_stalls_neither_a_read_nor_a_write() {
+    if isolated("a_pipe_holder_outside_git_s_group_stalls_neither_a_read_nor_a_write") {
         return;
     }
     let perl = Command::new("perl")
@@ -2592,7 +2626,7 @@ fn a_pipe_holder_outside_git_s_group_fails_a_read_and_flags_a_write() {
     let write_pid = base.join("session-write.pid");
     let holder = |pid: &Path| {
         format!(
-            "perl -MPOSIX -e 'exit 0 if fork; POSIX::setsid(); open(F, \">{}\"); print F $$; close F; sleep 30'",
+            "perl -MPOSIX -e 'exit 0 if fork; POSIX::setsid(); open(F, \">{0}\"); print F $$; close F; sleep 30'; while [ ! -s '{0}' ]; do sleep 0.05; done",
             pid.display()
         )
     };
@@ -2600,27 +2634,22 @@ fn a_pipe_holder_outside_git_s_group_fails_a_read_and_flags_a_write() {
         &base,
         "session-git.sh",
         &format!(
-            "#!/bin/sh\ncase \"$*\" in\n*for-each-ref*) {read}; exit 0 ;;\n*' branch '*) {write}; exit 0 ;;\nesac\nexec git \"$@\"\n",
+            "#!/bin/sh\ncase \"$*\" in\n*for-each-ref*) {read} ;;\n*' branch '*) {write} ;;\nesac\nexec git \"$@\"\n",
             read = holder(&read_pid),
             write = holder(&write_pid)
         ),
     );
     let runner = GitRunner::with_limits(&holding, GitLimits::BOUNDED);
+    let listed = GitRunner::with_limits("git", GitLimits::BOUNDED).read_branches(&repository);
+    assert!(matches!(listed, BranchListRead::Ready(_)), "{listed:?}");
     let started = Instant::now();
-    assert!(
-        matches!(
-            runner.read_branches(&repository),
-            BranchListRead::Unavailable { .. }
-        ),
-        "an unclosed pipe looked like an empty list"
-    );
+    assert_eq!(runner.read_branches(&repository), listed);
     let outcome = runner.write_branch(&repository, &delete("fix-b"));
     assert!(started.elapsed() < Duration::from_secs(8));
-    let BranchOutcome::DoneWithWarning { message } = outcome else {
-        panic!("git's real exit status was lost: {outcome:?}");
-    };
-    assert!(message.contains("incomplete"), "{message}");
+    assert_eq!(outcome, BranchOutcome::Done);
+    assert!(!branches(&repository).contains("fix-b"));
     for pid_file in [&read_pid, &write_pid] {
+        assert!(!pid_is_gone(pid_file), "the holder held nothing");
         if let Ok(pid) = fs::read_to_string(pid_file) {
             let _ = Command::new("kill").args(["-9", pid.trim()]).output();
         }

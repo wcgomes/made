@@ -3,6 +3,7 @@
 //! [`crate::git_branch`] and the fixed discard operations of
 //! [`crate::git_discard`], run by the same runner; there is no arbitrary argv
 //! entry point.
+use made_platform::ChildPipe;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -10,7 +11,7 @@ use std::{
     io::{self, Read},
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{atomic::AtomicBool, mpsc, Mutex, OnceLock, PoisonError},
+    sync::{atomic::AtomicBool, Mutex, OnceLock, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -663,6 +664,12 @@ impl From<GitRunError> for io::Error {
     }
 }
 
+impl From<io::Error> for GitRunError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 /// Metadata availability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataStatus {
@@ -1157,12 +1164,15 @@ impl GitRunner {
         if use_current_dir {
             process.current_dir(directory);
         }
-        let mut child = StartedGit {
+        let mut started = StartedGit {
             child: process.spawn().map_err(GitRunError::Spawn)?,
+            captures: Vec::with_capacity(2),
             write,
             abort: run.abort,
         };
-        let child = &mut child.child;
+        let StartedGit {
+            child, captures, ..
+        } = &mut started;
         let stdout = child
             .stdout
             .take()
@@ -1171,87 +1181,32 @@ impl GitRunner {
             .stderr
             .take()
             .ok_or_else(|| GitRunError::Io(io::Error::other("git stderr missing")))?;
-        let (tx, rx) = mpsc::sync_channel(2);
-        for (is_stdout, stream) in [
-            (true, Box::new(stdout) as Box<dyn Read + Send>),
-            (false, Box::new(stderr) as Box<dyn Read + Send>),
-        ] {
-            let tx = tx.clone();
-            let max_output_bytes = run.max_output_bytes;
-            let truncate = run.truncate_output;
-            thread::spawn(move || {
-                let mut stream = stream;
-                let mut bytes = Vec::new();
-                let result = match max_output_bytes {
-                    Some(limit) => {
-                        match stream
-                            .by_ref()
-                            .take(limit.saturating_add(1))
-                            .read_to_end(&mut bytes)
-                        {
-                            Ok(_) if bytes.len() as u64 > limit && truncate => {
-                                // A write must not be killed halfway for being
-                                // chatty: keep the first `limit` bytes and
-                                // drain the rest.
-                                bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-                                match io::copy(&mut stream, &mut io::sink()) {
-                                    Ok(_) => Ok(bytes),
-                                    Err(error) => Err(GitRunError::Io(error)),
-                                }
-                            }
-                            Ok(_) if bytes.len() as u64 > limit => Err(GitRunError::OutputLimit),
-                            Ok(_) => Ok(bytes),
-                            Err(error) => Err(GitRunError::Io(error)),
-                        }
-                    }
-                    None => match stream.read_to_end(&mut bytes) {
-                        Ok(_) => Ok(bytes),
-                        Err(error) => Err(GitRunError::Io(error)),
-                    },
-                };
-                let _ = tx.send((is_stdout, result));
-            });
+        let pipes = [ChildPipe::stdout(stdout), ChildPipe::stderr(stderr)];
+        for pipe in pipes {
+            match pipe {
+                Ok(pipe) => captures.push(Capture::new(Some(pipe))),
+                // A started write is never killed for a stream error: that
+                // stream is closed as empty and git is waited for.
+                Err(_) if write => captures.push(Capture::new(None)),
+                Err(error) => {
+                    made_platform::kill_child_and_group(child);
+                    return Err(GitRunError::Io(error));
+                }
+            }
         }
-        drop(tx);
         let pid = child.id();
-        let mut output = None;
-        let mut error_output = None;
-        let mut streams = 0;
         let mut status = None;
         let mut exited_at: Option<Instant> = None;
         let mut swept = false;
         let mut reported = false;
         let mut wait_failed = false;
-        let result = loop {
-            if run
-                .abort
+        let aborted = || {
+            run.abort
                 .is_some_and(|abort| abort.load(std::sync::atomic::Ordering::SeqCst))
-            {
+        };
+        let result = 'run: loop {
+            if aborted() {
                 break Err(GitRunError::Aborted);
-            }
-            match rx.try_recv() {
-                Ok((is_stdout, Ok(bytes))) => {
-                    streams += 1;
-                    if is_stdout {
-                        output = Some(bytes);
-                    } else {
-                        error_output = Some(bytes);
-                    }
-                }
-                Ok((is_stdout, Err(error))) => {
-                    // A started write is never killed for a stream error: that
-                    // stream is closed as empty and git is waited for.
-                    if !write {
-                        break Err(error);
-                    }
-                    streams += 1;
-                    if is_stdout {
-                        output = Some(Vec::new());
-                    } else {
-                        error_output = Some(Vec::new());
-                    }
-                }
-                Err(_) => {}
             }
             if status.is_none() {
                 match child.try_wait() {
@@ -1266,28 +1221,54 @@ impl GitRunner {
                     }
                 }
             }
+            // Everything git wrote before it exited is in the pipes by now, so
+            // what is read after the exit was seen is the whole output. No end
+            // of file is awaited for that where it is not needed: any other
+            // process holding a write end keeps one from coming.
+            let stop = || {
+                aborted()
+                    || deadline.is_some_and(|limit| Instant::now() >= limit)
+                    || exited_at.is_some_and(|at| at.elapsed() >= PIPE_ABANDON)
+            };
+            let mut progressed = false;
+            let mut dry = true;
+            for capture in captures.iter_mut() {
+                match capture.read_available(run.max_output_bytes, run.truncate_output, &stop) {
+                    Ok(read) => {
+                        progressed |= read.progressed;
+                        dry &= read.dry;
+                    }
+                    Err(error) if !write => break 'run Err(error),
+                    // As above: closed as empty, and git is waited for.
+                    Err(_) => capture.close_as_empty(),
+                }
+            }
             if let (Some(exit), Some(at)) = (status, exited_at) {
                 let waited = at.elapsed();
+                let complete = dry && captures.iter().all(Capture::settled);
+                let ended = captures.iter().all(Capture::ended);
                 // A descendant that inherited the pipes can keep them open
-                // after git exited: sweep what is left of git's group, and
-                // stop waiting for the pipes if even that does not close them.
-                if streams < 2 && !swept && waited >= PIPE_GRACE {
+                // after git exited: sweep what is left of git's group. One of a
+                // write has a moment to end by itself.
+                let held = !ended && (waited >= PIPE_GRACE || (complete && !write));
+                if held && !swept {
                     swept = true;
                     made_platform::kill_reaped_child_group(pid);
                 }
-                if streams == 2 || waited >= PIPE_ABANDON {
-                    // A pipe that never closed (its holder left git's group):
-                    // the output is incomplete.
-                    let incomplete = streams < 2;
-                    if incomplete && !write {
+                // Stop waiting for what is still held when even that does not
+                // help (the holder left git's group, or never was in it).
+                if complete && (ended || held) || waited >= PIPE_ABANDON {
+                    if !complete && !write {
                         break Err(GitRunError::Io(io::Error::other(
                             "git's output did not close after it exited",
                         )));
                     }
-                    let mut stderr = String::from_utf8_lossy(&error_output.unwrap_or_default())
+                    let mut captured = captures.iter_mut().map(|c| std::mem::take(&mut c.bytes));
+                    let stdout = captured.next().unwrap_or_default();
+                    let mut stderr = String::from_utf8_lossy(&captured.next().unwrap_or_default())
                         .trim()
                         .to_owned();
-                    if incomplete {
+                    if !complete {
                         stderr.push_str(" (output incomplete)");
                     }
                     break if exit.success()
@@ -1296,9 +1277,9 @@ impl GitRunner {
                         || run.any_exit_is_output
                     {
                         Ok(GitOutput {
-                            stdout: output.unwrap_or_default(),
+                            stdout,
                             stderr,
-                            incomplete,
+                            incomplete: !complete,
                         })
                     } else {
                         Err(GitRunError::Failed {
@@ -1322,7 +1303,10 @@ impl GitRunner {
                 }
                 deadline = None;
             }
-            thread::sleep(Duration::from_millis(5));
+            if !progressed {
+                let pipes: Vec<_> = captures.iter().filter_map(|c| c.pipe.as_ref()).collect();
+                ChildPipe::wait_readable(&pipes, POLL_INTERVAL);
+            }
         };
         // Signal git's process group only for a deadline, an abort or a read
         // that must stop, and only through the platform helpers, which never
@@ -1340,7 +1324,7 @@ impl GitRunner {
         if stop {
             if status.is_none() {
                 made_platform::kill_child_and_group(child);
-            } else if streams < 2 {
+            } else if !captures.iter().all(Capture::ended) {
                 made_platform::kill_reaped_child_group(pid);
             }
         }
@@ -1643,9 +1627,12 @@ impl<'a> Run<'a> {
 
 /// A git that was started. Dropped on the way out of [`GitRunner::spawn`], also
 /// when the caller's callback panics: a write is waited for and never killed,
-/// so nothing that outlives this value runs beside it; a read is stopped.
+/// so nothing that outlives this value runs beside it; a read is stopped. The
+/// output of a write is read until then: a closed pipe, or a full one, would
+/// stop it as well.
 struct StartedGit<'a> {
     child: Child,
+    captures: Vec<Capture>,
     write: bool,
     abort: Option<&'a AtomicBool>,
 }
@@ -1654,12 +1641,16 @@ impl Drop for StartedGit<'_> {
     fn drop(&mut self) {
         // Every ordinary way out has reaped git already or killed it.
         while let Ok(None) = self.child.try_wait() {
-            let quitting = self
-                .abort
-                .is_some_and(|abort| abort.load(std::sync::atomic::Ordering::SeqCst));
-            if quitting || !self.write {
+            let quitting = || {
+                self.abort
+                    .is_some_and(|abort| abort.load(std::sync::atomic::Ordering::SeqCst))
+            };
+            if quitting() || !self.write {
                 made_platform::kill_child_and_group(&mut self.child);
                 return;
+            }
+            for capture in &mut self.captures {
+                let _ = capture.read_available(Some(0), true, &quitting);
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -1709,6 +1700,105 @@ pub(crate) struct GitOutput {
     /// A pipe stayed open after git exited and was given up on.
     pub(crate) incomplete: bool,
 }
+
+/// One output pipe of a Git child, read by the polling loop of
+/// [`GitRunner::spawn`]. Once Git has exited and the pipe is read dry, the
+/// output is complete without an end of file on Unix; see [`ChildPipe`].
+struct Capture {
+    /// `None` once the pipe failed and was closed.
+    pipe: Option<ChildPipe>,
+    bytes: Vec<u8>,
+}
+
+/// What one pass over a pipe did.
+struct Drained {
+    /// Whether anything was read.
+    progressed: bool,
+    /// Whether nothing is left to read now.
+    dry: bool,
+}
+
+/// Why a pass over a pipe ended before the pipe was dry.
+enum Interrupted {
+    /// The caller has something else to look at first.
+    Stopped,
+    Failed(GitRunError),
+}
+
+impl From<io::Error> for Interrupted {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+impl Capture {
+    fn new(pipe: Option<ChildPipe>) -> Self {
+        Self {
+            pipe,
+            bytes: Vec::new(),
+        }
+    }
+
+    /// Whether the output is complete once git has exited and the pipe is dry.
+    fn settled(&self) -> bool {
+        self.pipe.as_ref().is_none_or(ChildPipe::settled)
+    }
+
+    /// Whether nothing holds the pipe any more.
+    fn ended(&self) -> bool {
+        self.pipe.as_ref().is_none_or(ChildPipe::ended)
+    }
+
+    fn close_as_empty(&mut self) {
+        *self = Self::new(None);
+    }
+
+    /// Take what the pipe holds now, appending it to `bytes`, until it is dry
+    /// or `stop` answers yes. Past the output cap the first bytes are kept and
+    /// the rest is read and dropped with `truncate`, for a write that must not
+    /// be killed halfway for being chatty; without it the cap is an error.
+    fn read_available(
+        &mut self,
+        max_output_bytes: Option<u64>,
+        truncate: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Drained, GitRunError> {
+        let Some(pipe) = self.pipe.as_mut() else {
+            return Ok(Drained {
+                progressed: false,
+                dry: true,
+            });
+        };
+        let bytes = &mut self.bytes;
+        let read = pipe.read_available(|chunk| {
+            bytes.extend_from_slice(chunk);
+            if let Some(limit) = max_output_bytes.filter(|limit| bytes.len() as u64 > *limit) {
+                if !truncate {
+                    return Err(Interrupted::Failed(GitRunError::OutputLimit));
+                }
+                bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+            }
+            if stop() {
+                return Err(Interrupted::Stopped);
+            }
+            Ok(())
+        });
+        match read {
+            Ok(progressed) => Ok(Drained {
+                progressed,
+                dry: true,
+            }),
+            Err(Interrupted::Stopped) => Ok(Drained {
+                progressed: true,
+                dry: false,
+            }),
+            Err(Interrupted::Failed(error)) => Err(error),
+        }
+    }
+}
+
+/// How long the polling loop waits for output before looking at Git again.
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Read metadata with the environment-configured runner.
 pub fn read_metadata(directory: impl AsRef<Path>) -> WorktreeMetadata {

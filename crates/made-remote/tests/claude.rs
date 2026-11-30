@@ -1275,6 +1275,133 @@ mod listing {
         }
     }
 
+    /// A fixture `claude` that spawns a process outliving it that holds its
+    /// output pipe open, records the pid in `holders.log` and prints a
+    /// listing.
+    fn holder_fixture(dir: &Path, spawn: &str) -> PathBuf {
+        let holders = dir.join("holders.log");
+        fixture(
+            dir,
+            &format!("{spawn}\necho $! >> '{}'\n{OUTPUT}", holders.display()),
+        )
+    }
+
+    fn holders(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("holders.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn alive(pid: &str) -> bool {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&output.stdout);
+        !state.trim().is_empty() && !state.trim().starts_with('Z')
+    }
+
+    /// Kills the holders still running when a test ends, passing or not.
+    struct Holders<'a>(&'a Path);
+
+    impl Drop for Holders<'_> {
+        fn drop(&mut self) {
+            for pid in holders(self.0).iter().filter(|pid| alive(pid)) {
+                let _ = std::process::Command::new("kill").arg(pid).status();
+            }
+        }
+    }
+
+    /// A listing is published although `spawn` leaves a process holding the
+    /// run's output pipe; returns the holder's pid.
+    fn listed_despite_holder(dir: &Path, spawn: &str) -> String {
+        let worker = ListingWorker::new(Some(holder_fixture(dir, spawn)), coordination(dir));
+        worker.trigger();
+        assert!(
+            wait_until(Duration::from_secs(5), || worker.latest().is_some()),
+            "the listing is published while the holder lives"
+        );
+        assert_eq!(worker.latest().unwrap().entries.len(), 2);
+        holders(dir).remove(0)
+    }
+
+    #[test]
+    fn a_holder_in_the_runs_group_does_not_discard_a_complete_listing() {
+        let _spawns = super::spawning();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let _holders = Holders(&dir);
+        let pid = listed_despite_holder(&dir, "sleep 30 &");
+        assert!(
+            wait_until(Duration::from_secs(2), || !alive(&pid)),
+            "the run's group is killed with the holder in it"
+        );
+    }
+
+    #[test]
+    fn a_holder_in_another_group_does_not_discard_a_complete_listing() {
+        let _spawns = super::spawning();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let _holders = Holders(&dir);
+        // The fixture waits on the fifo until the holder has left the group:
+        // it opens the fifo for writing and keeps it only up to the `exec`.
+        let fifo = dir.join("left-the-group");
+        let pid = listed_despite_holder(
+            &dir,
+            &format!(
+                "mkfifo '{0}'\n\
+                 perl -MPOSIX -e 'POSIX::setsid(); open(F, \">\", $ARGV[0]); exec \"sleep\", \"30\"' '{0}' &\n\
+                 read _ < '{0}'",
+                fifo.display()
+            ),
+        );
+        assert!(alive(&pid), "the holder is out of the group's reach");
+    }
+
+    /// A fixture `claude` that prints a listing padded with blanks to `total`
+    /// bytes and then marks that it finished.
+    fn padded_fixture(dir: &Path, total: usize) -> PathBuf {
+        let entry = r#"{"pid":7,"cwd":"/work/a","kind":"interactive"}"#;
+        let pad = total - entry.len() - 2;
+        let tail = format!(
+            "trap '' PIPE\n\
+             {{ printf '['; head -c {pad} /dev/zero | tr '\\0' ' '; printf '%s]' '{entry}'; }}\n\
+             : > '{}'",
+            dir.join("finished").display()
+        );
+        fixture(dir, &tail)
+    }
+
+    #[test]
+    fn output_up_to_the_limit_is_kept_and_beyond_it_is_cut() {
+        let _spawns = super::spawning();
+        let limit = 1024 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let worker = ListingWorker::new(Some(padded_fixture(&dir, limit)), coordination(&dir));
+        worker.trigger();
+        assert!(
+            wait_until(Duration::from_secs(5), || worker.latest().is_some()),
+            "a listing of exactly the limit is published"
+        );
+        assert_eq!(worker.latest().unwrap().entries.len(), 1);
+
+        // One byte more loses the closing bracket: the run is not a listing.
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let worker = ListingWorker::new(Some(padded_fixture(&dir, limit + 1)), coordination(&dir));
+        worker.trigger();
+        assert!(wait_until(Duration::from_secs(5), || dir
+            .join("finished")
+            .exists()));
+        // The next run of the burst starts only after this one was handled.
+        assert!(wait_until(Duration::from_secs(5), || runs(&dir).len() >= 2));
+        assert!(worker.latest().is_none(), "output beyond the limit is cut");
+    }
+
     #[test]
     fn the_worker_opens_nothing_under_the_remote_claude_home() {
         let _spawns = super::spawning();
