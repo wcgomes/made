@@ -324,6 +324,10 @@ impl Tree {
 
     /// Type a name into the open inline field and confirm it.
     fn name_and_enter(&mut self, name: &str) {
+        // The field exists once its folder is listed and its row is painted;
+        // keys typed before that go to the tree, not to the field.
+        let field = inline_field_id(self.scope());
+        self.pump_until(|tree| tree.has_focus(field));
         // Replace whatever the field holds (a rename starts with the old name).
         self.key_with(Key::A, Modifiers::COMMAND);
         self.type_text(name);
@@ -1044,11 +1048,17 @@ fn a_file_that_vanished_fails_the_rename_with_its_reason_and_changes_nothing_els
     let root = canonical_workspace(temp.path(), &[("gone.txt", "g"), ("keep.txt", "k")], &[]);
     let mut tree = Tree::new(&root);
     tree.select_by_keyboard(&root.join("gone.txt"));
-    fs::remove_file(root.join("gone.txt")).unwrap();
 
     tree.press(Key::F2);
     tree.settle();
-    tree.name_and_enter("renamed.txt");
+    tree.pump_until(|tree| tree.has_focus(inline_field_id(tree.scope())));
+    tree.key_with(Key::A, Modifiers::COMMAND);
+    tree.type_text("renamed.txt");
+    // The file vanishes only now, right before Enter: the watcher reports it
+    // about 150 ms later, and a row that goes away takes its field with it.
+    fs::remove_file(root.join("gone.txt")).unwrap();
+    tree.key_with(Key::Enter, Modifiers::NONE);
+    tree.idle();
 
     let notice = tree.pane.file_ops().notice().expect("a notice").to_owned();
     assert!(notice.contains("no longer exists"), "{notice}");

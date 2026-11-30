@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use crate::paths::{PathError, PathGuard};
@@ -497,6 +498,12 @@ impl TreeModel {
         self.loading.contains(dir.as_ref())
     }
 
+    /// Forgets that a background load of `dir` is in flight, for a request that
+    /// was dropped before a worker took it.
+    pub fn cancel_load(&mut self, dir: impl AsRef<Path>) {
+        self.loading.remove(dir.as_ref());
+    }
+
     /// Prepares a background load for `dir`.
     ///
     /// This resolves and guards the path, including a missing directory's
@@ -743,6 +750,7 @@ impl TreeModel {
         }
 
         let mut update = TreeUpdate::default();
+        let mut created: BTreeSet<&Path> = BTreeSet::new();
         for event in events {
             self.ensure_event_path(&event.path)?;
             if let Some(old_path) = &event.old_path {
@@ -751,7 +759,23 @@ impl TreeModel {
 
             match event.kind {
                 WatchEventKind::Created => {
-                    self.remove_cached_subtree(&event.path);
+                    // The path may already be listed (a late event). Keep the
+                    // cached listings, which stay visible until their reload
+                    // lands, and reload every one at or under the path. Skip
+                    // the scan when an ancestor in this batch already did it.
+                    if !event.path.ancestors().any(|path| created.contains(path)) {
+                        created.insert(&event.path);
+                        update.reload_dirs.extend(
+                            self.listings
+                                .range::<Path, _>((
+                                    Bound::Included(event.path.as_path()),
+                                    Bound::Unbounded,
+                                ))
+                                .map(|(dir, _)| dir)
+                                .take_while(|dir| dir.starts_with(&event.path))
+                                .cloned(),
+                        );
+                    }
                     self.note_parent(&event.path, &mut update);
                 }
                 WatchEventKind::Changed => {

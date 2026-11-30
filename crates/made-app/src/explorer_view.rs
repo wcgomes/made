@@ -21,7 +21,7 @@
 //! terminal keeps Ctrl+S as XOFF.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
@@ -462,21 +462,24 @@ struct PendingTreeLoads {
 }
 
 impl PendingTreeLoads {
-    fn offer(&mut self, request: DirRequest, guard: PathGuard) {
+    /// Returns the request it had to drop to make room, if any.
+    fn offer(&mut self, request: DirRequest, guard: PathGuard) -> Option<DirRequest> {
         if let Some(existing) = self
             .jobs
             .iter_mut()
             .find(|(queued, _)| queued.dir() == request.dir())
         {
             *existing = (request, guard);
-            return;
+            return None;
         }
-        if self.jobs.len() >= MAX_PENDING_TREE_LOADS {
-            // Keep the newest work; a dropped request leaves its tree row in a
-            // loading state, but the cap is far above normal user activity.
-            self.jobs.remove(0);
-        }
+        let dropped = if self.jobs.len() >= MAX_PENDING_TREE_LOADS {
+            // Keep the newest work; the caller must unmark the dropped folder.
+            Some(self.jobs.remove(0).0)
+        } else {
+            None
+        };
         self.jobs.push((request, guard));
+        dropped
     }
 
     #[cfg(test)]
@@ -1273,6 +1276,10 @@ pub struct ExplorerPane {
     /// already in flight. That load may predate the change, so it is read
     /// again once it lands instead of the request being dropped.
     reload_after: BTreeSet<PathBuf>,
+    /// Directories waiting for a background reload, oldest first, each once.
+    /// A watcher burst can name more than one tick may start; the rest waits
+    /// here instead of being dropped.
+    reload_queue: VecDeque<PathBuf>,
     /// What the file view shows: path, loaded display data, loading and error.
     preview: PreviewState,
     /// The open file: its owner root, watcher, worker and editor.
@@ -1391,6 +1398,7 @@ impl ExplorerPane {
             row_rebuilds: 0,
             pending_expand: Vec::new(),
             reload_after: BTreeSet::new(),
+            reload_queue: VecDeque::new(),
             preview: PreviewState::default(),
             file: None,
             paste_source: Arc::new(system_clipboard_text),
@@ -1745,6 +1753,7 @@ impl ExplorerPane {
         self.file_ops.reset();
         self.discards.abandon();
         self.reload_after.clear();
+        self.reload_queue.clear();
         if !self.keeps_file_view_across_root_change() {
             // A file view with unsaved edits, or one kept open across a root
             // change, is not the tree's to discard.
@@ -1789,7 +1798,17 @@ impl ExplorerPane {
         }
         // Queue saturation must not fabricate error rows. Keep the request
         // (coalesced by directory) and retry without blocking the UI.
-        self.pending_tree_loads.offer(request, guard);
+        if let Some(dropped) = self.pending_tree_loads.offer(request, guard) {
+            // Its folder would stay marked loading for ever. Unmark it and ask
+            // for it again once the backlog has room.
+            let dir = dropped.dir().to_path_buf();
+            if let Some(tree) = self.tree.as_mut() {
+                tree.cancel_load(&dir);
+            }
+            if !self.reload_queue.contains(&dir) {
+                self.reload_queue.push_back(dir);
+            }
+        }
     }
 
     fn retry_pending_tree_loads(&mut self) {
@@ -1823,6 +1842,38 @@ impl ExplorerPane {
         }
     }
 
+    fn has_pending_reloads(&self) -> bool {
+        !self.reload_queue.is_empty()
+    }
+
+    /// Starts at most [`MAX_RELOAD_DIRS_PER_EVENT`] queued reloads.
+    fn drain_reload_queue(&mut self) {
+        if self.tree.is_none() {
+            self.reload_queue.clear();
+            return;
+        }
+        if !self.pending_tree_loads.is_empty() {
+            // The worker has not caught up; starting more would only push
+            // requests out of the waiting list.
+            return;
+        }
+        let mut started = 0;
+        while started < MAX_RELOAD_DIRS_PER_EVENT {
+            let Some(dir) = self.reload_queue.pop_front() else {
+                break;
+            };
+            let wanted = self.pending_expand.contains(&dir)
+                || self
+                    .tree
+                    .as_ref()
+                    .is_some_and(|tree| tree.is_loaded(&dir) || tree.is_expanded(&dir));
+            if wanted {
+                self.queue_reload(dir);
+                started += 1;
+            }
+        }
+    }
+
     /// Start a background read even when a cached listing exists.
     fn queue_reload(&mut self, dir: PathBuf) {
         let Some((request, guard)) = self.begin_load(dir, true) else {
@@ -1849,7 +1900,6 @@ impl ExplorerPane {
                 let listing = DirListing::error_listing(dir, self.generation, error.to_string());
                 let _ = tree.apply_load(listing);
                 self.rows_dirty = true;
-                self.preview.error = Some(error.to_string());
                 None
             }
         }
@@ -2863,6 +2913,7 @@ impl ExplorerPane {
         let env = self.ops_env();
         self.file_ops.poll(env.as_ref());
         self.apply_file_op_effects(log);
+        self.drain_reload_queue();
         self.poll_preview_events(log);
         self.poll_preview_results(log);
         if self
@@ -3028,11 +3079,7 @@ impl ExplorerPane {
                     if !update.is_empty() {
                         self.rows_dirty = true;
                     }
-                    update
-                        .reload_dirs
-                        .into_iter()
-                        .take(MAX_RELOAD_DIRS_PER_EVENT)
-                        .collect::<Vec<_>>()
+                    update.reload_dirs
                 }
                 Err(error) => {
                     log.record(
@@ -3043,8 +3090,11 @@ impl ExplorerPane {
                 }
             }
         };
+        let mut queued: BTreeSet<PathBuf> = self.reload_queue.iter().cloned().collect();
         for dir in reload_dirs {
-            self.queue_reload(dir);
+            if queued.insert(dir.clone()) {
+                self.reload_queue.push_back(dir);
+            }
         }
     }
 
@@ -3271,6 +3321,15 @@ impl ExplorerPane {
 
     pub fn tree_ui(&mut self, ui: &mut Ui, log: &mut DiagnosticLog, layout: &theme::Layout) {
         self.ensure_rows();
+        if self.has_pending_reloads() {
+            if self.pending_tree_loads.is_empty() {
+                ui.ctx().request_repaint();
+            } else {
+                // The worker is behind; poll slowly instead of spinning.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
         self.explorer_card(ui, log, layout);
     }
 
@@ -9442,6 +9501,331 @@ mod tests {
         }
         assert!(pane.is_root_ready());
         pane
+    }
+
+    fn settle(pane: &mut ExplorerPane, log: &mut DiagnosticLog) {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            pane.tick(log);
+            let idle = pane.reload_queue.is_empty()
+                && pane.tree.as_ref().unwrap().loading_dirs().next().is_none();
+            if idle || Instant::now() > end {
+                assert!(idle, "timed out");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn crowded_pane(root: &Path, log: &mut DiagnosticLog, count: usize) -> (ExplorerPane, PathBuf) {
+        let p = root.join("p");
+        let mut dirs = vec![p.clone()];
+        for n in 0..count {
+            let dir = p.join(format!("d{n:03}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("old.txt"), "o").unwrap();
+            dirs.push(dir);
+        }
+        let mut pane = unwatched_pane(root, log);
+        for dir in dirs {
+            pane.toggle_dir(dir);
+            settle(&mut pane, log);
+        }
+        (pane, p)
+    }
+
+    fn replace_crowd(root: &Path, p: &Path) {
+        fs::rename(p, root.parent().unwrap().join("away")).unwrap();
+        for n in 0..100 {
+            let dir = p.join(format!("d{n:03}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("new.txt"), "n").unwrap();
+        }
+    }
+
+    fn stale_rows(pane: &ExplorerPane) -> (usize, usize) {
+        let rows = pane.tree.as_ref().unwrap().rows();
+        let count = |name| rows.iter().filter(|r| r.name == name).count();
+        (count("old.txt"), count("new.txt"))
+    }
+
+    #[test]
+    fn a_created_burst_over_more_folders_than_one_tick_reloads_them_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let (mut pane, p) = crowded_pane(&root, &mut log, 100);
+        assert_eq!(stale_rows(&pane), (100, 0));
+        replace_crowd(&root, &p);
+        let generation = pane.generation;
+        pane.apply_tree_events(vec![WatchEvent::created(&p, generation)], &mut log);
+        settle(&mut pane, &mut log);
+        assert_eq!(stale_rows(&pane), (0, 100));
+    }
+
+    #[test]
+    fn a_rescan_over_more_folders_than_one_tick_reloads_them_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let (mut pane, p) = crowded_pane(&root, &mut log, 100);
+        replace_crowd(&root, &p);
+        let generation = pane.generation;
+        pane.apply_tree_events(vec![WatchEvent::rescan(&root, generation)], &mut log);
+        settle(&mut pane, &mut log);
+        assert_eq!(stale_rows(&pane), (0, 100));
+    }
+
+    #[test]
+    fn the_reload_backlog_is_bounded_per_tick_deduplicated_and_dropped_with_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let (mut pane, p) = crowded_pane(&root, &mut log, 100);
+        let generation = pane.generation;
+        let burst = vec![WatchEvent::created(&p, generation); 3];
+        pane.apply_tree_events(burst, &mut log);
+        assert_eq!(pane.reload_queue.len(), 102, "each folder once");
+        pane.apply_tree_events(vec![WatchEvent::rescan(&root, generation)], &mut log);
+        assert_eq!(pane.reload_queue.len(), 102, "a rescan adds nothing new");
+        pane.drain_reload_queue();
+        assert_eq!(pane.reload_queue.len(), 102 - MAX_RELOAD_DIRS_PER_EVENT);
+        assert!(pane.has_pending_reloads());
+        // Work that arrives later goes behind, so it cannot starve the rest.
+        let last = pane.reload_queue.back().cloned().unwrap();
+        pane.apply_tree_events(
+            vec![WatchEvent::created(root.join("zz"), generation)],
+            &mut log,
+        );
+        assert_eq!(pane.reload_queue.back(), Some(&root));
+        assert_eq!(
+            pane.reload_queue.get(pane.reload_queue.len() - 2),
+            Some(&last)
+        );
+        pane.install_root(&root);
+        assert!(pane.reload_queue.is_empty() && !pane.has_pending_reloads());
+    }
+
+    /// A worker that accepts 64 jobs and never runs them, so a stall is exact.
+    fn stalled_worker() -> TreeWorker {
+        let (jobs, job_rx) = mpsc::sync_channel::<TreeJob>(64);
+        std::mem::forget(job_rx);
+        let (_result_tx, results) = mpsc::sync_channel::<TreeResult>(1);
+        TreeWorker { jobs, results }
+    }
+
+    #[test]
+    fn a_stalled_worker_never_makes_the_drain_drop_a_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let (mut pane, p) = crowded_pane(&root, &mut log, 200);
+        pane.tree_worker = stalled_worker();
+        let generation = pane.generation;
+        pane.apply_tree_events(vec![WatchEvent::created(&p, generation)], &mut log);
+        for _ in 0..6 {
+            pane.drain_reload_queue();
+        }
+        let waiting = pane.reload_queue.clone();
+        pane.drain_reload_queue();
+        assert_eq!(pane.reload_queue, waiting, "no start while requests wait");
+        let loading = pane.tree.as_ref().unwrap().loading_dirs().count();
+        assert_eq!(
+            loading,
+            MAX_PENDING_TREE_LOADS + pane.pending_tree_loads.len(),
+            "every folder marked loading has a request in the worker or waiting"
+        );
+        assert_eq!(pane.pending_tree_loads.len(), MAX_PENDING_TREE_LOADS);
+        assert_eq!(
+            pane.reload_queue.len(),
+            202 - 2 * MAX_RELOAD_DIRS_PER_EVENT,
+            "the drain stopped while requests were waiting"
+        );
+    }
+
+    #[test]
+    fn a_dropped_load_unmarks_the_folder_and_asks_for_it_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let mut pane = unwatched_pane(&root, &mut log);
+        pane.tree_worker = TreeWorker::blocked();
+        let dirs: Vec<PathBuf> = (0..=MAX_PENDING_TREE_LOADS)
+            .map(|n| root.join(format!("d{n:03}")))
+            .collect();
+        for dir in &dirs {
+            fs::create_dir(dir).unwrap();
+            pane.queue_load(dir.clone());
+        }
+        let tree = pane.tree.as_ref().unwrap();
+        assert_eq!(tree.loading_dirs().count(), MAX_PENDING_TREE_LOADS);
+        assert!(
+            !tree.is_loading(&dirs[0]),
+            "the dropped folder is not stuck"
+        );
+        assert_eq!(pane.reload_queue.front(), Some(&dirs[0]));
+    }
+
+    #[test]
+    fn the_drain_skips_folders_that_are_neither_listed_nor_expanded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let mut pane = unwatched_pane(&root, &mut log);
+        let gone = root.join("gone");
+        pane.reload_queue.push_back(gone.clone());
+        pane.drain_reload_queue();
+        assert!(pane.reload_queue.is_empty());
+        let tree = pane.tree.as_ref().unwrap();
+        assert!(!tree.is_loading(&gone) && tree.listing(&gone).is_none());
+    }
+
+    #[test]
+    fn a_backlog_asks_for_a_repaint_from_the_tree_even_with_no_file_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let mut pane = unwatched_pane(&root, &mut log);
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        pane.set_ui_scope(egui::Id::unique("backlog-repaint"));
+        let mut delay = |pane: &mut ExplorerPane| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 620.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                pane.tree_ui(ui, &mut log, &theme::Layout::for_window(900.0, 620.0));
+            });
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        delay(&mut pane);
+        delay(&mut pane);
+        assert!(
+            delay(&mut pane) > Duration::from_secs(60),
+            "idle pane asks for nothing"
+        );
+        pane.reload_queue.push_back(root.clone());
+        let request = pane.tree.as_mut().unwrap().begin_load(&root).unwrap();
+        let guard = pane.tree.as_ref().unwrap().path_guard().clone();
+        pane.pending_tree_loads.offer(request, guard);
+        // A folder marked loading animates; keep the check about the backlog.
+        pane.tree.as_mut().unwrap().cancel_load(&root);
+        delay(&mut pane);
+        let gated = delay(&mut pane);
+        assert!(
+            gated > Duration::ZERO && gated <= Duration::from_millis(200),
+            "gated by the worker: a slow poll, got {gated:?}"
+        );
+        pane.pending_tree_loads.take();
+        assert_eq!(delay(&mut pane), Duration::ZERO, "it can progress");
+    }
+
+    #[test]
+    fn a_dropped_first_load_still_opens_its_folder_once_the_worker_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let (mut pane, p) = crowded_pane(&root, &mut log, 200);
+        pane.tree_worker = stalled_worker();
+        let generation = pane.generation;
+        pane.apply_tree_events(vec![WatchEvent::created(&p, generation)], &mut log);
+        for _ in 0..3 {
+            pane.drain_reload_queue();
+        }
+        let clicked: Vec<PathBuf> = (0..70).map(|n| root.join(format!("q{n:02}"))).collect();
+        for dir in &clicked {
+            fs::create_dir(dir).unwrap();
+            pane.toggle_dir(dir.clone());
+        }
+        // The jobs the stalled worker took are gone with it.
+        let waiting: Vec<PathBuf> = pane
+            .pending_tree_loads
+            .jobs
+            .iter()
+            .map(|(request, _)| request.dir().to_path_buf())
+            .collect();
+        let lost: Vec<PathBuf> = pane
+            .tree
+            .as_ref()
+            .unwrap()
+            .loading_dirs()
+            .filter(|dir| !waiting.iter().any(|w| w == dir))
+            .map(Path::to_path_buf)
+            .collect();
+        for dir in lost {
+            pane.tree.as_mut().unwrap().cancel_load(&dir);
+        }
+        pane.tree_worker = TreeWorker::start();
+        settle(&mut pane, &mut log);
+        let tree = pane.tree.as_ref().unwrap();
+        for dir in &clicked {
+            assert!(tree.is_loaded(dir) && tree.is_expanded(dir), "{dir:?}");
+        }
+    }
+
+    #[test]
+    fn a_requeued_folder_is_not_queued_twice() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let mut pane = unwatched_pane(&root, &mut log);
+        pane.tree_worker = TreeWorker::blocked();
+        let dirs: Vec<PathBuf> = (0..=MAX_PENDING_TREE_LOADS)
+            .map(|n| root.join(format!("d{n:03}")))
+            .collect();
+        pane.reload_queue.push_back(dirs[0].clone());
+        for dir in &dirs {
+            fs::create_dir(dir).unwrap();
+            pane.queue_load(dir.clone());
+        }
+        assert_eq!(
+            pane.reload_queue.iter().filter(|d| **d == dirs[0]).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn skipped_entries_do_not_use_up_the_budget_of_a_tick() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let mut pane = unwatched_pane(&root, &mut log);
+        for n in 0..(2 * MAX_RELOAD_DIRS_PER_EVENT) {
+            pane.reload_queue.push_back(root.join(format!("gone{n}")));
+        }
+        pane.reload_queue.push_back(root.clone());
+        pane.drain_reload_queue();
+        assert!(pane.reload_queue.is_empty());
+        assert!(pane.tree.as_ref().unwrap().is_loading(&root));
+    }
+
+    #[test]
+    fn a_refused_background_reload_leaves_the_open_file_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut pane, _log, _file) = pane_with_open_file(temp.path(), "open.txt", "text");
+        let root = pane.root.clone().unwrap();
+        fs::write(root.join("a"), "now a file").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let before = pane.preview.error.clone();
+        for dir in [root.join("a/b"), outside.path().join("b")] {
+            pane.queue_reload(dir);
+            assert_eq!(pane.preview.error, before);
+        }
     }
 
     #[test]
