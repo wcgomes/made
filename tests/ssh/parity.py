@@ -1584,21 +1584,22 @@ def grok_repeated_switches(h, fx, workspace, mutation=False):
         if second.error is not None:
             raise AssertionError(f'the replacement attachment failed: {second.error}')
         # The design drops the replaced attachment's RPC transport (a new attach
-        # "drops only the previous frontend"). The old frontend notices on its
-        # writes: the first write after the drop can still land in the
-        # half-closed socket buffer, so the harness types twice — the second
-        # write hits the reset transport and the frontend exits. The GrokState
-        # round trip between the two inputs is a bounded condition wait that
-        # guarantees the old frontend already consumed (and wrote) the first
-        # line; there are no clock waits here.
+        # "drops only the previous frontend"), and the frontend exits as soon as
+        # the supervisor closes the socket, without waiting for a write. The
+        # harness still types twice, so an older frontend that only notices on
+        # a write is also dropped; either write can find the pipe already
+        # closed, and only that BrokenPipeError is the replaced peer being
+        # gone. The GrokState round trip between the two inputs is a bounded
+        # condition wait; there are no clock waits here. Harness teardown
+        # tolerates the unflushed bytes such a failed write leaves behind.
         try:
             tab.type("printf 'REPLACED_FRONTEND_INPUT_A\\n'\n")
-        except (OSError, ValueError):
-            pass  # The replaced frontend's transport already died.
+        except BrokenPipeError:
+            pass  # The replaced frontend already exited when the supervisor closed.
         second.state()
         try:
             tab.type("printf 'REPLACED_FRONTEND_INPUT_B\\n'\n")
-        except (OSError, ValueError):
+        except BrokenPipeError:
             pass
         try:
             tab.process.wait(timeout=5)
