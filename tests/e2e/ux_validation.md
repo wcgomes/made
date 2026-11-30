@@ -276,7 +276,7 @@ Manual checks for `explorer-editing-and-git-actions` and `git-discard-and-rich-p
 | ID | Check | Expected | Evidence |
 |---|---|---|---|
 | EG-M01 | Header labels | `EDITOR` over an editable text file or the `Source` mode of SVG, Markdown or HTML, including while unsaved; `PREVIEW` over a raster image, font, any `Rendered` mode, read-only, binary, oversized or unavailable file; `DIFF` over a diff. Nothing clips at either size. | Pending |
-| EG-M02 | Branch rows | The list shows no clipped border and a visible focus fill on the focused row; the current branch has a check, remote branches sit under `Remote branches`. | Pending |
+| EG-M02 | Branch rows | The list shows no clipped border and a visible focus fill on the focused row; the current branch has a check, remote branches sit under `Remote branches`. Switching, creating and deleting a merged branch work by pointer and keyboard, and a refusal shows its reason in the list. | Pending |
 | EG-M03 | Undo hover and inline confirmation | Undo appears only on hover or focus, before the status dot; activating it swaps in Confirm and Cancel with the question text, the file name truncating first and the action words staying visible. | Pending |
 | EG-M04 | Undo all | The `Undo all changes` icon appears before the view icons only while a row offers Undo; its dialog lists what will happen; the head line truncates before the icon and keeps its full text on hover. | Pending |
 | EG-M05 | Repository README beside github.com | Open the repository `README.md` rendered, next to its github.com rendering: headings, rules, tables, code, lists, quotes and badges match closely. Record differences. | Pending |
@@ -285,6 +285,11 @@ Manual checks for `explorer-editing-and-git-actions` and `git-discard-and-rich-p
 | EG-M08 | Hostile and ordinary SVG and font | Open one of each with the process list watched, then close and kill Made while one draws: no stray process remains. On Windows, no error dialog and no console window or busy cursor stays. | Pending |
 | EG-M09 | Font sample | The sample redraws without flicker while the window is resized and zoomed, keeping the earlier picture meanwhile. | Pending |
 | EG-M10 | Rendered README on an SSH workspace | Local and remote images, a relative link, a folder link and a web link work; while disconnected, a link says so and nothing hangs. | Pending |
+| EG-M11 | Editing | A writable text file opens editable: typing, selection, copy and paste, undo, Tab, the unsaved dot, Save and the save shortcut work; the saved bytes are exactly the text; Escape leaves the text without closing the file. At 720x480 Save and Close stay visible and nothing clips. | Pending |
+| EG-M12 | Unsaved prompts and disk changes | Closing, opening another file, closing the tab and quitting with unsaved edits each show the prompt with Save, Don't Save and Cancel, by pointer and keyboard, Escape cancelling; a change on disk shows the notice band with Reload and Keep my edits and covers nothing else. | Pending |
+| EG-M13 | Media views | PNG, JPEG, GIF, ICO, WebP, BMP and SVG show centered, scaled down only when larger than the pane, with the meta line; the SVG toggle switches between `Rendered` and `Source`; TTF, OTF, WOFF and WOFF2 show the sample. | Pending |
+| EG-M14 | File operations with drag and drop | Create, rename, delete and move by menu and by drag and drop: the drop target is highlighted, invalid drops are refused, no entry is overwritten, a delete goes to the trash where usable and otherwise asks with the permanence statement. | Pending |
+| EG-M15 | Diff toggle | A changed file opens unified; `Side by side` shows aligned columns that scroll together and stays chosen for the next diff; long lines scroll, markers and line numbers stay readable at either size, Open file and Close work. | Pending |
 
 ## V1 Scope Boundary
 
