@@ -723,7 +723,7 @@ impl GitRunner {
                             break 'read Err(error);
                         }
                     }
-                    if output.pipe.settled() && error_output.pipe.settled() {
+                    if output.settled() && error_output.settled() {
                         break if status.success() {
                             Ok(GitOutput {
                                 stdout: output.bytes,
@@ -932,8 +932,8 @@ struct GitOutput {
 }
 
 /// One output pipe of a Git child, read by the polling loop of
-/// [`GitRunner::spawn`]. Once Git has exited, what the pipe already holds is
-/// the whole output; see [`ChildPipe`].
+/// [`GitRunner::spawn`]. Once Git has exited and the pipe is read dry, the
+/// output is complete without an end of file on Unix; see [`ChildPipe`].
 struct Capture {
     pipe: ChildPipe,
     bytes: Vec<u8>,
@@ -947,16 +947,20 @@ impl Capture {
         }
     }
 
+    fn settled(&self) -> bool {
+        self.pipe.settled()
+    }
+
     /// Take what the pipe holds now, appending it to `bytes`. Returns whether
-    /// anything was read; fails at the output cap, the deadline, or a read
-    /// error.
+    /// anything was read; fails at the output cap, the deadline (not once the
+    /// pipe has ended), or a read error.
     fn read_available(
         &mut self,
         max_output_bytes: Option<u64>,
         deadline: Option<Instant>,
     ) -> Result<bool, GitRunError> {
         let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        if expired() {
+        if !self.pipe.ended() && expired() {
             return Err(GitRunError::Deadline);
         }
         let bytes = &mut self.bytes;

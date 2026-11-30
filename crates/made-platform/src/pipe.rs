@@ -9,7 +9,8 @@
 //!
 //! Unix reads the pipe in non-blocking mode and polls it while idle;
 //! elsewhere a reader thread feeds the same interface and the end of file is
-//! still awaited.
+//! still awaited. There the thread outlives the [`ChildPipe`] for as long as
+//! another process holds the write end.
 
 use std::io::{self, Read};
 use std::process::{ChildStderr, ChildStdout};
@@ -130,6 +131,11 @@ impl ChildPipe {
         Ok(progressed)
     }
 
+    /// Whether the end of file has been read.
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
     /// Whether the output is complete once the child has exited and the pipe
     /// was read dry: always on Unix, at the end of file elsewhere.
     pub fn settled(&self) -> bool {
@@ -156,7 +162,7 @@ impl ChildPipe {
             thread::sleep(timeout);
             return;
         }
-        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        let millis = i32::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
         // SAFETY: `fds` is a live, writable array of `fds.len()` entries whose
         // descriptors the borrowed pipes keep open for the whole call.
         let polled = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
