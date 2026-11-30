@@ -45,13 +45,15 @@ Accepted residuals:
 
 ## Hardened git writes
 
-The branch switcher (switch, create, safe delete) runs the same hardened runner with a few differences, specified by `Hardened git branch writes` in the change [`explorer-editing-and-git-actions`](../specs/changes/explorer-editing-and-git-actions/spec.md) with rationale in its [design](../specs/changes/explorer-editing-and-git-actions/design.md). Non-obvious implementation facts:
+The git writes are a closed set of two families, both started only through typed templates on the one hardened runner ([`git.rs`](../crates/made-remote/src/git.rs) `Template`: a read, a branch write or a discard write; nothing else can be run). Branch writes: switch, create (with an optional upstream) and safe delete of a branch, from the branch switcher; specified by `Hardened git branch writes` in the change [`explorer-editing-and-git-actions`](../specs/changes/explorer-editing-and-git-actions/spec.md) with rationale in its [design](../specs/changes/explorer-editing-and-git-actions/design.md). Discard writes: the Undo of a git-view row, specified by `Hardened git discard writes` in the change [`git-discard-and-rich-preview`](../specs/changes/git-discard-and-rich-preview/spec.md). All of them share the hardening below; hooks never run, whether from the hooks directory or defined in configuration, and no write has a deadline that kills git. Non-obvious implementation facts:
 
 - **Hooks:** `core.hooksPath` at the null device covers the hooks directory only. Git 2.54 and later also run hooks defined in configuration (`hook.<name>.command`), which ignore `core.hooksPath`; each one found is disabled with `-c hook.<name>.enabled=false`, and a write is refused when they cannot be listed.
 - **Never killed:** a write has no deadline. Killing git mid-checkout leaves `.git/index.lock` and a half-checked-out tree. Only app quit stops one, by signalling git's whole process group through `made-platform` (`own_process_group`), never Made's own.
 - **Branch names:** `git switch` of git 2.24 to 2.43.0 rejects `--end-of-options`, so the switch and create templates cannot use it; names are validated not to start with a dash and a tracking create starts from a full `refs/remotes/...` ref. Delete (`git branch -d`) does use it. The complete write argument set is `BRANCH_WRITE_ARGUMENTS` in [`git_branch.rs`](../crates/made-remote/src/git_branch.rs).
+- **Discard writes** ([`git_discard.rs`](../crates/made-remote/src/git_discard.rs) `DISCARD_WRITE_ARGUMENTS`): exactly eight fixed `git restore` vectors, in pairs of paths as operands or NUL-separated on standard input. Restore (`--worktree`) makes a changed or deleted working-tree file its staged content and never touches the index; it is refused when the repository defines a file filter. Unstage (`--staged`, from `HEAD`, or from the empty tree of either object format when `HEAD` does not exist) rewrites only index entries and never the working tree. They never name a branch, commit or any other source, never use `reset`, `checkout`, `clean`, `rm` or `stash`, and take literal paths only (`GIT_LITERAL_PATHSPECS`). Paths are confirmed by the user; status and index are read again before the write, and a path is skipped when it is not in its confirmed state, is in conflict, flagged, crosses the explorer root or folds to another name. A restore also skips a submodule, and right before each git process of at most 64 files it checks the disk and skips a path that changed since the question opened; an unstage may move a submodule's recorded commit back without entering the submodule. The result is read from status after the last write, never from git's exit status.
+- **Untracked files** are not removed by git: the app moves each confirmed file to the OS trash or deletes it permanently through the explorer's guarded delete, checking it right before its removal ([`discard_support.rs`](../crates/made-app/src/discard_support.rs)); over SSH the server does it. Only one write runs per tab; a started git write is stopped by nothing but the end of the lease, and a deletion only between two files ([`discard_server.rs`](../crates/made-remote/src/discard_server.rs)).
 - **Normal locks:** unlike reads, writes take git's optional locks.
-- **Remote:** a branch write is a start request plus bounded status polling (`BranchWriteStart`, `BranchWriteStatus`), so it can outlast the 10 s RPC bound; reads keep the 9 s companion deadline.
+- **Remote:** a branch write is a start request plus bounded status polling (`BranchWriteStart`, `BranchWriteStatus`), and a discard is a chunked request that starts a job on the server with its own answer protocol ([`discard_server.rs`](../crates/made-remote/src/discard_server.rs)); neither is one RPC, so a write can outlast the 10 s RPC bound (a write's soft deadline is 60 s, after which it is reported as still running, never killed). Reads keep the 9 s companion deadline.
 
 ## Remote browse grant
 
@@ -69,7 +71,7 @@ SSH authentication stays with the host's OpenSSH and the `made-askpass` helper (
 
 ## File view and writes
 
-Contract: `File View and Editing`, `Unsaved Edits Protection`, `Explorer File Operations` and `Writes happen only on explicit user action` in the change [`explorer-editing-and-git-actions`](../specs/changes/explorer-editing-and-git-actions/spec.md); reasoning in its [design](../specs/changes/explorer-editing-and-git-actions/design.md). The preview is an editor with explicit save; nothing writes automatically.
+Contract: `File View and Editing`, `Unsaved Edits Protection`, `Explorer File Operations` and `Writes happen only on explicit user action` in the change [`explorer-editing-and-git-actions`](../specs/changes/explorer-editing-and-git-actions/spec.md); reasoning in its [design](../specs/changes/explorer-editing-and-git-actions/design.md) and [ADR 0014](decisions/0014-editable-preview-and-branch-writes.md). The preview is an editor with explicit save; nothing writes automatically.
 
 - Only an explicit user action in the owning tab writes, always through the canonical path guard. Bridge clients, terminal output, reports and server messages cannot request a write, so bridge authentication is not load-bearing for write safety.
 - Files over 2 MiB are rejected for editing; binary detection (a NUL in the first 8 KiB) and invalid UTF-8 get a safe message rather than replacement noise. A missing/unreadable/deleted file gets a contextual error. Text is rendered as plain text, never HTML or executable content.
@@ -77,6 +79,14 @@ Contract: `File View and Editing`, `Unsaved Edits Protection`, `Explorer File Op
 - Reads and decoding (images, SVG, fonts) run off the UI thread and are generation-gated; a root change clears a clean file view. A document with unsaved edits survives an automatic root change and saves under the guard of the root that owned it, the one write that escapes the current root's guard.
 - Delete goes to the OS trash where one is usable, otherwise it is permanent; permanence is judged by a hardened git read of whether everything removed is restorable. Permanent recursive delete removes symlinks as links and never descends into them.
 - A same-user process can replace a path between canonical check and open or rename (TOCTOU), or supply a FIFO/device. An existing FIFO/device is rejected before open and the opened handle is rechecked, but the race is not atomic. This is accepted under the same-user exclusion.
+
+## Untrusted drawings
+
+An SVG or a font from a file or a document is parsed and drawn in a child process of Made's own program, never in the app: `usvg` pattern, marker and `feImage` references recurse without bound, and a stack overflow or failed allocation would take every terminal down. Contract and reasoning: [`design.md`](../specs/changes/git-discard-and-rich-preview/design.md) of the change `git-discard-and-rich-preview`; code in [`render_child.rs`](../crates/made-platform/src/render_child.rs) and [`isolated_render.rs`](../crates/made-app/src/isolated_render.rs).
+
+- The child is not a sandbox: it bounds stack, memory and time and what it is given, not what code in it could ask the system for.
+- A limit on live bytes in the allocator does not bound real memory on macOS: the system allocator keeps freed memory. The child therefore also polls the process footprint (`ri_phys_footprint`; resident size elsewhere) and ends when it passes the limit by a quarter.
+- The program to re-execute is set explicitly at startup (`isolated_render::set_program`), never `current_exe` by default. While none is set nothing is drawn, so a unit test cannot start its own test binary.
 
 ## Untrusted text and input
 
@@ -133,7 +143,7 @@ Installed builds (not `cargo run` or development artifacts) check GitHub Release
 | Lock timeout during shutdown | A stuck current-version peer causes the append to be refused after at most one second instead of hanging shutdown; the record is not written. |
 | Windows Job Object cleanup | Implemented/cross-compiled, native runtime evidence pending; immediate-child-only is not claimed as full descendant cleanup. |
 | Native macOS/Windows backdrop | Compile-checked only; no runtime effect/contrast claim. |
-| Hardened git read gaps | Scope-read timing, git before 2.45/2.26, repo-local LFS, C-locale detection, non-enumerated config; see [Hardened git reads](#hardened-git-reads). Branch writes share them and never run hooks. |
+| Hardened git read gaps | Scope-read timing, git before 2.45/2.26, repo-local LFS, C-locale detection, non-enumerated config; see [Hardened git reads](#hardened-git-reads). Branch and discard writes share them and never run hooks. |
 | Same-user hostile session title | Sanitized when it reaches the plugin; a real control+newline title blocked before hello in one probe, exact blocker not isolated. |
 
 The bridge is not defended against a same-user attacker who can inspect process memory or ptrace the process. It does defend against accidental connections, other local users on a multi-user machine, and non-loopback access.

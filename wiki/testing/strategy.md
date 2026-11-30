@@ -80,6 +80,10 @@ XDG_RUNTIME_DIR="$root/runtime" \
 
 Tests that construct an `AppModel` or add saved SSH server metadata must run through the existing isolated child helper (`isolated()` in `ui_model` and `workspace_tabs`), which re-execs the test binary with a temp HOME and a `MADE_*_TEST_HOME` marker, instead of building the model in the parent test process. Every registry-capable helper must assert that the resolved app-data directory starts with that temp root before its first write, and before any `AppModel` construction in that helper, failing closed otherwise; `add_ssh_metadata` persists immediately, so there is no safe later check.
 
+Do not set `TMPDIR` (or other app-path variables) for the whole test process: `IsolatedAppPaths` in [`ui.rs`](../../crates/made-app/src/ui.rs) swaps them under a lock that only its own users take, so any other test running in that process reads the swapped values. A test that needs a private `TMPDIR` uses the private child helper (`private_home`). A helper that re-executes the test binary does so explicitly (`current_exe` in the test), and product code never defaults to its own program for this: the drawing child needs `isolated_render::set_program`, so a unit test cannot start its own harness.
+
+Frames the client queues are written by another thread: a test that drains the written frames after a pump must first wait for the frame it means to drop (`pump_until` in the `workbench.rs` remote tests), or one still on its way is left for the test to answer or not.
+
 Guard the guard with the non-destructive canary: re-run one helper in a child whose HOME is a disposable directory but with the isolation marker removed, then assert that the helper panics and that no registry file exists anywhere under that canary root. This detects ambient writes without touching the developer's real registry; the canary must never call the unisolated helper in the parent process, and a full workspace run must still leave the real registry unchanged.
 
 ## Current status

@@ -19,3 +19,7 @@ V1 was deliberately closed: the preview had no write path, source control was re
 - `made-explorer` depends on `made-platform` ([Architecture](../architecture.md#crate-map)).
 - Hooks users rely on (git-lfs, husky) do not run for branch operations started in Made.
 - The Open workspace screen stays read-only; the SSH realized spec's Purpose sentence is updated only at archive.
+
+## Amendment 2026-11-29
+
+The decision above is kept as accepted. Since then the git write set has grown by the discard writes (restore working-tree files, unstage index entries) of the change `git-discard-and-rich-preview`; the "three git writes" and "branch writes disable hooks" statements describe the decision at the time. The current set, what each write does and never does, and the unchanged rule that hooks never run are in [Security](../security.md#hardened-git-writes).

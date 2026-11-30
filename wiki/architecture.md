@@ -70,6 +70,7 @@ Module boundaries in `made-app`:
 | [`explorer_view.rs`](../crates/made-app/src/explorer_view.rs) | Full-height tree and source-control view, full-left file view, per-workspace width/visibility. |
 | [`editor_view.rs`](../crates/made-app/src/editor_view.rs), [`unsaved.rs`](../crates/made-app/src/unsaved.rs) | The editable document surface (own clipboard-key translation, line gutter) and the unsaved-edit rulebook shared by local and remote file views. |
 | [`media_view.rs`](../crates/made-app/src/media_view.rs) | Image, SVG and font views. |
+| [`rendered_images.rs`](../crates/made-app/src/rendered_images.rs), [`isolated_render.rs`](../crates/made-app/src/isolated_render.rs) | Images of a rendered document (one `DocumentImages` entry per source, which can serve several places at different widths, drawn at the largest asked) and SVG/font drawing in a bounded child process ([Security](security.md#untrusted-drawings)). |
 | [`explorer_file_ops.rs`](../crates/made-app/src/explorer_file_ops.rs) | Create/rename/move/delete flow: confirmation choice (trash, git-recoverable or permanent), off-thread execution, stale-result gating. |
 | [`diff_view.rs`](../crates/made-app/src/diff_view.rs), [`branch_switcher.rs`](../crates/made-app/src/branch_switcher.rs) | Git change diff (unified/side-by-side) and the branch list popup; the workbench runs their reads and writes off the UI thread through `worktree::BranchOps`. |
 | [`remote_file_view.rs`](../crates/made-app/src/remote_file_view.rs) | The same file view for SSH tabs; saves and operations leave as requests the companion executes. |
@@ -128,10 +129,12 @@ Explorer selection -> canonical path guard -> loader/refresh -> full-left file v
 
 - The app event loop owns UI state; background workers report through bounded channels.
 - PTY reads and VT parsing run off the UI thread. Each pane is budgeted per frame; inactive workspaces consume bounded output but do not paint grids.
+- The explorer tree keeps its listings on a watcher `Created` event and schedules their reload, because late FSEvents name paths that are already listed ([`tree.rs`](../crates/made-explorer/src/tree.rs)); the cached listings stay visible until the reload lands.
 - Tree loads and preview reads run off the UI thread, are cancellable, and carry root generations. Git status runs off the UI thread on `made-git-status` and is generation-gated; the path-prefix rule is under Git observation.
 - Active repaint cadence is 14 ms. Paint timing uses an end-of-pass callback so activation, cwd, preview, and layout metrics end at the first submitted paint pass.
 - Bridge socket/accept threads never block the event loop. One pending state snapshot per authenticated epoch is kept and replaced in place; lifecycle events outrank best-effort notices.
 - Hidden-tab queues and scrollback are bounded; final software measurements recorded zero hidden-grid paints.
+- Open finding, not fixed (also on main): on macOS, dropping the file watcher joins the FSEvents thread, and `switch_root` in [`workbench.rs`](../crates/made-app/src/workbench.rs) drops the old explorer on the UI thread, which can stall the window (about 0.5 to 0.7 s measured in a 131 GB target directory that no longer exists; the cause is unproven, and directory size is only a suspect).
 
 ## Shared-contract ownership
 
@@ -149,7 +152,7 @@ Explorer selection -> canonical path guard -> loader/refresh -> full-left file v
 | Terminal screen/render model | `made-terminal::emulation` | `made-app::render`, terminal view |
 | Platform capabilities, launch plans, app paths, backdrop status | `made-platform` | `made-terminal`, `made-app` |
 | OpenCode config composition and no-write guard | `made-bridge::config`, `config_guard` | app launch path |
-| Git status, diff, branch list and branch writes; porcelain path prefix | `made-app::worktree` over `made-remote::git` | source-control view, diff view, branch switcher |
+| Git status, diff, branch list, branch writes and discard writes; porcelain path prefix | `made-app::worktree` over `made-remote::git` | source-control view, diff view, branch switcher |
 
 `made-explorer` receives an already-validated canonical path plus a generation token, not an app-owned `WorkspaceRoot`. `made-app` keeps the richer root/source/display model.
 
