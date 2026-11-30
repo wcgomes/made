@@ -17728,9 +17728,13 @@ mod tests {
                         .unwrap()
                         .is_connected());
                 }
-                // Not answered within the bound, without blocking a frame.
+                // Not answered within the bound, without blocking a frame. It is
+                // on its way before it runs out of time: one that was not sent
+                // is not sent any more, and has no late answer.
+                let before = docs.asked.len();
                 docs.click_link("a.md");
-                docs.until("the request", |docs| docs.workspace().link_pending());
+                docs.until("the request", |docs| docs.asked.len() > before);
+                assert!(docs.workspace().link_pending());
                 let began = Instant::now();
                 docs.frame(Vec::new());
                 assert!(began.elapsed() < RPC_BOUND / 2, "no frame waits for it");

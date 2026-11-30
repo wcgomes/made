@@ -108,6 +108,17 @@ impl GitPane {
         self.settle()
     }
 
+    /// Read the status and what it asks of the open diff, with no frame and so
+    /// no word from the watcher. The watcher tells of a write a while after it,
+    /// at times only after a diff of the written file was opened, and that
+    /// rightly marks the diff out of date: what a status read does by itself is
+    /// seen without it.
+    fn status_only(&mut self) {
+        self.sync_status();
+        self.pump_diff();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
     fn diff(&self) -> &made_app::diff_view::DiffView {
         self.h.pane.diff_view().expect("a diff is open")
     }
@@ -728,8 +739,7 @@ fn a_status_read_re_reads_the_open_diff_silently_and_keeps_identical_rows() {
     // Another file changes and the status is read again and again.
     fs::write(root.join("both.txt"), "ALPHA\nbeta\ngamma\ndelta\nOTHER\n").unwrap();
     for _ in 0..60 {
-        pane.sync_status();
-        pane.frame(Vec::new());
+        pane.status_only();
         assert!(
             !pane.diff().is_refreshing(),
             "a status read marked the diff of a.txt out of date"
@@ -738,7 +748,6 @@ fn a_status_read_re_reads_the_open_diff_silently_and_keeps_identical_rows() {
             pane.diff().rows_ready(DiffLayout::Unified),
             "identical answers keep the rows that were built"
         );
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -793,15 +802,20 @@ fn staging_one_hunk_outside_made_updates_the_open_changes_diff() {
     fs::write(&patch_file, first_hunk).unwrap();
     git(&root, &["apply", "--cached", patch_file.to_str().unwrap()]);
 
-    pane.pump_until(|pane| {
-        pane.sync_status();
-        let lines = diff_lines(pane);
+    let deadline = std::time::Instant::now() + git_pane::patience();
+    loop {
+        pane.status_only();
         assert!(
             !pane.diff().is_refreshing(),
             "the update is silent: no out-of-date banner"
         );
-        lines.contains(&"EDIT-B".to_owned()) && !lines.contains(&"EDIT-A".to_owned())
-    });
+        let lines = diff_lines(&pane);
+        if lines.contains(&"EDIT-B".to_owned()) && !lines.contains(&"EDIT-A".to_owned()) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{lines:?}");
+    }
+    pane.diff_ready();
     assert!(pane.text().contains("EDIT-B"));
 }
 

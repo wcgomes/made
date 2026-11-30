@@ -870,8 +870,7 @@ fn column_ui(
         let painter = ui.painter_at(code_rect);
         let first = ((viewport.min.y / ROW_HEIGHT).floor().max(0.0) as usize).min(total);
         let last = (((viewport.max.y / ROW_HEIGHT).ceil().max(0.0) as usize) + 1).min(total);
-        for index in first..last {
-            let cell = &column.rows[index];
+        for (index, cell) in column.rows.iter().enumerate().take(last).skip(first) {
             let row = egui::Rect::from_min_size(
                 egui::pos2(content.left(), content.top() + index as f32 * ROW_HEIGHT),
                 egui::vec2(width, ROW_HEIGHT),
@@ -907,12 +906,11 @@ fn column_ui(
     let first = ((offset / ROW_HEIGHT).floor() as isize - 1).max(0) as usize;
     let visible = (gutter_rect.height() / ROW_HEIGHT).ceil() as usize + 3;
     let last = (first + visible).min(total);
-    for index in first..last {
+    for (index, cell) in column.rows.iter().enumerate().take(last).skip(first) {
         let top = output.inner_rect.top() + index as f32 * ROW_HEIGHT - offset;
         if top + ROW_HEIGHT < gutter_rect.top() || top > gutter_rect.bottom() {
             continue;
         }
-        let cell = &column.rows[index];
         let row = egui::Rect::from_min_size(
             egui::pos2(gutter_rect.left(), top),
             egui::vec2(gutter_width, ROW_HEIGHT),

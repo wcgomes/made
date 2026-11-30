@@ -1525,8 +1525,9 @@ impl RenderedView {
         let (mut text, mut cell) = (texts.start, cells.start);
         loop {
             let inner = self.cells.get(cell).filter(|_| cell < cells.end);
-            for index in text..inner.map_or(texts.end, |inner| inner.texts.start) {
-                offer(self.texts[index].rect, Painted::Text(index));
+            let end = inner.map_or(texts.end, |inner| inner.texts.start);
+            for (index, painted) in self.texts.iter().enumerate().take(end).skip(text) {
+                offer(painted.rect, Painted::Text(index));
             }
             let Some(inner) = inner else {
                 return best.map(|(_, painted)| painted);

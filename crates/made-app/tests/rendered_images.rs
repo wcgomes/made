@@ -2084,8 +2084,17 @@ fn closing_an_edit_and_a_resize_end_the_drawing() {
     // A resize draws it at its new size, and the old drawing is gone.
     bench.width = 500.0;
     let second = one(&mut bench, &first);
-    let restarted = bench.images().stats().failed_drawing;
-    assert!(restarted > Duration::ZERO, "a restart for a size costs");
+    // The worker that drew it adds the cost once its child is gone, which can
+    // be after the next child is there.
+    let begun = Instant::now();
+    let restarted = loop {
+        let restarted = bench.images().stats().failed_drawing;
+        if restarted > Duration::ZERO {
+            break restarted;
+        }
+        assert!(begun.elapsed() < at_once * 2, "a restart for a size costs");
+        std::thread::sleep(Duration::from_millis(5));
+    };
     bench
         .view
         .set_source("![b](badge.svg)\n", RootGeneration::INITIAL);

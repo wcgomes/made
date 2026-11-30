@@ -15,8 +15,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, Key, Modifiers};
 use made_app::branch_switcher::{
-    RowKey, BUSY_MESSAGE, CREATE_LABEL, CURRENT_TOOLTIP, REMOTE_LABEL, SWITCH_BRANCH,
-    UNAVAILABLE_MESSAGE,
+    RowKey, CREATE_LABEL, CURRENT_TOOLTIP, REMOTE_LABEL, SWITCH_BRANCH, UNAVAILABLE_MESSAGE,
 };
 use made_app::worktree::{
     BranchOps, BranchWrite, GitRunner, BRANCH_PENDING_AFTER, FILE_FILTERS_MESSAGE,
@@ -842,6 +841,7 @@ fn a_refused_remote_tracking_switch_leaves_no_new_branch() {
 
 // ── Busy, still running and a closed list ───────────────────────────────────
 
+#[cfg(unix)]
 fn slow_switch_git(temp: &Path, seconds: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = temp.join("slow-switch-git");
@@ -856,6 +856,7 @@ fn slow_switch_git(temp: &Path, seconds: &str) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 #[test]
 fn a_running_switch_blocks_a_second_write_shows_still_running_and_finishes_after_the_list_closes() {
     if isolated("a_running_switch_blocks_a_second_write_shows_still_running_and_finishes_after_the_list_closes") {
@@ -900,6 +901,7 @@ fn a_running_switch_blocks_a_second_write_shows_still_running_and_finishes_after
     assert!(!root.join(".git/index.lock").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_refusal_that_arrives_after_the_list_closed_is_one_dismissible_notice() {
     if isolated("a_refusal_that_arrives_after_the_list_closed_is_one_dismissible_notice") {
@@ -942,8 +944,10 @@ fn a_refusal_that_arrives_after_the_list_closed_is_one_dismissible_notice() {
     assert!(pane.h.pane.branch_switcher().notice().is_none());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_busy_workbench_refuses_a_second_write_with_a_message() {
+    use made_app::branch_switcher::BUSY_MESSAGE;
     if isolated("a_busy_workbench_refuses_a_second_write_with_a_message") {
         return;
     }
@@ -1223,6 +1227,7 @@ fn the_workbench_runs_the_branch_list_end_to_end_and_closes_it_with_the_workspac
 // ── Quitting ────────────────────────────────────────────────────────────────
 
 /// A git whose `switch` starts a long sleep and records its pid, then waits.
+#[cfg(unix)]
 fn hanging_switch_git(temp: &Path, pid_file: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = temp.join("hanging-switch-git");
@@ -1238,6 +1243,7 @@ fn hanging_switch_git(temp: &Path, pid_file: &Path) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 fn alive(pid: &str) -> bool {
     let state = std::process::Command::new("ps")
         .args(["-o", "stat=", "-p", pid])
@@ -1248,6 +1254,7 @@ fn alive(pid: &str) -> bool {
 }
 
 /// A workspace whose git hangs in a branch switch started from the list.
+#[cfg(unix)]
 fn app_with_a_hanging_switch(temp: &Path) -> (AppHarness, made_app::WorkspaceId, String, PathBuf) {
     let root = branches_repo(temp);
     let pid_file = temp.join("sleep.pid");
@@ -1272,6 +1279,7 @@ fn app_with_a_hanging_switch(temp: &Path) -> (AppHarness, made_app::WorkspaceId,
     (app, id, pid, root)
 }
 
+#[cfg(unix)]
 #[test]
 fn quitting_stops_a_running_branch_write_and_its_children() {
     if isolated("quitting_stops_a_running_branch_write_and_its_children") {
@@ -1286,6 +1294,7 @@ fn quitting_stops_a_running_branch_write_and_its_children() {
     assert!(!alive(&pid), "quitting stopped git and its child");
 }
 
+#[cfg(unix)]
 #[test]
 fn closing_a_workspace_lets_its_branch_write_finish() {
     if isolated("closing_a_workspace_lets_its_branch_write_finish") {
@@ -1943,6 +1952,7 @@ fn a_double_click_a_held_key_or_an_early_enter_never_deletes_a_branch() {
 }
 
 /// A branch write that a closed tab left running is stopped at quit.
+#[cfg(unix)]
 #[test]
 fn quitting_stops_a_branch_write_whose_tab_was_closed() {
     if isolated("quitting_stops_a_branch_write_whose_tab_was_closed") {
@@ -1954,6 +1964,11 @@ fn quitting_stops_a_branch_write_whose_tab_was_closed() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(alive(&pid), "closing a tab lets the write finish");
     app.model.shutdown();
+    // The process can end a moment after the quit returns.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while alive(&pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let stopped = !alive(&pid);
     let _ = std::process::Command::new("kill").arg(&pid).status();
     assert!(stopped, "quitting stops it");

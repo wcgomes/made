@@ -1,6 +1,7 @@
 //! The replacement file of a guarded save takes the original's identity before
 //! any content is written.
 
+#[cfg(unix)]
 use std::fs;
 
 use made_platform::create_replacement_file;

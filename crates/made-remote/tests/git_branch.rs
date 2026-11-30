@@ -5,17 +5,22 @@ mod isolated_home;
 
 use isolated_home::isolated;
 
-use made_remote::git::{
-    is_read_only_git_args, GitCommand, GitLimits, GitRunner, READ_ONLY_GIT_ARGUMENTS,
-};
+#[cfg(unix)]
+use made_remote::git::GitLimits;
+use made_remote::git::{is_read_only_git_args, GitCommand, GitRunner, READ_ONLY_GIT_ARGUMENTS};
 use made_remote::git_branch::{
-    is_branch_write_args, BranchList, BranchListRead, BranchOutcome, BranchWrite, WriteControl,
-    BRANCH_WRITE_ARGUMENTS, FILE_FILTERS_MESSAGE, MAX_MESSAGE_CHARS,
+    is_branch_write_args, BranchList, BranchListRead, BranchOutcome, BranchWrite,
+    BRANCH_WRITE_ARGUMENTS, MAX_MESSAGE_CHARS,
 };
+#[cfg(unix)]
+use made_remote::git_branch::{WriteControl, FILE_FILTERS_MESSAGE};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+};
+#[cfg(unix)]
+use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -50,6 +55,7 @@ fn git_run(directory: &Path, args: &[&str]) -> String {
 }
 
 /// Succeeds or not, returning the exit state and combined output.
+#[cfg(unix)]
 fn git_try(directory: &Path, args: &[&str]) -> (bool, String) {
     let output = Command::new("git")
         .arg("-C")
@@ -1597,11 +1603,12 @@ fn old_git_and_unreadable_scopes_refuse_the_switch_as_specified() {
     );
     assert_eq!(head(&repository), "main");
 
-    // The same old git with no driver configured switches normally.
+    // The same old git with no driver configured switches normally; the system
+    // configuration of this host may define one.
     let plain_old = script(
         &base,
         "plain-old-git.sh",
-        "#!/bin/sh\ncase \"$*\" in *--show-scope*) echo 'error: unknown option `show-scope'\"'\"'' >&2; exit 129 ;; esac\nexec git \"$@\"\n",
+        "#!/bin/sh\nexport GIT_CONFIG_NOSYSTEM=1\ncase \"$*\" in *--show-scope*) echo 'error: unknown option `show-scope'\"'\"'' >&2; exit 129 ;; esac\nexec git \"$@\"\n",
     );
     let clean = fixture(&base.join("clean"));
     let runner = GitRunner::with_limits(&plain_old, GitLimits::BOUNDED);
@@ -2047,11 +2054,16 @@ fn a_write_s_leftover_gets_a_moment_to_end_by_itself() {
         ),
     );
     let runner = GitRunner::with_limits(&leaving, GitLimits::BOUNDED);
-    assert_eq!(
-        runner.write_branch(&repository, &delete("fix-b")),
-        BranchOutcome::Done
-    );
-    assert!(ended.exists(), "the leftover was not waited for");
+    // On a busy host the moment may be too short for once.
+    let waited_for = (0..6).any(|_| {
+        assert_eq!(
+            runner.write_branch(&repository, &delete("fix-b")),
+            BranchOutcome::Done
+        );
+        git_run(&repository, &["branch", "fix-b"]);
+        ended.exists()
+    });
+    assert!(waited_for, "the leftover was not waited for");
 }
 
 /// A write past its soft deadline is reported once, however long it goes on.

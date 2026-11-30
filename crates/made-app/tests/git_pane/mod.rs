@@ -189,7 +189,7 @@ impl GitPane {
         });
     }
 
-    fn pump_diff(&mut self) {
+    pub fn pump_diff(&mut self) {
         if let Some(request) = self.h.pane.take_diff_request() {
             let gate = self.gate();
             self.reads.request(gate, self.root.clone(), request);

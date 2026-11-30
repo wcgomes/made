@@ -2,6 +2,7 @@
 //! for a writer: the open itself refuses what is not a regular file.
 
 use std::fs;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use made_platform::open_regular_nonblocking;

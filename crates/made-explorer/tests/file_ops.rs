@@ -2,6 +2,7 @@
 //! (explorer-editing-and-git-actions, C1.1).
 
 use std::fs;
+#[cfg(unix)]
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -386,17 +387,23 @@ fn case_differing_names_collide_exactly_when_the_filesystem_folds_case() {
     let ops = fx.ops();
 
     let create = ops.create_file(&fx.root, "README.md");
-    let rename = ops.rename(&fx.root.join("docs"), "README.md");
+    let rename = ops.rename(&fx.root.join("docs"), "README.MD");
     if insensitive {
         assert!(matches!(refused(create), FileOpError::NameTaken { .. }));
         assert!(matches!(refused(rename), FileOpError::NameTaken { .. }));
         assert_eq!(listing(&fx.root), vec!["Readme.md", "docs"]);
         assert_eq!(fs::read(fx.root.join("Readme.md")).unwrap(), b"original");
     } else {
-        // Case-sensitive: `README.md` is a different name and is allowed.
+        // Case-sensitive: each is a different name and is allowed.
         done(create);
         done(rename);
-        assert_eq!(listing(&fx.root), vec!["README.md", "Readme.md"]);
+        assert_eq!(
+            listing(&fx.root),
+            vec!["README.MD", "README.md", "Readme.md"]
+        );
+        assert!(fx.root.join("README.MD").is_dir());
+        assert_eq!(fs::read(fx.root.join("README.md")).unwrap(), b"");
+        assert_eq!(fs::read(fx.root.join("Readme.md")).unwrap(), b"original");
     }
 }
 

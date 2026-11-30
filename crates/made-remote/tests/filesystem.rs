@@ -2651,17 +2651,28 @@ mod editing {
         fs::create_dir_all(root.join("tree/locked")).unwrap();
         fs::write(root.join("tree/a.txt"), "a").unwrap();
         fs::write(root.join("tree/locked/b.txt"), "b").unwrap();
+        fs::write(root.join("tree/locked/probe"), "p").unwrap();
         fs::set_permissions(root.join("tree/locked"), fs::Permissions::from_mode(0o500)).unwrap();
+        // Root may remove what the mode protects.
+        let denied = fs::remove_file(root.join("tree/locked/probe"))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
         let service = Filesystem::new(&root_wire, 1).unwrap();
         let outcome = service.delete_permanent(&unrecoverable(), &at(&root, "tree"), false);
-        let denied = fs::remove_file(root.join("tree/locked/b.txt")).is_err();
-        fs::set_permissions(root.join("tree/locked"), fs::Permissions::from_mode(0o700)).unwrap();
         if denied {
+            fs::set_permissions(root.join("tree/locked"), fs::Permissions::from_mode(0o700))
+                .unwrap();
             assert!(
                 matches!(outcome, DeleteWire::Partial { removed, failures } if removed >= 1 && failures >= 1),
                 "{outcome:?}"
             );
             assert!(root.join("tree").exists(), "part of the entry remains");
+        } else {
+            // The folder, its file, the locked folder and the file in it.
+            assert!(
+                matches!(outcome, DeleteWire::Removed { removed: 4, .. }),
+                "{outcome:?}"
+            );
+            assert!(!root.join("tree").exists());
         }
     }
 
@@ -3279,15 +3290,26 @@ mod links {
             bench.asked(&page, b"../other.md", None),
             Ok(bench.file(b"deep/other.md"))
         );
-        // Neither a file nor a folder is opened.
+        // Neither a file nor a folder is opened: what may not be read answers
+        // all the same. Root may read it, and looks into the folder.
         let locked = |path: &Path| {
             fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
         };
+        fs::write(docs.join("images/a.png"), "image").unwrap();
         locked(&docs.join("api.md"));
         locked(&docs.join("images"));
+        let denied = fs::symlink_metadata(docs.join("images/a.png"))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
         assert_eq!(bench.link(b"api.md"), bench.file(b"docs/api.md"));
         assert_eq!(bench.link(b"images"), bench.folder(b"docs/images"));
-        assert_eq!(bench.link(b"images/a.png"), LinkAnswer::Unsupported);
+        assert_eq!(
+            bench.link(b"images/a.png"),
+            if denied {
+                LinkAnswer::Unsupported
+            } else {
+                bench.file(b"docs/images/a.png")
+            }
+        );
         fs::set_permissions(docs.join("images"), fs::Permissions::from_mode(0o755)).unwrap();
     }
 

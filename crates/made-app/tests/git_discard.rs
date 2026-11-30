@@ -3249,12 +3249,13 @@ impl Undo {
         self.explorer().discard_ids()
     }
 
-    fn view_row(&self, section: Section, name: &str) -> &RowView {
+    fn view_row(&self, section: Section, name: impl AsRef<Path>) -> &RowView {
+        let name = name.as_ref();
         self.explorer()
             .discard_rows()
             .iter()
-            .find(|row| row.section == section && row.relative == Path::new(name))
-            .unwrap_or_else(|| panic!("no {section:?} row {name}"))
+            .find(|row| row.section == section && row.relative == name)
+            .unwrap_or_else(|| panic!("no {section:?} row {name:?}"))
     }
 
     fn has_row(&self, section: Section, name: &str) -> bool {
@@ -3264,12 +3265,13 @@ impl Undo {
             .any(|row| row.section == section && row.relative == Path::new(name))
     }
 
-    fn row_widget(&self, section: Section, name: &str) -> egui::Id {
+    fn row_widget(&self, section: Section, name: impl AsRef<Path>) -> egui::Id {
+        let name = name.as_ref();
         let rows = self.explorer().discard_rows();
         let at = rows
             .iter()
-            .position(|row| row.section == section && row.relative == Path::new(name))
-            .unwrap_or_else(|| panic!("no {section:?} row {name}"));
+            .position(|row| row.section == section && row.relative == name)
+            .unwrap_or_else(|| panic!("no {section:?} row {name:?}"));
         let index = rows[..at]
             .iter()
             .filter(|row| row.section == section)
@@ -3282,7 +3284,7 @@ impl Undo {
     }
 
     /// Move the pointer over a row.
-    fn hover(&mut self, section: Section, name: &str) {
+    fn hover(&mut self, section: Section, name: impl AsRef<Path>) {
         self.app.settle();
         let rect = self.app.response(self.row_widget(section, name)).rect;
         self.app
@@ -3294,7 +3296,8 @@ impl Undo {
     }
 
     /// Activate Undo on a row.
-    fn ask(&mut self, section: Section, name: &str) {
+    fn ask(&mut self, section: Section, name: impl AsRef<Path>) {
+        let name = name.as_ref();
         self.hover(section, name);
         let id = self.ids().undo(&self.view_row(section, name).row_ref());
         self.app.click(id);
@@ -4526,7 +4529,7 @@ fn a_name_that_is_not_text_is_undone_by_its_exact_bytes() {
         .find(|row| row.section == Section::Changes)
         .expect("the modified file")
         .clone();
-    undo.ask(Section::Changes, &row.relative.to_string_lossy());
+    undo.ask(Section::Changes, &row.relative);
     undo.confirm();
     undo.finish();
     assert_eq!(fs::read_to_string(root.join(odd)).unwrap(), "base\n");

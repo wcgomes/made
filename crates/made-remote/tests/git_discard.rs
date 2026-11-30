@@ -1663,11 +1663,12 @@ fn old_git_and_unreadable_scopes_refuse_the_restore_and_neutralize_or_refuse_the
         assert!(write.contains(setting), "{write}");
     }
 
-    // An old git with no driver configured restores normally.
+    // An old git with no driver configured restores normally; the system
+    // configuration of this host may define one.
     let plain_old = script(
         &base,
         "plain-old-git.sh",
-        "#!/bin/sh\ncase \"$*\" in *--show-scope*) echo 'error: unknown option `show-scope'\"'\"'' >&2; exit 129 ;; esac\nexec git \"$@\"\n",
+        "#!/bin/sh\nexport GIT_CONFIG_NOSYSTEM=1\ncase \"$*\" in *--show-scope*) echo 'error: unknown option `show-scope'\"'\"'' >&2; exit 129 ;; esac\nexec git \"$@\"\n",
     );
     let clean = fixture(&base.join("clean"));
     fs::write(clean.join("b.txt"), "edited\n").unwrap();
@@ -5787,21 +5788,21 @@ fn a_file_that_changed_since_the_question_opened_is_left_alone() {
             change(&repository.join("f"));
             change(&repository.join("u"));
             let kept = fs::symlink_metadata(repository.join("f")).unwrap();
+            // Root may read a file without permission bits: the change of its
+            // bits is seen then.
+            let unreadable = fs::read(repository.join("f"))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
             let found = results(mode.run(&repository, &request));
             let reason = match outcome_of(&found, "f") {
                 PathOutcome::Skipped(reason) => reason,
                 other => panic!("{what}: {other:?}"),
             };
-            let expected = if what == "an unreadable file" {
-                assert!(
-                    matches!(reason, SkipReason::Unreadable),
-                    "{what}: {reason:?}"
-                );
+            let expected = if unreadable {
                 SkipReason::Unreadable
             } else {
-                assert_eq!(reason, SkipReason::ChangedSinceAsked, "{what}");
                 SkipReason::ChangedSinceAsked
             };
+            assert_eq!(reason, expected, "{what}");
             assert_eq!(outcome_of(&found, "same"), PathOutcome::Done, "{what}");
             let now = fs::symlink_metadata(repository.join("f")).unwrap();
             assert_eq!(

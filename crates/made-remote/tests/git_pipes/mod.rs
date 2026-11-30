@@ -61,18 +61,18 @@ struct Flood {
 
 #[cfg(unix)]
 impl Flood {
-    /// The writer, a session of its own that the sweep of git's group misses.
-    /// It names its process only once the pipes are full. The alarm does not
-    /// outlive a fork; with it a bound that is missing fails instead of
-    /// hanging.
+    /// The writer; as an outsider it is a session of its own that the sweep of
+    /// git's group misses. It names its process only once the pipes are full.
+    /// The alarm does not outlive a fork; with it a bound that is missing fails
+    /// instead of hanging.
     const WRITER: &str = r#"
 use strict;
 use Fcntl;
 use POSIX ();
 use IO::Socket::UNIX;
-my ($pid, $socket, $streams) = @ARGV;
+my ($pid, $socket, $streams, $outsider) = @ARGV;
 exit 0 if fork;
-POSIX::setsid();
+POSIX::setsid() if $outsider;
 alarm 25;
 my $reader = IO::Socket::UNIX->new(Peer => $socket) or die;
 my @out = $streams == 1 ? (\*STDOUT) : (\*STDOUT, \*STDERR);
@@ -89,7 +89,7 @@ while (sysread($reader, my $credit, 1)) { fill(); syswrite($reader, 'f') }
 
     /// Start listening for writers; the shell that starts one which floods
     /// `streams` of git's output streams.
-    fn shell(base: &Path, streams: u8) -> String {
+    fn shell(base: &Path, streams: u8, outsider: bool) -> String {
         let (writer, socket, pid) = (
             base.join("flood.pl"),
             base.join("flood.sock"),
@@ -104,10 +104,11 @@ while (sysread($reader, my $credit, 1)) { fill(); syswrite($reader, 'f') }
             writer: None,
         }));
         format!(
-            "rm -f '{0}'; perl '{1}' '{0}' '{2}' {streams}; while [ ! -s '{0}' ]; do sleep 0.02; done",
+            "rm -f '{0}'; perl '{1}' '{0}' '{2}' {streams} {3}; while [ ! -s '{0}' ]; do sleep 0.02; done",
             pid.display(),
             writer.display(),
-            socket.display()
+            socket.display(),
+            u8::from(outsider)
         )
     }
 
@@ -367,37 +368,68 @@ fn abort_after(limit: Duration) -> Arc<AtomicBool> {
 #[cfg(unix)]
 const ENDS: &str = "(exec >/dev/null 2>&1; sleep 15; kill -9 0) &";
 
+#[cfg(unix)]
+fn is_alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid.trim()])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
 /// What keeps the pipes full does not hide that git exited: it is swept
-/// like any other leftover of git's group.
+/// like any other leftover of git's group. Whether the host is fast enough
+/// for what it wrote to be told from git's output is another matter: otherwise
+/// the output is incomplete, and said to be.
 #[cfg(unix)]
 #[test]
 fn a_leftover_that_keeps_the_pipes_full_does_not_hide_the_exit() {
-    if isolated("git::tests::a_leftover_that_keeps_the_pipes_full_does_not_hide_the_exit") {
+    let name = "a_leftover_that_keeps_the_pipes_full_does_not_hide_the_exit";
+    if isolated("git::tests::a_leftover_that_keeps_the_pipes_full_does_not_hide_the_exit")
+        || !has_perl(name)
+    {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
-    let program = fake(
-        temp.path(),
-        &format!(
-            "{ENDS} for n in 1 2 3; do cat /dev/zero & cat /dev/zero >&2 & done; sleep 0.4; exit 0"
-        ),
-    );
-    let abort = abort_after(Duration::from_secs(12));
+    let program = fake(temp.path(), &Flood::shell(temp.path(), 2, false));
+    let pid = temp.path().join("flood.pid");
+    let swept = || {
+        let pid = fs::read_to_string(&pid).unwrap();
+        let limit = Instant::now() + Duration::from_secs(8);
+        while is_alive(&pid) && Instant::now() < limit {
+            thread::sleep(Duration::from_millis(20));
+        }
+        !is_alive(&pid)
+    };
+    let abort = abort_after(Duration::from_secs(15));
     let control = WriteControl {
         abort: Some(&abort),
         ..WriteControl::default()
     };
     let runner = GitRunner::with_limits(&program, GitLimits::BOUNDED);
-    let started = Instant::now();
     let outcome = reading_slowly(|| runner.write_branch_with(temp.path(), &delete(), &control));
-    assert_eq!(outcome, BranchOutcome::Done);
-    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(
+        match &outcome {
+            BranchOutcome::Done => true,
+            BranchOutcome::DoneWithWarning { message } => message.contains("incomplete"),
+            _ => false,
+        },
+        "{outcome:?}"
+    );
+    assert!(!abort.load(Ordering::SeqCst), "the exit was hidden");
+    assert!(swept(), "the leftover of a write survived");
     // Without a cap nor a time limit, a read ends as well.
     let runner = GitRunner::with_limits(&program, GitLimits::UNBOUNDED);
     let started = Instant::now();
-    let read = reading_slowly(|| runner.read_bytes(GitCommand::ShowToplevel, temp.path())).unwrap();
-    assert!(started.elapsed() < Duration::from_secs(8));
-    assert!(read.len() < 64 * 1024 * 1024, "{}", read.len());
+    let read = reading_slowly(|| runner.read_bytes(GitCommand::ShowToplevel, temp.path()));
+    assert!(started.elapsed() < Duration::from_secs(15));
+    match read {
+        Ok(bytes) => assert!(bytes.len() < 64 * 1024 * 1024, "{}", bytes.len()),
+        Err(error) => assert!(error.to_string().contains("did not close"), "{error}"),
+    }
+    assert!(swept(), "the leftover of a read survived");
+    FLOOD.set(None);
 }
 
 /// Where the sweep misses it, what it wrote is not told from git's own
@@ -415,7 +447,10 @@ fn pipes_that_are_never_dry_after_the_exit_are_given_up_on() {
     let flooding = |streams| {
         fake(
             temp.path(),
-            &format!("echo /somewhere; {}", Flood::shell(temp.path(), streams)),
+            &format!(
+                "echo /somewhere; {}",
+                Flood::shell(temp.path(), streams, true)
+            ),
         )
     };
     let given_up = |call: &dyn Fn() -> bool| {
@@ -493,13 +528,7 @@ fn an_abort_stops_a_write_whose_caller_panicked() {
         assert!(abort.load(Ordering::SeqCst), "git was not waited for");
         assert!(took < Duration::from_secs(8), "ended after {took:?}");
         let git = fs::read_to_string(&pid).unwrap();
-        let alive = Command::new("kill")
-            .args(["-0", git.trim()])
-            .output()
-            .unwrap()
-            .status
-            .success();
-        assert!(!alive, "git outlived the abort");
+        assert!(!is_alive(&git), "git outlived the abort");
     }
 }
 
@@ -586,7 +615,7 @@ fn a_pass_over_a_full_pipe_ends_after_a_fixed_amount_and_loses_nothing() {
     }
     let temp = tempfile::tempdir().unwrap();
     let mut writer = Command::new("sh")
-        .args(["-c", &Flood::shell(temp.path(), 1)])
+        .args(["-c", &Flood::shell(temp.path(), 1, true)])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

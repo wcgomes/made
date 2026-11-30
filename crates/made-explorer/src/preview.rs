@@ -467,12 +467,16 @@ fn invalid_utf8_message(size: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use std::sync::mpsc;
+    #[cfg(unix)]
     use std::time::Duration;
 
     /// Runs `work` on a thread and fails the test, instead of hanging it, when
     /// it blocks.
+    #[cfg(unix)]
     fn finishes<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {

@@ -559,6 +559,7 @@ impl FileSaver {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     /// Runs `work` on a thread and fails the test, instead of hanging it, when
