@@ -259,6 +259,7 @@ fn install_error_reason(class: crate::remote_session::SshFailureClass) -> &'stat
         SshFailureClass::UnknownHost | SshFailureClass::ChangedHostKey => "host-key-unverified",
         SshFailureClass::MissingCapability
         | SshFailureClass::UpdateRequired
+        | SshFailureClass::SessionUnavailable
         | SshFailureClass::Other => "ssh-failed",
     }
 }

@@ -2099,6 +2099,21 @@ Host key verification failed.\n";
 }
 
 #[test]
+fn a_gone_session_is_its_own_sanitized_failure_and_an_older_companion_stays_generic() {
+    use made_platform::ssh::{classify_ssh_stderr, SshFailureKind};
+    let failure = classify_ssh_stderr(b"MADE-SESSION-UNAVAILABLE\n");
+    assert_eq!(failure.kind(), SshFailureKind::SessionUnavailable);
+    assert_eq!(failure.kind().code(), "session_unavailable");
+    let debug = format!("{failure:?} {failure}");
+    assert!(!debug.contains("MADE-SESSION-UNAVAILABLE"));
+    // What a companion without the marker prints stays a plain I/O failure.
+    let older = classify_ssh_stderr(
+        b"made-remote: operation failed; check prerequisites, consent and selected session\n",
+    );
+    assert_eq!(older.kind(), SshFailureKind::Io);
+}
+
+#[test]
 fn stage_update_required_is_a_distinct_sanitized_failure() {
     use made_platform::ssh::{classify_ssh_stderr, SshFailureKind};
     let failure = classify_ssh_stderr(b"noise\nMADE-STAGE-UPDATE-REQUIRED\n");

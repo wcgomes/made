@@ -112,6 +112,25 @@ def cleanup_owned_companions(root, term_timeout=3, kill_timeout=3):
                            f'PIDs: {sorted(remaining)}')
 
 
+def close_pipes(process):
+    """Close a finished process's pipes at teardown.
+
+    A write that failed with BrokenPipeError because the peer had already
+    exited (a frontend the supervisor closed, for example) leaves its bytes in
+    the BufferedWriter, and close() flushes them again and raises the same
+    error. That is a gone peer, not a fault, but only once the process has
+    exited: on a live one the error propagates."""
+    if process.stdin:
+        try:
+            process.stdin.close()
+        except BrokenPipeError:
+            if process.poll() is None:
+                raise
+    for stream in (process.stdout, process.stderr):
+        if stream:
+            stream.close()
+
+
 class Harness:
     def __enter__(self):
         missing = [x for x in PREREQUISITES if not tools()[x]]
@@ -223,9 +242,7 @@ class Harness:
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
-                for stream in (process.stdin, process.stdout, process.stderr):
-                    if stream:
-                        stream.close()
+                close_pipes(process)
         finally:
             # Detached stdio/supervisor processes have no Popen handle. Re-scan
             # by this root's exact staged argv, and never delete a live root.
@@ -523,9 +540,7 @@ class ContainerSession:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-            for stream in (process.stdin, process.stdout, process.stderr):
-                if stream:
-                    stream.close()
+            close_pipes(process)
         if self.askpass:
             wipe_secret(str(self.askpass) + '.secret')
         self._password = ''

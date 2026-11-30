@@ -951,10 +951,19 @@ impl OwnedSessions {
     fn infos(&self) -> Vec<ClaudeSessionInfo> {
         self.sessions
             .iter()
-            .filter(|session| {
+            .enumerate()
+            .filter(|(index, session)| {
                 session.id.chars().count() <= made_bridge::state::MAX_SESSION_ID_CHARS
                     && !session.id.chars().any(char::is_control)
+                    // Two live processes can report one id (parallel hook shells);
+                    // the wire refuses a duplicate, so the most recent one speaks
+                    // and, at equal recency, the later one.
+                    && !self.sessions.iter().enumerate().any(|(other_index, other)| {
+                        other.id == session.id
+                            && (other.recency, other_index) > (session.recency, *index)
+                    })
             })
+            .map(|(_, session)| session)
             .map(|session| ClaudeSessionInfo {
                 session_id: session.id.clone(),
                 pid: session.anchor,
@@ -1761,5 +1770,43 @@ impl Output {
     fn wait_readable(&self, timeout: Duration) {
         let pipes: Vec<_> = self.pipe.iter().collect();
         ChildPipe::wait_readable(&pipes, timeout);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, anchor: u32, recency: u64) -> Session {
+        Session {
+            anchor,
+            chain: vec![anchor],
+            id: id.to_owned(),
+            cwd: None,
+            hook_moved_at: None,
+            hook: ClaudeActivity::Idle,
+            title: String::new(),
+            recency,
+        }
+    }
+
+    #[test]
+    fn one_session_id_keeps_exactly_one_entry_even_at_equal_recency() {
+        for order in [[30, 31], [31, 30]] {
+            let mut sessions: Vec<Session> = order
+                .iter()
+                .map(|anchor| session("twin", *anchor, 7))
+                .collect();
+            sessions.push(session("other", 40, 7));
+            let owned = OwnedSessions {
+                sessions,
+                ..OwnedSessions::default()
+            };
+            let infos = owned.infos();
+            let ids: Vec<_> = infos.iter().map(|info| info.session_id.as_str()).collect();
+            assert_eq!(ids, ["twin", "other"], "{order:?}");
+            // The later entry wins the tie, whatever its pid.
+            assert_eq!(infos[0].pid, order[1]);
+        }
     }
 }
