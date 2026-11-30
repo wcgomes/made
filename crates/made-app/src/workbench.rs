@@ -632,9 +632,55 @@ struct RemoteDiff {
     view: crate::diff_view::DiffView,
     target: RemoteDiffTarget,
     /// Hash of the status read the diff was last read under, so a changed
-    /// status reads it again.
-    status: u64,
+    /// status reads it again. `None` until there is one.
+    status: Option<u64>,
+    /// The request reading it, until it is answered.
+    reading: Option<u64>,
+    /// Why it is to be read again once nothing is reading it.
+    due: Option<crate::remote_workspace::DiffDue>,
+    /// The tab was hidden and Git is yet to be read: how often it had been.
+    awaits_git: Option<u64>,
+    /// Reads in a row that were not answered in time, and when they let the
+    /// next one be.
+    timeouts: u32,
+    rest_until: Option<Instant>,
 }
+
+impl RemoteDiff {
+    /// The read of it ended without an answer to show.
+    fn fail(&mut self, reason: &str) {
+        self.reading = None;
+        self.view
+            .apply(made_remote::git_diff::GitDiffRead::Unavailable {
+                reason: reason.to_owned(),
+            });
+    }
+
+    /// A read was not answered in time. It may still hold the server's worker,
+    /// so each one that follows waits longer for its turn, and what came up
+    /// meanwhile is no reason to ask again at once.
+    fn time_out(&mut self) {
+        self.fail(DIFF_UNREAD);
+        self.due = self.due.map(|_| crate::remote_workspace::DiffDue::Routine);
+        let rest = DIFF_REST * (1 << self.timeouts.min(8));
+        self.rest_until = Some(Instant::now() + rest.min(DIFF_REST_MAX));
+        self.timeouts += 1;
+    }
+
+    /// Whether `due` waits after reads that timed out: the safety net's reason
+    /// after one, any reason after two in a row.
+    fn rests(&self, due: crate::remote_workspace::DiffDue) -> bool {
+        (self.timeouts > 1 || due == crate::remote_workspace::DiffDue::Routine)
+            && self.rest_until.is_some_and(|until| Instant::now() < until)
+    }
+}
+
+const DIFF_UNREAD: &str = "The diff could not be read.";
+const DIFF_OUTSIDE: &str = "This file is outside the current folder and its diff was not read.";
+/// How long a diff that was not answered in time rests, doubling up to the
+/// second.
+const DIFF_REST: Duration = Duration::from_secs(30);
+const DIFF_REST_MAX: Duration = Duration::from_secs(300);
 
 struct RemotePreviewWorker {
     jobs: SyncSender<RemotePreviewJob>,
@@ -686,6 +732,8 @@ struct RemotePreviewView {
     pending: Option<RemotePreviewKey>,
 }
 
+const PREVIEW_STALE: &str = "Preview is stale. Refresh to try again.";
+
 fn remote_preview_loading_and_error(
     preview: &crate::remote_workspace::PreviewProjection,
     has_document: bool,
@@ -697,9 +745,7 @@ fn remote_preview_loading_and_error(
             "Preview unavailable: {}. Refresh to try again.",
             remote_error_reason(code)
         )),
-        Freshness::Stale if !has_document => {
-            Some("Preview is stale. Refresh to try again.".to_owned())
-        }
+        Freshness::Stale if !has_document => Some(PREVIEW_STALE.to_owned()),
         _ => None,
     };
     let loading = error.is_none() && (preview.freshness == Freshness::Loading || pending);
@@ -787,16 +833,17 @@ struct RemoteOpenAs {
 }
 
 /// A hash of the last status read of the remote workspace, to notice when what
-/// a diff compares may have changed.
-fn remote_status_hash(projection: &crate::remote_workspace::WorkspaceProjection) -> u64 {
+/// a diff compares may have changed. `None` while a read is not finished or
+/// failed: that says nothing about the status.
+fn remote_status_hash(projection: &crate::remote_workspace::WorkspaceProjection) -> Option<u64> {
     use std::hash::{Hash, Hasher};
+    let git = projection.git.iter().find(|git| {
+        git.command == made_remote::protocol::GitRead::Status
+            && git.freshness == crate::remote_workspace::Freshness::Current
+    })?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for git in &projection.git {
-        if git.command == made_remote::protocol::GitRead::Status {
-            git.data.hash(&mut hasher);
-        }
-    }
-    hasher.finish()
+    git.data.hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 /// Drop the open remote file. One kept across a root change also has its root
@@ -3515,6 +3562,10 @@ impl Workbench {
             ),
             None => (false, None),
         };
+        // An image nothing would tell of a change to says so over its picture.
+        if error.is_none() && remote.workspace.preview_unverified() {
+            error = Some(PREVIEW_STALE.to_owned());
+        }
         // A media file on a helper that cannot read it says so, in words that
         // name no program.
         if self.remote_file.is_some() {
@@ -4159,6 +4210,7 @@ impl Workbench {
     /// it, and keep a file with unsaved edits open across a root change.
     fn process_remote_file(&mut self) {
         use crate::remote_workspace::{ActionKind, RemoteResult};
+        use made_remote::protocol::ErrorCode;
         let Some(remote) = self.remote.as_mut() else {
             return;
         };
@@ -4235,31 +4287,30 @@ impl Workbench {
             if let Some(diff) = self.remote_diff.as_mut() {
                 match result {
                     RemoteResult::Diff(reply) if reply.path == diff.target.path => {
+                        diff.reading = None;
+                        diff.timeouts = 0;
+                        diff.rest_until = None;
                         diff.view.apply(reply.clone().into_read());
                     }
                     RemoteResult::Failed(failure) if failure.kind == ActionKind::Diff => {
-                        diff.view
-                            .apply(made_remote::git_diff::GitDiffRead::Unavailable {
-                                reason: "The diff could not be read.".to_owned(),
-                            });
+                        diff.fail(DIFF_UNREAD);
                     }
                     _ => {}
                 }
             }
         }
-        // A changed status means the diff may have changed: read it again.
-        if let (Some(diff), Some(remote)) = (self.remote_diff.as_mut(), self.remote.as_mut()) {
-            let status = remote_status_hash(remote.workspace.projection());
-            if status != diff.status {
-                diff.status = status;
-                diff.view.begin_refresh();
-                let _ = remote.workspace.read_diff(
-                    diff.target.side,
-                    diff.target.path.clone(),
-                    diff.target.original.clone(),
-                );
+        // A read that went with the connection is read again; one that timed
+        // out or whose answer could not be trusted waits for another reason.
+        for failure in lost.iter().filter(|lost| lost.kind == ActionKind::Diff) {
+            if let Some(diff) = self.remote_diff.as_mut() {
+                match failure.code {
+                    ErrorCode::SessionLost => {}
+                    ErrorCode::Timeout => diff.time_out(),
+                    _ => diff.fail(DIFF_UNREAD),
+                }
             }
         }
+        self.refresh_remote_diff();
         let mut links = Vec::new();
         let mut failed_links = Vec::new();
         for result in results {
@@ -4334,6 +4385,96 @@ impl Workbench {
         self.reopen_kept_remote_file();
         if let (Some(file), Some(remote)) = (self.remote_file.as_mut(), self.remote.as_mut()) {
             file.pump_images(&mut remote.workspace);
+        }
+    }
+
+    /// Read the shown diff again when what it compares changed or may have: a
+    /// changed status, its file, or its folder's reload. Only a change that is
+    /// known marks it out of date meanwhile. A read in flight may predate the
+    /// change, so it is answered first; one that could not be sent is tried
+    /// again with the next tick. A hidden tab collects what is due and asks for
+    /// nothing until it is shown.
+    fn refresh_remote_diff(&mut self) {
+        use crate::remote_workspace::{ActionError, ConnectionState, DiffDue, Freshness};
+        use made_remote::protocol::ProtocolError;
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        let workspace = &mut remote.workspace;
+        let Some(diff) = self.remote_diff.as_mut() else {
+            workspace.follow_diff(None);
+            return;
+        };
+        workspace.follow_diff(Some(&diff.target.path));
+        let mut due = workspace.take_diff_due();
+        if let Some(status) = remote_status_hash(workspace.projection()) {
+            due = due.max(match diff.status.replace(status) {
+                Some(last) if last == status => None,
+                Some(_) => Some(DiffDue::Changed),
+                None => Some(DiffDue::Check),
+            });
+        }
+        if diff
+            .reading
+            .take_if(|id| !workspace.is_pending(*id))
+            .is_some()
+        {
+            due = due.max(Some(DiffDue::Check));
+        }
+        // A new connection owes nothing to what the last one did not answer.
+        if workspace.connection() != ConnectionState::Connected {
+            diff.timeouts = 0;
+            diff.rest_until = None;
+        }
+        if !workspace.features().is_none_or(|known| known.git_diff) {
+            diff.due = None;
+            return;
+        }
+        diff.due = diff.due.max(due);
+        // Shown again, the status the tab did not read while it was hidden is
+        // read first: what it says is part of the one read that follows.
+        let git_reads = workspace.git_reads();
+        let git_due = workspace
+            .projection()
+            .git
+            .iter()
+            .any(|git| matches!(git.freshness, Freshness::Stale | Freshness::Loading));
+        diff.awaits_git = if self.visible {
+            diff.awaits_git
+                .filter(|reads| git_due && *reads == git_reads)
+        } else {
+            Some(git_reads)
+        };
+        let Some(due) = diff.due else {
+            return;
+        };
+        // What rests shows why it could not be read, which is not out of date.
+        if diff.rests(due) {
+            return;
+        }
+        if due == DiffDue::Changed {
+            diff.view.begin_refresh();
+        }
+        if diff.awaits_git.is_none() && diff.reading.is_none() {
+            let target = &diff.target;
+            let read =
+                workspace.read_diff(target.side, target.path.clone(), target.original.clone());
+            match read {
+                Ok(id) => {
+                    diff.reading = Some(id);
+                    diff.due = None;
+                }
+                // Refused for good, as under a new root that leaves it out.
+                Err(ActionError::Rejected(error)) if error != ProtocolError::Limit => {
+                    diff.fail(if error == ProtocolError::Path {
+                        DIFF_OUTSIDE
+                    } else {
+                        DIFF_UNREAD
+                    });
+                    diff.due = None;
+                }
+                Err(_) => {}
+            }
         }
     }
 
@@ -4568,11 +4709,13 @@ impl Workbench {
         let Some(remote) = self.remote.as_mut() else {
             return;
         };
+        remote.workspace.follow_diff(Some(&target.path));
+        let mut reading = None;
         match remote
             .workspace
             .read_diff(target.side, target.path.clone(), target.original.clone())
         {
-            Ok(_) => {}
+            Ok(id) => reading = Some(id),
             // An older helper cannot read it: the diff says so, and the git
             // view itself keeps working.
             Err(error) => view.apply(made_remote::git_diff::GitDiffRead::Unavailable {
@@ -4589,6 +4732,11 @@ impl Workbench {
             view,
             target,
             status,
+            reading,
+            due: None,
+            awaits_git: None,
+            timeouts: 0,
+            rest_until: None,
         });
         self.remote_preview.clear();
         self.remote_preview_focus_pending = true;
@@ -14218,6 +14366,104 @@ mod tests {
                 .is_connected());
         }
 
+        /// An open image whose folder nothing watches says over its picture
+        /// that it may be out of date, until it is read again.
+        #[test]
+        fn a_remote_image_nothing_would_tell_of_a_change_to_says_it_is_stale() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_remote_image_nothing_would_tell_of_a_change_to_says_it_is_stale") {
+                return;
+            }
+            use crate::remote_workspace::Freshness;
+            let mut bench = ready_bench();
+            let pic = remote_path("/home/vscode/deep/pic.png");
+            bench.workbench.start_remote_file(pic.clone());
+            let mut media = 0;
+            let read = |bench: &mut RemoteBench, media: &mut u32| {
+                let wanted = *media + 1;
+                pump_until(bench, |bench, frame| {
+                    bench.workbench.process_remote_file();
+                    let Some(frame) = frame else {
+                        let projection = bench.workbench.remote_workspace().unwrap().projection();
+                        let preview = projection.preview.as_ref().unwrap();
+                        return *media == wanted
+                            && projection.root_state == Freshness::Current
+                            && preview.freshness == Freshness::Current;
+                    };
+                    let answer = match &frame.operation {
+                        Operation::RootValidate { path } => Some(root_result(&frame, path)),
+                        Operation::Preview { path } | Operation::Refresh { path } => {
+                            Some(Operation::PreviewResult {
+                                path: path.clone(),
+                                kind: made_remote::protocol::PreviewKind::Binary,
+                                offset: 0,
+                                data: Chunk::new(Vec::new()).unwrap(),
+                                done: true,
+                            })
+                        }
+                        Operation::MediaRead { path } => {
+                            *media += 1;
+                            Some(Operation::MediaResult {
+                                path: path.clone(),
+                                state: made_remote::protocol::MediaState::Loaded,
+                                size: 1,
+                                offset: 0,
+                                data: Chunk::new(b"x".to_vec()).unwrap(),
+                                done: true,
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(answer) = answer {
+                        bench.reply(&frame, answer);
+                    }
+                    false
+                });
+            };
+            read(&mut bench, &mut media);
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let shown = |bench: &mut RemoteBench| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 600.0),
+                    )),
+                    ..Default::default()
+                };
+                let layout = crate::theme::Layout::for_window(900.0, 600.0);
+                let mut output = ctx.run_ui(raw, |ui| {
+                    bench.workbench.remote_preview_ui(ui, &layout);
+                });
+                output.textures_delta.clear();
+                rendered_text(&output)
+            };
+            // Its picture shows: what is stale without one says so anyway.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while bench.workbench.remote_preview.document.is_none() {
+                assert!(Instant::now() < deadline, "the preview was never shown");
+                shown(&mut bench);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!shown(&mut bench).contains(PREVIEW_STALE));
+            let start = Instant::now();
+            for seconds in [0, 3] {
+                bench
+                    .workbench
+                    .remote_workspace_mut()
+                    .unwrap()
+                    .refresh_safety_net(start + Duration::from_secs(seconds));
+            }
+            assert!(shown(&mut bench).contains(PREVIEW_STALE));
+            bench
+                .workbench
+                .remote_workspace_mut()
+                .unwrap()
+                .refresh_preview()
+                .unwrap();
+            read(&mut bench, &mut media);
+            assert!(!shown(&mut bench).contains(PREVIEW_STALE));
+        }
+
         #[test]
         fn an_older_helper_is_never_sent_the_new_operations_through_the_real_pump() {
             if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::an_older_helper_is_never_sent_the_new_operations_through_the_real_pump") {
@@ -15118,6 +15364,465 @@ mod tests {
                 reads >= 2
             });
             assert!(bench.workbench.remote_diff.is_some());
+        }
+
+        const DIFF_TEXT: &str = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n fn a() {}\n+fn b() {}\n";
+
+        /// Answer Git with `status` and a diff read with its text, counting the
+        /// latter. Anything else is left unanswered.
+        fn answer_diff(
+            bench: &mut RemoteBench,
+            frame: &WireEnvelope,
+            status: &[u8],
+            reads: &mut u32,
+        ) {
+            match &frame.operation {
+                Operation::DiffRead { .. } => {
+                    *reads += 1;
+                    bench.reply(
+                        frame,
+                        Operation::DiffResult {
+                            state: made_remote::protocol::DiffState::Text,
+                            offset: 0,
+                            data: Chunk::new(DIFF_TEXT.as_bytes().to_vec()).unwrap(),
+                            done: true,
+                        },
+                    );
+                }
+                Operation::GitRead { command } => bench.reply(
+                    frame,
+                    Operation::GitResult {
+                        command: *command,
+                        offset: 0,
+                        data: Chunk::new(match command {
+                            made_remote::protocol::GitRead::Status => status.to_vec(),
+                            made_remote::protocol::GitRead::ShowToplevel => {
+                                b"/home/vscode\n".to_vec()
+                            }
+                            _ => Vec::new(),
+                        })
+                        .unwrap(),
+                        done: true,
+                    },
+                ),
+                _ => {}
+            }
+        }
+
+        /// Git's status is read, with no refresh of it under way.
+        fn status_is_current(bench: &RemoteBench) -> bool {
+            let projection = bench.workbench.remote_workspace().unwrap().projection();
+            projection.git.iter().any(|git| {
+                git.command == made_remote::protocol::GitRead::Status
+                    && git.freshness == crate::remote_workspace::Freshness::Current
+            })
+        }
+
+        /// Pump until Git is read and the diff shown under it, with nothing
+        /// left to read. Whether it was marked out of date on the way.
+        fn settle_diff(bench: &mut RemoteBench, status: &[u8], reads: &mut u32) -> bool {
+            let mut marked = false;
+            pump_until(bench, |bench, frame| {
+                bench.workbench.process_remote_file();
+                if let Some(frame) = frame {
+                    answer_diff(bench, &frame, status, reads);
+                    return false;
+                }
+                let current = status_is_current(bench);
+                let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                marked |= diff.view.is_refreshing();
+                current && diff.reading.is_none() && diff.due.is_none()
+            });
+            marked
+        }
+
+        /// Reading the status again empties it meanwhile: that is no change.
+        #[test]
+        fn a_remote_diff_is_marked_and_reread_only_when_something_changed() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_remote_diff_is_marked_and_reread_only_when_something_changed") {
+                return;
+            }
+            let mut bench = ready_bench();
+            let ctx = egui::Context::default();
+            bench
+                .workbench
+                .apply_remote_actions(&ctx, vec![change_action(crate::worktree::GROUP_CHANGES)]);
+            let git = |bench: &mut RemoteBench| {
+                bench
+                    .workbench
+                    .remote_workspace_mut()
+                    .unwrap()
+                    .refresh_git()
+                    .unwrap();
+            };
+            let mut reads = 0;
+            let before = b" M src/lib.rs\0";
+            git(&mut bench);
+            assert!(!settle_diff(&mut bench, before, &mut reads));
+            let settled = reads;
+            assert!((1..=2).contains(&settled), "{settled} reads to open it");
+            for _ in 0..5 {
+                git(&mut bench);
+                assert!(
+                    !settle_diff(&mut bench, before, &mut reads),
+                    "nothing changed"
+                );
+            }
+            assert_eq!(reads, settled);
+            // A status Git could not read says nothing either.
+            git(&mut bench);
+            pump_until(&mut bench, |bench, frame| {
+                bench.workbench.process_remote_file();
+                if let Some(frame) = &frame {
+                    if matches!(frame.operation, Operation::GitRead { .. }) {
+                        bench.reply(
+                            frame,
+                            Operation::Error {
+                                code: ErrorCode::Unavailable,
+                            },
+                        );
+                    }
+                }
+                let projection = bench.workbench.remote_workspace().unwrap().projection();
+                projection.git.iter().all(|git| {
+                    matches!(
+                        git.freshness,
+                        crate::remote_workspace::Freshness::Unavailable(_)
+                    )
+                })
+            });
+            git(&mut bench);
+            assert!(!settle_diff(&mut bench, before, &mut reads));
+            assert_eq!(reads, settled);
+            // What may have changed is checked without saying it did.
+            bench
+                .workbench
+                .remote_workspace_mut()
+                .unwrap()
+                .note_written()
+                .unwrap();
+            git(&mut bench);
+            assert!(!settle_diff(&mut bench, before, &mut reads));
+            assert_eq!(reads, settled + 1);
+            // A status that differs marks it until it is read again.
+            git(&mut bench);
+            assert!(settle_diff(&mut bench, b"MM src/lib.rs\0", &mut reads));
+            assert_eq!(reads, settled + 2);
+            let diff = bench.workbench.remote_diff.as_ref().unwrap();
+            assert!(!diff.view.is_refreshing());
+        }
+
+        /// A reread that cannot be sent, or whose answer never comes, is asked
+        /// for again: the diff does not stay marked out of date.
+        #[test]
+        fn a_refused_or_lost_reread_of_a_remote_diff_is_tried_again() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_refused_or_lost_reread_of_a_remote_diff_is_tried_again") {
+                return;
+            }
+            let mut bench = ready_bench();
+            let ctx = egui::Context::default();
+            bench
+                .workbench
+                .apply_remote_actions(&ctx, vec![change_action(crate::worktree::GROUP_CHANGES)]);
+            let mut reads = 0;
+            let status = b" M src/lib.rs\0";
+            bench
+                .workbench
+                .remote_workspace_mut()
+                .unwrap()
+                .refresh_git()
+                .unwrap();
+            settle_diff(&mut bench, status, &mut reads);
+            let settled = reads;
+
+            // The request budget is spent when the change is seen.
+            let mut held = Vec::new();
+            let workspace = bench.workbench.remote_workspace_mut().unwrap();
+            for n in 0.. {
+                match workspace.load_directory(remote_path(&format!("/home/vscode/d{n}"))) {
+                    Ok(id) => held.push(id),
+                    Err(error) => {
+                        assert_eq!(error, made_remote::protocol::ProtocolError::Limit);
+                        break;
+                    }
+                }
+            }
+            bench.workbench.remote_diff.as_mut().unwrap().status = Some(0);
+            for _ in 0..3 {
+                bench.workbench.process_remote_file();
+                let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                assert!(diff.view.is_refreshing(), "marked out of date");
+                assert!(diff.reading.is_none(), "there is no room to ask");
+            }
+            let workspace = bench.workbench.remote_workspace_mut().unwrap();
+            for id in held {
+                workspace.cancel(id);
+            }
+            settle_diff(&mut bench, status, &mut reads);
+            let diff = bench.workbench.remote_diff.as_ref().unwrap();
+            assert!(!diff.view.is_refreshing());
+            assert_eq!(reads, settled + 1);
+
+            // Sent, and never answered.
+            bench.workbench.remote_diff.as_mut().unwrap().status = Some(0);
+            bench.workbench.process_remote_file();
+            let diff = bench.workbench.remote_diff.as_ref().unwrap();
+            let lost = diff.reading.expect("asked for");
+            assert!(diff.view.is_refreshing());
+            assert!(bench.workbench.remote_workspace_mut().unwrap().cancel(lost));
+            settle_diff(&mut bench, status, &mut reads);
+            let diff = bench.workbench.remote_diff.as_ref().unwrap();
+            assert!(!diff.view.is_refreshing());
+            assert_eq!(reads, settled + 2);
+        }
+
+        /// An open diff that is settled over `status`, and the reads it took.
+        fn settled_diff(status: &[u8]) -> (RemoteBench, u32) {
+            let mut bench = ready_bench();
+            let ctx = egui::Context::default();
+            bench
+                .workbench
+                .apply_remote_actions(&ctx, vec![change_action(crate::worktree::GROUP_CHANGES)]);
+            let mut reads = 0;
+            refresh_status(&mut bench);
+            settle_diff(&mut bench, status, &mut reads);
+            (bench, reads)
+        }
+
+        /// Why the open diff shows nothing.
+        fn unread_diff(bench: &RemoteBench) -> Option<&str> {
+            match bench.workbench.remote_diff.as_ref().unwrap().view.body() {
+                crate::diff_view::DiffBody::Unavailable(reason) => Some(reason),
+                _ => None,
+            }
+        }
+
+        fn refresh_status(bench: &mut RemoteBench) {
+            let workspace = bench.workbench.remote_workspace_mut().unwrap();
+            workspace.refresh_git().unwrap();
+        }
+
+        /// What is due to a tab that is not shown is kept, not asked for: shown
+        /// again, it asks once, marked out of date from its first frame on.
+        #[test]
+        fn a_remote_diff_of_a_hidden_tab_is_read_once_when_it_is_shown() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_remote_diff_of_a_hidden_tab_is_read_once_when_it_is_shown") {
+                return;
+            }
+            let (before, after) = (b" M src/lib.rs\0", b"MM src/lib.rs\0");
+            let (mut bench, mut reads) = settled_diff(before);
+            let settled = reads;
+            let write = |bench: &mut RemoteBench| {
+                let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                workspace.note_written().unwrap();
+            };
+            let idle = |bench: &mut RemoteBench, status: &[u8], reads: &mut u32| {
+                for _ in 0..10 {
+                    bench.pump();
+                    bench.workbench.process_remote_file();
+                    for frame in bench.take_written() {
+                        answer_diff(bench, &frame, status, reads);
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let refreshing = |bench: &RemoteBench| {
+                let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                diff.view.is_refreshing()
+            };
+            // What may have changed is read once, and is not said to have.
+            bench.workbench.set_visible(false);
+            for _ in 0..10 {
+                write(&mut bench);
+                idle(&mut bench, before, &mut reads);
+                assert_eq!(reads, settled);
+                assert!(!refreshing(&bench));
+            }
+            bench.workbench.set_visible(true);
+            assert!(!settle_diff(&mut bench, before, &mut reads));
+            idle(&mut bench, before, &mut reads);
+            assert_eq!(reads, settled + 1);
+
+            // What changed is marked before it is shown, until it is read.
+            bench.workbench.set_visible(false);
+            refresh_status(&mut bench);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !refreshing(&bench) {
+                assert!(Instant::now() < deadline);
+                idle(&mut bench, after, &mut reads);
+            }
+            idle(&mut bench, after, &mut reads);
+            assert_eq!(reads, settled + 1);
+            bench.workbench.set_visible(true);
+            assert!(refreshing(&bench));
+            settle_diff(&mut bench, after, &mut reads);
+            idle(&mut bench, after, &mut reads);
+            assert!(!refreshing(&bench));
+            assert_eq!(reads, settled + 2);
+
+            // A status that is only read when the tab is shown is part of it.
+            bench.workbench.set_visible(false);
+            write(&mut bench);
+            idle(&mut bench, before, &mut reads);
+            bench.workbench.set_visible(true);
+            assert!(settle_diff(&mut bench, before, &mut reads));
+            idle(&mut bench, before, &mut reads);
+            assert_eq!(reads, settled + 3);
+
+            // A repository that changes all the time does not hold it up: one
+            // read of it is enough.
+            bench.workbench.set_visible(false);
+            bench.workbench.process_remote_file();
+            write(&mut bench);
+            bench.workbench.set_visible(true);
+            refresh_status(&mut bench);
+            bench.workbench.process_remote_file();
+            let diff = bench.workbench.remote_diff.as_ref().unwrap();
+            assert!(diff.awaits_git.is_some());
+            pump_until(&mut bench, |bench, frame| {
+                write(bench);
+                bench.workbench.process_remote_file();
+                if let Some(frame) = frame {
+                    answer_diff(bench, &frame, before, &mut reads);
+                }
+                reads > settled + 3
+            });
+        }
+
+        /// A read the server does not answer in time is a failure, and is not
+        /// asked for over and over: the safety net waits, longer each time, and
+        /// after two in a row so does a change. A lost connection is no timeout.
+        #[test]
+        fn a_remote_diff_that_times_out_fails_and_rests() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_remote_diff_that_times_out_fails_and_rests") {
+                return;
+            }
+            use crate::remote_workspace::DiffDue;
+            let (mut bench, mut reads) = settled_diff(b" M src/lib.rs\0");
+            // Whether a read is asked for now, for this reason.
+            let asks = |bench: &mut RemoteBench, due: DiffDue| {
+                bench.workbench.remote_diff.as_mut().unwrap().due = Some(due);
+                bench.workbench.process_remote_file();
+                let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                diff.reading.is_some()
+            };
+            let time_out = |bench: &mut RemoteBench| {
+                // What came up while it was read waits too.
+                bench.workbench.remote_diff.as_mut().unwrap().due = Some(DiffDue::Changed);
+                let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                workspace
+                    .expire(Instant::now() + made_remote::protocol::RPC_BOUND)
+                    .unwrap();
+                for _ in 0..3 {
+                    bench.workbench.process_remote_file();
+                    let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                    assert!(diff.reading.is_none(), "not asked again by itself");
+                    assert!(!diff.view.is_refreshing());
+                }
+            };
+            let rest = |bench: &RemoteBench| {
+                let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                let until = diff.rest_until.unwrap();
+                until.saturating_duration_since(Instant::now())
+            };
+            let rested = |bench: &mut RemoteBench| {
+                let diff = bench.workbench.remote_diff.as_mut().unwrap();
+                diff.rest_until = Some(Instant::now());
+            };
+            assert_eq!(unread_diff(&bench), None);
+            assert!(asks(&mut bench, DiffDue::Changed));
+            time_out(&mut bench);
+            assert_eq!(unread_diff(&bench), Some(DIFF_UNREAD));
+            assert!(rest(&bench) > Duration::from_secs(25));
+            assert!(!asks(&mut bench, DiffDue::Routine), "the net waits");
+            // A change reads it at once ...
+            assert!(asks(&mut bench, DiffDue::Check));
+            time_out(&mut bench);
+            // ... once: after that it waits like the safety net, not forever.
+            assert!(rest(&bench) > Duration::from_secs(55));
+            for due in [DiffDue::Routine, DiffDue::Check, DiffDue::Changed] {
+                assert!(!asks(&mut bench, due));
+            }
+            let diff = bench.workbench.remote_diff.as_ref().unwrap();
+            assert!(!diff.view.is_refreshing());
+            rested(&mut bench);
+            assert!(asks(&mut bench, DiffDue::Routine));
+            for _ in 0..20 {
+                time_out(&mut bench);
+                rested(&mut bench);
+                assert!(asks(&mut bench, DiffDue::Routine));
+            }
+            time_out(&mut bench);
+            assert!(rest(&bench) <= DIFF_REST_MAX);
+            assert!(!asks(&mut bench, DiffDue::Check));
+
+            // An answer ends it.
+            rested(&mut bench);
+            assert!(asks(&mut bench, DiffDue::Check));
+            refresh_status(&mut bench);
+            settle_diff(&mut bench, b" M src/lib.rs\0", &mut reads);
+            assert_eq!(unread_diff(&bench), None);
+            assert!(asks(&mut bench, DiffDue::Routine));
+            time_out(&mut bench);
+            assert!(asks(&mut bench, DiffDue::Changed));
+            time_out(&mut bench);
+            assert!(!asks(&mut bench, DiffDue::Changed));
+
+            // A new connection asks at once, also for a read it was lost with.
+            let features = bench
+                .workbench
+                .remote_workspace()
+                .unwrap()
+                .features()
+                .unwrap();
+            // What it shows stays meanwhile.
+            let diff = bench.workbench.remote_diff.as_mut().unwrap();
+            diff.view
+                .apply(made_remote::git_diff::GitDiffRead::TooLarge);
+            for epoch in [98, 99] {
+                let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                workspace.disconnect();
+                for _ in 0..3 {
+                    bench.workbench.process_remote_file();
+                }
+                assert_eq!(unread_diff(&bench), None);
+                let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                workspace.reattach(epoch).unwrap();
+                workspace.set_features(features);
+                bench.workbench.process_remote_file();
+                let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                assert!(diff.reading.is_some(), "epoch {epoch}");
+            }
+        }
+
+        /// A root change that leaves the file of an open diff out says so.
+        #[test]
+        fn a_remote_diff_outside_the_new_root_says_so() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_remote_diff_outside_the_new_root_says_so") {
+                return;
+            }
+            let (mut bench, _) = settled_diff(b" M src/lib.rs\0");
+            let other = remote_path("/home/vscode/other");
+            bench
+                .workbench
+                .remote_workspace_mut()
+                .unwrap()
+                .select_root(other.clone())
+                .unwrap();
+            pump_until(&mut bench, |bench, frame| {
+                bench.workbench.process_remote_file();
+                if let Some(frame) = frame {
+                    if matches!(frame.operation, Operation::RootSelect { .. }) {
+                        let mut answer = root_result(&frame, &other);
+                        if let Operation::RootResult { generation, .. } = &mut answer {
+                            *generation += 1;
+                        }
+                        bench.reply(&frame, answer);
+                    }
+                    return false;
+                }
+                unread_diff(bench) == Some(DIFF_OUTSIDE)
+            });
         }
 
         #[test]
@@ -19260,6 +19965,231 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
             }
             false
+        }
+
+        /// As [`pump_for`], with the open file and diff applied as a frame does.
+        #[cfg(unix)]
+        fn run_for(
+            bench: &mut RemoteBench,
+            limit: Duration,
+            mut done: impl FnMut(&RemoteBench) -> bool,
+        ) -> bool {
+            let deadline = Instant::now() + limit;
+            while Instant::now() < deadline {
+                bench.pump();
+                bench.workbench.process_remote_file();
+                bench.workbench.poll_integrations(Instant::now());
+                if done(bench) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }
+
+        /// The safety net off, so every request counted has another cause.
+        #[cfg(unix)]
+        fn without_safety_net(bench: &mut RemoteBench) {
+            let never = Duration::from_secs(86_400);
+            let workspace = bench.workbench.remote_workspace_mut().unwrap();
+            workspace.set_safety_net(never, never);
+        }
+
+        /// A file with unsaved edits is deleted on the server while its folder
+        /// is collapsed: it is shown as deleted, nothing is asked for over and
+        /// over, and the file put back is noticed. Nothing is faked between the
+        /// file system and the open file.
+        #[cfg(unix)]
+        #[test]
+        fn edits_of_a_file_deleted_on_the_server_settle_through_a_real_supervisor() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::edits_of_a_file_deleted_on_the_server_settle_through_a_real_supervisor") {
+                return;
+            }
+            use crate::unsaved::Notice;
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = std::fs::canonicalize(temp.path()).unwrap().join("work");
+            let on_disk = workspace.join("src/one.txt");
+            std::fs::create_dir_all(workspace.join("src")).unwrap();
+            std::fs::write(&on_disk, "1").unwrap();
+            let remote = |path: &std::path::Path| {
+                RemotePath::new(path.as_os_str().as_encoded_bytes().to_vec()).unwrap()
+            };
+            let root = remote(&workspace);
+            let src = remote(&workspace.join("src"));
+            let mut bench = remote_bench_at(root.clone());
+            let _companion = loopback_companion(&bench, &workspace);
+            let _ = bench.attach();
+            without_safety_net(&mut bench);
+            let wait = Duration::from_secs(120);
+            assert!(run_for(&mut bench, wait, |bench| {
+                let workspace = bench.workbench.remote_workspace().unwrap();
+                bench.workbench.remote.as_ref().unwrap().attached_once
+                    && workspace.features().is_some()
+                    && workspace.projection().directories.contains_key(&root)
+            }));
+            bench
+                .workbench
+                .remote_workspace_mut()
+                .unwrap()
+                .expand(src.clone())
+                .unwrap();
+            // Subscribing is asynchronous and slow on macOS.
+            assert!(run_for(&mut bench, Duration::from_secs(180), |bench| {
+                bench.workbench.remote_workspace().unwrap().is_watched(&src)
+            }));
+            bench.workbench.start_remote_file(remote(&on_disk));
+            assert!(run_for(&mut bench, wait, |bench| {
+                let file = bench.workbench.remote_file.as_ref();
+                file.is_some_and(crate::remote_file_view::RemoteFileView::is_editing)
+            }));
+            let file = bench.workbench.remote_file.as_mut().unwrap();
+            let editor = file.editor_mut().unwrap();
+            editor.document_mut().text_mut().push_str("two");
+            editor.note_document_changed();
+            bench
+                .workbench
+                .remote_workspace_mut()
+                .unwrap()
+                .collapse(&src);
+            run_for(&mut bench, Duration::from_secs(2), |_| false);
+            assert!(bench.workbench.has_unsaved_edits());
+
+            let requests = |bench: &RemoteBench| {
+                let remote = bench.workbench.remote.as_ref().unwrap();
+                let client = remote.client.as_ref().unwrap();
+                client.request(Operation::Heartbeat, None).unwrap()
+            };
+            let notice = |bench: &RemoteBench| {
+                let file = bench.workbench.remote_file.as_ref().unwrap();
+                file.notice().cloned()
+            };
+            std::fs::remove_file(&on_disk).unwrap();
+            // Closed, it would be open again by the end of the tick; its
+            // folder's subscription would not.
+            let mut released = 0;
+            let mut watch = |bench: &RemoteBench| {
+                let workspace = bench.workbench.remote_workspace().unwrap();
+                if !workspace.is_watched(&src) {
+                    released += 1;
+                }
+            };
+            assert!(
+                run_for(&mut bench, wait, |bench| {
+                    watch(bench);
+                    notice(bench) == Some(Notice::Deleted)
+                }),
+                "the deletion is shown"
+            );
+            run_for(&mut bench, Duration::from_secs(2), |bench| {
+                watch(bench);
+                false
+            });
+            let before = requests(&bench);
+            run_for(&mut bench, Duration::from_secs(4), |bench| {
+                watch(bench);
+                false
+            });
+            let sent = requests(&bench) - before;
+            // Heartbeats, and what a late notification may ask for.
+            assert!(sent <= 20, "{sent} requests in 4 s");
+            assert_eq!(released, 0, "the file stays open");
+            assert!(bench.workbench.has_unsaved_edits());
+            assert_eq!(notice(&bench), Some(Notice::Deleted));
+
+            std::fs::write(&on_disk, "put back").unwrap();
+            assert!(
+                run_for(&mut bench, wait, |bench| {
+                    notice(bench) == Some(Notice::DiskChanged)
+                }),
+                "the file put back is noticed"
+            );
+            assert!(bench.workbench.has_unsaved_edits());
+        }
+
+        /// An open diff over a quiet repository stays as it is through Git
+        /// refreshes, and a write to its file, whose folder is not shown and
+        /// whose status does not change by it, reaches it.
+        #[cfg(unix)]
+        #[test]
+        fn an_open_diff_follows_its_file_and_not_the_refreshes_through_a_real_supervisor() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::an_open_diff_follows_its_file_and_not_the_refreshes_through_a_real_supervisor") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = std::fs::canonicalize(temp.path()).unwrap().join("work");
+            let on_disk = workspace.join("src/one.txt");
+            std::fs::create_dir_all(workspace.join("src")).unwrap();
+            std::fs::write(&on_disk, "1\n").unwrap();
+            git_in(&workspace, &["init", "-b", "main"]);
+            git_in(&workspace, &["add", "-A"]);
+            git_in(&workspace, &["commit", "-m", "first"]);
+            std::fs::write(&on_disk, "2\n").unwrap();
+            let remote = |path: &std::path::Path| {
+                RemotePath::new(path.as_os_str().as_encoded_bytes().to_vec()).unwrap()
+            };
+            let src = remote(&workspace.join("src"));
+            let mut bench = remote_bench_at(remote(&workspace));
+            let _companion = loopback_companion(&bench, &workspace);
+            let _ = bench.attach();
+            without_safety_net(&mut bench);
+            let wait = Duration::from_secs(120);
+            assert!(run_for(&mut bench, wait, |bench| {
+                let workspace = bench.workbench.remote_workspace().unwrap();
+                workspace.features().is_some()
+                    && workspace.projection().git_root_known
+                    && status_is_current(bench)
+            }));
+            bench.workbench.remote_pending_diff = Some(RemoteDiffTarget {
+                path: remote(&on_disk),
+                side: made_remote::git_diff::DiffSide::WorkingTree,
+                original: None,
+                deleted: false,
+            });
+            bench.workbench.start_remote_diff();
+            assert!(
+                run_for(&mut bench, Duration::from_secs(180), |bench| {
+                    bench.workbench.remote_workspace().unwrap().is_watched(&src)
+                }),
+                "the folder of the diff's file is watched"
+            );
+            run_for(&mut bench, Duration::from_secs(4), |_| false);
+            let text = |bench: &RemoteBench| -> String {
+                let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                let hunks = diff.view.hunks().unwrap_or_default();
+                let lines = hunks.iter().flat_map(|hunk| &hunk.lines);
+                lines.map(|line| line.text.as_str()).collect()
+            };
+            assert_eq!(text(&bench), "12");
+
+            let (mut marked, mut reads, mut was, mut reading) = (0, 0, false, None);
+            for _ in 0..10 {
+                bench
+                    .workbench
+                    .remote_workspace_mut()
+                    .unwrap()
+                    .refresh_git()
+                    .unwrap();
+                assert!(run_for(&mut bench, wait, |bench| {
+                    let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                    marked += u32::from(diff.view.is_refreshing() && !was);
+                    was = diff.view.is_refreshing();
+                    reads += u32::from(diff.reading.is_some() && diff.reading != reading);
+                    reading = diff.reading;
+                    status_is_current(bench) && reading.is_none()
+                }));
+            }
+            // A late notification of the setup may ask for one.
+            assert!(marked <= 1, "marked {marked} times");
+            assert!(reads <= 2, "{reads} rereads");
+
+            // Same status, other content.
+            std::fs::write(&on_disk, "3\n").unwrap();
+            assert!(
+                run_for(&mut bench, wait, |bench| text(bench) == "13"),
+                "the change reaches the diff"
+            );
+            let diff = bench.workbench.remote_diff.as_ref().unwrap();
+            assert!(!diff.view.is_refreshing());
         }
 
         /// m9: the whole chain, no fakes between the file system and the

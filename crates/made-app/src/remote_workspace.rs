@@ -140,6 +140,16 @@ pub struct WorkspaceProjection {
     /// The branch write the server is running or just finished.
     pub branch_write: Option<BranchWriteView>,
 }
+/// Why a shown change diff should be read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiffDue {
+    /// The safety net reads it again now and then.
+    Routine,
+    /// What it compares may have changed.
+    Check,
+    /// What it compares changed: it is out of date until it is read.
+    Changed,
+}
 #[derive(Clone, Copy)]
 enum Purpose {
     User,
@@ -751,6 +761,8 @@ pub struct RemoteWorkspace {
     git_last: Option<std::time::Duration>,
     /// The current Git refresh's duration is already in `git_last`.
     git_timed: bool,
+    /// Git refreshes that were answered.
+    git_reads: u64,
     /// When each folder's listing was last requested, so a subscription
     /// acknowledged after a read that began later need not reload it.
     read_requested: HashMap<RemotePath, Instant>,
@@ -766,6 +778,12 @@ pub struct RemoteWorkspace {
     dir_dirty: HashSet<RemotePath>,
     preview_dirty: bool,
     git_dirty: bool,
+    /// The open image is stale and only a change or Refresh reads it again.
+    preview_unverified: bool,
+    /// The file whose change diff is shown, and why the diff is out of date,
+    /// until that is taken.
+    diff_path: Option<RemotePath>,
+    diff_due: Option<DiffDue>,
     /// When the last Git refresh started, to bound the rate under a burst.
     git_started: Option<Instant>,
     /// Safety-net timers: the next full pass, and the next one that also
@@ -953,6 +971,7 @@ impl RemoteWorkspace {
             expand_counter: 0,
             git_last: None,
             git_timed: false,
+            git_reads: 0,
             read_requested: HashMap::new(),
             preview_requested: None,
             git_failures: 0,
@@ -960,6 +979,9 @@ impl RemoteWorkspace {
             dir_dirty: HashSet::new(),
             preview_dirty: false,
             git_dirty: false,
+            preview_unverified: false,
+            diff_path: None,
+            diff_due: None,
             git_started: None,
             net_at: None,
             net_slow_at: None,
@@ -2251,14 +2273,26 @@ impl RemoteWorkspace {
                     if *path == self.root && !covered(self.git_started.as_ref()) {
                         self.stale_git();
                     }
-                    if self
+                    if let Some(preview) = self
                         .projection
                         .preview
-                        .as_ref()
-                        .is_some_and(|preview| preview.path.is_direct_child_of(path))
-                        && !covered(self.preview_requested.as_ref())
+                        .as_mut()
+                        .filter(|preview| preview.path.is_direct_child_of(path))
                     {
-                        self.stale_preview();
+                        if !covered(self.preview_requested.as_ref()) {
+                            self.stale_preview();
+                        } else if std::mem::take(&mut self.preview_unverified) {
+                            preview.freshness = Freshness::Current;
+                            self.projection.preview_revision =
+                                self.projection.preview_revision.wrapping_add(1);
+                        }
+                    }
+                    if self
+                        .diff_path
+                        .as_ref()
+                        .is_some_and(|diff| diff.is_direct_child_of(path))
+                    {
+                        self.mark_diff(DiffDue::Check);
                     }
                     self.projection.revision = self.projection.revision.wrapping_add(1);
                 }
@@ -2341,6 +2375,7 @@ impl RemoteWorkspace {
             }
             (Operation::GitChanged, Stream::Dir(dir)) if *dir == self.root => {
                 self.stale_git();
+                self.mark_diff(DiffDue::Check);
                 self.projection.revision = self.projection.revision.wrapping_add(1);
                 Ok(Some(RemoteResult::GitChanged))
             }
@@ -2648,6 +2683,27 @@ impl RemoteWorkspace {
 
     pub fn projection(&self) -> &WorkspaceProjection {
         &self.projection
+    }
+    /// Whether the open image is stale because nothing would tell of a change
+    /// to it. It is read again by Refresh or a change, not on its own.
+    pub fn preview_unverified(&self) -> bool {
+        self.preview_unverified && self.projection.preview.is_some()
+    }
+    /// Watch the file whose change diff is shown: changes to it are kept for
+    /// [`Self::take_diff_due`]. `None` when no diff is.
+    pub fn follow_diff(&mut self, path: Option<&RemotePath>) {
+        if self.diff_path.as_ref() != path {
+            self.diff_path = path.cloned();
+            self.diff_due = None;
+        }
+    }
+    /// Why the shown diff should be read again, once.
+    pub fn take_diff_due(&mut self) -> Option<DiffDue> {
+        self.diff_due.take()
+    }
+    /// How many Git refreshes were answered.
+    pub fn git_reads(&self) -> u64 {
+        self.git_reads
     }
     /// Unknown until a snapshot or hook event establishes the companion tier.
     pub fn grok_hooks_ready(&self) -> Option<bool> {
@@ -2960,6 +3016,7 @@ impl RemoteWorkspace {
             Purpose::User,
         )?;
         self.preview_dirty = false;
+        self.preview_unverified = false;
         self.preview_requested = Some(Instant::now());
         self.projection.preview = Some(PreviewProjection {
             path,
@@ -3038,6 +3095,7 @@ impl RemoteWorkspace {
         })?;
         let id = self.enqueue(Operation::Refresh { path }, None, Purpose::User)?;
         self.preview_dirty = false;
+        self.preview_unverified = false;
         self.preview_requested = Some(Instant::now());
         if let Some(preview) = &mut self.projection.preview {
             preview.freshness = Freshness::Loading;
@@ -3403,6 +3461,7 @@ impl RemoteWorkspace {
         self.net_slow_at = None;
     }
     fn clear_root_projection(&mut self) {
+        self.mark_diff(DiffDue::Check);
         self.watch = None;
         self.open_file = None;
         self.clear_watches();
@@ -3463,11 +3522,11 @@ impl RemoteWorkspace {
 
     /// Keep one `WatchDir` subscription per directory the Explorer shows and
     /// drop the ones it no longer shows. Wanted, in this order: the root, the
-    /// folder holding the open preview, then the visible expanded folders
-    /// (every ancestor expanded; a folder under a collapsed one is not
-    /// visible) newest first, at most `MAX_DIR_WATCHES` in all. A refused or
-    /// timed-out subscription is asked for again after `WATCH_RETRY`; the
-    /// safety net covers it meanwhile.
+    /// folders holding the open preview and the file of the shown diff, then
+    /// the visible expanded folders (every ancestor expanded; a folder under a
+    /// collapsed one is not visible) newest first, at most `MAX_DIR_WATCHES` in
+    /// all. A refused or timed-out subscription is asked for again after
+    /// `WATCH_RETRY`; the safety net covers it meanwhile.
     fn sync_watches(&mut self) {
         if !self.watch_dirs_ok
             || self.connection != ConnectionState::Connected
@@ -3478,11 +3537,12 @@ impl RemoteWorkspace {
             return;
         }
         let mut desired = vec![self.root.clone()];
-        if let Some(parent) = self
-            .projection
-            .preview
-            .as_ref()
-            .and_then(|preview| remote_parent(&preview.path))
+        let preview = self.projection.preview.as_ref();
+        for parent in preview
+            .map(|preview| &preview.path)
+            .into_iter()
+            .chain(&self.diff_path)
+            .filter_map(remote_parent)
         {
             if parent.is_within(&self.root) && !desired.contains(&parent) {
                 desired.push(parent);
@@ -3680,26 +3740,41 @@ impl RemoteWorkspace {
             .as_ref()
             .and_then(|preview| remote_parent(&preview.path))
             .is_some_and(|parent| !covered(&parent));
+        let diff_uncovered = self
+            .diff_path
+            .as_ref()
+            .and_then(remote_parent)
+            .is_some_and(|parent| !covered(&parent));
         for path in targets {
             self.stale_directory(&path);
         }
         // The previewed file is reread on the same terms as its folder: often
-        // when no subscription covers the folder, rarely when one does.
+        // when no subscription covers the folder, rarely when one does. The
+        // bytes of an image or a font are read again for a change or for
+        // Refresh only: a read transfers all of them and starts the picture
+        // over. Where no subscription would tell of a change, it is marked
+        // stale instead.
         if (slow || preview_uncovered)
             && self
                 .projection
                 .preview
                 .as_ref()
                 .is_some_and(|preview| preview.freshness == Freshness::Current)
-            // The bytes of an image or a font are read again for a change or
-            // for Refresh only: a read transfers all of them and starts the
-            // picture over.
-            && self
-                .open_file
-                .as_ref()
-                .is_none_or(|path| remote_media_kind(path).is_none())
         {
-            self.stale_preview();
+            let reads_media = self.features.is_some_and(|features| features.media)
+                && self
+                    .open_file
+                    .as_ref()
+                    .is_some_and(|path| remote_media_kind(path).is_some());
+            if !reads_media {
+                self.stale_preview();
+            } else if preview_uncovered {
+                self.stale_preview();
+                self.preview_unverified = true;
+            }
+        }
+        if slow || diff_uncovered {
+            self.mark_diff(DiffDue::Routine);
         }
         if self.projection.git_root_known {
             // A repository Git refuses to read is asked about less and less
@@ -3810,6 +3885,7 @@ impl RemoteWorkspace {
             self.stale_directory(&directory);
         }
         self.stale_preview();
+        self.mark_diff(DiffDue::Check);
         self.stale_git();
         self.projection.revision = self.projection.revision.wrapping_add(1);
         Ok(())
@@ -3838,6 +3914,11 @@ impl RemoteWorkspace {
         {
             self.stale_preview();
         }
+        if self.diff_path.as_ref() == Some(path) {
+            self.mark_diff(DiffDue::Changed);
+        } else if self.diff_path.as_ref().is_some_and(|p| p.is_within(path)) {
+            self.mark_diff(DiffDue::Check);
+        }
         self.stale_git();
         // A repository created (or the first one found) under the root.
         if !self.projection.git_root_known
@@ -3863,6 +3944,7 @@ impl RemoteWorkspace {
     }
 
     fn stale_preview(&mut self) {
+        self.preview_unverified = false;
         if let Some(preview) = &mut self.projection.preview {
             if preview.freshness == Freshness::Loading {
                 self.preview_dirty = true;
@@ -3870,6 +3952,12 @@ impl RemoteWorkspace {
                 preview.freshness = Freshness::Stale;
             }
             self.projection.preview_revision = self.projection.preview_revision.wrapping_add(1);
+        }
+    }
+
+    fn mark_diff(&mut self, due: DiffDue) {
+        if self.diff_path.is_some() {
+            self.diff_due = self.diff_due.max(Some(due));
         }
     }
 
@@ -3924,6 +4012,7 @@ impl RemoteWorkspace {
                 .any(|git| git.freshness == Freshness::Loading)
         {
             self.git_timed = true;
+            self.git_reads = self.git_reads.wrapping_add(1);
             if let Some(started) = self.git_started {
                 self.git_last = Some(started.elapsed());
             }
@@ -3986,6 +4075,7 @@ impl RemoteWorkspace {
                 .preview
                 .as_ref()
                 .is_some_and(|p| p.freshness == Freshness::Stale)
+            && !self.preview_unverified
         {
             self.refresh_preview()?;
         }
@@ -4103,13 +4193,25 @@ impl RemoteWorkspace {
                 {
                     self.projection.selected = None;
                 }
-                if self
+                if let Some(preview) = self
                     .projection
                     .preview
                     .as_ref()
-                    .is_some_and(|p| p.path.is_direct_child_of(path) && !children.contains(&p.path))
+                    .filter(|preview| preview.path.is_direct_child_of(path))
                 {
-                    self.close_preview()?;
+                    let listed = children.contains(&preview.path);
+                    let missing = preview.kind == Some(PreviewKind::Missing);
+                    // Unsaved edits keep their file open, and the subscription
+                    // to its folder with it: it is read again when the listing
+                    // says something else than its last read.
+                    let held = self.kept_document.is_some()
+                        && self.open_file.as_ref() == Some(&preview.path);
+                    if held && listed == missing && (listed || !*truncated) {
+                        self.stale_preview();
+                    } else if !held && !listed && !*truncated {
+                        // A truncated listing does not say the file is gone.
+                        self.close_preview()?;
+                    }
                 }
             }
             RemoteResult::Preview { path, kind, data } => {

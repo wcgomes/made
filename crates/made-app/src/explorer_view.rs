@@ -9445,6 +9445,32 @@ mod tests {
     }
 
     #[test]
+    fn a_new_root_forgets_the_reloads_the_old_one_asked_for() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("first.txt"), "1").unwrap();
+        let mut log = DiagnosticLog::new();
+        let mut pane = unwatched_pane(temp.path(), &mut log);
+        let root = pane.root.clone().expect("root");
+        pane.tree_worker = TreeWorker::blocked();
+        pane.queue_reload(root.clone());
+        pane.queue_reload(root.clone());
+        assert!(pane.reload_after.contains(&root));
+
+        // The same folder as a new root is listed once, not once more for
+        // what its predecessor waited for.
+        pane.tree_worker = TreeWorker::start();
+        pane.install_root(&root);
+        assert!(pane.reload_after.is_empty());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !pane.is_root_ready() {
+            pane.tick(&mut log);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let tree = pane.tree.as_ref().unwrap();
+        assert!(tree.is_loaded(&root) && !tree.is_loading(&root));
+    }
+
+    #[test]
     fn tree_queue_saturation_keeps_cached_rows_and_does_not_install_errors() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("keep.txt"), "keep").unwrap();
