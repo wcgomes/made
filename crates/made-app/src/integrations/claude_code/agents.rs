@@ -10,7 +10,9 @@
 //! never two at once, never two starts closer than [`MIN_RUN_GAP`], in its own
 //! process group that is killed after a short timeout, when the worker is
 //! stopped, or, once the run has exited, when its output is still held open;
-//! what the run wrote before exiting is its listing even then) and
+//! on Unix what the run wrote before exiting is its listing even then, while
+//! elsewhere a run whose output has not ended shortly after it exits is
+//! ignored) and
 //! publishes the latest snapshot, tagged with the burst it served; tabs match
 //! it to their owned Claude Code pids. Every failure leaves the previous
 //! snapshot in place, a snapshot older than a few seconds is not used, and the
@@ -312,7 +314,7 @@ fn run_agents(reader: &mut Option<ChildPipe>, stop: &dyn Fn() -> bool) -> Option
 /// exited is its whole output, held pipe or not; only where the end of file is
 /// awaited (see [`ChildPipe`]) an output not complete shortly after the exit is
 /// dropped. `reader` receives the output pipe when it is still to be waited
-/// for, which only is the case there; it may outlive the call.
+/// for, which is the case only there; it may outlive the call.
 fn run_with_timeout(
     program: &Path,
     args: &[&str],
@@ -708,10 +710,10 @@ mod tests {
             reader: None,
             snapshot: None,
         };
-        // The output pipe of a child that listed its tests and exited.
+        // The output pipe of a child that printed a few bytes and exited.
         let pipe = || {
             let mut child = Command::new(std::env::current_exe().unwrap())
-                .arg("--list")
+                .args(["--list", "--exact", "no_such_test"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
