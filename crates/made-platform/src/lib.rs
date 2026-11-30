@@ -129,6 +129,8 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod pipe;
+pub use pipe::ChildPipe;
 mod private_metadata;
 pub use private_metadata::{
     private_dacl_is_owner_only, private_dacl_refusal, read_private_metadata,
