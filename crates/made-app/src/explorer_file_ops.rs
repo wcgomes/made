@@ -61,7 +61,7 @@ use crate::remote_workspace::{
     RemoteWorkspace, REASON_CONNECTION_LOST,
 };
 use made_platform::trash::{move_to_trash, trash_usable_for, TrashError, TrashUsability};
-use made_platform::PlatformFamily;
+use made_platform::{is_sharing_violation, PlatformFamily};
 
 use crate::explorer_icons;
 use crate::git_discard_view::{fresh_press, Arming, BUTTON_PADDING};
@@ -832,6 +832,45 @@ struct Finished {
     outcome: Outcome,
 }
 
+/// The waits before a rename or a move that was denied is tried again.
+const DENIED_WAITS: [Duration; 5] = [
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(160),
+    Duration::from_millis(320),
+];
+
+/// Runs a rename or a move, and on a Windows root runs it again for a short
+/// while when it is denied. Windows denies moving a folder while anything in it
+/// is open, and a file while a program that does not share it has it open, which
+/// a listing, a preview being read or a virus scanner does for an instant. Each
+/// try is the whole operation, so it checks again the entry,
+/// the root and that the name is free.
+fn past_a_passing_reader(
+    rules: NameRules,
+    mut operation: impl FnMut() -> FileOpOutcome,
+) -> FileOpOutcome {
+    let mut outcome = operation();
+    if rules != NameRules::Windows {
+        return outcome;
+    }
+    for wait in DENIED_WAITS {
+        let denied = matches!(
+            &outcome.result,
+            Err(FileOpError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+                    || is_sharing_violation(source)
+        );
+        if !denied {
+            break;
+        }
+        thread::sleep(wait);
+        outcome = operation();
+    }
+    outcome
+}
+
 fn run(job: Job) -> Finished {
     let Job {
         token,
@@ -849,8 +888,12 @@ fn run(job: Job) -> Finished {
             EntryKind::Directory => ops.create_folder(folder, name),
             _ => ops.create_file(folder, name),
         }),
-        Work::Rename { entry, name } => Outcome::Op(ops.rename(entry, name)),
-        Work::Move { entry, destination } => Outcome::Op(ops.move_entry(entry, destination)),
+        Work::Rename { entry, name } => {
+            Outcome::Op(past_a_passing_reader(rules, || ops.rename(entry, name)))
+        }
+        Work::Move { entry, destination } => Outcome::Op(past_a_passing_reader(rules, || {
+            ops.move_entry(entry, destination)
+        })),
         Work::Trash { entry } => {
             let mut unavailable = false;
             let outcome = ops.delete_with(entry, |path| {
@@ -3351,5 +3394,72 @@ impl RemoteFileOpsPump {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use super::*;
+
+    /// How often an operation that fails with `error` the first `failures`
+    /// times runs under `rules`, and whether it ends well.
+    fn tries(rules: NameRules, error: impl Fn() -> Error, failures: usize) -> (usize, bool) {
+        let mut tries = 0;
+        let outcome = past_a_passing_reader(rules, || {
+            tries += 1;
+            FileOpOutcome {
+                generation: RootGeneration::INITIAL,
+                result: if tries <= failures {
+                    Err(FileOpError::Io {
+                        path: PathBuf::from("a"),
+                        source: error(),
+                    })
+                } else {
+                    Ok(FileOpDone::NoChange)
+                },
+            }
+        });
+        (tries, outcome.result.is_ok())
+    }
+
+    fn denied() -> Error {
+        ErrorKind::PermissionDenied.into()
+    }
+
+    #[test]
+    fn a_denied_operation_on_a_windows_root_is_tried_again_a_bounded_number_of_times() {
+        let most = DENIED_WAITS.len() + 1;
+        assert_eq!(tries(NameRules::Windows, denied, 0), (1, true));
+        assert_eq!(tries(NameRules::Windows, denied, 2), (3, true));
+        assert_eq!(tries(NameRules::Windows, denied, most), (most, false));
+    }
+
+    #[test]
+    fn a_denied_operation_on_a_posix_root_is_not_tried_again() {
+        assert_eq!(tries(NameRules::Posix, denied, 1), (1, false));
+    }
+
+    #[test]
+    fn another_failure_is_not_tried_again() {
+        for kind in [
+            ErrorKind::ReadOnlyFilesystem,
+            ErrorKind::StorageFull,
+            ErrorKind::InvalidFilename,
+            ErrorKind::Other,
+        ] {
+            let error = || Error::from(kind);
+            assert_eq!(tries(NameRules::Windows, error, 1), (1, false), "{kind:?}");
+        }
+    }
+
+    /// Windows says it as error 32, which is no "permission denied" to `std`.
+    #[test]
+    fn a_file_shared_with_nobody_is_tried_again_where_the_error_means_that() {
+        let shared_with_nobody = || Error::from_raw_os_error(32);
+        assert_ne!(shared_with_nobody().kind(), ErrorKind::PermissionDenied);
+        let expected = if cfg!(windows) { (2, true) } else { (1, false) };
+        assert_eq!(tries(NameRules::Windows, shared_with_nobody, 1), expected);
     }
 }

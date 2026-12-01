@@ -34,6 +34,14 @@ pub fn open_writable_regular_nonblocking(path: &Path) -> io::Result<File> {
     regular(backend::open(path, true)?)
 }
 
+/// Whether `error` says that another program has the file open and shares it
+/// with nobody (Windows only). `std` gives it no [`io::ErrorKind`] of its own.
+#[must_use]
+pub fn is_sharing_violation(error: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows) && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+}
+
 fn regular(file: File) -> io::Result<File> {
     if file.metadata()?.is_file() {
         Ok(file)

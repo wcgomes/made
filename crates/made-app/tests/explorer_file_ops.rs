@@ -335,6 +335,24 @@ impl Tree {
         self.idle();
     }
 
+    /// Everything that tells why `from` was not renamed to `to`: what the tree
+    /// shows, and what the operating system says to the same rename.
+    fn why_not_renamed(&self, from: &Path, to: &Path) -> String {
+        let ops = self.pane.file_ops();
+        format!(
+            "field {:?} with reason {:?}, notice {:?}, selection {:?}, focus {:?} \
+             (field {:?}, tree {:?}); the same rename now: {:?}",
+            self.field_text(),
+            ops.inline().and_then(|field| field.error()),
+            ops.notice(),
+            self.pane.selected_path(),
+            self.ctx.memory(|memory| memory.focused()),
+            inline_field_id(self.scope()),
+            self.pane.tree_focus_id(),
+            fs::rename(from, to)
+        )
+    }
+
     fn dialog_stage(&self) -> Option<DeleteStage> {
         self.pane.file_ops().dialog().map(|dialog| dialog.stage())
     }
@@ -881,7 +899,11 @@ fn rename_keeps_the_folder_state_and_selects_the_renamed_entry() {
     tree.settle();
     tree.name_and_enter("renamed");
 
-    assert!(root.join("renamed/inner/child.txt").is_file());
+    assert!(
+        root.join("renamed/inner/child.txt").is_file(),
+        "{}",
+        tree.why_not_renamed(&root.join("old"), &root.join("renamed"))
+    );
     assert!(!root.join("old").exists());
     tree.pump_until(|tree| {
         tree.pane
@@ -894,6 +916,200 @@ fn rename_keeps_the_folder_state_and_selects_the_renamed_entry() {
         tree.pane.selected_path(),
         Some(root.join("renamed").as_path())
     );
+}
+
+/// Denies every rename of `outer/old` until it is dropped, as a program that
+/// reads a file in it does on Windows; elsewhere its folder is made read-only.
+struct Denied {
+    #[cfg(windows)]
+    _reader: fs::File,
+    #[cfg(unix)]
+    _locked: permissions::Locked,
+}
+
+impl Denied {
+    fn renaming_old(root: &Path) -> Self {
+        Self {
+            #[cfg(windows)]
+            _reader: fs::File::open(root.join("outer/old/inner/child.txt")).unwrap(),
+            #[cfg(unix)]
+            _locked: permissions::Locked::new(&root.join("outer")),
+        }
+    }
+}
+
+/// A tree with `outer/old/inner` expanded, under the rules of a Windows root.
+fn expanded_folder(root: &Path) -> Tree {
+    let mut tree = Tree::new(root);
+    tree.pane.file_ops_mut().set_name_rules(NameRules::Windows);
+    for folder in ["outer", "outer/old", "outer/old/inner"] {
+        tree.expand(&root.join(folder));
+    }
+    tree
+}
+
+/// The same, with the name of `outer/old` being edited.
+fn renaming_an_expanded_folder(root: &Path) -> Tree {
+    let mut tree = expanded_folder(root);
+    tree.select_by_keyboard(&root.join("outer/old"));
+    tree.press(Key::F2);
+    tree.settle();
+    tree
+}
+
+#[test]
+fn a_rename_on_a_windows_root_waits_for_a_reader_that_goes_away() {
+    #[cfg(unix)]
+    if permissions::ignores_permissions() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = canonical_workspace(temp.path(), &[("outer/old/inner/child.txt", "c")], &[]);
+    let mut tree = renaming_an_expanded_folder(&root);
+    let denied = Denied::renaming_old(&root);
+    let first = fs::rename(root.join("outer/old"), root.join("outer/probe"))
+        .expect_err("the rename is denied while the reader is there");
+    assert_eq!(
+        first.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{first:?}"
+    );
+
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        drop(denied);
+    });
+    tree.name_and_enter("renamed");
+    reader.join().unwrap();
+
+    assert!(
+        root.join("outer/renamed/inner/child.txt").is_file(),
+        "{}",
+        tree.why_not_renamed(&root.join("outer/old"), &root.join("outer/renamed"))
+    );
+    assert!(tree.pane.file_ops().notice().is_none());
+    tree.pump_until(|tree| tree.pane.is_dir_expanded(&root.join("outer/renamed/inner")));
+}
+
+#[test]
+fn a_move_on_a_windows_root_waits_for_a_reader_that_goes_away() {
+    #[cfg(unix)]
+    if permissions::ignores_permissions() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = canonical_workspace(
+        temp.path(),
+        &[("outer/old/inner/child.txt", "c"), ("target/t.txt", "t")],
+        &[],
+    );
+    let mut tree = expanded_folder(&root);
+    let denied = Denied::renaming_old(&root);
+
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        drop(denied);
+    });
+    tree.drag(&root.join("outer/old"), DragTo::Row(root.join("target")));
+    tree.pump_until(|tree| {
+        tree.pane.file_ops().notice().is_some() || root.join("target/old/inner/child.txt").is_file()
+    });
+    reader.join().unwrap();
+
+    assert_eq!(tree.pane.file_ops().notice(), None);
+    assert!(root.join("target/old/inner/child.txt").is_file());
+    assert!(!root.join("outer/old").exists());
+}
+
+/// A file that another program has open and shares with nobody for a moment,
+/// as a virus scanner may.
+#[cfg(windows)]
+#[test]
+fn a_file_that_a_program_shares_with_nobody_for_a_moment_is_renamed_and_moved() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const FILE_SHARE_READ: u32 = 0x1;
+
+    fn held(path: &Path) -> fs::File {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .unwrap()
+    }
+    fn release_soon(file: fs::File) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            drop(file);
+        })
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = canonical_workspace(temp.path(), &[("a.txt", "a"), ("target/t.txt", "t")], &[]);
+    let mut tree = Tree::new(&root);
+    tree.select_by_keyboard(&root.join("a.txt"));
+    tree.press(Key::F2);
+    tree.settle();
+    let file = held(&root.join("a.txt"));
+    let first = fs::rename(root.join("a.txt"), root.join("probe.txt"))
+        .expect_err("the rename is refused while the file is held");
+    assert_eq!(
+        first.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION),
+        "{first:?}"
+    );
+
+    let holder = release_soon(file);
+    tree.name_and_enter("b.txt");
+    holder.join().unwrap();
+    assert!(
+        root.join("b.txt").is_file(),
+        "{}",
+        tree.why_not_renamed(&root.join("a.txt"), &root.join("b.txt"))
+    );
+    tree.pump_until(|tree| tree.pane.visible_row_paths().contains(&root.join("b.txt")));
+
+    let holder = release_soon(held(&root.join("b.txt")));
+    tree.drag(&root.join("b.txt"), DragTo::Row(root.join("target")));
+    tree.pump_until(|tree| {
+        tree.pane.file_ops().notice().is_some() || root.join("target/b.txt").is_file()
+    });
+    holder.join().unwrap();
+    assert_eq!(tree.pane.file_ops().notice(), None);
+    assert!(root.join("target/b.txt").is_file());
+}
+
+#[test]
+fn a_rename_on_a_windows_root_that_stays_denied_says_so_and_changes_nothing() {
+    #[cfg(unix)]
+    if permissions::ignores_permissions() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = canonical_workspace(temp.path(), &[("outer/old/inner/child.txt", "c")], &[]);
+    let mut tree = renaming_an_expanded_folder(&root);
+    let denied = Denied::renaming_old(&root);
+
+    tree.name_and_enter("renamed");
+
+    let notice = tree.pane.file_ops().notice().map(str::to_owned);
+    assert!(
+        notice.as_deref().is_some_and(
+            |notice| notice.contains("renamed") && notice.contains("permission denied")
+        ),
+        "{notice:?}"
+    );
+    assert!(root.join("outer/old/inner/child.txt").is_file());
+    assert!(!root.join("outer/renamed").exists());
+
+    // Once the reader is gone, the same rename goes through.
+    drop(denied);
+    tree.select_by_keyboard(&root.join("outer/old"));
+    tree.press(Key::F2);
+    tree.settle();
+    tree.name_and_enter("renamed");
+    assert!(root.join("outer/renamed/inner/child.txt").is_file());
 }
 
 #[test]

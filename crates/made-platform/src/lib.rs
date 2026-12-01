@@ -3202,7 +3202,9 @@ pub use detach::{
 pub use detach::{kill_child_and_group, kill_reaped_child_group, own_process_group};
 pub use entry_state::{entry_state, EntryKind, EntryState};
 pub use file_replace::{create_replacement_file, finish_replacement_file};
-pub use open_regular::{open_regular_nonblocking, open_writable_regular_nonblocking};
+pub use open_regular::{
+    is_sharing_violation, open_regular_nonblocking, open_writable_regular_nonblocking,
+};
 pub use os_bytes::{os_str_to_bytes, os_string_from_bytes, NAMES_ARE_BYTES};
 pub use private_input::{private_input_file, remove_leftover_private_inputs};
 
