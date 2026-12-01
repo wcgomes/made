@@ -3190,6 +3190,7 @@ mod os_bytes;
 mod private_input;
 mod process;
 pub mod shell_integration;
+mod spawn_gate;
 pub mod ssh;
 pub mod ssh_askpass;
 mod windows_names;
@@ -3216,6 +3217,7 @@ pub use process::{process_parent, process_parent_map};
 pub use shell_integration::{
     local_cmd_prompt_cwd, local_cwd_path, ShellCwdCapability, ShellLaunchPlan,
 };
+pub use spawn_gate::{no_more_spawns, spawning, Spawning};
 pub use ssh_askpass::askpass_file_name;
 pub use windows_names::{means_something_else_on_windows, NAMES_RESOLVE_AS_ON_WINDOWS};
 

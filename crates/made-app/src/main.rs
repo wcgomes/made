@@ -13,7 +13,7 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -24,6 +24,9 @@ use made_app::preferences::PreferenceStore;
 use made_app::updates::{command_line_update, PlatformCapability, UpdateScheduler};
 use made_app::window_chrome::{self, WindowRequest};
 use made_platform::update::{self as platform_update, CliApplyOutcome, Updater};
+
+/// How long the end of Made waits for a git that is just being started.
+const NO_MORE_SPAWNS_LIMIT: Duration = Duration::from_secs(1);
 
 /// Counts in a drawing process only, see `made_app::isolated_render`.
 #[global_allocator]
@@ -242,6 +245,8 @@ fn run(args: cli::LaunchArgs) -> ExitCode {
             }))
         }),
     );
+    // The threads that read git end with the process, wherever they are.
+    made_platform::no_more_spawns(NO_MORE_SPAWNS_LIMIT);
 
     match result {
         Ok(()) => ExitCode::SUCCESS,

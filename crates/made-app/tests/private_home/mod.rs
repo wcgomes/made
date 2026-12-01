@@ -26,10 +26,27 @@ pub fn mark(command: &mut Command, home: &Path) {
         .env("TMP", &tmp);
 }
 
+thread_local! {
+    /// Dropped when the test of this child ends, which is when the child ends.
+    static LAST: LastTest = const { LastTest };
+}
+
+/// A child that ends while a thread starts a program can leave that program
+/// behind on Windows, suspended and holding the child's output, which its
+/// parent then reads for ever.
+struct LastTest;
+
+impl Drop for LastTest {
+    fn drop(&mut self) {
+        made_platform::no_more_spawns(std::time::Duration::from_secs(10));
+    }
+}
+
 /// Fail unless this process runs in the private home its parent made and
 /// resolves all app data in there.
 #[track_caller]
 pub fn require() {
+    LAST.with(|_| ());
     let private = std::env::var_os(PRIVATE_HOME_ENV)
         .expect("an isolated test child must be started by its `isolated` helper");
     let private = Path::new(&private);

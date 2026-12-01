@@ -1180,8 +1180,12 @@ impl GitRunner {
         if use_current_dir {
             process.current_dir(directory);
         }
+        // Git runs on threads that nothing waits for when Made ends.
+        let spawning = made_platform::spawning().ok_or(GitRunError::Aborted)?;
+        let child = process.spawn().map_err(GitRunError::Spawn);
+        drop(spawning);
         let mut started = StartedGit {
-            child: process.spawn().map_err(GitRunError::Spawn)?,
+            child: child?,
             captures: Vec::with_capacity(2),
             write,
             abort: run.abort,
