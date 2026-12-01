@@ -14,6 +14,8 @@
 //! is read only through the `claude agents --json` subprocess.
 
 #[cfg(unix)]
+mod bounded_child;
+#[cfg(unix)]
 mod private_home;
 
 use made_app::integrations::claude_code::agents::parse_agents;
@@ -317,6 +319,8 @@ mod running_tab {
     /// `$HOME/agents-runs` and lists nothing), and the shipped plugin staged
     /// beside the test executable.
     fn isolated(name: &str) -> bool {
+        use crate::bounded_child::BoundedOutput as _;
+
         if std::env::var_os(CHILD).is_some() {
             crate::private_home::require();
             return false;
@@ -376,8 +380,7 @@ mod running_tab {
             .env("SHELL", "/bin/bash")
             .env_remove(made_bridge::config::CONFIG_CONTENT_ENV)
             .env_remove(made_platform::SHELL_ENV)
-            .output()
-            .unwrap();
+            .bounded_output(None);
         assert!(
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "{}\n{}",

@@ -5,6 +5,7 @@
 //! The Source mode of an SVG is the editor owned by the file view (Phase B2 and
 //! task A2.8); these tests cover the view model it is wired to.
 
+mod bounded_child;
 mod drawing_processes;
 mod in_child;
 

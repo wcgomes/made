@@ -113,7 +113,12 @@ jobs:
       - name: Build the workspace
         run: cargo build --workspace --locked --target ${{ matrix.target }}
 
+      # A test that hangs on Windows fails this step instead of the whole job:
+      # the step takes about 19 minutes there (6 of test builds, 12 of tests),
+      # a hung child of a test is reported after 10 (`bounded_child`), and the
+      # steps before it take 4 of the job's 75. Linux has its own limit below.
       - name: Test the workspace
+        timeout-minutes: ${{ runner.os == 'Windows' && 45 || 75 }}
         shell: bash
         run: |
           set -euo pipefail

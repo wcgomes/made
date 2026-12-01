@@ -14,6 +14,9 @@
 #[path = "../src/image_fetch.rs"]
 mod harness;
 
+#[path = "../../made-app/tests/bounded_child/mod.rs"]
+mod bounded_child;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -1174,6 +1177,8 @@ fn lookup_probe(url: &str) {
 }
 
 fn run_probe(mode: &str, url: &str, proxy: Option<&Server>) {
+    use bounded_child::BoundedOutput as _;
+
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", "probe_child", "--nocapture", "--test-threads=1"])
@@ -1193,7 +1198,7 @@ fn run_probe(mode: &str, url: &str, proxy: Option<&Server>) {
             command.env(name, &proxy_url);
         }
     }
-    let output = command.output().unwrap();
+    let output = command.bounded_output(None);
     assert!(
         output.status.success(),
         "{mode} probe failed:\n{}\n{}",

@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use in_child::in_child;
+use isolated_home::bounded_child;
 use made_app::isolated_render::{set_program, CHILD_ARGUMENT};
 use made_app::media_view::render_svg;
 
@@ -482,10 +483,11 @@ fn ending_entry() {
 #[test]
 #[cfg(unix)]
 fn a_drawing_process_is_gone_after_its_app_ended() {
+    use bounded_child::BoundedOutput as _;
+
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "ending_entry", "--nocapture", "--ignored"])
-        .output()
-        .unwrap();
+        .bounded_output(None);
     let ended = Instant::now();
     let said = String::from_utf8_lossy(&output.stdout).into_owned();
     let (_, id) = said.split_once("<child ").expect(&said);

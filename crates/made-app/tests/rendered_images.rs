@@ -2,6 +2,7 @@
 //! the cache, the sizes, and what a frame does. Everything runs on a bare view
 //! in a bare egui context; the fetcher is a fake, so no test reaches a network.
 
+mod bounded_child;
 mod drawing_processes;
 mod in_child;
 

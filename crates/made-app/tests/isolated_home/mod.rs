@@ -5,11 +5,15 @@
 //! `made-app`. `app_data_isolation.rs` checks that every test that resolves app
 //! data uses this or one of the older `isolated` helpers.
 
+#[path = "../bounded_child/mod.rs"]
+pub mod bounded_child;
 #[path = "../private_home/mod.rs"]
 pub mod private_home;
 
 use std::path::Path;
 use std::process::Command;
+
+use bounded_child::BoundedOutput;
 
 /// Set in the child, where the test itself runs.
 pub const CHILD_ENV: &str = "MADE_ISOLATED_HOME_CHILD";
@@ -67,7 +71,7 @@ pub fn isolated(name: &str) -> bool {
     for variable in REMOVED_ENV {
         command.env_remove(variable);
     }
-    let output = command.output().unwrap();
+    let output = command.bounded_output(None);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),

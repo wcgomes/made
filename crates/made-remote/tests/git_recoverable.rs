@@ -763,6 +763,8 @@ fn the_reads_carry_the_hardening_of_every_read_and_no_write_runs() {
 /// The determination in a child whose environment would redirect git.
 #[test]
 fn inherited_git_variables_do_not_reach_the_determination() {
+    use isolated_home::bounded_child::BoundedOutput as _;
+
     if isolated("inherited_git_variables_do_not_reach_the_determination") {
         return;
     }
@@ -783,8 +785,7 @@ fn inherited_git_variables_do_not_reach_the_determination() {
         .env("GIT_CONFIG_KEY_0", "core.fsmonitor")
         .env("GIT_CONFIG_VALUE_0", "/bin/false")
         .env("GIT_GLOB_PATHSPECS", "1")
-        .output()
-        .unwrap();
+        .bounded_output(None);
     assert!(
         output.status.success(),
         "{}{}",

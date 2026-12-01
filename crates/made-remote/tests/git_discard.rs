@@ -1275,6 +1275,8 @@ fn hooks_that_cannot_be_determined_refuse_the_discard_before_it_writes() {
 #[cfg(unix)]
 #[test]
 fn inherited_variables_never_reach_a_discard() {
+    use isolated_home::bounded_child::BoundedOutput as _;
+
     if isolated("inherited_variables_never_reach_a_discard") {
         return;
     }
@@ -1325,8 +1327,7 @@ fn inherited_variables_never_reach_a_discard() {
         .env("GIT_GLOB_PATHSPECS", "1")
         .env("GIT_ICASE_PATHSPECS", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .unwrap();
+        .bounded_output(None);
     assert!(
         output.status.success(),
         "{}{}",
@@ -5023,6 +5024,8 @@ fn transports_never_run_for_a_discard_even_when_the_repository_allows_them() {
 #[cfg(unix)]
 #[test]
 fn the_allowed_transport_name_is_random_and_new_at_each_start() {
+    use isolated_home::bounded_child::BoundedOutput as _;
+
     if isolated("the_allowed_transport_name_is_random_and_new_at_each_start") {
         return;
     }
@@ -5045,8 +5048,7 @@ fn the_allowed_transport_name_is_random_and_new_at_each_start() {
             .env("MADE_DISCARD_GIT", &git)
             // Nothing inherited is kept.
             .env("GIT_ALLOW_PROTOCOL", "evil:file")
-            .output()
-            .unwrap();
+            .bounded_output(None);
         assert!(output.status.success());
         let values: std::collections::BTreeSet<String> = fs::read_to_string(&log)
             .unwrap()
@@ -5660,6 +5662,8 @@ fn listings_of_more_than_two_mebibytes_are_read_whole() {
 #[cfg(unix)]
 #[test]
 fn redirection_variables_reach_no_git_process_of_a_discard() {
+    use isolated_home::bounded_child::BoundedOutput as _;
+
     if isolated("redirection_variables_reach_no_git_process_of_a_discard") {
         return;
     }
@@ -5680,8 +5684,7 @@ fn redirection_variables_reach_no_git_process_of_a_discard() {
         .env("GIT_REDIRECT_STDIN", base.join("in"))
         .env("GIT_REDIRECT_STDOUT", base.join("out"))
         .env("GIT_REDIRECT_STDERR", base.join("err"))
-        .output()
-        .unwrap();
+        .bounded_output(None);
     assert!(
         output.status.success(),
         "{}",

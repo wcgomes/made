@@ -84,6 +84,8 @@ fn development_build_never_falls_back_to_the_repository_grok_plugin() {
 }
 
 fn spawn_case(case: &str) {
+    use isolated_home::bounded_child::BoundedOutput as _;
+
     let home = tempfile::tempdir().expect("temp home");
     let bin = home.path().join("bin");
     let grok_home = home.path().join("grok-home");
@@ -187,7 +189,7 @@ sleep 30\n",
         )
         .unwrap();
     }
-    let output = command.output().unwrap();
+    let output = command.bounded_output(None);
     drop(shipped);
     assert!(
         output.status.success(),

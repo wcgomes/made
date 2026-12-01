@@ -12,6 +12,7 @@
 //! below does not change during the refactor; only the adapter block does.
 #![cfg(unix)]
 
+mod bounded_child;
 mod private_home;
 
 use std::fs;
@@ -85,6 +86,8 @@ fn write_file(path: &Path, content: &str) {
 /// holding exactly `layout`. Returns `true` in the parent after the child
 /// passed.
 fn isolated(test: &str, layout: Layout) -> bool {
+    use bounded_child::BoundedOutput as _;
+
     if std::env::var_os(CHILD_ENV).is_some() {
         private_home::require();
         return false;
@@ -138,8 +141,7 @@ fn isolated(test: &str, layout: Layout) -> bool {
         .env("TMPDIR", &tmp)
         .env("XDG_RUNTIME_DIR", &runtime)
         .env_remove(made_platform::PLUGIN_DIR_ENV)
-        .output()
-        .unwrap();
+        .bounded_output(None);
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",

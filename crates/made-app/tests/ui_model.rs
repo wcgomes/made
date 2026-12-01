@@ -1,6 +1,7 @@
 //! Headless egui UI-model test: picker -> selected folder -> workspace
 //! surfaces, without a display, GPU, window, PTY, or bridge.
 
+mod bounded_child;
 mod private_home;
 mod support;
 
@@ -1407,6 +1408,8 @@ fn letterform_center_y(label: &PaintedMenuLabel) -> f32 {
 const ISOLATED_TEST_HOME_ENV: &str = "MADE_UI_MODEL_TEST_HOME";
 
 fn isolated(name: &str) -> bool {
+    use bounded_child::BoundedOutput as _;
+
     if std::env::var_os("MADE_UI_MODEL_CHILD").is_some() {
         private_home::require();
         return false;
@@ -1473,7 +1476,7 @@ fn isolated(name: &str) -> bool {
         made_platform::PLUGIN_DIR_ENV,
         plugins.package("opencode-made"),
     );
-    let output = command.output().unwrap();
+    let output = command.bounded_output(None);
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
@@ -1591,6 +1594,8 @@ fn unisolated_ui_model_helper_guard_child() {
 /// registry absent.
 #[test]
 fn unisolated_ui_model_helpers_fail_before_writing_the_registry() {
+    use bounded_child::BoundedOutput as _;
+
     if std::env::var_os("MADE_UI_MODEL_CHILD").is_some()
         || std::env::var_os("MADE_UI_MODEL_CANARY_CHILD").is_some()
     {
@@ -1604,8 +1609,7 @@ fn unisolated_ui_model_helpers_fail_before_writing_the_registry() {
             "--nocapture",
         ])
         .env("MADE_UI_MODEL_CANARY_CHILD", "1")
-        .output()
-        .unwrap();
+        .bounded_output(None);
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",

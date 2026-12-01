@@ -4,10 +4,14 @@
 //! Shared by every test binary that drives the app. It holds only what each of
 //! them uses; a binary adds the rest as its own `impl AppHarness`.
 
+#[path = "../bounded_child/mod.rs"]
+mod bounded_child;
+
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use bounded_child::BoundedOutput;
 use eframe::egui;
 use made_app::app::{AppModel, AppOptions, WorkspaceId};
 use made_app::explorer_view::ExplorerPane;
@@ -208,7 +212,7 @@ pub fn isolated(name: &str) -> bool {
         made_platform::PLUGIN_DIR_ENV,
         plugins.package("opencode-made"),
     );
-    let output = command.output().unwrap();
+    let output = command.bounded_output(None);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),

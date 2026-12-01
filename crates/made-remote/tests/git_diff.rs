@@ -811,6 +811,8 @@ fn no_external_diff_textconv_or_clean_filter_ever_runs() {
 #[cfg(unix)]
 #[test]
 fn inherited_git_variables_do_not_reach_the_diff() {
+    use isolated_home::bounded_child::BoundedOutput as _;
+
     if isolated("inherited_git_variables_do_not_reach_the_diff") {
         return;
     }
@@ -845,8 +847,7 @@ fn inherited_git_variables_do_not_reach_the_diff() {
         .env("GIT_CONFIG_KEY_0", "diff.external")
         .env("GIT_CONFIG_VALUE_0", &external)
         .env("GIT_GLOB_PATHSPECS", "1")
-        .output()
-        .unwrap();
+        .bounded_output(None);
     assert!(
         output.status.success(),
         "{}{}",

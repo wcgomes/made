@@ -498,6 +498,8 @@ fn the_claude_code_target_starts_the_detected_absolute_path_with_no_arguments() 
 /// beside the test executable. Returns `true` in the parent.
 #[cfg(unix)]
 fn isolated_claude_launch(name: &str) -> bool {
+    use isolated_home::bounded_child::BoundedOutput as _;
+
     use std::os::unix::fs::PermissionsExt;
     if std::env::var_os("MADE_CLAUDE_LAUNCH_CHILD").is_some() {
         isolated_home::private_home::require();
@@ -555,8 +557,7 @@ fn isolated_claude_launch(name: &str) -> bool {
         .env(SPOOL, "/inherited/other-tab/claude/1-x/tab.jsonl")
         .env_remove(made_bridge::config::CONFIG_CONTENT_ENV)
         .env_remove(made_platform::SHELL_ENV)
-        .output()
-        .unwrap();
+        .bounded_output(None);
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",

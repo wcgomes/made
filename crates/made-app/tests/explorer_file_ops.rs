@@ -9,6 +9,9 @@
 //! runs against a test trash (a folder outside the root) except for the macOS
 //! and Linux tests that use a throw-away disk image or a test-scoped data home.
 
+#[cfg(target_os = "linux")]
+mod bounded_child;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2254,6 +2257,8 @@ mod real_trash_linux {
     /// itself with `XDG_DATA_HOME` pointing at a temporary directory.
     #[test]
     fn a_file_goes_to_the_test_scoped_home_trash() {
+        use crate::bounded_child::BoundedOutput as _;
+
         let name = "real_trash_linux::a_file_goes_to_the_test_scoped_home_trash";
         if std::env::var_os(CHILD).is_none() {
             let temp = tempfile::tempdir().unwrap();
@@ -2263,8 +2268,7 @@ mod real_trash_linux {
                 .args(["--exact", name, "--nocapture"])
                 .env(CHILD, temp.path())
                 .env("XDG_DATA_HOME", &data_home)
-                .output()
-                .unwrap();
+                .bounded_output(None);
             assert!(
                 output.status.success(),
                 "{}\n{}",

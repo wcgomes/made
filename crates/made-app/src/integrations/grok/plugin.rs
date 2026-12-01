@@ -250,6 +250,8 @@ mod tests {
     /// Rerun `name` in a child with `HOME` removed and `GROK_HOME` as given,
     /// so this process's environment is never mutated.
     fn run_child(name: &str, grok_home: Option<&str>, expect: Option<&str>) {
+        use crate::isolated_home::bounded_child::BoundedOutput as _;
+
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
             .args(["--exact", name, "--nocapture"])
@@ -263,7 +265,7 @@ mod tests {
         if let Some(value) = expect {
             command.env(EXPECT, value);
         }
-        let output = command.output().unwrap();
+        let output = command.bounded_output(None);
         assert!(
             output.status.success(),
             "child failed:\n{}\n{}",

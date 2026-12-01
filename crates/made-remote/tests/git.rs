@@ -45,6 +45,55 @@ fn init_repository(directory: &Path) {
     git_run(directory, &["add", "-A"]);
     git_run(directory, &["commit", "-m", "initial subject"]);
 }
+/// On Windows a git that is just being started when Made ends would stay
+/// suspended for good, with what it inherited.
+#[test]
+fn no_git_is_started_once_the_process_is_ending() {
+    if isolated("no_git_is_started_once_the_process_is_ending") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    init_repository(temp.path());
+    let runner = GitRunner::with_program("git");
+    assert!(runner.read_metadata(temp.path()).is_known());
+    assert!(made_platform::no_more_spawns(Duration::from_secs(60)));
+    let metadata = runner.read_metadata(temp.path());
+    assert!(!metadata.is_known());
+    let reason = metadata.reason.unwrap_or_default();
+    assert!(reason.contains("Made is closing"), "{reason}");
+}
+
+/// Each child ends while a thread of it starts one git after another. A git
+/// left behind would hold the child's output, and the child would be reported.
+#[test]
+fn a_process_that_ends_while_it_starts_git_leaves_none_behind() {
+    for round in 0..10 {
+        if isolated("a_process_that_ends_while_it_starts_git_leaves_none_behind") {
+            continue;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        init_repository(temp.path());
+        let directory = temp.path().to_path_buf();
+        let (started, starts) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runner = GitRunner::with_program("git");
+            loop {
+                let _ = runner.read_metadata(&directory);
+                let _ = started.send(());
+            }
+        });
+        starts.recv().unwrap();
+        // Another moment each time.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        std::thread::sleep(Duration::from_micros(u64::from(nanos % 50_000)));
+        assert_eq!(round, 0, "a child runs one round");
+        return;
+    }
+}
+
 #[test]
 fn arbitrary_made_git_bin_is_not_a_program_selector() {
     if isolated("arbitrary_made_git_bin_is_not_a_program_selector") {
@@ -1489,6 +1538,8 @@ fn a_copy_is_told_from_a_rename_and_from_a_conflict() {
 #[cfg(unix)]
 #[test]
 fn redirection_variables_reach_no_read_and_no_branch_write() {
+    use isolated_home::bounded_child::BoundedOutput as _;
+
     if isolated("redirection_variables_reach_no_read_and_no_branch_write") {
         return;
     }
@@ -1520,8 +1571,7 @@ fn redirection_variables_reach_no_read_and_no_branch_write() {
         .env("GIT_REDIRECT_STDERR", base.join("err"))
         // Variable names ignore letter case on Windows.
         .env("Git_Redirect_Stdin", base.join("in"))
-        .output()
-        .unwrap();
+        .bounded_output(None);
     assert!(
         output.status.success(),
         "{}",

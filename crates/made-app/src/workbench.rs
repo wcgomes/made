@@ -10262,6 +10262,8 @@ mod tests {
     /// passed.
     #[cfg(unix)]
     fn in_isolated_child(name: &str) -> bool {
+        use crate::isolated_home::bounded_child::BoundedOutput as _;
+
         if std::env::var_os(EXIT_TEST_CHILD_ENV).is_some() {
             crate::isolated_home::private_home::require();
             return false;
@@ -10287,8 +10289,7 @@ mod tests {
             .env(made_platform::SHELL_ENV, "/bin/sh")
             .env_remove("SHELL")
             .env_remove("ENV")
-            .output()
-            .unwrap();
+            .bounded_output(None);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("1 passed"),

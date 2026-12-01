@@ -2,6 +2,7 @@
 //! a hostile font ends its own process and nothing else. Hostile fonts are
 //! built here, table by table.
 
+mod bounded_child;
 mod drawing_processes;
 mod in_child;
 mod raw_drawing;

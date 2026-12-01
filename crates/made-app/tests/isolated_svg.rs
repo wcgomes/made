@@ -2,6 +2,7 @@
 //! generated small here, and every test that shows one runs in a child of the
 //! harness, so that one that took this process down would fail by its name.
 
+mod bounded_child;
 mod drawing_processes;
 mod in_child;
 mod raw_drawing;

@@ -87,27 +87,33 @@ fn a_branch_read_that_fails_for_another_reason_never_falls_back_to_the_symbolic_
         temp.path(),
         "hanging-branch-git",
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *--abbrev-ref*) sleep 5 ;; esac\nexec git \"$@\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *--abbrev-ref*) sleep 300 ;; esac\nexec git \"$@\"\n",
             log.display()
         ),
     );
-    let runner = made_remote::git::GitRunner::with_limits(
-        &hanging,
-        GitLimits {
-            deadline: Some(Duration::from_millis(400)),
-            max_output_bytes: None,
-        },
-    );
+    // Where the host is too slow to reach the branch read in time, with more.
+    let reached = [400, 2_000, 10_000, 40_000].into_iter().any(|deadline| {
+        let _ = fs::remove_file(&log);
+        let runner = made_remote::git::GitRunner::with_limits(
+            &hanging,
+            GitLimits {
+                deadline: Some(Duration::from_millis(deadline)),
+                max_output_bytes: None,
+            },
+        );
 
-    let metadata = runner.read_metadata(&repository);
+        let metadata = runner.read_metadata(&repository);
 
-    assert_ne!(metadata.status, MetadataStatus::Known);
-    assert_eq!(metadata.branch, None);
-    let logged = fs::read_to_string(&log).unwrap();
-    assert!(
-        !logged.contains("symbolic-ref"),
-        "the fallback ran after a timeout: {logged}"
-    );
+        assert_ne!(metadata.status, MetadataStatus::Known);
+        assert_eq!(metadata.branch, None);
+        let logged = fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            !logged.contains("symbolic-ref"),
+            "the fallback ran after a timeout: {logged}"
+        );
+        logged.contains("--abbrev-ref")
+    });
+    assert!(reached, "the branch was never read");
 }
 
 #[test]

@@ -2,6 +2,7 @@
 mod in_child;
 mod isolated_home;
 
+use isolated_home::bounded_child;
 use made_app::remote_workspace::*;
 use made_remote::protocol::{
     AuthorityId, Chunk, ClaudeActivity, ClaudeBackgroundEntry, ClaudeListingResult,

@@ -1,6 +1,8 @@
 //! Diagnostics tests: required fields, token redaction, bounded logs, copy.
 
 #[cfg(unix)]
+mod bounded_child;
+#[cfg(unix)]
 mod private_home;
 
 use std::path::PathBuf;
@@ -2133,6 +2135,8 @@ recent log:\n";
     /// in the parent after the child passed.
     #[cfg(unix)]
     fn isolated(name: &str) -> bool {
+        use crate::bounded_child::BoundedOutput as _;
+
         use std::os::unix::fs::PermissionsExt;
         if std::env::var_os("MADE_DIAGNOSTICS_CHILD").is_some() {
             crate::private_home::require();
@@ -2174,8 +2178,7 @@ recent log:\n";
             .env("SHELL", "/bin/bash")
             .env_remove(made_bridge::config::CONFIG_CONTENT_ENV)
             .env_remove(made_platform::SHELL_ENV)
-            .output()
-            .unwrap();
+            .bounded_output(None);
         assert!(
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "{}\n{}",

@@ -1000,6 +1000,8 @@ fn repository_hooks_never_run_for_any_branch_write() {
 #[cfg(unix)]
 #[test]
 fn inherited_variables_never_reach_a_branch_write() {
+    use isolated_home::bounded_child::BoundedOutput as _;
+
     if isolated("inherited_variables_never_reach_a_branch_write") {
         return;
     }
@@ -1046,8 +1048,7 @@ fn inherited_variables_never_reach_a_branch_write() {
         .env("GIT_SSH_COMMAND", &program)
         .env("GIT_SEQUENCE_EDITOR", &program)
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .unwrap();
+        .bounded_output(None);
     assert!(
         output.status.success(),
         "{}{}",
@@ -2377,6 +2378,8 @@ fn a_switch_that_errors_but_does_not_move_head_is_refused() {
 #[cfg(unix)]
 #[test]
 fn trace_and_discovery_variables_never_reach_a_read_or_a_write() {
+    use isolated_home::bounded_child::BoundedOutput as _;
+
     if isolated("trace_and_discovery_variables_never_reach_a_read_or_a_write") {
         return;
     }
@@ -2418,7 +2421,7 @@ fn trace_and_discovery_variables_never_reach_a_read_or_a_write() {
     {
         child.env(name, trace);
     }
-    let output = child.output().unwrap();
+    let output = child.bounded_output(None);
     assert!(
         output.status.success(),
         "{}{}",

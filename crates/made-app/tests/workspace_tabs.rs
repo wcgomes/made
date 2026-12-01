@@ -5309,12 +5309,13 @@ fn a_remote_tui_that_vanished_before_launch_fails_scoped_and_starts_nothing_loca
     use made_remote::protocol::{Capabilities, RemotePath, RemoteTarget};
     use std::os::unix::fs::PermissionsExt;
 
-    // The server's OpenSSH answers every probe: OpenCode is no longer on its PATH.
+    // The server's OpenSSH answers every probe: OpenCode is no longer on its
+    // PATH. It ends before its answer is read, as it can on a busy host.
     let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join("bin");
     let ssh = bin.join("ssh");
     std::fs::write(
         &ssh,
-        "#!/bin/sh\nif [ \"$1\" = -V ]; then echo 'OpenSSH_9.6p1, LibreSSL 3.3.6' >&2; exit 0; fi\ncat >/dev/null &\nprintf 'MADE-PROBE-1\\nLinux\\nx86_64\\n\\n\\n\\n'\n",
+        "#!/bin/sh\nif [ \"$1\" = -V ]; then echo 'OpenSSH_9.6p1, LibreSSL 3.3.6' >&2; exit 0; fi\ncat >/dev/null &\n(sleep 0.3; printf 'MADE-PROBE-1\\nLinux\\nx86_64\\n\\n\\n\\n') 2>/dev/null &\n",
     )
     .unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();

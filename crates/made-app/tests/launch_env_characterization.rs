@@ -12,6 +12,7 @@
 //! below do not change during the refactor; only the adapter block does.
 #![cfg(unix)]
 
+mod bounded_child;
 mod private_home;
 
 use std::ffi::OsString;
@@ -167,6 +168,8 @@ fn isolated(test: &str, layout: Layout) -> bool {
 /// `None`, as an app started from Finder has. `LC_ALL` and `LC_CTYPE` are
 /// always removed.
 fn isolated_with_locale(test: &str, layout: Layout, lang: Option<&str>) -> bool {
+    use bounded_child::BoundedOutput as _;
+
     if std::env::var_os(CHILD_ENV).is_some() {
         private_home::require();
         return false;
@@ -249,8 +252,7 @@ fn isolated_with_locale(test: &str, layout: Layout, lang: Option<&str>) -> bool 
         .env_remove(made_bridge::config::CONFIG_CONTENT_ENV)
         .env_remove(made_platform::SHELL_ENV)
         .envs(inherited_variables())
-        .output()
-        .unwrap();
+        .bounded_output(None);
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
