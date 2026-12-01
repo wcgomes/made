@@ -41,7 +41,7 @@ Accepted residuals:
 - **Repo-local LFS:** `git lfs install --local` or any repository-scoped `filter.lfs.*` key is treated as untrusted, so LFS-tracked files with dirty stat info can show as spurious modifications.
 - **Locale-dependent detection:** recognizing an old git relies on its English "unknown option" usage text; the runner sets `LC_ALL=C` for that reason, and any other failure fails closed.
 - **Not enumerated:** Made overrides the known execution vectors instead of enumerating the whole repository config; a future git setting that runs a program during status is not covered until it is added.
-- **Bare-repository root:** the overrides include `safe.bareRepository=explicit`, so a folder that is itself a bare repository no longer shows git information; a bare repository embedded in a working tree is not used either. This is intended, not a failed read.
+- **Bare-repository root:** the overrides include `safe.bareRepository=explicit` (git 2.38 and later), and Made itself looks for a bare repository before every git process, whatever the git version, the way git looks for a repository (a `.git` first, then the folder, within one filesystem; `bare_repository_above` in [`git.rs`](../crates/made-remote/src/git.rs)). A folder that is, or lies in, a bare repository shows no git information and takes no writes; the `.git` of a working tree and what git keeps in it for linked worktrees and submodules is not a bare repository. This is intended, not a failed read.
 
 ## Hardened git writes
 
@@ -58,6 +58,10 @@ The git writes are a closed set of two families, both started only through typed
 ## Remote browse grant
 
 Selecting an SSH host on the Open workspace screen opens a browse grant through the server's companion (SSH-12 in [`ssh-remote-workspaces.md`](../specs/ssh-remote-workspaces.md)). It is scoped to one screen instance and one server user, separate from every tab's root grant, and ends on screen close, host change or record removal without touching tabs. It lists folders, checks a directory and runs the hardened git reads; it never reads file contents, writes, or starts a session. The browse decoder is separate from the tab decoder (a browse frame never decodes as a tab frame and the reverse), and the browse protocol has no write operation, so a grant cannot be used to write. Paths are validated on the server and never resolved on the host (guarded by `tests/remote_workspace.rs`, see [Terminal-first runtime](runtime/terminal-first.md#ssh-remote-runtime)); symlinks are reported as entries but never followed. Replies from a previous host, epoch or target are discarded, and one git read per grant is in flight at a time.
+
+## Remote root generations
+
+A server that took a root change whose answer the client never saw refuses the client's next request as stale, and the refusal carries the generation the server is at. The client then sends only `RootSelect`, `RetainRoot` and `ReleaseRoot` under that named generation, until the root it selects is set (`server_generation`, `request_identity` in [`client.rs`](../crates/made-remote/src/client.rs)); everything else is still of the generation the client holds and is refused. The named generation belongs to the connection and is forgotten with it. The refusal is honored only as the answer to a root request (`RootSelect` or `RootValidate`), and the tab gives up after a bounded number of such refusals in a row (`MAX_ROOT_REFUSALS`).
 
 ## SSH password cache
 
@@ -86,6 +90,7 @@ An SVG or a font from a file or a document is parsed and drawn in a child proces
 
 - The child is not a sandbox: it bounds stack, memory and time and what it is given, not what code in it could ask the system for.
 - A limit on live bytes in the allocator does not bound real memory on macOS: the system allocator keeps freed memory. The child therefore also polls the process footprint (`ri_phys_footprint`; resident size elsewhere) and ends when it passes the limit by a quarter.
+- Memory bound ([`render_child.rs`](../crates/made-platform/src/render_child.rs)): the allocator counts live bytes and looks at what the system holds for the process after every 1 MiB asked for (`HELD_STEP`), counting whole blocks before they are held, and the watchdog looks every 4 ms (`HELD_POLL`); the child ends when the system holds a quarter more than the limit. Still not bounded: memory used without being asked for through the allocator, and memory asked for but not yet written, which can stay under 1 MiB beyond the limit while the watchdog is late.
 - The program to re-execute is set explicitly at startup (`isolated_render::set_program`), never `current_exe` by default. While none is set nothing is drawn, so a unit test cannot start its own test binary.
 
 ## Untrusted text and input

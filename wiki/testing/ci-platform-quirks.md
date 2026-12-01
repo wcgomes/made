@@ -79,8 +79,13 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 
 ## Windows CRLF checkouts
 
-- Windows CI runners check out files with CRLF line endings because the repository has no `.gitattributes`. Tests that scan source text for multi-line literals or `\n`-joined patterns must normalize `\r\n` or match line by line.
+- Windows CI runners used to check out files with CRLF line endings because the repository had no `.gitattributes`; the root [`.gitattributes`](../../.gitattributes) now keeps sources LF (`* text=auto eol=lf`) and leaves assets and test fixtures byte-exact (`-text`). Test repositories set `core.autocrlf=false` themselves. Tests that scan source text for multi-line literals or `\n`-joined patterns must normalize `\r\n` or match line by line.
 - The integration neutrality scans do the latter through a line-based `production_part`. Source: [`integration_modules.rs`](../../crates/made-app/tests/integration_modules.rs).
+
+## Windows folder renames and current directories
+
+- Windows denies renaming or moving a folder while any file or listing inside it is open (a listing, a preview being read, a virus scanner). Rename and move on a root with Windows name rules therefore retry the whole guarded operation, bounded to five retries with waits of 20 to 320 ms (`past_a_passing_reader` in [`explorer_file_ops.rs`](../../crates/made-app/src/explorer_file_ops.rs)).
+- Windows does not remove a folder that is a process's current directory, so a branch switch can leave such a folder empty instead of removed. (Reported; not exercised by a test found in the repository.)
 
 ## Hidden files in uploaded artifacts
 
@@ -91,6 +96,16 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 
 - The glibc 2.31 companion job runs its tests as root in a container, where a mode-000 path stays readable. A permission-denial assertion must first check that the permission is enforced and skip otherwise, as the other unreadable-path tests do. Tests that feed a host temp path as a remote POSIX path, or use the Unix `:` separator, are gated to Unix.
 - Test: [`claude.rs`](../../crates/made-remote/tests/claude.rs).
+
+## Git versions and configuration in test environments
+
+- The Linux companion container runs as root with git 2.30 (Debian 11), so tests of newer git behavior need the fake-old-git helpers or a skip; see also the root note above.
+- macOS runners have git-lfs in the system git configuration. The fake old gits of the branch and discard tests export `GIT_CONFIG_NOSYSTEM=1` so the system configuration cannot change what they exercise ([`git_branch.rs`](../../crates/made-remote/tests/git_branch.rs)).
+- CI clippy can be newer than the local one: a lint that passes locally can fail there.
+
+## Hidden remote tab listings
+
+- A hidden remote tab may keep a `Stale` listing until it is shown; macOS reports a just created folder as changed late, so a test that expects the listing to be current without showing the tab can fail there. (From the maintainers; not reproduced in code.)
 
 ## Stale helper binaries in target/
 
