@@ -14,7 +14,7 @@ use in_child::in_child;
 use made_app::isolated_render::set_program;
 use made_app::media_view::MediaView;
 use made_explorer::media::{FontFormat, MediaKind, MediaLoader};
-use raw_drawing::{draw, resident};
+use raw_drawing::{draw, held};
 
 /// The request for a font sample of `format` (0 to 3: ttf, otf, woff, woff2).
 fn font_request(format: u8, font: &[u8]) -> Vec<u8> {
@@ -365,7 +365,7 @@ fn each_hostile_font_shows_a_message_and_the_next_one_is_drawn() {
         view
     };
     std::fs::copy(fixtures().join("sample.ttf"), dir.path().join("good.ttf")).unwrap();
-    let before = resident(std::process::id());
+    let before = held(std::process::id());
     for (name, format, font) in hostile() {
         let file = format!(
             "{name}.{}",
@@ -412,7 +412,7 @@ fn each_hostile_font_shows_a_message_and_the_next_one_is_drawn() {
         let mut good = open("good.ttf");
         until_drawn(&mut good);
         assert_eq!(good.font().unwrap().title(), "Made Sample Regular");
-        let grown = resident(std::process::id()).saturating_sub(before);
+        let grown = held(std::process::id()).saturating_sub(before);
         assert!(grown < 64 << 20, "{name}: {grown} bytes more");
     }
     #[cfg(unix)]

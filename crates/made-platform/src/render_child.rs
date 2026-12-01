@@ -14,7 +14,8 @@
 //!
 //! The child's side is [`serve`]. Before it says hello it closes every
 //! descriptor but the standard three, makes fatal signals a plain exit so a
-//! crash leaves no report, and arms the memory limit of [`BoundedAlloc`]. Then
+//! crash leaves no report, and arms the memory limit of [`BoundedAlloc`], which
+//! also looks at what the system holds for the process as that grows. Then
 //! one thread reads the request and afterwards ends the process when the input
 //! ends, which is how it learns that its parent is gone; a watchdog ends it
 //! when no request comes or a drawing takes too long; and one thread with a
@@ -28,7 +29,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -43,8 +44,10 @@ pub const EXIT_TIME: i32 = 73;
 /// Exit status of a child that could not start a thread or draw.
 pub const EXIT_FAILED: i32 = 74;
 
-/// How often the memory a child holds is looked at.
+/// How often the memory a child holds is looked at, besides as it asks for more.
 const HELD_POLL: Duration = Duration::from_millis(4);
+/// Bytes a child may ask for before the memory it holds is looked at again.
+const HELD_STEP: usize = 1024 * 1024;
 
 // ── The parent's side ───────────────────────────────────────────────────────
 
@@ -205,16 +208,10 @@ pub fn serve<R: Send + 'static>(
             }
             let began = Instant::now();
             while began.elapsed() < limits.draw {
-                // The count of live memory says nothing of what the allocator
-                // of the system keeps of freed memory, which can be as much
-                // again many times over.
-                match backend::held() {
-                    Some(held) if held > limits.memory + limits.memory / 4 => {
-                        exit_now(EXIT_MEMORY);
-                    }
-                    Some(_) => std::thread::sleep(HELD_POLL),
-                    None => exit_now(EXIT_FAILED),
-                }
+                // For memory that is used without being asked for: what is
+                // asked for is looked at by the one who asks.
+                look(limits.memory, 0);
+                std::thread::sleep(held_poll());
             }
             exit_now(EXIT_TIME);
         });
@@ -276,11 +273,48 @@ pub fn exit_now(status: i32) -> ! {
     backend::exit_now(status)
 }
 
+/// Ends this process when the system holds a quarter more for it than `limit`,
+/// or would with `more` besides. Freed memory that it still holds counts, as
+/// nothing tells whether `more` would be put there.
+///
+/// With what asks for memory looking too, less than [`HELD_STEP`] beyond that is
+/// held while the watchdog is late, but for memory that was not written when it
+/// was asked for.
+///
+/// The count of live memory says nothing of what the allocator of the system
+/// keeps of freed memory, which can be as much again many times over. This asks
+/// for no memory, as the allocator calls it. It may change `errno`, as an
+/// allocation may anyway, so that nothing reads it after one.
+fn look(limit: usize, more: usize) {
+    match backend::held() {
+        Some(held) if held.saturating_add(more) > limit.saturating_add(limit / 4) => {
+            exit_now(EXIT_MEMORY)
+        }
+        Some(_) => {}
+        None => exit_now(EXIT_FAILED),
+    }
+}
+
+#[cfg(not(all(test, unix)))]
+const fn held_poll() -> Duration {
+    HELD_POLL
+}
+
+/// A test can make the watchdog late, as on a machine with more to do than it
+/// has processors.
+#[cfg(all(test, unix))]
+fn held_poll() -> Duration {
+    let late = tests::LATE.load(Ordering::Relaxed);
+    HELD_POLL.max(Duration::from_secs(late as u64))
+}
+
 /// 0 while the limit is not armed.
 static LIMIT: AtomicIsize = AtomicIsize::new(0);
 /// Bytes live since the limit was armed. Signed: what was allocated before can
 /// be freed after.
 static LIVE: AtomicIsize = AtomicIsize::new(0);
+/// Bytes asked for since the memory held was last looked at.
+static ASKED: AtomicUsize = AtomicUsize::new(0);
 
 /// The system's allocator, with a limit that [`serve`] arms: a process that
 /// asks for more ends. Until then it costs one relaxed load per call.
@@ -288,20 +322,30 @@ static LIVE: AtomicIsize = AtomicIsize::new(0);
 pub struct BoundedAlloc;
 
 impl BoundedAlloc {
+    /// `size` more bytes are live, in a block of `whole` the system is asked for.
     #[inline]
-    fn grow(size: usize) {
+    fn grow(size: usize, whole: usize) {
         let limit = LIMIT.load(Ordering::Relaxed);
         if limit != 0 {
-            Self::count(size, limit);
+            Self::count(size, whole, limit);
         }
     }
 
     #[cold]
-    fn count(size: usize, limit: isize) {
+    fn count(size: usize, whole: usize, limit: isize) {
         let size = isize::try_from(size).unwrap_or(isize::MAX);
         // Not added first: a sum beyond the type would pass for a small one.
         if size > limit || LIVE.fetch_add(size, Ordering::Relaxed) > limit - size {
             exit_now(EXIT_MEMORY);
+        }
+        // A watchdog that does not get to run in time is no bound: freed memory
+        // the system's allocator keeps can grow by gigabytes in a second.
+        if ASKED.fetch_add(whole, Ordering::Relaxed) >= HELD_STEP.saturating_sub(whole) {
+            ASKED.store(0, Ordering::Relaxed);
+            // A big block is held as soon as it is written, with no other look
+            // in between.
+            let more = if whole >= HELD_STEP { whole } else { 0 };
+            look(limit as usize, more);
         }
     }
 
@@ -318,13 +362,13 @@ impl BoundedAlloc {
 // arguments; the counting around it allocates nothing and does not unwind.
 unsafe impl GlobalAlloc for BoundedAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        Self::grow(layout.size());
+        Self::grow(layout.size(), layout.size());
         // SAFETY: the caller's contract is passed on.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        Self::grow(layout.size());
+        Self::grow(layout.size(), layout.size());
         // SAFETY: the caller's contract is passed on.
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -337,7 +381,8 @@ unsafe impl GlobalAlloc for BoundedAlloc {
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         if size >= layout.size() {
-            Self::grow(size - layout.size());
+            // The system may move it, and keep the place it was in.
+            Self::grow(size - layout.size(), size);
         } else {
             Self::shrink(layout.size() - size);
         }
@@ -429,13 +474,25 @@ mod backend {
         }
     }
 
-    /// Memory the system holds for this process, in bytes.
+    /// Memory the system holds for this process, in bytes. Asks for none itself.
     #[cfg(not(target_os = "macos"))]
     pub fn held() -> Option<usize> {
-        let text = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let mut text = [0_u8; 128];
+        // SAFETY: the path ends with a zero, the buffer is as long as is said
+        // and outlives the call, and the descriptor is the one just opened.
+        // The call for the size of a page takes a name and answers a number.
+        let (read, page) = unsafe {
+            let flags = libc::O_RDONLY | libc::O_CLOEXEC;
+            let file = libc::open(c"/proc/self/statm".as_ptr(), flags);
+            if file < 0 {
+                return None;
+            }
+            let read = libc::read(file, text.as_mut_ptr().cast(), text.len());
+            libc::close(file);
+            (read, libc::sysconf(libc::_SC_PAGESIZE))
+        };
+        let text = std::str::from_utf8(text.get(..usize::try_from(read).ok()?)?).ok()?;
         let pages: usize = text.split_whitespace().nth(1)?.parse().ok()?;
-        // SAFETY: the call takes a name and answers a number.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         Some(pages.saturating_mul(usize::try_from(page).ok()?))
     }
 
@@ -514,5 +571,188 @@ mod backend {
     /// handle that the app itself marked inheritable is a stated residual.
     pub const fn close_descriptors() -> bool {
         true
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[global_allocator]
+    static ALLOCATOR: BoundedAlloc = BoundedAlloc;
+
+    /// Seconds the watchdog of this process is late.
+    pub(super) static LATE: AtomicUsize = AtomicUsize::new(0);
+
+    const MIB: usize = 1024 * 1024;
+    const LIMIT: usize = 128 * MIB;
+    const HELLO: &[u8] = b"<child says hello>";
+
+    /// What a child does with the allocator of this program at each step.
+    #[derive(Clone, Copy)]
+    enum Take {
+        /// Takes a block and frees it.
+        Freed,
+        /// Makes a block a little larger.
+        Grown,
+        /// Takes a block larger than any before it and frees it, and nothing
+        /// else.
+        Larger,
+        /// Takes one block as large as it may, beside memory that is not
+        /// counted.
+        Big,
+        /// The same in two steps of one block.
+        BigGrown,
+        /// Takes such a block and nothing else.
+        Alone,
+    }
+
+    fn child(take: Take) -> ! {
+        LATE.store(60, Ordering::Relaxed);
+        let limits = Limits {
+            memory: LIMIT,
+            request: Duration::from_secs(60),
+            draw: Duration::from_secs(60),
+            stack: 4 * MIB,
+        };
+        serve(
+            HELLO,
+            limits,
+            |input| input.read_exact(&mut [0; 1]).ok(),
+            move |(), output| {
+                // After the only look of the watchdog.
+                std::thread::sleep(Duration::from_millis(200));
+                let mut grown = vec![1_u8; MIB];
+                let uncounted = match take {
+                    Take::Freed | Take::Grown => 2 * MIB,
+                    Take::Big | Take::BigGrown => 90 * MIB,
+                    Take::Larger | Take::Alone => 0,
+                };
+                let steps = match take {
+                    Take::Freed | Take::Grown | Take::Larger => 400,
+                    Take::Big | Take::BigGrown | Take::Alone => 1,
+                };
+                for step in 1..=steps {
+                    if uncounted > 0 {
+                        // SAFETY: the memory is asked for and written here only.
+                        unsafe {
+                            let memory = libc::malloc(uncounted);
+                            assert!(!memory.is_null());
+                            libc::memset(memory, 1, uncounted);
+                            std::hint::black_box(memory);
+                        }
+                    }
+                    let mut big = Vec::new();
+                    match take {
+                        Take::Freed => drop(std::hint::black_box(vec![1_u8; MIB])),
+                        Take::Grown => {
+                            grown.reserve_exact(16);
+                            grown.resize(grown.capacity(), 1);
+                        }
+                        Take::Larger => {
+                            let size = 2 * MIB + step * 16 * 1024;
+                            drop(std::hint::black_box(vec![1_u8; size]));
+                        }
+                        Take::Big | Take::Alone => big = vec![1_u8; 120 * MIB],
+                        Take::BigGrown => {
+                            big = vec![1_u8; 30 * MIB];
+                            big.reserve_exact(90 * MIB);
+                            big.resize(120 * MIB, 1);
+                        }
+                    }
+                    let held = backend::held().unwrap_or(0) / MIB;
+                    drop(std::hint::black_box(big));
+                    write!(output, " {held}")?;
+                    output.flush()?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    #[ignore = "a child of the tests below"]
+    fn late_freed_entry() {
+        child(Take::Freed);
+    }
+
+    #[test]
+    #[ignore = "a child of the tests below"]
+    fn late_grown_entry() {
+        child(Take::Grown);
+    }
+
+    #[test]
+    #[ignore = "a child of the tests below"]
+    fn late_larger_entry() {
+        child(Take::Larger);
+    }
+
+    #[test]
+    #[ignore = "a child of the tests below"]
+    fn late_big_entry() {
+        child(Take::Big);
+    }
+
+    #[test]
+    #[ignore = "a child of the tests below"]
+    fn late_big_grown_entry() {
+        child(Take::BigGrown);
+    }
+
+    #[test]
+    #[ignore = "a child of the tests below"]
+    fn late_alone_entry() {
+        child(Take::Alone);
+    }
+
+    /// Runs a child to its end: how it ended, and the most it said it held, in
+    /// MiB.
+    fn most_held(entry: &str) -> (Option<i32>, usize) {
+        let program = std::env::current_exe().unwrap();
+        let name = format!("render_child::tests::{entry}");
+        let arguments = ["--exact", &name, "--nocapture", "--ignored"];
+        let mut started = RenderChild::start(&program, &arguments).unwrap();
+        let (mut input, mut output) = started.take_pipes().unwrap();
+        input.write_all(&[1]).unwrap();
+        let mut said = Vec::new();
+        output.read_to_end(&mut said).unwrap();
+        let said = String::from_utf8_lossy(&said).into_owned();
+        let (_, steps) = said.split_once("<child says hello>").expect("its hello");
+        let most = steps.split_whitespace().map(|held| held.parse().unwrap());
+        (
+            started.end().and_then(|status| status.code()),
+            most.max().unwrap_or(0),
+        )
+    }
+
+    #[test]
+    fn memory_the_count_does_not_see_is_bounded_while_the_watchdog_does_not_run() {
+        for entry in ["late_freed_entry", "late_grown_entry"] {
+            let (code, most) = most_held(entry);
+            assert_eq!(code, Some(EXIT_MEMORY), "{entry}: {most} MiB");
+            // A quarter over the limit, and what one step takes.
+            assert!((120..=168).contains(&most), "{entry}: {most} MiB");
+        }
+    }
+
+    /// It is ended before it is written, and one that fits is not.
+    #[test]
+    fn one_big_block_counts_before_it_is_held() {
+        for entry in ["late_big_entry", "late_big_grown_entry"] {
+            let (code, most) = most_held(entry);
+            assert_eq!((code, most), (Some(EXIT_MEMORY), 0), "{entry}");
+        }
+        let (code, most) = most_held("late_alone_entry");
+        assert_eq!(code, Some(0), "{most} MiB");
+        assert!((120..=160).contains(&most), "{most} MiB");
+    }
+
+    /// Whether the system's allocator keeps it or not.
+    #[test]
+    fn freed_memory_is_bounded_while_the_watchdog_does_not_run() {
+        let (code, most) = most_held("late_larger_entry");
+        assert!(code == Some(EXIT_MEMORY) || code == Some(0), "{code:?}");
+        assert!(most <= 172, "{code:?}: {most} MiB");
     }
 }

@@ -578,6 +578,10 @@ pub struct RenderedView {
     highlight_wanted: Vec<u32>,
     hits: Vec<Hit>,
     next_hits: Vec<Hit>,
+    /// What was shown when the document was replaced, until it is painted.
+    replaced_hits: Vec<Hit>,
+    /// What the primary button was pressed on, as it was shown then.
+    pressed: Option<(HitKind, Arc<str>)>,
     texts: Vec<PaintedText>,
     cells: Vec<PaintedCell>,
     /// How many cells what is painted is in.
@@ -676,6 +680,8 @@ impl RenderedView {
             highlight_wanted: Vec::new(),
             hits: Vec::new(),
             next_hits: Vec::new(),
+            replaced_hits: Vec::new(),
+            pressed: None,
             texts: Vec::new(),
             cells: Vec::new(),
             cell_depth: 0,
@@ -943,6 +949,12 @@ impl RenderedView {
             }
             _ => None,
         };
+        // What is selected stays so while that and all above it is the same.
+        self.selection = self.selection.filter(|selection| {
+            let rows = ..=selection.range().1.row as usize;
+            let before = old.as_ref().and_then(|old| old.flow.prints.get(rows));
+            before.is_some() && before == content.flow.prints.get(rows)
+        });
         if let Some(images) = &mut self.images {
             images.set_sources(&content.flow.images, content.flow.images_withheld);
         }
@@ -958,11 +970,13 @@ impl RenderedView {
         self.region_offsets.clear();
         self.highlight_wanted.clear();
         self.highlight_spent = Duration::ZERO;
+        if self.replaced_hits.is_empty() {
+            self.replaced_hits = std::mem::take(&mut self.hits);
+        }
         self.hits.clear();
         self.texts.clear();
         self.cells.clear();
         self.laid_rows.clear();
-        self.selection = None;
         self.focus = None;
         self.reveal = None;
     }
@@ -1160,6 +1174,7 @@ impl RenderedView {
             self.pointer_focus = true;
             self.keyboard_nav = false;
         }
+        self.note_press(ui, surface.contains_pointer() && params.interactive);
         let focused = ui.memory(|memory| memory.has_focus(focus_id));
         // While something over the view owns the keyboard, focus left on it is
         // not held there.
@@ -1430,6 +1445,35 @@ impl RenderedView {
 
     // ── Pointer ─────────────────────────────────────────────────────────────
 
+    /// Remembers what the primary button is pressed on: what the last frame
+    /// showed there, as that is what the user saw. Nothing when the press is
+    /// not `taken`.
+    fn note_press(&mut self, ui: &Ui, taken: bool) {
+        let shown = if self.replaced_hits.is_empty() {
+            &self.hits
+        } else {
+            &self.replaced_hits
+        };
+        let pressed = ui.input(|input| {
+            input.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            })
+        });
+        if let Some(pos) = pressed {
+            let hit = shown.iter().rfind(|hit| hit.visible.contains(pos));
+            self.pressed = hit
+                .filter(|_| taken)
+                .map(|hit| (hit.kind, Arc::clone(&hit.raw)));
+        }
+        self.replaced_hits.clear();
+    }
+
     fn pointer(&mut self, ui: &Ui, outer: Rect, surface: egui::Response) {
         let pointer = ui.input(|input| input.pointer.interact_pos());
         let under = pointer
@@ -1467,7 +1511,15 @@ impl RenderedView {
         // Not `clicked`, which Enter and Space set too while the view is focused.
         if surface.clicked_by(egui::PointerButton::Primary) {
             self.selection = None;
-            if let Some(hit) = under {
+            // The document may have changed since the press: what is there now
+            // is not what was meant, unless it is the same.
+            let pressed = self.pressed.take();
+            let same = |hit: &usize| {
+                let hit = &self.hits[*hit];
+                let pressed = pressed.as_ref();
+                pressed.is_some_and(|(kind, raw)| (*kind, raw) == (hit.kind, &hit.raw))
+            };
+            if let Some(hit) = under.filter(same) {
                 let target = self.hits[hit].target;
                 self.activation = Some(target);
                 self.focus = Some(target);

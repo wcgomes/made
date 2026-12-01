@@ -50,6 +50,7 @@ struct Bench {
     last: Painted,
     link: Option<LinkActivation>,
     escapes: usize,
+    interactive: bool,
 }
 
 impl Bench {
@@ -75,6 +76,7 @@ impl Bench {
             last: Painted::default(),
             link: None,
             escapes: 0,
+            interactive: true,
         }
     }
 
@@ -128,7 +130,8 @@ impl Bench {
         };
         self.view.poll();
         let mut output = self.ctx.run_ui(raw, |ui| {
-            let produced = self.view.ui(ui, &RenderedParams::default());
+            let interactive = self.interactive;
+            let produced = self.view.ui(ui, &RenderedParams { interactive });
             if produced.link.is_some() {
                 self.link = produced.link;
             }
@@ -4486,6 +4489,457 @@ fn a_relative_link_is_looked_up_away_from_the_frame() {
     pane.harness
         .pump_until(|harness| !harness.pane.link_pending());
     assert_eq!(pane.harness.pane.take_link_notice(), None);
+}
+
+/// A reload of the file, as a program that writes it causes, is no reason to
+/// take the document away under a click.
+#[test]
+fn a_click_that_a_reload_of_the_file_falls_into_is_not_lost() {
+    let text = b"[gone](missing.md)\n";
+    let mut pane = pane(&[("a.md", text)]);
+    let file = pane.root.join("a.md");
+    pane.harness.open(&file);
+    settle_rendered(&mut pane);
+    // The change is seen when the system tells, however many frames that takes.
+    pane.harness
+        .ctx
+        .options_mut(|options| options.input_options.max_click_duration = 3600.0);
+    let hit = |pane: &Pane| pane.harness.pane.rendered_view().unwrap().hits()[0].rect;
+    let before = hit(&pane);
+    let at = before.center();
+    // Where the reload begins: before the press, between press and release,
+    // and while the link is looked up.
+    for step in 0..3 {
+        let reload = |pane: &mut Pane| {
+            while_read_again(
+                pane,
+                || fs::write(&file, text).unwrap(),
+                |pane, _, painted| {
+                    // Every frame shows the document, in place, and not its
+                    // source.
+                    assert!(painted.has_text("gone") && !painted.has_text("[gone]"));
+                    assert_eq!(hit(pane), before, "nothing moved");
+                },
+            );
+        };
+        pane.harness.frame(vec![egui::Event::PointerMoved(at)]);
+        if step == 0 {
+            reload(&mut pane);
+        }
+        pane.harness.frame(vec![pointer_button(at, true)]);
+        if step == 1 {
+            reload(&mut pane);
+        }
+        pane.harness.frame(vec![pointer_button(at, false)]);
+        assert!(pane.harness.pane.link_pending(), "step {step}: it was lost");
+        if step == 2 {
+            reload(&mut pane);
+        }
+        pane.harness
+            .pump_until(|harness| !harness.pane.link_pending());
+        assert!(
+            pane.harness.pane.take_link_notice().is_some(),
+            "step {step}"
+        );
+        pane.harness
+            .pump_until(|harness| !harness.pane.preview_loading());
+        pane.harness.settle();
+    }
+}
+
+/// Presses on what `before` shows at `raw`, replaces it with `after`, releases
+/// there, and returns the link that opened and whether the summaries changed.
+#[track_caller]
+fn press_across(kind: MarkupKind, before: &str, after: &str, raw: &str) -> (Option<String>, bool) {
+    // Where the document is replaced: in the frame of the release, in one
+    // before it, or in that of the press, which is of what was shown.
+    let mut outcomes = Vec::new();
+    for at in 0..3 {
+        let mut bench = Bench::new(kind, before, 900.0, 700.0);
+        let open = |bench: &Bench| bench.last.has_text("inside");
+        let was_open = open(&bench);
+        let hits = bench.view.hits();
+        let hit = hits.iter().find(|hit| &*hit.raw == raw);
+        let pos = hit.unwrap_or_else(|| panic!("{raw}")).rect.center();
+        bench.frame(vec![egui::Event::PointerMoved(pos)]);
+        let replace = |bench: &mut Bench| {
+            bench.view.set_source(after, RootGeneration::INITIAL);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            // Parsed, and not taken by a frame yet.
+            while bench.view.is_parsing() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+                bench.view.poll();
+            }
+        };
+        if at == 2 {
+            replace(&mut bench);
+        }
+        bench.frame(vec![pointer_button(pos, true)]);
+        if at < 2 {
+            replace(&mut bench);
+        }
+        if at == 1 {
+            bench.frame(Vec::new());
+        }
+        bench.frame(vec![pointer_button(pos, false)]);
+        bench.frame(Vec::new());
+        bench.frame(Vec::new());
+        let link = bench.link.take().map(|link| format!("{link:?}"));
+        outcomes.push((link, open(&bench) != was_open));
+    }
+    assert!(
+        outcomes.windows(2).all(|pair| pair[0] == pair[1]),
+        "{outcomes:?}"
+    );
+    outcomes.remove(0)
+}
+
+#[test]
+fn a_press_acts_only_on_what_it_was_on() {
+    use MarkupKind::{Html, Markdown};
+    let table = |link: &str| format!("| a | b |\n|---|---|\n| {link} | x |\n");
+    let nothing = (None, false);
+    // Another text and target, another target, and others above it.
+    for (before, after) in [
+        ("[alpha](one.md)\n", "[bravo](two.md)\n".to_owned()),
+        ("[alpha](one.md)\n", "[alpha](two.md)\n".to_owned()),
+        (
+            "[alpha](one.md)\n",
+            "[inserted](evil.md)\n\n[alpha](one.md)\n".to_owned(),
+        ),
+        (
+            "[alpha](one.md)\n",
+            "[alpha](https://evil.example/)\n".to_owned(),
+        ),
+        ("[alpha](one.md)\n", "words\n".to_owned()),
+        (
+            "[alpha](one.md)\n",
+            "<details><summary>one.md</summary>inside</details>\n".to_owned(),
+        ),
+    ] {
+        assert_eq!(
+            press_across(Markdown, before, &after, "one.md"),
+            nothing,
+            "{after}"
+        );
+    }
+    let before = table("[alpha](one.md)");
+    for after in [
+        table("[alpha](two.md)"),
+        table("[inserted](evil.md)") + "| [alpha](one.md) | x |\n",
+    ] {
+        assert_eq!(
+            press_across(Markdown, &before, &after, "one.md"),
+            nothing,
+            "{after}"
+        );
+    }
+    // The same stays the same, also after a change elsewhere.
+    for after in [
+        "[alpha](one.md)\n",
+        "[alpha](one.md)\n\nMore below.\n",
+        "[alphas](one.md)\n",
+    ] {
+        let (link, _) = press_across(Markdown, "[alpha](one.md)\n", after, "one.md");
+        assert!(link.is_some_and(|link| link.contains("one.md")), "{after}");
+    }
+    let (link, _) = press_across(
+        Markdown,
+        &before,
+        &(before.clone() + "| y | z |\n"),
+        "one.md",
+    );
+    assert!(link.is_some());
+    // A summary.
+    let summary = |text: &str| format!("<details><summary>{text}</summary>inside</details>");
+    for (after, toggled) in [
+        (summary("More"), true),
+        (summary("More") + "<p>below</p>", true),
+        (summary("Less"), false),
+        (summary("Other") + &summary("More"), false),
+        ("<p><a href=\"More\">More</a></p>".to_owned(), false),
+    ] {
+        let outcome = press_across(Html, &summary("More"), &after, "More");
+        assert_eq!(outcome, (None, toggled), "{after}");
+    }
+    // A press on no link, and one on a link when the view takes none.
+    let mut bench = Bench::markdown("words\n\n[alpha](one.md)\n");
+    let to = link_rect(&bench, "one.md").center();
+    let from = bench.text("words").rect.center();
+    bench.frame(vec![egui::Event::PointerMoved(from)]);
+    bench.frame(vec![pointer_button(from, true)]);
+    bench.frame(vec![pointer_button(to, false)]);
+    bench.frame(Vec::new());
+    assert!(bench.link.is_none());
+    bench.click_at(to);
+    assert!(bench.link.take().is_some(), "and then a whole click works");
+    // A press while something over the view owns it.
+    bench.frame(vec![egui::Event::PointerMoved(to)]);
+    bench.interactive = false;
+    bench.frame(vec![pointer_button(to, true)]);
+    bench.interactive = true;
+    bench.frame(vec![pointer_button(to, false)]);
+    bench.frame(Vec::new());
+    assert!(bench.link.is_none());
+    // After a replacement, what is shown now is what is pressed.
+    bench
+        .view
+        .set_source("[bravo](two.md)\n", RootGeneration::INITIAL);
+    bench.settle();
+    bench.click_at(link_rect(&bench, "two.md").center());
+    let link = format!("{:?}", bench.link.take());
+    assert!(link.contains("two.md"), "{link}");
+}
+
+/// Frames up to one in which the file is being read again because of `write`,
+/// each handed to `each` with whether it is. The file can be read within a
+/// frame: it is written again until it was not.
+fn while_read_again(
+    pane: &mut Pane,
+    write: impl Fn(),
+    mut each: impl FnMut(&mut Pane, bool, &Painted),
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut written: Option<Instant> = None;
+    loop {
+        assert!(Instant::now() < deadline, "the change was not seen");
+        if written.is_none_or(|at| at.elapsed() > Duration::from_millis(400)) {
+            write();
+            written = Some(Instant::now());
+        }
+        let painted = Painted::of(&pane.harness.render());
+        let loading = pane.harness.pane.preview_loading();
+        each(pane, loading, &painted);
+        if loading {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// [`while_read_again`], and on until that is over.
+fn through_a_reload(
+    pane: &mut Pane,
+    write: impl Fn(),
+    mut each: impl FnMut(&mut Pane, bool, &Painted),
+) {
+    while_read_again(pane, write, &mut each);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pane.harness.pane.preview_loading() {
+        assert!(Instant::now() < deadline, "it is not read");
+        let painted = Painted::of(&pane.harness.render());
+        let loading = pane.harness.pane.preview_loading();
+        each(pane, loading, &painted);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Every text a frame painted and where, in an order of its own.
+fn painted_places(painted: &Painted) -> Vec<(String, Rect)> {
+    let mut texts: Vec<(String, Rect)> = painted
+        .texts
+        .iter()
+        .map(|item| (item.text.clone(), item.rect))
+        .collect();
+    texts.sort_by(|a, b| {
+        let place = |rect: &Rect| (rect.top(), rect.left());
+        place(&a.1)
+            .partial_cmp(&place(&b.1))
+            .unwrap()
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    texts
+}
+
+#[test]
+fn nothing_flickers_while_a_shown_document_is_read_again() {
+    let text = b"# Title\n\nSome text and a [link](b.md).\n";
+    let mut pane = pane(&[("a.md", text)]);
+    let file = pane.root.join("a.md");
+    pane.harness.open(&file);
+    settle_rendered(&mut pane);
+    let before = painted_places(&Painted::of(&pane.harness.render()));
+    for label in ["Rendered", "Source", "Title"] {
+        assert!(before.iter().any(|(text, _)| text == label), "{label}");
+    }
+    let mut read = 0;
+    for _ in 0..3 {
+        let write = || fs::write(&file, text).unwrap();
+        through_a_reload(&mut pane, write, |_, loading, painted| {
+            read += usize::from(loading);
+            assert_eq!(painted_places(painted), before);
+        });
+    }
+    assert!(read >= 3, "it was read again");
+    // The row with the toggle stays in the source too.
+    pane.harness.pane.set_doc_mode(DocMode::Source);
+    pane.harness.settle();
+    let row = |painted: &Painted| -> Vec<(String, Rect)> {
+        let of_row = |text: &str| matches!(text, "Rendered" | "Source") || text.contains("lines");
+        let places = painted_places(painted).into_iter();
+        places.filter(|(text, _)| of_row(text)).collect()
+    };
+    let shown = row(&Painted::of(&pane.harness.render()));
+    assert!(shown.len() >= 3, "{shown:?}");
+    let write = || fs::write(&file, text).unwrap();
+    through_a_reload(&mut pane, write, |_, _, painted| {
+        assert_eq!(row(painted), shown);
+    });
+}
+
+#[test]
+fn a_document_that_can_no_longer_be_shown_is_gone_with_the_read_that_says_so() {
+    let text = b"# Title\n\nOld words.\n";
+    let mut pane = pane(&[("a.md", text)]);
+    let file = pane.root.join("a.md");
+    pane.harness.open(&file);
+    settle_rendered(&mut pane);
+    let large = vec![b'a'; 3 * 1024 * 1024];
+    let mut cases: Vec<(&str, Option<&[u8]>)> = vec![
+        ("binary", Some(b"# Title\0\xff\x00 binary")),
+        ("not text", Some(b"# Title \xff\xfe\xfd Old words.")),
+        ("oversized", Some(&large)),
+        ("missing", None),
+    ];
+    if cfg!(unix) {
+        cases.push(("unreadable", Some(text)));
+    }
+    for (case, content) in cases {
+        match content {
+            Some(content) => fs::write(&file, content).unwrap(),
+            None => fs::remove_file(&file).unwrap(),
+        }
+        #[cfg(unix)]
+        if case == "unreadable" {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(Instant::now() < deadline, "{case}: it is still shown");
+            let painted = Painted::of(&pane.harness.render());
+            let pane = &pane.harness.pane;
+            let kind = pane.preview_document().map(|document| document.kind);
+            let shown = painted.has_text("Old words.");
+            if !matches!(kind, Some(PreviewKind::Text)) {
+                // The frame that knows is the first without it.
+                assert!(!shown, "{case}: {kind:?}");
+                assert!(pane.doc_mode().is_none(), "{case}");
+                for label in ["Rendered", "Source", "Title"] {
+                    assert!(!painted.texts.iter().any(|item| item.text == label));
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // And it comes back with the file.
+        #[cfg(unix)]
+        if case == "unreadable" {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::write(&file, text).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !Painted::of(&pane.harness.render()).has_text("Old words.") {
+            assert!(Instant::now() < deadline, "{case}: it is not shown again");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn the_selection_and_the_place_survive_a_reload_that_changes_nothing_above() {
+    let body: String = (0..120)
+        .map(|at| format!("Paragraph {at} of it.\n\n"))
+        .collect();
+    let mut pane = pane(&[("a.md", body.as_bytes())]);
+    let file = pane.root.join("a.md");
+    pane.harness.open(&file);
+    settle_rendered(&mut pane);
+    let place = |pane: &Pane| pane.harness.pane.rendered_view().unwrap().scroll_offset();
+    let selected = |pane: &Pane| pane.harness.pane.rendered_view().unwrap().selected_text();
+    let wheel = |pane: &mut Pane, at: Pos2| {
+        pane.harness.frame(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -900.0),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            },
+        ]);
+        for _ in 0..40 {
+            pane.harness.render();
+        }
+    };
+    let center = pane.harness.pane.rendered_view().unwrap().content_rect();
+    wheel(&mut pane, center.center());
+    assert!(place(&pane) > 200.0, "{}", place(&pane));
+    // Where on the screen each of its paragraphs is.
+    let on_screen = |pane: &mut Pane| {
+        let places = painted_places(&Painted::of(&pane.harness.render())).into_iter();
+        let paragraphs = places.filter(|(text, _)| text.starts_with("Paragraph"));
+        paragraphs.collect::<Vec<_>>()
+    };
+    let where_it_is = on_screen(&mut pane);
+    assert!(where_it_is.len() > 5);
+    // Within a pixel: rows above the viewport may have an estimated height.
+    let stays = |now: Vec<(String, Rect)>| {
+        assert_eq!(now.len(), where_it_is.len());
+        for ((text, rect), (was, at)) in now.iter().zip(&where_it_is) {
+            assert_eq!(text, was);
+            assert!(
+                (rect.min - at.min).length() < 1.0,
+                "{text}: {rect:?} {at:?}"
+            );
+        }
+    };
+    // Two paragraphs in the middle of what is shown.
+    let painted = Painted::of(&pane.harness.render());
+    let mut shown: Vec<&TextItem> = painted
+        .texts
+        .iter()
+        .filter(|item| item.text.starts_with("Paragraph") && item.rect.top() > 200.0)
+        .collect();
+    shown.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
+    let (from, to) = (shown[2].rect.left_center(), shown[3].rect.right_center());
+    let (from, to) = (from + egui::vec2(1.0, 0.0), to + egui::vec2(4.0, 0.0));
+    pane.harness.frame(vec![egui::Event::PointerMoved(from)]);
+    pane.harness.frame(vec![pointer_button(from, true)]);
+    for step in 1..=6 {
+        let at = from + (to - from) * (step as f32 / 6.0);
+        pane.harness.frame(vec![egui::Event::PointerMoved(at)]);
+    }
+    pane.harness.frame(vec![pointer_button(to, false)]);
+    let taken = selected(&pane).expect("a selection");
+    assert_eq!(taken.lines().filter(|line| !line.is_empty()).count(), 2);
+    let expect = |pane: &mut Pane, text: &str, kept: bool| {
+        through_a_reload(pane, || fs::write(&file, text).unwrap(), |_, _, _| {});
+        pane.harness.pump_until(|harness| {
+            harness.pane.rendered_view().is_some_and(|view| {
+                view.document()
+                    .is_some_and(|document| document.is_current(view.current_key()))
+            })
+        });
+        pane.harness.settle();
+        assert_eq!(selected(pane).is_some(), kept);
+        if kept {
+            assert_eq!(selected(pane).as_deref(), Some(taken.as_str()));
+        }
+    };
+    // The same text, and text with a change below.
+    expect(&mut pane, &body, true);
+    stays(on_screen(&mut pane));
+    let below = format!("{body}More at its end.\n\n## And more\n");
+    expect(&mut pane, &below, true);
+    stays(on_screen(&mut pane));
+    // A change in what is selected, or above it, ends the selection: it would
+    // be of other text.
+    let last = taken.lines().next_back().unwrap();
+    assert_ne!(Some(last), taken.lines().next(), "a lower row of it");
+    expect(&mut pane, &below.replace(last, "Something else."), false);
 }
 
 #[test]

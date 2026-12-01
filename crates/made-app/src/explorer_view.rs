@@ -5277,14 +5277,15 @@ pub(crate) fn file_view_card_ui(
     let ids = all_ids.base;
     let editable = editor.is_some();
     let unsaved = editor.as_ref().is_some_and(|editor| editor.is_modified());
-    // Markdown and HTML show a rendered face while the file shows its text.
+    // Markdown and HTML show a rendered face while the file shows its text. It
+    // stays while the same file is read again, where it is: a click on it may
+    // have begun.
     let markup_mode = markup.as_ref().and_then(|parts| {
         let document = state.document?;
-        (!state.loading
-            && matches!(
-                file_view_mode(document, editable),
-                FileViewMode::Editable | FileViewMode::ReadOnly
-            ))
+        matches!(
+            file_view_mode(document, editable),
+            FileViewMode::Editable | FileViewMode::ReadOnly
+        )
         .then_some(*parts.mode)
     });
     let label_state = file_view_label_state(
@@ -5558,6 +5559,13 @@ pub(crate) fn file_view_card_ui(
             layout.compact,
             file_size,
         );
+        reading_mark_ui(
+            ui,
+            meta_rect,
+            layout.header_padding_x,
+            ids.focus.with("reading"),
+            state.loading && markup_mode == Some(DocMode::Rendered),
+        );
         if let Some(info) = info {
             let info_rect = egui::Rect::from_min_max(
                 egui::pos2(meta_rect.left() + layout.header_padding_x, meta_rect.top()),
@@ -5588,7 +5596,7 @@ pub(crate) fn file_view_card_ui(
         }
     }
 
-    if state.loading {
+    if state.loading && markup_mode != Some(DocMode::Rendered) {
         body.horizontal(|ui| {
             ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));
             ui.label(theme::body("Loading preview…"));
@@ -5691,6 +5699,41 @@ fn paint_info_text(ui: &mut Ui, rect: egui::Rect, id: egui::Id, text: &str) {
     ui.painter().galley(pos, galley, theme::TEXT_TERTIARY);
     ui.interact(shown.intersect(rect), id, Sense::hover())
         .on_hover_text(text);
+}
+
+/// Seconds a shown document is read again before a mark says so.
+const READING_MARK_AFTER: f64 = 1.0;
+/// Side of that mark, which is in the padding at the left of the thin row.
+const READING_MARK: f32 = 7.0;
+
+/// The mark that a shown document is being read again for long. It is in the
+/// padding `pad` of the thin row `row`, so that nothing moves for it.
+fn reading_mark_ui(ui: &mut Ui, row: egui::Rect, pad: f32, id: egui::Id, reading: bool) {
+    if !reading {
+        ui.data_mut(|data| data.remove::<f64>(id));
+        return;
+    }
+    let now = ui.input(|input| input.time);
+    let since = ui.data_mut(|data| *data.get_temp_mut_or(id, now));
+    let left = READING_MARK_AFTER - (now - since);
+    if left > 0.0 {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(left));
+        return;
+    }
+    let center = egui::pos2(row.left() + pad / 2.0, row.center().y);
+    let rect = egui::Rect::from_center_size(center, egui::Vec2::splat(READING_MARK));
+    egui::Spinner::new().color(theme::ACCENT).paint_at(ui, rect);
+    let mark = ui
+        .interact(rect, id, Sense::hover())
+        .on_hover_text("Still reading the file\u{2026}");
+    mark.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::ProgressIndicator,
+            true,
+            "Still reading the file",
+        )
+    });
 }
 
 /// What the toggle of the thin row reports for a frame.
@@ -10998,6 +11041,130 @@ mod tests {
             "preview must not paint SSH chrome: {text:?}"
         );
     }
+    /// The document stays as it is, and after a second a mark in the thin row
+    /// says that it is being read.
+    #[test]
+    fn a_document_read_again_for_long_has_a_mark_and_nothing_moves() {
+        let text = "# Title\n\nSome words.\n";
+        let path = PathBuf::from("a.md");
+        let size = text.len() as u64;
+        let document = PreviewDocument::from_text(path, text, size, &Highlighter::new());
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let layout = theme::Layout::for_window(1280.0, 800.0);
+        let focus = egui::Id::unique("reading-mark-test");
+        let mut view = RenderedView::new(MarkupKind::Markdown);
+        view.set_debounce(std::time::Duration::ZERO);
+        view.set_source(text, RootGeneration::INITIAL);
+        let mut mode = DocMode::Rendered;
+        // Whether the mark shows at a time, and every text and where it is.
+        let mut frame = |time: f64, loading: bool, mode: &mut DocMode| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                let card = FileViewCard {
+                    base: PreviewCardState {
+                        path_name: Some("a.md"),
+                        path_full: Some("/work/a.md"),
+                        document: Some(&document),
+                        loading,
+                        error: None,
+                        focus_pending: false,
+                    },
+                    ids: FileViewIds {
+                        base: PreviewCardIds {
+                            focus,
+                            close: focus.with("close"),
+                            refresh: focus.with("refresh"),
+                            copy: focus.with("copy"),
+                        },
+                        save: focus.with("save"),
+                        unsaved: focus.with("unsaved"),
+                        editor: focus.with("editor"),
+                    },
+                    editor: None,
+                    file_size: None,
+                    read_only_label: true,
+                    interactive: true,
+                    paste: &|| None,
+                    notice: None,
+                    media: None,
+                    markup: Some(MarkupParts {
+                        view: &mut view,
+                        mode,
+                        link: &mut None,
+                        raw: None,
+                    }),
+                };
+                let _ = file_view_card_ui(ui, card, &layout);
+            });
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    texts.push((text.galley.job.text.clone(), text.pos));
+                }
+            }
+            let wake = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            let mark = ctx.read_response(focus.with("reading"));
+            (mark.map(|mark| mark.rect), texts, wake)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !frame(0.0, false, &mut mode)
+            .1
+            .iter()
+            .any(|(text, _)| text == "Title")
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        frame(0.1, false, &mut mode);
+        let (mark, before, _) = frame(0.2, false, &mut mode);
+        assert_eq!(mark, None);
+        // `read_response` answers for the frame just run and the one before it,
+        // so each state gets two frames.
+        for (time, shown) in [
+            (10.0, false),
+            (10.5, false),
+            (10.9, false),
+            (11.1, true),
+            (40.0, true),
+        ] {
+            frame(time, true, &mut mode);
+            let (mark, texts, wake) = frame(time + 0.01, true, &mut mode);
+            assert_eq!(mark.is_some(), shown, "at {time}");
+            assert_eq!(texts, before, "at {time}: nothing moves");
+            // Something paints it when its time comes.
+            assert!(wake <= std::time::Duration::from_secs(1), "{wake:?}");
+            if let Some(mark) = mark {
+                let info = texts.iter().find(|(text, _)| text.contains("Markdown"));
+                let info = info.expect("the info text").1;
+                assert!(
+                    mark.right() <= info.x && mark.left() >= 0.0,
+                    "{mark:?} {info:?}"
+                );
+            }
+        }
+        // It is gone when that is over, and the next time counts anew.
+        for (time, loading) in [(41.0, false), (42.0, true), (42.9, true)] {
+            frame(time, loading, &mut mode);
+            let (mark, texts, _) = frame(time + 0.01, loading, &mut mode);
+            assert_eq!((mark, &texts), (None, &before), "at {time}");
+        }
+        frame(43.1, true, &mut mode);
+        assert!(frame(43.11, true, &mut mode).0.is_some());
+        // The source has its own line for that.
+        mode = DocMode::Source;
+        frame(50.0, true, &mut mode);
+        assert!(frame(50.01, true, &mut mode).0.is_none());
+    }
+
     #[test]
     fn remote_git_failure_uses_the_local_unavailable_state_and_keeps_last_rows() {
         use crate::remote_workspace::{

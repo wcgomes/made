@@ -64,7 +64,7 @@ pub fn draw(request: Vec<u8>) -> Outcome {
     let mut peak = 0;
     let (mut status, mut exit) = (None, None);
     while begun.elapsed() < DRAW_TIME {
-        peak = peak.max(resident(child.id()));
+        peak = peak.max(held(child.id()));
         if let Ok(answered) = answer.try_recv() {
             status = answered;
         }
@@ -89,7 +89,8 @@ pub fn draw(request: Vec<u8>) -> Outcome {
 }
 
 /// Memory a process holds, in bytes; 0 where it is not known.
-pub fn resident(id: u32) -> u64 {
+#[cfg(not(target_os = "macos"))]
+pub fn held(id: u32) -> u64 {
     if cfg!(windows) {
         return 0;
     }
@@ -99,4 +100,28 @@ pub fn resident(id: u32) -> u64 {
         .unwrap();
     let kib = String::from_utf8_lossy(&output.stdout);
     kib.trim().parse::<u64>().unwrap_or(0) * 1024
+}
+
+/// Memory a process holds, in bytes; 0 where it is not known.
+///
+/// This is what the process itself bounds. The resident size that `ps` tells
+/// has memory in it that was freed, that the allocator of the system marked as
+/// reusable and that the system takes back when it wants it.
+#[cfg(target_os = "macos")]
+pub fn held(id: u32) -> u64 {
+    extern "C" {
+        fn proc_pid_rusage(id: i32, flavor: i32, info: *mut u64) -> i32;
+    }
+    /// `RUSAGE_INFO_V2`, which is smaller than the room for it, and the place
+    /// of `ri_phys_footprint` in it, after 16 bytes and 7 numbers.
+    const FLAVOR: i32 = 2;
+    const FOOTPRINT: usize = 9;
+    let mut info = [0_u64; 64];
+    // SAFETY: the call fills a buffer of that flavor, which is 160 bytes.
+    let filled = unsafe { proc_pid_rusage(id.cast_signed(), FLAVOR, info.as_mut_ptr()) };
+    if filled == 0 {
+        info[FOOTPRINT]
+    } else {
+        0
+    }
 }

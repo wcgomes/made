@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use in_child::in_child;
 use made_app::isolated_render::set_program;
 use made_app::media_view::render_svg;
-use raw_drawing::{draw, resident};
+use raw_drawing::{draw, held};
 
 /// The request for an SVG file view.
 fn svg_request(svg: &[u8]) -> Vec<u8> {
@@ -161,7 +161,8 @@ fn each_hostile_svg_ends_its_own_drawing_process_quietly() {
         );
         assert!(outcome.is_quiet_failure(), "{name}: {outcome:?}");
         assert!(outcome.took < Duration::from_secs(6), "{name}");
-        // A quarter over the limit, and what is taken between two looks.
+        // A quarter over the limit, and what is taken between two looks, which
+        // the process itself bounds however late its watchdog is.
         assert!(outcome.peak < 800 << 20, "{name}: {}", outcome.peak);
         worst = worst.max((outcome.took, name));
         largest = largest.max((outcome.peak, name));
@@ -176,14 +177,14 @@ fn each_hostile_svg_shows_a_reason_and_the_next_one_is_drawn() {
     }
     set_program(env!("CARGO_BIN_EXE_made-app").into());
     render_svg(&badge()).expect("a good one");
-    let before = resident(std::process::id());
+    let before = held(std::process::id());
     for (name, source) in hostile() {
         let begun = Instant::now();
         let reason = render_svg(&source).expect_err(name);
         let took = begun.elapsed();
         assert!(reason.contains("could not be rendered"), "{name}: {reason}");
         assert!(took < Duration::from_secs(6), "{name}: {took:?}");
-        let grown = resident(std::process::id()).saturating_sub(before);
+        let grown = held(std::process::id()).saturating_sub(before);
         assert!(grown < 64 << 20, "{name}: {grown} bytes more");
         let image = render_svg(&badge()).unwrap_or_else(|reason| panic!("{name}: {reason}"));
         assert_eq!((image.width, image.height), (96, 20));
