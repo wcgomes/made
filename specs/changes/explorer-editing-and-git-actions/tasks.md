@@ -136,15 +136,20 @@ Note (C5): the determination also reads `rev-parse --show-superproject-working-t
 
 ### C6. Denied renames on Windows
 
-Uncommitted on `01a5c78`; not ticked, and Checkpoint C6 is its own because Checkpoint C was ticked before.
+In `f4c2c7f`. Ticked for what the commit holds; independently reviewed PASS on 2026-12-01, and in the suite of `d82d806` (the numbers are in section 2 of the tasks of `git-discard-and-rich-preview`). Checkpoint C6 is its own because Checkpoint C was ticked before.
 
-- [ ] C6.1 Add tests that a rename and a move of a folder wait for a reader that goes away, that a rename that stays denied says so, changes nothing and works later, and on Windows that a file shared with nobody for a moment is renamed and moved (path: crates/made-app/tests/explorer_file_ops.rs)
-- [ ] C6.2 Try a denied rename or move again on a root with Windows name rules, with unit tests of which failures are tried again and how often (path: crates/made-app/src/explorer_file_ops.rs)
-- [ ] C6.3 Tell the Windows error that a file is shared with nobody (path: crates/made-platform/src/open_regular.rs)
-- [ ] C6.4 Export it (path: crates/made-platform/src/lib.rs)
+- [x] C6.1 Add tests that a rename and a move of a folder wait for a reader that goes away, that a rename that stays denied says so, changes nothing and works later, and on Windows that a file shared with nobody for a moment is renamed and moved (path: crates/made-app/tests/explorer_file_ops.rs)
+- [x] C6.2 Try a denied rename or move again on a root with Windows name rules, with unit tests of which failures are tried again and how often (path: crates/made-app/src/explorer_file_ops.rs)
+- [x] C6.3 Tell the Windows error that a file is shared with nobody (path: crates/made-platform/src/open_regular.rs)
+- [x] C6.4 Export it (path: crates/made-platform/src/lib.rs)
 
 ### Checkpoint C6
 - [ ] verify `Rename and move wait for a passing reader on a Windows root` passes in `a_rename_on_a_windows_root_waits_for_a_reader_that_goes_away`, `a_move_on_a_windows_root_waits_for_a_reader_that_goes_away`, `a_rename_on_a_windows_root_that_stays_denied_says_so_and_changes_nothing` and, on Windows only, `a_file_that_a_program_shares_with_nobody_for_a_moment_is_renamed_and_moved` (tests/explorer_file_ops.rs), and in `a_denied_operation_on_a_windows_root_is_tried_again_a_bounded_number_of_times`, `a_denied_operation_on_a_posix_root_is_not_tried_again`, `another_failure_is_not_tried_again` and `a_file_shared_with_nobody_is_tried_again_where_the_error_means_that` (src/explorer_file_ops.rs)
+  - [v] All of these passed in the Windows `Build and test` job of CI run 46636441130 on `f539458`. Open: the same job on a commit that holds `9a50cee`.
+
+### Checkpoint C7
+- [ ] verify `Folder above a shown file is renamed, moved or deleted` passes in `renaming_a_folder_two_levels_above_the_shown_file_keeps_it_shown_and_watched`, `moving_a_folder_above_the_shown_file_keeps_it_shown_and_watched`, `the_shown_file_stays_scrolled_where_it_was_when_a_folder_above_it_is_renamed`, `a_rename_that_fails_puts_the_watch_of_the_shown_file_back`, `a_folder_with_the_shown_file_goes_to_the_trash_with_no_watch_in_it`, `a_trash_that_fails_puts_the_watch_back_and_a_change_made_meanwhile_is_noticed`, `a_folder_with_the_shown_file_is_deleted_permanently` and `a_permanent_deletion_that_fails_puts_the_watch_back`, and `Shown file of another tab` in `a_folder_with_a_file_another_tab_shows_is_renamed`, `a_folder_renamed_and_back_in_one_tab_is_still_watched_in_another` and `a_folder_trashed_in_one_tab_and_restored_by_another_program_is_shown_again_in_another` (explorer_file_ops.rs)
+  - The tasks are G10 of `git-discard-and-rich-preview`. The suite of `d82d806` passed on macOS; open: the Windows job, where a shown file held the folder, and Linux. The other tab's document is not followed to the new place, only its own tab's is.
 
 ### Checkpoint C
 - [x] verify every local scenario of `Explorer File Operations` and `Explorer file operation presentation`, including `Git-recoverable delete without a trash`, `Delete not recoverable from git without a trash`, `A folder is recoverable only if all its contents are`, `Outside a repository or recoverability undetermined`, `Symlinks are judged as the link`, `Change between the check and the deletion`, `Trash found unavailable after confirming`, `Permanent deletion that fails partway`, `Permanent delete confirmation states permanence` and `Recoverable delete confirmation is ordinary` (the SSH variants at model level), and the operations half of `Write path traversal blocked`, pass
@@ -191,14 +196,15 @@ Note (E2): `GitRunner::read_metadata` falls back to the existing `BranchCurrent`
 
 ### E3. Bare repositories
 
-Uncommitted on `01a5c78`; not ticked.
+In `0d636de`. Ticked for what the commit holds; independently reviewed PASS on 2026-12-01 (round 2; its last nits were fixed after it and not reviewed again), and in the suite of `d82d806`.
 
-- [ ] E3.1 Extend `an_embedded_bare_repository_is_not_used_for_reads_or_writes` to every shape git takes for one, to a git that does not know `safe.bareRepository`, and to what must stay usable (path: crates/made-remote/tests/git_branch.rs)
-- [ ] E3.2 Add tests of the refusal and its status, of the filesystem bound and of what git finds first (path: crates/made-remote/tests/git_pipes/mod.rs)
-- [ ] E3.3 Look for a bare repository before every git process of the runner (path: crates/made-remote/src/git.rs)
+- [x] E3.1 Extend `an_embedded_bare_repository_is_not_used_for_reads_or_writes` to every shape git takes for one, to a git that does not know `safe.bareRepository`, and to what must stay usable (path: crates/made-remote/tests/git_branch.rs)
+- [x] E3.2 Add tests of the refusal and its status, of the filesystem bound and of what git finds first (path: crates/made-remote/tests/git_pipes/mod.rs)
+- [x] E3.3 Look for a bare repository before every git process of the runner (path: crates/made-remote/src/git.rs)
 
 ### Checkpoint E3
-- [ ] verify `Embedded bare repository is not used` (Hardened git branch writes) passes in `an_embedded_bare_repository_is_not_used_for_reads_or_writes` (git_branch.rs) and `a_bare_repository_is_refused_with_git_s_own_status`, `a_bare_repository_on_another_filesystem_is_not_found` and `what_git_finds_before_a_bare_repository_is_left_to_git` (git_pipes)
+- [x] verify `Embedded bare repository is not used` (Hardened git branch writes) passes in `an_embedded_bare_repository_is_not_used_for_reads_or_writes` (git_branch.rs) and `a_bare_repository_is_refused_with_git_s_own_status`, `a_bare_repository_on_another_filesystem_is_not_found` and `what_git_finds_before_a_bare_repository_is_left_to_git` (git_pipes)
+  - Evidence: the suite of `d82d806` on macOS, git 2.54; [v] `an_embedded_bare_repository_is_not_used_for_reads_or_writes` passed in the Linux and the Windows `Build and test` jobs of CI run 46636441130 on `f539458`, and the Linux companion jobs (git 2.30) passed on `f539458` and `d82d806`.
   - The emulated old git and the cases of links, pipes and modes run on Unix only; discards share the runner and have no test of their own for it.
 
 ### Checkpoint E
