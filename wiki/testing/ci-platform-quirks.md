@@ -84,8 +84,10 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 
 ## Windows folder renames and current directories
 
-- Windows denies renaming or moving a folder while any file or listing inside it is open (a listing, a preview being read, a virus scanner). Rename and move on a root with Windows name rules therefore retry the whole guarded operation, bounded to five retries with waits of 20 to 320 ms (`past_a_passing_reader` in [`explorer_file_ops.rs`](../../crates/made-app/src/explorer_file_ops.rs)).
-- Windows does not remove a folder that is a process's current directory, so a branch switch can leave such a folder empty instead of removed. (Reported; not exercised by a test found in the repository.)
+- On Windows a directory watch is an open handle, and it denies renaming, moving or removing any folder above it; `notify` closes it asynchronously after the watcher is dropped. Rename, move, Trash and permanent delete therefore call `pause_watches_under(entry)` ([`preview_refresh.rs`](../../crates/made-explorer/src/preview_refresh.rs)) first, which releases every preview watch at or under the entry in all tabs of the process and waits up to 1 s on the worker. The UI ends the pause after applying the effects of the operation: the watch is put back at the new or the old path and the file is read once more. A watch whose folder is missing stays wanted and is retried at the end of any pause and by a slow poll (one short thread per second, only for a preview whose folder a pause saw go). Known limits: another tab's root or a terminal's current directory inside the entry, and renames by other programs.
+- Rename and move on a root with Windows name rules still retry the whole guarded operation, bounded to five retries with waits of 20 to 320 ms, when the system denies it or reports a sharing violation (`past_a_passing_reader` and `is_sharing_violation` in [`explorer_file_ops.rs`](../../crates/made-app/src/explorer_file_ops.rs)); a listing, a preview being read or a virus scanner can hold something open for an instant. This is no longer the only defense: the watch pause above is the main one.
+- Windows does not remove a folder that is a process's current directory, so a branch switch can leave such a folder empty instead of removed.
+- Unproven until the Windows jobs of CI are green: the Windows native smoke job passed at `d82d806`, but it does not exercise folder renames, and the main CI job was still running. Treat the three points above as unverified on Windows.
 
 ## Hidden files in uploaded artifacts
 
@@ -99,9 +101,10 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 
 ## Git versions and configuration in test environments
 
-- The Linux companion container runs as root with git 2.30 (Debian 11), so tests of newer git behavior need the fake-old-git helpers or a skip; see also the root note above.
-- macOS runners have git-lfs in the system git configuration. The fake old gits of the branch and discard tests export `GIT_CONFIG_NOSYSTEM=1` so the system configuration cannot change what they exercise ([`git_branch.rs`](../../crates/made-remote/tests/git_branch.rs)).
-- CI clippy can be newer than the local one: a lint that passes locally can fail there.
+- The Linux companion container runs as root with git 2.30 (Debian 11), so tests of newer git behavior need the fake-old-git helpers or a skip; see also the root note above. Proven by CI: the Linux companion jobs (glibc 2.31, x86_64 and aarch64) passed at `f539458` and `d82d806`.
+- macOS runners have git-lfs in the system git configuration. The fake old gits of the branch and discard tests export `GIT_CONFIG_NOSYSTEM=1` so the system configuration cannot change what they exercise ([`git_branch.rs`](../../crates/made-remote/tests/git_branch.rs)). Proven by CI: both macOS companion jobs passed at `d82d806` (the x86_64 one failed once at `f539458`).
+- CI clippy can be newer than the local one: a lint that passes locally can fail there (seen in CI, per the maintainers; not checked in the logs).
+- SSH smoke on Linux (29 cases): it passed at `f539458` and failed at `d82d806`, with one race of the harness named as the cause (maintainers; not checked in the logs). It is a harness race, not product evidence either way.
 
 ## Hidden remote tab listings
 
