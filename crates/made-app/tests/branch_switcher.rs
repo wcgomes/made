@@ -891,18 +891,42 @@ fn a_refused_remote_tracking_switch_leaves_no_new_branch() {
 // ── Busy, still running and a closed list ───────────────────────────────────
 
 #[cfg(unix)]
-fn slow_switch_git(temp: &Path, seconds: &str) -> PathBuf {
+fn gated_switch_git(temp: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let path = temp.join("slow-switch-git");
+    let path = temp.join("gated-switch-git");
     fs::write(
         &path,
         format!(
-            "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep {seconds} ;; esac\nexec git \"$@\"\n"
+            "#!/bin/sh\ncase \"$*\" in *' switch '*) n=0; while [ -d '{0}' ] && [ ! -e '{0}/gate-open' ] && [ $n -lt 3000 ]; do sleep 0.1; n=$((n+1)); done; [ -d '{0}' ] || exit 1 ;; esac\nexec git \"$@\"\n",
+            temp.display()
         ),
     )
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     path
+}
+
+/// What [`gated_switch_git`] waits for, five minutes at most. It opens at the
+/// end of its test, however that ends: declared after what it holds up.
+#[cfg(unix)]
+struct Gate(PathBuf);
+
+#[cfg(unix)]
+impl Gate {
+    fn of(temp: &Path) -> Self {
+        Self(temp.join("gate-open"))
+    }
+
+    fn open(&self) {
+        fs::write(&self.0, "").unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, "");
+    }
 }
 
 #[cfg(unix)]
@@ -913,10 +937,11 @@ fn a_running_switch_blocks_a_second_write_shows_still_running_and_finishes_after
     }
     let temp = tempfile::tempdir().unwrap();
     let root = branches_repo(temp.path());
-    let slow = slow_switch_git(temp.path(), "1.5");
-    let ops = BranchOps::new(GitRunner::with_program(&slow))
-        .with_soft_deadline(Duration::from_millis(300));
+    let slow = gated_switch_git(temp.path());
+    let ops =
+        BranchOps::new(GitRunner::with_program(&slow)).with_soft_deadline(Duration::from_secs(2));
     let mut pane = GitPane::with_ops(&root, ops);
+    let held = Gate::of(temp.path());
     pane.open_list();
 
     let feature = pane.row(&local("feature/a"));
@@ -940,6 +965,7 @@ fn a_running_switch_blocks_a_second_write_shows_still_running_and_finishes_after
     pane.key(Key::Escape, Modifiers::NONE);
     assert!(!pane.list_open());
     assert!(pane.h.pane.branch_switcher().is_running(), "not cancelled");
+    held.open();
     pane.finish_write();
     assert_eq!(current_branch(&root), "feature/a");
     pane.pump_until(|pane| output_text(&pane.settle()).contains("feature/a"));
@@ -959,16 +985,18 @@ fn a_refusal_that_arrives_after_the_list_closed_is_one_dismissible_notice() {
     let temp = tempfile::tempdir().unwrap();
     let root = overwrite_repo(temp.path());
     fs::write(root.join("a.txt"), "mine\n").unwrap();
-    let slow = slow_switch_git(temp.path(), "0.8");
+    let slow = gated_switch_git(temp.path());
     let ops = BranchOps::new(GitRunner::with_program(&slow))
         .with_soft_deadline(Duration::from_millis(200));
     let mut pane = GitPane::with_ops(&root, ops);
+    let held = Gate::of(temp.path());
     pane.open_list();
     let fix = pane.row(&local("fix-b"));
     pane.click(fix);
     pane.key(Key::Escape, Modifiers::NONE);
     assert!(!pane.list_open());
 
+    held.open();
     pane.finish_write();
     let notice = pane
         .h
@@ -1002,9 +1030,10 @@ fn a_busy_workbench_refuses_a_second_write_with_a_message() {
     }
     let temp = tempfile::tempdir().unwrap();
     let root = branches_repo(temp.path());
-    let slow = slow_switch_git(temp.path(), "1.0");
+    let slow = gated_switch_git(temp.path());
     let ops = BranchOps::new(GitRunner::with_program(&slow));
     let mut pane = GitPane::with_ops(&root, ops);
+    let _held = Gate::of(temp.path());
     // A write that another list (of a replaced root) started still runs.
     let gate = pane.gate();
     pane.ops
@@ -2016,7 +2045,7 @@ fn quitting_stops_a_branch_write_whose_tab_was_closed() {
     assert!(alive(&pid), "closing a tab lets the write finish");
     app.model.shutdown();
     // The process can end a moment after the quit returns.
-    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while alive(&pid) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }

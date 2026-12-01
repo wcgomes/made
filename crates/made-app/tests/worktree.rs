@@ -608,6 +608,98 @@ fn missing_directory_is_unknown_and_never_panics() {
         .is_some_and(|reason| reason.contains("cannot inspect")));
 }
 
+/// What a git of [`gated_git`] waits for until the test lets it go on, five
+/// minutes at most. It opens at the end of its test, however that ends:
+/// declared after what it holds up, it is dropped first.
+#[cfg(unix)]
+struct Gate(PathBuf);
+
+#[cfg(unix)]
+impl Gate {
+    fn of(temp: &Path) -> Self {
+        Self(temp.join("gate-open"))
+    }
+
+    /// Shell that waits for the gate in `temp`.
+    fn wait(temp: &Path) -> String {
+        format!(
+            "n=0; while [ -d '{0}' ] && [ ! -e '{0}/gate-open' ] && [ $n -lt 3000 ]; do sleep 0.1; n=$((n+1)); done; [ -d '{0}' ] || exit 1",
+            temp.display()
+        )
+    }
+
+    fn open(&self) {
+        fs::write(&self.0, "").unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, "");
+    }
+}
+
+/// A git whose commands that match `pattern` say in `started` that they run
+/// and wait for the gate in `temp`.
+#[cfg(unix)]
+fn gated_git(temp: &Path, pattern: &str) -> PathBuf {
+    script_in(
+        temp,
+        "gated-git",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in {pattern}) echo \"$*\" >> '{}'; {} ;; esac\nexec git \"$@\"\n",
+            temp.join("started").display(),
+            Gate::wait(temp)
+        ),
+    )
+}
+
+/// What a script wrote to `file`, once it did.
+#[cfg(unix)]
+fn written(file: &Path) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let text = fs::read_to_string(file).unwrap_or_default();
+        if !text.trim().is_empty() {
+            return text.trim().to_owned();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "nothing was written to {}",
+            file.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The process was killed: dead, or a zombie waiting to be reaped, which takes
+/// the system a moment.
+#[cfg(unix)]
+fn assert_killed(pid: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .unwrap_or_default();
+        if state.is_empty() || state.starts_with('Z') {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the write's child was still running after quitting: {state:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Far more than a request takes, and far less than it would take behind a
+/// [`Gate`].
+#[cfg(unix)]
+const NOT_BLOCKED: Duration = Duration::from_secs(20);
+
 #[cfg(unix)]
 fn script_in(directory: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -1409,13 +1501,10 @@ mod diff_reads {
             main
         })
         .unwrap();
-        // Diff reads take a second; everything else is the real git.
-        let slow_git = script_in(
-            temp.path(),
-            "slow-git",
-            "#!/bin/sh\ncase \"$*\" in *' diff '*) sleep 1 ;; esac\nexec git \"$@\"\n",
-        );
+        // Diff reads wait; everything else is the real git.
+        let slow_git = gated_git(temp.path(), "*' diff '*");
         let mut reads = GitDiffReads::new(GitRunner::with_program(&slow_git));
+        let held = Gate::of(temp.path());
         let started = Instant::now();
         reads.request(
             gate(7, 0),
@@ -1423,13 +1512,14 @@ mod diff_reads {
             request(DiffSide::WorkingTree, "README.md"),
         );
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < NOT_BLOCKED,
             "requesting a diff blocked the caller"
         );
         assert!(
             reads.poll(gate(7, 0)).is_empty(),
             "the read is still running"
         );
+        held.open();
         let replies = drain(&mut reads, gate(7, 0), Duration::from_secs(20));
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].generation, RootGeneration::new(7));
@@ -1510,16 +1600,10 @@ mod diff_reads {
             main
         })
         .unwrap();
-        let log = temp.path().join("diffs.log");
-        let slow_git = script_in(
-            temp.path(),
-            "slow-git",
-            &format!(
-                "#!/bin/sh\ncase \"$*\" in *' diff '*) echo \"$*\" >> '{}'; sleep 0.4 ;; esac\nexec git \"$@\"\n",
-                log.display()
-            ),
-        );
+        let log = temp.path().join("started");
+        let slow_git = gated_git(temp.path(), "*' diff '*");
         let mut reads = GitDiffReads::new(GitRunner::with_program(&slow_git));
+        let held = Gate::of(temp.path());
         let current = gate(1, 0);
         reads.request(
             current,
@@ -1527,7 +1611,7 @@ mod diff_reads {
             request(DiffSide::WorkingTree, "README.md"),
         );
         // Let the first read start, then click through two more rows.
-        std::thread::sleep(Duration::from_millis(150));
+        written(&log);
         reads.request(
             current,
             main.clone(),
@@ -1538,6 +1622,7 @@ mod diff_reads {
             main.clone(),
             request(DiffSide::Untracked, "new.txt"),
         );
+        held.open();
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut replies = Vec::new();
         while replies.is_empty() && Instant::now() < deadline {
@@ -1715,6 +1800,18 @@ mod branch_ops {
         replies
     }
 
+    /// Replies until no write runs, however slow the host is.
+    fn finished(ops: &mut BranchOps, current: GitGate) -> Vec<BranchReply> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut replies = Vec::new();
+        while ops.is_writing() {
+            assert!(Instant::now() < deadline, "the write never ended");
+            std::thread::sleep(Duration::from_millis(10));
+            replies.extend(ops.poll(current));
+        }
+        replies
+    }
+
     fn switch(name: &str) -> BranchWrite {
         BranchWrite::Switch { name: name.into() }
     }
@@ -1748,19 +1845,19 @@ mod branch_ops {
         }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
-        // A switch takes a second; everything else is the real git.
-        let slow_git = script_in(
-            temp.path(),
-            "slow-git",
-            "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep 1 ;; esac\nexec git \"$@\"\n",
-        );
-        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
+        // A switch waits; everything else is the real git.
+        let slow_git = gated_git(temp.path(), "*' switch '*");
+        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git))
+            // No word of a write that takes long in between, however slow the
+            // host is.
+            .with_soft_deadline(Duration::from_secs(600));
+        let held = Gate::of(temp.path());
         let current = gate(3, 0);
         let started = Instant::now();
         ops.request_list(current, main.clone());
         assert_eq!(ops.write(current, main.clone(), switch("feature")), Ok(()));
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < NOT_BLOCKED,
             "requesting blocked the caller"
         );
         assert!(ops.is_writing());
@@ -1769,7 +1866,8 @@ mod branch_ops {
             ops.write(current, main.clone(), switch("fix-b")),
             Err(BranchBusy)
         );
-        let mut replies = Vec::new();
+        let mut replies = drain(&mut ops, current, Duration::from_secs(20));
+        held.open();
         let deadline = Instant::now() + Duration::from_secs(20);
         while replies.len() < 2 && Instant::now() < deadline {
             replies.extend(ops.poll(current));
@@ -1826,6 +1924,7 @@ mod branch_ops {
             Ok(())
         );
         assert!(drain(&mut ops, gate(2, 0), wait).is_empty());
+        assert!(finished(&mut ops, gate(2, 0)).is_empty());
         assert_eq!(
             run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]),
             "feature"
@@ -1834,6 +1933,7 @@ mod branch_ops {
         // The connection changed while it ran.
         assert_eq!(ops.write(gate(2, 5), main.clone(), switch("main")), Ok(()));
         assert!(drain(&mut ops, gate(2, 6), wait).is_empty());
+        assert!(finished(&mut ops, gate(2, 6)).is_empty());
         assert_eq!(
             run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]),
             "main"
@@ -1971,14 +2071,8 @@ mod review_findings {
         fs::canonicalize(main).unwrap()
     }
 
-    fn slow_switch_git(temp: &Path, seconds: &str) -> PathBuf {
-        script_in(
-            temp,
-            "slow-switch-git",
-            &format!(
-                "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep {seconds} ;; esac\nexec git \"$@\"\n"
-            ),
-        )
+    fn gated_switch_git(temp: &Path) -> PathBuf {
+        gated_git(temp, "*' switch '*")
     }
 
     fn switch(name: &str) -> BranchWrite {
@@ -2057,16 +2151,15 @@ mod review_findings {
         }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
-        let slow_git = script_in(
-            temp.path(),
-            "slow-git",
-            "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep 1.5 ;; esac\nexec git \"$@\"\n",
-        );
+        let slow_git = gated_switch_git(temp.path());
         let mut ops = BranchOps::new(GitRunner::with_program(&slow_git))
             .with_soft_deadline(Duration::from_millis(300));
+        let held = Gate::of(temp.path());
         let current = gate(2, 0);
         assert_eq!(ops.write(current, main.clone(), switch("feature")), Ok(()));
-        let replies = collect(&mut ops, current, 2);
+        let mut replies = collect(&mut ops, current, 1);
+        held.open();
+        replies.extend(collect(&mut ops, current, 1));
         assert!(
             matches!(
                 replies.as_slice(),
@@ -2099,33 +2192,24 @@ mod review_findings {
             temp.path(),
             "slow-git",
             &format!(
-                "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep 30 &\necho $! > '{}'\nwait ;; esac\nexec git \"$@\"\n",
+                "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep 30 &\necho $$ $! > '{}'\nwait ;; esac\nexec git \"$@\"\n",
                 pid_file.display()
             ),
         );
         let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
         assert_eq!(ops.write(gate(1, 0), main, switch("feature")), Ok(()));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !pid_file.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+        let pids = written(&pid_file);
         let quitting = Instant::now();
         ops.abandon_on_quit();
         assert!(
             quitting.elapsed() < Duration::from_secs(5),
             "quitting waited for git"
         );
-        // Dead (or a zombie waiting to be reaped) the moment quitting returns.
-        let state = Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid])
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-            .unwrap_or_default();
-        assert!(
-            state.is_empty() || state.starts_with('Z'),
-            "the write's child was still running after quitting: {state:?}"
-        );
+        assert!(!ops.is_writing(), "quitting did not stop the write");
+        // Git itself and its child.
+        for pid in pids.split_whitespace() {
+            assert_killed(pid);
+        }
     }
 
     #[test]
@@ -2137,17 +2221,21 @@ mod review_findings {
         }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
-        let slow_git = slow_switch_git(temp.path(), "1.2");
+        let slow_git = gated_switch_git(temp.path());
         let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
+        let held = Gate::of(temp.path());
         assert_eq!(
             ops.write(gate(1, 0), main.clone(), switch("feature")),
             Ok(())
         );
-        std::thread::sleep(Duration::from_millis(400));
+        written(&temp.path().join("started"));
         drop(ops);
+        held.open();
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]) == "feature" {
+            if run_git(&main, &["rev-parse", "--abbrev-ref", "HEAD"]) == "feature"
+                && !main.join(".git/index.lock").exists()
+            {
                 break;
             }
             assert!(
@@ -2156,7 +2244,6 @@ mod review_findings {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(!main.join(".git/index.lock").exists());
     }
 
     #[test]
@@ -2168,18 +2255,17 @@ mod review_findings {
         }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
-        let slow_git = slow_switch_git(temp.path(), "2.5");
-        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
+        let slow_git = gated_switch_git(temp.path());
+        let mut ops = BranchOps::new(GitRunner::with_program(&slow_git))
+            // No word of a write that takes long in between, however slow the
+            // host is.
+            .with_soft_deadline(Duration::from_secs(600));
+        let held = Gate::of(temp.path());
         let current = gate(1, 0);
         assert_eq!(ops.write(current, main.clone(), switch("feature")), Ok(()));
-        std::thread::sleep(Duration::from_millis(300));
+        written(&temp.path().join("started"));
         ops.request_list(current, main);
-        let deadline = Instant::now() + Duration::from_millis(1800);
-        let mut replies = Vec::new();
-        while replies.is_empty() && Instant::now() < deadline {
-            replies.extend(ops.poll(current));
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let replies = collect(&mut ops, current, 1);
         assert!(
             matches!(
                 replies.as_slice(),
@@ -2191,6 +2277,7 @@ mod review_findings {
             "the list read waited behind the write: {replies:?}"
         );
         assert!(ops.is_writing(), "the write was already done");
+        held.open();
         assert_eq!(collect(&mut ops, current, 1).len(), 1);
     }
 
@@ -2204,12 +2291,16 @@ mod review_findings {
         assert_eq!(BRANCH_PENDING_AFTER, Duration::from_secs(3));
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
-        let slow_git = slow_switch_git(temp.path(), "3.6");
+        let slow_git = gated_switch_git(temp.path());
         let mut ops = BranchOps::new(GitRunner::with_program(&slow_git));
+        let held = Gate::of(temp.path());
         let current = gate(1, 0);
         let started = Instant::now();
         assert_eq!(ops.write(current, main, switch("feature")), Ok(()));
-        let replies = collect(&mut ops, current, 2);
+        let mut replies = collect(&mut ops, current, 1);
+        assert!(started.elapsed() >= BRANCH_PENDING_AFTER);
+        held.open();
+        replies.extend(collect(&mut ops, current, 1));
         assert!(
             matches!(
                 replies.as_slice(),
@@ -2223,7 +2314,6 @@ mod review_findings {
             ),
             "{replies:?}"
         );
-        assert!(started.elapsed() >= Duration::from_millis(3500));
     }
 
     /// A descendant that inherited git's pipes and outlives it must not hold
@@ -2346,13 +2436,9 @@ mod discard_ops {
         replies
     }
 
-    /// A git that holds every discard write for `seconds`.
-    fn slow_restore_git(temp: &Path, seconds: &str) -> PathBuf {
-        script_in(
-            temp,
-            "slow-restore-git",
-            &format!("#!/bin/sh\ncase \"$*\" in *' restore --'*) sleep {seconds} ;; esac\nexec git \"$@\"\n"),
-        )
+    /// A git that holds every discard write until the gate in `temp` opens.
+    fn gated_restore_git(temp: &Path) -> PathBuf {
+        gated_git(temp, "*' restore --'*")
     }
 
     #[test]
@@ -2384,14 +2470,18 @@ mod discard_ops {
         }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
-        let slow_git = slow_restore_git(temp.path(), "1");
-        let mut ops = DiscardOps::new(runner_at(temp.path(), &slow_git));
+        let slow_git = gated_restore_git(temp.path());
+        let mut ops = DiscardOps::new(runner_at(temp.path(), &slow_git))
+            // No word of a write that takes long in between, however slow the
+            // host is.
+            .with_soft_deadline(Duration::from_secs(600));
+        let held = Gate::of(temp.path());
         let current = gate(3, 0);
         let asked = restore_readme(&main);
         let started = Instant::now();
         assert_eq!(ops.write(current, main.clone(), asked.clone()), Ok(()));
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < NOT_BLOCKED,
             "requesting blocked the caller"
         );
         assert!(ops.is_writing());
@@ -2400,6 +2490,7 @@ mod discard_ops {
             ops.write(current, main.clone(), restore_readme(&main)),
             Err(DiscardBusy)
         );
+        held.open();
         let replies = collect(&mut ops, current, 1);
         assert!(!ops.is_writing());
         let [DiscardReply::Write {
@@ -2442,9 +2533,11 @@ mod discard_ops {
         let mut ops = DiscardOps::new(runner_at(temp.path(), "git"));
         let wait = Duration::from_millis(1500);
         let drain = |ops: &mut DiscardOps, current: GitGate| {
-            let deadline = Instant::now() + wait;
+            let asked = Instant::now();
             let mut replies = Vec::new();
-            while Instant::now() < deadline {
+            // Until no write runs, however slow the host is.
+            while asked.elapsed() < wait || ops.is_writing() {
+                assert!(asked.elapsed() < Duration::from_secs(60), "never ended");
                 replies.extend(ops.poll(current));
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -2556,13 +2649,16 @@ mod discard_ops {
         }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
-        let slow_git = slow_restore_git(temp.path(), "1.5");
+        let slow_git = gated_restore_git(temp.path());
         let mut ops = DiscardOps::new(runner_at(temp.path(), &slow_git))
             .with_soft_deadline(Duration::from_millis(300));
+        let held = Gate::of(temp.path());
         let current = gate(2, 0);
         let asked = restore_readme(&main);
         assert_eq!(ops.write(current, main.clone(), asked.clone()), Ok(()));
-        let replies = collect(&mut ops, current, 2);
+        let mut replies = collect(&mut ops, current, 1);
+        held.open();
+        replies.extend(collect(&mut ops, current, 1));
         assert!(
             matches!(
                 replies.as_slice(),
@@ -2600,7 +2696,7 @@ mod discard_ops {
             temp.path(),
             "slow-git",
             &format!(
-                "#!/bin/sh\ncase \"$*\" in *' restore --'*) sleep 30 &\necho $! > '{}'\nwait ;; esac\nexec git \"$@\"\n",
+                "#!/bin/sh\ncase \"$*\" in *' restore --'*) sleep 30 &\necho $$ $! > '{}'\nwait ;; esac\nexec git \"$@\"\n",
                 pid_file.display()
             ),
         );
@@ -2609,27 +2705,18 @@ mod discard_ops {
             ops.write(gate(1, 0), main.clone(), restore_readme(&main)),
             Ok(())
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !pid_file.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+        let pids = written(&pid_file);
         let quitting = Instant::now();
         ops.abandon_on_quit();
         assert!(
             quitting.elapsed() < Duration::from_secs(5),
             "quitting waited for git"
         );
-        // Dead (or a zombie waiting to be reaped) the moment quitting returns.
-        let state = Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid])
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-            .unwrap_or_default();
-        assert!(
-            state.is_empty() || state.starts_with('Z'),
-            "the write's child was still running after quitting: {state:?}"
-        );
+        assert!(!ops.is_writing(), "quitting did not stop the write");
+        // Git itself and its child.
+        for pid in pids.split_whitespace() {
+            assert_killed(pid);
+        }
     }
 
     #[test]
@@ -2641,17 +2728,22 @@ mod discard_ops {
         }
         let temp = tempfile::tempdir().unwrap();
         let main = repository(temp.path());
-        let slow_git = slow_restore_git(temp.path(), "1.2");
+        let slow_git = gated_restore_git(temp.path());
         let mut ops = DiscardOps::new(runner_at(temp.path(), &slow_git));
+        let held = Gate::of(temp.path());
         assert_eq!(
             ops.write(gate(1, 0), main.clone(), restore_readme(&main)),
             Ok(())
         );
-        std::thread::sleep(Duration::from_millis(400));
+        written(&temp.path().join("started"));
         drop(ops);
+        held.open();
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if fs::read_to_string(main.join("README.md")).unwrap() == "# fixture\n" {
+            // Git removes its lock after it wrote the file.
+            if fs::read_to_string(main.join("README.md")).unwrap() == "# fixture\n"
+                && !main.join(".git/index.lock").exists()
+            {
                 break;
             }
             assert!(
@@ -2660,7 +2752,6 @@ mod discard_ops {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(!main.join(".git/index.lock").exists());
     }
 
     #[test]
@@ -2742,12 +2833,24 @@ mod discard_ops {
                 temp.path(),
                 "slow-git",
                 &format!(
-                    "#!/bin/sh\ncase \"$*\" in *' restore --worktree'*) sleep 1; git \"$@\"; code=$?; : > '{}'; exit $code ;; esac\nexec git \"$@\"\n",
+                    "#!/bin/sh\ncase \"$*\" in *' restore --worktree'*) {}; sleep 1; git \"$@\"; code=$?; : > '{}'; exit $code ;; esac\nexec git \"$@\"\n",
+                    Gate::wait(temp.path()),
                     ended.display()
                 ),
             );
-            let mut ops = panicking(runner_at(temp.path(), &slow), point)
+            // Git goes on once it was found to take long.
+            let (first, go) = (AtomicBool::new(true), temp.path().join("gate-open"));
+            let mut ops = DiscardOps::new(runner_at(temp.path(), &slow))
+                .with_probe(move |at| {
+                    if at == DiscardPoint::DuringWrite {
+                        fs::write(&go, "").unwrap();
+                    }
+                    if at == point && first.swap(false, Ordering::SeqCst) {
+                        panic!("injected at {point:?}");
+                    }
+                })
                 .with_soft_deadline(Duration::from_millis(200));
+            let held = Gate::of(temp.path());
             let current = gate(1, 0);
             assert_eq!(
                 ops.write(current, main.clone(), restore_readme(&main)),
@@ -2789,6 +2892,9 @@ mod discard_ops {
             assert!(!main.join(".git/index.lock").exists());
 
             // The worker still works.
+            if written {
+                fs::remove_file(&held.0).unwrap();
+            }
             fs::write(main.join("README.md"), "edited again\n").unwrap();
             assert_eq!(
                 ops.write(current, main.clone(), restore_readme(&main)),
@@ -2819,7 +2925,7 @@ mod discard_ops {
             temp.path(),
             "slow-git",
             &format!(
-                "#!/bin/sh\ncase \"$*\" in *' restore --worktree'*) sleep 30 &\necho $! > '{}'\nwait ;; esac\nexec git \"$@\"\n",
+                "#!/bin/sh\ncase \"$*\" in *' restore --worktree'*) sleep 30 &\necho $$ $! > '{}'\nwait ;; esac\nexec git \"$@\"\n",
                 pid_file.display()
             ),
         );
@@ -2827,16 +2933,16 @@ mod discard_ops {
             .with_soft_deadline(Duration::from_millis(100));
         let request = restore_readme(&main);
         assert_eq!(ops.write(gate(1, 0), main, request), Ok(()));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !pid_file.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let pids = written(&pid_file);
         std::thread::sleep(Duration::from_millis(500));
         assert!(ops.is_writing(), "git still runs");
         let quitting = Instant::now();
         ops.abandon_on_quit();
         assert!(quitting.elapsed() < Duration::from_secs(2));
         assert!(!ops.is_writing());
+        for pid in pids.split_whitespace() {
+            assert_killed(pid);
+        }
     }
 
     #[test]
@@ -2862,7 +2968,7 @@ mod discard_ops {
             main.clone(),
             vec!["README.md".into(), "absent".into()],
         );
-        assert!(asked.elapsed() < Duration::from_millis(300));
+        assert!(asked.elapsed() < NOT_BLOCKED);
         assert!(!ops.is_writing());
         // A write runs while states are recorded.
         let request = restore_readme(&main);
@@ -2916,7 +3022,8 @@ mod discard_ops {
         let closed = ops.record(gate(2, 1), main.clone(), paths());
         ops.close_question(closed);
         let kept = ops.record(gate(2, 1), main.clone(), paths());
-        let replies = settle(&mut ops, gate(2, 1));
+        let mut replies = collect(&mut ops, gate(2, 1), 1);
+        replies.extend(settle(&mut ops, gate(2, 1)));
         assert!(
             matches!(
                 replies.as_slice(),

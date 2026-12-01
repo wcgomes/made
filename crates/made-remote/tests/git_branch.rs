@@ -1906,6 +1906,26 @@ fn an_unreadable_or_unsafe_hook_configuration_refuses_the_write_before_it_runs()
     assert_eq!(branches(&repository), before);
 }
 
+/// Sets `abort` once `file` says that what it is about has started, or in the
+/// end anyway, and says when.
+#[cfg(unix)]
+fn abort_after(
+    file: &Path,
+    abort: &std::sync::Arc<AtomicBool>,
+) -> std::thread::JoinHandle<Instant> {
+    let (file, abort) = (file.to_path_buf(), std::sync::Arc::clone(abort));
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !fs::read_to_string(&file).is_ok_and(|text| !text.trim().is_empty())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        abort.store(true, Ordering::SeqCst);
+        Instant::now()
+    })
+}
+
 #[cfg(unix)]
 fn pid_is_gone(pid_file: &Path) -> bool {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -2167,25 +2187,20 @@ fn shutdown_abandons_a_running_write_by_killing_its_whole_process_group() {
     )
     .unwrap();
     let abort = std::sync::Arc::new(AtomicBool::new(false));
-    let trigger = std::sync::Arc::clone(&abort);
-    let stopper = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(700));
-        trigger.store(true, Ordering::SeqCst);
-    });
+    let stopper = abort_after(&pid_file, &abort);
     let runner = GitRunner::with_limits(&wrapper, GitLimits::BOUNDED);
     let control = WriteControl {
         abort: Some(&abort),
         ..WriteControl::default()
     };
-    let started = Instant::now();
     let outcome = runner.write_branch_with(&repository, &switch("feature/a"), &control);
-    stopper.join().unwrap();
+    let aborted = stopper.join().unwrap();
     assert!(
         matches!(outcome, BranchOutcome::Unavailable { .. }),
         "{outcome:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(8),
+        aborted.elapsed() < Duration::from_secs(8),
         "abort was not honored"
     );
     assert!(
@@ -2964,37 +2979,35 @@ fn quitting_during_the_reads_before_a_write_never_starts_the_write() {
     let base = fs::canonicalize(temp.path()).unwrap();
     let repository = fixture(&base);
     let log = base.join("argv.log");
-    // The hook-configuration read, which precedes every write, is slow.
+    let reading = base.join("reading");
+    // The hook-configuration read, which precedes every write, takes until its
+    // own deadline.
     let slow_read = script(
         &base,
         "slow-read-git.sh",
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *--get-regexp*hook*) sleep 1.5 ;; esac\nexec git \"$@\"\n",
-            log.display()
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *--get-regexp*hook*) echo started > '{}'; sleep 30 ;; esac\nexec git \"$@\"\n",
+            log.display(),
+            reading.display()
         ),
     );
     let runner = GitRunner::with_limits(&slow_read, GitLimits::BOUNDED);
     let before = branches(&repository);
 
     let abort = std::sync::Arc::new(AtomicBool::new(false));
-    let trigger = std::sync::Arc::clone(&abort);
-    let stopper = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        trigger.store(true, Ordering::SeqCst);
-    });
+    let stopper = abort_after(&reading, &abort);
     let control = WriteControl {
         abort: Some(&abort),
         ..WriteControl::default()
     };
-    let started = Instant::now();
     let outcome = runner.write_branch_with(&repository, &create("topic"), &control);
-    stopper.join().unwrap();
+    let aborted = stopper.join().unwrap();
     assert!(
         matches!(outcome, BranchOutcome::Unavailable { .. }),
         "{outcome:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_millis(1200),
+        aborted.elapsed() < Duration::from_secs(5),
         "the read ignored the quit"
     );
     let logged = fs::read_to_string(&log).unwrap();

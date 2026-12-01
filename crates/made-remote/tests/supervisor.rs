@@ -571,6 +571,48 @@ fn process_alive(pid: u32) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// What a fake git waits for until the test lets it go on. It ends with its
+/// test, however that ends: a failing test opens it, and where the test was
+/// killed the folder goes or the wait has its limit. Declared after what it
+/// holds up, it is dropped first.
+#[cfg(unix)]
+struct Gate {
+    open: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Gate {
+    /// The gate of the fake git that [`Self::wait`] in `base` is part of.
+    fn of(base: &std::path::Path) -> Self {
+        Self {
+            open: base.join("gate-open"),
+        }
+    }
+
+    /// Shell that waits for the gate in `base`, for five minutes at most.
+    fn wait(base: &std::path::Path) -> String {
+        format!(
+            "n=0; while [ -d '{0}' ] && [ ! -e '{0}/gate-open' ] && [ $n -lt 3000 ]; do sleep 0.1; n=$((n+1)); done; [ -d '{0}' ] || exit 1",
+            base.display()
+        )
+    }
+
+    fn open(&self) {
+        std::fs::write(&self.open, "").unwrap();
+    }
+
+    fn shut(&self) {
+        std::fs::remove_file(&self.open).unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.open, "");
+    }
+}
+
 #[cfg(unix)]
 fn process_session(pid: u32) -> Option<String> {
     let output = Command::new("ps")
@@ -978,7 +1020,14 @@ mod live {
         }
 
         /// Like [`Self::close_reporting`], and the workspace stays.
-        pub fn close_held(&mut self, mut stream: TcpStream) -> Operation {
+        pub fn close_held(&mut self, stream: TcpStream) -> Operation {
+            let closed = self.close_asked(stream);
+            self.ended();
+            closed
+        }
+
+        /// Like [`Self::close_held`], without waiting for the supervisor's end.
+        pub fn close_asked(&mut self, mut stream: TcpStream) -> Operation {
             write_envelope(
                 &mut stream,
                 &WireEnvelope::new(self.identity.clone(), 9_999, Operation::Close),
@@ -988,7 +1037,6 @@ mod live {
                 matches!(operation, Operation::Closed { .. }).then(|| operation.clone())
             });
             drop(stream);
-            self.ended();
             closed
         }
     }
@@ -2250,12 +2298,16 @@ mod editing {
         session.close(stream);
     }
 
-    /// `git` wrapper that sleeps before a switch, to model a slow checkout.
-    fn slow_switch_git(base: &Path, seconds: u32) -> GitRunner {
-        let script = base.join("slow-switch-git.sh");
+    /// `git` wrapper that waits for the gate in `base` before the commands
+    /// matching `pattern`.
+    fn gated_git(base: &Path, pattern: &str) -> GitRunner {
+        let script = base.join("gated-git.sh");
         fs::write(
             &script,
-            format!("#!/bin/sh\ncase \"$*\" in *' switch '*) sleep {seconds} ;; esac\nexec git \"$@\"\n"),
+            format!(
+                "#!/bin/sh\ncase \"$*\" in {pattern}) {} ;; esac\nexec git \"$@\"\n",
+                Gate::wait(base)
+            ),
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -2268,7 +2320,7 @@ mod editing {
             return;
         }
         let base = tempfile::tempdir().unwrap();
-        let runner = slow_switch_git(base.path(), 11);
+        let runner = gated_git(base.path(), "*' switch '*");
         let (session, mut stream) = live::Session::start_custom(
             &["--noprofile", "--norc"],
             false,
@@ -2280,6 +2332,7 @@ mod editing {
             Some(runner),
         );
         let workspace = session.workspace.clone();
+        let gate = Gate::of(base.path());
         let began = Instant::now();
         let (write_id, fresh) = started(&session.ask(
             &mut stream,
@@ -2318,6 +2371,7 @@ mod editing {
             "main",
             "git has not finished the checkout"
         );
+        gate.open();
         // Its completion is delivered to the attached client afterwards.
         let outcome = wait_finished(&session, &mut stream, 5, write_id, Duration::from_secs(20));
         assert_eq!(outcome, BranchOutcome::Done);
@@ -2417,7 +2471,7 @@ mod editing {
             return;
         }
         let base = tempfile::tempdir().unwrap();
-        let runner = slow_git(base.path(), "*' diff '*", 2);
+        let runner = gated_git(base.path(), "*' diff '*");
         let (session, mut stream) = live::Session::start_custom(
             &["--noprofile", "--norc"],
             false,
@@ -2429,7 +2483,8 @@ mod editing {
             },
             Some(runner),
         );
-        // One diff runs for seconds while the same file is re-read twenty times
+        let gate = Gate::of(base.path());
+        // One diff runs while the same file is re-read twenty times
         // (every status change asks again).
         for id in 2..=22 {
             let read = diff_of(&session, "a.txt");
@@ -2442,16 +2497,23 @@ mod editing {
                 path: path_in(&session, "b.txt"),
             },
         );
+        // Answered once the supervisor has seen all of them.
+        session.request(&mut stream, 31, Operation::Heartbeat);
         // Collect every answer until the delete check's arrives.
         let limit = Instant::now() + Duration::from_secs(30);
         let mut answers: std::collections::HashMap<u64, Vec<Operation>> = Default::default();
         while !answers.contains_key(&30) {
             assert!(Instant::now() < limit, "no answer to the delete check");
             match made_remote::supervisor::read_envelope(&mut stream) {
-                Ok(frame) => answers
-                    .entry(frame.request_id)
-                    .or_default()
-                    .push(frame.operation),
+                Ok(frame) => {
+                    if frame.request_id == 31 {
+                        gate.open();
+                    }
+                    answers
+                        .entry(frame.request_id)
+                        .or_default()
+                        .push(frame.operation);
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -2494,7 +2556,7 @@ mod editing {
             return;
         }
         let base = tempfile::tempdir().unwrap();
-        let runner = slow_git(base.path(), "*ls-files*", 2);
+        let runner = gated_git(base.path(), "*ls-files*");
         let (session, mut stream) = live::Session::start_custom(
             &["--noprofile", "--norc"],
             false,
@@ -2503,6 +2565,7 @@ mod editing {
             |workspace| repository_with_hooks(workspace, &marker_for(workspace)),
             Some(runner),
         );
+        let gate = Gate::of(base.path());
         session.request(
             &mut stream,
             2,
@@ -2513,6 +2576,7 @@ mod editing {
         session.request(&mut stream, 5, Operation::BranchRead);
         let ack = session.ask(&mut stream, 6, Operation::Cancel { request_id: 5 });
         assert_eq!(ack, vec![Operation::Ack]);
+        gate.open();
         let first = live::reply_to(&mut stream, 2);
         assert!(matches!(
             first.as_slice(),
@@ -2544,21 +2608,22 @@ mod editing {
             return;
         }
         let base = tempfile::tempdir().unwrap();
-        // A switch that takes three seconds and records how git ended.
+        // A switch that waits and records how git ended.
         let finished = base.path().join("git-finished");
         let script = base.path().join("recording-git.sh");
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\ncase \"$*\" in *' switch '*) sleep 3 ;; esac\n\
+                "#!/bin/sh\ncase \"$*\" in *' switch '*) {} ;; esac\n\
                  git \"$@\"\nstatus=$?\ncase \"$*\" in *' switch '*) echo $status > '{}' ;; esac\n\
                  exit $status\n",
+                Gate::wait(base.path()),
                 finished.display()
             ),
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let (session, mut stream) = live::Session::start_custom(
+        let (mut session, mut stream) = live::Session::start_custom(
             &["--noprofile", "--norc"],
             false,
             |_| {},
@@ -2567,6 +2632,7 @@ mod editing {
             Some(GitRunner::with_limits(script, GitLimits::BOUNDED)),
         );
         let workspace = session.workspace.clone();
+        let gate = Gate::of(base.path());
         let (_, fresh) = started(&session.ask(
             &mut stream,
             2,
@@ -2581,7 +2647,7 @@ mod editing {
         // the supervisor, which therefore lives until git is done.
         let began = Instant::now();
         let runtime = session.runtime.clone();
-        let closed = session.close_reporting(stream);
+        let closed = session.close_asked(stream);
         assert!(
             matches!(
                 closed,
@@ -2592,8 +2658,12 @@ mod editing {
             ),
             "the reply says the write continues under the lease: {closed:?}"
         );
+        thread::sleep(Duration::from_secs(2).saturating_sub(began.elapsed()));
+        let running = session.is_running();
+        gate.open();
+        session.ended();
         assert!(
-            began.elapsed() >= Duration::from_secs(2),
+            running && began.elapsed() >= Duration::from_secs(2),
             "Close ended the supervisor under a running write"
         );
         assert_eq!(
@@ -2688,7 +2758,7 @@ mod editing {
             return;
         }
         let base = tempfile::tempdir().unwrap();
-        let runner = slow_switch_git(base.path(), 3);
+        let runner = gated_git(base.path(), "*' switch '*");
         let (mut session, mut stream) = live::Session::start_custom(
             &["--noprofile", "--norc"],
             false,
@@ -2698,6 +2768,7 @@ mod editing {
             Some(runner),
         );
         let workspace = session.workspace.clone();
+        let gate = Gate::of(base.path());
         let (write_id, _) = started(&session.ask(
             &mut stream,
             2,
@@ -2710,6 +2781,7 @@ mod editing {
         // The client quits mid-write.
         drop(stream);
         assert_eq!(head(&workspace), "main");
+        gate.open();
         let limit = Instant::now() + Duration::from_secs(20);
         while head(&workspace) != "unmerged" {
             assert!(
@@ -2835,6 +2907,19 @@ mod discard {
         fs::write(&script, format!("#!/bin/sh\n{before}\nexec git \"$@\"\n")).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         GitRunner::with_limits(script, GitLimits::BOUNDED)
+    }
+
+    /// A `git` whose commands that match `pattern` first leave `started` behind
+    /// and then wait for the gate in `base`.
+    fn gated(base: &Path, pattern: &str) -> GitRunner {
+        wrapped(
+            base,
+            &format!(
+                "case \"$*\" in {pattern}) touch '{}'; {} ;; esac",
+                base.join("started").display(),
+                Gate::wait(base)
+            ),
+        )
     }
 
     /// A `git` whose writes match `pattern` first leave `started` behind and
@@ -3186,6 +3271,11 @@ mod discard {
         fn close(&mut self) -> Operation {
             self.session.close_held(self.stream.try_clone().unwrap())
         }
+
+        /// Like [`Self::close`], without waiting for the supervisor's end.
+        fn close_asked(&mut self) -> Operation {
+            self.session.close_asked(self.stream.try_clone().unwrap())
+        }
     }
 
     fn error_of(operation: &Operation) -> Option<ErrorCode> {
@@ -3466,9 +3556,9 @@ mod discard {
                 write(workspace, "b.txt", "edited\n");
                 run(workspace, &["branch", "other"]);
             },
-            // Past the 9 s deadline of git's reads and the 10 s RPC bound.
-            |base, supervisor| supervisor.with_git_runner(slow(base, RESTORE, 11)),
+            |base, supervisor| supervisor.with_git_runner(gated(base, RESTORE)),
         );
+        let gate = Gate::of(&peer.base());
         let root = peer.root.clone();
         let rows = peer.recorded(&lettered(&[("a.txt", 'M')]));
         let more = peer.recorded(&lettered(&[("b.txt", 'M')]));
@@ -3529,7 +3619,12 @@ mod discard {
                 state: WriteState::Running
             }
         );
+        // Past the 9 s deadline of git's reads and the 10 s RPC bound.
+        let past = RPC_BOUND + Duration::from_secs(1);
+        thread::sleep(past.saturating_sub(began.elapsed()));
+        assert_eq!(peer.state(job), DiscardJobState::Running);
         assert_eq!(read(&root, "a.txt"), "edited\n");
+        gate.open();
         assert!(matches!(
             peer.finish(job, DiscardVerb::Restore, &rows),
             DiscardAnswer::Written { results, .. } if results[0].result == OutcomeWire::Done
@@ -3563,9 +3658,10 @@ mod discard {
                 write(workspace, "sub/b.txt", "edited\n");
             },
             |base, supervisor| {
-                supervisor.with_git_runner(slow(base, "*' switch '*|*' restore --worktree '*", 3))
+                supervisor.with_git_runner(gated(base, "*' switch '*|*' restore --worktree '*"))
             },
         );
+        let gate = Gate::of(&peer.base());
         let root = peer.root.clone();
         let started = peer.base().join("started");
         let rows = peer.recorded(&lettered(&[("sub/b.txt", 'M')]));
@@ -3590,16 +3686,19 @@ mod discard {
             busy
         );
         assert_eq!(read(&root, "sub/b.txt"), "edited\n");
+        gate.open();
         until("the branch write", || peer.running().is_none());
         assert_eq!(peer.state(branch), DiscardJobState::Unknown);
         // A discard of this root runs: after another root change its write
         // still holds the tab, and its state is still known.
         fs::remove_file(&started).unwrap();
+        gate.shut();
         let job = peer.start_job(DiscardVerb::Restore, &rows);
         until("git's start", || started.exists());
         peer.select(&root);
         assert_eq!(peer.branch("two"), (job, false));
         assert_eq!(peer.state(job), DiscardJobState::Running);
+        gate.open();
         assert!(matches!(
             peer.finish(job, DiscardVerb::Restore, &rows),
             DiscardAnswer::Written { results, .. } if results[0].result == OutcomeWire::Done
@@ -3815,6 +3914,8 @@ mod discard {
         ) {
             return;
         }
+        // Longer than a part takes on a slow host.
+        let idle = Duration::from_secs(3);
         let mut peer = Peer::start(
             |workspace| {
                 repository(workspace, &["a.txt", "keep.txt"]);
@@ -3823,7 +3924,7 @@ mod discard {
                     write(workspace, &format!("untracked file number {n:05}"), "x");
                 }
             },
-            |_, supervisor| supervisor.with_waits(DETACHED_LEASE, Duration::from_millis(700)),
+            move |_, supervisor| supervisor.with_waits(DETACHED_LEASE, idle),
         );
         let root = peer.root.clone();
         let names: Vec<String> = (0..1500)
@@ -3897,7 +3998,7 @@ mod discard {
         // Without a part for too long.
         assert_eq!(peer.ask(second), Operation::Ack);
         assert_eq!(peer.ask(chunk(31, 0)), Operation::Ack);
-        thread::sleep(Duration::from_millis(900));
+        thread::sleep(idle + Duration::from_millis(300));
         assert_eq!(error_of(&peer.ask(chunk(31, 1))), invalid);
         assert_eq!(error_of(&peer.ask(start(31))), invalid);
         // Cut off with its connection, before its last part and after it.
@@ -4108,6 +4209,8 @@ mod discard {
         ) {
             return;
         }
+        // Longer than an answer takes to make and to read on a slow host.
+        let idle = Duration::from_secs(4);
         let mut peer = Peer::start(
             |workspace| {
                 repository(workspace, &["a.txt"]);
@@ -4115,7 +4218,7 @@ mod discard {
                     write(workspace, &format!("f{n}"), "x");
                 }
             },
-            |_, supervisor| supervisor.with_waits(DETACHED_LEASE, Duration::from_millis(1500)),
+            move |_, supervisor| supervisor.with_waits(DETACHED_LEASE, idle),
         );
         let names: Vec<String> = (0..400).map(|n| format!("f{n}")).collect();
         let items = paths(&names);
@@ -4140,7 +4243,7 @@ mod discard {
         let left = peer.start_job(DiscardVerb::Record, &items);
         peer.wait(left);
         assert!(peer.part(left, 0).is_ok());
-        thread::sleep(Duration::from_millis(1800));
+        thread::sleep(idle + Duration::from_millis(300));
         assert_eq!(peer.part(left, 1), invalid);
         assert_eq!(peer.state(left), DiscardJobState::Unknown);
         // An answer that does not exist yet, or never will.
@@ -4624,8 +4727,9 @@ mod discard {
                 }
                 write(workspace, "untracked", "kept");
             },
-            |base, supervisor| supervisor.with_git_runner(slow(base, RESTORE, 1)),
+            |base, supervisor| supervisor.with_git_runner(gated(base, RESTORE)),
         );
+        let gate = Gate::of(&peer.base());
         let (root, runtime) = (peer.root.clone(), peer.session.runtime.clone());
         let rows: Vec<(&str, char)> = names.iter().map(|name| (name.as_str(), 'M')).collect();
         let rows = peer.recorded(&lettered(&rows));
@@ -4633,12 +4737,14 @@ mod discard {
         let started = peer.base().join("started");
         until("git's start", || started.exists());
         assert_eq!(
-            peer.close(),
+            peer.close_asked(),
             Operation::Closed {
                 confirmed: true,
                 write_continues: true
             }
         );
+        gate.open();
+        peer.session.ended();
         for name in &names {
             assert_eq!(read(&root, name), format!("{name}\n"));
         }
@@ -4660,19 +4766,22 @@ mod discard {
                 write(workspace, "a.txt", "staged\n");
                 run(workspace, &["add", "a.txt"]);
             },
-            |base, supervisor| supervisor.with_git_runner(slow(base, UNSTAGE, 2)),
+            |base, supervisor| supervisor.with_git_runner(gated(base, UNSTAGE)),
         );
+        let gate = Gate::of(&peer.base());
         let root = peer.root.clone();
         peer.start_job(DiscardVerb::Unstage, &lettered(&[("a.txt", 'M')]));
         let started = peer.base().join("started");
         until("git's start", || started.exists());
         assert!(matches!(
-            peer.close(),
+            peer.close_asked(),
             Operation::Closed {
                 write_continues: true,
                 ..
             }
         ));
+        gate.open();
+        peer.session.ended();
         assert_eq!(status(&root), " M a.txt\n");
         assert_eq!(read(&root, "a.txt"), "staged\n");
     }
@@ -4720,18 +4829,15 @@ mod discard {
         );
         // Released only once the close was answered: what answered it did not
         // wait for the file.
-        let release = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(400));
-            go.store(true, Ordering::SeqCst);
-        });
         assert_eq!(
-            peer.close(),
+            peer.close_asked(),
             Operation::Closed {
                 confirmed: true,
                 write_continues: false
             }
         );
-        release.join().unwrap();
+        go.store(true, Ordering::SeqCst);
+        peer.session.ended();
         for (at, name) in names.iter().enumerate() {
             assert_eq!(root.join(name).exists(), at >= 70, "{name}");
         }
@@ -4919,8 +5025,9 @@ mod discard {
                 repository(workspace, &["a.txt"]);
                 write(workspace, "a.txt", "edited\n");
             },
-            |base, supervisor| supervisor.with_git_runner(slow(base, RESTORE, 12)),
+            |base, supervisor| supervisor.with_git_runner(gated(base, RESTORE)),
         );
+        let gate = Gate::of(&peer.base());
         live::prompt_until(&mut peer.stream, &mut Vec::new());
         let rows = peer.recorded(&lettered(&[("a.txt", 'M')]));
         let write_job = peer.start_job(DiscardVerb::Restore, &rows);
@@ -4984,6 +5091,7 @@ mod discard {
             Ok(DiscardAnswer::Recorded { records }) if records.len() == 40_000
         ));
         assert_eq!(peer.state(write_job), DiscardJobState::Running);
+        gate.open();
         assert!(
             worst.get() < Duration::from_millis(1_500),
             "a key waited {worst:?}"
@@ -5231,7 +5339,7 @@ mod discard {
         ) {
             return;
         }
-        let idle = Duration::from_millis(700);
+        let idle = Duration::from_millis(1_500);
         let past = idle * 2;
         let slow_recording = Arc::new(AtomicBool::new(false));
         let slow = Arc::clone(&slow_recording);
@@ -5250,8 +5358,8 @@ mod discard {
                 supervisor
                     .with_waits(DETACHED_LEASE, idle)
                     .with_work_probe(move |point| {
-                        if point == WorkPoint::Recording && slow.swap(false, Ordering::SeqCst) {
-                            thread::sleep(past);
+                        while point == WorkPoint::Recording && slow.load(Ordering::SeqCst) {
+                            thread::sleep(Duration::from_millis(5));
                         }
                     })
             },
@@ -5262,8 +5370,9 @@ mod discard {
         // A running job is kept without a word from the client.
         slow_recording.store(true, Ordering::SeqCst);
         let running = peer.start_job(DiscardVerb::Record, &items);
-        thread::sleep(past - Duration::from_millis(300));
+        thread::sleep(past);
         assert_eq!(peer.state(running), DiscardJobState::Running);
+        slow_recording.store(false, Ordering::SeqCst);
         peer.finish(running, DiscardVerb::Record, &items);
         // A write's answer waits for its client.
         let rows = peer.recorded(&lettered(&[("a.txt", 'M')]));

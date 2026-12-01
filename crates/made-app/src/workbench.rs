@@ -18007,6 +18007,9 @@ mod tests {
                     assert!(wake >= Duration::from_millis(30), "{wake:?}");
                 }
                 let mut docs = Docs::new(&[("notes.md", "# Before\n"), ("empty.md", "")]);
+                // Nothing is read again or listed but what the test asks for.
+                let never = Duration::from_secs(86_400);
+                docs.workspace().set_safety_net(never, never);
                 docs.open("notes.md");
                 unmoved(&mut docs, 90, false);
                 // Read again with the same text, and with another.
