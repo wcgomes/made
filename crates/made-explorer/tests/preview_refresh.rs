@@ -7,7 +7,10 @@ use notify::Watcher;
 use std::path::Path;
 
 use made_explorer::preview::{Preview, PreviewKind, PREVIEW_SIZE_LIMIT};
-use made_explorer::preview_refresh::{PreviewError, PreviewRefresher};
+use made_explorer::preview_refresh::{
+    pause_watches_under, watched_directories_under, DocumentState, PreviewError, PreviewRefresher,
+    RefreshOutcome,
+};
 use made_explorer::root_switch::RootGeneration;
 
 const GENERATION: RootGeneration = RootGeneration::new(1);
@@ -221,6 +224,8 @@ fn selection_change_rejects_stale_refresh_and_accept() {
         path: first.clone(),
         content: "first changed".to_string(),
         size: 13,
+        writable: true,
+        version: made_explorer::save::FileVersion::of_contents(b"first changed", None),
     };
     let error = refresher
         .accept(stale_event.selection, stale_preview)
@@ -313,4 +318,508 @@ fn unreadable_file_is_reclassified_without_exposing_content() {
     assert_eq!(preview.kind(), PreviewKind::Unreadable);
     assert!(preview.text().is_none());
     assert!(preview.message().unwrap().contains("unreadable"));
+}
+
+fn loaded_version(
+    refresher: &PreviewRefresher,
+    path: &std::path::Path,
+) -> made_explorer::save::FileVersion {
+    refresher
+        .loader()
+        .load(path)
+        .version()
+        .expect("a text file has a version")
+        .clone()
+}
+
+#[test]
+fn a_clean_document_refresh_reloads_the_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let file = root.join("clean.txt");
+    fs::write(&file, "before").unwrap();
+    let mut refresher = PreviewRefresher::new(&root, GENERATION).unwrap();
+    let selection = refresher.select(&file).unwrap();
+
+    fs::write(&file, "after, and longer").unwrap();
+    let outcome = refresher
+        .refresh_document(selection, &DocumentState::Clean)
+        .unwrap();
+
+    match outcome {
+        RefreshOutcome::Reloaded(preview) => {
+            assert_eq!(preview.kind(), PreviewKind::Text);
+            assert_eq!(preview.text(), Some("after, and longer"));
+        }
+        other => panic!("expected the reloaded file, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_clean_document_refresh_reports_a_file_that_became_binary() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let file = root.join("clean.txt");
+    fs::write(&file, "text").unwrap();
+    let mut refresher = PreviewRefresher::new(&root, GENERATION).unwrap();
+    let selection = refresher.select(&file).unwrap();
+
+    fs::write(&file, b"text\0binary").unwrap();
+    let outcome = refresher
+        .refresh_document(selection, &DocumentState::Clean)
+        .unwrap();
+
+    assert!(
+        matches!(&outcome, RefreshOutcome::Reloaded(preview) if preview.kind() == PreviewKind::Binary),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_dirty_document_refresh_never_replaces_the_edits_and_reports_the_disk_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let file = root.join("dirty.txt");
+    fs::write(&file, "original\n").unwrap();
+    let mut refresher = PreviewRefresher::new(&root, GENERATION).unwrap();
+    let selection = refresher.select(&file).unwrap();
+    let based_on = loaded_version(&refresher, &file);
+    let state = DocumentState::Dirty {
+        based_on: based_on.clone(),
+    };
+
+    // Nothing changed on disk: nothing to report, no content handed back.
+    let outcome = refresher.refresh_document(selection, &state).unwrap();
+    assert!(matches!(outcome, RefreshOutcome::Unchanged), "{outcome:?}");
+
+    // Another program changes the file, even to the same size.
+    fs::write(&file, "ORIGINAL\n").unwrap();
+    let outcome = refresher.refresh_document(selection, &state).unwrap();
+    match outcome {
+        RefreshOutcome::DiskChanged { version } => {
+            let version = version.expect("the disk now holds text");
+            assert!(!version.same_content(&based_on));
+        }
+        other => panic!("a dirty document must report the change, not reload: {other:?}"),
+    }
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        b"ORIGINAL\n",
+        "the disk is untouched"
+    );
+}
+
+#[test]
+fn a_dirty_document_whose_file_became_binary_still_reports_a_disk_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let file = root.join("dirty.txt");
+    fs::write(&file, "text").unwrap();
+    let mut refresher = PreviewRefresher::new(&root, GENERATION).unwrap();
+    let selection = refresher.select(&file).unwrap();
+    let state = DocumentState::Dirty {
+        based_on: loaded_version(&refresher, &file),
+    };
+
+    fs::write(&file, b"text\0binary").unwrap();
+    let outcome = refresher.refresh_document(selection, &state).unwrap();
+
+    assert!(
+        matches!(outcome, RefreshOutcome::DiskChanged { version: None }),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_deleted_file_reports_unavailable_for_clean_and_dirty_documents() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let file = root.join("gone.txt");
+    fs::write(&file, "soon gone").unwrap();
+    let mut refresher = PreviewRefresher::new(&root, GENERATION).unwrap();
+    let selection = refresher.select(&file).unwrap();
+    let dirty = DocumentState::Dirty {
+        based_on: loaded_version(&refresher, &file),
+    };
+    fs::remove_file(&file).unwrap();
+
+    for state in [DocumentState::Clean, dirty] {
+        let outcome = refresher.refresh_document(selection, &state).unwrap();
+        match outcome {
+            RefreshOutcome::Unavailable(preview) => {
+                assert_eq!(preview.kind(), PreviewKind::Missing, "{state:?}");
+            }
+            other => panic!("{state:?}: expected unavailable, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn refresh_document_rejects_a_stale_selection_and_a_stale_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let first = root.join("first.txt");
+    let second = root.join("second.txt");
+    fs::write(&first, "1").unwrap();
+    fs::write(&second, "2").unwrap();
+    let mut refresher = PreviewRefresher::new(&root, GENERATION).unwrap();
+    let old = refresher.select(&first).unwrap();
+    refresher.select(&second).unwrap();
+
+    let error = refresher
+        .refresh_document(old, &DocumentState::Clean)
+        .unwrap_err();
+    assert!(matches!(error, PreviewError::StaleSelection { .. }));
+
+    let error = refresher
+        .loader()
+        .refresh_document(&second, RootGeneration::new(0), &DocumentState::Clean)
+        .unwrap_err();
+    assert_eq!(error.expected, GENERATION);
+}
+
+// ── Pauses: no watch at or under an entry while something is done to it ─────
+
+/// A root with files in nested folders, and a refresher that shows
+/// `outer/old/inner/child.txt`.
+fn nested(temp: &tempfile::TempDir) -> (std::path::PathBuf, PreviewRefresher) {
+    let root = temp.path().join("root");
+    for folder in ["outer/old/inner", "outer/old2", "other"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    for file in [
+        "outer/old/inner/child.txt",
+        "outer/old2/f.txt",
+        "other/o.txt",
+    ] {
+        fs::write(root.join(file), "text\n").unwrap();
+    }
+    let root = root.canonicalize().unwrap();
+    let mut refresher = PreviewRefresher::new(&root, GENERATION).unwrap();
+    refresher
+        .select(root.join("outer/old/inner/child.txt"))
+        .unwrap();
+    (root, refresher)
+}
+
+#[test]
+fn a_pause_takes_away_exactly_the_watches_at_or_under_its_entry_and_puts_them_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut refresher) = nested(&temp);
+    let inner = root.join("outer/old/inner");
+    let token = refresher.current_selection();
+
+    for (count, entry) in ["outer/old/inner", "outer/old", "outer"].iter().enumerate() {
+        let pause = pause_watches_under(&root.join(entry));
+        assert_eq!(refresher.watched_directory(), None, "{entry}");
+        assert!(watched_directories_under(&root).is_empty(), "{entry}");
+        assert_eq!(refresher.watch_pauses(), (count + 1, count));
+        drop(pause);
+        assert_eq!(refresher.watched_directory(), Some(inner.clone()));
+        assert_eq!(watched_directories_under(&root), vec![inner.clone()]);
+        assert_eq!(refresher.watch_pauses(), (count + 1, count + 1));
+    }
+    assert_eq!(refresher.current_selection(), token, "the same selection");
+
+    // Neither the file itself nor a folder it is not in, also one whose name
+    // begins the same.
+    for entry in [
+        "outer/old/inner/child.txt",
+        "outer/old2",
+        "other",
+        "outer/ol",
+    ] {
+        let _pause = pause_watches_under(&root.join(entry));
+        assert_eq!(
+            refresher.watched_directory(),
+            Some(inner.clone()),
+            "{entry}"
+        );
+    }
+    assert_eq!(refresher.watch_pauses(), (3, 3));
+    assert!(refresher.poll_event().is_some(), "a watch came back");
+}
+
+/// What a pause is for: on Windows a watch below a folder denies its rename.
+/// The pause waits until the platform let go, so the first try succeeds.
+#[test]
+fn a_folder_above_a_watched_one_can_be_renamed_at_once_during_a_pause() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, refresher) = nested(&temp);
+    for round in 0..20 {
+        let pause = pause_watches_under(&root.join("outer"));
+        fs::rename(root.join("outer"), root.join("away"))
+            .unwrap_or_else(|error| panic!("round {round}: {error:?}"));
+        fs::rename(root.join("away"), root.join("outer"))
+            .unwrap_or_else(|error| panic!("round {round}, back: {error:?}"));
+        drop(pause);
+        assert_eq!(refresher.watch_pauses(), (round + 1, round + 1));
+    }
+    let pause = pause_watches_under(&root.join("outer"));
+    fs::remove_dir_all(root.join("outer")).unwrap();
+    drop(pause);
+    assert_eq!(refresher.watched_directory(), None);
+}
+
+/// The holder itself, as Windows has it: without a pause the rename is denied.
+#[cfg(windows)]
+#[test]
+fn a_watch_denies_the_rename_of_a_folder_above_the_watched_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut refresher) = nested(&temp);
+    let error = fs::rename(root.join("outer/old"), root.join("outer/new"))
+        .expect_err("the watch of outer/old/inner holds it");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error:?}"
+    );
+    // The watched folder itself is shared for renaming.
+    fs::rename(root.join("outer/old/inner"), root.join("outer/old/new")).unwrap();
+    refresher.clear_selection();
+}
+
+#[test]
+fn a_change_during_a_pause_and_one_after_it_are_both_reported() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut refresher) = nested(&temp);
+    let file = root.join("outer/old/inner/child.txt");
+    settle_events(&mut refresher);
+
+    let pause = pause_watches_under(&root.join("outer"));
+    fs::write(&file, "during\n").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(refresher.poll_event().is_none(), "nothing is watched");
+    drop(pause);
+    let event = refresher
+        .poll_event()
+        .expect("the end of the pause reports");
+    assert_eq!(Some(event.selection), refresher.current_selection());
+    assert!(matches!(
+        refresher.refresh(event.selection).unwrap(),
+        Preview::Text { content, .. } if content == "during\n"
+    ));
+
+    settle_events(&mut refresher);
+    fs::write(&file, "after\n").unwrap();
+    refresher
+        .wait_for_event(TIMEOUT)
+        .expect("the restored watch reports");
+}
+
+#[test]
+fn a_selection_made_during_a_pause_is_watched_where_the_pause_allows() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut refresher) = nested(&temp);
+
+    // Elsewhere: at once. The end of the pause changes nothing about it.
+    let pause = pause_watches_under(&root.join("outer"));
+    refresher.select(root.join("other/o.txt")).unwrap();
+    assert_eq!(refresher.watched_directory(), Some(root.join("other")));
+    drop(pause);
+    assert_eq!(refresher.watched_directory(), Some(root.join("other")));
+    assert!(
+        refresher.poll_event().is_none(),
+        "another file has no gap to read again for"
+    );
+
+    // Inside: when the pause ends.
+    let pause = pause_watches_under(&root.join("outer"));
+    refresher.select(root.join("outer/old2/f.txt")).unwrap();
+    assert_eq!(refresher.watched_directory(), None);
+    drop(pause);
+    assert_eq!(refresher.watched_directory(), Some(root.join("outer/old2")));
+
+    assert!(
+        refresher.poll_event().is_some(),
+        "what happened before its watch started was not seen"
+    );
+
+    // A cleared selection stays cleared, and what comes after it starts afresh.
+    let pause = pause_watches_under(&root.join("outer"));
+    refresher.clear_selection();
+    drop(pause);
+    assert_eq!(refresher.watched_directory(), None);
+    assert!(watched_directories_under(&root).is_empty());
+    let pauses = refresher.watch_pauses();
+    refresher.follow(root.join("other/o.txt")).unwrap();
+    assert_eq!(refresher.watched_directory(), Some(root.join("other")));
+    assert_eq!(refresher.watch_pauses(), pauses);
+    assert!(refresher.poll_event().is_none());
+}
+
+#[test]
+fn a_file_followed_to_its_new_place_is_watched_and_read_again_there() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut refresher) = nested(&temp);
+    let pause = pause_watches_under(&root.join("outer"));
+    fs::rename(root.join("outer"), root.join("away")).unwrap();
+    refresher
+        .follow(root.join("away/old/inner/child.txt"))
+        .unwrap();
+    let inner = root.join("away/old/inner");
+    assert_eq!(refresher.watched_directory(), Some(inner.clone()));
+    assert_eq!(refresher.watch_pauses(), (1, 1));
+    assert!(refresher.poll_event().is_some(), "the gap is covered");
+    drop(pause);
+    assert_eq!(refresher.watched_directory(), Some(inner));
+    assert_eq!(refresher.watch_pauses(), (1, 1));
+}
+
+#[test]
+fn a_root_switch_releases_the_watch_of_the_old_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut refresher) = nested(&temp);
+    refresher
+        .switch_root(root.join("other"), RootGeneration::new(2))
+        .unwrap();
+    assert_eq!(refresher.watched_directory(), None);
+    assert!(watched_directories_under(&root).is_empty());
+}
+
+/// Polls until the watch is back, and says how often a change was reported.
+fn poll_until_back(refresher: &mut PreviewRefresher) -> usize {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let mut reported = 0;
+    while refresher.watched_directory().is_none() {
+        assert!(std::time::Instant::now() < deadline, "the watch stays lost");
+        reported += usize::from(refresher.poll_event().is_some());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    reported + usize::from(refresher.poll_event().is_some())
+}
+
+#[test]
+fn a_folder_renamed_away_and_back_is_watched_again_when_the_second_pause_ends() {
+    for polled_between in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, mut refresher) = nested(&temp);
+        for (from, to) in [("outer", "away"), ("away", "outer")] {
+            let pause = pause_watches_under(&root.join(from));
+            fs::rename(root.join(from), root.join(to)).unwrap();
+            drop(pause);
+            if polled_between {
+                assert!(refresher.poll_event().is_some(), "{from} to {to}");
+            }
+        }
+        assert_eq!(
+            refresher.watched_directory(),
+            Some(root.join("outer/old/inner"))
+        );
+        assert_eq!(refresher.watch_pauses(), (1, 1));
+        settle_events(&mut refresher);
+        fs::write(root.join("outer/old/inner/child.txt"), "after\n").unwrap();
+        refresher.wait_for_event(TIMEOUT).expect("it is watched");
+    }
+}
+
+#[test]
+fn a_lost_folder_that_another_program_brings_back_is_watched_again_and_reported_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut refresher) = nested(&temp);
+    let pause = pause_watches_under(&root.join("outer"));
+    fs::rename(root.join("outer"), temp.path().join("bin")).unwrap();
+    drop(pause);
+    assert!(refresher.poll_event().is_some(), "the loss is reported");
+
+    // It is not reported again and again while it is gone.
+    let until = std::time::Instant::now() + Duration::from_millis(2500);
+    while std::time::Instant::now() < until {
+        assert!(refresher.poll_event().is_none());
+        assert_eq!(refresher.watched_directory(), None);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    fs::rename(temp.path().join("bin"), root.join("outer")).unwrap();
+    assert_eq!(poll_until_back(&mut refresher), 1, "its return is reported");
+    assert_eq!(refresher.watch_pauses(), (1, 1));
+    settle_events(&mut refresher);
+    fs::write(root.join("outer/old/inner/child.txt"), "after\n").unwrap();
+    refresher.wait_for_event(TIMEOUT).expect("it is watched");
+}
+
+#[test]
+fn a_lost_folder_that_comes_back_during_a_pause_waits_for_its_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut refresher) = nested(&temp);
+    let pause = pause_watches_under(&root.join("outer"));
+    fs::rename(root.join("outer"), temp.path().join("bin")).unwrap();
+    drop(pause);
+    let pause = pause_watches_under(&root.join("outer"));
+    fs::rename(temp.path().join("bin"), root.join("outer")).unwrap();
+    let until = std::time::Instant::now() + Duration::from_millis(1500);
+    while std::time::Instant::now() < until {
+        let _ = refresher.poll_event();
+        assert_eq!(refresher.watched_directory(), None);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(pause);
+    assert_eq!(
+        refresher.watched_directory(),
+        Some(root.join("outer/old/inner"))
+    );
+}
+
+#[test]
+fn overlapping_pauses_put_the_watch_back_when_the_last_one_ends() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, refresher) = nested(&temp);
+    let above = pause_watches_under(&root.join("outer"));
+    let below = pause_watches_under(&root.join("outer/old"));
+    drop(above);
+    assert_eq!(refresher.watched_directory(), None, "one pause remains");
+    drop(below);
+    assert_eq!(
+        refresher.watched_directory(),
+        Some(root.join("outer/old/inner"))
+    );
+    assert_eq!(refresher.watch_pauses(), (1, 1));
+}
+
+#[test]
+fn a_folder_that_is_gone_when_the_pause_ends_is_reported_and_not_watched() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut refresher) = nested(&temp);
+    let pause = pause_watches_under(&root.join("outer"));
+    fs::rename(root.join("outer"), root.join("away")).unwrap();
+    drop(pause);
+    assert_eq!(refresher.watched_directory(), None);
+    assert_eq!(refresher.watch_pauses(), (1, 0));
+    let event = refresher.poll_event().expect("the loss is reported");
+    assert!(matches!(
+        refresher.refresh(event.selection).unwrap(),
+        Preview::Missing { .. }
+    ));
+}
+
+/// Every refresher of the process: another tab's file is in the way too.
+#[test]
+fn a_pause_reaches_every_refresher() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, first) = nested(&temp);
+    let mut second = PreviewRefresher::new(&root, GENERATION).unwrap();
+    second.select(root.join("outer/old2/f.txt")).unwrap();
+    let pause = pause_watches_under(&root.join("outer"));
+    assert!(watched_directories_under(&root).is_empty());
+    drop(pause);
+    assert_eq!(first.watch_pauses(), (1, 1));
+    assert_eq!(second.watch_pauses(), (1, 1));
+}
+
+/// The entry may be named through a link to a folder above it; a link that is
+/// the entry itself is not what it points to.
+#[cfg(unix)]
+#[test]
+fn a_pause_knows_its_entry_through_a_link_above_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, refresher) = nested(&temp);
+    std::os::unix::fs::symlink(root.join("outer"), root.join("link")).unwrap();
+    let pause = pause_watches_under(&root.join("link/old"));
+    assert_eq!(refresher.watched_directory(), None);
+    drop(pause);
+    let _pause = pause_watches_under(&root.join("link"));
+    assert_eq!(
+        refresher.watched_directory(),
+        Some(root.join("outer/old/inner"))
+    );
 }

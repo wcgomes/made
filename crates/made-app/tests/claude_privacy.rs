@@ -13,6 +13,11 @@
 //! transcript, session, IDE lockfile or configuration path: Claude Code state
 //! is read only through the `claude agents --json` subprocess.
 
+#[cfg(unix)]
+mod bounded_child;
+#[cfg(unix)]
+mod private_home;
+
 use made_app::integrations::claude_code::agents::parse_agents;
 use made_app::integrations::claude_code::follow::{parse_record, ClaudeActivity, ClaudeTab};
 use made_terminal::{ProtocolEvent, ProtocolState};
@@ -314,7 +319,10 @@ mod running_tab {
     /// `$HOME/agents-runs` and lists nothing), and the shipped plugin staged
     /// beside the test executable.
     fn isolated(name: &str) -> bool {
+        use crate::bounded_child::BoundedOutput as _;
+
         if std::env::var_os(CHILD).is_some() {
+            crate::private_home::require();
             return false;
         }
         let home = tempfile::tempdir().unwrap();
@@ -352,7 +360,9 @@ mod running_tab {
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
         let path = std::env::var_os("PATH").unwrap_or_default();
         let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        crate::private_home::mark(&mut command, home.path());
+        let output = command
             .args(["--exact", name, "--nocapture"])
             .env(CHILD, "1")
             .env(TRIGGER, home.path().join("trigger"))
@@ -370,10 +380,9 @@ mod running_tab {
             .env("SHELL", "/bin/bash")
             .env_remove(made_bridge::config::CONFIG_CONTENT_ENV)
             .env_remove(made_platform::SHELL_ENV)
-            .output()
-            .unwrap();
+            .bounded_output(None);
         assert!(
-            output.status.success(),
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)

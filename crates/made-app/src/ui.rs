@@ -20,7 +20,7 @@ use eframe::egui::{
 
 use crate::app::{AppModel, WorkspaceId};
 use crate::diagnostics::{DiagnosticsPill, DiagnosticsSnapshot};
-use crate::explorer_view::{ExplorerPane, PreviewUiAction};
+use crate::explorer_view::{ExplorerPane, PreviewUiAction, PromptView};
 use crate::integration_status::IntegrationStatus;
 use crate::integrations::{rank_order, IntegrationList, IntegrationRef, Mark, Presentation};
 use crate::sanitize::{sanitize_copy_text, sanitize_display};
@@ -28,6 +28,7 @@ use crate::session_map::{truncate_end, truncate_path, SessionActivity, SessionRo
 use crate::tab_strip::{GroupId, Slot, SlotKey};
 use crate::terminal_view::TerminalUiOutput;
 use crate::theme::{self, Layout};
+use crate::unsaved::{Choice, Intent};
 use crate::updates::{UpdateAction, UpdatePanel};
 use crate::window_chrome::ChromeLayout;
 use crate::workbench::{LeftSurface, Workbench};
@@ -5303,6 +5304,7 @@ impl Workbench {
     }
 
     fn main_panels(&mut self, ui: &mut Ui, layout: &Layout, native_backdrop_applied: bool) {
+        let pane_rect = ui.available_rect_before_wrap();
         let mut explorer = self.explorer.take();
         if let Some(pane) = explorer.as_mut() {
             pane.set_ui_scope(egui::Id::unique(("made-explorer", self.pane_id())));
@@ -5479,6 +5481,8 @@ impl Workbench {
                 let mut show_preview = self.left_surface() == LeftSurface::Preview;
                 if show_preview {
                     if let Some(pane) = explorer.as_mut() {
+                        // A document link card owns the keyboard while it shows.
+                        pane.set_modal_card(self.document_url_card().is_some());
                         match pane.preview_ui(ui, self.diag.log_mut(), layout) {
                             PreviewUiAction::Close => {
                                 self.close_preview();
@@ -5487,6 +5491,16 @@ impl Workbench {
                                 show_preview = false;
                             }
                             PreviewUiAction::None => {}
+                        }
+                        self.sync_document_card(pane.file_view_serial());
+                        if let Some(url) = pane.take_web_link_request() {
+                            self.offer_document_url(&url);
+                        }
+                        if pane.take_reveal_request() {
+                            self.set_explorer_visible(true);
+                        }
+                        if let Some(notice) = pane.take_link_notice() {
+                            self.set_notice(notice);
                         }
                     } else if self.is_remote() {
                         match self.remote_preview_ui(ui, layout) {
@@ -5498,21 +5512,189 @@ impl Workbench {
                             }
                             PreviewUiAction::None => {}
                         }
+                        self.sync_document_card(self.remote_file_view_serial());
+                        if self.take_remote_reveal_request() {
+                            self.set_explorer_visible(true);
+                        }
                     } else {
                         self.close_preview();
                         self.sync_terminal_visibility(ui.ctx());
                         show_preview = false;
                     }
                 }
+                if show_preview {
+                    // The unsaved-changes dialog belongs to this workspace: it
+                    // covers its file view only.
+                    let card = ui.max_rect();
+                    let prompt = explorer
+                        .as_ref()
+                        .and_then(ExplorerPane::prompt_view)
+                        .or_else(|| self.remote_file_prompt_view());
+                    if let Some(prompt) = &prompt {
+                        if let Some(choice) =
+                            file_prompt_ui(ui, card, layout, prompt, self.pane_id())
+                        {
+                            if let Some(pane) = explorer.as_mut() {
+                                pane.answer_prompt(choice);
+                            } else {
+                                self.answer_remote_file_prompt(choice);
+                            }
+                        }
+                    }
+                    if prompt.is_some() {
+                        // One dialog at a time: the link card waits.
+                        self.hide_document_card();
+                    } else {
+                        self.document_url_card_ui(ui, (card, pane_rect), layout, explorer.as_mut());
+                    }
+                }
                 if !show_preview {
                     self.terminal_card(ui, layout);
                 }
             });
+        // The Undo all dialog belongs to this workspace and covers all of it:
+        // its scrim takes every pointer event and it owns the keyboard.
+        if let Some(pane) = explorer.as_mut() {
+            pane.discard_dialog_ui(ui, pane_rect, layout);
+        } else if self.is_remote() {
+            self.remote_discard_dialog_ui(
+                ui,
+                pane_rect,
+                layout,
+                egui::Id::unique(("made-explorer", self.pane_id())),
+            );
+        }
         self.explorer = explorer;
         if opened_source_control {
             self.refresh_git_status_if_stale();
             ui.ctx()
                 .request_repaint_after(crate::metrics::ACTIVE_REPAINT_INTERVAL);
+        }
+    }
+
+    /// The link card of a rendered document, centered over the file view with
+    /// its scrim. Unlike the terminal's card it takes keyboard focus, Dismiss
+    /// first, and gives it back to the file view when it goes.
+    fn document_url_card_ui(
+        &mut self,
+        ui: &mut Ui,
+        (card_rect, pane_rect): (egui::Rect, egui::Rect),
+        layout: &Layout,
+        explorer: Option<&mut ExplorerPane>,
+    ) {
+        let Some(card) = self.document_url_card_painted(std::time::Instant::now()) else {
+            return;
+        };
+        let pane_id = format!("{}#document", self.pane_id());
+        let dialog = url_dialog_layout(ui, card_rect, layout, &card);
+        self.set_document_card_reviewable(dialog.reviewable);
+        // Read back: becoming reviewable restarts the arming delay.
+        let card = self.document_url_card().cloned().unwrap_or(card);
+        // The card holds egui focus from when it appears, or is pressed, until
+        // something else takes it, with Tab and Escape routed to it instead of
+        // moving focus behind it. A dialog over it takes the keyboard, and the
+        // card takes it back when it appears again.
+        let keys = url_card_action_id(&pane_id, "keys");
+        let focused = ui.memory(|memory| memory.has_focus(keys));
+        ui.interact(card_rect, keys, Sense::focusable_noninteractive());
+        let covered = !ui.memory(|memory| memory.allows_interaction(ui.layer_id()));
+        if covered {
+            // What is over it is all that is seen: it waits again after that.
+            self.hide_document_card();
+        } else {
+            // A press on the card's own controls does not cost it the keyboard.
+            let inside = ui.rect_contains_pointer(card_rect);
+            let pressed = inside && ui.input(|input| input.pointer.any_pressed());
+            let dropped = inside && focused && ui.memory(|memory| memory.focused().is_none());
+            // Nothing behind the card holds the keyboard from it: Tab from
+            // anywhere in the pane reaches it, and Escape from the file view
+            // it covers dismisses it.
+            // The key itself may have moved focus already: what counts is
+            // where it was.
+            let last: Option<egui::Id> = ui
+                .data(|data| data.get_temp(keys.with("last-focus")))
+                .flatten();
+            let pressed_key = |key| !focused && ui.input(|input| input.key_pressed(key));
+            let tabbed = pressed_key(egui::Key::Tab) && focus_is_in(ui, last, pane_rect);
+            let escaped = pressed_key(egui::Key::Escape) && focus_is_in(ui, last, card_rect);
+            if tabbed {
+                ui.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab);
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                });
+            }
+            if escaped {
+                ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                self.escape_document_card();
+            }
+            if pressed && !focused {
+                // Back on the card by a press: it starts over on what opens
+                // nothing.
+                self.cover_document_card();
+            }
+            if self.take_document_card_focus() || pressed || dropped || tabbed {
+                ui.memory_mut(|memory| memory.request_focus(keys));
+            }
+            if tabbed {
+                // Shift+Tab has egui move focus in the next frame: the card
+                // takes it once more then.
+                ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                self.cover_document_card();
+            }
+        }
+        let mut copied = None;
+        if !covered && ui.memory(|memory| memory.has_focus(keys)) {
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    keys,
+                    egui::EventFilter {
+                        horizontal_arrows: false,
+                        vertical_arrows: false,
+                        tab: true,
+                        escape: true,
+                    },
+                );
+            });
+            let (back, forward, escape) = ui.input_mut(|input| {
+                (
+                    input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                )
+            });
+            let activate = crate::rendered_view::consume_activation(ui);
+            if back || forward {
+                self.move_document_card_focus(back);
+            }
+            if escape {
+                self.escape_document_card();
+            } else if activate {
+                copied = self.activate_document_card_focus();
+            }
+        }
+        if self.document_url_card().is_some() {
+            let focus = self.document_card_focus();
+            if let Some(action) =
+                url_dialog_ui(ui, card_rect, &dialog, layout, &card, &pane_id, focus)
+            {
+                copied = self.act_on_document_card(action).or(copied);
+            }
+        }
+        if let Some(text) = copied {
+            ui.ctx().copy_text(text);
+        }
+        let holder = ui.memory(|memory| memory.focused());
+        ui.data_mut(|data| data.insert_temp(keys.with("last-focus"), holder));
+        if self.document_url_card().is_none() {
+            // The card is gone: the file view card gets the keyboard back.
+            ui.memory_mut(|memory| {
+                if memory.has_focus(keys) {
+                    memory.surrender_focus(keys);
+                }
+            });
+            if let Some(pane) = explorer {
+                pane.focus_preview();
+            }
         }
     }
 
@@ -5657,7 +5839,7 @@ impl Workbench {
             // Read back: becoming reviewable restarts the arming delay.
             let card = self.url_card().cloned().unwrap_or(card);
             if let Some(action) =
-                url_dialog_ui(ui, body_rect, &dialog, layout, &card, self.pane_id())
+                url_dialog_ui(ui, body_rect, &dialog, layout, &card, self.pane_id(), None)
             {
                 if let Some(text) = self.act_on_url_card(action) {
                     ui.ctx().copy_text(text);
@@ -7082,6 +7264,245 @@ fn tab_width(row: &SessionRow, layout: &Layout) -> f32 {
     width.clamp(112.0, if layout.compact { 184.0 } else { 220.0 })
 }
 
+/// Stable id of a control of a workspace's unsaved-changes dialog: `save`,
+/// `dont-save`, `cancel`, or the `scrim` behind it.
+pub fn file_prompt_action_id(pane_id: &str, action: &str) -> egui::Id {
+    egui::Id::unique(("made-file-prompt", pane_id, action))
+}
+
+/// What the unsaved-changes dialog says about the action it asks about.
+fn file_prompt_reason(intent: &Intent) -> &'static str {
+    match intent {
+        Intent::Close => "before closing it",
+        Intent::OpenFile(_) | Intent::OpenDiff(_) => "before opening another file",
+        Intent::Refresh => "before reloading it from disk",
+        Intent::CloseTab => "before closing this workspace",
+    }
+}
+
+/// The unsaved-changes dialog over a workspace's file view: a scrim that takes
+/// every pointer event, the question, and Save, Don't Save and Cancel. Save has
+/// keyboard focus when it opens, Tab moves between the three and Escape is
+/// Cancel.
+fn file_prompt_ui(
+    ui: &mut Ui,
+    body: egui::Rect,
+    layout: &Layout,
+    prompt: &PromptView,
+    pane_id: &str,
+) -> Option<Choice> {
+    let ids = [
+        ("save", file_prompt_action_id(pane_id, "save")),
+        ("dont-save", file_prompt_action_id(pane_id, "dont-save")),
+        ("cancel", file_prompt_action_id(pane_id, "cancel")),
+    ];
+    ui.interact(
+        body,
+        file_prompt_action_id(pane_id, "scrim"),
+        Sense::click_and_drag(),
+    );
+    ui.painter().rect_filled(
+        body,
+        CornerRadius::same(layout.card_radius),
+        URL_DIALOG_SCRIM,
+    );
+    let width = (body.width() - 2.0 * URL_DIALOG_MARGIN).clamp(120.0, 420.0);
+    let height = 118.0_f32.min(body.height());
+    let rect = egui::Rect::from_center_size(body.center(), egui::vec2(width, height));
+    ui.interact(
+        rect,
+        file_prompt_action_id(pane_id, "card"),
+        Sense::click_and_drag(),
+    );
+    let radius = CornerRadius::same(URL_DIALOG_RADIUS);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(body));
+    painter.add(theme::SHADOW_FLOAT.as_shape(rect, radius));
+    painter.rect(
+        rect,
+        radius,
+        theme::BG_CARD,
+        Stroke::new(1.0, theme::BORDER),
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink(URL_DIALOG_PADDING);
+    let mut content = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("made-file-prompt", pane_id))
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(Align::Min)),
+    );
+    content.set_clip_rect(rect.intersect(body));
+    content.spacing_mut().item_spacing = egui::vec2(layout.gap, layout.gap);
+    let title = format!("Save changes to {}?", truncate_end(&prompt.file_name, 40));
+    content.add(
+        egui::Label::new(
+            RichText::new(title)
+                .font(FontId::proportional(13.0))
+                .color(theme::TEXT_PRIMARY),
+        )
+        .truncate(),
+    );
+    content.add(
+        egui::Label::new(theme::micro(format!(
+            "Your changes will be lost if you don't save them {}.",
+            file_prompt_reason(&prompt.intent)
+        )))
+        .wrap(),
+    );
+
+    let ctx = ui.ctx().clone();
+    // The dialog owns the keyboard: focus is always on one of its controls.
+    if !ids
+        .iter()
+        .any(|(_, id)| ctx.memory(|memory| memory.has_focus(*id)))
+    {
+        ctx.memory_mut(|memory| memory.request_focus(ids[0].1));
+    }
+    let mut choice = None;
+    content.allocate_ui_with_layout(
+        egui::vec2(inner.width(), layout.button_height.max(24.0)),
+        egui::Layout::right_to_left(Align::Center),
+        |row| {
+            if theme::primary_action(
+                row,
+                ids[0].1,
+                "Save",
+                layout.button_height,
+                true,
+                theme::BG_CARD,
+            )
+            .activated
+            {
+                choice = Some(Choice::Save);
+            }
+            if theme::secondary_action(
+                row,
+                ids[1].1,
+                "Don't Save",
+                layout.button_height,
+                true,
+                theme::BG_CARD,
+            )
+            .activated
+            {
+                choice = Some(Choice::DontSave);
+            }
+            if theme::ghost_action(
+                row,
+                ids[2].1,
+                "Cancel",
+                false,
+                layout.button_height,
+                theme::BG_CARD,
+            )
+            .activated
+            {
+                choice = Some(Choice::Cancel);
+            }
+        },
+    );
+    if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        choice = Some(Choice::Cancel);
+    }
+    choice
+}
+
+/// Stable id of a control of the application's quit prompt: `save-all`,
+/// `dont-save` or `cancel`.
+pub fn quit_prompt_action_id(action: &str) -> egui::Id {
+    egui::Id::unique(("made-quit-prompt", action))
+}
+
+/// The prompt that asks, once, what to do with every document that has unsaved
+/// edits when the window is asked to close: Save All, Don't Save or Cancel.
+/// Escape is Cancel.
+pub(crate) fn quit_prompt_ui(model: &mut AppModel, ctx: &egui::Context) {
+    if !model.quit_prompt_open() {
+        return;
+    }
+    let documents = model.unsaved_documents();
+    let saving = model.quit_is_saving();
+    let note = model.quit_note().map(str::to_owned);
+    let mut choice = None;
+    let ids = [
+        quit_prompt_action_id("save-all"),
+        quit_prompt_action_id("dont-save"),
+        quit_prompt_action_id("cancel"),
+    ];
+    let modal = egui::Modal::new(egui::Id::unique("made-quit-prompt")).show(ctx, |ui| {
+        ui.set_width(380.0);
+        ui.label(
+            RichText::new("Save changes before quitting?")
+                .font(FontId::proportional(13.5))
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.label(theme::micro(if documents.len() == 1 {
+            "This file has unsaved changes:".to_owned()
+        } else {
+            format!("These {} files have unsaved changes:", documents.len())
+        }));
+        if let Some(note) = note.as_deref() {
+            ui.label(theme::micro(note.to_owned()));
+        }
+        for document in &documents {
+            let name = document
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            ui.label(theme::mono(
+                truncate_end(&sanitize_display(&name, 120), 48),
+                11.5,
+                theme::TEXT_SECONDARY,
+            ))
+            .on_hover_text(sanitize_display(&document.path.display().to_string(), 600));
+        }
+        if !ids
+            .iter()
+            .any(|id| ctx.memory(|memory| memory.has_focus(*id)))
+        {
+            ctx.memory_mut(|memory| memory.request_focus(ids[0]));
+        }
+        ui.horizontal(|row| {
+            row.with_layout(egui::Layout::right_to_left(Align::Center), |row| {
+                if theme::primary_action(row, ids[0], "Save All", 26.0, !saving, theme::BG_CARD)
+                    .activated
+                    && !saving
+                {
+                    choice = Some(crate::app::QuitChoice::SaveAll);
+                }
+                if theme::secondary_action(row, ids[1], "Don't Save", 26.0, !saving, theme::BG_CARD)
+                    .activated
+                    && !saving
+                {
+                    choice = Some(crate::app::QuitChoice::DontSave);
+                }
+                if theme::ghost_action(row, ids[2], "Cancel", false, 26.0, theme::BG_CARD).activated
+                {
+                    choice = Some(crate::app::QuitChoice::Cancel);
+                }
+            });
+        });
+    });
+    if modal.should_close() && !saving {
+        choice = Some(crate::app::QuitChoice::Cancel);
+    }
+    if let Some(choice) = choice {
+        model.answer_quit(ctx, choice);
+    }
+}
+
+/// Whether `focused` is no widget, or one in `rect` of the layer of `ui`: not in
+/// a menu, a popup or a window over it.
+fn focus_is_in(ui: &Ui, focused: Option<egui::Id>, rect: egui::Rect) -> bool {
+    let Some(focused) = focused else {
+        return true;
+    };
+    ui.ctx()
+        .read_response(focused)
+        .is_some_and(|widget| widget.layer_id == ui.layer_id() && rect.intersects(widget.rect))
+}
+
 pub fn url_card_action_id(pane_id: &str, action: &str) -> egui::Id {
     egui::Id::unique(("made-url-card", pane_id, action))
 }
@@ -7232,6 +7653,7 @@ fn url_dialog_ui(
     layout: &Layout,
     card: &crate::url_open::UrlCard,
     pane_id: &str,
+    focus: Option<crate::url_open::UrlCardAction>,
 ) -> Option<crate::url_open::UrlCardAction> {
     use crate::url_open::UrlCardAction;
     // The scrim claims pointer input over the whole pane body, so a click
@@ -7323,6 +7745,14 @@ fn url_dialog_ui(
             if open.activated && armed {
                 action = Some(UrlCardAction::Open);
             }
+            if focus == Some(UrlCardAction::Open) {
+                theme::paint_focus_ring(
+                    row,
+                    open.response.rect,
+                    CornerRadius::same(6),
+                    theme::BG_CARD,
+                );
+            }
             let copy = theme::secondary_action(
                 row,
                 url_card_action_id(pane_id, "copy"),
@@ -7334,6 +7764,14 @@ fn url_dialog_ui(
             if copy.activated && settled {
                 action = Some(UrlCardAction::Copy);
             }
+            if focus == Some(UrlCardAction::Copy) {
+                theme::paint_focus_ring(
+                    row,
+                    copy.response.rect,
+                    CornerRadius::same(6),
+                    theme::BG_CARD,
+                );
+            }
             let dismiss = theme::ghost_action(
                 row,
                 url_card_action_id(pane_id, "dismiss"),
@@ -7344,6 +7782,14 @@ fn url_dialog_ui(
             );
             if dismiss.activated {
                 action = Some(UrlCardAction::Dismiss);
+            }
+            if focus == Some(UrlCardAction::Dismiss) {
+                theme::paint_focus_ring(
+                    row,
+                    dismiss.response.rect,
+                    CornerRadius::same(6),
+                    theme::BG_CARD,
+                );
             }
         },
     );
@@ -7904,6 +8350,11 @@ mod tests {
 
     #[test]
     fn command_enter_never_overrides_another_action_that_took_enter() {
+        if crate::isolated_home::isolated(
+            "ui::tests::command_enter_never_overrides_another_action_that_took_enter",
+        ) {
+            return;
+        }
         use crate::open_workspace::LaunchKind;
         let temp = tempfile::tempdir().unwrap();
         let picker = crate::workspace_picker::WorkspacePicker::new(temp.path()).unwrap();
@@ -8368,6 +8819,11 @@ mod tests {
 
     #[test]
     fn screen_rows_are_cached_until_the_tree_or_refresh_changes() {
+        if crate::isolated_home::isolated(
+            "ui::tests::screen_rows_are_cached_until_the_tree_or_refresh_changes",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         for index in 0..100 {
             std::fs::create_dir(temp.path().join(format!("dir-{index:03}"))).unwrap();
@@ -8403,6 +8859,9 @@ mod tests {
 
     #[test]
     fn picker_target_names_the_current_folder() {
+        if crate::isolated_home::isolated("ui::tests::picker_target_names_the_current_folder") {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let picker = crate::workspace_picker::WorkspacePicker::new(temp.path()).unwrap();
         let model = AppModel::from_launch(

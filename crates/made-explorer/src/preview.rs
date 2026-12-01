@@ -1,10 +1,12 @@
-//! Read-only preview loader with size and binary guards (Phase 2, tasks
-//! 2.7-2.8).
+//! Preview loader with size and binary guards (Phase 2, tasks 2.7-2.8).
 //!
 //! The preview size limit is 2 MiB and binary detection checks the first 8 KiB
-//! for a NUL byte. There is no write path or editor model in this module: every
-//! operation takes `&self` and returns owned display data. Do not add a
-//! write/save API here.
+//! for a NUL byte. The loader only reads: every operation takes `&self` and
+//! returns owned data. A text result also says whether the user can write the
+//! file and carries the [`FileVersion`] of the bytes it read, which an editor
+//! hands back to [`crate::save`] so a save can tell that the file changed.
+//! Writing lives in [`crate::save`], behind the same path guard; do not add a
+//! write path here.
 //!
 //! Reads go through [`PathGuard`] and therefore reject traversal, symlink
 //! escapes, and paths outside the active root. Files that change between the
@@ -14,14 +16,15 @@
 //! # Residual TOCTOU risk
 //!
 //! Canonicalization and `open` are separate filesystem operations. A same-user
-//! process can replace the canonical path with a symlink or FIFO after the
-//! guard check and before `File::open`. V1 accepts this residual risk: the
-//! threat model explicitly excludes a same-user attacker, and closing the race
-//! requires non-blocking opens plus opened-descriptor identity checks, which
-//! would be OS-specific code owned by `made-platform`. The metadata check below
-//! rejects a path that is *already* a FIFO or device without opening it, so
-//! ordinary previews cannot hang on non-regular files; it does not make the
-//! race atomic.
+//! process can replace the canonical path after the guard check and before the
+//! open. Swapping in a FIFO or device can no longer stall a worker: every open
+//! of a file here goes through `made_platform::open_regular_nonblocking` (or
+//! its writing counterpart), which cannot block and refuses what it opened
+//! unless it is a regular file. Swapping in a symlink is still the same-user
+//! residual of V1: the threat model excludes a same-user attacker, and closing
+//! that race needs opened-descriptor identity checks owned by `made-platform`.
+//! The metadata check below rejects a path that is *already* not a regular file
+//! before the open, which only saves the open.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -29,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use crate::paths::{PathError, PathGuard};
 use crate::root_switch::{RootGeneration, StaleGeneration};
+use crate::save::FileVersion;
 
 /// Maximum preview size, in bytes (2 MiB).
 pub const PREVIEW_SIZE_LIMIT: u64 = 2 * 1024 * 1024;
@@ -74,6 +78,11 @@ pub enum Preview {
         content: String,
         /// Content size in bytes.
         size: u64,
+        /// Whether the user can write the file. A file that cannot be written,
+        /// including one on a read-only filesystem, is shown read-only.
+        writable: bool,
+        /// Size, modification time and content hash of the bytes read.
+        version: FileVersion,
     },
     /// Binary file; raw content is intentionally absent.
     Binary {
@@ -161,6 +170,22 @@ impl Preview {
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Text { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for text the user can write. Every other result is not
+    /// editable.
+    #[must_use]
+    pub const fn is_writable(&self) -> bool {
+        matches!(self, Self::Text { writable: true, .. })
+    }
+
+    /// Returns the version stamp of the bytes read, for text only.
+    #[must_use]
+    pub const fn version(&self) -> Option<&FileVersion> {
+        match self {
+            Self::Text { version, .. } => Some(version),
             _ => None,
         }
     }
@@ -298,7 +323,7 @@ impl PreviewLoader {
             };
         }
 
-        let mut file = match File::open(&canonical) {
+        let mut file = match made_platform::open_regular_nonblocking(&canonical) {
             Ok(file) => file,
             Err(error) => return preview_from_io_error(&canonical, error),
         };
@@ -356,11 +381,14 @@ impl PreviewLoader {
         }
 
         let size = content.len() as u64;
+        let version = FileVersion::of_contents(&content, metadata.modified().ok());
         match String::from_utf8(content) {
             Ok(content) => Preview::Text {
+                writable: is_writable(&canonical),
                 path: canonical,
                 content,
                 size,
+                version,
             },
             Err(_) => Preview::InvalidUtf8 {
                 path: canonical,
@@ -369,6 +397,13 @@ impl PreviewLoader {
             },
         }
     }
+}
+
+/// Whether the user can write `path`: it can be opened for writing without
+/// truncating it. This sees permission bits, ACLs and read-only filesystems
+/// alike, and changes nothing on disk.
+fn is_writable(path: &Path) -> bool {
+    made_platform::open_writable_regular_nonblocking(path).is_ok()
 }
 
 fn read_up_to(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
@@ -428,4 +463,40 @@ fn binary_message(size: u64) -> String {
 
 fn invalid_utf8_message(size: u64) -> String {
     format!("File is not valid UTF-8 text ({size} bytes); the preview is unavailable.")
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::*;
+    #[cfg(unix)]
+    use std::sync::mpsc;
+    #[cfg(unix)]
+    use std::time::Duration;
+
+    /// Runs `work` on a thread and fails the test, instead of hanging it, when
+    /// it blocks.
+    #[cfg(unix)]
+    fn finishes<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(work());
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(3))
+            .expect("blocked on a pipe")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_swapped_in_for_a_file_is_not_writable_and_never_blocks_the_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("swapped.fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        assert!(!finishes(move || is_writable(&path)));
+    }
 }

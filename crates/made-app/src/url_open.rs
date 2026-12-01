@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use made_platform::open_url::{SafeUrl, UrlRequestSink, UrlToken};
+use made_platform::open_url::{SafeUrl, UrlRejection, UrlRequestSink, UrlToken};
 use made_platform::AppPaths;
 
 use crate::integrations::{browser_contribution, EnvContribution};
@@ -24,6 +24,27 @@ pub const REMOTE_WINDOW: Duration = Duration::from_millis(500);
 /// aimed at one URL cannot land on a replacement.
 pub const OPEN_ARM_DELAY: Duration = Duration::from_millis(400);
 
+/// What to tell the user about a web link of a document that was refused.
+pub fn rejection_notice(url: &str, rejection: UrlRejection) -> &'static str {
+    match rejection {
+        UrlRejection::Character if !url.is_ascii() => {
+            "This link has characters outside ASCII and was not opened. \
+             Copy its address from the source, or write it percent-encoded and its host in punycode."
+        }
+        UrlRejection::Character => {
+            "This link has a space or another character that is not allowed and was not opened."
+        }
+        UrlRejection::Empty => "This link is empty and was not opened.",
+        UrlRejection::TooLong => "This link is too long to review and was not opened.",
+        UrlRejection::Scheme => "Only http and https links can be opened.",
+        UrlRejection::Host => "This link has no valid host and was not opened.",
+        UrlRejection::UserInfo => {
+            "This link carries a user name or password and was not opened."
+        }
+        UrlRejection::Port => "This link has an invalid port and was not opened.",
+    }
+}
+
 /// Where a request came from. A remote card names its server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UrlOrigin {
@@ -31,7 +52,18 @@ pub enum UrlOrigin {
     Remote(String),
 }
 
-/// The one visible card of a pane.
+/// Which surface of the pane a card belongs to and covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardSurface {
+    /// Requested by a terminal child; covers the terminal body and takes no
+    /// keyboard input.
+    Terminal,
+    /// Requested by a link of a rendered document; covers the file view and is
+    /// operated by keyboard.
+    Document,
+}
+
+/// A card of a pane: the one visible card is the one of the visible surface.
 #[derive(Debug, Clone)]
 pub struct UrlCard {
     pub url: SafeUrl,
@@ -47,6 +79,16 @@ pub struct UrlCard {
 }
 
 impl UrlCard {
+    fn new(url: SafeUrl, origin: UrlOrigin, now: Instant) -> Self {
+        Self {
+            url,
+            origin,
+            offered_at: now,
+            painted_at: None,
+            reviewable: true,
+        }
+    }
+
     /// Whether the card has been seen for the arming delay. Copy needs it, so
     /// a click aimed at one dialog cannot land on a replacement that moved
     /// its buttons.
@@ -96,19 +138,44 @@ pub enum Offer {
     Refused,
 }
 
-/// The card state of one pane: at most one card, about one new card per
-/// window, duplicates of the visible card coalesced.
+/// The card state of one pane. A terminal-origin card and a document-origin
+/// card can both be pending; only the one of the visible surface is shown, so
+/// the pane never shows two. Between terminal-origin requests, duplicates of
+/// the pending card are coalesced and about one new card per window is
+/// allowed.
 #[derive(Debug, Default)]
 pub struct UrlPrompt {
     card: Option<UrlCard>,
+    document: Option<UrlCard>,
+    /// The action keyboard focus is on, for the document card.
+    document_focus: Option<UrlCardAction>,
+    /// The document card took keyboard focus since it last appeared.
+    document_focus_taken: bool,
     last_shown: Option<Instant>,
 }
 
 impl UrlPrompt {
+    /// The terminal-origin card.
     pub fn card(&self) -> Option<&UrlCard> {
         self.card.as_ref()
     }
 
+    /// The card of `surface`.
+    pub fn card_of(&self, surface: CardSurface) -> Option<&UrlCard> {
+        match surface {
+            CardSurface::Terminal => self.card.as_ref(),
+            CardSurface::Document => self.document.as_ref(),
+        }
+    }
+
+    fn slot(&mut self, surface: CardSurface) -> &mut Option<UrlCard> {
+        match surface {
+            CardSurface::Terminal => &mut self.card,
+            CardSurface::Document => &mut self.document,
+        }
+    }
+
+    /// Offer a request of a terminal child.
     pub fn offer(&mut self, url: SafeUrl, origin: UrlOrigin, now: Instant) -> Offer {
         if self
             .card
@@ -128,14 +195,52 @@ impl UrlPrompt {
             return Offer::Refused;
         }
         self.last_shown = Some(now);
-        self.card = Some(UrlCard {
-            url,
-            origin,
-            offered_at: now,
-            painted_at: None,
-            reviewable: true,
-        });
+        self.card = Some(UrlCard::new(url, origin, now));
         Offer::Shown
+    }
+
+    /// Offer a link the user activated in a rendered document. It replaces
+    /// only a pending document card, which then waits for its arming delay
+    /// again, and never a terminal card. A user's activation is not paced.
+    pub fn offer_document(&mut self, url: SafeUrl, origin: UrlOrigin, now: Instant) -> Offer {
+        self.document = Some(UrlCard::new(url, origin, now));
+        self.document_focus = Some(UrlCardAction::Dismiss);
+        self.document_focus_taken = false;
+        Offer::Shown
+    }
+
+    /// Whether the document card takes keyboard focus now: once, when it
+    /// appears, and on Dismiss whenever it comes back.
+    pub fn take_document_focus(&mut self) -> bool {
+        let takes =
+            self.document.is_some() && !std::mem::replace(&mut self.document_focus_taken, true);
+        if takes {
+            // Back on the card, the keyboard starts over on what opens nothing.
+            self.document_focus = Some(UrlCardAction::Dismiss);
+        }
+        takes
+    }
+
+    /// Something that owns the keyboard shows over the document card: it
+    /// appears again when that goes.
+    pub fn cover_document(&mut self) {
+        self.document_focus_taken = false;
+    }
+
+    /// Something else shows in place of the document card, which is armed
+    /// again once it is back.
+    pub fn hide_document(&mut self) {
+        self.cover_document();
+        if let Some(card) = self.document.as_mut() {
+            card.painted_at = None;
+        }
+    }
+
+    /// Remove a pending document card without acting on it, as when the file
+    /// view closes.
+    pub fn close_document(&mut self) {
+        self.document = None;
+        self.document_focus = None;
     }
 
     #[cfg(test)]
@@ -143,11 +248,16 @@ impl UrlPrompt {
         self.card.as_mut()
     }
 
-    /// Record whether the card's layout shows the whole host.
+    /// Record whether the terminal card's layout shows the whole host.
     /// When a card becomes reviewable again, the arming delay restarts, so
     /// the host the user is about to open has been on screen for it.
     pub fn set_reviewable(&mut self, reviewable: bool, now: Instant) {
-        if let Some(card) = self.card.as_mut() {
+        self.set_reviewable_of(CardSurface::Terminal, reviewable, now);
+    }
+
+    /// [`Self::set_reviewable`] for the card of `surface`.
+    pub fn set_reviewable_of(&mut self, surface: CardSurface, reviewable: bool, now: Instant) {
+        if let Some(card) = self.slot(surface).as_mut() {
             if reviewable && !card.reviewable && card.painted_at.is_some() {
                 card.painted_at = Some(now);
             }
@@ -155,29 +265,93 @@ impl UrlPrompt {
         }
     }
 
-    /// Record that the card is being painted; the first call arms the delay.
+    /// Record that the terminal card is being painted; the first call arms
+    /// the delay.
     pub fn mark_painted(&mut self, now: Instant) -> Option<&UrlCard> {
-        let card = self.card.as_mut()?;
-        card.painted_at.get_or_insert(now);
-        Some(card)
+        self.mark_painted_of(CardSurface::Terminal, now)
     }
 
-    /// Apply the user's action. Open before the card is armed does nothing.
+    /// [`Self::mark_painted`] for the card of `surface`. A card is marked only
+    /// while its surface is on screen, so one that waited in a hidden surface
+    /// is never armed before it is seen.
+    pub fn mark_painted_of(&mut self, surface: CardSurface, now: Instant) -> Option<&UrlCard> {
+        let card = self.slot(surface).as_mut()?;
+        card.painted_at.get_or_insert(now);
+        Some(&*card)
+    }
+
+    /// Apply the user's action to the terminal card. Open before the card is
+    /// armed does nothing.
     pub fn act(&mut self, action: UrlCardAction, now: Instant) -> Option<UrlEffect> {
-        let card = self.card.as_ref()?;
-        match action {
-            UrlCardAction::Open if !card.armed(now) => None,
-            UrlCardAction::Open => self.card.take().map(|card| UrlEffect::Open(card.url)),
-            UrlCardAction::Copy if !card.settled(now) => None,
-            UrlCardAction::Copy => self
-                .card
+        self.act_on(CardSurface::Terminal, action, now)
+    }
+
+    /// Apply the user's action to the card of `surface`.
+    pub fn act_on(
+        &mut self,
+        surface: CardSurface,
+        action: UrlCardAction,
+        now: Instant,
+    ) -> Option<UrlEffect> {
+        let slot = self.slot(surface);
+        let card = slot.as_ref()?;
+        let effect = match action {
+            UrlCardAction::Open if !card.armed(now) => return None,
+            UrlCardAction::Open => slot.take().map(|card| UrlEffect::Open(card.url)),
+            UrlCardAction::Copy if !card.settled(now) => return None,
+            UrlCardAction::Copy => slot
                 .take()
                 .map(|card| UrlEffect::Copy(card.url.as_str().to_owned())),
             UrlCardAction::Dismiss => {
-                self.card = None;
+                *slot = None;
                 None
             }
+        };
+        if surface == CardSurface::Document && self.document.is_none() {
+            self.document_focus = None;
         }
+        effect
+    }
+
+    /// The action keyboard focus is on, while a document card is pending.
+    /// `Dismiss` is focused first.
+    pub fn document_focus(&self) -> Option<UrlCardAction> {
+        self.document.as_ref().and(self.document_focus)
+    }
+
+    /// Tab (`reverse` false) or Shift+Tab: focus moves between the actions in
+    /// their visual order, Dismiss, Copy, Open, and wraps.
+    pub fn move_document_focus(&mut self, reverse: bool) {
+        const ORDER: [UrlCardAction; 3] = [
+            UrlCardAction::Dismiss,
+            UrlCardAction::Copy,
+            UrlCardAction::Open,
+        ];
+        if self.document.is_none() {
+            return;
+        }
+        let at = ORDER
+            .iter()
+            .position(|action| Some(*action) == self.document_focus)
+            .unwrap_or(0);
+        let next = if reverse {
+            (at + ORDER.len() - 1) % ORDER.len()
+        } else {
+            (at + 1) % ORDER.len()
+        };
+        self.document_focus = Some(ORDER[next]);
+    }
+
+    /// Enter or Space: run the focused action of the document card. Open does
+    /// nothing until the card is armed.
+    pub fn activate_document_focus(&mut self, now: Instant) -> Option<UrlEffect> {
+        let action = self.document_focus()?;
+        self.act_on(CardSurface::Document, action, now)
+    }
+
+    /// Escape: dismiss the document card.
+    pub fn escape_document(&mut self, now: Instant) {
+        self.act_on(CardSurface::Document, UrlCardAction::Dismiss, now);
     }
 }
 
@@ -286,6 +460,14 @@ impl PaneUrlOpen {
         }
     }
 
+    /// Offer a link the user activated in a rendered document. Returns whether
+    /// it is on the card.
+    pub fn offer_document(&mut self, url: SafeUrl, origin: UrlOrigin, now: Instant) -> bool {
+        self.prompt.offer_document(url, origin, now);
+        self.shown += 1;
+        true
+    }
+
     /// Drain this pane's sink. Returns how many new cards appeared.
     pub fn poll(&mut self, now: Instant) -> usize {
         let Some(sink) = self.sink.as_mut() else {
@@ -357,6 +539,64 @@ mod tests {
             None
         );
         assert!(prompt.card().is_none());
+    }
+
+    #[test]
+    fn a_refused_document_link_names_its_reason_and_never_the_url() {
+        let notice = |url: &str| rejection_notice(url, validate_url(url).unwrap_err());
+        for (url, needle) in [
+            ("https://example.com/\u{fc}", "outside ASCII"),
+            ("https://\u{e4}.example/", "punycode"),
+            ("https://example.com/a b", "a space"),
+            ("https://u:p@example.com/", "user name"),
+            ("https://example.com:x/", "port"),
+            ("https:///x", "host"),
+            ("ftp://example.com/", "http"),
+        ] {
+            let notice = notice(url);
+            assert!(notice.contains(needle), "{url}: {notice}");
+            assert!(!notice.contains("example"), "{notice}");
+        }
+        let long = format!("https://example.com/{}", "a".repeat(4000));
+        assert!(notice(&long).contains("too long"));
+    }
+
+    #[test]
+    fn a_document_card_takes_focus_when_it_appears_and_arms_anew_when_hidden() {
+        let start = Instant::now();
+        let mut prompt = UrlPrompt::default();
+        assert!(!prompt.take_document_focus(), "no card");
+        prompt.offer_document(url("https://a.example/"), UrlOrigin::Local, start);
+        assert!(prompt.take_document_focus());
+        assert!(!prompt.take_document_focus(), "once");
+        prompt.move_document_focus(false);
+        prompt.move_document_focus(false);
+        assert_eq!(prompt.document_focus(), Some(UrlCardAction::Open));
+        assert!(!prompt.take_document_focus());
+        assert_eq!(prompt.document_focus(), Some(UrlCardAction::Open), "kept");
+        prompt.cover_document();
+        assert!(prompt.take_document_focus(), "when it appears again");
+        assert_eq!(
+            prompt.document_focus(),
+            Some(UrlCardAction::Dismiss),
+            "from the start"
+        );
+        prompt.mark_painted_of(CardSurface::Document, start);
+        prompt.hide_document();
+        let later = start + OPEN_ARM_DELAY;
+        assert_eq!(
+            prompt.act_on(CardSurface::Document, UrlCardAction::Open, later),
+            None,
+            "hidden, it is not armed"
+        );
+        prompt.mark_painted_of(CardSurface::Document, later);
+        assert!(prompt
+            .act_on(
+                CardSurface::Document,
+                UrlCardAction::Open,
+                later + OPEN_ARM_DELAY
+            )
+            .is_some());
     }
 
     #[test]
@@ -439,6 +679,159 @@ mod tests {
             prompt.act(UrlCardAction::Open, seen + OPEN_ARM_DELAY),
             Some(UrlEffect::Open(url("https://a.example/")))
         );
+    }
+
+    #[test]
+    fn a_document_card_has_its_own_origin_and_keyboard_focus_starts_on_dismiss() {
+        let start = Instant::now();
+        let mut prompt = UrlPrompt::default();
+        assert_eq!(prompt.document_focus(), None);
+        let remote = UrlOrigin::Remote("build-box".into());
+        prompt.offer_document(url("https://example.com/docs"), remote.clone(), start);
+        let card = prompt.card_of(CardSurface::Document).unwrap();
+        assert_eq!(card.origin, remote, "a remote tab's card names its server");
+        assert!(prompt.card().is_none(), "no terminal card appeared");
+        assert_eq!(prompt.document_focus(), Some(UrlCardAction::Dismiss));
+    }
+
+    #[test]
+    fn tab_and_shift_tab_cycle_the_actions_and_enter_on_open_waits_for_arming() {
+        let start = Instant::now();
+        let mut prompt = UrlPrompt::default();
+        prompt.offer_document(url("https://example.com/"), UrlOrigin::Local, start);
+        prompt.mark_painted_of(CardSurface::Document, start);
+        let order = |prompt: &UrlPrompt| prompt.document_focus().unwrap();
+        prompt.move_document_focus(false);
+        assert_eq!(order(&prompt), UrlCardAction::Copy);
+        prompt.move_document_focus(false);
+        assert_eq!(order(&prompt), UrlCardAction::Open);
+        prompt.move_document_focus(false);
+        assert_eq!(order(&prompt), UrlCardAction::Dismiss, "wraps");
+        prompt.move_document_focus(true);
+        assert_eq!(order(&prompt), UrlCardAction::Open, "Shift+Tab goes back");
+        // Enter on Open before the delay does nothing and keeps the card.
+        assert_eq!(prompt.activate_document_focus(start), None);
+        assert!(prompt.card_of(CardSurface::Document).is_some());
+        // After it, Enter opens and removes the card.
+        assert_eq!(
+            prompt.activate_document_focus(start + OPEN_ARM_DELAY),
+            Some(UrlEffect::Open(url("https://example.com/")))
+        );
+        assert!(prompt.card_of(CardSurface::Document).is_none());
+        assert_eq!(prompt.document_focus(), None);
+    }
+
+    #[test]
+    fn escape_dismisses_a_document_card_and_enter_on_dismiss_opens_nothing() {
+        let start = Instant::now();
+        let mut prompt = UrlPrompt::default();
+        prompt.offer_document(url("https://example.com/"), UrlOrigin::Local, start);
+        prompt.escape_document(start);
+        assert!(prompt.card_of(CardSurface::Document).is_none());
+        prompt.offer_document(url("https://example.com/"), UrlOrigin::Local, start);
+        assert_eq!(
+            prompt.activate_document_focus(start + OPEN_ARM_DELAY),
+            None,
+            "Dismiss opens nothing"
+        );
+        assert!(prompt.card_of(CardSurface::Document).is_none());
+    }
+
+    #[test]
+    fn one_visible_card_per_pane_with_both_origins_pending() {
+        let start = Instant::now();
+        let mut prompt = UrlPrompt::default();
+        // A terminal request arrives while the file view covers the terminal:
+        // it stays pending and unarmed, because nothing paints it.
+        assert_eq!(
+            prompt.offer(url("https://terminal.example/"), UrlOrigin::Local, start),
+            Offer::Shown
+        );
+        assert!(prompt.card().unwrap().painted_at.is_none());
+        // The user activates two document links: the second replaces only the
+        // document card and waits for its arming delay again.
+        let later = start + Duration::from_secs(5);
+        prompt.offer_document(url("https://one.example/"), UrlOrigin::Local, later);
+        prompt.mark_painted_of(CardSurface::Document, later);
+        assert!(prompt
+            .card_of(CardSurface::Document)
+            .unwrap()
+            .armed(later + OPEN_ARM_DELAY));
+        prompt.offer_document(
+            url("https://two.example/"),
+            UrlOrigin::Local,
+            later + OPEN_ARM_DELAY,
+        );
+        let replaced = prompt.card_of(CardSurface::Document).unwrap();
+        assert_eq!(replaced.url, url("https://two.example/"));
+        assert!(replaced.painted_at.is_none(), "re-armed");
+        assert_eq!(
+            prompt.card().unwrap().url,
+            url("https://terminal.example/"),
+            "the terminal card is untouched"
+        );
+        assert_eq!(prompt.document_focus(), Some(UrlCardAction::Dismiss));
+        // Closing the file view removes the document card and nothing else;
+        // the terminal card is then painted and arms from that first paint.
+        prompt.close_document();
+        assert!(prompt.card_of(CardSurface::Document).is_none());
+        let shown = later + Duration::from_secs(10);
+        assert!(
+            !prompt.card().unwrap().armed(shown),
+            "not armed before seen"
+        );
+        prompt.mark_painted(shown);
+        assert!(!prompt.card().unwrap().armed(shown));
+        assert!(prompt.card().unwrap().armed(shown + OPEN_ARM_DELAY));
+    }
+
+    #[test]
+    fn a_document_request_while_a_terminal_card_is_shown_leaves_it_unchanged() {
+        let start = Instant::now();
+        let mut prompt = UrlPrompt::default();
+        prompt.offer(url("https://terminal.example/"), UrlOrigin::Local, start);
+        prompt.mark_painted(start);
+        prompt.offer_document(url("https://doc.example/"), UrlOrigin::Local, start);
+        let armed_at = start + OPEN_ARM_DELAY;
+        assert!(
+            prompt.card().unwrap().armed(armed_at),
+            "the terminal card keeps its arming"
+        );
+        prompt.close_document();
+        assert_eq!(
+            prompt.act(UrlCardAction::Open, armed_at),
+            Some(UrlEffect::Open(url("https://terminal.example/")))
+        );
+    }
+
+    #[test]
+    fn terminal_origin_coalescing_and_refusal_are_unchanged_beside_a_document_card() {
+        let start = Instant::now();
+        let mut prompt = UrlPrompt::default();
+        let a = url("https://a.example/");
+        assert_eq!(
+            prompt.offer(a.clone(), UrlOrigin::Local, start),
+            Offer::Shown
+        );
+        prompt.offer_document(url("https://doc.example/"), UrlOrigin::Local, start);
+        let soon = start + Duration::from_millis(100);
+        assert_eq!(prompt.offer(a, UrlOrigin::Local, soon), Offer::Coalesced);
+        assert_eq!(
+            prompt.offer(url("https://b.example/"), UrlOrigin::Local, soon),
+            Offer::Refused,
+            "a document card does not reset the terminal window"
+        );
+    }
+
+    #[test]
+    fn document_requests_count_without_recording_a_url() {
+        let mut pane = PaneUrlOpen::default();
+        assert!(pane.offer_document(
+            url("https://doc.example/secret"),
+            UrlOrigin::Local,
+            Instant::now()
+        ));
+        assert_eq!(pane.counts(), (1, 0));
     }
 
     #[test]

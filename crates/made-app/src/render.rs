@@ -73,6 +73,103 @@ pub(crate) const TERMINAL_FACES: [(&str, &[u8]); 2] = [
     ),
 ];
 
+/// Egui family of body text in rendered documents.
+pub const DOCUMENT_FAMILY: &str = "document";
+/// Egui family of strong text in rendered documents.
+pub const DOCUMENT_BOLD_FAMILY: &str = "document-bold";
+/// Egui family of emphasized text in rendered documents.
+pub const DOCUMENT_ITALIC_FAMILY: &str = "document-italic";
+/// Egui family of strong, emphasized text in rendered documents.
+pub const DOCUMENT_BOLD_ITALIC_FAMILY: &str = "document-bold-italic";
+
+/// One face of the rendered-document families: the family it leads, its font
+/// data key and its bytes. The names live here and in `document_font` only, so
+/// the document typeface changes in one place. `slanted` is `true` when the
+/// face itself is slanted, so egui must not slant it again.
+pub(crate) struct DocumentFace {
+    pub family: &'static str,
+    pub face: Option<(&'static str, &'static [u8])>,
+    pub slanted: bool,
+}
+
+/// The regular, bold, italic and bold italic document faces: Inter 4.1,
+/// bundled unmodified in `assets/document-fonts/`. Each family ends with
+/// egui's proportional chain so text Inter lacks still draws.
+pub(crate) const DOCUMENT_FACES: [DocumentFace; 4] = [
+    DocumentFace {
+        family: DOCUMENT_FAMILY,
+        face: Some((
+            "Inter-Regular",
+            include_bytes!("../assets/document-fonts/Inter-Regular.ttf"),
+        )),
+        slanted: false,
+    },
+    DocumentFace {
+        family: DOCUMENT_BOLD_FAMILY,
+        face: Some((
+            "Inter-Bold",
+            include_bytes!("../assets/document-fonts/Inter-Bold.ttf"),
+        )),
+        slanted: false,
+    },
+    DocumentFace {
+        family: DOCUMENT_ITALIC_FAMILY,
+        face: Some((
+            "Inter-Italic",
+            include_bytes!("../assets/document-fonts/Inter-Italic.ttf"),
+        )),
+        slanted: true,
+    },
+    DocumentFace {
+        family: DOCUMENT_BOLD_ITALIC_FAMILY,
+        face: Some((
+            "Inter-BoldItalic",
+            include_bytes!("../assets/document-fonts/Inter-BoldItalic.ttf"),
+        )),
+        slanted: true,
+    },
+];
+
+/// SVG text faces: DejaVu Sans and Sans Bold, bundled unmodified. They are
+/// the only fonts an SVG can use; no system or workspace font is ever read.
+pub(crate) const SVG_FONT_FACES: [(&str, &[u8]); 2] = [
+    (
+        "DejaVuSans",
+        include_bytes!("../assets/document-fonts/DejaVuSans.ttf"),
+    ),
+    (
+        "DejaVuSans-Bold",
+        include_bytes!("../assets/document-fonts/DejaVuSans-Bold.ttf"),
+    ),
+];
+
+/// The font of rendered-document text at `size` points.
+pub fn document_font(size: f32, bold: bool, italic: bool) -> FontId {
+    let family = match (bold, italic) {
+        (false, false) => DOCUMENT_FAMILY,
+        (true, false) => DOCUMENT_BOLD_FAMILY,
+        (false, true) => DOCUMENT_ITALIC_FAMILY,
+        (true, true) => DOCUMENT_BOLD_ITALIC_FAMILY,
+    };
+    FontId::new(size, FontFamily::Name(family.into()))
+}
+
+/// Whether text in `document_font(.., bold, italic)` needs egui's synthetic
+/// slant: true when emphasis is asked for and the face is not itself slanted.
+pub fn document_font_needs_synthetic_slant(bold: bool, italic: bool) -> bool {
+    if !italic {
+        return false;
+    }
+    let family = if bold {
+        DOCUMENT_BOLD_ITALIC_FAMILY
+    } else {
+        DOCUMENT_ITALIC_FAMILY
+    };
+    !DOCUMENT_FACES
+        .iter()
+        .any(|face| face.family == family && face.face.is_some() && face.slanted)
+}
+
 /// The terminal grid font at `size` points.
 pub fn terminal_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(TERMINAL_FONT_FAMILY.into()))
@@ -80,8 +177,9 @@ pub fn terminal_font(size: f32) -> FontId {
 
 /// Register the [`TERMINAL_FONT_FAMILY`] family: DejaVu Sans Mono, the
 /// Iosevka Term Extended symbols subset, then egui's monospace chain (Hack and
-/// its fallbacks). The UI families are unchanged. Call once per context,
-/// before terminal text is laid out.
+/// its fallbacks). The rendered-document families are registered with it. The
+/// UI families are unchanged. Call once per context, before terminal text is
+/// laid out.
 pub fn install_terminal_font(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let mut family = Vec::new();
@@ -101,7 +199,33 @@ pub fn install_terminal_font(ctx: &egui::Context) {
     fonts
         .families
         .insert(FontFamily::Name(TERMINAL_FONT_FAMILY.into()), family);
+    install_document_families(&mut fonts);
     ctx.set_fonts(fonts);
+}
+
+/// Register the rendered-document families: each leads with its bundled face
+/// when it has one and ends with egui's proportional chain, so text in any
+/// language still draws. Only the rendered view uses them.
+fn install_document_families(fonts: &mut FontDefinitions) {
+    for face in &DOCUMENT_FACES {
+        let mut family = Vec::new();
+        if let Some((name, bytes)) = face.face {
+            fonts
+                .font_data
+                .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+            family.push(name.to_owned());
+        }
+        family.extend(
+            fonts
+                .families
+                .get(&FontFamily::Proportional)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        fonts
+            .families
+            .insert(FontFamily::Name(face.family.into()), family);
+    }
 }
 
 /// Padding between the pane edge and the first cell.

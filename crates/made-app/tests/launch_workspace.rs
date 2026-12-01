@@ -1,5 +1,9 @@
 //! Launch tests: explicit workspace argument, terminal cwd, and explorer root.
 
+mod isolated_home;
+
+use isolated_home::isolated;
+
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -125,6 +129,9 @@ fn explorer_tree_root_matches_the_launch_plan() {
 
 #[test]
 fn terminal_shell_starts_in_the_workspace_folder() {
+    if isolated("terminal_shell_starts_in_the_workspace_folder") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = fixture(&temp);
     let canonical = fs::canonicalize(&root).unwrap();
@@ -212,6 +219,9 @@ fn an_explicit_workspace_overrides_the_default_home() {
 
 #[test]
 fn picker_selection_shows_only_the_picker_until_confirmed() {
+    if isolated("picker_selection_shows_only_the_picker_until_confirmed") {
+        return;
+    }
     let mut launch = WorkspaceLaunch::from_selection(WorkspaceSelection::Picker);
     assert_eq!(launch.surfaces(), Surfaces::Picker);
     assert_eq!(launch.source(), WorkspaceSource::Picker);
@@ -488,8 +498,11 @@ fn the_claude_code_target_starts_the_detected_absolute_path_with_no_arguments() 
 /// beside the test executable. Returns `true` in the parent.
 #[cfg(unix)]
 fn isolated_claude_launch(name: &str) -> bool {
+    use isolated_home::bounded_child::BoundedOutput as _;
+
     use std::os::unix::fs::PermissionsExt;
     if std::env::var_os("MADE_CLAUDE_LAUNCH_CHILD").is_some() {
+        isolated_home::private_home::require();
         return false;
     }
     let home = tempfile::tempdir().unwrap();
@@ -523,7 +536,9 @@ fn isolated_claude_launch(name: &str) -> bool {
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    isolated_home::private_home::mark(&mut command, home.path());
+    let output = command
         .args(["--exact", name, "--nocapture"])
         .env("MADE_CLAUDE_LAUNCH_CHILD", "1")
         .env("HOME", home.path())
@@ -542,10 +557,9 @@ fn isolated_claude_launch(name: &str) -> bool {
         .env(SPOOL, "/inherited/other-tab/claude/1-x/tab.jsonl")
         .env_remove(made_bridge::config::CONFIG_CONTENT_ENV)
         .env_remove(made_platform::SHELL_ENV)
-        .output()
-        .unwrap();
+        .bounded_output(None);
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -880,6 +894,9 @@ fn open_workspace_launches_start_in_the_chosen_folder_and_change_only_the_cwd() 
 
 #[test]
 fn an_invalid_launch_path_keeps_the_screen_and_starts_nothing() {
+    if isolated("an_invalid_launch_path_keeps_the_screen_and_starts_nothing") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let missing = temp.path().join("vanished");
     let file = temp.path().join("file.txt");

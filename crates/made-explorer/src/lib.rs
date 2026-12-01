@@ -1,5 +1,5 @@
-//! Explorer domain: lazy tree, filesystem watcher, path guard, and read-only
-//! preview.
+//! Explorer domain: lazy tree, filesystem watcher, path guard, preview loader,
+//! document model, and guarded save.
 //!
 //! The explorer has no OpenCode dependency. It receives an active workspace root
 //! and a root generation from `made-app` and reports tree and preview state
@@ -17,7 +17,13 @@
 //! the workspace. Directory loads read exactly one directory, preview reads are
 //! capped at 2 MiB and binary-guarded, highlighting is capped at
 //! [`highlight::HIGHLIGHT_SIZE_LIMIT`] so it stays off the hot path for large
-//! files, and there is no write/save API anywhere in this crate.
+//! files. The workspace writes in this crate are [`save::save_file`], an
+//! explicit, all-or-nothing save of one document, the guarded, explicit
+//! create, rename and move operations of [`file_ops`], and the guarded
+//! permanent delete of [`permanent_delete`], which removes an entry and its
+//! contents and never follows a symlink. All of them act only behind the
+//! owning root's guard, on an explicit user action; the preview loader, tree
+//! and watcher never write.
 //!
 //! # Thread safety
 //!
@@ -33,21 +39,39 @@
 //! Results carry the root generation they were started with. Apply loads and
 //! events through the model APIs so older work is rejected after a root switch.
 
+pub mod document;
+pub mod file_ops;
 pub mod highlight;
+#[cfg(feature = "markup")]
+pub mod markup;
+pub mod media;
 pub mod paths;
+pub mod permanent_delete;
 pub mod preview;
 pub mod preview_refresh;
 pub mod root_switch;
+pub mod save;
 pub mod tree;
 pub mod watch;
 
+pub use document::{Document, LineEnding, LineEndingStyle, PreparedSave};
+pub use file_ops::{
+    validate_name, FileOpDone, FileOpError, FileOpOutcome, FileOps, NameError, NameRules,
+};
 pub use highlight::HIGHLIGHT_SIZE_LIMIT;
 pub use paths::{PathError, PathGuard};
+pub use permanent_delete::{
+    PartialDelete, PermanentDelete, PermanentDeleteError, PermanentDeleteOutcome, Removed,
+};
 pub use preview::{Preview, PreviewKind, PreviewLoader, BINARY_SNIFF_LEN, PREVIEW_SIZE_LIMIT};
 pub use preview_refresh::{
-    PreviewError, PreviewRefresh, PreviewRefreshEvent, PreviewRefresher, PreviewSelection,
+    pause_watches_under, watched_directories_under, DocumentState, PreviewError, PreviewRefresh,
+    PreviewRefreshEvent, PreviewRefresher, PreviewSelection, RefreshOutcome, WatchPause,
 };
 pub use root_switch::{GenerationGate, RootGeneration, StaleGeneration};
+pub use save::{
+    save_file, DiskState, FileSaver, FileVersion, SaveError, SavedFile, SAVE_SIZE_LIMIT,
+};
 pub use tree::{
     DirListing, DirRequest, EntryKind, TreeEntry, TreeError, TreeModel, TreeRow, TreeUpdate,
     MAX_DIR_ENTRIES, MAX_TREE_DEPTH, MAX_TREE_ROWS,
@@ -65,6 +89,8 @@ mod tests {
     fn public_values_honor_the_documented_threading_contract() {
         assert_send_sync::<PathGuard>();
         assert_send_sync::<PreviewLoader>();
+        assert_send_sync::<FileSaver>();
+        assert_send_sync::<Document>();
         assert_send_sync::<highlight::Highlighter>();
         assert_send_sync::<RootGeneration>();
         assert_send::<TreeModel>();

@@ -61,7 +61,9 @@ jobs:
   test:
     name: Build and test (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # Leaves the Linux test step below its own limit plus a build without a
+    # cache; the macOS jobs take about 35 minutes.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -111,15 +113,22 @@ jobs:
       - name: Build the workspace
         run: cargo build --workspace --locked --target ${{ matrix.target }}
 
+      # A test that hangs on Windows fails this step instead of the whole job:
+      # the step takes about 19 minutes there (6 of test builds, 12 of tests),
+      # a hung child of a test is reported after 10 (`bounded_child`), and the
+      # steps before it take 4 of the job's 75. Linux has its own limit below.
       - name: Test the workspace
+        timeout-minutes: ${{ runner.os == 'Windows' && 45 || 75 }}
         shell: bash
         run: |
           set -euo pipefail
           if [ "$RUNNER_OS" = "Linux" ]; then
             # Serial Linux runs keep the real-PTY and detached-process cases
             # from contending for the same process groups. `timeout` turns a
-            # hung test into a released log instead of a 45-minute job timeout.
-            timeout 1200 cargo test --workspace --locked --no-fail-fast \
+            # hung test into a released log instead of a job timeout. Serial,
+            # the step is estimated at up to 2000 s (205 s of test builds, 981 s
+            # up to made-platform, about 800 s of made-remote after it).
+            timeout 2700 cargo test --workspace --locked --no-fail-fast \
               --target "${{ matrix.target }}" -- --test-threads=1 --nocapture
           else
             cargo test --workspace --locked --no-fail-fast --target "${{ matrix.target }}"

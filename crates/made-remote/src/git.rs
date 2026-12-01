@@ -1,4 +1,8 @@
-//! Shared read-only Git observer. No mutation or arbitrary argv entry point.
+//! Shared Git observer: the closed read-only command set and the hardened
+//! runner. The only writes are the fixed branch operations of
+//! [`crate::git_branch`] and the fixed discard operations of
+//! [`crate::git_discard`], run by the same runner; there is no arbitrary argv
+//! entry point.
 use made_platform::ChildPipe;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -6,7 +10,9 @@ use std::{
     fmt, fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    sync::{atomic::AtomicBool, Mutex, OnceLock, PoisonError},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -26,6 +32,107 @@ const STATUS_ARGS: &[&str] = &[
     "--",
     ".",
 ];
+// Change diffs. Each template ends where the file operands begin (after `--`),
+// so an operand can never be read as an option. The common switches pin the
+// output shape against user and repository configuration: no external diff
+// and no textconv conversion, no color, fixed `a/` and `b/` prefixes, three
+// context lines, and the same `--ignore-submodules=dirty` as status so a
+// submodule worktree is never entered; a submodule change shows as its two
+// commit ids.
+const DIFF_STAGED_ARGS: &[&str] = &[
+    "diff",
+    "--cached",
+    "-M",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=3",
+    "--ignore-submodules=dirty",
+    "--submodule=short",
+    "--",
+];
+const DIFF_WORKING_TREE_ARGS: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=3",
+    "--ignore-submodules=dirty",
+    "--submodule=short",
+    "--",
+];
+const DIFF_UNTRACKED_ARGS: &[&str] = &[
+    "diff",
+    "--no-index",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=3",
+    "--ignore-submodules=dirty",
+    "--submodule=short",
+    "--",
+    "/dev/null",
+];
+// Branch list: local heads and remote-tracking refs with the symbolic target
+// of a symbolic ref (a remote's `HEAD`) and each branch's upstream. Reads only
+// refs already in the repository; nothing is fetched. A record is
+// `refname NUL symref NUL upstream`, one per line.
+const BRANCH_LIST_ARGS: &[&str] = &[
+    "for-each-ref",
+    "--format=%(refname)%00%(symref)%00%(upstream)",
+    "refs/heads/",
+    "refs/remotes/",
+];
+// The checked-out branch, also on a branch with no commit yet. Exits 1 on a
+// detached HEAD.
+const BRANCH_CURRENT_ARGS: &[&str] = &["symbolic-ref", "--short", "-q", "HEAD"];
+// The configured remote names, one per line. Lists configuration only; it
+// contacts no remote. Needed to split `refs/remotes/<remote>/<branch>` exactly,
+// because a remote name may contain `/`.
+const REMOTE_LIST_ARGS: &[&str] = &["remote"];
+// The names of configuration-defined hooks (`hook.<name>.command`, git 2.54 and
+// later). Reading configuration runs no program.
+const HOOK_CONFIG_ARGS: &[&str] = &["config", "--name-only", "--get-regexp", r"^hook\."];
+// Recoverability of a deletion. The first lists every tracked path under the
+// operand with git's flags: the tag (`H` cached, `h` assume-unchanged, `S`
+// skip-worktree, `M` unmerged, ...), the mode (`160000` is a submodule) and
+// the stage (non-zero is a conflict). The second lists every path under the
+// operand that is modified, staged, conflicted, untracked or ignored; for a
+// tracked, unmodified entry it prints nothing. Both only read; neither refreshes
+// the index.
+const RECOVER_FILES_ARGS: &[&str] = &["ls-files", "-v", "-s", "-z", "--"];
+const RECOVER_STATUS_ARGS: &[&str] = &[
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+    "--ignored=matching",
+    "--ignore-submodules=dirty",
+    "--",
+];
+// The superproject's working tree when the current one is a submodule's, and
+// nothing when it is not. Reads only.
+const SUPERPROJECT_ARGS: &[&str] = &["rev-parse", "--show-superproject-working-tree"];
+// The repository's object format (`sha1` or `sha256`), which picks the empty
+// tree of an unborn unstage. Git before 2.29 does not know the option and
+// prints it back as an argument with exit status 0. Reads only.
+const OBJECT_FORMAT_ARGS: &[&str] = &["rev-parse", "--show-object-format"];
+// Usage text of `restore`, which lists `--pathspec-from-file` when git has it
+// (git 2.25 and later). Prints usage and exits 129 without touching the
+// repository. Reads only.
+const RESTORE_USAGE_ARGS: &[&str] = &["restore", "-h"];
+// Whether objects are present, and of which type and size, one name per line on
+// standard input. Prints no content, applies no conversion and fetches nothing.
+const OBJECT_CHECK_ARGS: &[&str] = &["cat-file", "--batch-check"];
+// The raw content of one file object, whose validated id follows: read only to
+// tell whether it can be read, its output is not used.
+const OBJECT_CONTENT_ARGS: &[&str] = &["cat-file", "blob"];
 const FILTER_DRIVERS_UNSCOPED_ARGS: &[&str] = &[
     "config",
     "--name-only",
@@ -68,6 +175,10 @@ const HARDENED_CONFIG: &[&str] = &[
     "protocol.ftps.allow=never",
     "protocol.ext.allow=never",
     "protocol.fd.allow=never",
+    // A bare repository found inside a working tree (an embedded `*.git`
+    // folder) is not used unless it is named explicitly. Git before 2.38 does
+    // not know it: see [`bare_repository_above`].
+    "safe.bareRepository=explicit",
 ];
 
 /// Inherited variables that would redirect a read to another repository,
@@ -91,8 +202,82 @@ const SCRUBBED_ENV: &[&str] = &[
     "GIT_DIFF_OPTS",
     "GIT_EXEC_PATH",
     "GIT_ATTR_SOURCE",
+    // Replacement refs, and discovery limits that would stop git from finding
+    // the repository the read or write is aimed at.
+    "GIT_REPLACE_REF_BASE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    // Diff pathspecs are literal; a global pathspec mode would contradict that.
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
 ];
-const SCRUBBED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
+/// `GIT_TRACE`, `GIT_TRACE2*`, `GIT_TRACE_*` write to files or descriptors the
+/// environment names; `GIT_REDIRECT_*` replaces the standard handles of Git for
+/// Windows, on which the path and object lists of a discard travel.
+const SCRUBBED_ENV_PREFIXES: &[&str] = &[
+    "GIT_CONFIG_KEY_",
+    "GIT_CONFIG_VALUE_",
+    "GIT_TRACE",
+    "GIT_REDIRECT_",
+];
+
+/// The value of `GIT_ALLOW_PROTOCOL` of every process: one transport name that
+/// does not exist and that no repository can predict, so git refuses every
+/// transport, including one the repository's own configuration allows. Letters
+/// and digits only (a `:` would separate names), 128 bits from the operating
+/// system, new at each start. An empty value would allow a transport whose name
+/// is empty, and a fixed one a transport the repository names like it.
+fn allowed_protocol() -> Result<&'static str, GitRunError> {
+    static NAME: OnceLock<String> = OnceLock::new();
+    if let Some(name) = NAME.get() {
+        return Ok(name);
+    }
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random)
+        .map_err(|error| GitRunError::Spawn(io::Error::other(error.to_string())))?;
+    let name = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(NAME.get_or_init(|| name))
+}
+
+/// Added to [`HARDENED_CONFIG`] for a write.
+///
+/// - `core.hooksPath` pointing at the null device
+///   ([`made_platform::NULL_DEVICE`]): git looks for every hook
+///   (`post-checkout`, `reference-transaction`, ...) below that path, finds
+///   none, and ignores the repository's own hooks directory.
+/// - `submodule.recurse=false`: a switch never fetches or checks out a
+///   submodule.
+pub(crate) const WRITE_CONFIG: &[&str] = &["submodule.recurse=false"];
+
+/// Added to [`HARDENED_CONFIG`] for every process of a discard, reads included:
+/// git refuses names that NTFS or HFS+ would read as its own files, whatever
+/// the repository configures, because either filesystem may be behind the
+/// working tree on any platform.
+const DISCARD_CONFIG: &[&str] = &["core.protectNTFS=true", "core.protectHFS=true"];
+
+/// How long the pipes of git may stay open after git exited before what is
+/// left of its process group is killed.
+const PIPE_GRACE: Duration = Duration::from_millis(200);
+
+/// How much one pass takes from one pipe before git's exit, the abort and the
+/// deadline are looked at again: whoever fills the pipe faster than it is read
+/// would otherwise hide them.
+const PASS_BYTES: usize = 1024 * 1024;
+
+/// How long to wait for the pipes after git exited before giving up on them.
+const PIPE_ABANDON: Duration = Duration::from_secs(2);
+
+/// Inherited variables a write must not honor: credential prompts, remote
+/// shell commands and editors (transports are disallowed, so no credential
+/// is ever needed).
+const WRITE_SCRUBBED_ENV: &[&str] = &[
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_PROXY_COMMAND",
+];
 
 /// Environment variable that overrides the git executable in Made's local app.
 ///
@@ -125,6 +310,20 @@ pub const READ_ONLY_GIT_ARGUMENTS: &[&[&str]] = &[
     STATUS_ARGS,
     FILTER_DRIVERS_ARGS,
     FILTER_DRIVERS_UNSCOPED_ARGS,
+    DIFF_STAGED_ARGS,
+    DIFF_WORKING_TREE_ARGS,
+    DIFF_UNTRACKED_ARGS,
+    BRANCH_LIST_ARGS,
+    BRANCH_CURRENT_ARGS,
+    REMOTE_LIST_ARGS,
+    HOOK_CONFIG_ARGS,
+    RECOVER_FILES_ARGS,
+    RECOVER_STATUS_ARGS,
+    SUPERPROJECT_ARGS,
+    OBJECT_FORMAT_ARGS,
+    RESTORE_USAGE_ARGS,
+    OBJECT_CHECK_ARGS,
+    OBJECT_CONTENT_ARGS,
 ];
 
 /// Read-only git command surface.
@@ -167,11 +366,55 @@ pub enum GitCommand {
     /// without scope, read only when git predates `--show-scope`. Every
     /// driver it names is disabled.
     FilterDriversUnscoped,
+    /// `diff --cached -M ... --`: the staged version against the last
+    /// commit. Run through [`GitRunner::read_diff`], which appends the file
+    /// operands after the trailing `--`.
+    DiffStaged,
+    /// `diff ... --`: the working-tree file against the staged version.
+    /// Its working-tree comparison follows the filter-driver rules of
+    /// [`Self::Status`].
+    DiffWorkingTree,
+    /// `diff --no-index ... -- /dev/null`: an untracked file as entirely
+    /// added. Follows the same filter-driver rules.
+    DiffUntracked,
+    /// `for-each-ref --format=... refs/heads/ refs/remotes/`: the branch
+    /// list. Run through [`GitRunner::read_branches`].
+    BranchList,
+    /// `symbolic-ref --short -q HEAD`: the current branch name.
+    BranchCurrent,
+    /// `remote`: the configured remote names.
+    RemoteList,
+    /// `config --name-only --get-regexp '^hook\.'`: the names of hooks defined
+    /// in configuration, each disabled by a branch write.
+    HookConfig,
+    /// `ls-files -v -s -z --`: the tracked paths under an operand with their
+    /// flags, mode and stage. Run through [`GitRunner::recoverability`].
+    RecoverFiles,
+    /// `status --porcelain=v1 -z --untracked-files=all --ignored=matching
+    /// --ignore-submodules=dirty --`: everything under an operand that is not
+    /// tracked and unmodified. Follows the filter-driver rules of
+    /// [`Self::Status`].
+    RecoverStatus,
+    /// `rev-parse --show-superproject-working-tree`: the superproject of a
+    /// submodule's working tree, empty outside a submodule.
+    SuperprojectRoot,
+    /// `rev-parse --show-object-format`: `sha1` or `sha256`; a git before
+    /// 2.29 echoes the option back. Reads only.
+    ObjectFormat,
+    /// `restore -h`: the usage text, probed for `--pathspec-from-file`. It
+    /// exits 129 and changes nothing.
+    RestoreUsage,
+    /// `cat-file --batch-check`: the type of each object named on standard
+    /// input, or that it is missing.
+    ObjectCheck,
+    /// `cat-file blob`: the raw content of the one file object whose validated
+    /// id follows.
+    ObjectContent,
 }
 
 impl GitCommand {
     /// Every command the module can run.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 24] = [
         Self::ShowToplevel,
         Self::Branch,
         Self::GitDir,
@@ -182,6 +425,20 @@ impl GitCommand {
         Self::Status,
         Self::FilterDrivers,
         Self::FilterDriversUnscoped,
+        Self::DiffStaged,
+        Self::DiffWorkingTree,
+        Self::DiffUntracked,
+        Self::BranchList,
+        Self::BranchCurrent,
+        Self::RemoteList,
+        Self::HookConfig,
+        Self::RecoverFiles,
+        Self::RecoverStatus,
+        Self::SuperprojectRoot,
+        Self::ObjectFormat,
+        Self::RestoreUsage,
+        Self::ObjectCheck,
+        Self::ObjectContent,
     ];
 
     /// Fixed argument vector for this command.
@@ -197,7 +454,43 @@ impl GitCommand {
             Self::Status => STATUS_ARGS,
             Self::FilterDrivers => FILTER_DRIVERS_ARGS,
             Self::FilterDriversUnscoped => FILTER_DRIVERS_UNSCOPED_ARGS,
+            Self::DiffStaged => DIFF_STAGED_ARGS,
+            Self::DiffWorkingTree => DIFF_WORKING_TREE_ARGS,
+            Self::DiffUntracked => DIFF_UNTRACKED_ARGS,
+            Self::BranchList => BRANCH_LIST_ARGS,
+            Self::BranchCurrent => BRANCH_CURRENT_ARGS,
+            Self::RemoteList => REMOTE_LIST_ARGS,
+            Self::HookConfig => HOOK_CONFIG_ARGS,
+            Self::RecoverFiles => RECOVER_FILES_ARGS,
+            Self::RecoverStatus => RECOVER_STATUS_ARGS,
+            Self::SuperprojectRoot => SUPERPROJECT_ARGS,
+            Self::ObjectFormat => OBJECT_FORMAT_ARGS,
+            Self::RestoreUsage => RESTORE_USAGE_ARGS,
+            Self::ObjectCheck => OBJECT_CHECK_ARGS,
+            Self::ObjectContent => OBJECT_CONTENT_ARGS,
         }
+    }
+
+    /// Whether the command ends in `--` (or `-- /dev/null`) so that file
+    /// operands can follow its fixed vector.
+    pub const fn takes_operands(self) -> bool {
+        matches!(
+            self,
+            Self::DiffStaged
+                | Self::DiffWorkingTree
+                | Self::DiffUntracked
+                | Self::RecoverFiles
+                | Self::RecoverStatus
+        )
+    }
+
+    /// Whether the command compares working-tree files and therefore reads
+    /// the filter-driver scopes first, like [`Self::Status`].
+    pub(crate) const fn compares_working_tree(self) -> bool {
+        matches!(
+            self,
+            Self::Status | Self::DiffWorkingTree | Self::DiffUntracked | Self::RecoverStatus
+        )
     }
 
     /// Stable name for diagnostics.
@@ -213,6 +506,20 @@ impl GitCommand {
             Self::Status => "status",
             Self::FilterDrivers => "filter-drivers",
             Self::FilterDriversUnscoped => "filter-drivers-unscoped",
+            Self::DiffStaged => "diff-staged",
+            Self::DiffWorkingTree => "diff-working-tree",
+            Self::DiffUntracked => "diff-untracked",
+            Self::BranchList => "branch-list",
+            Self::BranchCurrent => "branch-current",
+            Self::RemoteList => "remote-list",
+            Self::HookConfig => "hook-config",
+            Self::RecoverFiles => "recover-files",
+            Self::RecoverStatus => "recover-status",
+            Self::SuperprojectRoot => "superproject-root",
+            Self::ObjectFormat => "object-format",
+            Self::RestoreUsage => "restore-usage",
+            Self::ObjectCheck => "object-check",
+            Self::ObjectContent => "object-content",
         }
     }
 }
@@ -282,6 +589,11 @@ pub enum GitRunError {
     /// A configured filter driver could not be disabled, so status did not
     /// run.
     UnsafeFilter,
+    /// A configured hook could not be disabled, so the write did not run.
+    UnsafeHook,
+    /// The application shut down while the command ran; its process group was
+    /// killed.
+    Aborted,
 }
 
 impl GitRunError {
@@ -289,9 +601,12 @@ impl GitRunError {
     pub fn kind(&self) -> io::ErrorKind {
         match self {
             Self::Spawn(error) | Self::Io(error) => error.kind(),
-            Self::Failed { .. } | Self::OutputLimit | Self::Rejected | Self::UnsafeFilter => {
-                io::ErrorKind::Other
-            }
+            Self::Failed { .. }
+            | Self::OutputLimit
+            | Self::Rejected
+            | Self::UnsafeFilter
+            | Self::UnsafeHook
+            | Self::Aborted => io::ErrorKind::Other,
             Self::Deadline => io::ErrorKind::TimedOut,
         }
     }
@@ -331,6 +646,8 @@ impl fmt::Display for GitRunError {
             Self::UnsafeFilter => {
                 formatter.write_str("a configured git filter driver cannot be disabled")
             }
+            Self::UnsafeHook => formatter.write_str("a configured git hook cannot be disabled"),
+            Self::Aborted => formatter.write_str("git was stopped because Made is closing"),
         }
     }
 }
@@ -468,6 +785,13 @@ impl WorktreeMetadata {
 pub struct GitRunner {
     program: OsString,
     limits: GitLimits,
+    /// Where the lists of a discard are prepared; `None` when no app-owned
+    /// directory can be determined.
+    list_directory: Option<PathBuf>,
+    /// Every process is one of a discard: see [`DISCARD_CONFIG`].
+    discard: bool,
+    /// Names are judged as Windows resolves them.
+    windows_names: bool,
 }
 
 impl Default for GitRunner {
@@ -520,7 +844,56 @@ impl GitRunner {
                 program
             },
             limits,
+            list_directory: default_list_directory()
+                .inspect(|directory| remove_leftover_lists(directory)),
+            discard: false,
+            windows_names: made_platform::NAMES_RESOLVE_AS_ON_WINDOWS,
         }
+    }
+
+    /// The same runner for the processes of one discard.
+    pub(crate) fn for_discard(&self) -> Self {
+        Self {
+            discard: true,
+            ..self.clone()
+        }
+    }
+
+    /// The same runner judging names as Windows resolves them, for tests.
+    #[doc(hidden)]
+    pub fn with_windows_names(self) -> Self {
+        Self {
+            windows_names: true,
+            ..self
+        }
+    }
+
+    /// Whether some name of `git_path` means something else on this host.
+    pub(crate) fn misreads(&self, git_path: &[u8]) -> bool {
+        self.windows_names
+            && git_path
+                .split(|byte| *byte == b'/')
+                .any(made_platform::means_something_else_on_windows)
+    }
+
+    /// The same runner preparing the path and object lists of a discard in
+    /// `directory`, which must be app-owned. Lists that an earlier process left
+    /// there are removed.
+    pub fn with_list_directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        let directory = directory.into();
+        remove_leftover_lists(&directory);
+        self.list_directory = Some(directory);
+        self
+    }
+
+    /// `content`, complete, as the standard input of a git process: see
+    /// [`made_platform::private_input_file`].
+    pub(crate) fn list_input(&self, content: &[u8]) -> io::Result<fs::File> {
+        let directory = self
+            .list_directory
+            .as_deref()
+            .ok_or_else(|| io::Error::other("no app-owned directory is available"))?;
+        made_platform::private_input_file(directory, content)
     }
 
     /// Configured git executable.
@@ -555,16 +928,14 @@ impl GitRunner {
         directory: &Path,
         use_current_dir: bool,
     ) -> Result<GitOutput, GitRunError> {
-        if !is_read_only_git_args(command.args()) {
-            return Err(GitRunError::Rejected);
-        }
         let deadline = self.limits.deadline.map(|limit| Instant::now() + limit);
-        let overrides = if command == GitCommand::Status {
+        let overrides = if command.compares_working_tree() {
             self.filter_overrides(directory, use_current_dir, deadline)?
         } else {
             Vec::new()
         };
-        self.spawn(command, &overrides, directory, use_current_dir, deadline)
+        let run = Run::read(command, &[], self.limits.max_output_bytes);
+        self.spawn(&run, &overrides, directory, use_current_dir, deadline)
     }
 
     /// `-c` settings that disable every filter driver with a key from a
@@ -579,14 +950,39 @@ impl GitRunner {
     /// disabled. Fails closed otherwise: any other failed read, an
     /// unparseable line, or a disabled driver name that `-c` cannot express
     /// exactly is an error and status does not run.
-    fn filter_overrides(
+    pub(crate) fn filter_overrides(
         &self,
         directory: &Path,
         use_current_dir: bool,
         deadline: Option<Instant>,
     ) -> Result<Vec<String>, GitRunError> {
-        let read = |command| {
-            match self.spawn(command, &[], directory, use_current_dir, deadline) {
+        Ok(driver_overrides(self.repository_filter_drivers(
+            directory,
+            use_current_dir,
+            deadline,
+            None,
+        )?))
+    }
+
+    /// Names of the filter drivers a repository controls: those with a key
+    /// from a scope other than `system` and `global`, or every configured
+    /// driver on a git that cannot report scopes. See
+    /// [`Self::filter_overrides`] for the failure rules, which apply here
+    /// unchanged. Status and diff neutralize the drivers it names; a branch
+    /// switch refuses when the set is not empty.
+    pub(crate) fn repository_filter_drivers(
+        &self,
+        directory: &Path,
+        use_current_dir: bool,
+        deadline: Option<Instant>,
+        abort: Option<&AtomicBool>,
+    ) -> Result<BTreeSet<String>, GitRunError> {
+        let read = |command: GitCommand| {
+            let run = Run {
+                abort,
+                ..Run::read(command, &[], self.limits.max_output_bytes)
+            };
+            match self.spawn(&run, &[], directory, use_current_dir, deadline) {
                 Ok(output) => Ok(output.stdout),
                 // `git config --get-regexp` exits 1 when nothing matches.
                 Err(GitRunError::Failed {
@@ -629,31 +1025,101 @@ impl GitRunner {
             if name.is_empty() || name.contains('=') || name.chars().any(char::is_control) {
                 return Err(GitRunError::UnsafeFilter);
             }
-            drivers.insert(name);
+            drivers.insert(name.to_owned());
         }
-        Ok(drivers
+        Ok(drivers)
+    }
+
+    /// `-c hook.<name>.enabled=false` for every hook defined in configuration
+    /// (git 2.54 and later run `hook.<name>.command` for `hook.<name>.event`,
+    /// which `core.hooksPath` does not cover), including those pulled in by an
+    /// include. Fails closed: a read that fails or a name `-c` cannot express
+    /// exactly is an error and the write does not run.
+    pub(crate) fn hook_overrides(
+        &self,
+        directory: &Path,
+        deadline: Option<Instant>,
+        abort: Option<&AtomicBool>,
+    ) -> Result<Vec<String>, GitRunError> {
+        let run = Run {
+            abort,
+            ..Run::read(GitCommand::HookConfig, &[], self.limits.max_output_bytes)
+        };
+        let keys = match self.spawn(&run, &[], directory, false, deadline) {
+            Ok(output) => output.stdout,
+            // `git config --get-regexp` exits 1 when nothing matches.
+            Err(GitRunError::Failed {
+                code: Some(1),
+                stderr,
+            }) if stderr.is_empty() => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let keys = String::from_utf8(keys).map_err(|_| GitRunError::UnsafeHook)?;
+        let mut names = BTreeSet::new();
+        for key in keys.lines() {
+            let rest = key.strip_prefix("hook.").ok_or(GitRunError::UnsafeHook)?;
+            // `hook.<name>.<variable>`; a key without a subsection (such as
+            // `hook.jobs`) is a setting, not a hook.
+            let Some((name, _)) = rest.rsplit_once('.') else {
+                continue;
+            };
+            if name.is_empty() || name.contains('=') || name.chars().any(char::is_control) {
+                return Err(GitRunError::UnsafeHook);
+            }
+            names.insert(name.to_owned());
+        }
+        Ok(names
             .into_iter()
-            .flat_map(|name| {
-                [
-                    format!("filter.{name}.clean="),
-                    format!("filter.{name}.process="),
-                    format!("filter.{name}.required=false"),
-                ]
-            })
+            .map(|name| format!("hook.{name}.enabled=false"))
             .collect())
     }
 
-    fn spawn(
+    /// Start one git process for a typed template plus operands and collect
+    /// its bounded output. The template is a [`Template`], so only a command
+    /// of the closed read set, a branch write or a discard write can run.
+    ///
+    /// Git runs in its own process group so that a deadline or an abort
+    /// reaches the programs it started (filters, transports) too. A read is
+    /// killed at its deadline. A write is not: at its deadline the run is
+    /// reported through [`Run::on_deadline`] and git is waited for, and only
+    /// [`Run::abort`] kills it.
+    pub(crate) fn spawn(
         &self,
-        command: GitCommand,
+        run: &Run<'_>,
         overrides: &[String],
         directory: &Path,
         use_current_dir: bool,
         deadline: Option<Instant>,
     ) -> Result<GitOutput, GitRunError> {
+        let write = run.template.is_write();
+        let mut deadline = deadline;
+        if let Some(folder) = bare_repository_above(directory, &device) {
+            // As git ends where it finds no repository it may use.
+            return Err(GitRunError::Failed {
+                code: Some(128),
+                stderr: crate::git_branch::bounded(&format!(
+                    "Made does not use bare repositories: {} is one.",
+                    folder.display().to_string().trim_start_matches(r"\\?\")
+                )),
+            });
+        }
+        let protocol = allowed_protocol()?;
         let mut process = Command::new(&self.program);
         for setting in HARDENED_CONFIG {
             process.arg("-c").arg(setting);
+        }
+        if self.discard {
+            for setting in DISCARD_CONFIG {
+                process.arg("-c").arg(setting);
+            }
+        }
+        if write {
+            process
+                .arg("-c")
+                .arg(format!("core.hooksPath={}", made_platform::NULL_DEVICE));
+            for setting in WRITE_CONFIG {
+                process.arg("-c").arg(setting);
+            }
         }
         for setting in overrides {
             process.arg("-c").arg(setting);
@@ -661,31 +1127,72 @@ impl GitRunner {
         for name in SCRUBBED_ENV {
             process.env_remove(name);
         }
+        if write {
+            for name in WRITE_SCRUBBED_ENV {
+                process.env_remove(name);
+            }
+        }
         for (name, _) in std::env::vars_os() {
-            if name.to_str().is_some_and(|name| {
-                SCRUBBED_ENV_PREFIXES
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
-            }) {
+            // Names of variables differ by letter case only on some hosts.
+            if name
+                .to_str()
+                .map(str::to_ascii_uppercase)
+                .is_some_and(|name| {
+                    SCRUBBED_ENV_PREFIXES
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                })
+            {
                 process.env_remove(name);
             }
         }
         process
             .arg("-C")
             .arg(directory)
-            .args(command.args())
-            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(run.template.args())
+            .args(run.operands)
             .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", protocol)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_PAGER", "cat")
             .env("LC_ALL", "C")
-            .stdin(Stdio::null())
+            .stdin(match run.stdin {
+                Some(input) => Stdio::from(input.try_clone().map_err(GitRunError::Io)?),
+                None => Stdio::null(),
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Git leads its own process group so a kill reaches the programs it
+        // started (filters, transports) too.
+        made_platform::own_process_group(&mut process);
+        if write {
+            // Writes take git's normal locks and never open an editor.
+            process
+                .env("GIT_OPTIONAL_LOCKS", "1")
+                .env("GIT_EDITOR", ":")
+                .env("GIT_SEQUENCE_EDITOR", ":");
+        } else {
+            process.env("GIT_OPTIONAL_LOCKS", "0");
+        }
+        if run.literal_pathspecs {
+            process.env("GIT_LITERAL_PATHSPECS", "1");
+        }
         if use_current_dir {
             process.current_dir(directory);
         }
-        let mut child = process.spawn().map_err(GitRunError::Spawn)?;
+        // Git runs on threads that nothing waits for when Made ends.
+        let spawning = made_platform::spawning().ok_or(GitRunError::Aborted)?;
+        let child = process.spawn().map_err(GitRunError::Spawn);
+        drop(spawning);
+        let mut started = StartedGit {
+            child: child?,
+            captures: Vec::with_capacity(2),
+            write,
+            abort: run.abort,
+        };
+        let StartedGit {
+            child, captures, ..
+        } = &mut started;
         let stdout = child
             .stdout
             .take()
@@ -694,64 +1201,147 @@ impl GitRunner {
             .stderr
             .take()
             .ok_or_else(|| GitRunError::Io(io::Error::other("git stderr missing")))?;
-        let pipes =
-            ChildPipe::stdout(stdout).and_then(|stdout| Ok((stdout, ChildPipe::stderr(stderr)?)));
-        let (mut output, mut error_output) = match pipes {
-            Ok((stdout, stderr)) => (Capture::new(stdout), Capture::new(stderr)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(GitRunError::Io(error));
+        let pipes = [ChildPipe::stdout(stdout), ChildPipe::stderr(stderr)];
+        for pipe in pipes {
+            match pipe {
+                Ok(pipe) => captures.push(Capture::new(Some(pipe))),
+                // A started write is never killed for a stream error: that
+                // stream is closed as empty and git is waited for.
+                Err(_) if write => captures.push(Capture::new(None)),
+                Err(error) => {
+                    made_platform::kill_child_and_group(child);
+                    return Err(GitRunError::Io(error));
+                }
             }
+        }
+        let pid = child.id();
+        let mut status = None;
+        let mut exited_at: Option<Instant> = None;
+        let mut swept = false;
+        let mut wait_failed = false;
+        let aborted = || {
+            run.abort
+                .is_some_and(|abort| abort.load(std::sync::atomic::Ordering::SeqCst))
         };
-        let max_output_bytes = self.limits.max_output_bytes;
-        let result = 'read: loop {
+        let result = 'run: loop {
+            if aborted() {
+                break Err(GitRunError::Aborted);
+            }
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(value)) => {
+                        status = Some(value);
+                        exited_at = Some(Instant::now());
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        wait_failed = true;
+                        break Err(GitRunError::Io(error));
+                    }
+                }
+            }
+            // Everything git wrote before it exited is in the pipes by now, so
+            // what is read after the exit was seen is the whole output. No end
+            // of file is awaited for that where it is not needed: any other
+            // process holding a write end keeps one from coming. It can also
+            // keep the pipe from ever being dry, so a pass ends after a fixed
+            // amount and everything else is looked at between two of them.
             let mut progressed = false;
-            for capture in [&mut output, &mut error_output] {
-                match capture.read_available(max_output_bytes, deadline) {
-                    Ok(read) => progressed |= read,
-                    Err(error) => break 'read Err(error),
+            let mut dry = true;
+            for capture in captures.iter_mut() {
+                match capture.read_available(run.max_output_bytes, run.truncate_output) {
+                    Ok(read) => {
+                        progressed |= read.progressed;
+                        dry &= read.dry;
+                    }
+                    Err(error) if !write => break 'run Err(error),
+                    // As above: closed as empty, and git is waited for.
+                    Err(_) => capture.close_as_empty(),
                 }
             }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    // Everything Git wrote before it exited is in the pipes by
-                    // now. Take it without waiting for an end of file: any
-                    // other process holding a write end keeps one from coming.
-                    for capture in [&mut output, &mut error_output] {
-                        if let Err(error) = capture.read_available(max_output_bytes, deadline) {
-                            break 'read Err(error);
-                        }
-                    }
-                    if output.settled() && error_output.settled() {
-                        break if status.success() {
-                            Ok(GitOutput {
-                                stdout: output.bytes,
-                            })
-                        } else {
-                            Err(GitRunError::Failed {
-                                code: status.code(),
-                                stderr: String::from_utf8_lossy(&error_output.bytes)
-                                    .trim()
-                                    .to_owned(),
-                            })
-                        };
-                    }
+            if let (Some(exit), Some(at)) = (status, exited_at) {
+                let waited = at.elapsed();
+                let complete = dry && captures.iter().all(Capture::settled);
+                let ended = captures.iter().all(Capture::ended);
+                // A descendant that inherited the pipes can keep them open
+                // after git exited: sweep what is left of git's group. One of a
+                // write has a moment to end by itself.
+                let held = !ended && (waited >= PIPE_GRACE || (complete && !write));
+                if held && !swept {
+                    swept = true;
+                    made_platform::kill_reaped_child_group(pid);
                 }
-                Ok(None) => {}
-                Err(error) => break Err(GitRunError::Io(error)),
+                // Stop waiting for what is still held when even that does not
+                // help (the holder left git's group, or never was in it).
+                if complete && (ended || held) || waited >= PIPE_ABANDON {
+                    if !complete && !write {
+                        break Err(GitRunError::Io(io::Error::other(
+                            "git's output did not close after it exited",
+                        )));
+                    }
+                    let mut captured = captures.iter_mut().map(|c| std::mem::take(&mut c.bytes));
+                    let stdout = captured.next().unwrap_or_default();
+                    let mut stderr = String::from_utf8_lossy(&captured.next().unwrap_or_default())
+                        .trim()
+                        .to_owned();
+                    if !complete {
+                        stderr.push_str(" (output incomplete)");
+                    }
+                    break if exit.success()
+                        || (run.exit_one_is_output && exit.code() == Some(1))
+                        || (run.exit_usage_is_output && exit.code() == Some(129))
+                        || run.any_exit_is_output
+                    {
+                        Ok(GitOutput {
+                            stdout,
+                            stderr,
+                            incomplete: !complete,
+                        })
+                    } else {
+                        Err(GitRunError::Failed {
+                            code: exit.code(),
+                            stderr,
+                        })
+                    };
+                }
             }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                break Err(GitRunError::Deadline);
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                if !write {
+                    break Err(GitRunError::Deadline);
+                }
+                // A started write is never killed for taking long: say so
+                // once, then wait for git.
+                deadline = None;
+                if let Some(on_deadline) = run.on_deadline {
+                    on_deadline();
+                }
             }
             if !progressed {
-                ChildPipe::wait_readable(&[&output.pipe, &error_output.pipe], POLL_INTERVAL);
+                let pipes: Vec<_> = captures.iter().filter_map(|c| c.pipe.as_ref()).collect();
+                ChildPipe::wait_readable(&pipes, POLL_INTERVAL);
             }
         };
-        if result.is_err() {
-            let _ = child.kill();
+        // Signal git's process group only for a deadline, an abort or a read
+        // that must stop, and only through the platform helpers, which never
+        // signal Made's own group. Git that already exited was reaped, so only
+        // what holds its pipes is swept. After a normal exit, whatever its
+        // status, nothing more is signalled here: what was left of the group
+        // and held a pipe has been swept above.
+        let stop = match &result {
+            Err(GitRunError::Aborted) => true,
+            // Git could not be waited for: reap it through the platform helper
+            // rather than leave it behind.
+            Err(GitRunError::Io(_)) if wait_failed => true,
+            Err(GitRunError::Deadline | GitRunError::OutputLimit | GitRunError::Io(_)) => !write,
+            _ => false,
+        };
+        if stop {
+            if status.is_none() {
+                made_platform::kill_child_and_group(child);
+            } else if !captures.iter().all(Capture::ended) {
+                made_platform::kill_reaped_child_group(pid);
+            }
         }
-        let _ = child.wait();
         result
     }
 
@@ -801,6 +1391,19 @@ impl GitRunner {
             Ok(_) => {
                 unknown_reason.get_or_insert_with(|| "git did not report a branch".to_owned());
                 (None, false)
+            }
+            // A branch with no commit yet has no `HEAD` to abbreviate: that
+            // one failure, and no other, falls back to the symbolic ref, which
+            // still names the branch.
+            Err(error) if is_unborn_head(&error) => {
+                match self.run(GitCommand::BranchCurrent, directory) {
+                    Ok(name) if !name.is_empty() => (Some(name), false),
+                    _ => {
+                        unknown_reason
+                            .get_or_insert_with(|| format!("branch read failed: {error}"));
+                        (None, false)
+                    }
+                }
             }
             Err(error) => {
                 unknown_reason.get_or_insert_with(|| format!("branch read failed: {error}"));
@@ -899,7 +1502,7 @@ impl GitRunner {
             toplevel.map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
         match self.execute(GitCommand::Status, &directory, true) {
             Ok(output) => GitStatusRead::Ready(group_status(
-                &parse_porcelain_v1_z(&String::from_utf8_lossy(&output.stdout)),
+                &parse_porcelain_v1_z(&output.stdout),
                 &directory,
                 toplevel.as_deref(),
             )),
@@ -916,6 +1519,32 @@ impl GitRunner {
     }
 }
 
+/// Whether `rev-parse --abbrev-ref HEAD` failed because the branch has no
+/// commit yet: git exits 128 saying `HEAD` is an unknown revision. A timeout, a
+/// spawn failure or any other failure is not that.
+pub(crate) fn is_unborn_head(error: &GitRunError) -> bool {
+    matches!(
+        error,
+        GitRunError::Failed { code: Some(128), stderr }
+            if stderr.contains("ambiguous argument 'HEAD'") || stderr.contains("unknown revision")
+    )
+}
+
+/// `-c` settings that disable the filter drivers `drivers`: no clean or
+/// process command runs and a driver that was required is not.
+pub(crate) fn driver_overrides(drivers: BTreeSet<String>) -> Vec<String> {
+    drivers
+        .into_iter()
+        .flat_map(|name| {
+            [
+                format!("filter.{name}.clean="),
+                format!("filter.{name}.process="),
+                format!("filter.{name}.required=false"),
+            ]
+        })
+        .collect()
+}
+
 /// Whether `git config` refused `--show-scope` as an unknown option, as
 /// git before 2.26 does: a usage exit (129) naming that option. Every other
 /// failure keeps status failed closed.
@@ -927,53 +1556,410 @@ fn rejects_show_scope(error: &GitRunError) -> bool {
     )
 }
 
-struct GitOutput {
-    stdout: Vec<u8>,
+/// The closed set of commands a runner starts: a read of the read allowlist,
+/// one of the branch writes or one of the discard writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Template {
+    /// A command of the read-only set.
+    Read(GitCommand),
+    /// One of the branch operations.
+    Write(crate::git_branch::BranchTemplate),
+    /// One of the discard operations: restore working-tree files or unstage.
+    Discard(crate::git_discard::DiscardTemplate),
+}
+
+impl Template {
+    /// The fixed argument vector.
+    pub(crate) const fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Read(command) => command.args(),
+            Self::Write(template) => template.args(),
+            Self::Discard(template) => template.args(),
+        }
+    }
+
+    /// A write: hooks, submodule recursion and editors are disabled and git's
+    /// normal locks are taken.
+    pub(crate) const fn is_write(self) -> bool {
+        matches!(self, Self::Write(_) | Self::Discard(_))
+    }
+}
+
+/// One process invocation: a typed template, the operands that follow it and
+/// how the process is bounded and supervised.
+pub(crate) struct Run<'a> {
+    /// The command; nothing outside [`Template`] can be run.
+    pub(crate) template: Template,
+    /// Operands appended after the template. Read templates that take
+    /// operands end in `--`; write operands are validated names.
+    pub(crate) operands: &'a [OsString],
+    /// Maximum bytes kept from stdout and stderr separately.
+    pub(crate) max_output_bytes: Option<u64>,
+    /// Keep the first `max_output_bytes` and drain the rest instead of
+    /// killing git, for a write that must not be interrupted half done.
+    pub(crate) truncate_output: bool,
+    /// Treat exit code 1 with output as success, as `diff --no-index` does
+    /// when the files differ.
+    pub(crate) exit_one_is_output: bool,
+    /// Treat exit code 129 (usage) with output as success, as `-h` exits.
+    pub(crate) exit_usage_is_output: bool,
+    /// Treat every exit code as success: the caller judges the output itself.
+    pub(crate) any_exit_is_output: bool,
+    /// Git's standard input, a complete file ([`GitRunner::list_input`]) read
+    /// from where it stands; `None` leaves it empty.
+    pub(crate) stdin: Option<&'a fs::File>,
+    /// Interpret operands as literal file names, never as pathspec patterns.
+    pub(crate) literal_pathspecs: bool,
+    /// Called once when a write passes its deadline while git still runs.
+    pub(crate) on_deadline: Option<&'a dyn Fn()>,
+    /// Set on shutdown: the process group is killed and the run ends.
+    pub(crate) abort: Option<&'a AtomicBool>,
+}
+
+impl<'a> Run<'a> {
+    /// A read-only invocation of `command` with `operands`.
+    pub(crate) fn read(
+        command: GitCommand,
+        operands: &'a [OsString],
+        max_output_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            template: Template::Read(command),
+            operands,
+            max_output_bytes,
+            truncate_output: false,
+            exit_one_is_output: false,
+            exit_usage_is_output: false,
+            any_exit_is_output: false,
+            stdin: None,
+            literal_pathspecs: false,
+            on_deadline: None,
+            abort: None,
+        }
+    }
+}
+
+/// A git that was started. Dropped on the way out of [`GitRunner::spawn`], also
+/// when the caller's callback panics: a write is waited for and never killed,
+/// so nothing that outlives this value runs beside it; a read is stopped. The
+/// output of a write is read until then: a closed pipe, or a full one, would
+/// stop it as well.
+struct StartedGit<'a> {
+    child: Child,
+    captures: Vec<Capture>,
+    write: bool,
+    abort: Option<&'a AtomicBool>,
+}
+
+impl Drop for StartedGit<'_> {
+    fn drop(&mut self) {
+        // Every ordinary way out has reaped git already or killed it.
+        while let Ok(None) = self.child.try_wait() {
+            let quitting = self
+                .abort
+                .is_some_and(|abort| abort.load(std::sync::atomic::Ordering::SeqCst));
+            if quitting || !self.write {
+                made_platform::kill_child_and_group(&mut self.child);
+                return;
+            }
+            for capture in &mut self.captures {
+                let _ = capture.read_available(Some(0), true);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// The folder that git, looking for the repository of `directory`, would take
+/// for one because it is a git directory itself: a bare repository, such as one
+/// that another repository's working tree contains, whose configuration came
+/// with that working tree. Made never uses one, whatever the version of git.
+///
+/// The walk is git's: at every folder a `.git` first, then the folder itself,
+/// no further than the filesystem it starts on, as `device` tells them apart.
+/// Git directories that git keeps for a working tree are not bare repositories,
+/// and are told by their path as git tells them. What cannot be looked at is
+/// left to git.
+fn bare_repository_above(
+    directory: &Path,
+    device: &dyn Fn(&Path) -> Option<u64>,
+) -> Option<PathBuf> {
+    let directory = fs::canonicalize(directory).ok()?;
+    let start = device(&directory);
+    for folder in directory.ancestors() {
+        if device(folder) != start {
+            return None;
+        }
+        let inner = folder.join(".git");
+        match fs::metadata(&inner) {
+            // A file names the repository, or git ends at it.
+            Ok(metadata) if metadata.is_file() => return None,
+            Ok(metadata) if metadata.is_dir() && is_valid_git_directory(&inner) => return None,
+            // Git passes over anything else.
+            _ => {}
+        }
+        if is_kept_by_git(folder) {
+            if is_valid_git_directory(folder) {
+                return None;
+            }
+        } else if may_be_git_directory(folder) {
+            return Some(folder.to_path_buf());
+        }
+    }
+    None
+}
+
+/// The filesystem of `folder` where git tells filesystems apart, which is not
+/// on Windows.
+fn device(folder: &Path) -> Option<u64> {
+    if made_platform::NAMES_RESOLVE_AS_ON_WINDOWS {
+        return None;
+    }
+    made_platform::entry_state(folder)
+        .ok()
+        .map(|entry| entry.device)
+}
+
+/// Whether the git directory `folder` is the `.git` of a working tree, or what
+/// git keeps in one for a linked worktree or a submodule.
+fn is_kept_by_git(folder: &Path) -> bool {
+    let names: Vec<_> = folder.iter().collect();
+    names.last().is_some_and(|name| *name == ".git")
+        || names
+            .windows(3)
+            .any(|names| names[0] == ".git" && (names[1] == "worktrees" || names[1] == "modules"))
+}
+
+/// What the `HEAD` of a folder is, as git reads it.
+enum Head {
+    /// A link, with what it names.
+    Link(PathBuf),
+    /// A file, with its first bytes.
+    File(Vec<u8>),
+}
+
+fn read_head(folder: &Path) -> Option<Head> {
+    let head = folder.join("HEAD");
+    let metadata = fs::symlink_metadata(&head).ok()?;
+    if metadata.is_symlink() {
+        return fs::read_link(&head).ok().map(Head::Link);
+    }
+    let file = made_platform::open_regular_file_nofollow(&head, false).ok()?;
+    let mut start = Vec::new();
+    file.take(255).read_to_end(&mut start).ok()?;
+    Some(Head::File(start))
+}
+
+/// White space as git's own character table has it.
+const fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn starts_with_object_id(bytes: &[u8]) -> bool {
+    bytes.len() >= 40 && bytes[..40].iter().all(u8::is_ascii_hexdigit)
+}
+
+/// Whether git takes `folder`, a `.git` or one that git keeps in it, for a git
+/// directory, exactly: where it does not, it goes on looking, and may find
+/// another.
+fn is_valid_git_directory(folder: &Path) -> bool {
+    let names_a_commit = match read_head(folder) {
+        Some(Head::Link(target)) => made_platform::os_str_to_bytes(target.as_os_str())
+            .is_some_and(|target| target.starts_with(b"refs/")),
+        Some(Head::File(start)) => {
+            start.strip_prefix(b"ref:").is_some_and(|rest| {
+                let spaces = rest.iter().take_while(|byte| is_space(**byte)).count();
+                rest[spaces..].starts_with(b"refs/")
+            }) || starts_with_object_id(&start)
+        }
+        None => false,
+    };
+    // Reached through the folder's own entry, which needs the right to search it.
+    let searchable = |folder: PathBuf| fs::metadata(folder.join(".")).is_ok_and(|m| m.is_dir());
+    names_a_commit
+        && common_directory(folder).is_some_and(|common| {
+            searchable(common.join("objects")) && searchable(common.join("refs"))
+        })
+}
+
+/// Where the objects and refs of the git directory `folder` are.
+fn common_directory(folder: &Path) -> Option<PathBuf> {
+    let pointer = folder.join("commondir");
+    if fs::symlink_metadata(&pointer).is_err() {
+        return Some(folder.to_path_buf());
+    }
+    let mut named = Vec::new();
+    made_platform::open_regular_nonblocking(&pointer)
+        .ok()?
+        .take(MAX_GIT_POINTER_BYTES)
+        .read_to_end(&mut named)
+        .ok()?;
+    while named
+        .last()
+        .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
+    {
+        named.pop();
+    }
+    Some(folder.join(made_platform::os_string_from_bytes(&named)?))
+}
+
+/// Whether git could take `folder` itself for a git directory: anything that
+/// looks like one is refused, also where git would not take it.
+fn may_be_git_directory(folder: &Path) -> bool {
+    let names_a_commit = match read_head(folder) {
+        Some(Head::Link(_)) => true,
+        Some(Head::File(start)) => start.starts_with(b"ref:") || starts_with_object_id(&start),
+        None => false,
+    };
+    names_a_commit
+        && (folder.join("commondir").exists()
+            || (folder.join("objects").exists() && folder.join("refs").exists()))
+}
+
+/// The app-owned directory for the lists of a discard.
+fn default_list_directory() -> Option<PathBuf> {
+    static DIRECTORY: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIRECTORY
+        .get_or_init(|| {
+            made_platform::AppPaths::resolve(&made_platform::PathsInputs::from_env(
+                made_platform::PlatformFamily::current(),
+            ))
+            .ok()
+            .map(|paths| paths.temp_dir.join("git-lists"))
+        })
+        .clone()
+}
+
+/// Remove, once per process and directory, the lists that a process which
+/// ended abruptly left in `directory`.
+fn remove_leftover_lists(directory: &Path) {
+    static DONE: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+    let first = DONE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(directory.to_path_buf());
+    if first {
+        made_platform::remove_leftover_private_inputs(directory);
+    }
+}
+
+/// Whether git reported an error or a fatal condition on stderr, even on a
+/// run that exited successfully.
+pub(crate) fn reports_error(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|line| line.starts_with("error:") || line.starts_with("fatal:"))
+}
+
+pub(crate) struct GitOutput {
+    pub(crate) stdout: Vec<u8>,
+    /// Trimmed stderr of a run that succeeded.
+    pub(crate) stderr: String,
+    /// A pipe stayed open after git exited and was given up on.
+    pub(crate) incomplete: bool,
 }
 
 /// One output pipe of a Git child, read by the polling loop of
 /// [`GitRunner::spawn`]. Once Git has exited and the pipe is read dry, the
 /// output is complete without an end of file on Unix; see [`ChildPipe`].
 struct Capture {
-    pipe: ChildPipe,
+    /// `None` once the pipe failed and was closed.
+    pipe: Option<ChildPipe>,
     bytes: Vec<u8>,
 }
 
+/// What one pass over a pipe did.
+struct Drained {
+    /// Whether anything was read.
+    progressed: bool,
+    /// Whether nothing is left to read now.
+    dry: bool,
+}
+
+/// Why a pass over a pipe ended before the pipe was dry.
+enum Interrupted {
+    /// It took [`PASS_BYTES`]: the caller has something else to look at first.
+    Full,
+    Failed(GitRunError),
+}
+
+impl From<io::Error> for Interrupted {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
 impl Capture {
-    fn new(pipe: ChildPipe) -> Self {
+    fn new(pipe: Option<ChildPipe>) -> Self {
         Self {
             pipe,
             bytes: Vec::new(),
         }
     }
 
+    /// Whether the output is complete once git has exited and the pipe is dry.
     fn settled(&self) -> bool {
-        self.pipe.settled()
+        #[cfg(test)]
+        if tests::awaits_the_end() {
+            return self.ended();
+        }
+        self.pipe.as_ref().is_none_or(ChildPipe::settled)
     }
 
-    /// Take what the pipe holds now, appending it to `bytes`. Returns whether
-    /// anything was read; fails at the output cap, the deadline (not once the
-    /// pipe has ended), or a read error.
+    /// Whether nothing holds the pipe any more.
+    fn ended(&self) -> bool {
+        self.pipe.as_ref().is_none_or(ChildPipe::ended)
+    }
+
+    fn close_as_empty(&mut self) {
+        *self = Self::new(None);
+    }
+
+    /// Take what the pipe holds now, appending it to `bytes`, until it is dry
+    /// or [`PASS_BYTES`] were taken. Past the output cap the first bytes are kept and
+    /// the rest is read and dropped with `truncate`, for a write that must not
+    /// be killed halfway for being chatty; without it the cap is an error.
     fn read_available(
         &mut self,
         max_output_bytes: Option<u64>,
-        deadline: Option<Instant>,
-    ) -> Result<bool, GitRunError> {
-        let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        if !self.pipe.ended() && expired() {
-            return Err(GitRunError::Deadline);
-        }
+        truncate: bool,
+    ) -> Result<Drained, GitRunError> {
+        let Some(pipe) = self.pipe.as_mut() else {
+            return Ok(Drained {
+                progressed: false,
+                dry: true,
+            });
+        };
         let bytes = &mut self.bytes;
-        self.pipe.read_available(|chunk| {
+        let mut taken = 0;
+        let read = pipe.read_available(|chunk| {
+            #[cfg(test)]
+            tests::after_chunk();
+            taken += chunk.len();
             bytes.extend_from_slice(chunk);
-            if max_output_bytes.is_some_and(|limit| bytes.len() as u64 > limit) {
-                return Err(GitRunError::OutputLimit);
+            if let Some(limit) = max_output_bytes.filter(|limit| bytes.len() as u64 > *limit) {
+                if !truncate {
+                    return Err(Interrupted::Failed(GitRunError::OutputLimit));
+                }
+                bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
             }
-            if expired() {
-                return Err(GitRunError::Deadline);
+            if taken >= PASS_BYTES {
+                return Err(Interrupted::Full);
             }
             Ok(())
-        })
+        });
+        match read {
+            Ok(progressed) => Ok(Drained {
+                progressed,
+                dry: true,
+            }),
+            Err(Interrupted::Full) => Ok(Drained {
+                progressed: true,
+                dry: false,
+            }),
+            Err(Interrupted::Failed(error)) => Err(error),
+        }
     }
 }
 
@@ -1192,6 +2178,9 @@ impl ChangeCounts {
     }
 }
 
+/// Row letter of a copy. `C` is a conflict.
+pub const COPY_LETTER: char = 'P';
+
 /// Kind of change used by folder dots and row color.
 ///
 /// Declaration order is the tooltip order for a mixed folder.
@@ -1203,7 +2192,7 @@ pub enum ChangeKind {
     Modified,
     /// Deletion.
     Deleted,
-    /// Rename, or a git copy (no separate letter).
+    /// Rename, or a git copy, told apart by the row letter.
     Renamed,
     /// Unmerged path.
     Conflict,
@@ -1228,10 +2217,10 @@ pub struct PorcelainRecord {
     pub index: char,
     /// Worktree status (`Y`).
     pub worktree: char,
-    /// Path without a trailing slash.
-    pub path: String,
-    /// Original path for a rename or copy.
-    pub original: Option<String>,
+    /// Path without a trailing slash, byte for byte.
+    pub path: Vec<u8>,
+    /// Original path for a rename or copy, byte for byte.
+    pub original: Option<Vec<u8>>,
     /// `true` when porcelain reported a directory (`path/`).
     pub is_directory: bool,
 }
@@ -1239,13 +2228,16 @@ pub struct PorcelainRecord {
 /// One row in a source-control group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitStatusRow {
-    /// `U`, `A`, `M`, `D`, `R`, or `C`.
+    /// `U`, `A`, `M`, `D`, `R`, [`COPY_LETTER`] for a copy, or `C` for a
+    /// conflict.
     pub letter: char,
     /// Semantic kind for color. The letter is the non-color cue.
     pub kind: ChangeKind,
-    /// Absolute path under the explorer root.
+    /// Absolute path under the explorer root: the row's identity, with the
+    /// exact name git reported.
     pub path: PathBuf,
-    /// Path relative to the explorer root, for display.
+    /// Path relative to the explorer root, with the same exact name; shown
+    /// through [`Self::display_name`].
     pub relative: PathBuf,
     /// Directory entries select only; they do not open a preview.
     pub is_directory: bool,
@@ -1258,6 +2250,48 @@ impl GitStatusRow {
     pub const fn opens_preview(&self) -> bool {
         !self.is_directory
     }
+
+    /// The relative path as text that is safe to show. Two rows may show the
+    /// same text; only [`Self::exact_relative`] tells them apart.
+    pub fn display_name(&self) -> String {
+        crate::sanitize::sanitize_display(&self.relative.to_string_lossy(), usize::MAX)
+    }
+
+    /// The exact bytes of the relative path as git reported them, with `/`
+    /// between components; `None` when this host's names cannot carry them, so
+    /// that nothing may be done to the row by name.
+    pub fn exact_relative(&self) -> Option<Vec<u8>> {
+        exact_bytes(&self.relative)
+    }
+
+    /// [`Self::exact_relative`] of the previous path of a rename or copy.
+    pub fn exact_original(&self) -> Option<Vec<u8>> {
+        self.original_relative.as_deref().and_then(exact_bytes)
+    }
+}
+
+/// The bytes git uses for `path`, or `None` for a name that stands in for one
+/// the host cannot hold.
+fn exact_bytes(path: &Path) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            return None;
+        };
+        // Where names are text, a name git reported in other bytes was decoded
+        // with the replacement character.
+        let part = made_platform::os_str_to_bytes(part)
+            .filter(|part| made_platform::NAMES_ARE_BYTES || !holds_replacement(part))?;
+        if !bytes.is_empty() {
+            bytes.push(b'/');
+        }
+        bytes.extend_from_slice(&part);
+    }
+    Some(bytes)
+}
+
+fn holds_replacement(text: &[u8]) -> bool {
+    text.windows(3).any(|three| three == "\u{fffd}".as_bytes())
 }
 
 /// One non-empty source-control section.
@@ -1329,12 +2363,13 @@ pub enum GitStatusRead {
 /// Parse `git status --porcelain=v1 -z` output.
 ///
 /// Rename and copy records are `XY new\0old\0`. Ignored (`!!`) records are
-/// dropped. A trailing slash marks a directory entry.
-pub fn parse_porcelain_v1_z(text: &str) -> Vec<PorcelainRecord> {
+/// dropped. A trailing slash marks a directory entry. Paths keep their exact
+/// bytes, so names that differ only in bytes that are not valid text stay
+/// separate records.
+pub fn parse_porcelain_v1_z(output: impl AsRef<[u8]>) -> Vec<PorcelainRecord> {
     let mut records = Vec::new();
-    let mut parts = text.split('\0');
-    while let Some(record) = parts.next() {
-        let b = record.as_bytes();
+    let mut parts = output.as_ref().split(|byte| *byte == 0);
+    while let Some(b) = parts.next() {
         if b.len() < 4 || b[2] != b' ' || !b[..2].is_ascii() {
             continue;
         }
@@ -1343,17 +2378,17 @@ pub fn parse_porcelain_v1_z(text: &str) -> Vec<PorcelainRecord> {
         if index == '!' || worktree == '!' {
             continue;
         }
-        let mut path = record[3..].to_owned();
+        let mut path = b[3..].to_vec();
         let original = if matches!(index, 'R' | 'C') || matches!(worktree, 'R' | 'C') {
-            parts.next().filter(|s| !s.is_empty()).map(str::to_owned)
+            parts.next().filter(|s| !s.is_empty()).map(<[u8]>::to_vec)
         } else {
             None
         };
-        let is_directory = path.ends_with('/');
+        let is_directory = path.ends_with(b"/");
         if is_directory {
             path.pop();
         }
-        if path.is_empty() || path_escapes(&path) {
+        if path.is_empty() || path_escapes(&shown_path(&path)) {
             continue;
         }
         records.push(PorcelainRecord {
@@ -1366,16 +2401,24 @@ pub fn parse_porcelain_v1_z(text: &str) -> Vec<PorcelainRecord> {
     }
     records
 }
-fn path_escapes(path: &str) -> bool {
-    Path::new(path).components().any(|c| {
+/// The path git named by `bytes`: exactly that name where the host's names can
+/// hold it, otherwise a readable stand-in that names no file.
+fn shown_path(bytes: &[u8]) -> PathBuf {
+    made_platform::os_string_from_bytes(bytes)
+        .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned().into())
+        .into()
+}
+fn path_escapes(path: &Path) -> bool {
+    path.components().any(|c| {
         matches!(
             c,
             Component::ParentDir | Component::RootDir | Component::Prefix(_)
         )
     })
 }
-fn resolve(root: &Path, top: Option<&Path>, raw: &str) -> Option<(PathBuf, PathBuf)> {
-    if raw.is_empty() || path_escapes(raw) {
+fn resolve(root: &Path, top: Option<&Path>, raw: &[u8]) -> Option<(PathBuf, PathBuf)> {
+    let raw = shown_path(raw);
+    if raw.as_os_str().is_empty() || path_escapes(&raw) {
         return None;
     }
     let absolute = top.unwrap_or(root).join(raw);
@@ -1391,7 +2434,8 @@ fn side(code: char) -> Option<(char, ChangeKind)> {
         'A' => Some(('A', ChangeKind::New)),
         'M' | 'T' => Some(('M', ChangeKind::Modified)),
         'D' => Some(('D', ChangeKind::Deleted)),
-        'R' | 'C' => Some(('R', ChangeKind::Renamed)),
+        'R' => Some(('R', ChangeKind::Renamed)),
+        'C' => Some((COPY_LETTER, ChangeKind::Renamed)),
         _ => None,
     }
 }
@@ -1596,3 +2640,8 @@ fn read_pointer(path: &Path) -> Option<String> {
         .ok()?;
     text.lines().next().map(str::to_owned)
 }
+
+// Beside the sources: they start other programs than git.
+#[cfg(test)]
+#[path = "../tests/git_pipes/mod.rs"]
+mod tests;

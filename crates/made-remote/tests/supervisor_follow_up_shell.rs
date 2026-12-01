@@ -4,6 +4,10 @@
 //! socket; nothing here reaches a remote host.
 #![cfg(unix)]
 
+#[path = "../../made-app/tests/isolated_home/mod.rs"]
+mod isolated_home;
+
+use isolated_home::isolated;
 use made_remote::{
     client::{ClientStream, RemoteClient},
     integration::Integration,
@@ -374,6 +378,11 @@ const FULL_SCREEN_THEN_EXIT_0: &str =
 /// TUI set left, and the pane's size.
 #[test]
 fn a_clean_tui_exit_then_start_shell_runs_the_shell_in_the_directory_keeping_the_screen() {
+    if isolated(
+        "a_clean_tui_exit_then_start_shell_runs_the_shell_in_the_directory_keeping_the_screen",
+    ) {
+        return;
+    }
     let (mut fixture, mut stream) = Fixture::start(FULL_SCREEN_THEN_EXIT_0, true);
     let followed = fixture.workspace.join("followed");
     std::fs::create_dir_all(&followed).unwrap();
@@ -426,6 +435,9 @@ fn a_clean_tui_exit_then_start_shell_runs_the_shell_in_the_directory_keeping_the
 /// the server, so the shell starts in the tab's launch folder.
 #[test]
 fn start_shell_falls_back_to_the_launch_folder_when_the_directory_is_gone() {
+    if isolated("start_shell_falls_back_to_the_launch_folder_when_the_directory_is_gone") {
+        return;
+    }
     let (mut fixture, mut stream) = Fixture::start("echo bye; exit 0", true);
     let mut pane = Pane::new(24, 80);
     assert_eq!(pane.until_exit(&mut stream), 0);
@@ -455,6 +467,9 @@ fn start_shell_falls_back_to_the_launch_folder_when_the_directory_is_gone() {
 /// reattach restores the TUI's last line and no TUI modes.
 #[test]
 fn a_reattach_after_start_shell_restores_the_kept_screen_and_the_shell() {
+    if isolated("a_reattach_after_start_shell_restores_the_kept_screen_and_the_shell") {
+        return;
+    }
     let (mut fixture, mut stream) = Fixture::start(FULL_SCREEN_THEN_EXIT_0, true);
     let mut pane = Pane::new(24, 80);
     assert_eq!(pane.until_exit(&mut stream), 0);
@@ -498,6 +513,9 @@ fn a_reattach_after_start_shell_restores_the_kept_screen_and_the_shell() {
 /// never replaces the shell it started.
 #[test]
 fn start_shell_is_refused_while_a_child_runs() {
+    if isolated("start_shell_is_refused_while_a_child_runs") {
+        return;
+    }
     let (mut fixture, mut stream) = Fixture::start("cat", true);
     let mut pane = Pane::new(24, 80);
     let start = |fixture: &mut Fixture, stream: &mut TcpStream| {
@@ -540,6 +558,9 @@ fn start_shell_is_refused_while_a_child_runs() {
 /// refuses the request and starts nothing.
 #[test]
 fn start_shell_is_refused_without_a_configured_shell() {
+    if isolated("start_shell_is_refused_without_a_configured_shell") {
+        return;
+    }
     let (mut fixture, mut stream) = Fixture::start("exit 0", false);
     let mut pane = Pane::new(24, 80);
     assert_eq!(pane.until_exit(&mut stream), 0);
@@ -561,6 +582,9 @@ fn start_shell_is_refused_without_a_configured_shell() {
 /// signal both reach the host as a non-zero `TerminalExit`.
 #[test]
 fn unclean_ends_report_a_non_zero_exit() {
+    if isolated("unclean_ends_report_a_non_zero_exit") {
+        return;
+    }
     let (fixture, mut stream) = Fixture::start("exit 3", true);
     let mut pane = Pane::new(24, 80);
     assert_eq!(pane.until_exit(&mut stream), 3);
@@ -575,6 +599,9 @@ fn unclean_ends_report_a_non_zero_exit() {
 /// the TUI said is in the pane when the host learns it exited.
 #[test]
 fn the_exit_follows_the_output_printed_before_it() {
+    if isolated("the_exit_follows_the_output_printed_before_it") {
+        return;
+    }
     let (fixture, mut stream) = Fixture::start(
         "i=0; while [ $i -lt 400 ]; do echo \"line $i\"; i=$((i+1)); done; echo tail-marker; exit 0",
         true,
@@ -592,6 +619,9 @@ fn the_exit_follows_the_output_printed_before_it() {
 /// to, which is what keeps the explorer following it.
 #[test]
 fn the_follow_up_shell_reports_its_directory_changes() {
+    if isolated("the_follow_up_shell_reports_its_directory_changes") {
+        return;
+    }
     let (mut fixture, mut stream) = Fixture::start("exit 0", true);
     let target = fixture.workspace.join("moved-to");
     std::fs::create_dir_all(&target).unwrap();
@@ -726,6 +756,9 @@ fn shell_env(
 /// gets, for every TUI kind.
 #[test]
 fn the_follow_up_shell_environment_is_what_a_terminal_ssh_shell_gets() {
+    if isolated("the_follow_up_shell_environment_is_what_a_terminal_ssh_shell_gets") {
+        return;
+    }
     let (mut reference, mut stream) =
         Fixture::boot(|temp, runtime| composed(LaunchTarget::Shell, temp, runtime, ""));
     let mut pane = Pane::new(24, 80);
@@ -800,6 +833,9 @@ fn the_follow_up_shell_environment_is_what_a_terminal_ssh_shell_gets() {
 /// whose shell ended.
 #[test]
 fn start_shell_serves_an_unclean_tui_end_and_an_ended_plain_shell() {
+    if isolated("start_shell_serves_an_unclean_tui_end_and_an_ended_plain_shell") {
+        return;
+    }
     for (target, script) in [
         (LaunchTarget::Grok, "exit 3"),
         (LaunchTarget::Claude, "kill -9 $$"),
@@ -1009,6 +1045,9 @@ impl Host {
 /// is reported once as well.
 #[test]
 fn a_real_client_sees_one_exit_per_child_and_a_shell_that_takes_input_and_resizes() {
+    if isolated("a_real_client_sees_one_exit_per_child_and_a_shell_that_takes_input_and_resizes") {
+        return;
+    }
     let (fixture, first) = Fixture::spawn(|temp, _| Launch {
         target: LaunchTarget::Grok,
         program: "/bin/sh".into(),
@@ -1064,6 +1103,9 @@ fn a_real_client_sees_one_exit_per_child_and_a_shell_that_takes_input_and_resize
 /// works in the shell it starts.
 #[test]
 fn a_real_client_opens_a_shell_after_an_unclean_end_and_types_into_it() {
+    if isolated("a_real_client_opens_a_shell_after_an_unclean_end_and_types_into_it") {
+        return;
+    }
     for (target, script) in [
         (LaunchTarget::Claude, "exit 3"),
         (LaunchTarget::Shell, "exit 3"),
@@ -1097,6 +1139,9 @@ fn a_real_client_opens_a_shell_after_an_unclean_end_and_types_into_it() {
 /// that exit is still queued.
 #[test]
 fn the_client_drops_a_queued_exit_when_the_shell_starts() {
+    if isolated("the_client_drops_a_queued_exit_when_the_shell_starts") {
+        return;
+    }
     let (fixture, first) = Fixture::spawn(|temp, _| Launch {
         target: LaunchTarget::OpenCode,
         program: "/bin/sh".into(),
@@ -1230,6 +1275,9 @@ fn a_child_whose_state_the_monitor_lost_is_never_replaced() {
 /// resizes.
 #[test]
 fn an_adopted_shell_takes_input_after_a_reset_discarded_the_answer() {
+    if isolated("an_adopted_shell_takes_input_after_a_reset_discarded_the_answer") {
+        return;
+    }
     let (fixture, first) = Fixture::spawn(|temp, _| Launch {
         target: LaunchTarget::Grok,
         program: "/bin/sh".into(),
@@ -1282,6 +1330,11 @@ fn an_adopted_shell_takes_input_after_a_reset_discarded_the_answer() {
 /// the follow-up shell runs.
 #[test]
 fn shell_cwd_capability_is_false_for_a_program_and_true_once_the_follow_up_shell_runs() {
+    if isolated(
+        "shell_cwd_capability_is_false_for_a_program_and_true_once_the_follow_up_shell_runs",
+    ) {
+        return;
+    }
     let (mut fixture, mut stream) = Fixture::start("exit 0", true);
     let mut pane = Pane::new(24, 80);
     let shell_cwd = |fixture: &mut Fixture, stream: &mut TcpStream, pane: &mut Pane| {

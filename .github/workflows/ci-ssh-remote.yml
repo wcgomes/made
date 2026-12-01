@@ -368,6 +368,12 @@ jobs:
           HOST_COMPANION: ${{ runner.temp }}/ssh-companion/made-remote
         run: python3 parity.py claude-parity --host-companion "$HOST_COMPANION"
 
+      - name: Editing parity through real companion entry points
+        working-directory: tests/ssh
+        env:
+          HOST_COMPANION: ${{ runner.temp }}/ssh-companion/made-remote
+        run: python3 parity.py editing-parity --host-companion "$HOST_COMPANION"
+
       - name: Clean up isolated SSH fixtures
         if: always()
         shell: bash
@@ -427,7 +433,7 @@ jobs:
             echo '## SSH smoke boundary'
             echo ''
             if [ "$JOB_STATUS" = 'success' ]; then
-              echo '- Certified here: real OpenSSH loopback with isolated HOME, config, and known_hosts; the staged x86_64 glibc 2.31 companion; companion Capabilities; a real 60s owned-SSH loss with the same shell PID on reattach; and Grok and Claude Code fixture parity through real companion entry points.'
+              echo '- Certified here: real OpenSSH loopback with isolated HOME, config, and known_hosts; the staged x86_64 glibc 2.31 companion; companion Capabilities; a real 60s owned-SSH loss with the same shell PID on reattach; Grok and Claude Code fixture parity through real companion entry points; and editing, git, discard and rendered-document parity through real companion entry points.'
             else
               echo "- NOT certified: this job concluded \`$JOB_STATUS\`. No scenario result from this run is certified, and every claim below remains UNVERIFIED."
             fi

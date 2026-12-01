@@ -1,6 +1,8 @@
 //! Headless egui UI-model test: picker -> selected folder -> workspace
 //! surfaces, without a display, GPU, window, PTY, or bridge.
 
+mod bounded_child;
+mod private_home;
 mod support;
 
 use std::fs;
@@ -87,6 +89,9 @@ fn native_window_carries_the_embedded_app_icon() {
 
 #[test]
 fn app_model_without_a_workspace_opens_the_default_home_not_the_picker() {
+    if isolated("app_model_without_a_workspace_opens_the_default_home_not_the_picker") {
+        return;
+    }
     let mut model = AppModel::new(
         LaunchArgs {
             workspace: WorkspaceSelection::None,
@@ -101,6 +106,9 @@ fn app_model_without_a_workspace_opens_the_default_home_not_the_picker() {
 
 #[test]
 fn app_model_smoke_without_a_workspace_stays_on_the_picker() {
+    if isolated("app_model_smoke_without_a_workspace_stays_on_the_picker") {
+        return;
+    }
     let mut model = AppModel::new(
         LaunchArgs {
             workspace: WorkspaceSelection::None,
@@ -116,6 +124,9 @@ fn app_model_smoke_without_a_workspace_stays_on_the_picker() {
 
 #[test]
 fn app_model_smoke_with_an_explicit_workspace_opens_it() {
+    if isolated("app_model_smoke_with_an_explicit_workspace_opens_it") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let mut model = AppModel::new(
         LaunchArgs {
@@ -131,6 +142,9 @@ fn app_model_smoke_with_an_explicit_workspace_opens_it() {
 
 #[test]
 fn headless_ui_installs_the_calm_theme_and_transparency_request() {
+    if isolated("headless_ui_installs_the_calm_theme_and_transparency_request") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let picker = WorkspacePicker::new(temp.path()).unwrap();
     let launch = WorkspaceLaunch::Picker {
@@ -157,6 +171,9 @@ fn headless_ui_installs_the_calm_theme_and_transparency_request() {
 
 #[test]
 fn picker_selection_transitions_to_workspace_surfaces_without_a_display() {
+    if isolated("picker_selection_transitions_to_workspace_surfaces_without_a_display") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir(temp.path().join("alpha")).unwrap();
     fs::create_dir(temp.path().join("beta")).unwrap();
@@ -227,6 +244,9 @@ fn picker_selection_transitions_to_workspace_surfaces_without_a_display() {
 
 #[test]
 fn launching_a_terminal_in_the_picker_folder_selects_both_surfaces() {
+    if isolated("launching_a_terminal_in_the_picker_folder_selects_both_surfaces") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let picker = WorkspacePicker::new(temp.path()).unwrap();
     let launch = WorkspaceLaunch::Picker {
@@ -248,6 +268,9 @@ fn launching_a_terminal_in_the_picker_folder_selects_both_surfaces() {
 
 #[test]
 fn an_invalid_workspace_keeps_the_terminal_surface_and_reports_the_error() {
+    if isolated("an_invalid_workspace_keeps_the_terminal_surface_and_reports_the_error") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let missing = temp.path().join("does-not-exist");
     let launch = WorkspaceLaunch::from_arg(Some(missing.as_os_str()));
@@ -1385,7 +1408,10 @@ fn letterform_center_y(label: &PaintedMenuLabel) -> f32 {
 const ISOLATED_TEST_HOME_ENV: &str = "MADE_UI_MODEL_TEST_HOME";
 
 fn isolated(name: &str) -> bool {
+    use bounded_child::BoundedOutput as _;
+
     if std::env::var_os("MADE_UI_MODEL_CHILD").is_some() {
+        private_home::require();
         return false;
     }
     let home = tempfile::tempdir().unwrap();
@@ -1406,6 +1432,7 @@ fn isolated(name: &str) -> bool {
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    private_home::mark(&mut command, home.path());
     command
         .args(["--exact", name, "--nocapture"])
         .env("MADE_UI_MODEL_CHILD", "1")
@@ -1449,9 +1476,9 @@ fn isolated(name: &str) -> bool {
         made_platform::PLUGIN_DIR_ENV,
         plugins.package("opencode-made"),
     );
-    let output = command.output().unwrap();
+    let output = command.bounded_output(None);
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -1520,6 +1547,7 @@ fn canary_environment(home: &Path) -> std::process::Command {
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("APPDATA", &roaming)
         .env("LOCALAPPDATA", &local);
+    private_home::mark(&mut command, home);
     command.env_remove(ISOLATED_TEST_HOME_ENV);
     command.env_remove("MADE_UI_MODEL_CHILD");
     command.env_remove(made_bridge::config::CONFIG_CONTENT_ENV);
@@ -1534,6 +1562,7 @@ fn unisolated_ui_model_helper_guard_child() {
     if std::env::var_os("MADE_UI_MODEL_CANARY_CHILD").is_none() {
         return;
     }
+    private_home::require();
     let workspace = tempfile::tempdir().unwrap();
     let remote = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = local_and_remote_headless(workspace.path(), "unisolated-helper");
@@ -1565,6 +1594,8 @@ fn unisolated_ui_model_helper_guard_child() {
 /// registry absent.
 #[test]
 fn unisolated_ui_model_helpers_fail_before_writing_the_registry() {
+    use bounded_child::BoundedOutput as _;
+
     if std::env::var_os("MADE_UI_MODEL_CHILD").is_some()
         || std::env::var_os("MADE_UI_MODEL_CANARY_CHILD").is_some()
     {
@@ -1578,10 +1609,9 @@ fn unisolated_ui_model_helpers_fail_before_writing_the_registry() {
             "--nocapture",
         ])
         .env("MADE_UI_MODEL_CANARY_CHILD", "1")
-        .output()
-        .unwrap();
+        .bounded_output(None);
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -6172,8 +6202,12 @@ fn file_preview_roundtrip_keeps_the_live_terminal_and_blocks_hidden_input() {
     });
     let output = headless.render();
     let text = output_text(&output);
-    assert!(text.contains("PREVIEW"));
-    assert!(text.contains("read-only"));
+    assert!(text.contains("EDITOR"));
+    assert!(
+        !text.contains("read-only"),
+        "a writable file shows no read-only label: {text}"
+    );
+    assert!(text.contains("Save"), "{text}");
     assert!(text.contains("Close"));
     let workbench = headless.model.workspace(id).unwrap();
     let pid = workbench.terminal().unwrap().pid();
@@ -8073,6 +8107,9 @@ fn picker_rows_have_no_focus_outline_but_picker_controls_keep_focus_rings() {
 
 #[test]
 fn picker_click_expands_tree_keeps_ancestors_and_updates_target() {
+    if isolated("picker_click_expands_tree_keeps_ancestors_and_updates_target") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
     fs::create_dir_all(root.join("alpha/nested")).unwrap();
@@ -8207,6 +8244,9 @@ fn picker_click_expands_tree_keeps_ancestors_and_updates_target() {
 
 #[test]
 fn picker_keyboard_tree_navigation_and_confirmation() {
+    if isolated("picker_keyboard_tree_navigation_and_confirmation") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
     fs::create_dir_all(root.join("alpha/nested/deep")).unwrap();
@@ -8410,6 +8450,9 @@ fn picker_compact_keyboard_deep_leaf_keeps_ancestor_chain_visible() {
 
 #[test]
 fn picker_double_click_toggles_once() {
+    if isolated("picker_double_click_toggles_once") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
     fs::create_dir_all(root.join("alpha/nested")).unwrap();
@@ -8448,6 +8491,9 @@ fn picker_double_click_toggles_once() {
 
 #[test]
 fn picker_current_path_chip_is_selected_and_fits() {
+    if isolated("picker_current_path_chip_is_selected_and_fits") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let mut start = temp.path().to_path_buf();
     for index in 0..5 {
@@ -8505,6 +8551,9 @@ fn picker_current_path_chip_is_selected_and_fits() {
 
 #[test]
 fn picker_up_reroots_list_to_top_and_clears_tree_state() {
+    if isolated("picker_up_reroots_list_to_top_and_clears_tree_state") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let parent = temp.path().join("parent");
     let root = parent.join("root");
@@ -8840,6 +8889,9 @@ fn compact_layout_keeps_essential_controls_inside_the_window() {
 
 #[test]
 fn picker_focused_buttons_own_enter_and_list_keys_navigate_only_from_the_list() {
+    if isolated("picker_focused_buttons_own_enter_and_list_keys_navigate_only_from_the_list") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let temp_root = temp.path().canonicalize().unwrap();
     let alpha = temp_root.join("alpha");
@@ -8927,6 +8979,9 @@ fn picker_focused_buttons_own_enter_and_list_keys_navigate_only_from_the_list() 
 
 #[test]
 fn picker_virtualizes_thousands_of_entries() {
+    if isolated("picker_virtualizes_thousands_of_entries") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     for index in 0..3_000 {
         fs::create_dir(temp.path().join(format!("folder-{index:04}"))).unwrap();
@@ -8998,6 +9053,9 @@ fn picker_virtualizes_thousands_of_entries() {
 
 #[test]
 fn launch_bar_names_the_target_and_empty_folders_launch() {
+    if isolated("launch_bar_names_the_target_and_empty_folders_launch") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir(temp.path().join("alpha")).unwrap();
     let mut picker = picker_headless(temp.path(), 720.0, 480.0);
@@ -10861,15 +10919,8 @@ fn remote_grok_diagnostics_follow_the_tab_tier_and_server_state() {
     };
 
     let grok_capabilities = Capabilities {
-        target: RemoteTarget::LinuxX64,
-        tmux: false,
-        opencode: false,
-        shell_cwd: false,
-        helper_version: "probe".to_owned(),
         grok: true,
-        python3: false,
-        watch_dirs: false,
-        start_shell: false,
+        ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
     };
     let no_grok_capabilities = Capabilities {
         grok: false,
@@ -11121,15 +11172,8 @@ fn grok_ssh_menu_row_follows_per_server_detection_and_no_install_card_exists() {
     use made_remote::protocol::{Capabilities, RemoteTarget};
 
     let capabilities = Capabilities {
-        target: RemoteTarget::LinuxX64,
-        tmux: false,
-        opencode: false,
-        shell_cwd: false,
-        helper_version: "probe".to_owned(),
         grok: true,
-        python3: false,
-        watch_dirs: false,
-        start_shell: false,
+        ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
     };
     let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
     let with_grok = model
@@ -11531,6 +11575,9 @@ fn plus_opens_the_screen_directly_in_every_detection_and_server_combination() {
 
 #[test]
 fn backspace_reroots_only_from_folder_navigation() {
+    if isolated("backspace_reroots_only_from_folder_navigation") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let child = temp.path().join("child");
     fs::create_dir(&child).unwrap();
@@ -11566,6 +11613,9 @@ fn backspace_reroots_only_from_folder_navigation() {
 
 #[test]
 fn command_enter_does_not_launch_while_a_text_field_is_edited() {
+    if isolated("command_enter_does_not_launch_while_a_text_field_is_edited") {
+        return;
+    }
     use made_app::ssh_servers::HostField;
     let temp = tempfile::tempdir().unwrap();
     let mut headless = screen_headless(temp.path(), 1280.0, 800.0, &[]);
@@ -11592,6 +11642,9 @@ fn command_enter_does_not_launch_while_a_text_field_is_edited() {
 
 #[test]
 fn a_disabled_launch_button_is_a_tab_stop_that_says_why() {
+    if isolated("a_disabled_launch_button_is_a_tab_stop_that_says_why") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let start = temp.path().join("gone");
     fs::create_dir(&start).unwrap();
@@ -11644,6 +11697,9 @@ fn a_disabled_launch_button_is_a_tab_stop_that_says_why() {
 
 #[test]
 fn screen_tab_order_runs_host_bar_address_tree_worktrees_launch_then_close() {
+    if isolated("screen_tab_order_runs_host_bar_address_tree_worktrees_launch_then_close") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let Some(repo) = repo_with_worktrees(temp.path()) else {
         return;
@@ -11978,6 +12034,9 @@ fn add_host_form_validates_saves_last_and_selects() {
 
 #[test]
 fn rows_are_24px_with_inset_fills_and_the_chevron_follows_state() {
+    if isolated("rows_are_24px_with_inset_fills_and_the_chevron_follows_state") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let Some(repo) = repo_with_worktrees(temp.path()) else {
         return;
@@ -12098,6 +12157,9 @@ fn rows_are_24px_with_inset_fills_and_the_chevron_follows_state() {
 
 #[test]
 fn launch_buttons_share_one_quiet_style() {
+    if isolated("launch_buttons_share_one_quiet_style") {
+        return;
+    }
     for (width, height, button_height) in [(1280.0, 800.0, 26.0), (720.0, 480.0, 24.0)] {
         let temp = tempfile::tempdir().unwrap();
         let mut headless =
@@ -12243,6 +12305,9 @@ fn launch_buttons_share_one_quiet_style() {
 
 #[test]
 fn launch_target_row_is_left_aligned_and_buttons_stay_centered() {
+    if isolated("launch_target_row_is_left_aligned_and_buttons_stay_centered") {
+        return;
+    }
     for (width, height) in [(1280.0, 800.0), (720.0, 480.0)] {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
         let compact = width < 900.0;
@@ -12474,6 +12539,9 @@ fn open_workspace_card_grows_with_the_window_as_conditional_glass() {
 
 #[test]
 fn worktree_pills_and_compact_layout_keep_launch_bar_and_four_rows() {
+    if isolated("worktree_pills_and_compact_layout_keep_launch_bar_and_four_rows") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let Some(repo) = repo_with_worktrees(temp.path()) else {
         return;
@@ -12586,6 +12654,9 @@ fn open_ids(headless: &Headless) -> Vec<egui::Id> {
 
 #[test]
 fn address_bar_navigates_on_enter_and_reports_invalid_paths_inline() {
+    if isolated("address_bar_navigates_on_enter_and_reports_invalid_paths_inline") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     fs::create_dir_all(root.join("work/api")).unwrap();

@@ -54,10 +54,42 @@ fi
 # Headless only. Do not install libx11, wayland, EGL, GL, or Vulkan headers.
 # A missing GUI development package must fail the build rather than be added.
 
-cargo test -p made-remote --locked --target "$target"
-cargo test -p made-platform --test headless --locked --no-default-features --target "$target"
-cargo test -p made-grok-hook --locked --target "$target"
-cargo test -p made-claude-hook --locked --target "$target"
+# Every test and the package guard report before the first failure ends the
+# script; the release builds follow only when all of them passed.
+failed=0
+cargo test -p made-remote --locked --no-fail-fast --target "$target" || failed=1
+cargo test -p made-platform --test headless --locked --no-fail-fast --no-default-features --target "$target" || failed=1
+cargo test -p made-grok-hook --locked --no-fail-fast --target "$target" || failed=1
+cargo test -p made-claude-hook --locked --no-fail-fast --target "$target" || failed=1
+
+tree="$(cargo tree -p made-remote --locked --target "$target" -e features)"
+if printf '%s\n' "$tree" | grep -F 'feature "desktop"'; then
+  echo "made-platform desktop feature leaked into the companion" >&2
+  exit 1
+fi
+if printf '%s\n' "$tree" | grep -F 'feature "media-decode"'; then
+  echo "made-explorer media-decode feature leaked into the companion" >&2
+  exit 1
+fi
+if printf '%s\n' "$tree" | grep -F 'feature "markup"'; then
+  echo "made-explorer markup feature leaked into the companion" >&2
+  exit 1
+fi
+packages="$(cargo tree -p made-remote --locked --target "$target" --prefix none --format '{p}')"
+if printf '%s\n' "$packages" | grep -E '^(arboard|image|raw-window-handle|objc2|objc2-app-kit|window-vibrancy|wayland-client|wayland-sys|x11rb|x11-dl|winit|gtk|ttf-parser|wuff|resvg|usvg|tiny-skia) '; then
+  echo "GUI crate leaked into the companion graph" >&2
+  exit 1
+fi
+# The Markdown parser, the HTML tokenizer and the crates only they use.
+if printf '%s\n' "$packages" | grep -E '^(comrak|html5gum|fontdb|rustybuzz|core_maths|caseless|entities|finl_unicode|memchr-n|typed-arena|unicode-normalization|tinyvec|fearless_simd|fearless_simd_macros|phf|phf_codegen|phf_generator|phf_shared) '; then
+  echo "markup parser crate leaked into the companion graph" >&2
+  exit 1
+fi
+if [ "$failed" -ne 0 ]; then
+  echo "companion tests failed for $target" >&2
+  exit 1
+fi
+
 cargo build -p made-remote --locked --release --target "$target"
 # The native session-status hook ships beside the companion in the staged
 # grok-made package and is built under the same glibc 2.31 constraint.
@@ -65,17 +97,6 @@ cargo build -p made-grok-hook --locked --release --target "$target"
 # The native session-event hook ships in the staged claude-code-made package
 # under the same glibc 2.31 constraint.
 cargo build -p made-claude-hook --locked --release --target "$target"
-
-tree="$(cargo tree -p made-remote --locked --target "$target" -e features)"
-if printf '%s\n' "$tree" | grep -F 'feature "desktop"'; then
-  echo "made-platform desktop feature leaked into the companion" >&2
-  exit 1
-fi
-packages="$(cargo tree -p made-remote --locked --target "$target" --prefix none --format '{p}')"
-if printf '%s\n' "$packages" | grep -E '^(arboard|image|raw-window-handle|objc2|objc2-app-kit|window-vibrancy|wayland-client|wayland-sys|x11rb|x11-dl|winit|gtk) '; then
-  echo "GUI crate leaked into the companion graph" >&2
-  exit 1
-fi
 
 target_dir="${CARGO_TARGET_DIR:-target}"
 bin="${target_dir}/${target}/release/made-remote"

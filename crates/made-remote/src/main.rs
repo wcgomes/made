@@ -119,15 +119,19 @@ fn capabilities() -> io::Result<Capabilities> {
     let environment = Environment::current();
     let grok = grok::detect_grok(&environment).is_some();
     Ok(Capabilities {
-        target,
-        tmux: false,
         opencode,
-        shell_cwd: false,
-        helper_version: env!("CARGO_PKG_VERSION").into(),
         grok,
-        python3: false,
         watch_dirs: true,
         start_shell: true,
+        editing: true,
+        media: true,
+        file_ops: true,
+        git_diff: true,
+        git_branches: true,
+        git_discard: true,
+        document_image: true,
+        link_resolve: true,
+        ..Capabilities::new(target, env!("CARGO_PKG_VERSION"))
     })
 }
 fn run() -> io::Result<()> {
@@ -1448,7 +1452,10 @@ mod tests {
             data: Chunk::new(vec![b'x'; 60_000]).unwrap(),
             done: false,
         });
-        let closed = frame(Operation::Closed { confirmed: true });
+        let closed = frame(Operation::Closed {
+            confirmed: true,
+            write_continues: false,
+        });
         let ended = |frames: &[&[u8]], split: usize| {
             let bytes: Vec<u8> = frames.concat();
             let mut tap = ClosedFrameTap::new(&bytes[..]);

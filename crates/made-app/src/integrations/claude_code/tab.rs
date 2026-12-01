@@ -524,6 +524,9 @@ mod tests {
 
     #[test]
     fn a_rejected_unusable_directory_is_retried_only_at_the_next_liveness_check() {
+        if crate::isolated_home::isolated("integrations::claude_code::tab::tests::a_rejected_unusable_directory_is_retried_only_at_the_next_liveness_check") {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let usable = temp.path().join("usable");
         fs::create_dir(&usable).unwrap();

@@ -1060,6 +1060,146 @@ pub fn ghost_button_with(
     response
 }
 
+/// Font of the labels of a segmented control in a thin row: the smallest size
+/// the theme already uses (the read-only pill and the Explorer's rail text).
+pub const SEGMENT_FONT: f32 = 10.0;
+/// Painted height of that control's outline; its targets are the whole row.
+pub const SEGMENT_BOX_HEIGHT: f32 = 16.0;
+const SEGMENT_RADIUS: u8 = 5;
+const SEGMENT_PAD_X: f32 = 10.0;
+
+/// What a segmented control in a thin row reports for a frame.
+#[derive(Debug, Clone, Copy)]
+pub struct SegmentedOutcome {
+    /// The segment the user activated by pointer or keyboard.
+    pub clicked: Option<usize>,
+    /// The left edge of the control, where the row's other content must end.
+    pub left: f32,
+}
+
+/// One outlined rounded box with its segments side by side and a thin divider
+/// at each boundary, ending at `right` and centered in `row`. The painted box
+/// is [`SEGMENT_BOX_HEIGHT`] high; every segment's target is the whole height
+/// of `row` and at least 24px wide. The outline and dividers are
+/// `BORDER_CONTROL`, because `BORDER` is never the sole boundary of a control.
+/// The selected segment has a brighter label and a `BG_SELECTED` fill clipped
+/// to its side of the box; hover is that fill at half strength; the focus ring
+/// is drawn inside the outline. A single label draws no divider. Enter and
+/// Space activate the focused segment through egui's own click handling.
+pub fn row_segmented(
+    ui: &mut Ui,
+    row: egui::Rect,
+    right: f32,
+    ids: &[egui::Id],
+    labels: &[&str],
+    selected: usize,
+) -> SegmentedOutcome {
+    let font = FontId::proportional(SEGMENT_FONT);
+    let widths: Vec<f32> = labels
+        .iter()
+        .map(|label| {
+            let text = ui
+                .painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), TEXT_TERTIARY)
+                .size()
+                .x;
+            (text + 2.0 * SEGMENT_PAD_X).max(24.0)
+        })
+        .collect();
+    let total: f32 = widths.iter().sum();
+    let left = (right - total).max(row.left());
+    let box_rect = egui::Rect::from_center_size(
+        egui::pos2(left + total / 2.0, row.center().y),
+        egui::vec2(total, SEGMENT_BOX_HEIGHT.min(row.height())),
+    );
+    let radius = CornerRadius::same(SEGMENT_RADIUS);
+    let mut x = left;
+    let mut clicked = None;
+    let mut segments = Vec::new();
+    for (index, width) in widths.iter().enumerate() {
+        let rect =
+            egui::Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(*width, row.height()));
+        x += width;
+        let response = ui.interact(rect, ids[index], egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::Role::RadioButton,
+                true,
+                index == selected,
+                labels[index],
+            )
+        });
+        if response.clicked() {
+            clicked = Some(index);
+        }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        segments.push((rect, response));
+    }
+    for (index, (rect, response)) in segments.iter().enumerate() {
+        let is_selected = index == selected;
+        let fill = if is_selected {
+            BG_SELECTED
+        } else if response.hovered() {
+            BG_SELECTED.gamma_multiply(0.5)
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            // The box's own rounded shape, kept to this segment's side of it.
+            let painter = ui.painter();
+            painter
+                .with_clip_rect(rect.intersect(painter.clip_rect()))
+                .rect_filled(box_rect, radius, fill);
+        }
+        let color = if is_selected {
+            TEXT_PRIMARY
+        } else if response.hovered() {
+            TEXT_SECONDARY
+        } else {
+            TEXT_TERTIARY
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(labels[index].to_owned(), font.clone(), color);
+        let center = egui::pos2(rect.center().x, box_rect.center().y);
+        ui.painter()
+            .galley(center - galley.size() / 2.0, galley, color);
+    }
+    ui.painter().rect_stroke(
+        box_rect,
+        radius,
+        Stroke::new(1.0, BORDER_CONTROL),
+        StrokeKind::Inside,
+    );
+    for (rect, _) in segments.iter().skip(1) {
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left(), box_rect.top() + 0.5),
+                egui::pos2(rect.left(), box_rect.bottom() - 0.5),
+            ],
+            Stroke::new(1.0, BORDER_CONTROL),
+        );
+    }
+    for (rect, response) in &segments {
+        if response.has_focus() {
+            let ring = egui::Rect::from_min_max(
+                egui::pos2(rect.left(), box_rect.top()),
+                egui::pos2(rect.right(), box_rect.bottom()),
+            )
+            .shrink(1.0);
+            ui.painter().rect_stroke(
+                ring,
+                CornerRadius::same(SEGMENT_RADIUS - 1),
+                Stroke::new(1.5, FOCUS),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    SegmentedOutcome { clicked, left }
+}
+
 /// Result of a custom-painted action control with a stable egui id.
 #[derive(Debug, Clone)]
 pub struct ActionResponse {
@@ -1102,6 +1242,14 @@ pub enum IconGlyph {
     Refresh,
     /// Three dots: the `Host actions` menu of an SSH host.
     More,
+    /// Bin with a lid: delete the row it sits on.
+    Trash,
+    /// Tick: confirm, or mark the current choice.
+    Check,
+    /// Curved arrow: undo the changes of one row of the git view.
+    Undo,
+    /// Curved arrow over lines: undo every change of the git view.
+    UndoAll,
     /// Horizontal bar: minimize the window.
     Minimize,
     /// Single square: maximize the window.
@@ -1159,6 +1307,31 @@ pub fn icon_action(
             height,
             gap,
             rings: None,
+            inside_ring: false,
+        },
+    )
+}
+
+/// [`icon_action`] for a button inside a clipped list: its focus ring is
+/// painted fully inside the button, so no edge of it is clipped.
+pub fn icon_action_inside(
+    ui: &mut Ui,
+    id: egui::Id,
+    glyph: IconGlyph,
+    label: &str,
+    height: f32,
+) -> ActionResponse {
+    icon_action_with(
+        ui,
+        id,
+        IconActionOptions {
+            glyph,
+            label,
+            selected: false,
+            height,
+            gap: Color32::TRANSPARENT,
+            rings: None,
+            inside_ring: true,
         },
     )
 }
@@ -1184,6 +1357,7 @@ pub fn source_control_action(
             height,
             gap,
             rings: Some(rings),
+            inside_ring: false,
         },
     )
 }
@@ -1195,6 +1369,7 @@ struct IconActionOptions<'a> {
     height: f32,
     gap: Color32,
     rings: Option<SourceControlRings>,
+    inside_ring: bool,
 }
 
 fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -> ActionResponse {
@@ -1205,6 +1380,7 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         height,
         gap,
         rings,
+        inside_ring,
     } = options;
     let extent = icon_action_extent(height);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(extent, extent), egui::Sense::hover());
@@ -1228,7 +1404,11 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if response.has_focus() {
-        paint_focus_ring(ui, rect, CornerRadius::same(6), gap);
+        if inside_ring {
+            paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(6));
+        } else {
+            paint_focus_ring(ui, rect, CornerRadius::same(6), gap);
+        }
     }
     let keyboard = response.has_focus()
         && ui.input(|input| {
@@ -1474,6 +1654,58 @@ fn paint_icon_with(
             for x in [-4.0, 0.0, 4.0] {
                 painter.circle_filled(point(x, 0.0), 1.2, color);
             }
+        }
+        IconGlyph::Check => {
+            line(vec![point(-4.5, 0.5), point(-1.5, 3.5), point(4.5, -3.5)]);
+        }
+        IconGlyph::Undo | IconGlyph::UndoAll => {
+            // An arc from the lower right over the top to the left, ending in
+            // a head that points down. Over lines for every change at once.
+            let all = matches!(glyph, IconGlyph::UndoAll);
+            let (arc_center, radius) = if all {
+                (point(0.0, -1.5), 3.8)
+            } else {
+                (point(0.0, 0.5), 4.8)
+            };
+            let points: Vec<egui::Pos2> = (0..=20)
+                .map(|step| {
+                    let angle = (25.0_f32 - step as f32 * (185.0 / 20.0)).to_radians();
+                    arc_center + egui::vec2(angle.cos(), angle.sin()) * radius
+                })
+                .collect();
+            let end = points[points.len() - 1];
+            line(points);
+            let angle = (25.0_f32 - 185.0).to_radians();
+            let tangent = egui::vec2(angle.sin(), -angle.cos());
+            let across = egui::vec2(-tangent.y, tangent.x);
+            let tip = end + tangent * 2.6;
+            painter.add(egui::Shape::convex_polygon(
+                vec![tip, end + across * 2.3, end - across * 2.3],
+                color,
+                Stroke::NONE,
+            ));
+            if all {
+                line(vec![point(-5.0, 3.5), point(5.0, 3.5)]);
+                line(vec![point(-5.0, 6.0), point(2.0, 6.0)]);
+            }
+        }
+        IconGlyph::Trash => {
+            // Lid with a handle, and a tapered body with two ribs.
+            line(vec![point(-5.0, -3.0), point(5.0, -3.0)]);
+            line(vec![
+                point(-1.8, -3.0),
+                point(-1.8, -5.0),
+                point(1.8, -5.0),
+                point(1.8, -3.0),
+            ]);
+            line(vec![
+                point(-3.6, -3.0),
+                point(-3.0, 5.0),
+                point(3.0, 5.0),
+                point(3.6, -3.0),
+            ]);
+            line(vec![point(-1.1, -0.5), point(-1.1, 2.5)]);
+            line(vec![point(1.1, -0.5), point(1.1, 2.5)]);
         }
         IconGlyph::Minimize => {
             line(vec![point(-5.0, 0.0), point(5.0, 0.0)]);

@@ -160,12 +160,18 @@ pub fn artifact_permissions_match(metadata: &std::fs::Metadata, executable: bool
     }
 }
 
+#[cfg(feature = "desktop")]
+pub mod image_fetch;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(feature = "desktop")]
 pub mod native_backdrop;
+#[cfg(feature = "desktop")]
+pub mod render_child;
+#[cfg(feature = "desktop")]
+pub mod trash;
 #[cfg(feature = "desktop")]
 pub mod update;
 #[cfg(feature = "desktop")]
@@ -3175,12 +3181,19 @@ pub fn in_memory_clipboard() -> InMemoryClipboard {
     InMemoryClipboard::new()
 }
 mod detach;
+mod entry_state;
+mod file_replace;
 pub mod locale;
+mod open_regular;
 pub mod open_url;
+mod os_bytes;
+mod private_input;
 mod process;
 pub mod shell_integration;
+mod spawn_gate;
 pub mod ssh;
 pub mod ssh_askpass;
+mod windows_names;
 pub use detach::{
     create_private_directory_new, create_private_file_new, ensure_private_directory,
     exec_remote_child, lock_private_file, read_private_file, remote_path_bytes,
@@ -3188,12 +3201,25 @@ pub use detach::{
     spawn_detached_command,
 };
 pub use detach::{kill_child_and_group, kill_reaped_child_group, own_process_group};
+pub use entry_state::{entry_state, EntryKind, EntryState};
+pub use file_replace::{create_replacement_file, finish_replacement_file};
+pub use open_regular::{
+    is_sharing_violation, open_regular_nonblocking, open_writable_regular_nonblocking,
+};
+pub use os_bytes::{os_str_to_bytes, os_string_from_bytes, NAMES_ARE_BYTES};
+pub use private_input::{private_input_file, remove_leftover_private_inputs};
+
+/// Path of the operating system's null device: reading it is empty and nothing
+/// can be created below it, so a hooks directory set to it holds no hook.
+pub const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 pub use open_url::{open_url, url_helper_file_name};
 pub use process::{process_parent, process_parent_map};
 pub use shell_integration::{
     local_cmd_prompt_cwd, local_cwd_path, ShellCwdCapability, ShellLaunchPlan,
 };
+pub use spawn_gate::{no_more_spawns, spawning, Spawning};
 pub use ssh_askpass::askpass_file_name;
+pub use windows_names::{means_something_else_on_windows, NAMES_RESOLVE_AS_ON_WINDOWS};
 
 #[cfg(test)]
 mod diagnostics_log_tests {

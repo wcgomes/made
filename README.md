@@ -14,7 +14,7 @@ Made is a native desktop workspace for working with coding agents in the termina
 - **Follows the agent you already use.** OpenCode v2, Claude Code and Grok Build are integrated, with no lock-in. The explorer follows the active session's directory, including a worktree. The tab label shows the session title, and dots show whether each session is busy, idle or waiting for you.
 - **One screen to open any workspace.** Pick Local or an SSH host, paste a path or browse to it, see the repository's worktrees and their pending changes, then launch a Terminal or any detected agent directly in that folder or worktree.
 - **SSH works like local.** Remote browsing, git and worktree views, terminals and agent TUIs work the same as on your machine. Remote sessions survive a dropped connection and reattach.
-- **Read-only and careful with your repositories.** Made never writes to git. Its git reads are hardened so that opening a repository never runs commands defined by that repository.
+- **Careful with your repositories.** Made never saves a file or writes to git on its own. The only git writes are the branch switch, create and delete you start in the branch list, and Undo on changed files. Delete and Undo ask first, and nothing is forced. Every git command is hardened so that opening a repository never runs commands defined by that repository.
 - **Native and quiet.** Built with Rust and `egui` on a PTY-backed terminal, with no webview. The calm dark design keeps the terminal in focus.
 
 ## Features
@@ -34,13 +34,17 @@ Made is a native desktop workspace for working with coding agents in the termina
 **SSH remote workspaces**
 - Made uses your installed OpenSSH, including your aliases, config, ProxyJump, keys or agent, and password or MFA prompts. Made never stores or logs credentials.
 - When you connect to an unknown host, Made shows its OpenSSH fingerprint and waits for your approval. A changed host key is refused.
-- The explorer, preview, git view and session follow run against the server. Remote shells and sessions reattach after the connection drops, until a 24-hour detached lease expires.
+- The explorer, file view and editing, rendered documents, file operations, git view, branch list, Undo and session follow run against the server. Remote shells and sessions reattach after the connection drops, until a 24-hour detached lease expires.
 
 **Explorer, preview and git**
 - The full-height explorer can be hidden, restored and resized while the shell keeps running.
-- A read-only preview covers the terminal so you can inspect a file, then return to the same shell without relaunching anything.
-- The source-control view is read-only, with grouped changes and change dots on files and folders.
-- Every git read disables fsmonitor, protocol transports and lazy fetch. Filter drivers set by the repository are turned off for these reads.
+- A file view covers the terminal so you can read or edit a file, then return to the same shell without relaunching anything. Text files up to 2 MiB open as editable documents, and nothing is written until you save with the Save control or Cmd/Ctrl+S. Images, SVGs and fonts open in a viewer.
+- Markdown and HTML files open rendered, close to GitHub's rendering, with a `Rendered` and `Source` toggle. Local images load from inside the workspace root. Remote `http` and `https` images load automatically, with no prompt; use Refresh to request them again. Web links open only after you confirm them, and relative links open the file in the file view.
+- The explorer creates files and folders, renames, moves by drag and drop, and deletes. Delete moves to the system trash where one is usable. On SSH workspaces and where there is no trash, it is permanent: git-recoverable entries get the normal question, anything else says it cannot be undone.
+- The source-control view groups changes, shows change dots on files and folders, and opens a unified or side-by-side diff for a changed file.
+- The head line opens a branch list. You can switch to a local or remote-tracking branch, create a branch, and safely delete a local branch, each without force.
+- Undo on a changed row restores a modified file to its staged content, unstages a staged change, or deletes an untracked file. Undo all changes applies it to every row that offers Undo, after one confirmation. Made cannot recover discarded edits. Conflicted paths and submodules offer no Undo.
+- Every git command disables fsmonitor, protocol transports and lazy fetch. Filter drivers set by the repository are turned off for these commands.
 
 **Everyday details**
 - **Clipboard image paste:** Cmd/Ctrl+V forwards the paste so agent TUIs read the image natively. Cmd/Ctrl+Shift+V saves the image as a private PNG (kept 7 days, at most 64 files) and pastes its path as a fallback.
@@ -175,7 +179,7 @@ Made is an early **0.1.x** release: installable and self-updating, but not produ
 
 Automated tests and smoke checks pass in CI across the supported targets, and release builds pass an installed-layout smoke on hosted runners. Interactive native desktop validation is still pending. That covers IME, clipboard and pointer behavior, hardware-GPU pacing, live OpenCode workflows, live SSH workspaces (including remote browsing and worktree views on the Open workspace screen), and fresh-machine installs of the packaged artifacts. Shell cwd follow is verified with real bash; zsh, fish and PowerShell have unit coverage only. Native macOS vibrancy was checked manually on arm64 only; macOS x64 and Windows 11 Acrylic (22H2+, build 22621) have not been validated interactively.
 
-The file preview is read-only: no editing, saving, LSP, or diff view. Made does not create or manage worktrees. Releases are installable and update themselves, but they are not signed or notarized.
+The file editor is a plain text editor: no LSP. Made does not stage, commit, stash, push or pull, and it does not create or manage worktrees. Releases are installable and update themselves, but they are not signed or notarized.
 
 ## Supported targets
 
@@ -191,7 +195,8 @@ The file preview is read-only: no editing, saving, LSP, or diff view. Made does 
 - [UI/UX spec](specs/made-ui-ux.md)
 - [Agent integration architecture](specs/agent-integration-architecture.md)
 - [SSH remote workspaces spec](specs/ssh-remote-workspaces.md)
-- [Open workspace redesign (active change)](specs/changes/20261127-open-workspace-redesign/spec.md)
+- [Explorer editing and git actions (active change)](specs/changes/explorer-editing-and-git-actions/spec.md)
+- [Git discard and rich preview (active change)](specs/changes/git-discard-and-rich-preview/spec.md)
 - [Release and auto-update spec](specs/release-distribution.md)
 - [UX validation checklist (v1)](tests/e2e/ux_validation.md)
 - [Release acceptance record](tests/e2e/release_validation.md)

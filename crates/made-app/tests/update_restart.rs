@@ -5,6 +5,10 @@
 //! GUI startup refusal are exercised against the real platform locks in
 //! `made-platform/tests/update.rs`.
 
+mod isolated_home;
+
+use isolated_home::isolated;
+
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -162,6 +166,10 @@ fn the_entry_works_with_automatic_checks_off_and_leaves_the_choice_off() {
 
 #[test]
 fn the_smoke_line_reports_layout_and_disabled_updates_for_the_production_repository() {
+    if isolated("the_smoke_line_reports_layout_and_disabled_updates_for_the_production_repository")
+    {
+        return;
+    }
     let model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
     let markers = model.smoke_layout_markers();
     for expected in [

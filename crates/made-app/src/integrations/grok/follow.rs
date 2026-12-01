@@ -408,6 +408,8 @@ mod tests {
 
     #[test]
     fn grok_files_without_home_live_in_the_platform_grok_home() {
+        use crate::isolated_home::bounded_child::BoundedOutput as _;
+
         const CHILD: &str = "MADE_TEST_GROK_FOLLOW_HOME_CHILD";
         if std::env::var_os(CHILD).is_some() {
             assert!(std::env::var_os("HOME").is_none());
@@ -434,8 +436,7 @@ mod tests {
             .env(CHILD, "1")
             .env_remove("HOME")
             .env_remove("GROK_HOME")
-            .output()
-            .unwrap();
+            .bounded_output(None);
         assert!(
             output.status.success(),
             "child failed:\n{}\n{}",

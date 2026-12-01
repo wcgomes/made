@@ -1,0 +1,8 @@
+# Text is LF on every platform, also where git would check it out as CRLF:
+# sources, scripts and lock files are read by tests and shipped as they are.
+* text=auto eol=lf
+
+# Exact bytes: checksums, sizes and line endings of these are tested.
+crates/*/assets/** -text
+crates/*/tests/fixtures/** -text
+LICENSE -text

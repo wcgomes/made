@@ -12,6 +12,9 @@
 //! below do not change during the refactor; only the adapter block does.
 #![cfg(unix)]
 
+mod bounded_child;
+mod private_home;
+
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -165,7 +168,10 @@ fn isolated(test: &str, layout: Layout) -> bool {
 /// `None`, as an app started from Finder has. `LC_ALL` and `LC_CTYPE` are
 /// always removed.
 fn isolated_with_locale(test: &str, layout: Layout, lang: Option<&str>) -> bool {
+    use bounded_child::BoundedOutput as _;
+
     if std::env::var_os(CHILD_ENV).is_some() {
+        private_home::require();
         return false;
     }
     let _guard = PARENTS.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -209,6 +215,7 @@ fn isolated_with_locale(test: &str, layout: Layout, lang: Option<&str>) -> bool 
     let path = std::env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(bin.clone()).chain(std::env::split_paths(&path));
     let mut command = Command::new(&executable);
+    private_home::mark(&mut command, home.path());
     // A UTF-8 locale unless `lang` says otherwise, so the transcripts do not
     // depend on the runner's: without one a local terminal also gets a UTF-8
     // `LC_CTYPE`.
@@ -245,10 +252,9 @@ fn isolated_with_locale(test: &str, layout: Layout, lang: Option<&str>) -> bool 
         .env_remove(made_bridge::config::CONFIG_CONTENT_ENV)
         .env_remove(made_platform::SHELL_ENV)
         .envs(inherited_variables())
-        .output()
-        .unwrap();
+        .bounded_output(None);
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)

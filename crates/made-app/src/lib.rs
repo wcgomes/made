@@ -10,20 +10,36 @@
 //! runtime/scope guards. The egui shell composes these APIs.
 
 pub mod app;
+pub mod branch_switcher;
 mod cell_glyphs;
 pub mod cli;
 mod credential_cache;
 pub mod diagnostics;
+pub mod diff_view;
+pub mod discard_support;
+pub mod editor_view;
+pub mod explorer_file_ops;
 pub mod explorer_icons;
 pub mod explorer_view;
+pub mod file_view_label;
+pub mod git_discard_view;
 pub mod integration_status;
 pub mod integrations;
+#[cfg(test)]
+#[path = "../tests/isolated_home/mod.rs"]
+mod isolated_home;
+pub mod isolated_render;
+pub mod media_view;
 pub mod metrics;
 pub mod open_workspace;
 pub mod preferences;
+pub mod remote_discard;
+pub mod remote_file_view;
 pub mod remote_session;
 pub mod remote_workspace;
 pub mod render;
+pub mod rendered_images;
+pub mod rendered_view;
 pub mod runtime_guard;
 pub mod sanitize;
 pub mod session_focus;
@@ -35,6 +51,7 @@ pub mod terminal_view;
 pub mod theme;
 pub mod tui;
 pub mod ui;
+pub mod unsaved;
 pub mod updates;
 pub mod url_open;
 pub mod window_chrome;

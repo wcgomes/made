@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use crate::paths::{PathError, PathGuard};
@@ -497,6 +498,12 @@ impl TreeModel {
         self.loading.contains(dir.as_ref())
     }
 
+    /// Forgets that a background load of `dir` is in flight, for a request that
+    /// was dropped before a worker took it.
+    pub fn cancel_load(&mut self, dir: impl AsRef<Path>) {
+        self.loading.remove(dir.as_ref());
+    }
+
     /// Prepares a background load for `dir`.
     ///
     /// This resolves and guards the path, including a missing directory's
@@ -664,10 +671,25 @@ impl TreeModel {
     /// Missing paths are allowed through [`PathGuard::resolve_for_create`] so a
     /// stale row can still open the preview's missing-file message. Paths outside
     /// the root are rejected.
+    ///
+    /// A symlink is selected as the link itself, at the path its row has, and
+    /// not as the path it resolves to, so the row of a link stays selected.
     pub fn select(&mut self, path: impl AsRef<Path>) -> Result<(), TreeError> {
-        let path = self.guard.resolve_for_create(path)?;
-        self.selection = Some(path);
+        let path = path.as_ref();
+        self.selection = Some(match self.link_path(path) {
+            Some(link) => link,
+            None => self.guard.resolve_for_create(path)?,
+        });
         Ok(())
+    }
+
+    /// `path` as the link it names, when it is a symlink whose folder resolves
+    /// inside the root.
+    fn link_path(&self, path: &Path) -> Option<PathBuf> {
+        let name = path.file_name()?;
+        let is_link = fs::symlink_metadata(path).ok()?.file_type().is_symlink();
+        let folder = self.guard.resolve_existing(path.parent()?).ok()?;
+        is_link.then(|| folder.join(name))
     }
 
     /// Clears the selection.
@@ -728,6 +750,7 @@ impl TreeModel {
         }
 
         let mut update = TreeUpdate::default();
+        let mut created: BTreeSet<&Path> = BTreeSet::new();
         for event in events {
             self.ensure_event_path(&event.path)?;
             if let Some(old_path) = &event.old_path {
@@ -736,7 +759,23 @@ impl TreeModel {
 
             match event.kind {
                 WatchEventKind::Created => {
-                    self.remove_cached_subtree(&event.path);
+                    // The path may already be listed (a late event). Keep the
+                    // cached listings, which stay visible until their reload
+                    // lands, and reload every one at or under the path. Skip
+                    // the scan when an ancestor in this batch already did it.
+                    if !event.path.ancestors().any(|path| created.contains(path)) {
+                        created.insert(&event.path);
+                        update.reload_dirs.extend(
+                            self.listings
+                                .range::<Path, _>((
+                                    Bound::Included(event.path.as_path()),
+                                    Bound::Unbounded,
+                                ))
+                                .map(|(dir, _)| dir)
+                                .take_while(|dir| dir.starts_with(&event.path))
+                                .cloned(),
+                        );
+                    }
                     self.note_parent(&event.path, &mut update);
                 }
                 WatchEventKind::Changed => {

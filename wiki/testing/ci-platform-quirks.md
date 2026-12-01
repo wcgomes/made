@@ -35,7 +35,7 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 ## macOS pipe inheritance
 
 - std creates pipes non-atomically on macOS (`pipe()`, then a later `CLOEXEC`), so a process spawned concurrently by another thread can inherit another child's pipe write end. The pipe then never reaches EOF while that process lives, and a runner that waits for EOF stalls to its deadline though the child exited.
-- `GitRunner` and the two `claude agents --json` runners (`run_with_timeout` in `claude.rs` and in the app's `agents.rs`) therefore read through `ChildPipe` until the child exits and drain what is left instead of waiting for EOF. Another EOF-waiting spawn site is still exposed: `probe_opencode_version` in `detach.rs` joins a `read_to_end` reader after the child exits, so a holder of its pipe stalls it.
+- `GitRunner` and the two `claude agents --json` runners (`run_with_timeout` in `claude.rs` and in the app's `agents.rs`) therefore read through `ChildPipe` until the child exits and drain what is left instead of waiting for EOF (on Unix; elsewhere the EOF is still awaited). Another EOF-waiting spawn site is still exposed: `probe_opencode_version` in `detach.rs` joins a `read_to_end` reader after the child exits, so a holder of its pipe stalls it.
 - Source: [`git.rs`](../../crates/made-remote/src/git.rs) `Capture`, [`claude.rs`](../../crates/made-remote/src/claude.rs) and [`agents.rs`](../../crates/made-app/src/integrations/claude_code/agents.rs) `run_with_timeout`, [`pipe.rs`](../../crates/made-platform/src/pipe.rs) `ChildPipe`.
 
 ## macOS FSEvents pre-stream events
@@ -53,6 +53,11 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 
 - Windows resets a TCP socket dropped with unread receive data; that reset can replace a flushed close frame and lose code 1009 (size) or 4409 (replaced). Finish closes by enqueueing `Disconnected`, signalling the replacement `done`, then flushing, draining input for a bounded time, and half-closing the write side before drop. `Disconnected` must precede the replacement's `Connected`.
 - Source: [`server.rs`](../../crates/made-bridge/src/server.rs) `finish_close`; tests: [`protocol.rs`](../../crates/made-bridge/tests/protocol.rs) `oversized_message_closes_with_1009` and `newer_connection_replaces_older_with_4409_in_event_order`.
+
+## macOS trash in tests
+
+- The macOS Trash cannot be relocated by `HOME`: `NSFileManager` ignores it, so a test that moves entries to the trash would put them in the developer's real Trash. Tests that exercise a real trash move use a throw-away `hdiutil` APFS image (its per-volume `.Trashes/<uid>` is the trash for items on it, and a read-only attach gives an unusable trash). Sources: [`trash.rs`](../../crates/made-platform/tests/trash.rs), [`file_ops.rs`](../../crates/made-explorer/tests/file_ops.rs), [`explorer_file_ops.rs`](../../crates/made-app/tests/explorer_file_ops.rs).
+- `hdiutil create` is flaky when several images are created in parallel; the helpers retry a few times and skip with a message when it keeps failing.
 
 ## Timing and budgets
 
@@ -74,8 +79,15 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 
 ## Windows CRLF checkouts
 
-- Windows CI runners check out files with CRLF line endings because the repository has no `.gitattributes`. Tests that scan source text for multi-line literals or `\n`-joined patterns must normalize `\r\n` or match line by line.
+- Windows CI runners used to check out files with CRLF line endings because the repository had no `.gitattributes`; the root [`.gitattributes`](../../.gitattributes) now keeps sources LF (`* text=auto eol=lf`) and leaves assets and test fixtures byte-exact (`-text`). Test repositories set `core.autocrlf=false` themselves. Tests that scan source text for multi-line literals or `\n`-joined patterns must normalize `\r\n` or match line by line.
 - The integration neutrality scans do the latter through a line-based `production_part`. Source: [`integration_modules.rs`](../../crates/made-app/tests/integration_modules.rs).
+
+## Windows folder renames and current directories
+
+- On Windows a directory watch is an open handle, and it denies renaming, moving or removing any folder above it; `notify` closes it asynchronously after the watcher is dropped. Rename, move, Trash and permanent delete therefore call `pause_watches_under(entry)` ([`preview_refresh.rs`](../../crates/made-explorer/src/preview_refresh.rs)) first, which releases every preview watch at or under the entry in all tabs of the process and waits up to 1 s on the worker. The UI ends the pause after applying the effects of the operation: the watch is put back at the new or the old path and the file is read once more. A watch whose folder is missing stays wanted and is retried at the end of any pause and by a slow poll (one short thread per second, only for a preview whose folder a pause saw go). Known limits: another tab's root or a terminal's current directory inside the entry, and renames by other programs.
+- Rename and move on a root with Windows name rules still retry the whole guarded operation, bounded to five retries with waits of 20 to 320 ms, when the system denies it or reports a sharing violation (`past_a_passing_reader` and `is_sharing_violation` in [`explorer_file_ops.rs`](../../crates/made-app/src/explorer_file_ops.rs)); a listing, a preview being read or a virus scanner can hold something open for an instant. This is no longer the only defense: the watch pause above is the main one.
+- Windows does not remove a folder that is a process's current directory, so a branch switch can leave such a folder empty instead of removed.
+- Unproven until the Windows jobs of CI are green: the Windows native smoke job passed at `d82d806`, but it does not exercise folder renames, and the main CI job was still running. Treat the three points above as unverified on Windows.
 
 ## Hidden files in uploaded artifacts
 
@@ -86,6 +98,17 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 
 - The glibc 2.31 companion job runs its tests as root in a container, where a mode-000 path stays readable. A permission-denial assertion must first check that the permission is enforced and skip otherwise, as the other unreadable-path tests do. Tests that feed a host temp path as a remote POSIX path, or use the Unix `:` separator, are gated to Unix.
 - Test: [`claude.rs`](../../crates/made-remote/tests/claude.rs).
+
+## Git versions and configuration in test environments
+
+- The Linux companion container runs as root with git 2.30 (Debian 11), so tests of newer git behavior need the fake-old-git helpers or a skip; see also the root note above. Proven by CI: the Linux companion jobs (glibc 2.31, x86_64 and aarch64) passed at `f539458` and `d82d806`.
+- macOS runners have git-lfs in the system git configuration. The fake old gits of the branch and discard tests export `GIT_CONFIG_NOSYSTEM=1` so the system configuration cannot change what they exercise ([`git_branch.rs`](../../crates/made-remote/tests/git_branch.rs)). Proven by CI: both macOS companion jobs passed at `d82d806` (the x86_64 one failed once at `f539458`).
+- CI clippy can be newer than the local one: a lint that passes locally can fail there (seen in CI, per the maintainers; not checked in the logs).
+- SSH smoke on Linux (29 cases): it passed at `f539458` and failed at `d82d806`, with one race of the harness named as the cause (maintainers; not checked in the logs). It is a harness race, not product evidence either way.
+
+## Hidden remote tab listings
+
+- A hidden remote tab may keep a `Stale` listing until it is shown; macOS reports a just created folder as changed late, so a test that expects the listing to be current without showing the tab can fail there. (From the maintainers; not reproduced in code.)
 
 ## Stale helper binaries in target/
 

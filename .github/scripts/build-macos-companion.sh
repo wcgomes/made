@@ -23,10 +23,10 @@ export LDFLAGS="${LDFLAGS:+$LDFLAGS }-mmacosx-version-min=12.0"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 
-cargo test -p made-remote --locked --target "$target"
-cargo test -p made-platform --test headless --locked --no-default-features --target "$target"
-cargo test -p made-grok-hook --locked --target "$target"
-cargo test -p made-claude-hook --locked --target "$target"
+cargo test -p made-remote --locked --no-fail-fast --target "$target"
+cargo test -p made-platform --test headless --locked --no-fail-fast --no-default-features --target "$target"
+cargo test -p made-grok-hook --locked --no-fail-fast --target "$target"
+cargo test -p made-claude-hook --locked --no-fail-fast --target "$target"
 cargo build -p made-remote --locked --release --target "$target"
 # The native session-status hook ships beside the companion in the staged
 # grok-made package and is built for the same deployment target.
@@ -40,9 +40,22 @@ if printf '%s\n' "$tree" | grep -F 'feature "desktop"'; then
   echo "made-platform desktop feature leaked into the companion" >&2
   exit 1
 fi
+if printf '%s\n' "$tree" | grep -F 'feature "media-decode"'; then
+  echo "made-explorer media-decode feature leaked into the companion" >&2
+  exit 1
+fi
+if printf '%s\n' "$tree" | grep -F 'feature "markup"'; then
+  echo "made-explorer markup feature leaked into the companion" >&2
+  exit 1
+fi
 packages="$(cargo tree -p made-remote --locked --target "$target" --prefix none --format '{p}')"
-if printf '%s\n' "$packages" | grep -E '^(arboard|image|raw-window-handle|objc2|objc2-app-kit|window-vibrancy|wayland-client|wayland-sys|x11rb|x11-dl|winit|gtk) '; then
+if printf '%s\n' "$packages" | grep -E '^(arboard|image|raw-window-handle|objc2|objc2-app-kit|window-vibrancy|wayland-client|wayland-sys|x11rb|x11-dl|winit|gtk|ttf-parser|wuff|resvg|usvg|tiny-skia) '; then
   echo "GUI crate leaked into the companion graph" >&2
+  exit 1
+fi
+# The Markdown parser, the HTML tokenizer and the crates only they use.
+if printf '%s\n' "$packages" | grep -E '^(comrak|html5gum|fontdb|rustybuzz|core_maths|caseless|entities|finl_unicode|memchr-n|typed-arena|unicode-normalization|tinyvec|fearless_simd|fearless_simd_macros|phf|phf_codegen|phf_generator|phf_shared) '; then
+  echo "markup parser crate leaked into the companion graph" >&2
   exit 1
 fi
 

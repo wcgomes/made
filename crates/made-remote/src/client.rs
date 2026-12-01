@@ -76,10 +76,19 @@ struct State {
     control: VecDeque<WireEnvelope>,
     data: VecDeque<WireEnvelope>,
     pending: HashMap<u64, Pending>,
-    /// Ids this client sent and then cancelled or let expire, oldest first. A
-    /// reply that arrives for one is the peer answering late, not a forgery.
+    /// Ids this client sent and then cancelled or let expire, and those whose
+    /// reply in parts an error ended, oldest first: an error overtakes the
+    /// frames of its reply. A reply that arrives for one is the peer answering
+    /// late, not a forgery.
     abandoned: VecDeque<u64>,
     terminal_pending: HashSet<u64>,
+    /// The requests that say which root the server keeps for a document, until
+    /// the root has changed.
+    declared: HashSet<u64>,
+    /// The root generation the server named when it refused a root request as
+    /// stale: it changed the root and its answer was lost. Only what selects
+    /// the next root goes out under it, until that root is set.
+    server_generation: Option<u64>,
     replies: VecDeque<WireEnvelope>,
     roots: VecDeque<RootResolution>,
     sessions: VecDeque<WireEnvelope>,
@@ -104,6 +113,8 @@ impl State {
         self.pending.clear();
         self.abandoned.clear();
         self.terminal_pending.clear();
+        self.declared.clear();
+        self.server_generation = None;
         self.replies.clear();
         self.roots.clear();
         self.sessions.clear();
@@ -112,6 +123,26 @@ impl State {
         self.prompt.take();
         self.answer.take();
         self.attach_request = None;
+    }
+    /// Drop what was asked under the old root, but for what is `declared`.
+    fn reset_pending(&mut self) {
+        self.discard_through = self.external_id;
+        self.discard_internal_through = self.internal_id;
+        if self
+            .attach_request
+            .is_some_and(|id| self.pending.contains_key(&id))
+        {
+            self.attach_request = None;
+        }
+        let declared = &self.declared;
+        self.control.retain(|f| declared.contains(&f.request_id));
+        self.data.clear();
+        self.pending.retain(|id, _| declared.contains(id));
+        self.terminal_pending.clear();
+        self.replies.retain(|f| declared.contains(&f.request_id));
+        self.roots.clear();
+        self.sessions.clear();
+        self.resnapshot_done = false;
     }
     /// A new child runs in this terminal: the old child's exit is history,
     /// and the terminal takes input and resizes again.
@@ -129,6 +160,23 @@ impl State {
             .ok_or(ProtocolError::Limit)?;
         Ok(self.internal_id)
     }
+    /// Who a request is from. What selects a root, with what is said about the
+    /// root it leaves, is of the generation the server is at; everything else
+    /// is of the root this client holds, and refused by the server otherwise.
+    fn request_identity(&self, operation: &Operation) -> Identity {
+        let mut identity = self.identity.clone();
+        if let Some(generation) = self.server_generation.filter(|_| {
+            matches!(
+                operation,
+                Operation::RootSelect { .. }
+                    | Operation::RetainRoot { .. }
+                    | Operation::ReleaseRoot
+            )
+        }) {
+            identity.generation = generation;
+        }
+        identity
+    }
     fn submit(
         &mut self,
         frame: WireEnvelope,
@@ -136,14 +184,18 @@ impl State {
         now: Instant,
     ) -> Result<(), ProtocolError> {
         if !self.connected
-            || !frame.identity.matches(&self.identity)
+            || !frame
+                .identity
+                .matches(&self.request_identity(&frame.operation))
             || frame.request_id <= self.external_id
             || frame.request_id >= (1u64 << 63)
         {
             return Err(ProtocolError::Identity);
         }
         frame.validate_request(&self.root, grant)?;
-        if self.pending.len() >= MAX_IN_FLIGHT || self.control.len() >= MAX_IN_FLIGHT {
+        // A close has room of its own behind a full queue.
+        let room = MAX_IN_FLIGHT + usize::from(matches!(frame.operation, Operation::Close));
+        if self.pending.len() >= room || self.control.len() >= room {
             return Err(ProtocolError::Limit);
         }
         let _ = encode(&frame)?;
@@ -167,6 +219,12 @@ impl State {
         );
         if attach_request {
             self.attach_request = Some(frame.request_id);
+        }
+        if matches!(
+            frame.operation,
+            Operation::RetainRoot { .. } | Operation::ReleaseRoot
+        ) {
+            self.declared.insert(frame.request_id);
         }
         self.control.push_back(frame);
         Ok(())
@@ -217,7 +275,9 @@ impl State {
                                 identity: frame.identity.clone(),
                                 request_id: frame.request_id,
                                 result: Err(*code),
-                                generation: frame.identity.generation,
+                                generation: self
+                                    .server_generation
+                                    .unwrap_or(frame.identity.generation),
                             })
                         }
                         Operation::SessionState | Operation::Focus { .. } => {
@@ -382,6 +442,22 @@ impl State {
         if self.replies.len() >= MAX_QUEUED_CHUNKS {
             return Err(ProtocolError::Limit);
         }
+        if let Some(pending) = self.pending.get(&frame.request_id) {
+            if frame.identity.generation > self.identity.generation
+                && matches!(
+                    frame.operation,
+                    Operation::Error {
+                        code: ErrorCode::Stale
+                    }
+                )
+                && matches!(
+                    pending.request.operation,
+                    Operation::RootSelect { .. } | Operation::RootValidate { .. }
+                )
+            {
+                self.server_generation = Some(frame.identity.generation);
+            }
+        }
         let mut correlated = frame;
         if let Some(pending) = self.pending.get(&correlated.request_id) {
             // A root change must not leave the in-flight heartbeat Ack unmatched.
@@ -398,8 +474,9 @@ impl State {
         }
         let Some(pending) = self.pending.get_mut(&correlated.request_id) else {
             // Every frame of a reply that was still on its way when the
-            // request was cancelled or expired is dropped; any other id was
-            // never issued and ends the attachment.
+            // request was cancelled, expired or ended by an error is dropped;
+            // any other id was never issued, or has been answered, and ends
+            // the attachment.
             return if self.abandoned.contains(&correlated.request_id) {
                 Ok(())
             } else {
@@ -407,6 +484,13 @@ impl State {
             };
         };
         pending.progress.accept(&correlated)?;
+        if matches!(
+            pending.request.operation,
+            Operation::RetainRoot { .. } | Operation::ReleaseRoot
+        ) {
+            // Asked under the generation the server is at, for this client's.
+            correlated.identity.generation = self.identity.generation;
+        }
         let done = pending.progress.is_done();
         if done {
             pending.progress.finish()?;
@@ -418,12 +502,19 @@ impl State {
             ) && !matches!(correlated.operation, Operation::Attached);
         let id = correlated.request_id;
         let closed = matches!(correlated.operation, Operation::Closed { .. });
+        // An error overtakes the frames of a reply in parts. A reply of one
+        // frame has none on its way.
+        let overtaken = matches!(correlated.operation, Operation::Error { .. })
+            && answered_in_parts(&pending.request.operation);
         if matches!(correlated.operation, Operation::ShellStarted { .. }) {
             self.child_replaced();
         }
         self.deliver(correlated)?;
         if done {
             self.pending.remove(&id);
+            if overtaken {
+                self.note_abandoned(id);
+            }
             if attachment_failed {
                 self.attach_request = None;
             }
@@ -439,6 +530,12 @@ impl State {
         }
         Ok(())
     }
+    fn note_abandoned(&mut self, id: u64) {
+        if self.abandoned.len() >= MAX_ABANDONED_IDS {
+            self.abandoned.pop_front();
+        }
+        self.abandoned.push_back(id);
+    }
     fn cancel(&mut self, id: u64) {
         let Some(pending) = self.pending.remove(&id) else {
             return;
@@ -449,10 +546,7 @@ impl State {
         let unsent = self.control.iter().any(|f| f.request_id == id);
         // A request that never left cannot be answered, late or otherwise.
         if !unsent {
-            if self.abandoned.len() >= MAX_ABANDONED_IDS {
-                self.abandoned.pop_front();
-            }
-            self.abandoned.push_back(id);
+            self.note_abandoned(id);
         }
         self.control.retain(|f| f.request_id != id);
         if !unsent
@@ -469,6 +563,39 @@ impl State {
             }
         }
     }
+}
+
+/// Whether the reply to a request can take more than one frame.
+const fn answered_in_parts(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::List { .. }
+            | Operation::Preview { .. }
+            | Operation::Refresh { .. }
+            | Operation::GitRead { .. }
+            | Operation::DocumentOpen { .. }
+            | Operation::MediaRead { .. }
+            | Operation::DocumentImageRead { .. }
+            | Operation::DiffRead { .. }
+            | Operation::BranchRead
+    )
+}
+
+/// Whether an operation completes or stops a write that the user confirmed.
+/// The steps before it, such as the chunks of a save, are no use alone: what
+/// follows them is asked for when they are answered.
+pub const fn confirmed_write(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::SaveCommit { .. }
+            | Operation::FileCreate { .. }
+            | Operation::FileRename { .. }
+            | Operation::FileMove { .. }
+            | Operation::DeletePermanent { .. }
+            | Operation::BranchWriteStart { .. }
+            | Operation::DiscardStart { .. }
+            | Operation::DiscardCancel { .. }
+    )
 }
 
 /// Cloneable handles share exactly one tab, one transport and bounded queues.
@@ -502,6 +629,8 @@ impl RemoteClient {
             pending: HashMap::new(),
             abandoned: VecDeque::new(),
             terminal_pending: HashSet::new(),
+            declared: HashSet::new(),
+            server_generation: None,
             replies: VecDeque::new(),
             roots: VecDeque::new(),
             sessions: VecDeque::new(),
@@ -542,31 +671,32 @@ impl RemoteClient {
             .external_id
             .checked_add(1)
             .ok_or(ProtocolError::Limit)?;
-        let frame = WireEnvelope::new(state.identity.clone(), id, operation);
+        let frame = WireEnvelope::new(state.request_identity(&operation), id, operation);
         state.submit(frame, grant, Instant::now())?;
         Ok(id)
     }
     /// Discard every queued and pending old-root request without sending
     /// Cancel frames. A root transition resets here before RootSelect so the
-    /// old root's full in-flight queue cannot starve the transition.
+    /// old root's full in-flight queue cannot starve the transition. What the
+    /// server is told to keep and to drop for a document that outlives its root
+    /// is about the change, not of the old root: sent or not, it goes out once,
+    /// in order and ahead of the RootSelect, and is answered.
     pub fn reset_pending(&self) -> Result<(), ProtocolError> {
         let mut state = self.state.lock().map_err(|_| ProtocolError::Identity)?;
-        state.discard_through = state.external_id;
-        state.discard_internal_through = state.internal_id;
-        if state
-            .attach_request
-            .is_some_and(|id| state.pending.contains_key(&id))
-        {
-            state.attach_request = None;
-        }
-        state.control.clear();
-        state.data.clear();
-        state.pending.clear();
-        state.terminal_pending.clear();
-        state.replies.clear();
-        state.roots.clear();
-        state.sessions.clear();
-        state.resnapshot_done = false;
+        state.reset_pending();
+        Ok(())
+    }
+
+    /// Discard everything before a Close, except for the writes the user
+    /// confirmed that were not sent yet: they go out once, in order and ahead
+    /// of it. Nothing waits for their answers, or for any other.
+    pub fn reset_for_close(&self) -> Result<(), ProtocolError> {
+        let mut state = self.state.lock().map_err(|_| ProtocolError::Identity)?;
+        let mut writes = std::mem::take(&mut state.control);
+        writes.retain(|frame| confirmed_write(&frame.operation));
+        state.declared.clear();
+        state.reset_pending();
+        state.control = writes;
         Ok(())
     }
 
@@ -589,10 +719,12 @@ impl RemoteClient {
         state.data.clear();
         state.pending.clear();
         state.terminal_pending.clear();
+        state.declared.clear();
         state.replies.clear();
         state.roots.clear();
         state.sessions.clear();
         state.root = root;
+        state.server_generation = None;
         state.identity.generation = generation;
         Ok(())
     }
@@ -1006,6 +1138,27 @@ mod tests {
         }
     }
 
+    /// The generation a server named is of its connection.
+    #[test]
+    fn the_generation_a_server_named_goes_with_the_connection() {
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client = RemoteClient::new(NullStream, identity(), root.clone()).unwrap();
+        let operation = Operation::RootSelect { path: root.clone() };
+        let id = client.request(operation.clone(), Some(&root)).unwrap();
+        let mut state = client.state.lock().unwrap();
+        let named = Identity {
+            generation: 4,
+            ..state.identity.clone()
+        };
+        let stale = Operation::Error {
+            code: ErrorCode::Stale,
+        };
+        state.receive(WireEnvelope::new(named, id, stale)).unwrap();
+        assert_eq!(state.request_identity(&operation).generation, 4);
+        state.disconnect();
+        assert_eq!(state.request_identity(&operation).generation, 1);
+    }
+
     #[test]
     fn reset_pending_frees_the_in_flight_queue_for_root_select() {
         let root = RemotePath::new(b"/project".to_vec()).unwrap();
@@ -1060,6 +1213,115 @@ mod tests {
         assert!(
             state.receive(late_internal).is_ok(),
             "late heartbeat/cancel replies must also be drained"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_request_frees_its_place_and_its_late_reply_is_drained() {
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client = RemoteClient::new(NullStream, identity(), root).unwrap();
+        let ask = || {
+            client.request(
+                Operation::GitRead {
+                    command: GitRead::Status,
+                },
+                None,
+            )
+        };
+        let ids: Vec<_> = (0..MAX_IN_FLIGHT).map(|_| ask().unwrap()).collect();
+        assert_eq!(ask(), Err(ProtocolError::Limit));
+        // They have gone out: what never left has no late reply.
+        let started = Instant::now();
+        while !client.state.lock().unwrap().control.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(2), "never sent");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        client.cancel_request(ids[0]);
+        let mut state = client.state.lock().unwrap();
+        let reply = |request_id, identity: &Identity| {
+            WireEnvelope::new(
+                identity.clone(),
+                request_id,
+                Operation::GitResult {
+                    command: GitRead::Status,
+                    offset: 0,
+                    data: Chunk::new(Vec::new()).unwrap(),
+                    done: true,
+                },
+            )
+        };
+        let identity = state.identity.clone();
+        for _ in 0..2 {
+            assert_eq!(state.receive(reply(ids[0], &identity)), Ok(()));
+        }
+        assert!(state.replies.is_empty(), "drained");
+        state.receive(reply(ids[1], &identity)).unwrap();
+        assert_eq!(state.replies.len(), 1);
+        // One that was never asked stays forged.
+        let never = reply(ids[ids.len() - 1] + 1, &identity);
+        assert_eq!(state.receive(never), Err(ProtocolError::Identity));
+    }
+
+    /// An error is sent on the lane of its own and overtakes frames of the same
+    /// reply: what comes after it is drained, and the next reply is taken.
+    #[test]
+    fn frames_that_an_error_of_their_reply_overtook_are_drained() {
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client = RemoteClient::new(NullStream, identity(), root).unwrap();
+        let read = |name: &str| {
+            client
+                .request(
+                    Operation::DocumentImageRead {
+                        document: RemotePath::new(b"/project/a.md".to_vec()).unwrap(),
+                        target: LinkBytes::new(name).unwrap(),
+                        owner: None,
+                    },
+                    None,
+                )
+                .unwrap()
+        };
+        let (first, second) = (read("a.png"), read("b.png"));
+        let mut state = client.state.lock().unwrap();
+        let identity = state.identity.clone();
+        let frame = |id, name: &str, offset| {
+            WireEnvelope::new(
+                identity.clone(),
+                id,
+                Operation::DocumentImageResult {
+                    document: RemotePath::new(b"/project/a.md".to_vec()).unwrap(),
+                    target: LinkBytes::new(name).unwrap(),
+                    state: MediaState::Loaded,
+                    size: 100,
+                    offset,
+                    data: Chunk::new(vec![7]).unwrap(),
+                    done: false,
+                },
+            )
+        };
+        for offset in 0..7 {
+            state.receive(frame(first, "a.png", offset)).unwrap();
+        }
+        let stale = Operation::Error {
+            code: ErrorCode::Stale,
+        };
+        state
+            .receive(WireEnvelope::new(identity.clone(), first, stale))
+            .unwrap();
+        assert_eq!(state.replies.len(), 8);
+        assert_eq!(state.receive(frame(first, "a.png", 7)), Ok(()));
+        assert_eq!(state.replies.len(), 8, "drained");
+        state.receive(frame(second, "b.png", 0)).unwrap();
+        assert_eq!(state.replies.len(), 9);
+        // A reply that ended as it should is not continued.
+        let mut whole = frame(second, "b.png", 1);
+        if let Operation::DocumentImageResult { data, done, .. } = &mut whole.operation {
+            *data = Chunk::new(vec![7; 99]).unwrap();
+            *done = true;
+        }
+        state.receive(whole).unwrap();
+        assert_eq!(
+            state.receive(frame(second, "b.png", 2)),
+            Err(ProtocolError::Identity)
         );
     }
 

@@ -14,12 +14,18 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22"
 getrandom = "0.4"
+# Full Unicode case folding and normalization (pure Rust, compiled data), to
+# find paths of a discard that a filesystem may fold into one name.
+icu_casemap = { version = "2", default-features = false, features = ["compiled_data"] }
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 made-platform = { path = "../made-platform", default-features = false }
 made-terminal = { path = "../made-terminal" }
 made-explorer = { path = "../made-explorer" }
 made-bridge = { path = "../made-bridge" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Content of the working files recorded while a discard's question is open.
+sha2 = "0.10"
 thiserror = "2"
 
 [dev-dependencies]

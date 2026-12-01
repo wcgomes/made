@@ -1,4 +1,5 @@
 //! Real-process ownership and hidden-runtime regression tests.
+mod private_home;
 mod support;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,7 @@ fn isolated_with_askpass(name: &str) -> bool {
 
 fn isolated_child(name: &str, expected_opencode_launches: usize, askpass: bool) -> bool {
     if std::env::var_os("MADE_WORKSPACE_TEST_CHILD").is_some() {
+        private_home::require();
         return false;
     }
     let home = tempfile::tempdir().unwrap();
@@ -74,6 +76,7 @@ fn isolated_child(name: &str, expected_opencode_launches: usize, askpass: bool) 
     #[cfg(not(unix))]
     let _ = askpass;
     let mut command = std::process::Command::new(exe);
+    private_home::mark(&mut command, home.path());
     command
         .args(["--exact", name, "--nocapture"])
         .env("MADE_WORKSPACE_TEST_CHILD", "1")
@@ -132,7 +135,7 @@ fn isolated_child(name: &str, expected_opencode_launches: usize, askpass: bool) 
     );
     let output = command.output().unwrap();
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -158,6 +161,7 @@ fn isolated_child(name: &str, expected_opencode_launches: usize, askpass: bool) 
 #[cfg(unix)]
 fn isolated_menu_launch(name: &str) -> bool {
     if std::env::var_os("MADE_WORKSPACE_TEST_CHILD").is_some() {
+        private_home::require();
         return false;
     }
     let home = tempfile::tempdir().unwrap();
@@ -202,6 +206,7 @@ fn isolated_menu_launch(name: &str) -> bool {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    private_home::mark(&mut command, home.path());
     command
         .args(["--exact", name, "--nocapture"])
         .env("MADE_WORKSPACE_TEST_CHILD", "1")
@@ -239,7 +244,7 @@ fn isolated_menu_launch(name: &str) -> bool {
     );
     let output = command.output().unwrap();
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -2953,6 +2958,7 @@ fn menu_launched_grok_gets_no_plugin_config_and_opencode_still_does() {
 #[cfg(unix)]
 fn isolated_failed_plugin_install(name: &str) -> bool {
     if std::env::var_os("MADE_WORKSPACE_TEST_CHILD").is_some() {
+        private_home::require();
         return false;
     }
     let home = tempfile::tempdir().unwrap();
@@ -2993,6 +2999,7 @@ sleep 30\n",
     let path = std::env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    private_home::mark(&mut command, home.path());
     command
         .args(["--exact", name, "--nocapture"])
         .env("MADE_WORKSPACE_TEST_CHILD", "1")
@@ -3036,7 +3043,7 @@ sleep 30\n",
     support::stage_shipped_claude_plugin();
     let output = command.output().unwrap();
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -3228,15 +3235,8 @@ fn grok_ssh_requires_detection_and_launches_remote_grok_directly() {
     use made_remote::protocol::{Capabilities, Identity, RemotePath, RemoteTarget, TabCapability};
 
     let grok_capabilities = Capabilities {
-        target: RemoteTarget::LinuxX64,
-        tmux: false,
-        opencode: false,
-        shell_cwd: false,
-        helper_version: "probe".to_owned(),
         grok: true,
-        python3: false,
-        watch_dirs: false,
-        start_shell: false,
+        ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
     };
     let no_grok_capabilities = Capabilities {
         grok: false,
@@ -3377,15 +3377,8 @@ fn grok_server(model: &mut AppModel, name: &str, grok: bool) -> made_remote::pro
         .hold_ssh_probe_result(
             id,
             Ok(Capabilities {
-                target: RemoteTarget::LinuxX64,
-                tmux: false,
-                opencode: false,
-                shell_cwd: false,
-                helper_version: "probe".to_owned(),
                 grok,
-                python3: false,
-                watch_dirs: false,
-                start_shell: false,
+                ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
             }),
         )
         .expect("probe result records");
@@ -3616,15 +3609,11 @@ fn remote_update_model_for(
             .hold_ssh_probe_result(
                 id,
                 Ok(made_remote::protocol::Capabilities {
-                    target: made_remote::protocol::RemoteTarget::LinuxX64,
-                    tmux: false,
-                    opencode: false,
-                    shell_cwd: false,
-                    helper_version: "probe".to_owned(),
                     grok,
-                    python3: false,
-                    watch_dirs: false,
-                    start_shell: false,
+                    ..made_remote::protocol::Capabilities::new(
+                        made_remote::protocol::RemoteTarget::LinuxX64,
+                        "probe",
+                    )
                 }),
             )
             .expect("probe result records");
@@ -4024,7 +4013,7 @@ fn update_tests_never_write_the_host_app_data_registry() {
         command.env_remove(made_platform::SHELL_ENV);
         let output = command.output().unwrap();
         assert!(
-            output.status.success(),
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "{name} failed in the canary HOME:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -4045,17 +4034,7 @@ fn claude_ssh_requires_detection_and_launches_remote_claude_directly() {
     use made_app::ssh_servers::ServerMetadata;
     use made_remote::protocol::{Capabilities, RemoteTarget};
 
-    let capabilities = Capabilities {
-        target: RemoteTarget::LinuxX64,
-        tmux: false,
-        opencode: false,
-        shell_cwd: false,
-        helper_version: "probe".to_owned(),
-        grok: false,
-        python3: false,
-        watch_dirs: false,
-        start_shell: false,
-    };
+    let capabilities = Capabilities::new(RemoteTarget::LinuxX64, "probe");
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
@@ -5330,12 +5309,13 @@ fn a_remote_tui_that_vanished_before_launch_fails_scoped_and_starts_nothing_loca
     use made_remote::protocol::{Capabilities, RemotePath, RemoteTarget};
     use std::os::unix::fs::PermissionsExt;
 
-    // The server's OpenSSH answers every probe: OpenCode is no longer on its PATH.
+    // The server's OpenSSH answers every probe: OpenCode is no longer on its
+    // PATH. It ends before its answer is read, as it can on a busy host.
     let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join("bin");
     let ssh = bin.join("ssh");
     std::fs::write(
         &ssh,
-        "#!/bin/sh\nif [ \"$1\" = -V ]; then echo 'OpenSSH_9.6p1, LibreSSL 3.3.6' >&2; exit 0; fi\ncat >/dev/null &\nprintf 'MADE-PROBE-1\\nLinux\\nx86_64\\n\\n\\n\\n'\n",
+        "#!/bin/sh\nif [ \"$1\" = -V ]; then echo 'OpenSSH_9.6p1, LibreSSL 3.3.6' >&2; exit 0; fi\ncat >/dev/null &\n(sleep 0.3; printf 'MADE-PROBE-1\\nLinux\\nx86_64\\n\\n\\n\\n') 2>/dev/null &\n",
     )
     .unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -5365,15 +5345,8 @@ fn a_remote_tui_that_vanished_before_launch_fails_scoped_and_starts_nothing_loca
         .unwrap();
     // Detected earlier: the launch bar offered OpenCode on this server.
     let detected = Capabilities {
-        target: RemoteTarget::LinuxX64,
-        tmux: false,
         opencode: true,
-        shell_cwd: false,
-        helper_version: "probe".to_owned(),
-        grok: false,
-        python3: false,
-        watch_dirs: false,
-        start_shell: false,
+        ..Capabilities::new(RemoteTarget::LinuxX64, "probe")
     };
     model.hold_ssh_probe_result(server, Ok(detected)).unwrap();
     open(&mut model, &root);

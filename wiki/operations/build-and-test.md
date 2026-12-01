@@ -9,7 +9,7 @@ Local development uses the Cargo workspace plus the TypeScript plugin. The Phase
 | Rust | Stable via `rustup`; `rust-toolchain.toml` selects stable with `clippy` and `rustfmt`. |
 | Node.js | 24.x for the plugin. |
 | OpenCode | Optional v2.1.4+ native distribution. Only used when the user runs `opencode`; WSL-hosted OpenCode is out of scope. |
-| git | Optional read-only branch/worktree metadata; missing git degrades metadata only. |
+| git | Optional: branch/worktree metadata, diffs and branch switch/create/delete; missing git degrades git features only. Git 2.54+ config-defined hooks are disabled per hook ([Security](../security.md#hardened-git-writes)). |
 | Display/GPU | Real X11/Wayland desktop, native macOS/Windows, working wgpu backend. CI installs X11/Wayland/EGL/GL/Vulkan development packages on Linux. |
 | Shells | bash verified; zsh/fish/PowerShell source/unit coverage; cmd/unknown explicit fallback. |
 

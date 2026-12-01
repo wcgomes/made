@@ -1,4 +1,5 @@
 //! Versioned, authority-bound SSH stdio protocol. No host path conversion API.
+pub use crate::discard_protocol::*;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
@@ -16,6 +17,24 @@ pub const MAX_DIRECTORY_ENTRIES: usize = made_explorer::tree::MAX_DIR_ENTRIES;
 pub const MAX_TREE_ROWS: usize = made_explorer::tree::MAX_TREE_ROWS;
 pub const MAX_TREE_DEPTH: usize = made_explorer::tree::MAX_TREE_DEPTH;
 pub const MAX_GIT_BYTES: u64 = 2 * 1024 * 1024;
+/// Media bytes one read may move: the local media cap, so a remote file is
+/// bounded exactly like a local one and a larger one is never transferred.
+pub const MAX_MEDIA_BYTES: u64 = made_explorer::media::MEDIA_SIZE_LIMIT;
+/// Document bytes one save may carry: the local save cap.
+pub const MAX_SAVE_BYTES: u64 = made_explorer::save::SAVE_SIZE_LIMIT;
+/// Change-diff text one read may move.
+pub const MAX_DIFF_WIRE_BYTES: u64 = crate::git_diff::MAX_DIFF_BYTES;
+/// Serialized branch list one read may move.
+pub const MAX_BRANCH_WIRE_BYTES: u64 = 8 * 1024 * 1024;
+/// Longest branch name or git message a frame may carry, in bytes.
+pub const MAX_WIRE_TEXT_BYTES: usize = 4096;
+/// Nonterminal RPC bound of SSH-09: every request of the editing, media, file
+/// operation, diff and branch surface is answered, acknowledged or failed
+/// within it. A branch write is a start request acknowledged within this
+/// bound; git itself is never held to it.
+pub const RPC_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often a client asks whether a branch write it started has finished.
+pub const WRITE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 /// Directories one tab may have under a `WatchDir` subscription at a time,
 /// the workspace root included. A bound on the server's platform watch table
 /// (inotify watches are a per-user resource); a request beyond it is answered
@@ -201,6 +220,69 @@ impl fmt::Debug for Chunk {
     }
 }
 
+/// The relative target of a link as written, percent-decoded: bytes, not a
+/// path of either side. Base64 on the wire; bounded like a path.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LinkBytes(Vec<u8>);
+impl LinkBytes {
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Result<Self, ProtocolError> {
+        let bytes = bytes.into();
+        if bytes.len() > MAX_PATH_BYTES {
+            return Err(ProtocolError::Limit);
+        }
+        if bytes.is_empty() || bytes.contains(&0) {
+            return Err(ProtocolError::Path);
+        }
+        Ok(Self(bytes))
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl TryFrom<String> for LinkBytes {
+    type Error = ProtocolError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        use base64::Engine;
+        if value.len() > MAX_PATH_BYTES.div_ceil(3) * 4 {
+            return Err(ProtocolError::Limit);
+        }
+        Self::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(value)
+                .map_err(|_| ProtocolError::Malformed)?,
+        )
+    }
+}
+impl From<LinkBytes> for String {
+    fn from(value: LinkBytes) -> Self {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(value.0)
+    }
+}
+impl fmt::Debug for LinkBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LinkBytes(<{} bytes>)", self.0.len())
+    }
+}
+
+/// What a relative link leads to. A path is named as inside the root, not as
+/// the target of a symlink.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LinkAnswer {
+    File {
+        path: RemotePath,
+    },
+    Folder {
+        path: RemotePath,
+    },
+    OutsideRoot,
+    Missing,
+    /// Neither a regular file nor a folder, or it could not be looked at.
+    Unsupported,
+}
+
 /// Wire selection of the existing eight read-only Git operations, not argv.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GitRead {
@@ -282,6 +364,35 @@ pub struct Capabilities {
     /// it is never probed; the field stays only for wire compatibility.
     #[serde(default)]
     pub python3: bool,
+    /// Additive within major 1, like `grok`: a companion that predates these
+    /// operations omits the fields, which deserialize as false, so the client
+    /// never sends it an operation it cannot decode. Reading and conditionally
+    /// saving a document.
+    #[serde(default)]
+    pub editing: bool,
+    /// Reading image, SVG and font bytes under the media cap.
+    #[serde(default)]
+    pub media: bool,
+    /// Creating, renaming, moving and permanently deleting entries, with the
+    /// recoverability determination of a delete.
+    #[serde(default)]
+    pub file_ops: bool,
+    /// Reading a change diff.
+    #[serde(default)]
+    pub git_diff: bool,
+    /// Reading the branch list and the closed set of branch writes.
+    #[serde(default)]
+    pub git_branches: bool,
+    /// The discards of `Git view discard actions`, with the running-write
+    /// query. A client sends none of their operations without it.
+    #[serde(default)]
+    pub git_discard: bool,
+    /// Reading a local image of a rendered document.
+    #[serde(default)]
+    pub document_image: bool,
+    /// Resolving a relative link of a rendered document.
+    #[serde(default)]
+    pub link_resolve: bool,
     /// The supervisor decodes `WatchDir`, `UnwatchDir` and encodes
     /// `GitChanged`. Additive within major 1: a companion that predates it
     /// omits the field, which reads as false, and is then never sent those
@@ -296,6 +407,31 @@ pub struct Capabilities {
     /// can be opened.
     #[serde(default)]
     pub start_shell: bool,
+}
+impl Capabilities {
+    /// A helper that claims nothing: a literal built on this names only what
+    /// it sets.
+    pub fn new(target: RemoteTarget, helper_version: impl Into<String>) -> Self {
+        Self {
+            target,
+            tmux: false,
+            opencode: false,
+            shell_cwd: false,
+            helper_version: helper_version.into(),
+            grok: false,
+            python3: false,
+            watch_dirs: false,
+            start_shell: false,
+            editing: false,
+            media: false,
+            file_ops: false,
+            git_diff: false,
+            git_branches: false,
+            git_discard: false,
+            document_image: false,
+            link_resolve: false,
+        }
+    }
 }
 
 /// Bounded Grok activity vocabulary shared by snapshots and events; mirrors the
@@ -496,6 +632,198 @@ fn bounded_claude_text(text: &str, empty_ok: bool) -> bool {
         && !text.chars().any(char::is_control)
 }
 
+/// What a file looked like when the server read it or last wrote it, as the
+/// server stamped it. The client only hands it back; the comparison runs on the
+/// server, so a check and the write it guards are never split by a round trip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileVersionWire {
+    pub size: u64,
+    /// Modification time as seconds and nanoseconds since the epoch. Recorded
+    /// but not decisive, like the local version.
+    pub modified: Option<(u64, u32)>,
+    pub hash: u64,
+}
+impl FileVersionWire {
+    pub fn from_version(version: &made_explorer::save::FileVersion) -> Self {
+        Self {
+            size: version.size(),
+            modified: version
+                .modified()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|elapsed| (elapsed.as_secs(), elapsed.subsec_nanos())),
+            hash: version.content_hash(),
+        }
+    }
+    pub fn to_version(&self) -> made_explorer::save::FileVersion {
+        made_explorer::save::FileVersion::from_parts(
+            self.size,
+            self.modified.map(|(secs, nanos)| {
+                std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos.min(999_999_999))
+            }),
+            self.hash,
+        )
+    }
+}
+
+/// The root that owned a document kept open across an automatic root change:
+/// the generation it had and its path. The server honors it only when it is a
+/// root this very tab held, so it cannot name a root the tab never had.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwningRoot {
+    pub generation: u64,
+    pub path: RemotePath,
+}
+
+/// Classification of a media read, decided on the server by the extension and
+/// the size cap. Decoding stays on the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaState {
+    Loaded,
+    NotMedia,
+    TooLarge,
+    Missing,
+    Unreadable,
+    NotRegular,
+}
+
+/// How the file on the server differs from the version a save was based on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiskWire {
+    Changed,
+    Missing,
+    Unreadable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaveFailure {
+    TooLarge,
+    OutsideRoot,
+    NotRegular,
+    FolderMissing,
+    ReadOnly,
+    Io,
+    /// The named owning root is not one this tab held.
+    Unauthorized,
+}
+
+/// Result of one save. The file on the server is unchanged for every variant
+/// but `Saved`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaveWire {
+    Saved {
+        version: FileVersionWire,
+        recreated: bool,
+    },
+    Conflict {
+        disk: DiskWire,
+    },
+    Failed {
+        reason: SaveFailure,
+    },
+}
+
+/// Closed reasons a file operation or a delete was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileFailure {
+    InvalidName,
+    OutsideRoot,
+    RootNotOperable,
+    SourceMissing,
+    NotAFolder,
+    NameTaken,
+    MoveIntoSelf,
+    CrossesFilesystem,
+    PermissionDenied,
+    ReadOnlyFilesystem,
+    Io,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum FileOpWire {
+    Created {
+        path: RemotePath,
+        directory: bool,
+    },
+    Moved {
+        from: RemotePath,
+        to: RemotePath,
+        directory: bool,
+    },
+    NoChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum FileOpReply {
+    Done { done: FileOpWire },
+    Failed { reason: FileFailure },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum DeleteWire {
+    Removed {
+        path: RemotePath,
+        removed: u64,
+    },
+    /// The determination repeated before the deletion was no longer
+    /// recoverable: nothing was removed.
+    NoLongerRecoverable,
+    Refused {
+        reason: FileFailure,
+    },
+    /// The deletion failed after removing part of the entry.
+    Partial {
+        removed: u64,
+        failures: u64,
+    },
+}
+
+/// How a diff read ended; the bytes that follow are the diff text, the reason
+/// or nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffState {
+    Text,
+    TooLarge,
+    Unavailable,
+}
+
+/// State of a branch write the server started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum WriteState {
+    /// Git is still running: not a failure and not an unknown outcome.
+    Running,
+    Finished {
+        outcome: crate::git_branch::BranchOutcome,
+    },
+    /// The server has no record of the write.
+    Unknown,
+}
+
+/// Serialize a structured payload for a chunked reply.
+pub fn encode_structured<T: Serialize>(value: &T, cap: u64) -> Result<Vec<u8>, ProtocolError> {
+    let bytes = serde_json::to_vec(value).map_err(|_| ProtocolError::Malformed)?;
+    if bytes.len() as u64 > cap {
+        return Err(ProtocolError::Limit);
+    }
+    Ok(bytes)
+}
+
+/// Parse a structured payload gathered from a chunked reply, bounded first.
+pub fn decode_structured<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    cap: u64,
+) -> Result<T, ProtocolError> {
+    if bytes.len() as u64 > cap {
+        return Err(ProtocolError::Limit);
+    }
+    serde_json::from_slice(bytes).map_err(|_| ProtocolError::Malformed)
+}
+
 /// Closed verbs and their replies. Content-bearing Debug is deliberately opaque.
 /// Each streamed result keeps the request id, identity and an explicit final bit.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -519,6 +847,11 @@ pub enum Operation {
     Close,
     Closed {
         confirmed: bool,
+        /// A branch write git has started keeps running under the lease after
+        /// this close; its outcome is read at the next attach. Absent from
+        /// older helpers, which read as false.
+        #[serde(default)]
+        write_continues: bool,
     },
     Heartbeat,
     Ack,
@@ -693,6 +1026,228 @@ pub enum Operation {
     UploadAbort {
         upload_id: u64,
     },
+    /// Read a document for editing: the text plus the version the server
+    /// stamped on it and whether the user can write it.
+    DocumentOpen {
+        path: RemotePath,
+    },
+    DocumentResult {
+        path: RemotePath,
+        kind: PreviewKind,
+        version: Option<FileVersionWire>,
+        writable: bool,
+        offset: u64,
+        data: Chunk,
+        done: bool,
+    },
+    /// Read image, SVG or font bytes under the 16 MiB cap.
+    MediaRead {
+        path: RemotePath,
+    },
+    MediaResult {
+        path: RemotePath,
+        state: MediaState,
+        /// File size in bytes; for `TooLarge` it is the size that was refused.
+        size: u64,
+        offset: u64,
+        data: Chunk,
+        done: bool,
+    },
+    /// Read the local image `target` of the rendered `document` under the same
+    /// cap, whatever its name says it is: it is recognized by its content on
+    /// the client. `target` and `owner` are as in `LinkResolve`.
+    DocumentImageRead {
+        document: RemotePath,
+        target: LinkBytes,
+        owner: Option<OwningRoot>,
+    },
+    DocumentImageResult {
+        document: RemotePath,
+        target: LinkBytes,
+        state: MediaState,
+        /// As in `MediaResult`.
+        size: u64,
+        offset: u64,
+        data: Chunk,
+        done: bool,
+    },
+    /// What the relative link `target` of `document` leads to. `owner` names
+    /// the root of a retained document as in `SaveBegin`. Nothing is read.
+    LinkResolve {
+        document: RemotePath,
+        target: LinkBytes,
+        owner: Option<OwningRoot>,
+    },
+    /// Repeats what was asked: the client follows it only for that.
+    LinkResolved {
+        document: RemotePath,
+        target: LinkBytes,
+        answer: LinkAnswer,
+    },
+    /// Begin a save. The bytes follow in `SaveChunk` frames and the save runs
+    /// on `SaveCommit`. `owner` names the root that owned a document kept open
+    /// across an automatic root change; `None` is the tab's current root.
+    SaveBegin {
+        save_id: u64,
+        path: RemotePath,
+        expected: FileVersionWire,
+        overwrite: bool,
+        owner: Option<OwningRoot>,
+        total: u64,
+    },
+    SaveChunk {
+        save_id: u64,
+        offset: u64,
+        data: Chunk,
+    },
+    SaveCommit {
+        save_id: u64,
+    },
+    SaveAbort {
+        save_id: u64,
+    },
+    SaveResult {
+        save_id: u64,
+        outcome: SaveWire,
+    },
+    FileCreate {
+        folder: RemotePath,
+        name: String,
+        directory: bool,
+    },
+    FileRename {
+        path: RemotePath,
+        name: String,
+    },
+    FileMove {
+        path: RemotePath,
+        destination: RemotePath,
+    },
+    FileOpResult {
+        reply: FileOpReply,
+    },
+    /// The recoverability determination of a permanent delete.
+    DeleteCheck {
+        path: RemotePath,
+    },
+    DeleteChecked {
+        path: RemotePath,
+        recoverable: bool,
+    },
+    /// Delete permanently. With `recheck` the determination is repeated first
+    /// and nothing is removed when it is no longer recoverable.
+    DeletePermanent {
+        path: RemotePath,
+        recheck: bool,
+    },
+    DeleteResult {
+        outcome: DeleteWire,
+    },
+    /// One file's change diff; `path` and `original` lie inside the root.
+    DiffRead {
+        side: crate::git_diff::DiffSide,
+        path: RemotePath,
+        original: Option<RemotePath>,
+    },
+    DiffResult {
+        state: DiffState,
+        offset: u64,
+        data: Chunk,
+        done: bool,
+    },
+    BranchRead,
+    /// Serialized `BranchListRead`.
+    BranchListResult {
+        offset: u64,
+        data: Chunk,
+        done: bool,
+    },
+    /// Start a branch write. Acknowledged at once; git runs to completion on
+    /// the server whatever the connection does, and the client asks for the
+    /// result with `BranchWriteStatus`.
+    BranchWriteStart {
+        write: crate::git_branch::BranchWrite,
+    },
+    BranchWriteStarted {
+        write_id: u64,
+        /// False when another write is still running: nothing was started.
+        fresh: bool,
+    },
+    BranchWriteStatus {
+        write_id: u64,
+    },
+    BranchWriteState {
+        write_id: u64,
+        state: WriteState,
+    },
+    /// Begin the one request transfer of a discard: `total` bytes in `parts`
+    /// parts follow in `DiscardChunk` frames, and the work starts on
+    /// `DiscardStart`. `root` is the tab's root and `toplevel` the top level of
+    /// the working tree the paths are relative to: the request is refused when
+    /// the tab shows another by then.
+    DiscardBegin {
+        transfer_id: u64,
+        verb: DiscardVerb,
+        root: RemotePath,
+        toplevel: RemotePath,
+        paths: u32,
+        parts: u32,
+        total: u64,
+    },
+    DiscardChunk {
+        transfer_id: u64,
+        part: u32,
+        data: Chunk,
+    },
+    /// Start the job of a whole transfer. Acknowledged at once; the client asks
+    /// for its end with `DiscardStatus`.
+    DiscardStart {
+        transfer_id: u64,
+    },
+    DiscardStarted {
+        job_id: u64,
+        /// False when another write is still running, whose id this is: nothing
+        /// was started.
+        fresh: bool,
+    },
+    DiscardAbort {
+        transfer_id: u64,
+    },
+    DiscardStatus {
+        job_id: u64,
+    },
+    DiscardState {
+        job_id: u64,
+        state: DiscardJobState,
+    },
+    /// Read the next part of a finished job's answer, one frame per request.
+    DiscardRead {
+        job_id: u64,
+        part: u32,
+    },
+    DiscardPart {
+        job_id: u64,
+        part: u32,
+        data: Chunk,
+    },
+    /// Drop a check, lookup or recording that is no longer wanted. A write is
+    /// never cancelled.
+    DiscardCancel {
+        job_id: u64,
+    },
+    /// Which write runs on the server now, asked after the resnapshot.
+    WriteQuery,
+    WriteRunning {
+        running: Option<RunningWrite>,
+    },
+    /// Keep the root the tab just left (or holds now) for a document that
+    /// stays open under it, until `ReleaseRoot`. One root at a time: a new
+    /// one replaces the old.
+    RetainRoot {
+        owner: OwningRoot,
+    },
+    /// The document that kept a root is gone: drop it.
+    ReleaseRoot,
     Error {
         code: ErrorCode,
     },
@@ -709,6 +1264,52 @@ fn bounded_session_id(session_id: &str) -> bool {
     !session_id.is_empty()
         && session_id.chars().count() <= made_bridge::state::MAX_SESSION_ID_CHARS
         && !session_id.chars().any(char::is_control)
+}
+
+/// Shape of one text frame of a document or preview stream. UTF-8 sequences
+/// may span frames; `ReplyProgress` validates the complete byte stream
+/// incrementally, including its final tail.
+fn validate_text_frame(
+    kind: PreviewKind,
+    offset: u64,
+    data: &Chunk,
+    done: bool,
+) -> Result<(), ProtocolError> {
+    if offset
+        .checked_add(data.0.len() as u64)
+        .is_none_or(|n| n > MAX_PREVIEW_BYTES)
+        || (kind != PreviewKind::Text && (!data.0.is_empty() || offset != 0 || !done))
+    {
+        return Err(ProtocolError::Limit);
+    }
+    let sniff = made_explorer::preview::BINARY_SNIFF_LEN;
+    if kind == PreviewKind::Text && offset < sniff as u64 {
+        let start = usize::try_from(offset).map_err(|_| ProtocolError::Limit)?;
+        let n = (sniff - start).min(data.0.len());
+        if data.0[..n].contains(&0) {
+            return Err(ProtocolError::Malformed);
+        }
+    }
+    Ok(())
+}
+
+fn branch_write_bounded(write: &crate::git_branch::BranchWrite) -> bool {
+    use crate::git_branch::BranchWrite::*;
+    match write {
+        Switch { name } | Create { name } | Delete { name } => name.len() <= MAX_WIRE_TEXT_BYTES,
+        SwitchRemote { remote, name } => {
+            remote.len() <= MAX_WIRE_TEXT_BYTES && name.len() <= MAX_WIRE_TEXT_BYTES
+        }
+    }
+}
+
+fn branch_outcome_bounded(outcome: &crate::git_branch::BranchOutcome) -> bool {
+    use crate::git_branch::BranchOutcome::*;
+    match outcome {
+        Done | Unchanged | FileFilters => true,
+        DoneWithWarning { message } | Refused { message } => message.len() <= MAX_WIRE_TEXT_BYTES,
+        Invalid { reason } | Unavailable { reason } => reason.len() <= MAX_WIRE_TEXT_BYTES,
+    }
 }
 
 impl Operation {
@@ -745,24 +1346,191 @@ impl Operation {
                 data,
                 done,
                 ..
+            } => validate_text_frame(*kind, *offset, data, *done)?,
+            Self::DocumentResult {
+                kind,
+                version,
+                writable,
+                offset,
+                data,
+                done,
+                ..
             } => {
+                validate_text_frame(*kind, *offset, data, *done)?;
+                // Only a text document has a version and can be written.
+                if (*kind == PreviewKind::Text) != version.is_some()
+                    || (*kind != PreviewKind::Text && *writable)
+                {
+                    return Err(ProtocolError::Malformed);
+                }
+                if version.is_some_and(|version| version.size > MAX_PREVIEW_BYTES) {
+                    return Err(ProtocolError::Limit);
+                }
+            }
+            // No image is refused for its name.
+            Self::DocumentImageResult {
+                state: MediaState::NotMedia,
+                ..
+            } => return Err(ProtocolError::Malformed),
+            Self::MediaResult {
+                state,
+                size,
+                offset,
+                data,
+                done,
+                ..
+            }
+            | Self::DocumentImageResult {
+                state,
+                size,
+                offset,
+                data,
+                done,
+                ..
+            } => {
+                let end = offset.checked_add(data.0.len() as u64);
+                let bounded = match state {
+                    MediaState::Loaded => {
+                        *size <= MAX_MEDIA_BYTES
+                            && end.is_some_and(|end| end <= *size && (!*done || end == *size))
+                    }
+                    // Nothing but the classification travels for these.
+                    _ => data.0.is_empty() && *offset == 0 && *done,
+                };
+                if !bounded {
+                    return Err(ProtocolError::Limit);
+                }
+            }
+            Self::SaveBegin {
+                save_id,
+                expected,
+                total,
+                owner,
+                ..
+            } => {
+                if *save_id == 0 || owner.as_ref().is_some_and(|owner| owner.generation == 0) {
+                    return Err(ProtocolError::Identity);
+                }
+                if *total > MAX_SAVE_BYTES || expected.size > MAX_SAVE_BYTES {
+                    return Err(ProtocolError::Limit);
+                }
+            }
+            Self::SaveChunk {
+                save_id,
+                offset,
+                data,
+            } => {
+                if *save_id == 0 {
+                    return Err(ProtocolError::Identity);
+                }
                 if offset
                     .checked_add(data.0.len() as u64)
-                    .is_none_or(|n| n > MAX_PREVIEW_BYTES)
-                    || (*kind != PreviewKind::Text && (!data.0.is_empty() || *offset != 0 || !done))
+                    .is_none_or(|n| n > MAX_SAVE_BYTES)
                 {
                     return Err(ProtocolError::Limit);
                 }
-                // UTF-8 sequences may span frames. ReplyProgress validates the
-                // complete byte stream incrementally, including its final tail.
-                let sniff = made_explorer::preview::BINARY_SNIFF_LEN;
-                if *kind == PreviewKind::Text && *offset < sniff as u64 {
-                    let start = usize::try_from(*offset).map_err(|_| ProtocolError::Limit)?;
-                    let n = (sniff - start).min(data.0.len());
-                    if data.0[..n].contains(&0) {
-                        return Err(ProtocolError::Malformed);
-                    }
+            }
+            Self::SaveCommit { save_id }
+            | Self::SaveAbort { save_id }
+            | Self::SaveResult { save_id, .. }
+                if *save_id == 0 =>
+            {
+                return Err(ProtocolError::Identity)
+            }
+            Self::FileCreate { name, .. } | Self::FileRename { name, .. }
+                if name.len() > MAX_WIRE_TEXT_BYTES =>
+            {
+                return Err(ProtocolError::Limit)
+            }
+            Self::DiffResult {
+                state,
+                offset,
+                data,
+                done,
+            } => {
+                if offset
+                    .checked_add(data.0.len() as u64)
+                    .is_none_or(|n| n > MAX_DIFF_WIRE_BYTES)
+                    || (*state == DiffState::TooLarge
+                        && (!data.0.is_empty() || *offset != 0 || !done))
+                {
+                    return Err(ProtocolError::Limit);
                 }
+            }
+            Self::BranchListResult { offset, data, .. }
+                if offset
+                    .checked_add(data.0.len() as u64)
+                    .is_none_or(|n| n > MAX_BRANCH_WIRE_BYTES) =>
+            {
+                return Err(ProtocolError::Limit)
+            }
+            Self::BranchWriteStart { write } if !branch_write_bounded(write) => {
+                return Err(ProtocolError::Limit)
+            }
+            Self::RetainRoot { owner }
+            | Self::DocumentImageRead {
+                owner: Some(owner), ..
+            }
+            | Self::LinkResolve {
+                owner: Some(owner), ..
+            } if owner.generation == 0 => return Err(ProtocolError::Identity),
+            Self::BranchWriteStarted { write_id: 0, .. }
+            | Self::BranchWriteStatus { write_id: 0 }
+            | Self::BranchWriteState { write_id: 0, .. } => return Err(ProtocolError::Identity),
+            Self::BranchWriteState {
+                state: WriteState::Finished { outcome },
+                ..
+            } if !branch_outcome_bounded(outcome) => return Err(ProtocolError::Limit),
+            Self::DiscardBegin { transfer_id: 0, .. }
+            | Self::DiscardChunk { transfer_id: 0, .. }
+            | Self::DiscardStart { transfer_id: 0 }
+            | Self::DiscardAbort { transfer_id: 0 }
+            | Self::DiscardStarted { job_id: 0, .. }
+            | Self::DiscardStatus { job_id: 0 }
+            | Self::DiscardState { job_id: 0, .. }
+            | Self::DiscardRead { job_id: 0, .. }
+            | Self::DiscardPart { job_id: 0, .. }
+            | Self::DiscardCancel { job_id: 0 }
+            | Self::WriteRunning {
+                running: Some(RunningWrite { write_id: 0, .. }),
+            } => return Err(ProtocolError::Identity),
+            Self::DiscardBegin {
+                verb,
+                root,
+                toplevel,
+                paths,
+                parts,
+                total,
+                ..
+            } => {
+                if *paths > MAX_DISCARD_PATHS || !transfer_fits(*parts, *total, MAX_DISCARD_BYTES) {
+                    return Err(ProtocolError::Limit);
+                }
+                // Only the check names no path, and every path takes bytes.
+                if (*verb == DiscardVerb::Check) != (*paths == 0) || (*paths == 0) != (*total == 0)
+                {
+                    return Err(ProtocolError::Malformed);
+                }
+                if !root.is_within(toplevel) {
+                    return Err(ProtocolError::Path);
+                }
+            }
+            Self::DiscardChunk { part, data, .. } | Self::DiscardPart { part, data, .. } => {
+                if *part >= MAX_DISCARD_PARTS {
+                    return Err(ProtocolError::Limit);
+                }
+                if data.0.is_empty() {
+                    return Err(ProtocolError::Malformed);
+                }
+            }
+            Self::DiscardRead { part, .. } if *part >= MAX_DISCARD_PARTS => {
+                return Err(ProtocolError::Limit)
+            }
+            Self::DiscardState {
+                state: DiscardJobState::Finished { parts, total },
+                ..
+            } if *parts == 0 || !transfer_fits(*parts, *total, MAX_DISCARD_ANSWER_BYTES) => {
+                return Err(ProtocolError::Limit)
             }
             Self::GitResult { offset, data, .. }
                 if offset
@@ -899,12 +1667,74 @@ impl WireEnvelope {
             | Watch { path }
             | WatchDir { path }
             | UnwatchDir { path }
-            | Rescan { path } => {
+            | Rescan { path }
+            | DocumentOpen { path }
+            | MediaRead { path }
+            | FileRename { path, .. }
+            | DeleteCheck { path }
+            | DeletePermanent { path, .. } => {
                 if !path.is_within(root) {
                     return Err(ProtocolError::Path);
                 }
             }
-            Capabilities
+            FileCreate { folder, .. } => {
+                if !folder.is_within(root) {
+                    return Err(ProtocolError::Path);
+                }
+            }
+            FileMove { path, destination } => {
+                if !path.is_within(root) || !destination.is_within(root) {
+                    return Err(ProtocolError::Path);
+                }
+            }
+            DiffRead { path, original, .. } => {
+                if !path.is_within(root) || original.as_ref().is_some_and(|o| !o.is_within(root)) {
+                    return Err(ProtocolError::Path);
+                }
+            }
+            // A save, and what a rendered document reads, is confined to the
+            // tab's current root or, for a document kept open across an
+            // automatic root change, the root that owned it.
+            SaveBegin { path, owner, .. }
+            | DocumentImageRead {
+                document: path,
+                owner,
+                ..
+            }
+            | LinkResolve {
+                document: path,
+                owner,
+                ..
+            } => {
+                if !path.is_within(owner.as_ref().map_or(root, |owner| &owner.path)) {
+                    return Err(ProtocolError::Path);
+                }
+            }
+            // A discard is asked for the tab's current root, never beneath it or
+            // above it.
+            DiscardBegin {
+                root: discard_root, ..
+            } => {
+                if discard_root != root {
+                    return Err(ProtocolError::Path);
+                }
+            }
+            SaveChunk { .. }
+            | SaveCommit { .. }
+            | SaveAbort { .. }
+            | DiscardChunk { .. }
+            | DiscardStart { .. }
+            | DiscardAbort { .. }
+            | DiscardStatus { .. }
+            | DiscardRead { .. }
+            | DiscardCancel { .. }
+            | WriteQuery
+            | BranchRead
+            | BranchWriteStart { .. }
+            | BranchWriteStatus { .. }
+            | RetainRoot { .. }
+            | ReleaseRoot
+            | Capabilities
             | Attach { .. }
             | Close
             | Heartbeat
@@ -981,6 +1811,52 @@ impl WireEnvelope {
                 Changed { path: b },
             ) => a == b,
             (GitRead { command: a }, GitResult { command: b, .. }) => a == b,
+            (DocumentOpen { path: a }, DocumentResult { path: b, .. })
+            | (MediaRead { path: a }, MediaResult { path: b, .. })
+            | (DeleteCheck { path: a }, DeleteChecked { path: b, .. }) => a == b,
+            (
+                SaveBegin { .. }
+                | SaveChunk { .. }
+                | SaveAbort { .. }
+                | DiscardBegin { .. }
+                | DiscardChunk { .. }
+                | DiscardAbort { .. }
+                | DiscardCancel { .. }
+                | RetainRoot { .. }
+                | ReleaseRoot,
+                Ack,
+            ) => true,
+            // Whether it is the answer to what was asked is checked where it is
+            // followed, so that one that is not is refused with a notice.
+            (LinkResolve { .. }, LinkResolved { .. })
+            | (DiscardStart { .. }, DiscardStarted { .. })
+            | (WriteQuery, WriteRunning { .. }) => true,
+            (DiscardStatus { job_id: a }, DiscardState { job_id: b, .. }) => a == b,
+            (
+                DiscardRead { job_id: a, part: c },
+                DiscardPart {
+                    job_id: b, part: d, ..
+                },
+            ) => a == b && c == d,
+            (
+                DocumentImageRead {
+                    document: a,
+                    target: c,
+                    ..
+                },
+                DocumentImageResult {
+                    document: b,
+                    target: d,
+                    ..
+                },
+            ) => a == b && c == d,
+            (SaveCommit { save_id: a }, SaveResult { save_id: b, .. }) => a == b,
+            (FileCreate { .. } | FileRename { .. } | FileMove { .. }, FileOpResult { .. })
+            | (DeletePermanent { .. }, DeleteResult { .. })
+            | (DiffRead { .. }, DiffResult { .. })
+            | (BranchRead, BranchListResult { .. })
+            | (BranchWriteStart { .. }, BranchWriteStarted { .. }) => true,
+            (BranchWriteStatus { write_id: a }, BranchWriteState { write_id: b, .. }) => a == b,
             (Focus { session_id: a }, FocusResult { session_id: b, .. }) => a == b,
             (UploadCommit { upload_id: a }, UploadResult { upload_id: b, .. }) => a == b,
             _ => false,
@@ -1100,6 +1976,12 @@ pub struct ReplyProgress {
     request: WireEnvelope,
     entries: std::collections::HashSet<RemotePath>,
     bytes: u64,
+    /// Version and writability the first document frame stated; every later
+    /// frame must repeat them.
+    document: Option<(Option<FileVersionWire>, bool)>,
+    /// Classification and size the first media frame stated.
+    media: Option<(MediaState, u64)>,
+    diff_state: Option<DiffState>,
     preview_kind: Option<PreviewKind>,
     utf8_tail: Vec<u8>,
     done: bool,
@@ -1154,6 +2036,33 @@ impl ReplyProgress {
                 | UploadChunk { .. }
                 | UploadCommit { .. }
                 | UploadAbort { .. }
+                | DocumentOpen { .. }
+                | MediaRead { .. }
+                | DocumentImageRead { .. }
+                | LinkResolve { .. }
+                | SaveBegin { .. }
+                | SaveChunk { .. }
+                | SaveCommit { .. }
+                | SaveAbort { .. }
+                | FileCreate { .. }
+                | FileRename { .. }
+                | FileMove { .. }
+                | DeleteCheck { .. }
+                | DeletePermanent { .. }
+                | DiffRead { .. }
+                | BranchRead
+                | BranchWriteStart { .. }
+                | BranchWriteStatus { .. }
+                | DiscardBegin { .. }
+                | DiscardChunk { .. }
+                | DiscardStart { .. }
+                | DiscardAbort { .. }
+                | DiscardStatus { .. }
+                | DiscardRead { .. }
+                | DiscardCancel { .. }
+                | WriteQuery
+                | RetainRoot { .. }
+                | ReleaseRoot
         ) {
             return Err(ProtocolError::UnexpectedResponse);
         }
@@ -1161,6 +2070,9 @@ impl ReplyProgress {
             request,
             entries: std::collections::HashSet::new(),
             bytes: 0,
+            document: None,
+            media: None,
+            diff_state: None,
             preview_kind: None,
             utf8_tail: Vec::new(),
             done: false,
@@ -1229,6 +2141,91 @@ impl ReplyProgress {
                 offset, data, done, ..
             } => {
                 self.check_chunk(*offset, data, *done, MAX_GIT_BYTES)?;
+                self.bytes += data.as_bytes().len() as u64;
+                self.done = *done;
+            }
+            Operation::DocumentResult {
+                kind,
+                version,
+                writable,
+                offset,
+                data,
+                done,
+                ..
+            } => {
+                if self.preview_kind.is_some_and(|previous| previous != *kind)
+                    || self
+                        .document
+                        .is_some_and(|stated| stated != (*version, *writable))
+                {
+                    return Err(ProtocolError::UnexpectedResponse);
+                }
+                self.check_chunk(*offset, data, *done, MAX_PREVIEW_BYTES)?;
+                if *kind == PreviewKind::Text {
+                    self.check_utf8(data.as_bytes(), *done)?;
+                    // The stated size is the bytes read: a stream that ends
+                    // anywhere else describes a different file.
+                    if *done
+                        && version.is_some_and(|version| {
+                            version.size != self.bytes + data.as_bytes().len() as u64
+                        })
+                    {
+                        return Err(ProtocolError::Transfer);
+                    }
+                }
+                self.preview_kind = Some(*kind);
+                self.document = Some((*version, *writable));
+                self.bytes += data.as_bytes().len() as u64;
+                self.done = *done;
+            }
+            Operation::MediaResult {
+                state,
+                size,
+                offset,
+                data,
+                done,
+                ..
+            }
+            | Operation::DocumentImageResult {
+                state,
+                size,
+                offset,
+                data,
+                done,
+                ..
+            } => {
+                if self.media.is_some_and(|stated| stated != (*state, *size)) {
+                    return Err(ProtocolError::UnexpectedResponse);
+                }
+                self.check_chunk(*offset, data, *done, MAX_MEDIA_BYTES)?;
+                self.media = Some((*state, *size));
+                self.bytes += data.as_bytes().len() as u64;
+                if *done && *state == MediaState::Loaded && self.bytes != *size {
+                    return Err(ProtocolError::Transfer);
+                }
+                self.done = *done;
+            }
+            Operation::DiffResult {
+                state,
+                offset,
+                data,
+                done,
+            } => {
+                if self.diff_state.is_some_and(|previous| previous != *state) {
+                    return Err(ProtocolError::UnexpectedResponse);
+                }
+                self.check_chunk(*offset, data, *done, MAX_DIFF_WIRE_BYTES)?;
+                if *state != DiffState::TooLarge {
+                    self.check_utf8(data.as_bytes(), *done)?;
+                }
+                self.diff_state = Some(*state);
+                self.bytes += data.as_bytes().len() as u64;
+                self.done = *done;
+            }
+            Operation::BranchListResult {
+                offset, data, done, ..
+            } => {
+                self.check_chunk(*offset, data, *done, MAX_BRANCH_WIRE_BYTES)?;
                 self.bytes += data.as_bytes().len() as u64;
                 self.done = *done;
             }

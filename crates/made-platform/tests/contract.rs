@@ -6,6 +6,11 @@
 //! display server. Path policy is exercised for all three OS families without
 //! mutating process-wide environment variables.
 
+#[path = "../../made-app/tests/isolated_home/mod.rs"]
+mod isolated_home;
+
+use isolated_home::isolated;
+
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -481,6 +486,9 @@ fn validate_user_home_classifies_an_unreadable_directory() {
 
 #[test]
 fn host_platform_home_capability_is_usable_or_classified() {
+    if isolated("host_platform_home_capability_is_usable_or_classified") {
+        return;
+    }
     match host_platform().home_dir() {
         Ok(home) => assert!(home.is_dir()),
         Err(error) => assert!(matches!(
@@ -942,6 +950,9 @@ fn repository_plugin_package_has_the_shape_opencode_loads() {
 
 #[test]
 fn host_paths_are_absolute_and_contain_the_plugin_location() {
+    if isolated("host_paths_are_absolute_and_contain_the_plugin_location") {
+        return;
+    }
     let platform = host_platform();
     let paths = platform.app_paths().expect("host paths");
     assert!(paths.install_root.is_absolute());
@@ -2213,6 +2224,11 @@ mod posix_pty {
 
     #[test]
     fn pty_spawns_real_shell_with_cwd_echo_resize_and_reaping() {
+        if crate::isolated_home::isolated(
+            "posix_pty::pty_spawns_real_shell_with_cwd_echo_resize_and_reaping",
+        ) {
+            return;
+        }
         let root = unique_temp("pty");
         std::fs::create_dir_all(&root).expect("create cwd");
 
@@ -2351,6 +2367,11 @@ mod posix_pty {
 
     #[test]
     fn pty_terminate_kills_hup_ignoring_interactive_bash_foreground_job() {
+        if crate::isolated_home::isolated(
+            "posix_pty::pty_terminate_kills_hup_ignoring_interactive_bash_foreground_job",
+        ) {
+            return;
+        }
         let root = unique_temp("pty-bash-fg");
         std::fs::create_dir_all(&root).expect("create cwd");
         let heartbeat = root.join("heartbeat.log");
@@ -2407,6 +2428,11 @@ mod posix_pty {
 
     #[test]
     fn pty_terminate_kills_hup_ignoring_interactive_bash_background_job() {
+        if crate::isolated_home::isolated(
+            "posix_pty::pty_terminate_kills_hup_ignoring_interactive_bash_background_job",
+        ) {
+            return;
+        }
         let root = unique_temp("pty-bash-bg");
         std::fs::create_dir_all(&root).expect("create cwd");
         let heartbeat = root.join("heartbeat.log");
@@ -2463,6 +2489,10 @@ mod posix_pty {
 
     #[test]
     fn pty_terminate_cleans_group_after_shell_exit() {
+        if crate::isolated_home::isolated("posix_pty::pty_terminate_cleans_group_after_shell_exit")
+        {
+            return;
+        }
         let root = unique_temp("pty-group-after-exit");
         std::fs::create_dir_all(&root).expect("create cwd");
         let heartbeat = root.join("heartbeat.log");
@@ -2513,6 +2543,11 @@ mod posix_pty {
 
     #[test]
     fn pty_terminate_cleans_job_control_background_after_interactive_shell_exit() {
+        if crate::isolated_home::isolated(
+            "posix_pty::pty_terminate_cleans_job_control_background_after_interactive_shell_exit",
+        ) {
+            return;
+        }
         let root = unique_temp("pty-bash-bg-after-exit");
         std::fs::create_dir_all(&root).expect("create cwd");
         let heartbeat = root.join("heartbeat.log");
@@ -2577,6 +2612,11 @@ mod posix_pty {
 
     #[test]
     fn pty_terminate_does_not_signal_sibling_workspace_jobs() {
+        if crate::isolated_home::isolated(
+            "posix_pty::pty_terminate_does_not_signal_sibling_workspace_jobs",
+        ) {
+            return;
+        }
         let root = unique_temp("pty-sibling");
         std::fs::create_dir_all(&root).expect("create cwd");
         let heartbeat_a = root.join("heartbeat-a.log");
@@ -2659,6 +2699,11 @@ mod posix_pty {
 
     #[test]
     fn pty_terminate_kills_process_group_descendants() {
+        if crate::isolated_home::isolated(
+            "posix_pty::pty_terminate_kills_process_group_descendants",
+        ) {
+            return;
+        }
         let root = unique_temp("pty-group");
         std::fs::create_dir_all(&root).expect("create cwd");
         let heartbeat = root.join("heartbeat.log");
@@ -2718,6 +2763,10 @@ mod posix_pty {
 
     #[test]
     fn pty_terminate_kills_and_reaps_an_idle_child() {
+        if crate::isolated_home::isolated("posix_pty::pty_terminate_kills_and_reaps_an_idle_child")
+        {
+            return;
+        }
         let root = unique_temp("pty-kill");
         std::fs::create_dir_all(&root).expect("create cwd");
         let platform = host_platform();

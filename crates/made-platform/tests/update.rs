@@ -5,6 +5,10 @@
 //! with the non-default `update-test-seam` feature:
 //! `cargo test -p made-platform --features update-test-seam --test update`.
 
+#[cfg(all(unix, feature = "update-test-seam"))]
+#[path = "../../made-app/tests/bounded_child/mod.rs"]
+mod bounded_child;
+
 use std::io::Write;
 use std::path::Path;
 
@@ -271,6 +275,8 @@ const UPDATER: &str = if cfg!(windows) {
 #[cfg(all(unix, feature = "update-test-seam"))]
 #[test]
 fn startup_hook_never_applies_on_its_own() {
+    use bounded_child::BoundedOutput as _;
+
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir_all(root.join("current")).unwrap();
@@ -301,8 +307,7 @@ fn startup_hook_never_applies_on_its_own() {
             "--test-threads=1",
         ])
         .env("MADE_HOOK_CHILD_ROOT", root)
-        .output()
-        .unwrap();
+        .bounded_output(None);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),

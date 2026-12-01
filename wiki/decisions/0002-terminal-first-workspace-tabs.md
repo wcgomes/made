@@ -12,7 +12,7 @@ One native window with ordered, independent workspace tabs. Each tab is a comple
 
 - A new tab opens another folder without stopping sibling shells.
 - Each tab owns its PTY/process session, terminal, Explorer root/generation/tree/watcher/preview, bridge/token/pane, optional OpenCode state, session map, layout/visibility, and focus.
-- The left surface shows either the live terminal or a full-left read-only preview, never both or a stacked split.
+- The left surface shows either the live terminal or a full-left file view (a read-only preview when decided; editable since [ADR 0014](0014-editable-preview-and-branch-writes.md)), never both or a stacked split.
 - OpenCode sessions are an optional map inside the selected workspace, not workspace tabs.
 - Hidden tabs continue bounded output/bridge work but never paint grids.
 - Tab order and groups are presentation only ([ADR 0013](0013-integrated-title-bar-and-tab-groups.md)); each tab remains an independent `Workbench`.

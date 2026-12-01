@@ -475,3 +475,255 @@ fn root_stays_canonical_even_with_dot_components() {
     assert_eq!(tree.root(), fs::canonicalize(&root).unwrap());
     assert_eq!(Path::new(tree.root()), fs::canonicalize(&root).unwrap());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_is_selected_as_the_link_and_not_as_its_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let outside = temp.path().canonicalize().unwrap().join("outside.txt");
+    fs::write(&outside, "outside").unwrap();
+    fs::write(root.join("real.txt"), "real").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("to-outside")).unwrap();
+    std::os::unix::fs::symlink(root.join("real.txt"), root.join("to-real")).unwrap();
+    let mut tree = TreeModel::new(&root, GENERATION).unwrap();
+    tree.expand_root().unwrap();
+
+    // The row of a link stays selected, whether it points outside the root or
+    // at another entry inside it.
+    for name in ["to-outside", "to-real"] {
+        tree.select(root.join(name)).unwrap();
+        assert_eq!(tree.selection(), Some(root.join(name).as_path()), "{name}");
+        assert!(
+            tree.rows()
+                .iter()
+                .any(|row| row.selected && row.name == name),
+            "the {name} row is selected"
+        );
+    }
+
+    // A link inside a symlinked folder that leaves the root is still refused.
+    std::os::unix::fs::symlink(temp.path(), root.join("escape")).unwrap();
+    assert!(tree.select(root.join("escape/outside.txt")).is_err());
+}
+
+fn row_paths(tree: &TreeModel) -> Vec<std::path::PathBuf> {
+    tree.rows().into_iter().map(|row| row.path).collect()
+}
+
+fn created(path: &Path) -> WatchEvent {
+    WatchEvent::created(path, GENERATION)
+}
+
+fn nested_tree(temp: &tempfile::TempDir) -> (std::path::PathBuf, TreeModel) {
+    let root = fixture_root(temp);
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    fs::write(root.join("a/b/leaf.txt"), "leaf").unwrap();
+    let mut tree = TreeModel::new(&root, GENERATION).unwrap();
+    tree.expand_root().unwrap();
+    tree.expand(root.join("a")).unwrap();
+    (root, tree)
+}
+
+#[test]
+fn late_created_burst_for_listed_paths_keeps_and_reloads_the_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut tree) = nested_tree(&temp);
+    let before = row_paths(&tree);
+    assert!(before.contains(&root.join("a")));
+    assert!(before.contains(&root.join("a/b")));
+
+    let events = [
+        created(&root),
+        created(&root.join("a")),
+        created(&root.join("a/b")),
+        created(&root.join("a/b/leaf.txt")),
+    ];
+    let update = tree.apply_watch_events(&events).unwrap();
+
+    assert_eq!(row_paths(&tree), before, "rows must not blank out");
+    assert!(update.reload_dirs.contains(&root));
+    assert!(update.reload_dirs.contains(&root.join("a")));
+    tree.apply_watch_events_and_reload(&events).unwrap();
+    assert_eq!(row_paths(&tree), before);
+}
+
+#[test]
+fn created_over_a_recreated_folder_shows_the_new_content_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut tree) = nested_tree(&temp);
+    fs::remove_dir_all(root.join("a")).unwrap();
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::write(root.join("a/fresh.txt"), "new").unwrap();
+
+    tree.apply_watch_events_and_reload(&[created(&root.join("a"))])
+        .unwrap();
+
+    let rows = row_paths(&tree);
+    assert!(rows.contains(&root.join("a/fresh.txt")));
+    assert!(!rows.contains(&root.join("a/b")));
+}
+
+#[test]
+fn created_over_a_folder_moved_onto_it_shows_the_moved_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut tree) = nested_tree(&temp);
+    fs::remove_dir_all(root.join("a")).unwrap();
+    fs::create_dir_all(root.join("z")).unwrap();
+    fs::write(root.join("z/moved.txt"), "m").unwrap();
+    fs::rename(root.join("z"), root.join("a")).unwrap();
+
+    tree.apply_watch_events_and_reload(&[created(&root.join("a"))])
+        .unwrap();
+
+    let rows = row_paths(&tree);
+    assert!(rows.contains(&root.join("a/moved.txt")));
+    assert!(!rows.contains(&root.join("a/b")));
+}
+
+#[test]
+fn created_file_over_a_listed_folder_leaves_no_ghost_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut tree) = nested_tree(&temp);
+    fs::remove_dir_all(root.join("a")).unwrap();
+    fs::write(root.join("a"), "now a file").unwrap();
+
+    tree.apply_watch_events_and_reload(&[created(&root.join("a")), created(&root.join("a/b"))])
+        .unwrap();
+
+    let rows = tree.rows();
+    assert!(rows.iter().any(|row| row.path == root.join("a")));
+    assert!(
+        rows.iter()
+            .filter(|row| row.path.starts_with(root.join("a")) && row.path != root.join("a"))
+            .all(|row| row.kind == EntryKind::Error),
+        "only error rows may remain under the replaced folder: {rows:?}"
+    );
+    assert!(!row_paths(&tree).contains(&root.join("a/b")));
+}
+
+#[test]
+fn created_folder_over_a_listed_file_can_be_expanded() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    fs::write(root.join("f"), "file").unwrap();
+    let mut tree = TreeModel::new(&root, GENERATION).unwrap();
+    tree.expand_root().unwrap();
+    fs::remove_file(root.join("f")).unwrap();
+    fs::create_dir(root.join("f")).unwrap();
+    fs::write(root.join("f/inner.txt"), "i").unwrap();
+
+    tree.apply_watch_events_and_reload(&[created(&root.join("f"))])
+        .unwrap();
+    tree.expand(root.join("f")).unwrap();
+
+    assert!(row_paths(&tree).contains(&root.join("f/inner.txt")));
+}
+
+#[test]
+fn failed_reload_after_replacement_leaves_no_ghost_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut tree) = nested_tree(&temp);
+    let a = root.join("a");
+    fs::remove_dir_all(&a).unwrap();
+
+    let update = tree
+        .apply_watch_events(&[created(&a), created(&a.join("b"))])
+        .unwrap();
+    assert!(update.reload_dirs.contains(&a));
+    for dir in &update.reload_dirs {
+        tree.load_dir(dir).unwrap();
+    }
+
+    assert!(!row_paths(&tree).contains(&a.join("b")));
+    assert!(!row_paths(&tree).contains(&a.join("b/leaf.txt")));
+}
+
+#[test]
+fn created_for_a_directory_that_is_only_loading_adds_no_listing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    fs::create_dir(root.join("a")).unwrap();
+    let mut tree = TreeModel::new(&root, GENERATION).unwrap();
+    tree.expand_root().unwrap();
+    tree.begin_load(root.join("a")).unwrap();
+
+    let update = tree
+        .apply_watch_events(&[created(&root.join("a"))])
+        .unwrap();
+
+    assert!(tree.listing(root.join("a")).is_none());
+    assert!(tree.is_loading(root.join("a")));
+    assert_eq!(update.reload_dirs, vec![root.clone()]);
+}
+
+#[test]
+fn created_under_a_collapsed_folder_reloads_it_without_expanding() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, mut tree) = nested_tree(&temp);
+    tree.collapse(root.join("a"));
+    fs::write(root.join("a/new.txt"), "n").unwrap();
+
+    let update = tree
+        .apply_watch_events_and_reload(&[created(&root.join("a/new.txt"))])
+        .unwrap();
+
+    assert!(update.reload_dirs.contains(&root.join("a")));
+    assert!(!tree.is_expanded(root.join("a")));
+    assert!(!row_paths(&tree).contains(&root.join("a/new.txt")));
+    tree.expand(root.join("a")).unwrap();
+    assert!(row_paths(&tree).contains(&root.join("a/new.txt")));
+}
+
+#[test]
+fn burst_of_thousands_of_created_events_schedules_each_directory_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let mut tree = TreeModel::new(&root, GENERATION).unwrap();
+    let mut dirs = vec![root.clone()];
+    for index in 0..40 {
+        let dir = root.join(format!("d{index:02}"));
+        fs::create_dir(&dir).unwrap();
+        dirs.push(dir);
+    }
+    tree.expand_root().unwrap();
+    for dir in &dirs[1..] {
+        tree.expand(dir).unwrap();
+    }
+    let mut events = Vec::new();
+    for round in 0..50 {
+        events.push(created(&root));
+        for dir in &dirs[1..] {
+            events.push(created(&dir.join(format!("f{round}"))));
+        }
+    }
+    assert!(events.len() > 2000);
+
+    let update = tree.apply_watch_events(&events).unwrap();
+
+    assert_eq!(update.reload_dirs, dirs);
+    assert_eq!(tree.rows().len(), dirs.len() - 1);
+}
+
+#[test]
+fn created_reloads_only_the_path_and_what_is_under_it_not_its_name_siblings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    for name in ["a", "a/sub", "ab", "ab/sub", "b"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let mut tree = TreeModel::new(&root, GENERATION).unwrap();
+    tree.expand_root().unwrap();
+    for name in ["a", "a/sub", "ab", "ab/sub", "b"] {
+        tree.expand(root.join(name)).unwrap();
+    }
+
+    let update = tree
+        .apply_watch_events(&[created(&root.join("a"))])
+        .unwrap();
+
+    assert_eq!(
+        update.reload_dirs,
+        vec![root.clone(), root.join("a"), root.join("a/sub")]
+    );
+}

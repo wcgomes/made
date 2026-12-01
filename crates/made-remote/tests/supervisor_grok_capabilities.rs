@@ -3,6 +3,10 @@
 //! so this file holds exactly one test that sets it.
 #![cfg(unix)]
 
+#[path = "../../made-app/tests/isolated_home/mod.rs"]
+mod isolated_home;
+
+use isolated_home::isolated;
 use made_remote::{
     protocol::*,
     supervisor::{
@@ -20,6 +24,9 @@ use std::{
 
 #[test]
 fn supervisor_capabilities_report_grok_found_only_in_the_user_install_dir() {
+    if isolated("supervisor_capabilities_report_grok_found_only_in_the_user_install_dir") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let home = std::fs::canonicalize(temp.path()).unwrap().join("home");
     let bin = home.join(".grok/bin");

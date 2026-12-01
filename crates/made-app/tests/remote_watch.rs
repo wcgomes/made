@@ -4,8 +4,8 @@
 //! Pure controller/fake-transport evidence; not real SSH acceptance.
 use made_app::remote_workspace::*;
 use made_remote::protocol::{
-    AuthorityId, Chunk, DirectoryEntry, EntryKind, ErrorCode, GitRead, Identity, Operation,
-    PreviewKind, RemotePath, TabCapability, WireEnvelope, MAX_DIR_WATCHES,
+    AuthorityId, Chunk, DirectoryEntry, EntryKind, ErrorCode, GitRead, Identity, MediaState,
+    Operation, PreviewKind, RemotePath, TabCapability, WireEnvelope, MAX_DIR_WATCHES,
 };
 use std::{
     collections::HashMap,
@@ -27,6 +27,10 @@ struct Tab {
     watches: HashMap<RemotePath, u64>,
     /// Folders that exist, as the listings report them.
     folders: Vec<RemotePath>,
+    /// Files whose reads find nothing.
+    missing: Vec<RemotePath>,
+    /// Folders whose listings stop before their end.
+    truncated: Vec<RemotePath>,
     /// Whether the root is a Git repository.
     repository: bool,
 }
@@ -53,6 +57,8 @@ impl Tab {
             workspace,
             watches: HashMap::new(),
             folders: Vec::new(),
+            missing: Vec::new(),
+            truncated: Vec::new(),
             repository,
         };
         tab.serve();
@@ -84,6 +90,11 @@ impl Tab {
                     path: path.clone(),
                     generation: request.identity.generation,
                 },
+                Operation::RootSelect { path } => Operation::RootResult {
+                    requested: path.clone(),
+                    path: path.clone(),
+                    generation: request.identity.generation + 1,
+                },
                 Operation::List { path } => Operation::Listed {
                     path: path.clone(),
                     entries: self
@@ -95,18 +106,32 @@ impl Tab {
                             kind: EntryKind::Directory,
                         })
                         .collect(),
-                    truncated: false,
+                    truncated: self.truncated.contains(path),
                     done: true,
                 },
                 Operation::Preview { path } | Operation::Refresh { path } => {
+                    let missing = self.missing.contains(path);
+                    let (kind, data) = if missing {
+                        (PreviewKind::Missing, Vec::new())
+                    } else {
+                        (PreviewKind::Text, b"text".to_vec())
+                    };
                     Operation::PreviewResult {
                         path: path.clone(),
-                        kind: PreviewKind::Text,
+                        kind,
                         offset: 0,
-                        data: Chunk::new(b"text".to_vec()).unwrap(),
+                        data: Chunk::new(data).unwrap(),
                         done: true,
                     }
                 }
+                Operation::MediaRead { path } => Operation::MediaResult {
+                    path: path.clone(),
+                    state: MediaState::Loaded,
+                    size: 1,
+                    offset: 0,
+                    data: Chunk::new(b"x".to_vec()).unwrap(),
+                    done: true,
+                },
                 Operation::Watch { path } => Operation::Changed { path: path.clone() },
                 Operation::WatchDir { path } => {
                     self.watches.insert(path.clone(), request.request_id);
@@ -890,6 +915,274 @@ fn the_previewed_files_folder_is_subscribed_and_its_changes_reload_the_preview()
     )));
 }
 
+/// A file with unsaved edits under `folder`, deleted on the server, as the
+/// workbench drives it: its root is kept, and a preview that closed is opened
+/// again. Answers what was sent until the deletion was noticed and afterwards.
+fn serve_deleted_edits(tab: &mut Tab, file: &str) -> (Vec<WireEnvelope>, Vec<WireEnvelope>) {
+    let keep = |tab: &mut Tab| {
+        let owner = tab.workspace.owning_root();
+        tab.workspace.keep_document_root(Some(owner));
+        if tab.workspace.projection().preview.is_none() {
+            tab.workspace.open_file(path(file)).unwrap();
+        }
+        tab.serve()
+    };
+    keep(tab);
+    tab.folders.retain(|listed| *listed != path(file));
+    tab.missing.push(path(file));
+    let folder = file.rsplit_once('/').unwrap().0;
+    tab.changed(folder, file);
+    let (mut noticed, mut after) = (Vec::new(), Vec::new());
+    for round in 0..20 {
+        let sent = keep(tab);
+        if round < 3 {
+            noticed.extend(sent);
+        } else {
+            after.extend(sent);
+        }
+    }
+    (noticed, after)
+}
+
+fn shown_kind(tab: &Tab) -> Option<PreviewKind> {
+    let preview = tab.workspace.projection().preview.as_ref()?;
+    assert_eq!(preview.freshness, Freshness::Current);
+    preview.kind
+}
+
+/// Unsaved edits keep their file's preview, and with it the subscription to
+/// its folder: closing it released the subscription, opening it again made it
+/// anew, its acknowledgement reloaded the listing and the listing closed it.
+#[test]
+fn a_deleted_file_with_unsaved_edits_settles_under_a_collapsed_folder() {
+    let mut tab = Tab::new(true);
+    tab.expand("/project/a");
+    tab.folders.push(path("/project/a/one.txt"));
+    tab.serve();
+    tab.workspace.open_file(path("/project/a/one.txt")).unwrap();
+    tab.serve();
+    tab.workspace.collapse(&path("/project/a"));
+    tab.serve();
+    let (noticed, after) = serve_deleted_edits(&mut tab, "/project/a/one.txt");
+    assert!(!noticed.iter().any(|request| matches!(
+        request.operation,
+        Operation::WatchDir { .. } | Operation::UnwatchDir { .. }
+    )));
+    assert!(noticed.len() <= 4, "{} requests", noticed.len());
+    assert!(after.is_empty(), "{} requests", after.len());
+    assert_eq!(shown_kind(&tab), Some(PreviewKind::Missing));
+    assert!(tab.workspace.is_watched(&path("/project/a")));
+
+    // Put back, it is noticed by its folder's subscription ...
+    tab.missing.clear();
+    tab.changed("/project/a", "/project/a/one.txt");
+    tab.serve();
+    assert_eq!(shown_kind(&tab), Some(PreviewKind::Text));
+}
+
+/// The same where no subscription tells, and for a listing that shows it.
+#[test]
+fn a_deleted_file_with_unsaved_edits_is_noticed_when_it_comes_back() {
+    for watched in [true, false] {
+        let mut tab = Tab::new(watched);
+        tab.expand("/project/a");
+        let file = path("/project/a/one.txt");
+        tab.folders.push(file.clone());
+        tab.serve();
+        tab.workspace.open_file(file.clone()).unwrap();
+        tab.serve();
+        let owner = tab.workspace.owning_root();
+        tab.workspace.keep_document_root(Some(owner));
+        tab.folders.retain(|listed| *listed != file);
+        tab.missing.push(file.clone());
+        tab.workspace.load_directory(path("/project/a")).unwrap();
+        tab.serve();
+        assert_eq!(shown_kind(&tab), Some(PreviewKind::Missing));
+        assert!(tab.serve().is_empty());
+        // A listing that still misses it asks for nothing more.
+        tab.workspace.load_directory(path("/project/a")).unwrap();
+        assert_eq!(tab.serve().len(), 1);
+        tab.missing.clear();
+        if watched {
+            tab.folders.push(file.clone());
+            tab.workspace.load_directory(path("/project/a")).unwrap();
+        } else {
+            tab.workspace.collapse(&path("/project/a"));
+            let start = Instant::now();
+            tab.workspace.refresh_safety_net(start);
+            tab.workspace
+                .refresh_safety_net(start + Duration::from_secs(3));
+        }
+        tab.serve();
+        assert_eq!(shown_kind(&tab), Some(PreviewKind::Text), "{watched}");
+    }
+}
+
+/// An expanded folder the subscription table has no room for is only
+/// subscribed while the preview is in it.
+#[test]
+fn a_deleted_file_with_unsaved_edits_settles_beyond_the_watch_table() {
+    let mut tab = Tab::new(true);
+    tab.expand("/project/old");
+    tab.folders.push(path("/project/old/one.txt"));
+    tab.serve();
+    for n in 0..MAX_DIR_WATCHES {
+        tab.expand(&format!("/project/m{n:02}"));
+        tab.serve();
+    }
+    assert!(!tab.workspace.is_watched(&path("/project/old")));
+    tab.workspace
+        .open_file(path("/project/old/one.txt"))
+        .unwrap();
+    tab.serve();
+    assert!(tab.workspace.is_watched(&path("/project/old")));
+    let (noticed, after) = serve_deleted_edits(&mut tab, "/project/old/one.txt");
+    assert!(noticed.len() <= 4, "{} requests", noticed.len());
+    assert!(after.is_empty(), "{} requests", after.len());
+    assert_eq!(shown_kind(&tab), Some(PreviewKind::Missing));
+}
+
+/// A listing that stops before its end does not say a file is gone.
+#[test]
+fn a_truncated_listing_neither_closes_nor_rereads_the_open_file() {
+    for edited in [true, false] {
+        let mut tab = Tab::new(true);
+        tab.truncated.push(path("/project/a"));
+        tab.expand("/project/a");
+        tab.serve();
+        tab.workspace.open_file(path("/project/a/one.txt")).unwrap();
+        tab.workspace.collapse(&path("/project/a"));
+        if edited {
+            let owner = tab.workspace.owning_root();
+            tab.workspace.keep_document_root(Some(owner));
+        }
+        tab.serve();
+        tab.workspace.load_directory(path("/project/a")).unwrap();
+        assert_eq!(tab.serve().len(), 1);
+        assert_eq!(shown_kind(&tab), Some(PreviewKind::Text));
+        // Deleted for real, its folder's subscription tells.
+        tab.missing.push(path("/project/a/one.txt"));
+        let (_, after) = if edited {
+            serve_deleted_edits(&mut tab, "/project/a/one.txt")
+        } else {
+            tab.changed("/project/a", "/project/a/one.txt");
+            (tab.serve(), tab.serve())
+        };
+        assert!(after.is_empty(), "{} requests", after.len());
+        assert_eq!(shown_kind(&tab), Some(PreviewKind::Missing));
+    }
+}
+
+/// A listing without the open file still closes one with no unsaved edits.
+#[test]
+fn a_deleted_file_without_unsaved_edits_closes() {
+    let mut tab = Tab::new(true);
+    tab.expand("/project/a");
+    tab.folders.push(path("/project/a/one.txt"));
+    tab.serve();
+    tab.workspace.open_file(path("/project/a/one.txt")).unwrap();
+    tab.serve();
+    tab.folders
+        .retain(|listed| *listed != path("/project/a/one.txt"));
+    tab.changed("/project/a", "/project/a/one.txt");
+    tab.serve();
+    assert!(tab.workspace.projection().preview.is_none());
+}
+
+/// The file of a shown diff is watched as a previewed one is: its changes are
+/// told once, and what no notification would tell is checked by the safety net.
+#[test]
+fn the_folder_of_a_shown_diff_is_subscribed_and_its_changes_are_told() {
+    let mut tab = Tab::new(true);
+    let file = path("/project/hidden/f.txt");
+    tab.workspace.follow_diff(Some(&file));
+    tab.serve();
+    assert!(tab.workspace.is_watched(&path("/project/hidden")));
+    // Read before the subscription was made: checked once.
+    assert_eq!(tab.workspace.take_diff_due(), Some(DiffDue::Check));
+    assert_eq!(tab.workspace.take_diff_due(), None);
+    tab.changed("/project/hidden", "/project/hidden/other.txt");
+    assert_eq!(tab.workspace.take_diff_due(), None);
+    tab.changed("/project/hidden", "/project/hidden");
+    assert_eq!(tab.workspace.take_diff_due(), Some(DiffDue::Check));
+    tab.changed("/project/hidden", "/project/hidden/f.txt");
+    tab.changed("/project/hidden", "/project/hidden");
+    assert_eq!(tab.workspace.take_diff_due(), Some(DiffDue::Changed));
+    tab.push(&path("/project"), Operation::GitChanged).unwrap();
+    assert_eq!(tab.workspace.take_diff_due(), Some(DiffDue::Check));
+
+    let start = Instant::now();
+    let net = |tab: &mut Tab, seconds| {
+        tab.workspace
+            .refresh_safety_net(start + Duration::from_secs(seconds));
+        tab.workspace.take_diff_due()
+    };
+    for (seconds, due) in [
+        (0, None),
+        (3, None),
+        (6, None),
+        (15, Some(DiffDue::Routine)),
+        (18, None),
+    ] {
+        assert_eq!(net(&mut tab, seconds), due, "{seconds}s");
+    }
+    // Attaching again reads what the notifications could not tell.
+    tab.workspace.begin_resnapshot().unwrap();
+    assert_eq!(tab.workspace.take_diff_due(), Some(DiffDue::Check));
+    tab.serve();
+
+    // Closed, its folder is released and nothing is kept for it.
+    tab.workspace.follow_diff(None);
+    let sent = tab.serve();
+    assert!(sent.iter().any(|request| matches!(
+        &request.operation,
+        Operation::UnwatchDir { path: p } if *p == path("/project/hidden")
+    )));
+    tab.push(&path("/project"), Operation::GitChanged).unwrap();
+    assert_eq!(tab.workspace.take_diff_due(), None);
+
+    // Without a subscription it is checked often.
+    let mut tab = Tab::new(false);
+    tab.workspace.follow_diff(Some(&file));
+    tab.serve();
+    for (seconds, due) in [
+        (0, None),
+        (3, Some(DiffDue::Routine)),
+        (6, Some(DiffDue::Routine)),
+    ] {
+        assert_eq!(net(&mut tab, seconds), due, "{seconds}s");
+    }
+}
+
+/// A diff goes with its root: nothing is subscribed or kept for it under
+/// another one. The same root selected again is no change.
+#[test]
+fn a_root_change_forgets_the_followed_diff() {
+    let mut tab = Tab::new(true);
+    tab.workspace
+        .follow_diff(Some(&path("/project/sub/a/f.txt")));
+    tab.serve();
+    let moves = tab.workspace.root_moves();
+    tab.workspace.select_root(path("/project")).unwrap();
+    tab.serve();
+    assert_eq!(tab.workspace.root_moves(), moves);
+    assert!(tab.workspace.is_watched(&path("/project/sub/a")));
+    assert_eq!(tab.workspace.take_diff_due(), Some(DiffDue::Check));
+
+    // Its file is inside the new root too.
+    tab.changed("/project/sub/a", "/project/sub/a/f.txt");
+    tab.workspace.select_root(path("/project/sub")).unwrap();
+    let sent = tab.serve();
+    assert_eq!(tab.workspace.root_moves(), moves + 1);
+    assert!(!sent.iter().any(|request| matches!(
+        &request.operation,
+        Operation::WatchDir { path: p } if *p == path("/project/sub/a")
+    )));
+    assert_eq!(tab.workspace.take_diff_due(), None);
+    tab.workspace.note_written().unwrap();
+    assert_eq!(tab.workspace.take_diff_due(), None);
+}
+
 /// M3: an unsubscribed preview folder is reread by the safety net.
 #[test]
 fn the_safety_net_rereads_a_preview_no_subscription_covers() {
@@ -905,6 +1198,163 @@ fn the_safety_net_rereads_a_preview_no_subscription_covers() {
         .drain()
         .iter()
         .any(|request| matches!(request.operation, Operation::Refresh { .. })));
+}
+
+/// An open image is read again for a change or Refresh, not by the timer: a
+/// read transfers every byte of it and starts the picture over.
+#[test]
+fn the_safety_net_never_rereads_the_bytes_of_an_open_image() {
+    let mut tab = Tab::new(true);
+    tab.workspace.set_features(RemoteFeatures {
+        media: true,
+        ..RemoteFeatures::default()
+    });
+    // The root lists it, so a reload of the root keeps it open.
+    tab.folders.push(path("/project/icon.png"));
+    tab.workspace.open_file(path("/project/icon.png")).unwrap();
+    assert_eq!(media_read(&tab.serve()), 1);
+    let start = Instant::now();
+    for seconds in [0, 3, 15, 30] {
+        tab.workspace
+            .refresh_safety_net(start + Duration::from_secs(seconds));
+        assert_eq!(media_read(&tab.serve()), 0, "{seconds}s");
+        // Its folder's subscription vouches for it.
+        assert_eq!(preview_freshness(&tab), Freshness::Current);
+    }
+    assert!(tab.workspace.open_file_path().is_some());
+    tab.changed("/project", "/project/icon.png");
+    assert_eq!(media_read(&tab.serve()), 1);
+    tab.workspace.refresh_preview().unwrap();
+    assert_eq!(media_read(&tab.serve()), 1);
+}
+
+fn media_read(sent: &[WireEnvelope]) -> usize {
+    sent.iter()
+        .filter(|request| matches!(request.operation, Operation::MediaRead { .. }))
+        .count()
+}
+
+fn preview_freshness(tab: &Tab) -> Freshness {
+    let projection = tab.workspace.projection();
+    projection.preview.as_ref().unwrap().freshness
+}
+
+/// Where no subscription covers its folder, an open image or font is marked
+/// stale: not read again by the timer, and not shown as current either.
+#[test]
+fn an_open_image_no_subscription_covers_is_marked_stale_without_a_read() {
+    for file in [
+        "/project/icon.png",
+        "/project/icon.svg",
+        "/project/font.ttf",
+        "/project/font.woff2",
+    ] {
+        let mut tab = Tab::new(false);
+        tab.workspace.set_features(RemoteFeatures {
+            media: true,
+            ..RemoteFeatures::default()
+        });
+        tab.folders.push(path(file));
+        tab.workspace.open_file(path(file)).unwrap();
+        assert_eq!(media_read(&tab.serve()), 1);
+        let start = Instant::now();
+        tab.workspace.refresh_safety_net(start);
+        for seconds in [3, 6, 18] {
+            tab.workspace
+                .refresh_safety_net(start + Duration::from_secs(seconds));
+            let sent = tab.serve();
+            assert_eq!(media_read(&sent), 0, "{seconds}s");
+            assert!(!sent
+                .iter()
+                .any(|request| matches!(request.operation, Operation::Refresh { .. })));
+            assert_eq!(preview_freshness(&tab), Freshness::Stale);
+            assert!(tab.workspace.preview_unverified());
+        }
+        // Refresh, or a change that is known, reads it again.
+        tab.workspace.refresh_preview().unwrap();
+        assert_eq!(media_read(&tab.serve()), 1);
+        assert_eq!(preview_freshness(&tab), Freshness::Current);
+        assert!(!tab.workspace.preview_unverified());
+        tab.workspace
+            .refresh_safety_net(start + Duration::from_secs(21));
+        tab.serve();
+        assert!(tab.workspace.preview_unverified());
+        let identity = tab.workspace.identity().clone();
+        tab.workspace
+            .filesystem_changed(&identity, &path(file))
+            .unwrap();
+        assert_eq!(media_read(&tab.serve()), 1);
+        assert!(!tab.workspace.preview_unverified());
+    }
+}
+
+/// The mark goes when a subscription turns out to cover what was read.
+#[test]
+fn a_subscription_that_covers_the_read_lifts_the_stale_mark() {
+    let mut tab = Tab::new(true);
+    tab.workspace.set_features(RemoteFeatures {
+        media: true,
+        ..RemoteFeatures::default()
+    });
+    tab.folders.push(path("/project/a"));
+    tab.folders.push(path("/project/a/icon.png"));
+    // Requested with the folder, so the read after it is covered by it, but
+    // answered only after the net has run.
+    tab.workspace.expand(path("/project/a")).unwrap();
+    let watch = tab.workspace.next_command().unwrap();
+    assert!(matches!(watch.operation, Operation::WatchDir { .. }));
+    tab.serve();
+    tab.workspace
+        .open_file(path("/project/a/icon.png"))
+        .unwrap();
+    assert_eq!(media_read(&tab.serve()), 1);
+    let start = Instant::now();
+    tab.workspace.refresh_safety_net(start);
+    tab.workspace
+        .refresh_safety_net(start + Duration::from_secs(3));
+    assert_eq!(media_read(&tab.serve()), 0);
+    assert!(tab.workspace.preview_unverified());
+    tab.workspace
+        .accept(answer(
+            &watch,
+            Operation::Changed {
+                path: path("/project/a"),
+            },
+        ))
+        .unwrap();
+    assert_eq!(media_read(&tab.serve()), 0);
+    assert_eq!(preview_freshness(&tab), Freshness::Current);
+    assert!(!tab.workspace.preview_unverified());
+}
+
+/// An SVG a helper without media shows as text is reread as any text is.
+#[test]
+fn the_safety_net_rereads_an_svg_shown_as_text() {
+    for features in [
+        None,
+        Some(RemoteFeatures::default()),
+        Some(RemoteFeatures {
+            git_diff: true,
+            ..RemoteFeatures::default()
+        }),
+    ] {
+        let mut tab = Tab::new(false);
+        if let Some(features) = features {
+            tab.workspace.set_features(features);
+        }
+        tab.folders.push(path("/project/icon.svg"));
+        tab.workspace.open_file(path("/project/icon.svg")).unwrap();
+        assert_eq!(media_read(&tab.serve()), 0);
+        let start = Instant::now();
+        tab.workspace.refresh_safety_net(start);
+        tab.workspace
+            .refresh_safety_net(start + Duration::from_secs(3));
+        assert!(tab
+            .serve()
+            .iter()
+            .any(|request| matches!(request.operation, Operation::Refresh { .. })));
+        assert_eq!(preview_freshness(&tab), Freshness::Current);
+    }
 }
 
 /// M4: a mass collapse stays inside the request budget, leaves room for the

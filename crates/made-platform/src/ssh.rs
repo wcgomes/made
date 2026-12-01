@@ -903,6 +903,27 @@ impl fmt::Debug for SshEvent {
 /// Bytes of ssh's own diagnostics kept for a failed live connection.
 const STDERR_TAIL_BYTES: usize = 512;
 
+/// What the threads that serve ssh's pipes have to say, in order.
+enum Queued {
+    Output(SshEvent),
+    /// What was written to ssh could not be.
+    WriteFailed,
+}
+
+/// How long ssh's output must have been quiet after its exit before the exit
+/// is reported although the end of the output was not seen. Normally the
+/// output ends first: this is for a process ssh left behind that holds it open.
+const EXIT_OUTPUT_QUIET: Duration = Duration::from_secs(2);
+
+/// The longest that such a process can put off the report of the exit.
+const EXIT_OUTPUT_CEILING: Duration = Duration::from_secs(10);
+
+/// When ssh was found to have exited, and when output last came.
+struct Exit {
+    at: Instant,
+    output: Instant,
+}
+
 struct StderrSlot {
     /// The last bytes ssh wrote, for [`SshProcess::stderr_tail`].
     tail: Vec<u8>,
@@ -914,12 +935,13 @@ struct StderrSlot {
 pub struct SshProcess {
     child: Option<Child>,
     input: Option<SyncSender<Vec<u8>>>,
-    output: Receiver<SshEvent>,
+    output: Receiver<Queued>,
     prompts: AskpassBroker,
     stopped: Arc<AtomicBool>,
     deadline: Option<Instant>,
     finished: bool,
     held_eof: bool,
+    exit: Option<Exit>,
     pending: Option<SshEvent>,
     stderr: Arc<Mutex<StderrSlot>>,
     changed_prompt: bool,
@@ -995,7 +1017,7 @@ impl SshProcess {
                     break;
                 }
                 if stdin.write_all(&bytes).and_then(|_| stdin.flush()).is_err() {
-                    let _ = errors.try_send(SshEvent::Failed(SshFailure::io()));
+                    let _ = errors.try_send(Queued::WriteFailed);
                     break;
                 }
             }
@@ -1005,17 +1027,20 @@ impl SshProcess {
             loop {
                 match stdout.read(&mut buffer) {
                     Ok(0) => {
-                        let _ = tx.send(SshEvent::Eof);
+                        let _ = tx.send(Queued::Output(SshEvent::Eof));
                         break;
                     }
                     Ok(n) => {
-                        if tx.send(SshEvent::Data(buffer[..n].to_vec())).is_err() {
+                        if tx
+                            .send(Queued::Output(SshEvent::Data(buffer[..n].to_vec())))
+                            .is_err()
+                        {
                             break;
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => {
-                        let _ = tx.send(SshEvent::Failed(SshFailure::io()));
+                        let _ = tx.send(Queued::Output(SshEvent::Failed(SshFailure::io())));
                         break;
                     }
                 }
@@ -1031,6 +1056,7 @@ impl SshProcess {
             deadline: options.timeout.map(|deadline| Instant::now() + deadline),
             finished: false,
             held_eof: false,
+            exit: None,
             pending: None,
             stderr: stderr_slot,
             changed_prompt: false,
@@ -1068,9 +1094,16 @@ impl SshProcess {
         self.prompts.respond(id, answer)
     }
     /// One bounded atomic enqueue. No partial writes on WouldBlock.
+    ///
+    /// What is written to an ssh that ended, before [`Self::poll`] said so, is
+    /// dropped, as what ssh did not read before its end is: a writer that gave
+    /// up here would miss how it ended.
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         if bytes.len() > SSH_CHUNK_BYTES {
             return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if !self.finished && self.has_exited() {
+            return Ok(());
         }
         self.input
             .as_ref()
@@ -1081,6 +1114,11 @@ impl SshProcess {
                 TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
             })
     }
+    /// Does not wait for output. The end of the process, however it ended, is
+    /// only reported once the output it left in the pipe has been delivered: the
+    /// thread that reads the pipe can lag the exit. See [`EXIT_OUTPUT_QUIET`]
+    /// for the bound. The one call that reports it can block for up to 500 ms,
+    /// for the end of stderr, which says why a connection failed.
     pub fn poll(&mut self) -> Option<SshEvent> {
         if let Some(event) = self.pending.take() {
             self.finished = true;
@@ -1105,15 +1143,25 @@ impl SshProcess {
             self.finished = true;
             return Some(SshEvent::Failed(failure));
         }
-        if let Ok(event) = self.output.try_recv() {
-            match event {
-                SshEvent::Eof => self.held_eof = true,
-                SshEvent::Failed(_) => return Some(event),
-                other => return Some(other),
+        match self.output.try_recv() {
+            Ok(Queued::Output(SshEvent::Eof)) => self.held_eof = true,
+            Ok(Queued::Output(event)) => {
+                if let Some(exit) = &mut self.exit {
+                    exit.output = Instant::now();
+                }
+                return Some(event);
             }
+            // What cannot be written to an ssh that ended says nothing: its exit
+            // does, after the output that may be queued behind this.
+            Ok(Queued::WriteFailed) if self.has_exited() => return None,
+            Ok(Queued::WriteFailed) => return Some(SshEvent::Failed(SshFailure::io())),
+            Err(_) => {}
         }
         match self.child.as_mut()?.try_wait() {
             Ok(Some(status)) => {
+                if !self.output_settled() {
+                    return None;
+                }
                 self.wait_for_stderr();
                 self.input.take();
                 self.prompts.cancel();
@@ -1193,6 +1241,35 @@ impl SshProcess {
                 let _ = child.wait();
             });
         }
+    }
+
+    /// Whether ssh ended, from now on counted as seen.
+    fn has_exited(&mut self) -> bool {
+        if self.exit.is_none()
+            && self
+                .child
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+        {
+            let now = Instant::now();
+            self.exit = Some(Exit {
+                at: now,
+                output: now,
+            });
+        }
+        self.exit.is_some()
+    }
+
+    /// Whether the exit may be reported: no output of ssh is to come.
+    fn output_settled(&mut self) -> bool {
+        let now = Instant::now();
+        let exit = self.exit.get_or_insert(Exit {
+            at: now,
+            output: now,
+        });
+        self.held_eof
+            || now.duration_since(exit.output) >= EXIT_OUTPUT_QUIET
+            || now.duration_since(exit.at) >= EXIT_OUTPUT_CEILING
     }
 
     fn stderr_is_terminal(&self) -> bool {

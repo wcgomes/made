@@ -496,7 +496,10 @@ fn a_reply_delivered_with_the_end_of_the_stream_is_still_delivered() {
     let closed = encode(&WireEnvelope::new(
         client.identity(),
         id,
-        Operation::Closed { confirmed: true },
+        Operation::Closed {
+            confirmed: true,
+            write_continues: false,
+        },
     ))
     .unwrap();
     // The data and the end arrive in the same pass of the client's thread.
@@ -512,7 +515,10 @@ fn a_reply_delivered_with_the_end_of_the_stream_is_still_delivered() {
     });
     assert!(matches!(
         reply.map(|reply| reply.operation),
-        Some(Operation::Closed { confirmed: true })
+        Some(Operation::Closed {
+            confirmed: true,
+            ..
+        })
     ));
     wait(|| !client.is_connected());
 }
@@ -704,6 +710,333 @@ fn unsolicited_grok_pushes_go_to_the_sink_and_grok_state_replies_stay_correlated
         Some(Operation::GrokSnapshot { snapshot }) if snapshot.revision == 8
     ));
     assert!(sink.poll().is_none(), "correlated replies own the id map");
+}
+
+fn sent_frames(fake: &Arc<Mutex<FakeState>>) -> Vec<WireEnvelope> {
+    let sent = std::mem::take(&mut fake.lock().unwrap().sent);
+    let mut decoder = FrameDecoder::new();
+    let mut frames = Vec::new();
+    let mut at = 0;
+    while at < sent.len() {
+        let (taken, frame) = decoder.push(&sent[at..]).unwrap();
+        at += taken;
+        frames.extend(frame);
+    }
+    frames
+}
+
+/// Ask for something and leave it half sent, so that what follows is queued.
+fn stall(client: &RemoteClient, fake: &Arc<Mutex<FakeState>>) {
+    fake.lock().unwrap().blocked = true;
+    client.request(Operation::GrokState, None).unwrap();
+    thread::sleep(Duration::from_millis(20));
+}
+
+fn retain(client: &RemoteClient) -> u64 {
+    let owner = OwningRoot {
+        generation: 1,
+        path: RemotePath::new(b"/project".to_vec()).unwrap(),
+    };
+    client
+        .request(Operation::RetainRoot { owner }, None)
+        .unwrap()
+}
+
+/// Which root the server keeps is about the root change: it outlives the reset
+/// the change makes, once and in order, while everything else goes.
+#[test]
+fn a_root_change_keeps_what_was_said_about_the_kept_root_in_order() {
+    let (client, fake) = client();
+    stall(&client, &fake);
+    let git = || {
+        client
+            .request(
+                Operation::GitRead {
+                    command: GitRead::Status,
+                },
+                None,
+            )
+            .unwrap()
+    };
+    git();
+    let first = retain(&client);
+    git();
+    let release = client.request(Operation::ReleaseRoot, None).unwrap();
+    client.reset_pending().unwrap();
+    let second = retain(&client);
+    client.reset_pending().unwrap();
+    let next = RemotePath::new(b"/next".to_vec()).unwrap();
+    let select = client
+        .request(Operation::RootSelect { path: next.clone() }, Some(&next))
+        .unwrap();
+    fake.lock().unwrap().blocked = false;
+    let mut ids = Vec::new();
+    wait(|| {
+        ids.extend(sent_frames(&fake).into_iter().map(|f| f.request_id));
+        ids.contains(&select)
+    });
+    assert_eq!(ids[1..], [first, release, second, select]);
+
+    // Their answers are taken, refused or not, and one that is already there
+    // outlives a change.
+    push(&fake, client.identity(), first, Operation::Ack);
+    push(
+        &fake,
+        client.identity(),
+        second,
+        Operation::Error {
+            code: ErrorCode::Unauthorized,
+        },
+    );
+    thread::sleep(Duration::from_millis(30));
+    client.reset_pending().unwrap();
+    push(&fake, client.identity(), release, Operation::Ack);
+    let mut answered = Vec::new();
+    wait(|| {
+        answered.extend(std::iter::from_fn(|| client.poll_reply()));
+        answered.len() == 3
+    });
+    let answers: Vec<_> = answered
+        .iter()
+        .map(|reply| (reply.request_id, reply.operation.clone()))
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            (first, Operation::Ack),
+            (
+                second,
+                Operation::Error {
+                    code: ErrorCode::Unauthorized
+                }
+            ),
+            (release, Operation::Ack),
+        ]
+    );
+    assert!(client.is_connected());
+}
+
+/// A server that refuses a root request as stale names its generation: what
+/// selects the next root goes out under it, and nothing else does, until that
+/// root is set. The server never saw this client's answer to the last one.
+#[test]
+fn only_what_selects_a_root_goes_out_under_the_generation_the_server_named() {
+    let (client, fake) = client();
+    let root = RemotePath::new(b"/project".to_vec()).unwrap();
+    let next = RemotePath::new(b"/next".to_vec()).unwrap();
+    let validate = || {
+        client
+            .request(Operation::RootValidate { path: root.clone() }, Some(&root))
+            .unwrap()
+    };
+    let named = |generation: u64| Identity {
+        generation,
+        ..client.identity()
+    };
+    let stale = Operation::Error {
+        code: ErrorCode::Stale,
+    };
+    let mut resolver = client.root_resolver();
+    let mut refused = |id: u64, generation: u64| {
+        push(&fake, named(generation), id, stale.clone());
+        let mut resolution = None;
+        wait(|| {
+            resolution = resolver.poll();
+            resolution.is_some()
+        });
+        let resolution = resolution.unwrap();
+        assert_eq!(resolution.request_id, id);
+        assert_eq!(resolution.result, Err(ErrorCode::Stale));
+        resolution.generation
+    };
+    let generations = |fake: &Arc<Mutex<FakeState>>, count: usize| {
+        let mut sent = Vec::new();
+        wait(|| {
+            sent.extend(sent_frames(fake));
+            sent.len() >= count
+        });
+        sent.into_iter()
+            .map(|frame| frame.identity.generation)
+            .collect::<Vec<_>>()
+    };
+    let ask = || {
+        retain(&client);
+        client.request(Operation::ReleaseRoot, None).unwrap();
+        client
+            .request(Operation::RootSelect { path: next.clone() }, Some(&next))
+            .unwrap();
+        let select = validate() - 1;
+        client
+            .request(Operation::List { path: root.clone() }, None)
+            .unwrap();
+        select
+    };
+    // An older server names the generation it was asked under.
+    let id = validate();
+    assert_eq!(refused(id, 1), 1);
+    // A read refused as stale names nothing that is used.
+    let list = client
+        .request(Operation::List { path: root.clone() }, None)
+        .unwrap();
+    push(&fake, named(9), list, stale.clone());
+    wait(|| client.poll_reply().is_some());
+    generations(&fake, 2);
+    ask();
+    assert_eq!(generations(&fake, 5), [1; 5]);
+    let id = validate();
+    assert_eq!(refused(id, 4), 4);
+    generations(&fake, 1);
+    // The reset a root change makes keeps it.
+    client.reset_pending().unwrap();
+    let select = ask();
+    assert_eq!(generations(&fake, 5), [4, 4, 4, 1, 1]);
+    assert_eq!(client.identity().generation, 1);
+    // The answer to one of them is this client's, like any other.
+    push(&fake, named(4), select - 1, Operation::Ack);
+    let mut answer = None;
+    wait(|| {
+        answer = client.poll_reply();
+        answer.is_some()
+    });
+    let answer = answer.unwrap();
+    assert_eq!(answer.request_id, select - 1);
+    assert_eq!(answer.identity.generation, 1);
+    push(
+        &fake,
+        named(4),
+        select,
+        Operation::RootResult {
+            requested: next.clone(),
+            path: next.clone(),
+            generation: 5,
+        },
+    );
+    let mut resolver = client.root_resolver();
+    let mut resolution = None;
+    wait(|| {
+        resolution = resolver.poll();
+        resolution.is_some()
+    });
+    client
+        .set_root(next.clone(), resolution.unwrap().generation)
+        .unwrap();
+    // One that is behind is not believed.
+    let id = client
+        .request(Operation::RootValidate { path: next.clone() }, Some(&next))
+        .unwrap();
+    assert_eq!(refused(id, 4), 5);
+    retain(&client);
+    client
+        .request(Operation::List { path: next.clone() }, None)
+        .unwrap();
+    assert_eq!(generations(&fake, 3), [5, 5, 5]);
+    assert!(client.is_connected());
+}
+
+/// A close keeps nothing: what was said about the kept root, sent or not and
+/// in every slot there is, neither waits before it nor takes its room.
+#[test]
+fn a_full_window_of_kept_roots_neither_delays_nor_blocks_the_close() {
+    let (client, fake) = client();
+    // Sent and never answered.
+    retain(&client);
+    wait(|| !sent_frames(&fake).is_empty());
+    stall(&client, &fake);
+    while client.request(Operation::ReleaseRoot, None).is_ok() {}
+    client.reset_pending().unwrap();
+    for _ in 0..MAX_IN_FLIGHT {
+        let _ = client.request(Operation::ReleaseRoot, None);
+    }
+    assert_eq!(
+        client.request(Operation::ReleaseRoot, None),
+        Err(ProtocolError::Limit)
+    );
+    client.reset_for_close().unwrap();
+    let close = client.request(Operation::Close, None).unwrap();
+    fake.lock().unwrap().blocked = false;
+    let mut sent = Vec::new();
+    wait(|| {
+        sent.extend(sent_frames(&fake));
+        sent.iter().any(|frame| frame.request_id == close)
+    });
+    let between: Vec<_> = sent.iter().map(|frame| &frame.operation).collect();
+    assert_eq!(
+        between,
+        [&Operation::GrokState, &Operation::Close],
+        "nothing but what was being sent goes before it"
+    );
+}
+
+/// A close lets what the user confirmed go first: queued writes stay, once and
+/// in order; what reads, what a save only begins and what is said about the
+/// kept root goes. Close finds room behind a full queue.
+#[test]
+fn a_close_lets_queued_writes_go_first() {
+    let folder = RemotePath::new(b"/project".to_vec()).unwrap();
+    let create = |name: &str| Operation::FileCreate {
+        folder: folder.clone(),
+        name: name.to_owned(),
+        directory: false,
+    };
+    let (client, fake) = client();
+    stall(&client, &fake);
+    client.request(Operation::BranchRead, None).unwrap();
+    client.request(create("a"), None).unwrap();
+    retain(&client);
+    client.request(Operation::WriteQuery, None).unwrap();
+    client
+        .request(
+            Operation::SaveChunk {
+                save_id: 1,
+                offset: 0,
+                data: Chunk::new(b"x".to_vec()).unwrap(),
+            },
+            None,
+        )
+        .unwrap();
+    client
+        .request(Operation::SaveCommit { save_id: 1 }, None)
+        .unwrap();
+    client.request(Operation::ReleaseRoot, None).unwrap();
+    client.reset_for_close().unwrap();
+    while client.request(create("more"), None).is_ok() {}
+    let close = client.request(Operation::Close, None).unwrap();
+    // There is room for the close alone.
+    assert_eq!(
+        client.request(create("late"), None),
+        Err(ProtocolError::Limit)
+    );
+    fake.lock().unwrap().blocked = false;
+    let mut sent = Vec::new();
+    wait(|| {
+        sent.extend(sent_frames(&fake));
+        sent.iter().any(|frame| frame.request_id == close)
+    });
+    assert_eq!(sent[0].operation, Operation::GrokState);
+    assert_eq!(sent[1].operation, create("a"));
+    assert_eq!(sent[2].operation, Operation::SaveCommit { save_id: 1 });
+    let (last, more) = sent[3..].split_last().unwrap();
+    assert_eq!(last.operation, Operation::Close);
+    assert!(more.iter().all(|frame| frame.operation == create("more")));
+    assert!(!more.is_empty());
+    // An answer to what was asked before is drained.
+    push(&fake, client.identity(), sent[1].request_id, Operation::Ack);
+    push(
+        &fake,
+        client.identity(),
+        close,
+        Operation::Closed {
+            confirmed: true,
+            write_continues: false,
+        },
+    );
+    let mut answers = Vec::new();
+    wait(|| {
+        answers.extend(std::iter::from_fn(|| client.poll_reply()));
+        !answers.is_empty()
+    });
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].request_id, close);
 }
 
 #[test]

@@ -6,6 +6,10 @@
 //! the user's OpenCode service or data. If `opencode` is not installed the test
 //! reports the skip honestly and returns.
 
+mod isolated_home;
+
+use isolated_home::isolated;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -24,6 +28,9 @@ fn opencode_available() -> bool {
 
 #[test]
 fn real_opencode_tui_starts_in_the_alternate_screen() {
+    if isolated("real_opencode_tui_starts_in_the_alternate_screen") {
+        return;
+    }
     if !opencode_available() {
         eprintln!("opencode_tui: skipped (opencode is not on PATH)");
         return;

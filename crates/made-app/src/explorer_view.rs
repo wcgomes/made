@@ -1,19 +1,30 @@
-//! Explorer tree and full-left read-only preview surfaces.
+//! Explorer tree and the full-left file view.
 //!
 //! The right-hand surface is a full-height lazy tree backed by [`TreeModel`].
-//! The preview replaces the terminal across the left pane and is never stacked
-//! below the tree. Directory reads, preview reads, and syntax highlighting run
-//! on background workers; the egui thread only drains bounded results and
-//! applies them through generation-checked model APIs.
+//! The file view replaces the terminal across the left pane and is never
+//! stacked below the tree. Directory reads, file reads and saves, and syntax
+//! highlighting run on background workers; the egui thread only drains bounded
+//! results and applies them through generation-checked model APIs.
 //!
-//! There is no editor, save command, dirty state, or write path.
-//! [`PREVIEW_ACTIONS`] contains only read-only actions. Preview shortcuts are
-//! scoped to preview focus; the terminal keeps Ctrl+S as XOFF.
+//! A text file the user can write opens as an editable document
+//! ([`crate::editor_view`]); an image or font opens in the media view
+//! ([`crate::media_view`]), read-only; an SVG opens rendered and its `Source`
+//! mode is that same document editor, so its unsaved state, Save and every
+//! unsaved-edit prompt are the document's in both modes. Everything else
+//! opens read-only or as a safe message. The writes are the explicit save of
+//! that document, through [`made_explorer::save`] under the guard of the root
+//! that owned the file when it was opened, and the explicit create, rename,
+//! move and delete of tree entries ([`crate::explorer_file_ops`]), under the
+//! guard of the tree's current root. [`PREVIEW_ACTIONS`] is the complete action
+//! set of the file view. File view shortcuts apply only while the file view is
+//! the visible left surface; the
+//! terminal keeps Ctrl+S as XOFF.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,21 +33,46 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Label, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, TextFormat, TextWrapMode, Ui, UiBuilder,
 };
+use made_explorer::document::{Document, PreparedSave};
 use made_explorer::highlight::Highlighter;
+use made_explorer::markup::links::Resolution;
+use made_explorer::media::{self, MediaKind, MediaLoader};
 use made_explorer::paths::{PathError, PathGuard};
 use made_explorer::preview::{Preview, PreviewKind, PreviewLoader};
 use made_explorer::preview_refresh::{
-    PreviewRefresher, PreviewSelection, DEFAULT_PREVIEW_DEBOUNCE,
+    DocumentState, PreviewRefresher, PreviewSelection, RefreshOutcome, DEFAULT_PREVIEW_DEBOUNCE,
 };
 use made_explorer::root_switch::RootGeneration;
+use made_explorer::save::{DiskState, FileSaver, FileVersion, SaveError, SavedFile};
 use made_explorer::tree::{DirListing, DirRequest, EntryKind, TreeModel, TreeRow};
-use made_explorer::watch::FsWatcher;
+use made_explorer::watch::{FsWatcher, WatchEvent, WatchEventKind};
 
+use crate::branch_switcher::{self, BranchIds, BranchRequest, BranchSwitcher, SWITCH_BRANCH};
 use crate::diagnostics::{DiagnosticLog, LogLevel};
+use crate::diff_view::{
+    diff_card_ui, DiffAction, DiffBody, DiffCard, DiffIds, DiffTarget, DiffView,
+};
+use crate::editor_view::{shared_highlighter, EditorParams, EditorView, GUTTER_WIDTH, ROW_HEIGHT};
+use crate::explorer_file_ops::{ExplorerFileOps, OpsEnv, OpsFrame, TreeEffect};
 use crate::explorer_icons;
+use crate::file_view_label::{mode_label, FileViewState};
+use crate::git_discard_view::{self, DiscardIds, Discards, Place, RowView, Slot};
+use crate::media_view::{MediaView, SvgMode};
+use crate::rendered_images::{root_reader, DocumentImages, ImageService};
+use crate::rendered_view::pool::Pool;
+use crate::rendered_view::{DocMode, LinkActivation, MarkupKind, RenderedParams, RenderedView};
 use crate::sanitize::sanitize_display;
 use crate::theme;
-use crate::worktree::{ChangeKind, FolderMark, GitStatusSnapshot};
+use crate::unsaved::{Choice, Effect, Intent, Notice, NoticeAction, SaveOutcome, UnsavedEdits};
+use crate::worktree::{
+    BranchReply, ChangeKind, DiffRequest, DiffSide, FolderMark, GitDiffRead, GitStatusRow,
+    GitStatusSnapshot, GROUP_CHANGES, GROUP_MERGE, GROUP_STAGED, GROUP_UNTRACKED,
+};
+
+/// The detail that marks a root whose folder no longer exists, as when a
+/// branch switch removed it. The explorer then says so instead of the generic
+/// unavailable-root message.
+pub(crate) const ROOT_GONE: &str = "the folder no longer exists";
 
 /// Edge of the square icon slot that file and folder rows reserve, in points.
 const ENTRY_ICON_SIZE: f32 = 16.0;
@@ -47,28 +83,33 @@ const STATUS_DOT_HIT_WIDTH: f32 = 28.0;
 const MAX_TREE_RESULTS_PER_FRAME: usize = 64;
 const MAX_WATCH_EVENTS_PER_FRAME: usize = 512;
 const MAX_RELOAD_DIRS_PER_EVENT: usize = 64;
+/// How long a written file settles before its open diff is read again.
+const DIFF_REREAD_DELAY: Duration = Duration::from_millis(150);
 const MAX_PREVIEW_RESULTS_PER_FRAME: usize = 8;
 const MAX_PENDING_TREE_LOADS: usize = 64;
 const MAX_PENDING_TREE_RETRIES_PER_TICK: usize = 8;
 
-/// Safe, read-only preview actions exposed by the UI.
+/// Actions the file view exposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewAction {
+    /// Write the document's text to its file.
+    Save,
     /// Re-read the selected file.
     Refresh,
     /// Copy the selected file's path.
     CopyPath,
-    /// Close the preview.
+    /// Close the file view.
     Close,
 }
 
 impl PreviewAction {
-    /// Every action the preview surface exposes.
-    pub const ALL: [Self; 3] = [Self::Refresh, Self::CopyPath, Self::Close];
+    /// Every action the file view exposes.
+    pub const ALL: [Self; 4] = [Self::Save, Self::Refresh, Self::CopyPath, Self::Close];
 
-    /// Label used by the UI and by the read-only UI test.
+    /// Label used by the UI and by tests.
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Save => "Save",
             Self::Refresh => "Refresh",
             Self::CopyPath => "Copy path",
             Self::Close => "Close",
@@ -76,26 +117,35 @@ impl PreviewAction {
     }
 }
 
-/// The complete read-only preview action set.
-pub const PREVIEW_ACTIONS: [PreviewAction; 3] = PreviewAction::ALL;
+/// The complete file view action set.
+pub const PREVIEW_ACTIONS: [PreviewAction; 4] = PreviewAction::ALL;
 
-/// Resolve a keyboard shortcut for the read-only preview.
+/// The height of the one thin row under the header of a Markdown, HTML or SVG
+/// file: the info text at the left and the `Rendered`/`Source` toggle at the
+/// right end. It keeps the 24px target of the buttons in it.
+pub const FILE_INFO_ROW_HEIGHT: f32 = 24.0;
+
+/// Resolve a keyboard shortcut for the file view.
 ///
-/// `Ctrl`/`Cmd+S` is deliberately inert while the preview has focus: there is no
-/// save command to invoke and the preview never writes a file. The terminal has
-/// its own focus scope and still sends Ctrl+S to the child as XOFF.
+/// Cmd+S on macOS and Ctrl+S elsewhere (egui's `command` modifier) is Save,
+/// but only while the file view is the visible left surface: while the
+/// terminal is visible it is the terminal's key, and the terminal still sends
+/// Ctrl+S to its program as XOFF. A shifted or alt chord is not Save.
 pub fn preview_shortcut_action(
     key: egui::Key,
     modifiers: egui::Modifiers,
+    file_view_visible: bool,
 ) -> Option<PreviewAction> {
-    let command = modifiers.command || modifiers.ctrl;
-    if key == egui::Key::S && command {
+    if !file_view_visible {
         return None;
+    }
+    if key == egui::Key::S && modifiers.command && !modifiers.shift && !modifiers.alt {
+        return Some(PreviewAction::Save);
     }
     if key == egui::Key::F5 {
         return Some(PreviewAction::Refresh);
     }
-    if command && modifiers.shift && key == egui::Key::C {
+    if modifiers.command && modifiers.shift && key == egui::Key::C {
         return Some(PreviewAction::CopyPath);
     }
     None
@@ -240,7 +290,12 @@ impl PreviewDocument {
         }
     }
 
-    fn from_text(path: PathBuf, content: &str, size: u64, highlighter: &Highlighter) -> Self {
+    pub(crate) fn from_text(
+        path: PathBuf,
+        content: &str,
+        size: u64,
+        highlighter: &Highlighter,
+    ) -> Self {
         let highlighted = highlighter.highlight(&path, content);
         let lines = highlighted
             .lines
@@ -291,7 +346,7 @@ impl PreviewDocument {
 /// Blend a syntax color toward the primary text color until it reaches AA
 /// contrast against the preview card. This runs once when a document is built
 /// on the worker thread, never per frame.
-fn ensure_preview_contrast(color: [u8; 3], background: [u8; 3]) -> [u8; 3] {
+pub(crate) fn ensure_preview_contrast(color: [u8; 3], background: [u8; 3]) -> [u8; 3] {
     const MIN_RATIO: f32 = 4.5;
     let target = [
         theme::TEXT_PRIMARY.r(),
@@ -412,21 +467,24 @@ struct PendingTreeLoads {
 }
 
 impl PendingTreeLoads {
-    fn offer(&mut self, request: DirRequest, guard: PathGuard) {
+    /// Returns the request it had to drop to make room, if any.
+    fn offer(&mut self, request: DirRequest, guard: PathGuard) -> Option<DirRequest> {
         if let Some(existing) = self
             .jobs
             .iter_mut()
             .find(|(queued, _)| queued.dir() == request.dir())
         {
             *existing = (request, guard);
-            return;
+            return None;
         }
-        if self.jobs.len() >= MAX_PENDING_TREE_LOADS {
-            // Keep the newest work; a dropped request leaves its tree row in a
-            // loading state, but the cap is far above normal user activity.
-            self.jobs.remove(0);
-        }
+        let dropped = if self.jobs.len() >= MAX_PENDING_TREE_LOADS {
+            // Keep the newest work; the caller must unmark the dropped folder.
+            Some(self.jobs.remove(0).0)
+        } else {
+            None
+        };
         self.jobs.push((request, guard));
+        dropped
     }
 
     #[cfg(test)]
@@ -500,47 +558,173 @@ impl WatcherInstaller {
     }
 }
 
-struct PreviewJob {
-    request: u64,
-    token: PreviewSelection,
-    loader: PreviewLoader,
-    path: PathBuf,
+/// What the file worker reads for one load.
+struct TextLoad {
+    /// The document, for text the user can write.
+    document: Option<Document>,
+    /// Size, modification time and content hash of the bytes read.
+    version: FileVersion,
+    /// Whether the user can write the file.
+    writable: bool,
 }
 
-struct PreviewResult {
-    request: u64,
-    token: PreviewSelection,
-    document: PreviewDocument,
+/// Display data and, for text, the editable document of one load.
+struct LoadedFile {
+    display: PreviewDocument,
+    text: Option<TextLoad>,
 }
 
-struct PreviewWorker {
-    jobs: SyncSender<PreviewJob>,
-    results: Receiver<PreviewResult>,
+impl LoadedFile {
+    fn from_preview(preview: Preview, highlighter: &Highlighter) -> Self {
+        let text = match &preview {
+            Preview::Text {
+                content,
+                writable,
+                version,
+                ..
+            } => Some(TextLoad {
+                document: writable.then(|| Document::parse(content)),
+                version: version.clone(),
+                writable: *writable,
+            }),
+            _ => None,
+        };
+        Self {
+            display: PreviewDocument::from_preview(preview, highlighter),
+            text,
+        }
+    }
 }
 
-impl PreviewWorker {
+/// Work for a file view's worker thread. Results come back as [`FileEvent`]s.
+enum FileJob {
+    /// Read the file for a document in `state`: a clean document loads, a
+    /// dirty one only learns whether the disk still matches its edits.
+    Load {
+        request: u64,
+        token: PreviewSelection,
+        loader: PreviewLoader,
+        path: PathBuf,
+        state: DocumentState,
+    },
+    Save {
+        id: u64,
+        saver: FileSaver,
+        path: PathBuf,
+        /// The document as it was when the save was asked for. Encoding it
+        /// (the line alignment) is the worker's work, not the frame's.
+        document: Box<Document>,
+        expected: FileVersion,
+        overwrite: bool,
+    },
+}
+
+enum FileEvent {
+    Loaded {
+        request: u64,
+        token: PreviewSelection,
+        loaded: Box<LoadedFile>,
+    },
+    /// A dirty document's file is what the edits are based on.
+    DiskUnchanged { token: PreviewSelection },
+    /// A dirty document's file changed. `based_on` is the version the edits
+    /// started from, so a result about an older base can be told apart.
+    DiskChanged {
+        token: PreviewSelection,
+        based_on: FileVersion,
+        version: Option<FileVersion>,
+    },
+    /// A dirty document's file is gone or unreadable.
+    DiskGone {
+        token: PreviewSelection,
+        based_on: FileVersion,
+    },
+    Saved {
+        id: u64,
+        prepared: PreparedSave,
+        result: Result<SavedFile, SaveError>,
+    },
+}
+
+/// One background thread per open file: it reads and saves that file and
+/// nothing else, and ends when the file view is dropped.
+struct FileWorker {
+    jobs: SyncSender<FileJob>,
+    results: Receiver<FileEvent>,
+}
+
+impl FileWorker {
     fn start() -> Self {
-        let (jobs, job_rx) = mpsc::sync_channel::<PreviewJob>(8);
-        let (result_tx, results) = mpsc::sync_channel::<PreviewResult>(16);
+        let (jobs, job_rx) = mpsc::sync_channel::<FileJob>(8);
+        let (result_tx, results) = mpsc::channel::<FileEvent>();
         thread::Builder::new()
             .name("made-preview-loader".to_owned())
             .spawn(move || {
-                let mut highlighter: Option<Highlighter> = None;
                 while let Ok(job) = job_rx.recv() {
-                    let preview = match job.loader.load_for(&job.path, job.token.generation()) {
-                        Ok(preview) => preview,
-                        Err(_) => continue,
-                    };
-                    let highlighter = highlighter.get_or_insert_with(Highlighter::new);
-                    let document = PreviewDocument::from_preview(preview, highlighter);
-                    if result_tx
-                        .send(PreviewResult {
-                            request: job.request,
-                            token: job.token,
+                    let event = match job {
+                        FileJob::Load {
+                            request,
+                            token,
+                            loader,
+                            path,
+                            state,
+                        } => {
+                            let Ok(outcome) =
+                                loader.refresh_document(&path, token.generation(), &state)
+                            else {
+                                continue;
+                            };
+                            let loaded = |preview| {
+                                Box::new(LoadedFile::from_preview(preview, shared_highlighter()))
+                            };
+                            match (outcome, state) {
+                                (RefreshOutcome::Reloaded(preview), _)
+                                | (RefreshOutcome::Unavailable(preview), DocumentState::Clean) => {
+                                    FileEvent::Loaded {
+                                        request,
+                                        token,
+                                        loaded: loaded(preview),
+                                    }
+                                }
+                                (RefreshOutcome::Unchanged, _) => {
+                                    FileEvent::DiskUnchanged { token }
+                                }
+                                (
+                                    RefreshOutcome::DiskChanged { version },
+                                    DocumentState::Dirty { based_on },
+                                ) => FileEvent::DiskChanged {
+                                    token,
+                                    based_on,
+                                    version,
+                                },
+                                (
+                                    RefreshOutcome::Unavailable(_),
+                                    DocumentState::Dirty { based_on },
+                                ) => FileEvent::DiskGone { token, based_on },
+                                // A clean document is never told its edits
+                                // are safe, and a dirty one is never handed
+                                // content: the loader pairs them that way.
+                                _ => continue,
+                            }
+                        }
+                        FileJob::Save {
+                            id,
+                            saver,
+                            path,
                             document,
-                        })
-                        .is_err()
-                    {
+                            expected,
+                            overwrite,
+                        } => {
+                            let prepared = document.prepare_save();
+                            let result = saver.save(&path, &prepared.bytes, &expected, overwrite);
+                            FileEvent::Saved {
+                                id,
+                                prepared,
+                                result,
+                            }
+                        }
+                    };
+                    if result_tx.send(event).is_err() {
                         break;
                     }
                 }
@@ -549,11 +733,11 @@ impl PreviewWorker {
         Self { jobs, results }
     }
 
-    fn request(&self, job: PreviewJob) -> bool {
+    fn request(&self, job: FileJob) -> bool {
         self.jobs.try_send(job).is_ok()
     }
 
-    fn try_recv(&self) -> Option<PreviewResult> {
+    fn try_recv(&self) -> Option<FileEvent> {
         self.results.try_recv().ok()
     }
 }
@@ -581,6 +765,16 @@ impl PreviewState {
         self.pending_request = Some(request);
     }
 
+    /// An image or a font: the media view owns what is shown, so there is no
+    /// text document to wait for.
+    fn begin_media(&mut self, path: &Path) {
+        self.path = Some(path.to_path_buf());
+        self.document = None;
+        self.loading = false;
+        self.error = None;
+        self.pending_request = None;
+    }
+
     fn begin_error(&mut self, path: PathBuf, error: impl Into<String>) {
         if self.path.as_deref() != Some(path.as_path()) {
             self.document = None;
@@ -590,6 +784,237 @@ impl PreviewState {
         self.error = Some(error.into());
         self.pending_request = None;
     }
+}
+
+/// The editable text of the open file and what it was based on.
+struct Editing {
+    editor: EditorView,
+    /// Size, modification time and content hash of the file as last read or
+    /// written, checked against the disk at every save.
+    version: FileVersion,
+}
+
+/// Everything about the open file except what it looks like.
+struct FileSession {
+    /// Guard of the root that owned the file when it was opened. Saves go
+    /// through it, whatever root the explorer shows later.
+    owner: PathGuard,
+    generation: RootGeneration,
+    /// Selection token, parent-folder watcher and loader for this file.
+    refresher: PreviewRefresher,
+    worker: FileWorker,
+    editing: Option<Editing>,
+    /// A text file the user cannot write.
+    read_only_text: bool,
+    /// What may discard the edits, and what the user must be asked.
+    unsaved: UnsavedEdits,
+    /// Id of the save being written, if any.
+    save: Option<u64>,
+    next_save: u64,
+    /// A disk check for unsaved edits is owed: the last one found the worker's
+    /// queue full, and is asked for again on the next frame.
+    disk_check_wanted: bool,
+    /// The file was open when the explorer changed root on its own, and stays
+    /// open on its original path until the user closes or replaces it.
+    retained: bool,
+    /// The media view of an image, font or SVG. An SVG's source is the
+    /// document in `editing`; the view follows it.
+    media: Option<MediaView>,
+    /// What the extension says the file is, when it is media.
+    media_kind: Option<MediaKind>,
+    /// A new SVG opens in its `Source` mode once its media view is ready.
+    open_in_source: bool,
+    /// The rendered face of a Markdown or HTML file, with the face shown.
+    markup: Option<MarkupSession>,
+}
+
+/// Why a link of a document kept open after a root change is not followed.
+pub(crate) const LINK_OUTSIDE_FOLDER: &str =
+    "This link points outside the current folder and was not opened.";
+
+/// A relative link of a document being resolved on a worker.
+struct LinkLookup {
+    /// The file view the link is in.
+    serial: u64,
+    fragment: Option<String>,
+    result: Receiver<Resolution>,
+}
+
+/// The rendered face of the open Markdown or HTML file, local or of a server.
+pub(crate) struct MarkupSession {
+    pub(crate) view: RenderedView,
+    pub(crate) mode: DocMode,
+    /// The read-only text was handed to the view; a reload clears it.
+    pub(crate) read_only_fed: bool,
+}
+
+impl MarkupSession {
+    /// Makes the rendered view show the document: the editor's text, unsaved
+    /// edits included, or the read-only text once per load.
+    pub(crate) fn sync(
+        &mut self,
+        editor: Option<&EditorView>,
+        document: Option<&PreviewDocument>,
+        generation: RootGeneration,
+    ) {
+        if let Some(editor) = editor {
+            self.view.set_source(editor.text(), generation);
+        } else if let Some(document) = document.filter(|document| document.is_text()) {
+            if !self.read_only_fed {
+                let text = document
+                    .lines
+                    .iter()
+                    .map(|line| {
+                        line.spans
+                            .iter()
+                            .map(|span| span.text.as_str())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.view.set_source(&text, generation);
+                self.read_only_fed = true;
+            }
+        }
+    }
+
+    /// Scrolls to `anchor` once the rendered document shows its newest text.
+    /// Whether it did.
+    pub(crate) fn scroll_when_ready(&mut self, anchor: &str) -> bool {
+        let ready = self.mode == DocMode::Rendered
+            && self
+                .view
+                .document()
+                .is_some_and(|document| document.is_current(self.view.current_key()));
+        if ready {
+            self.view.scroll_to_anchor(anchor);
+        }
+        ready
+    }
+}
+
+impl FileSession {
+    fn new(
+        owner: PathGuard,
+        generation: RootGeneration,
+        refresher: PreviewRefresher,
+        path: PathBuf,
+    ) -> Self {
+        Self {
+            owner,
+            generation,
+            refresher,
+            worker: FileWorker::start(),
+            editing: None,
+            read_only_text: false,
+            unsaved: UnsavedEdits::new(path),
+            save: None,
+            next_save: 0,
+            disk_check_wanted: false,
+            retained: false,
+            media: None,
+            media_kind: None,
+            open_in_source: false,
+            markup: None,
+        }
+    }
+
+    /// Makes the rendered view show the document.
+    fn sync_markup(&mut self, document: Option<&PreviewDocument>) {
+        if let Some(markup) = self.markup.as_mut() {
+            let editor = self.editing.as_ref().map(|editing| &editing.editor);
+            markup.sync(editor, document, self.generation);
+        }
+    }
+
+    /// Whether the text of the file is loaded as a document: everything but an
+    /// image or a font.
+    fn loads_text(&self) -> bool {
+        matches!(self.media_kind, None | Some(MediaKind::Svg))
+    }
+
+    /// Makes the media view of an SVG show the document the editor holds.
+    fn sync_svg(&mut self) {
+        let (Some(media), Some(editing)) = (self.media.as_mut(), self.editing.as_ref()) else {
+            return;
+        };
+        media.sync_svg_source(
+            editing.editor.text(),
+            !editing.editor.is_modified(),
+            Some(editing.version.size()),
+        );
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|editing| editing.editor.is_modified())
+    }
+
+    /// The state machine, told what the editor holds right now.
+    fn unsaved(&mut self) -> &mut UnsavedEdits {
+        let dirty = self.is_dirty();
+        self.unsaved.edited(dirty);
+        &mut self.unsaved
+    }
+
+    fn document_state(&self) -> DocumentState {
+        match self.editing.as_ref() {
+            Some(editing) if editing.editor.is_modified() => DocumentState::Dirty {
+                based_on: editing.version.clone(),
+            },
+            _ => DocumentState::Clean,
+        }
+    }
+}
+
+/// An open file view taken out of an [`ExplorerPane`] so it can outlive the
+/// root change that replaces the pane.
+///
+/// It keeps the document with its edits, the guard of the root that owned the
+/// file, and its watcher and worker: it saves to and refreshes from the
+/// original path whatever root the explorer shows next.
+pub struct RetainedFileView {
+    preview: PreviewState,
+    file: FileSession,
+    /// The editor had the keyboard focus when the view was taken out.
+    editor_focused: bool,
+}
+
+impl std::fmt::Debug for RetainedFileView {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RetainedFileView")
+            .field("path", &self.preview.path)
+            .field("dirty", &self.file.is_dirty())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether deleting `path` (the file or a folder above it) would throw away the
+/// unsaved edits of `file`.
+fn session_loses_edits(file: Option<&FileSession>, path: &Path) -> bool {
+    file.is_some_and(|file| file.is_dirty() && file.unsaved.path().starts_with(path))
+}
+
+/// The text on the system clipboard, or nothing when it cannot be read.
+fn system_clipboard_text() -> Option<String> {
+    use made_platform::Platform;
+    made_platform::host_platform()
+        .clipboard()
+        .ok()?
+        .get_text()
+        .ok()
+}
+
+/// What the unsaved-changes dialog shows: which file, and which action is
+/// waiting for the user's choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptView {
+    /// Display name of the file with unsaved edits.
+    pub file_name: String,
+    /// The action that would discard them.
+    pub intent: Intent,
 }
 
 /// Result requested from the full-left preview surface.
@@ -617,6 +1042,8 @@ pub(crate) struct PreviewCardResult {
     pub(crate) surface: PreviewUiAction,
     pub(crate) refresh: bool,
     pub(crate) copy_path: bool,
+    pub(crate) save: bool,
+    pub(crate) notice_action: Option<NoticeAction>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -647,12 +1074,24 @@ enum ExplorerRowAction {
     Activate(usize),
 }
 
+/// The head line of the git view painted as the control that opens the branch
+/// list.
+#[derive(Debug, Clone, Copy)]
+struct HeadControl {
+    /// Where the control is, which the list hangs from.
+    rect: egui::Rect,
+    activated: bool,
+}
+
 #[derive(Debug, Default)]
 struct ExplorerCardResult {
     switch: Option<ExplorerViewKind>,
     row: Option<ExplorerRowAction>,
     git_row: Option<(usize, usize)>,
     retry: bool,
+    head: Option<HeadControl>,
+    branch_notice_dismissed: bool,
+    discard_notice_dismissed: bool,
 }
 
 /// A tooltip source for a tree row. Local rows keep their path borrowed; remote
@@ -727,6 +1166,18 @@ struct GitRowView {
     icon: Option<explorer_icons::IconId>,
     tooltip: String,
     original: Option<String>,
+    /// The row's place in the discard rows, when Undo is offered at all.
+    undo: Option<usize>,
+}
+
+/// What painting the git view needs of Undo: its state, the rows it sees and
+/// the ids of its controls.
+struct DiscardFrame<'a> {
+    state: &'a mut Discards,
+    rows: &'a [RowView],
+    ids: DiscardIds,
+    /// Another write of the tab runs.
+    gate_busy: bool,
 }
 
 struct GitGroupView {
@@ -762,6 +1213,13 @@ struct ExplorerCardView<'a> {
     scroll_to_selection: bool,
     /// Only offer Retry when the caller can actually re-request the root.
     retry_available: bool,
+    /// The head line opens the branch list, with these ids. Only a local
+    /// workspace offers it.
+    branch_ids: Option<BranchIds>,
+    /// A refusal of a branch write that arrived while the list was closed.
+    branch_notice: Option<String>,
+    /// What a discard did, when its row is not shown to carry it.
+    discard_notice: Option<String>,
 }
 
 /// Branch and worktree facts the explorer header needs. Made never invents a branch.
@@ -794,6 +1252,10 @@ pub struct ExplorerGitChrome {
     pub failed: bool,
     /// A status read is in flight and no snapshot is ready yet.
     pub loading: bool,
+    /// Counts the status reads that finished, so an open diff is read again
+    /// after each one: staging outside Made writes only the index and may leave
+    /// the listed rows as they were.
+    pub serial: u64,
 }
 
 /// Explorer + preview surface for one active root.
@@ -804,12 +1266,10 @@ pub struct ExplorerPane {
     watcher: Option<FsWatcher>,
     watcher_installer: WatcherInstaller,
     watcher_loading: bool,
-    refresher: Option<PreviewRefresher>,
     watcher_error: Option<String>,
     root_error: Option<String>,
     root_unavailable: Option<String>,
     tree_worker: TreeWorker,
-    preview_worker: PreviewWorker,
     pending_tree_loads: PendingTreeLoads,
     rows: Vec<TreeRow>,
     /// Icon for each row in `rows`, resolved once when the rows are rebuilt.
@@ -821,9 +1281,26 @@ pub struct ExplorerPane {
     /// already in flight. That load may predate the change, so it is read
     /// again once it lands instead of the request being dropped.
     reload_after: BTreeSet<PathBuf>,
+    /// Directories waiting for a background reload, oldest first, each once.
+    /// A watcher burst can name more than one tick may start; the rest waits
+    /// here instead of being dropped.
+    reload_queue: VecDeque<PathBuf>,
+    /// What the file view shows: path, loaded display data, loading and error.
     preview: PreviewState,
+    /// The open file: its owner root, watcher, worker and editor.
+    file: Option<FileSession>,
+    /// Reads the system clipboard for a paste into the editor.
+    paste_source: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    /// The user chose to close the file view and nothing stands in the way.
+    close_ready: bool,
+    /// The user chose to close the workspace tab and nothing stands in the way.
+    close_tab_ready: bool,
     preview_opened: bool,
     preview_focus_pending: bool,
+    /// The editor had the keyboard focus at the end of the last frame.
+    editor_focused: bool,
+    /// Give the editor the keyboard focus on the next frame.
+    editor_focus_pending: bool,
     ui_scope: egui::Id,
     switched_at: Option<(Instant, RootGeneration)>,
     switch_latency: Option<Duration>,
@@ -838,6 +1315,58 @@ pub struct ExplorerPane {
     git_status_failed: bool,
     git_status_loading: bool,
     git_selected: Option<PathBuf>,
+    /// Create, rename, delete and move: menu, inline field, dialog, drag, notice.
+    file_ops: ExplorerFileOps,
+    /// A file just created, which opens as text.
+    created_open: Option<PathBuf>,
+    /// A conflicted file opened from `Merge Changes`, which opens as source.
+    conflicted_open: Option<PathBuf>,
+    /// A web link the user activated, waiting for the pane's confirmation card.
+    web_link: Option<String>,
+    /// A card over the file view owns the keyboard.
+    modal_card: bool,
+    /// Why a link was not opened, waiting to be shown.
+    link_notice: Option<String>,
+    /// A heading to scroll to once the file a link opened is shown.
+    pending_anchor: Option<(PathBuf, String)>,
+    /// A relative link being resolved on a worker.
+    link_lookup: Option<LinkLookup>,
+    /// Resolves one link at a time; of those that wait, only the newest.
+    link_pool: Arc<Pool>,
+    /// A folder was revealed and the explorer should show it.
+    reveal_requested: bool,
+    /// Changes whenever something else shows in the file view.
+    view_serial: u64,
+    /// The diff of a changed file, shown in place of a file view.
+    diff: Option<DiffView>,
+    /// A diff read the workbench has not taken yet.
+    pending_diff: Option<DiffRequest>,
+    /// What the status said of the open diff's file when last looked: how it
+    /// changed and the path it came from. A different answer re-reads the diff.
+    diff_entry: Option<(ChangeKind, Option<PathBuf>)>,
+    /// The serial of the status read last seen.
+    status_serial: u64,
+    /// A diff read was handed to the workbench and has not answered.
+    diff_in_flight: bool,
+    /// The diff should be read again as soon as the read in flight answers.
+    diff_reread: bool,
+    /// When the file of the open diff was last seen to change on disk, until
+    /// the diff is read again.
+    diff_dirty_at: Option<Instant>,
+    /// The branch list popup of the head line.
+    branches: BranchSwitcher,
+    /// Undo in the git view: the inline question, the dialog and the result.
+    discards: Discards,
+    /// What the git view lists, as the discard actions see it, in the order
+    /// of the status groups.
+    discard_rows: Vec<RowView>,
+    /// The submodules of the working tree.
+    submodules: std::collections::BTreeSet<PathBuf>,
+    /// Undo is offered: the explorer root's place in its working tree is known.
+    discard_ready: bool,
+    /// Another write of the tab runs, so no Undo starts and no branch action
+    /// acts.
+    write_busy: bool,
 }
 
 impl std::fmt::Debug for ExplorerPane {
@@ -863,12 +1392,10 @@ impl ExplorerPane {
             watcher: None,
             watcher_installer: WatcherInstaller::start(),
             watcher_loading: false,
-            refresher: None,
             watcher_error: None,
             root_error: None,
             root_unavailable: None,
             tree_worker: TreeWorker::start(),
-            preview_worker: PreviewWorker::start(),
             pending_tree_loads: PendingTreeLoads::default(),
             rows: Vec::new(),
             row_icons: Vec::new(),
@@ -876,9 +1403,16 @@ impl ExplorerPane {
             row_rebuilds: 0,
             pending_expand: Vec::new(),
             reload_after: BTreeSet::new(),
+            reload_queue: VecDeque::new(),
             preview: PreviewState::default(),
+            file: None,
+            paste_source: Arc::new(system_clipboard_text),
+            close_ready: false,
+            close_tab_ready: false,
             preview_opened: false,
             preview_focus_pending: false,
+            editor_focused: false,
+            editor_focus_pending: false,
             ui_scope: egui::Id::unique("made-explorer"),
             switched_at: None,
             switch_latency: None,
@@ -893,6 +1427,36 @@ impl ExplorerPane {
             git_status_failed: false,
             git_status_loading: false,
             git_selected: None,
+            file_ops: ExplorerFileOps::default(),
+            created_open: None,
+            conflicted_open: None,
+            web_link: None,
+            modal_card: false,
+            link_notice: None,
+            pending_anchor: None,
+            link_lookup: None,
+            link_pool: Arc::new(Pool::new("made-link-lookup", 1)),
+            reveal_requested: false,
+            view_serial: 0,
+            diff: None,
+            pending_diff: None,
+            diff_entry: None,
+            status_serial: 0,
+            diff_in_flight: false,
+            diff_reread: false,
+            diff_dirty_at: None,
+            branches: BranchSwitcher::new(),
+            discards: Discards::new(
+                Place::Local,
+                matches!(
+                    made_platform::PlatformFamily::current(),
+                    made_platform::PlatformFamily::Windows
+                ),
+            ),
+            discard_rows: Vec::new(),
+            submodules: std::collections::BTreeSet::new(),
+            discard_ready: false,
+            write_busy: false,
         };
         pane.install_root(root.as_ref());
         pane
@@ -934,6 +1498,16 @@ impl ExplorerPane {
         self.ui_scope.with("preview-focus")
     }
 
+    /// The id of the text editor of an editable document.
+    pub fn editor_id(&self) -> egui::Id {
+        self.ui_scope.with("preview-editor")
+    }
+
+    /// The id of the unsaved-changes dot, present only while it is painted.
+    pub fn unsaved_indicator_id(&self) -> egui::Id {
+        self.ui_scope.with("preview-unsaved")
+    }
+
     /// Whether a file-open event is waiting to select the preview surface.
     pub fn take_preview_opened(&mut self) -> bool {
         std::mem::take(&mut self.preview_opened)
@@ -963,6 +1537,17 @@ impl ExplorerPane {
         if focused == self.tree_focus_id() {
             ctx.memory_mut(|memory| memory.surrender_focus(focused));
         }
+    }
+
+    /// The directory watched for the shown file now.
+    pub fn preview_watched_directory(&self) -> Option<PathBuf> {
+        self.file.as_ref()?.refresher.watched_directory()
+    }
+
+    /// How often a file operation took the watch of the shown file away, and
+    /// how often it was put back.
+    pub fn preview_watch_pauses(&self) -> Option<(usize, usize)> {
+        Some(self.file.as_ref()?.refresher.watch_pauses())
     }
 
     /// Loaded preview document, if any. Never exposes a write path.
@@ -1045,11 +1630,134 @@ impl ExplorerPane {
         }
     }
 
+    /// The create, rename, delete and move state of this tree.
+    pub fn file_ops(&self) -> &ExplorerFileOps {
+        &self.file_ops
+    }
+
+    /// The create, rename, delete and move state of this tree, mutably: the
+    /// recoverability determination and the trash are installed here.
+    pub fn file_ops_mut(&mut self) -> &mut ExplorerFileOps {
+        &mut self.file_ops
+    }
+
+    /// The workspace-scoped id the explorer's custom widgets are derived from.
+    pub fn ui_scope(&self) -> egui::Id {
+        self.ui_scope
+    }
+
+    /// Whether the tree shows the folder `dir` expanded.
+    pub fn is_dir_expanded(&self, dir: &Path) -> bool {
+        self.tree.as_ref().is_some_and(|tree| tree.is_expanded(dir))
+    }
+
+    /// Paths of the visible tree rows, in order.
+    pub fn visible_row_paths(&mut self) -> Vec<PathBuf> {
+        self.ensure_rows();
+        self.rows.iter().map(|row| row.path.clone()).collect()
+    }
+
+    /// What the file operations act in: this root, as of this generation.
+    fn ops_env(&self) -> Option<OpsEnv> {
+        let guard = self.tree.as_ref()?.path_guard().clone();
+        Some(OpsEnv {
+            guard,
+            generation: self.generation,
+        })
+    }
+
+    /// Applies what finished file operations mean for the tree, the selection
+    /// and the open document.
+    fn apply_file_op_effects(&mut self, log: &mut DiagnosticLog) {
+        for effect in self.file_ops.take_effects() {
+            match effect {
+                TreeEffect::ExpandFolder(dir) => {
+                    let expanded = self
+                        .tree
+                        .as_ref()
+                        .is_some_and(|tree| tree.is_expanded(&dir));
+                    if !expanded && self.root.as_deref() != Some(dir.as_path()) {
+                        self.toggle_dir(dir);
+                    }
+                }
+                TreeEffect::Created { path, kind } => {
+                    self.apply_tree_events(vec![WatchEvent::created(&path, self.generation)], log);
+                    self.apply_selection_path(&path);
+                    match kind {
+                        EntryKind::Directory => {
+                            if !self.pending_expand.contains(&path) {
+                                self.pending_expand.push(path.clone());
+                            }
+                            self.queue_load(path);
+                        }
+                        _ => {
+                            self.created_open = Some(path.clone());
+                            self.open_preview(path);
+                        }
+                    }
+                }
+                TreeEffect::Moved { from, to } => {
+                    self.apply_tree_events(
+                        vec![WatchEvent::renamed(&from, &to, self.generation)],
+                        log,
+                    );
+                    // The folders that were expanded below the moved entry keep
+                    // their expansion; their listings are read again at the
+                    // new path.
+                    let expanded: Vec<PathBuf> = self
+                        .tree
+                        .as_ref()
+                        .map(|tree| {
+                            tree.expanded_dirs()
+                                .filter(|dir| dir.starts_with(&to))
+                                .map(Path::to_path_buf)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for dir in expanded {
+                        self.queue_reload(dir);
+                    }
+                    self.apply_selection_path(&to);
+                    self.retarget_document(&from, &to);
+                }
+                TreeEffect::Deleted { path } => {
+                    self.apply_tree_events(vec![WatchEvent::deleted(&path, self.generation)], log);
+                    self.close_document_inside(&path);
+                }
+                TreeEffect::PartiallyDeleted { path } => {
+                    // Part of the entry is gone and part remains: read every
+                    // cached folder again rather than guess which.
+                    self.apply_tree_events(
+                        vec![WatchEvent::new(
+                            WatchEventKind::Rescan,
+                            &path,
+                            self.generation,
+                        )],
+                        log,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Closes the file view when it shows `deleted` or something inside it. A
+    /// document with unsaved edits was warned about at the confirmation, so its
+    /// edits go with the file.
+    fn close_document_inside(&mut self, deleted: &Path) {
+        let inside = self
+            .file
+            .as_ref()
+            .is_some_and(|file| file.unsaved.path().starts_with(deleted));
+        if inside {
+            self.discard_edits();
+            self.close_ready = true;
+        }
+    }
+
     fn install_root(&mut self, requested: &Path) {
         self.tree = None;
         self.watcher = None;
         self.watcher_loading = false;
-        self.refresher = None;
         self.watcher_error = None;
         self.root_error = None;
         self.root_unavailable = None;
@@ -1058,22 +1766,23 @@ impl ExplorerPane {
         self.row_icons.clear();
         self.rows_dirty = true;
         self.pending_expand.clear();
+        self.file_ops.reset();
+        self.discards.abandon();
         self.reload_after.clear();
-        self.preview = PreviewState::default();
+        self.reload_queue.clear();
+        if !self.keeps_file_view_across_root_change() {
+            // A file view with unsaved edits, or one kept open across a root
+            // change, is not the tree's to discard.
+            self.preview = PreviewState::default();
+            self.file = None;
+            self.preview_focus_pending = false;
+        }
         self.preview_opened = false;
-        self.preview_focus_pending = false;
         self.root_ready = false;
 
         match TreeModel::new(requested, self.generation) {
             Ok(tree) => {
                 self.root = Some(tree.root().to_path_buf());
-                // Reuse the tree's already-validated guard; do not canonicalize
-                // and read the root a second time on the UI thread.
-                self.refresher = Some(PreviewRefresher::from_guard(
-                    tree.path_guard().clone(),
-                    self.generation,
-                    DEFAULT_PREVIEW_DEBOUNCE,
-                ));
                 let root = tree.root().to_path_buf();
                 self.tree = Some(tree);
                 self.pending_expand.push(root.clone());
@@ -1105,7 +1814,17 @@ impl ExplorerPane {
         }
         // Queue saturation must not fabricate error rows. Keep the request
         // (coalesced by directory) and retry without blocking the UI.
-        self.pending_tree_loads.offer(request, guard);
+        if let Some(dropped) = self.pending_tree_loads.offer(request, guard) {
+            // Its folder would stay marked loading for ever. Unmark it and ask
+            // for it again once the backlog has room.
+            let dir = dropped.dir().to_path_buf();
+            if let Some(tree) = self.tree.as_mut() {
+                tree.cancel_load(&dir);
+            }
+            if !self.reload_queue.contains(&dir) {
+                self.reload_queue.push_back(dir);
+            }
+        }
     }
 
     fn retry_pending_tree_loads(&mut self) {
@@ -1139,6 +1858,38 @@ impl ExplorerPane {
         }
     }
 
+    fn has_pending_reloads(&self) -> bool {
+        !self.reload_queue.is_empty()
+    }
+
+    /// Starts at most [`MAX_RELOAD_DIRS_PER_EVENT`] queued reloads.
+    fn drain_reload_queue(&mut self) {
+        if self.tree.is_none() {
+            self.reload_queue.clear();
+            return;
+        }
+        if !self.pending_tree_loads.is_empty() {
+            // The worker has not caught up; starting more would only push
+            // requests out of the waiting list.
+            return;
+        }
+        let mut started = 0;
+        while started < MAX_RELOAD_DIRS_PER_EVENT {
+            let Some(dir) = self.reload_queue.pop_front() else {
+                break;
+            };
+            let wanted = self.pending_expand.contains(&dir)
+                || self
+                    .tree
+                    .as_ref()
+                    .is_some_and(|tree| tree.is_loaded(&dir) || tree.is_expanded(&dir));
+            if wanted {
+                self.queue_reload(dir);
+                started += 1;
+            }
+        }
+    }
+
     /// Start a background read even when a cached listing exists.
     fn queue_reload(&mut self, dir: PathBuf) {
         let Some((request, guard)) = self.begin_load(dir, true) else {
@@ -1165,7 +1916,6 @@ impl ExplorerPane {
                 let listing = DirListing::error_listing(dir, self.generation, error.to_string());
                 let _ = tree.apply_load(listing);
                 self.rows_dirty = true;
-                self.preview.error = Some(error.to_string());
                 None
             }
         }
@@ -1257,73 +2007,953 @@ impl ExplorerPane {
         self.activate_row(row);
     }
 
-    /// Open a real file in the read-only preview surface.
+    /// Open a real file in the file view.
+    ///
+    /// Replacing a document that has unsaved edits first asks the user.
     pub fn open_preview(&mut self, path: PathBuf) {
+        if self.created_open.as_deref() != Some(path.as_path()) {
+            self.created_open = None;
+        }
+        if self.conflicted_open.as_deref() != Some(path.as_path()) {
+            self.conflicted_open = None;
+        }
+        self.pending_anchor = None;
         self.preview_opened = true;
         self.focus_preview();
-        let Some(refresher) = self.refresher.as_mut() else {
+        if self.file.is_some() && self.preview.path.as_deref() == Some(path.as_path()) {
+            // The same file again: reload it unless it has unsaved edits. A
+            // conflicted file shows its markers.
+            if self.conflicted_open.take().is_some() {
+                self.set_doc_mode(DocMode::Source);
+            }
+            self.refresh_preview();
+            return;
+        }
+        self.request_intent(Intent::OpenFile(path));
+    }
+
+    /// Open a conflicted file from `Merge Changes`: a Markdown or HTML file
+    /// opens in `Source`, where its conflict markers are.
+    pub fn open_conflicted_preview(&mut self, path: PathBuf) {
+        self.conflicted_open = Some(path.clone());
+        self.open_preview(path);
+    }
+
+    /// Open the diff of the git view row `row` of the section `title`. A row
+    /// of `Merge Changes` opens the working-tree file for resolution, a
+    /// directory opens nothing. Replacing a document with unsaved edits first
+    /// asks the user.
+    fn open_git_change(&mut self, title: &str, row: &GitStatusRow) {
+        if !row.opens_preview() {
+            return;
+        }
+        if title == GROUP_MERGE {
+            self.open_conflicted_preview(row.path.clone());
+            return;
+        }
+        let side = match title {
+            GROUP_STAGED => DiffSide::Staged,
+            GROUP_UNTRACKED => DiffSide::Untracked,
+            _ => DiffSide::WorkingTree,
+        };
+        let target = DiffTarget {
+            request: DiffRequest {
+                side,
+                path: row.relative.clone(),
+                original: row.original_relative.clone(),
+            },
+            path: row.path.clone(),
+            deleted: row.kind == ChangeKind::Deleted,
+        };
+        self.preview_opened = true;
+        self.focus_preview();
+        self.request_intent(Intent::OpenDiff(target));
+    }
+
+    /// Replace the file view with the diff of `target`.
+    fn start_diff(&mut self, target: DiffTarget) {
+        self.view_serial += 1;
+        self.focus_preview();
+        self.file = None;
+        self.preview = PreviewState::default();
+        self.created_open = None;
+        self.pending_diff = Some(target.request.clone());
+        let title = diff_group_title(target.request.side);
+        self.diff_entry = self.git_status.as_ref().and_then(|status| {
+            status
+                .groups
+                .iter()
+                .filter(|group| group.title == title)
+                .flat_map(|group| group.rows.iter())
+                .find(|row| row.path == target.path)
+                .map(|row| (row.kind, row.original_relative.clone()))
+        });
+        self.diff_dirty_at = None;
+        self.diff_in_flight = false;
+        self.diff_reread = false;
+        self.diff = Some(DiffView::new(target));
+    }
+
+    /// The next branch read or write the workbench should run.
+    pub fn take_branch_request(&mut self) -> Option<BranchRequest> {
+        self.branches.take_request()
+    }
+
+    /// Take what the workbench answered for the branch list.
+    pub fn apply_branch_reply(&mut self, reply: BranchReply) {
+        self.branches.apply_reply(reply);
+    }
+
+    /// The workbench could not start a write: another one still runs.
+    pub fn branch_write_busy(&mut self) {
+        self.branches.write_busy();
+    }
+
+    /// Close the branch list, as when the workspace is left.
+    pub fn close_branch_list(&mut self) {
+        self.branches.close();
+    }
+
+    /// The branch list popup.
+    pub fn branch_switcher(&self) -> &BranchSwitcher {
+        &self.branches
+    }
+
+    /// The ids of the branch list's widgets.
+    pub fn branch_ids(&self) -> BranchIds {
+        BranchIds::new(self.ui_scope)
+    }
+
+    /// The diff read the workbench should start, once.
+    pub fn take_diff_request(&mut self) -> Option<DiffRequest> {
+        let request = self.pending_diff.take();
+        self.diff_in_flight |= request.is_some();
+        request
+    }
+
+    /// The read of the open diff answered: ask again if something changed
+    /// while it ran.
+    fn diff_read_answered(&mut self) {
+        self.diff_in_flight = false;
+        if std::mem::take(&mut self.diff_reread) {
+            self.ask_for_diff();
+        }
+    }
+
+    /// Show what git answered for `request`. An answer for anything but the
+    /// diff that is open is dropped.
+    pub fn apply_diff_reply(&mut self, request: &DiffRequest, read: GitDiffRead) {
+        if let Some(diff) = self.diff.as_mut() {
+            if diff.target().request == *request {
+                diff.apply(read);
+                self.diff_read_answered();
+            }
+        }
+    }
+
+    /// [`Self::apply_diff_reply`] for an answer whose fingerprint a worker
+    /// already computed.
+    pub fn apply_diff_reply_fingerprinted(
+        &mut self,
+        request: &DiffRequest,
+        read: GitDiffRead,
+        fingerprint: u64,
+    ) {
+        if let Some(diff) = self.diff.as_mut() {
+            if diff.target().request == *request {
+                diff.apply_fingerprinted(read, fingerprint);
+                self.diff_read_answered();
+            }
+        }
+    }
+
+    /// The open diff, if any.
+    pub fn diff_view(&self) -> Option<&DiffView> {
+        self.diff.as_ref()
+    }
+
+    /// Stable widget id for a diff header action.
+    pub fn diff_action_id(&self, action: DiffAction) -> egui::Id {
+        match action {
+            DiffAction::Close => self.preview_action_id(PreviewAction::Close),
+            DiffAction::CopyPath => self.preview_action_id(PreviewAction::CopyPath),
+            other => self.ui_scope.with(("diff-action", other.label())),
+        }
+    }
+
+    /// Replace the file view with a new one for `path`.
+    fn start_file_view(&mut self, path: PathBuf) {
+        self.view_serial += 1;
+        self.focus_preview();
+        self.diff = None;
+        self.pending_diff = None;
+        let Some(guard) = self.tree.as_ref().map(|tree| tree.path_guard().clone()) else {
+            self.file = None;
             self.preview
                 .begin_error(path, "Automatic preview is unavailable for this root.");
             return;
         };
+        let mut refresher =
+            PreviewRefresher::from_guard(guard.clone(), self.generation, DEFAULT_PREVIEW_DEBOUNCE);
         let token = match refresher.select(&path) {
             Ok(token) => token,
             Err(error) => {
+                self.file = None;
                 self.preview.begin_error(path, error.to_string());
                 return;
             }
         };
         let loader = refresher.loader().clone();
-        self.request_preview(path, token, loader);
+        let canonical = refresher
+            .current_path()
+            .map_or_else(|| path.clone(), Path::to_path_buf);
+        let mut session =
+            FileSession::new(guard.clone(), self.generation, refresher, canonical.clone());
+        // A file the user just created is empty text whatever its extension:
+        // an empty `.png` is not an image to decode. An empty SVG opens as its
+        // source.
+        let created = self.created_open.take().is_some_and(|new| new == path);
+        session.media_kind =
+            media::classify(&path).filter(|kind| !created || *kind == MediaKind::Svg);
+        session.open_in_source = created && session.media_kind == Some(MediaKind::Svg);
+        if session.media_kind.is_some() {
+            session.media = Some(MediaView::open(
+                MediaLoader::from_guard(guard, self.generation),
+                canonical,
+            ));
+        }
+        let conflicted = self.conflicted_open.take().is_some_and(|open| open == path);
+        if session.media_kind.is_none() {
+            if let Some(kind) = MarkupKind::of_path(&path) {
+                let mut view = RenderedView::new(kind);
+                view.set_images(DocumentImages::new(
+                    ImageService::shared(),
+                    root_reader(session.owner.clone(), session.unsaved.path().to_path_buf()),
+                ));
+                session.markup = Some(MarkupSession {
+                    view,
+                    mode: if created || conflicted {
+                        DocMode::Source
+                    } else {
+                        DocMode::Rendered
+                    },
+                    read_only_fed: false,
+                });
+            }
+        }
+        let loads_text = session.loads_text();
+        self.file = Some(session);
+        if loads_text {
+            self.request_preview(path, token, loader);
+        } else {
+            self.preview.begin_media(&path);
+        }
     }
 
     fn request_preview(&mut self, path: PathBuf, token: PreviewSelection, loader: PreviewLoader) {
         self.preview.next_request = self.preview.next_request.saturating_add(1);
         let request = self.preview.next_request;
         self.preview.begin_request(&path, request);
-        if !self.preview_worker.request(PreviewJob {
-            request,
-            token,
-            loader,
-            path,
-        }) {
+        let queued = self.file.as_ref().is_some_and(|file| {
+            file.worker.request(FileJob::Load {
+                request,
+                token,
+                loader,
+                path,
+                state: DocumentState::Clean,
+            })
+        });
+        if !queued {
             self.preview.loading = false;
             self.preview.pending_request = None;
             self.preview.error = Some("The preview queue is busy; retry in a moment.".to_owned());
         }
     }
 
+    /// Ask the worker whether the file still is what the unsaved edits are
+    /// based on. The edits are never touched.
+    fn request_disk_check(&mut self) {
+        let Some(path) = self.preview.path.clone() else {
+            return;
+        };
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        let Some(token) = file.refresher.current_selection() else {
+            return;
+        };
+        let state = file.document_state();
+        if matches!(state, DocumentState::Dirty { .. }) {
+            // A check the worker had no room for is owed, not forgotten.
+            file.disk_check_wanted = !file.worker.request(FileJob::Load {
+                request: 0,
+                token,
+                loader: file.refresher.loader().clone(),
+                path,
+                state,
+            });
+        } else {
+            file.disk_check_wanted = false;
+        }
+    }
+
+    /// Reload the open file from disk. A document with unsaved edits is never
+    /// replaced here.
     fn refresh_preview(&mut self) {
         let Some(path) = self.preview.path.clone() else {
             return;
         };
-        let Some(refresher) = self.refresher.as_ref() else {
+        let Some(file) = self.file.as_mut() else {
             return;
         };
-        let Some(token) = refresher.current_selection() else {
+        if let Some(markup) = file.markup.as_mut() {
+            markup.view.refresh_images();
+        }
+        if file.is_dirty() {
+            return;
+        }
+        if file.editing.is_none() {
+            // An image, a font, or an SVG with no document: the media view
+            // reads the file again.
+            if let Some(media) = file.media.as_mut() {
+                media.refresh();
+            }
+        }
+        if !file.loads_text() {
+            return;
+        }
+        let Some(token) = file.refresher.current_selection() else {
             return;
         };
-        let loader = refresher.loader().clone();
+        let loader = file.refresher.loader().clone();
         self.request_preview(path, token, loader);
     }
 
     pub fn clear_preview(&mut self) {
+        self.view_serial += 1;
+        self.pending_anchor = None;
+        self.link_lookup = None;
+        self.conflicted_open = None;
+        self.diff = None;
+        self.pending_diff = None;
+        self.diff_entry = None;
+        self.diff_dirty_at = None;
+        self.diff_in_flight = false;
+        self.diff_reread = false;
         self.preview = PreviewState::default();
         self.preview_focus_pending = false;
-        if let Some(refresher) = self.refresher.as_mut() {
-            refresher.clear_selection();
+        self.file = None;
+        self.close_ready = false;
+        self.close_tab_ready = false;
+    }
+
+    // ── Unsaved-edit protection ─────────────────────────────────────────────
+
+    /// Ask for an action that would discard unsaved edits and carry it out
+    /// when nothing stands in its way: at once for a clean document, after the
+    /// user's choice otherwise.
+    fn request_intent(&mut self, intent: Intent) {
+        let effect = match self.file.as_mut() {
+            Some(file) => file.unsaved().request(intent),
+            None => Effect::Proceed(intent),
+        };
+        self.apply_effect(effect);
+    }
+
+    fn apply_effect(&mut self, effect: Effect) {
+        match effect {
+            Effect::None => {}
+            Effect::Proceed(intent) => self.run_intent(intent),
+            Effect::Discard(intent) => {
+                self.discard_edits();
+                self.run_intent(intent);
+            }
+            Effect::Save { overwrite } => self.start_save(overwrite),
+            Effect::Reload => {
+                self.discard_edits();
+                self.refresh_preview();
+            }
         }
+    }
+
+    fn run_intent(&mut self, intent: Intent) {
+        match intent {
+            Intent::Close => self.close_ready = true,
+            Intent::OpenFile(path) => self.start_file_view(path),
+            Intent::OpenDiff(target) => self.start_diff(target),
+            Intent::Refresh => self.refresh_preview(),
+            Intent::CloseTab => self.close_tab_ready = true,
+        }
+    }
+
+    /// Drop the edits: the document is the file as last read or saved.
+    fn discard_edits(&mut self) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        if let Some(editing) = file.editing.as_mut() {
+            editing.editor.document_mut().discard_edits();
+            editing.editor.note_document_changed();
+            editing.editor.reset_history();
+        }
+        file.unsaved.discarded();
+    }
+
+    /// The user answered the unsaved-changes dialog.
+    pub fn answer_prompt(&mut self, choice: Choice) {
+        if choice == Choice::Cancel {
+            // What was about to open does not: neither does how it would.
+            self.conflicted_open = None;
+            self.pending_anchor = None;
+        }
+        let effect = match self.file.as_mut() {
+            Some(file) => file.unsaved().choose(choice),
+            None => Effect::None,
+        };
+        self.apply_effect(effect);
+    }
+
+    /// The user answered the notice band.
+    pub fn answer_notice(&mut self, action: NoticeAction) {
+        let effect = match self.file.as_mut() {
+            Some(file) => file.unsaved().notice_action(action),
+            None => Effect::None,
+        };
+        self.apply_effect(effect);
+    }
+
+    /// The action the unsaved-changes dialog is asking about, while it is open.
+    pub fn prompt_intent(&self) -> Option<&Intent> {
+        self.file.as_ref().and_then(|file| file.unsaved.prompt())
+    }
+
+    /// What the dialog needs to be shown, while it is open.
+    pub fn prompt_view(&self) -> Option<PromptView> {
+        let file = self.file.as_ref()?;
+        let intent = file.unsaved.prompt()?;
+        let name = file
+            .unsaved
+            .path()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Some(PromptView {
+            file_name: sanitize_display(&name, 120),
+            intent: intent.clone(),
+        })
+    }
+
+    /// The band the file view shows, if any.
+    pub fn notice(&self) -> Option<&Notice> {
+        self.file.as_ref().and_then(|file| file.unsaved.notice())
+    }
+
+    /// Whether the open document has edits that are not saved.
+    pub fn has_unsaved_edits(&self) -> bool {
+        self.file.as_ref().is_some_and(FileSession::is_dirty)
+    }
+
+    /// Path of the document with unsaved edits, for the application's quit
+    /// prompt.
+    pub fn unsaved_document_path(&self) -> Option<&Path> {
+        self.file
+            .as_ref()
+            .filter(|file| file.is_dirty())
+            .map(|file| file.unsaved.path())
+    }
+
+    /// Ask to close the workspace tab. Nothing standing in the way, it is
+    /// ready at once; otherwise the unsaved-changes dialog opens.
+    /// [`ExplorerPane::take_close_tab_ready`] reports the outcome.
+    pub fn request_close_tab(&mut self) {
+        self.request_intent(Intent::CloseTab);
+    }
+
+    /// Whether the user's choices let the workspace tab close now.
+    pub fn take_close_tab_ready(&mut self) -> bool {
+        std::mem::take(&mut self.close_tab_ready)
+    }
+
+    /// Save the document for the application's quit prompt. Returns `false`
+    /// when there is nothing to save.
+    pub fn save_for_quit(&mut self) -> bool {
+        let effect = match self.file.as_mut() {
+            Some(file) => {
+                // The user chose to save everything and quit: a question this
+                // document is asking about something else is answered by
+                // that choice, and does not keep it from being written.
+                let _ = file.unsaved().choose(Choice::Cancel);
+                file.unsaved().save_requested()
+            }
+            None => Effect::None,
+        };
+        let started = matches!(effect, Effect::Save { .. });
+        self.apply_effect(effect);
+        started
+    }
+
+    /// Whether the last save failed or conflicted, leaving edits unsaved.
+    pub fn save_needs_attention(&self) -> bool {
+        matches!(
+            self.notice(),
+            Some(Notice::Conflict | Notice::SaveFailed(_))
+        )
+    }
+
+    /// Follow a file or folder the explorer renamed or moved: the document
+    /// keeps its edits and its next save writes the new path. Returns `false`
+    /// when the document is not affected or the new path is not acceptable
+    /// (outside the root, or through `..`), in which case nothing changes.
+    pub fn retarget_document(&mut self, from: &Path, to: &Path) -> bool {
+        let Some(file) = self.file.as_mut() else {
+            return false;
+        };
+        let current = file.unsaved.path().to_path_buf();
+        let Ok(rest) = current.strip_prefix(from) else {
+            return false;
+        };
+        let new_path = if rest.as_os_str().is_empty() {
+            to.to_path_buf()
+        } else {
+            to.join(rest)
+        };
+        if file.refresher.follow(&new_path).is_err() {
+            // The guard refused: put the watcher back on the old path.
+            let _ = file.refresher.follow(&current);
+            return false;
+        }
+        let canonical = file
+            .refresher
+            .current_path()
+            .map_or_else(|| new_path.clone(), Path::to_path_buf);
+        file.unsaved.retarget(&current, &canonical);
+        if let Some(editing) = file.editing.as_mut() {
+            editing.editor.set_path(canonical.clone());
+        }
+        if let Some(media) = file.media.as_mut() {
+            media.retarget(canonical.clone());
+        }
+        if let Some(markup) = file.markup.as_mut() {
+            markup
+                .view
+                .set_image_reader(root_reader(file.owner.clone(), canonical.clone()));
+        }
+        self.preview.path = Some(canonical);
+        true
+    }
+
+    /// Whether deleting `path` (the file or a folder above it) would throw
+    /// away unsaved edits.
+    pub fn delete_loses_unsaved_edits(&self, path: &Path) -> bool {
+        session_loses_edits(self.file.as_ref(), path)
+    }
+
+    /// Whether this pane's file view has to survive the explorer changing
+    /// root: it has unsaved edits, or it already is a retained document.
+    pub fn keeps_file_view_across_root_change(&self) -> bool {
+        self.file
+            .as_ref()
+            .is_some_and(|file| file.is_dirty() || file.retained)
+    }
+
+    /// Whether the open file is a retained document: it stays open on its
+    /// original path, whatever root the explorer shows.
+    pub fn is_retained(&self) -> bool {
+        self.file.as_ref().is_some_and(|file| file.retained)
+    }
+
+    /// Take the file view out for an automatic root change, when it has to
+    /// outlive it: unsaved edits, or a document already retained. A clean file
+    /// view is cleared by a root change and is not returned.
+    pub fn detach_retained(&mut self) -> Option<RetainedFileView> {
+        if !self.keeps_file_view_across_root_change() {
+            return None;
+        }
+        let mut file = self.file.take()?;
+        file.retained = true;
+        let preview = std::mem::take(&mut self.preview);
+        Some(RetainedFileView {
+            preview,
+            file,
+            editor_focused: self.editor_focused,
+        })
+    }
+
+    /// Install a retained file view in this pane, whose root is the new one.
+    pub fn adopt_retained(&mut self, view: RetainedFileView) {
+        self.preview = view.preview;
+        self.file = Some(view.file);
+        // An automatic root change is not the user asking for the file view:
+        // it keeps the focus the editor had and takes none otherwise.
+        self.editor_focus_pending = view.editor_focused;
+    }
+
+    // ── Saving ──────────────────────────────────────────────────────────────
+
+    /// The Save control or the save shortcut.
+    fn request_save(&mut self) {
+        let effect = match self.file.as_mut() {
+            Some(file) => file.unsaved().save_requested(),
+            None => Effect::None,
+        };
+        self.apply_effect(effect);
+    }
+
+    /// Whether a save is being written.
+    pub fn save_in_flight(&self) -> bool {
+        self.file.as_ref().is_some_and(|file| file.save.is_some())
+    }
+
+    /// Whether a read of the open file is in flight.
+    pub fn preview_loading(&self) -> bool {
+        self.preview.loading
+            || self
+                .file
+                .as_ref()
+                .and_then(|file| file.media.as_ref())
+                .is_some_and(|media| media.is_loading() || media.is_refreshing())
+    }
+
+    /// The media view of the open image, font or SVG.
+    pub fn media(&self) -> Option<&MediaView> {
+        self.file.as_ref().and_then(|file| file.media.as_ref())
+    }
+
+    /// The media view of the open image, font or SVG, mutably.
+    pub fn media_mut(&mut self) -> Option<&mut MediaView> {
+        self.file.as_mut().and_then(|file| file.media.as_mut())
+    }
+
+    /// The face the open SVG shows, when an SVG is open.
+    pub fn svg_mode(&self) -> Option<SvgMode> {
+        self.media()
+            .and_then(MediaView::svg)
+            .map(crate::media_view::SvgContent::mode)
+    }
+
+    /// Switches the open SVG between its rendering and its source. Nothing
+    /// changes for a file that is not an SVG, or for one with no source to edit.
+    pub fn set_svg_mode(&mut self, mode: SvgMode) {
+        if let Some(svg) = self.media_mut().and_then(MediaView::svg_mut) {
+            svg.set_mode(mode);
+        }
+    }
+
+    /// The face the open Markdown or HTML document shows. `None` for any other
+    /// file, and for a Markdown or HTML file that shows a safe message instead
+    /// of its text (binary, too large, unreadable, empty).
+    pub fn doc_mode(&self) -> Option<DocMode> {
+        let file = self.file.as_ref()?;
+        let markup = file.markup.as_ref()?;
+        let document = self.preview.document.as_ref()?;
+        matches!(
+            file_view_mode(document, file.editing.is_some()),
+            FileViewMode::Editable | FileViewMode::ReadOnly
+        )
+        .then_some(markup.mode)
+    }
+
+    /// Switches the open Markdown or HTML document between its rendering and
+    /// its source. Nothing changes for any other file.
+    pub fn set_doc_mode(&mut self, mode: DocMode) {
+        if let Some(markup) = self.file.as_mut().and_then(|file| file.markup.as_mut()) {
+            markup.mode = mode;
+        }
+    }
+
+    /// The rendered view of the open Markdown or HTML file.
+    pub fn rendered_view(&self) -> Option<&RenderedView> {
+        self.file
+            .as_ref()
+            .and_then(|file| file.markup.as_ref())
+            .map(|markup| &markup.view)
+    }
+
+    /// A dialog over the file view owns the keyboard: nothing in the file view
+    /// acts on keys or links while it shows.
+    pub fn set_modal_card(&mut self, open: bool) {
+        self.modal_card = open;
+    }
+
+    /// The web link the user activated in the rendered view, if one waits for
+    /// the pane's confirmation card.
+    pub fn take_web_link_request(&mut self) -> Option<String> {
+        self.web_link.take()
+    }
+
+    /// Why a link of the rendered view was not opened, if it waits to be shown.
+    pub fn take_link_notice(&mut self) -> Option<String> {
+        self.link_notice.take()
+    }
+
+    /// Acts on a link activated in the rendered view: a web link waits for the
+    /// confirmation card, a relative one opens its file or reveals its folder
+    /// under the guard of the root that owns the document, and anything else
+    /// leaves a notice.
+    fn follow_link(&mut self, link: LinkActivation) {
+        match link {
+            LinkActivation::Web(url) => self.web_link = Some(url),
+            LinkActivation::Notice(message) => self.link_notice = Some(message),
+            LinkActivation::File(target) => {
+                let Some(file) = self.file.as_ref() else {
+                    return;
+                };
+                let guard = file.owner.clone();
+                let document = file.unsaved.path().to_path_buf();
+                let fragment = target.fragment.clone().filter(|name| !name.is_empty());
+                let (sender, result) = mpsc::sync_channel(1);
+                let started = Pool::submit(&self.link_pool, 0, move || {
+                    let resolution =
+                        made_explorer::markup::links::resolve_file(&guard, &document, &target);
+                    // The link may have been replaced by another one.
+                    drop(sender.send(resolution));
+                });
+                if started {
+                    self.link_lookup = Some(LinkLookup {
+                        serial: self.view_serial,
+                        fragment,
+                        result,
+                    });
+                } else {
+                    self.link_notice = Some("The linked file could not be read.".to_owned());
+                }
+            }
+        }
+    }
+
+    /// Whether a relative link is still being resolved.
+    pub fn link_pending(&self) -> bool {
+        self.link_lookup.is_some()
+    }
+
+    /// Acts on a resolved relative link, if its document is still shown.
+    fn poll_link_lookup(&mut self) {
+        let Some(lookup) = self.link_lookup.take() else {
+            return;
+        };
+        if lookup.serial != self.view_serial {
+            return;
+        }
+        let resolution = match lookup.result.try_recv() {
+            Ok(resolution) => resolution,
+            Err(mpsc::TryRecvError::Empty) => {
+                self.link_lookup = Some(lookup);
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Resolution::Unreadable,
+        };
+        match resolution {
+            // A document kept open after the root changed: only what the
+            // explorer shows is opened or revealed.
+            Resolution::File(path) | Resolution::Folder(path)
+                if self.is_retained()
+                    && !self
+                        .root
+                        .as_ref()
+                        .is_some_and(|root| path.starts_with(root)) =>
+            {
+                self.link_notice = Some(LINK_OUTSIDE_FOLDER.to_owned());
+            }
+            Resolution::File(path) => {
+                let anchor = lookup.fragment.map(|name| (path.clone(), name));
+                self.open_preview(path);
+                self.pending_anchor = anchor;
+            }
+            Resolution::Folder(path) => self.reveal_folder(&path),
+            Resolution::OutsideRoot => {
+                self.link_notice =
+                    Some("This link points outside the workspace and was not opened.".to_owned());
+            }
+            Resolution::Missing => {
+                self.link_notice = Some("The linked file does not exist.".to_owned());
+            }
+            Resolution::Unreadable => {
+                self.link_notice = Some("The linked file could not be read.".to_owned());
+            }
+        }
+    }
+
+    /// Whether a link revealed a folder the explorer should show.
+    pub fn take_reveal_request(&mut self) -> bool {
+        std::mem::take(&mut self.reveal_requested)
+    }
+
+    /// Names what the file view shows: it changes when another file or a diff
+    /// takes its place, or it is cleared.
+    pub fn file_view_serial(&self) -> u64 {
+        self.view_serial
+    }
+
+    /// Expands the folders above `folder` and selects it in the tree, which
+    /// shows in place of the git view.
+    fn reveal_folder(&mut self, folder: &Path) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        self.reveal_requested = true;
+        self.source_control_open = false;
+        self.branches.close();
+        let mut chain = Vec::new();
+        let mut current = folder.parent();
+        while let Some(dir) = current {
+            if dir == root || !dir.starts_with(&root) {
+                break;
+            }
+            chain.push(dir.to_path_buf());
+            current = dir.parent();
+        }
+        for dir in chain.into_iter().rev() {
+            let expanded = self
+                .tree
+                .as_ref()
+                .is_some_and(|tree| tree.is_expanded(&dir));
+            if !expanded {
+                self.toggle_dir(dir);
+            }
+        }
+        self.apply_selection_path(folder);
+    }
+
+    /// The edit text of the open document: LF line breaks, no byte-order mark.
+    pub fn editor_text(&self) -> Option<&str> {
+        self.file
+            .as_ref()
+            .and_then(|file| file.editing.as_ref())
+            .map(|editing| editing.editor.text())
+    }
+
+    /// Whether the colors on screen belong to the current text.
+    pub fn editor_highlight_is_current(&self) -> bool {
+        self.file
+            .as_ref()
+            .and_then(|file| file.editing.as_ref())
+            .is_none_or(|editing| editing.editor.highlight_is_current())
+    }
+
+    /// Replace where an editor paste reads the clipboard from. The default is
+    /// the system clipboard.
+    pub fn set_paste_source(
+        &mut self,
+        source: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) {
+        self.paste_source = Arc::new(source);
+    }
+
+    /// Hand the worker the bytes to write. The state machine already knows a
+    /// save is under way.
+    fn start_save(&mut self, overwrite: bool) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        let queued = (|| {
+            let path = file.refresher.current_path()?.to_path_buf();
+            let editing = file.editing.as_mut()?;
+            let document = Box::new(editing.editor.document().clone());
+            file.next_save += 1;
+            let id = file.next_save;
+            let queued = file.worker.request(FileJob::Save {
+                id,
+                saver: FileSaver::new(file.owner.clone(), file.generation),
+                path,
+                document,
+                expected: editing.version.clone(),
+                overwrite,
+            });
+            if queued {
+                file.save = Some(id);
+            }
+            Some(queued)
+        })();
+        if queued != Some(true) {
+            let reason = "The save could not be started; try again in a moment.".to_owned();
+            let effect = file.unsaved().save_finished(SaveOutcome::Failed(reason));
+            self.apply_effect(effect);
+        }
+    }
+
+    fn apply_saved(
+        &mut self,
+        id: u64,
+        prepared: PreparedSave,
+        result: Result<SavedFile, SaveError>,
+        log: &mut DiagnosticLog,
+    ) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        if file.save != Some(id) {
+            return;
+        }
+        file.save = None;
+        let outcome = match result {
+            Ok(saved) => {
+                if let Some(editing) = file.editing.as_mut() {
+                    editing.editor.document_mut().apply_saved(prepared);
+                    editing.editor.refresh_modified();
+                    editing.version = saved.version;
+                }
+                log.record(LogLevel::Info, "document saved");
+                SaveOutcome::Saved {
+                    still_dirty: file.is_dirty(),
+                }
+            }
+            Err(SaveError::Conflict(
+                DiskState::Changed | DiskState::Missing | DiskState::Unchanged,
+            )) => {
+                log.record(LogLevel::Info, "save refused: the file changed on disk");
+                SaveOutcome::Conflict
+            }
+            Err(error) => {
+                log.record(LogLevel::Warn, format!("save failed: {error}"));
+                SaveOutcome::Failed(error.to_string())
+            }
+        };
+        let effect = file.unsaved().save_finished(outcome);
+        self.apply_effect(effect);
     }
 
     /// Drain background results and watcher events. The UI thread never reads a
     /// directory or a preview file itself.
     pub fn tick(&mut self, log: &mut DiagnosticLog) {
+        self.file_ops.begin_frame();
         self.poll_watcher_install();
         self.retry_pending_tree_loads();
         self.poll_tree_results(log);
         self.poll_watch_events(log);
+        if self
+            .diff_dirty_at
+            .is_some_and(|at| at.elapsed() >= DIFF_REREAD_DELAY)
+        {
+            self.refresh_diff();
+        }
+        let env = self.ops_env();
+        self.file_ops.poll(env.as_ref());
+        self.apply_file_op_effects(log);
+        self.file_ops.resume_watches();
+        self.drain_reload_queue();
         self.poll_preview_events(log);
         self.poll_preview_results(log);
+        if self
+            .file
+            .as_ref()
+            .is_some_and(|file| file.disk_check_wanted)
+        {
+            self.request_disk_check();
+        }
+        if let Some(editing) = self.file.as_mut().and_then(|file| file.editing.as_mut()) {
+            editing.editor.poll();
+        }
+        if let Some(file) = self.file.as_mut() {
+            if let Some(media) = file.media.as_mut() {
+                media.poll();
+                if file.open_in_source {
+                    if let Some(svg) = media.svg_mut() {
+                        svg.set_mode(SvgMode::Source);
+                        file.open_in_source = false;
+                    }
+                }
+            }
+        }
     }
 
     fn poll_watcher_install(&mut self) {
@@ -1440,6 +3070,23 @@ impl ExplorerPane {
             return;
         }
         self.fs_activity = true;
+        if let Some(diff) = self.diff.as_ref() {
+            // The file behind an open diff was written: read the diff again
+            // once the writing has settled.
+            let path = &diff.target().path;
+            if events.iter().any(|event| {
+                event.kind == WatchEventKind::Rescan
+                    || event.path == *path
+                    || event.old_path.as_ref() == Some(path)
+            }) {
+                self.diff_dirty_at.get_or_insert_with(Instant::now);
+            }
+        }
+        self.apply_tree_events(events, log);
+    }
+
+    /// Applies typed filesystem events to the tree and reloads what they touch.
+    fn apply_tree_events(&mut self, events: Vec<WatchEvent>, log: &mut DiagnosticLog) {
         let reload_dirs = {
             let Some(tree) = self.tree.as_mut() else {
                 return;
@@ -1449,11 +3096,7 @@ impl ExplorerPane {
                     if !update.is_empty() {
                         self.rows_dirty = true;
                     }
-                    update
-                        .reload_dirs
-                        .into_iter()
-                        .take(MAX_RELOAD_DIRS_PER_EVENT)
-                        .collect::<Vec<_>>()
+                    update.reload_dirs
                 }
                 Err(error) => {
                     log.record(
@@ -1464,25 +3107,47 @@ impl ExplorerPane {
                 }
             }
         };
+        let mut queued: BTreeSet<PathBuf> = self.reload_queue.iter().cloned().collect();
         for dir in reload_dirs {
-            self.queue_reload(dir);
+            if queued.insert(dir.clone()) {
+                self.reload_queue.push_back(dir);
+            }
         }
     }
 
     fn poll_preview_events(&mut self, log: &mut DiagnosticLog) {
-        let mut pending = Vec::new();
-        if let Some(refresher) = self.refresher.as_mut() {
-            while let Some(event) = refresher.poll_event() {
-                let current = refresher.current_selection();
-                if current != Some(event.selection) {
-                    log.record(LogLevel::Info, "discarded stale preview change event");
-                    continue;
-                }
-                let loader = refresher.loader().clone();
-                pending.push((event.path, event.selection, loader));
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        let mut changed = false;
+        while let Some(event) = file.refresher.poll_event() {
+            if file.refresher.current_selection() != Some(event.selection) {
+                log.record(LogLevel::Info, "discarded stale preview change event");
+                continue;
+            }
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        if file.is_dirty() {
+            // The edits stay; find out whether the disk still matches them.
+            self.request_disk_check();
+            return;
+        }
+        if file.editing.is_none() {
+            if let Some(media) = file.media.as_mut() {
+                media.refresh();
             }
         }
-        for (path, token, loader) in pending {
+        if !file.loads_text() {
+            return;
+        }
+        let Some(token) = file.refresher.current_selection() else {
+            return;
+        };
+        let loader = file.refresher.loader().clone();
+        if let Some(path) = self.preview.path.clone() {
             self.request_preview(path, token, loader);
         }
     }
@@ -1490,29 +3155,147 @@ impl ExplorerPane {
     fn poll_preview_results(&mut self, log: &mut DiagnosticLog) {
         let mut count = 0;
         while count < MAX_PREVIEW_RESULTS_PER_FRAME {
-            let Some(result) = self.preview_worker.try_recv() else {
+            let Some(event) = self.file.as_ref().and_then(|file| file.worker.try_recv()) else {
                 break;
             };
             count += 1;
-            let current = self
-                .refresher
-                .as_ref()
-                .and_then(PreviewRefresher::current_selection);
-            if current != Some(result.token) {
-                log.record(LogLevel::Info, "discarded stale preview result");
-                continue;
+            match event {
+                FileEvent::Loaded {
+                    request,
+                    token,
+                    loaded,
+                } => self.apply_loaded(request, token, *loaded, log),
+                FileEvent::Saved {
+                    id,
+                    prepared,
+                    result,
+                } => self.apply_saved(id, prepared, result, log),
+                FileEvent::DiskUnchanged { token } => self.apply_disk_unchanged(token),
+                FileEvent::DiskChanged {
+                    token,
+                    based_on,
+                    version,
+                } => self.apply_disk_changed(token, &based_on, version),
+                FileEvent::DiskGone { token, based_on } => {
+                    self.apply_disk_gone(token, &based_on);
+                }
             }
-            if result.request < self.preview.last_applied {
-                continue;
-            }
-            self.preview.last_applied = result.request;
-            self.preview.document = Some(result.document);
-            self.preview.loading = self
-                .preview
-                .pending_request
-                .is_some_and(|pending| pending > result.request);
-            self.preview.error = None;
         }
+    }
+
+    /// The session if `token` is its current selection and `based_on` still is
+    /// the version its edits started from: a disk check about anything older
+    /// says nothing about the document now.
+    fn session_for_disk_result(
+        &mut self,
+        token: PreviewSelection,
+        based_on: Option<&FileVersion>,
+    ) -> Option<&mut FileSession> {
+        let file = self.file.as_mut()?;
+        if file.refresher.current_selection() != Some(token) {
+            return None;
+        }
+        if let Some(based_on) = based_on {
+            let current = file.editing.as_ref()?;
+            if !current.version.same_content(based_on) {
+                return None;
+            }
+        }
+        Some(file)
+    }
+
+    fn apply_disk_unchanged(&mut self, token: PreviewSelection) {
+        if let Some(file) = self.session_for_disk_result(token, None) {
+            file.unsaved().disk_matches();
+        }
+    }
+
+    fn apply_disk_changed(
+        &mut self,
+        token: PreviewSelection,
+        based_on: &FileVersion,
+        version: Option<FileVersion>,
+    ) {
+        let effect = match self.session_for_disk_result(token, Some(based_on)) {
+            Some(file) => file.unsaved().disk_changed(version),
+            None => Effect::None,
+        };
+        self.apply_effect(effect);
+    }
+
+    fn apply_disk_gone(&mut self, token: PreviewSelection, based_on: &FileVersion) {
+        let effect = match self.session_for_disk_result(token, Some(based_on)) {
+            Some(file) => file.unsaved().file_deleted(),
+            None => Effect::None,
+        };
+        self.apply_effect(effect);
+    }
+
+    fn apply_loaded(
+        &mut self,
+        request: u64,
+        token: PreviewSelection,
+        loaded: LoadedFile,
+        log: &mut DiagnosticLog,
+    ) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        if file.refresher.current_selection() != Some(token) {
+            log.record(LogLevel::Info, "discarded stale preview result");
+            return;
+        }
+        if request < self.preview.last_applied {
+            return;
+        }
+        self.preview.last_applied = request;
+        self.preview.loading = self
+            .preview
+            .pending_request
+            .is_some_and(|pending| pending > request);
+        self.preview.error = None;
+        if file.is_dirty() {
+            // Edits are never replaced by a read, and the read says nothing
+            // about whether the disk still matches them: typing began after it
+            // was asked for.
+            self.request_disk_check();
+            return;
+        }
+        let LoadedFile { display, text } = loaded;
+        match text {
+            Some(text) => {
+                file.read_only_text = !text.writable;
+                match (text.document, file.editing.as_mut()) {
+                    (Some(_), Some(editing)) if editing.version.same_content(&text.version) => {
+                        // The file is what the editor already shows, as after
+                        // this view's own save.
+                        editing.version = text.version;
+                    }
+                    (Some(document), _) => {
+                        let path = file
+                            .refresher
+                            .current_path()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_default();
+                        file.editing = Some(Editing {
+                            editor: EditorView::new(document, path, display.lines.clone()),
+                            version: text.version,
+                        });
+                    }
+                    (None, _) => file.editing = None,
+                }
+            }
+            None => {
+                file.read_only_text = false;
+                file.editing = None;
+            }
+        }
+        // A clean document has nothing a disk change could endanger.
+        file.unsaved().discarded();
+        if let Some(markup) = file.markup.as_mut() {
+            markup.read_only_fed = false;
+        }
+        self.preview.document = Some(display);
     }
 
     fn ensure_rows(&mut self) {
@@ -1555,6 +3338,15 @@ impl ExplorerPane {
 
     pub fn tree_ui(&mut self, ui: &mut Ui, log: &mut DiagnosticLog, layout: &theme::Layout) {
         self.ensure_rows();
+        if self.has_pending_reloads() {
+            if self.pending_tree_loads.is_empty() {
+                ui.ctx().request_repaint();
+            } else {
+                // The worker is behind; poll slowly instead of spinning.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
         self.explorer_card(ui, log, layout);
     }
 
@@ -1567,11 +3359,210 @@ impl ExplorerPane {
     pub fn apply_git_chrome(&mut self, chrome: ExplorerGitChrome) {
         if !chrome.header.show_icon {
             self.source_control_open = false;
+            self.branches.close();
+            self.discards.cancel();
         }
         self.git_header = chrome.header;
         self.git_status = chrome.status;
         self.git_status_failed = chrome.failed;
         self.git_status_loading = chrome.loading;
+        self.refresh_discard_rows();
+        self.follow_status_with_diff(chrome.serial);
+    }
+
+    /// The rows Undo sees, from the status the git view lists.
+    fn refresh_discard_rows(&mut self) {
+        self.discard_rows = match (&self.git_status, self.discard_ready) {
+            (Some(status), true) => RowView::rows_of(status, &self.submodules),
+            _ => Vec::new(),
+        };
+        self.discards.set_rows(&self.discard_rows);
+    }
+
+    /// The absolute paths of the working tree's submodules, which offer no
+    /// Undo in "Changes". Set before the status they belong to.
+    pub fn set_submodules(&mut self, submodules: std::collections::BTreeSet<PathBuf>) {
+        if self.submodules != submodules {
+            self.submodules = submodules;
+            self.refresh_discard_rows();
+        }
+    }
+
+    /// Undo in the git view, driven by the workbench.
+    pub fn discards_mut(&mut self) -> &mut Discards {
+        &mut self.discards
+    }
+
+    /// Undo in the git view.
+    pub const fn discards(&self) -> &Discards {
+        &self.discards
+    }
+
+    /// The ids of the discard controls.
+    pub fn discard_ids(&self) -> DiscardIds {
+        DiscardIds::new(self.ui_scope)
+    }
+
+    /// Offer Undo, or stop offering it: `place` is the top level of the working
+    /// tree and the explorer root relative to it (empty when they are the
+    /// same), or `None` when that cannot be told.
+    pub fn set_discard_root(&mut self, place: Option<(&Path, PathBuf)>) {
+        let ready = place.is_some();
+        if let Some((toplevel, root)) = place {
+            self.discards.set_toplevel(toplevel);
+            self.discards.set_root(root);
+        }
+        if ready != self.discard_ready {
+            self.discard_ready = ready;
+            self.refresh_discard_rows();
+        }
+    }
+
+    /// Whether Undo is offered.
+    pub const fn discards_ready(&self) -> bool {
+        self.discard_ready
+    }
+
+    /// The rows Undo sees.
+    pub fn discard_rows(&self) -> &[RowView] {
+        &self.discard_rows
+    }
+
+    /// What really writes for the tab now, whatever root it was started under:
+    /// while a branch write runs (or is asked for) or a discard does, nothing
+    /// else starts. The discard of this root counts too, also between two of
+    /// its steps.
+    pub fn set_write_busy(&mut self, branch_running: bool, discard_running: bool) {
+        let own = self.discards.is_busy();
+        self.write_busy = branch_running || (discard_running && !own);
+        self.discards.set_busy_elsewhere(self.write_busy);
+        self.branches.set_shared_busy(own || discard_running);
+    }
+
+    /// The trash this root's operations use and the question whether it can
+    /// take a file, for the removal of untracked files.
+    pub fn untracked_remover(&self) -> Option<crate::discard_support::Remover> {
+        use crate::explorer_file_ops::{delete_path_permanently, trash_path, RemovedOne};
+        use crate::git_discard_view::{Mode, UntrackedOutcome};
+        let env = self.ops_env()?;
+        let rules = self.file_ops.name_rules();
+        let trash = self.file_ops.trash_fn();
+        Some(Arc::new(move |path: &Path, mode: Mode| {
+            let removed = match mode {
+                Mode::Trash => trash_path(&env, rules, &trash, path),
+                Mode::Permanent => delete_path_permanently(&env, path),
+            };
+            match removed {
+                RemovedOne::Trashed => UntrackedOutcome::Trashed,
+                RemovedOne::Deleted => UntrackedOutcome::Deleted,
+                RemovedOne::TrashUnavailable => UntrackedOutcome::TrashUnavailable,
+                RemovedOne::NotPlain => {
+                    UntrackedOutcome::Skipped(crate::worktree::SkipReason::NotPlainFile)
+                }
+                RemovedOne::Failed(reason) => UntrackedOutcome::Failed(reason),
+            }
+        }))
+    }
+
+    /// Whether the trash can take a file, as this root's operations ask it.
+    pub fn trash_probe(&self) -> crate::discard_support::TrashProbe {
+        let usability = self.file_ops.trash_usability_fn();
+        Arc::new(move |path: &Path| {
+            !matches!(
+                usability(path),
+                made_platform::trash::TrashUsability::Unavailable
+            )
+        })
+    }
+
+    /// Paint the Undo all dialog over `body` and apply what the user chose.
+    /// Returns whether it was painted.
+    pub fn discard_dialog_ui(
+        &mut self,
+        ui: &mut Ui,
+        body: egui::Rect,
+        layout: &theme::Layout,
+    ) -> bool {
+        if !self.discards.dialog_open() {
+            return false;
+        }
+        let ids = self.discard_ids();
+        let painted = self.discards.dialog_ui(ui, body, layout, &ids);
+        match painted.choice {
+            Some(git_discard_view::DialogChoice::UndoAll) => {
+                self.discards.confirm_undo_all();
+            }
+            Some(git_discard_view::DialogChoice::Cancel) => self.discards.cancel_undo_all(),
+            None => {}
+        }
+        true
+    }
+
+    /// An open diff follows the status: a change that is gone from it means `No
+    /// changes`, a change whose own entry differs from the last look (it moved
+    /// section, became a rename, was deleted) is read again with the
+    /// out-of-date banner, and every finished status read re-reads it silently.
+    fn follow_status_with_diff(&mut self, serial: u64) {
+        let seen = std::mem::replace(&mut self.status_serial, serial);
+        let (Some(diff), Some(status)) = (self.diff.as_mut(), self.git_status.as_ref()) else {
+            return;
+        };
+        let target = diff.target();
+        let title = diff_group_title(target.request.side);
+        let entry = status
+            .groups
+            .iter()
+            .filter(|group| group.title == title)
+            .flat_map(|group| group.rows.iter())
+            .find(|row| row.path == target.path)
+            .map(|row| (row.kind, row.original_relative.clone()));
+        let Some(entry) = entry else {
+            if !matches!(diff.body(), DiffBody::Ready(read) if read.content == crate::worktree::DiffContent::NoChanges)
+            {
+                diff.show_no_changes();
+            }
+            self.pending_diff = None;
+            self.diff_dirty_at = None;
+            return;
+        };
+        let known = self.diff_entry.replace(entry.clone());
+        // The first look only learns what the entry is.
+        if known.is_some_and(|known| known != entry) {
+            self.refresh_diff();
+        } else if serial != seen {
+            // Any finished status read may stand for a change that is only in
+            // the index: read again, with no out-of-date banner. A diff that
+            // comes out the same keeps what is shown.
+            if self
+                .diff
+                .as_ref()
+                .is_some_and(|diff| !matches!(diff.body(), DiffBody::Loading))
+            {
+                self.ask_for_diff();
+            }
+        }
+    }
+
+    /// Read the open diff again, keeping what it shows until the answer comes.
+    fn refresh_diff(&mut self) {
+        self.diff_dirty_at = None;
+        if let Some(diff) = self.diff.as_mut() {
+            diff.begin_refresh();
+        }
+        self.ask_for_diff();
+    }
+
+    /// Ask for the open diff to be read: now, or once the read in flight has
+    /// answered, so reads never supersede each other before any answers.
+    fn ask_for_diff(&mut self) {
+        let Some(diff) = self.diff.as_ref() else {
+            return;
+        };
+        if self.diff_in_flight {
+            self.diff_reread = true;
+        } else {
+            self.pending_diff = Some(diff.target().request.clone());
+        }
     }
 
     /// Whether the source-control view is showing. Per workspace, in memory.
@@ -1591,7 +3582,10 @@ impl ExplorerPane {
 
     /// Selected preview path, including loading and guarded error states.
     pub fn preview_path(&self) -> Option<&Path> {
-        self.preview.path.as_deref()
+        match self.diff.as_ref() {
+            Some(diff) => Some(diff.target().path.as_path()),
+            None => self.preview.path.as_deref(),
+        }
     }
 
     /// Paint the read-only file surface independently of the explorer.
@@ -1604,8 +3598,13 @@ impl ExplorerPane {
         self.preview_card(ui, log, layout)
     }
 
-    fn explorer_card(&mut self, ui: &mut Ui, _log: &mut DiagnosticLog, layout: &theme::Layout) {
+    fn explorer_card(&mut self, ui: &mut Ui, log: &mut DiagnosticLog, layout: &theme::Layout) {
+        let card_width = ui.available_width();
         let git_open = self.source_control_open();
+        let env = self.ops_env();
+        let session = self.file.as_ref();
+        let loses_unsaved = |path: &Path| session_loses_edits(session, path);
+        let root_path = self.root.clone();
         let show_icon = self.git_header.show_icon;
         let root_name = if git_open {
             None
@@ -1626,7 +3625,7 @@ impl ExplorerPane {
         let result = {
             let tree = if let Some(error) = self.root_error.as_ref() {
                 ExplorerTreeBody::Error(error.clone())
-            } else if self.rows.is_empty() {
+            } else if self.rows.is_empty() && !self.file_ops.is_creating() {
                 if self
                     .tree
                     .as_ref()
@@ -1649,8 +3648,27 @@ impl ExplorerPane {
                     self.git_status.as_ref(),
                     self.git_selected.as_deref(),
                     self.git_status_failed,
+                    self.discard_rows.len(),
                 )
             });
+            let discard_notice = if git_open && self.discard_ready {
+                let rows = &self.discard_rows;
+                self.discards
+                    .surface(&|row| rows.iter().any(|candidate| candidate.row_ref() == *row))
+                    .notice
+            } else {
+                None
+            };
+            if git_open && self.discard_ready {
+                let unsaved = self
+                    .file
+                    .as_ref()
+                    .filter(|file| file.is_dirty())
+                    .map(|file| file.unsaved.path().to_path_buf())
+                    .into_iter()
+                    .collect();
+                self.discards.set_unsaved(unsaved);
+            }
             let view = ExplorerCardView {
                 git_open,
                 show_icon,
@@ -1663,22 +3681,78 @@ impl ExplorerPane {
                 git,
                 scroll_to_selection,
                 retry_available: true,
+                branch_ids: git_open.then(|| BranchIds::new(self.ui_scope)),
+                branch_notice: self.branches.notice().map(str::to_owned),
+                discard_notice,
             };
-            explorer_card_ui(
+            let mut discard = (git_open && self.discard_ready).then(|| DiscardFrame {
+                state: &mut self.discards,
+                rows: &self.discard_rows,
+                ids: DiscardIds::new(self.ui_scope),
+                gate_busy: self.write_busy,
+            });
+            // Files only: the git view offers no file operations.
+            let mut frame = root_path
+                .as_deref()
+                .filter(|_| !git_open && self.root_error.is_none())
+                .map(|root| OpsFrame {
+                    ops: &mut self.file_ops,
+                    env: env.as_ref(),
+                    rows: &self.rows,
+                    root,
+                    loses_unsaved: &loses_unsaved,
+                    selection: self.tree.as_ref().and_then(TreeModel::selection),
+                    scope: self.ui_scope,
+                });
+            let result = explorer_card_ui(
                 ui,
                 &view,
                 self.ui_scope,
                 self.native_backdrop_applied,
                 layout,
-            )
+                frame.as_mut(),
+                discard.as_mut(),
+            );
+            if let Some(frame) = frame.as_mut() {
+                frame.overlays_ui(ui.ctx());
+            }
+            result
         };
+        if git_open {
+            self.file_ops.close_transient();
+        }
+        if result.branch_notice_dismissed {
+            self.branches.dismiss_notice();
+        }
+        if result.discard_notice_dismissed {
+            self.discards.dismiss_result();
+        }
+        match result.head.filter(|_| git_open) {
+            Some(head) => {
+                if head.activated {
+                    let pointer = ui.input(|input| input.pointer.any_click());
+                    self.branches.toggle_from(pointer);
+                }
+                if self.branches.is_open() {
+                    let ids = BranchIds::new(self.ui_scope);
+                    let width = (card_width - 16.0).clamp(180.0, 320.0);
+                    self.branches.popup_ui(ui.ctx(), &ids, head.rect, width);
+                }
+            }
+            None => self.branches.close(),
+        }
         self.apply_explorer_card_result(result);
+        self.apply_file_op_effects(log);
     }
 
     fn apply_explorer_card_result(&mut self, result: ExplorerCardResult) {
         if let Some(switch) = result.switch {
             match switch {
-                ExplorerViewKind::Files => self.source_control_open = false,
+                ExplorerViewKind::Files => {
+                    self.source_control_open = false;
+                    self.branches.close();
+                    self.discards.cancel();
+                }
                 ExplorerViewKind::Git => {
                     self.source_control_open = true;
                     self.source_control_opened = true;
@@ -1726,9 +3800,12 @@ impl ExplorerPane {
                 .cloned()
             {
                 self.git_selected = Some(row.path.clone());
-                if row.opens_preview() {
-                    self.open_preview(row.path);
-                }
+                let title = self
+                    .git_status
+                    .as_ref()
+                    .and_then(|status| status.groups.get(group_index))
+                    .map_or("", |group| group.title);
+                self.open_git_change(title, &row);
             }
         }
     }
@@ -1739,6 +3816,14 @@ impl ExplorerPane {
         log: &mut DiagnosticLog,
         layout: &theme::Layout,
     ) -> PreviewUiAction {
+        if std::mem::take(&mut self.close_ready) {
+            // The user closed the file view and nothing stood in the way.
+            self.clear_preview();
+            return PreviewUiAction::Close;
+        }
+        if self.diff.is_some() {
+            return self.diff_card(ui, log, layout);
+        }
         if self.preview.path.is_none() {
             // No default preview placeholder: the terminal owns the left pane
             // until the user opens a real file.
@@ -1751,36 +3836,205 @@ impl ExplorerPane {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| full.clone());
         let focus_pending = self.preview_focus_pending;
-        let result = preview_card_ui(
-            ui,
-            PreviewCardState {
-                path_name: Some(&name),
-                path_full: Some(&full),
-                document: self.preview.document.as_ref(),
-                loading: self.preview.loading,
-                error: self.preview.error.as_deref(),
-                focus_pending,
-            },
-            PreviewCardIds {
+        let ids = FileViewIds {
+            base: PreviewCardIds {
                 focus: self.preview_focus_id(),
                 close: self.preview_action_id(PreviewAction::Close),
                 refresh: self.preview_action_id(PreviewAction::Refresh),
                 copy: self.preview_action_id(PreviewAction::CopyPath),
             },
+            save: self.preview_action_id(PreviewAction::Save),
+            unsaved: self.unsaved_indicator_id(),
+            editor: self.editor_id(),
+        };
+        if std::mem::take(&mut self.editor_focus_pending)
+            && self
+                .file
+                .as_ref()
+                .is_some_and(|file| file.editing.is_some())
+        {
+            ui.ctx()
+                .memory_mut(|memory| memory.request_focus(ids.editor));
+        }
+        let paste_source = Arc::clone(&self.paste_source);
+        let paste = move || paste_source();
+        if let Some(file) = self.file.as_mut() {
+            file.sync_svg();
+            file.sync_markup(self.preview.document.as_ref());
+        }
+        self.poll_link_lookup();
+        if self.link_lookup.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        if let Some((path, name)) = self.pending_anchor.clone() {
+            let ready = self.file.as_mut().is_some_and(|file| {
+                file.unsaved.path() == path.as_path()
+                    && file
+                        .markup
+                        .as_mut()
+                        .is_some_and(|markup| markup.scroll_when_ready(&name))
+            });
+            if ready {
+                self.pending_anchor = None;
+            }
+        }
+        let mut link_out = None;
+        let (editor, file_size, read_only_label, interactive, notice, media, markup) =
+            match self.file.as_mut() {
+                Some(file) => {
+                    let interactive = !file.unsaved.blocks_input() && !self.modal_card;
+                    let read_only = file.read_only_text;
+                    let notice = file.unsaved.notice();
+                    let media = file.media.as_mut();
+                    let markup = file.markup.as_mut().map(|markup| MarkupParts {
+                        view: &mut markup.view,
+                        mode: &mut markup.mode,
+                        link: &mut link_out,
+                        raw: None,
+                    });
+                    match file.editing.as_mut() {
+                        Some(editing) => (
+                            Some(&mut editing.editor),
+                            Some(editing.version.size()),
+                            false,
+                            interactive,
+                            notice,
+                            media,
+                            markup,
+                        ),
+                        None => (None, None, read_only, interactive, notice, media, markup),
+                    }
+                }
+                None => (None, None, false, true, None, None, None),
+            };
+        let result = file_view_card_ui(
+            ui,
+            FileViewCard {
+                base: PreviewCardState {
+                    path_name: Some(&name),
+                    path_full: Some(&full),
+                    document: self.preview.document.as_ref(),
+                    loading: self.preview.loading,
+                    error: self.preview.error.as_deref(),
+                    focus_pending,
+                },
+                ids,
+                editor,
+                file_size,
+                read_only_label,
+                interactive,
+                paste: &paste,
+                notice,
+                media,
+                markup,
+            },
+            layout,
+        );
+        if let Some(link) = link_out {
+            self.follow_link(link);
+        }
+        self.preview_focus_pending = false;
+        self.editor_focused = ui.ctx().memory(|memory| memory.has_focus(ids.editor));
+        if result.copy_path {
+            // The document's own path, which is where it saves, even when the
+            // explorer has moved on to another root.
+            let copied = self
+                .file
+                .as_ref()
+                .map_or(full, |file| file.unsaved.path().display().to_string());
+            ui.ctx().copy_text(sanitize_display(&copied, 4096));
+            log.record(LogLevel::Info, "preview path copied");
+        }
+        if let Some(action) = result.notice_action {
+            self.answer_notice(action);
+        }
+        if result.save {
+            self.request_save();
+        }
+        if result.refresh {
+            self.request_intent(Intent::Refresh);
+        }
+        if result.surface == PreviewUiAction::Close {
+            self.request_intent(Intent::Close);
+        }
+        if std::mem::take(&mut self.close_ready) {
+            self.clear_preview();
+            return PreviewUiAction::Close;
+        }
+        PreviewUiAction::None
+    }
+}
+
+impl ExplorerPane {
+    /// The diff arm of the left surface: the diff card in place of a file.
+    fn diff_card(
+        &mut self,
+        ui: &mut Ui,
+        log: &mut DiagnosticLog,
+        layout: &theme::Layout,
+    ) -> PreviewUiAction {
+        let ids = DiffIds {
+            focus: self.preview_focus_id(),
+            close: self.diff_action_id(DiffAction::Close),
+            copy: self.diff_action_id(DiffAction::CopyPath),
+            unified: self.diff_action_id(DiffAction::Unified),
+            side_by_side: self.diff_action_id(DiffAction::SideBySide),
+            open_file: self.diff_action_id(DiffAction::OpenFile),
+        };
+        let scope = self.ui_scope.with("diff");
+        let focus_pending = self.preview_focus_pending;
+        let in_view = ui.ctx().memory(|memory| memory.has_focus(ids.focus));
+        let mut result = crate::diff_view::DiffCardResult::default();
+        let mut refresh = false;
+        for action in take_shortcut_actions(ui.ctx(), in_view) {
+            match action {
+                PreviewAction::Refresh => refresh = true,
+                PreviewAction::CopyPath => result.copy_path = true,
+                PreviewAction::Close => result.close = true,
+                PreviewAction::Save => {}
+            }
+        }
+        let Some(view) = self.diff.as_mut() else {
+            return PreviewUiAction::None;
+        };
+        let painted = diff_card_ui(
+            ui,
+            DiffCard {
+                view,
+                ids,
+                focus_pending,
+                scope,
+            },
             layout,
         );
         self.preview_focus_pending = false;
-        if result.copy_path {
-            ui.ctx().copy_text(sanitize_display(&full, 4096));
-            log.record(LogLevel::Info, "preview path copied");
+        let path = self
+            .diff
+            .as_ref()
+            .map(|diff| diff.target().path.clone())
+            .unwrap_or_default();
+        if result.copy_path || painted.copy_path {
+            ui.ctx()
+                .copy_text(sanitize_display(&path.display().to_string(), 4096));
+            log.record(LogLevel::Info, "diff path copied");
         }
-        if result.refresh {
-            self.refresh_preview();
+        if refresh {
+            if let Some(diff) = self.diff.as_mut() {
+                diff.begin_refresh();
+                self.pending_diff = Some(diff.target().request.clone());
+            }
         }
-        if result.surface == PreviewUiAction::Close {
+        if painted.open_file {
+            self.open_preview(path);
+        } else if result.close || painted.close {
+            self.request_intent(Intent::Close);
+        }
+        if std::mem::take(&mut self.close_ready) {
             self.clear_preview();
+            return PreviewUiAction::Close;
         }
-        result.surface
+        PreviewUiAction::None
     }
 }
 
@@ -1827,12 +4081,23 @@ impl ExplorerRowSource for LocalRows<'_> {
     }
 }
 
+/// The git view section a diff's side is listed under.
+fn diff_group_title(side: DiffSide) -> &'static str {
+    match side {
+        DiffSide::Staged => GROUP_STAGED,
+        DiffSide::WorkingTree => GROUP_CHANGES,
+        DiffSide::Untracked => GROUP_UNTRACKED,
+    }
+}
+
 fn local_git_body(
     status: Option<&GitStatusSnapshot>,
     selected: Option<&Path>,
     failed: bool,
+    discard_rows: usize,
 ) -> GitBodyView {
     let mut groups = Vec::new();
+    let mut next = 0;
     if let Some(status) = status {
         for group in &status.groups {
             if group.rows.is_empty() {
@@ -1842,6 +4107,8 @@ fn local_git_body(
                 .rows
                 .iter()
                 .map(|row| {
+                    let undo = (next < discard_rows).then_some(next);
+                    next += 1;
                     let entry_kind = if row.is_directory {
                         EntryKind::Directory
                     } else {
@@ -1862,6 +4129,7 @@ fn local_git_body(
                             .original_relative
                             .as_ref()
                             .map(|path| path.display().to_string()),
+                        undo,
                     }
                 })
                 .collect();
@@ -1885,6 +4153,8 @@ fn explorer_card_ui(
     scope: egui::Id,
     native_backdrop: bool,
     layout: &theme::Layout,
+    mut ops: Option<&mut OpsFrame<'_>>,
+    mut discard: Option<&mut DiscardFrame<'_>>,
 ) -> ExplorerCardResult {
     let mut result = ExplorerCardResult::default();
     // Allocate the whole card so the resizable split panel does not
@@ -1902,7 +4172,19 @@ fn explorer_card_ui(
     let icon_extent = theme::icon_action_extent(24.0);
     // The name stops before the gap and both 24×24 icons. A character
     // estimate cannot do that: wide glyphs would paint into the icons.
-    let icon_reserve = header_icon_reserve(icon_extent, spacing, show_icon);
+    // `Undo all changes` sits before the view icons while a row offers Undo,
+    // and the head line stops before it as it does before them.
+    let undo_all = show_icon
+        && view.git_open
+        && discard
+            .as_deref()
+            .is_some_and(|frame| frame.state.undo_all_shown());
+    let undo_all_reserve = if undo_all {
+        icon_extent + HEADER_ICON_GAP
+    } else {
+        0.0
+    };
+    let icon_reserve = header_icon_reserve(icon_extent, spacing, show_icon) + undo_all_reserve;
     let left_rect = egui::Rect::from_min_max(
         content.min,
         egui::pos2(
@@ -1956,6 +4238,7 @@ fn explorer_card_ui(
             spacing,
             icon_extent,
             show_icon,
+            undo_all_reserve,
         );
         if name_width >= 1.0 {
             let name_left = left.min_rect().right() + spacing;
@@ -1964,7 +4247,15 @@ fn explorer_card_ui(
                 egui::vec2(name_width, left_rect.height()),
             );
             if git_open {
-                paint_repos_aside_ui(ui, name_rect, &text, &hover, shown_name.as_deref(), scope);
+                result.head = paint_repos_aside_ui(
+                    ui,
+                    name_rect,
+                    &text,
+                    &hover,
+                    shown_name.as_deref(),
+                    scope,
+                    view.branch_ids.as_ref(),
+                );
             } else {
                 paint_clipped_label(
                     ui,
@@ -1991,6 +4282,30 @@ fn explorer_card_ui(
             result.switch = Some(switch);
         }
     }
+    if undo_all {
+        if let Some(frame) = discard.as_deref_mut() {
+            let extent = icon_extent;
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    content.right() - extent * 3.0 - HEADER_ICON_GAP * 2.0,
+                    content.top(),
+                ),
+                egui::vec2(extent, content.height()),
+            );
+            let mut undo_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::right_to_left(Align::Center)),
+            );
+            frame.state.undo_all_ui(
+                &mut undo_ui,
+                &frame.ids,
+                extent,
+                theme::explorer_header_glass(native_backdrop),
+                frame.gate_busy,
+            );
+        }
+    }
     theme::paint_card_border(ui, card_rect, layout);
 
     let body_rect = egui::Rect::from_min_max(
@@ -2006,39 +4321,44 @@ fn explorer_card_ui(
             26.0,
             theme::WARNING_TINT,
             theme::WARNING,
-            "Active root unavailable — showing the last folder.",
+            if unavailable == ROOT_GONE {
+                "This folder no longer exists — showing its last listing."
+            } else {
+                "Active root unavailable — showing the last folder."
+            },
             sanitize_display(unavailable, 600),
         );
         body.add_space(4.0);
     }
+    if let (Some(ids), Some(text)) = (view.branch_ids.as_ref(), view.branch_notice.as_deref()) {
+        result.branch_notice_dismissed = branch_switcher::notice_ui(&mut body, ids, text);
+    }
+    if let (Some(frame), Some(text)) = (discard.as_deref(), view.discard_notice.as_deref()) {
+        result.discard_notice_dismissed = git_discard_view::notice_ui(&mut body, &frame.ids, text);
+    }
     if git_open {
         if let Some(git) = &view.git {
-            git_body_ui(&mut body, git, scope, &mut result);
+            git_body_ui(&mut body, git, scope, &mut result, discard);
         }
     } else {
-        explorer_tree_body_ui(
-            &mut body,
-            &view.tree,
-            scope,
-            layout,
-            view.scroll_to_selection,
-            view.retry_available,
-            &mut result,
-        );
+        if let Some(frame) = ops.as_deref_mut() {
+            frame.ops.notice_ui(&mut body, scope);
+        }
+        explorer_tree_body_ui(&mut body, view, scope, layout, ops, &mut result);
     }
     result
 }
 
 fn explorer_tree_body_ui(
     ui: &mut Ui,
-    body: &ExplorerTreeBody<'_>,
+    view: &ExplorerCardView<'_>,
     scope: egui::Id,
     layout: &theme::Layout,
-    scroll_to_selection: bool,
-    retry_available: bool,
+    ops: Option<&mut OpsFrame<'_>>,
     result: &mut ExplorerCardResult,
 ) {
-    match body {
+    let retry_available = view.retry_available;
+    match &view.tree {
         ExplorerTreeBody::Error(message) => {
             egui::Frame::new()
                 .fill(theme::ERROR_TINT)
@@ -2070,7 +4390,7 @@ fn explorer_tree_body_ui(
             ui.label(theme::body("This folder is empty."));
         }
         ExplorerTreeBody::Rows(source) => {
-            explorer_tree_rows_ui(ui, *source, scope, scroll_to_selection, result);
+            explorer_tree_rows_ui(ui, *source, scope, view.scroll_to_selection, ops, result);
         }
     }
 }
@@ -2080,10 +4400,14 @@ fn explorer_tree_rows_ui(
     source: &dyn ExplorerRowSource,
     scope: egui::Id,
     scroll_to_selection: bool,
+    mut ops: Option<&mut OpsFrame<'_>>,
     result: &mut ExplorerCardResult,
 ) {
+    // A new file or folder gets an inline row of its own among the rows.
+    let slot = ops.as_deref().and_then(OpsFrame::inline_create_slot);
     let total = source.row_count();
-    if total == 0 {
+    let virtual_total = total + usize::from(slot.is_some());
+    if virtual_total == 0 {
         ui.add_space(6.0);
         ui.label(theme::body("This folder is empty."));
         return;
@@ -2108,9 +4432,24 @@ fn explorer_tree_rows_ui(
     if container.clicked() {
         container.request_focus();
     }
+    if let Some(frame) = ops.as_deref_mut() {
+        if container.secondary_clicked() {
+            let at = container
+                .interact_pointer_pos()
+                .unwrap_or(tree_rect.center());
+            frame.open_context_menu(None, at);
+        }
+        if frame.ops.take_restore_tree_focus() {
+            container.request_focus();
+        }
+    }
     // Keyboard/programmatic entry into the tree must have a visible cue.
     // Select the first visible row without activating it (no preview).
-    if container.has_focus() && selected_index.is_none() {
+    // A selection whose row is not listed yet (a new entry) is still a selection.
+    let selection_pending = ops
+        .as_deref()
+        .is_some_and(|frame| frame.selection.is_some());
+    if container.has_focus() && selected_index.is_none() && !selection_pending && total > 0 {
         effective_first = Some(0);
         action = Some(ExplorerRowAction::Select(0));
     }
@@ -2120,7 +4459,9 @@ fn explorer_tree_rows_ui(
     } else {
         None
     };
-    if container.has_focus() {
+    // A dialog or a menu owns the keyboard.
+    let keys_free = ops.as_deref().is_none_or(|frame| !frame.ops.blocks_tree());
+    if container.has_focus() && total > 0 && keys_free {
         let events = ui.ctx().input(|input| input.events.clone());
         let mut cursor = selected_index;
         for event in events {
@@ -2202,142 +4543,249 @@ fn explorer_tree_rows_ui(
                         action = Some(ExplorerRowAction::Activate(index));
                     }
                 }
+                // File operations act on the focused row.
+                egui::Key::F2 if modifiers.is_none() => {
+                    if let (Some(frame), Some(index)) = (ops.as_deref_mut(), cursor) {
+                        frame.start_rename(index);
+                    }
+                }
+                egui::Key::Delete if modifiers.is_none() => {
+                    if let (Some(frame), Some(index)) = (ops.as_deref_mut(), cursor) {
+                        frame.start_delete(index);
+                    }
+                }
+                egui::Key::Backspace if modifiers.mac_cmd => {
+                    if let (Some(frame), Some(index)) = (ops.as_deref_mut(), cursor) {
+                        frame.start_delete(index);
+                    }
+                }
+                egui::Key::F10 if modifiers.shift => {
+                    if let (Some(frame), Some(index)) = (ops.as_deref_mut(), cursor) {
+                        frame.start_keyboard_menu(index);
+                    }
+                }
+                egui::Key::Menu => {
+                    if let (Some(frame), Some(index)) = (ops.as_deref_mut(), cursor) {
+                        frame.start_keyboard_menu(index);
+                    }
+                }
                 _ => {}
             }
         }
     }
 
+    // While a drag is under way the folder it would land in is marked with
+    // the row fill, or the whole tree when it would land in the root.
+    let drop_folder =
+        ops.as_deref().and_then(
+            |frame| match frame.ops.drag().and_then(|drag| drag.verdict()) {
+                Some(crate::explorer_file_ops::DropVerdict::Target(folder)) => Some(folder.clone()),
+                _ => None,
+            },
+        );
+    if let (Some(folder), Some(frame)) = (&drop_folder, ops.as_deref()) {
+        if folder == frame.root {
+            ui.painter()
+                .rect_filled(tree_rect, CornerRadius::same(6), theme::BG_HOVER);
+        }
+    }
+
     let mut clicked = None;
+    let mut visible: Vec<(usize, egui::Rect)> = Vec::new();
     ui.spacing_mut().item_spacing.y = 0.0;
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show_rows(ui, 24.0, total, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for index in range {
-                let row = source.row(index);
-                let selected = row.selected || effective_first == Some(index);
+    let mut area = ScrollArea::vertical().auto_shrink([false, false]);
+    if let Some(offset) = ops
+        .as_deref_mut()
+        .and_then(|frame| frame.ops.scroll_target(frame.ops.scroll_offset()))
+    {
+        area = area.vertical_scroll_offset(offset);
+    }
+    let scrolled = area.show_rows(ui, 24.0, virtual_total, |ui, range| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for virtual_index in range {
+            let index = match slot {
+                Some((at, _)) if virtual_index == at => None,
+                Some((at, _)) if virtual_index > at => Some(virtual_index - 1),
+                _ => Some(virtual_index),
+            };
+            let Some(index) = index else {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
-                let response = ui.interact(rect, scope.with(("tree-row", index)), Sense::CLICK);
-                let fill = if selected {
-                    theme::BG_SELECTED
-                } else if response.hovered() {
-                    theme::BG_HOVER
-                } else {
-                    Color32::TRANSPARENT
-                };
-                let row_rect = rect.shrink2(egui::vec2(4.0, 0.0));
-                if fill != Color32::TRANSPARENT {
-                    ui.painter()
-                        .rect_filled(row_rect, CornerRadius::same(6), fill);
+                if let (Some(frame), Some((_, depth))) = (ops.as_deref_mut(), slot) {
+                    frame.inline_row_ui(ui, rect, depth);
+                    if frame.ops.inline_needs_reveal() {
+                        ui.scroll_to_rect(rect, None);
+                    }
                 }
+                continue;
+            };
+            let row = source.row(index);
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
+            if ops.as_deref().is_some_and(|frame| frame.is_renaming(index)) {
+                if let Some(frame) = ops.as_deref_mut() {
+                    frame.inline_row_ui(ui, rect, row.depth);
+                }
+                visible.push((index, rect));
+                continue;
+            }
+            // Rows are not Tab stops: the tree container is the one stop.
+            let sense = if ops.is_some() {
+                Sense::CLICK | Sense::DRAG
+            } else {
+                Sense::CLICK
+            };
+            let response = ui.interact(rect, scope.with(("tree-row", index)), sense);
+            let selected = row.selected || effective_first == Some(index);
+            let is_drop_folder = drop_folder.as_ref().is_some_and(|folder| {
+                ops.as_deref()
+                    .and_then(|frame| frame.rows.get(index))
+                    .is_some_and(|tree_row| &tree_row.path == folder)
+            });
+            let fill = if selected || is_drop_folder {
+                theme::BG_SELECTED
+            } else if response.hovered() {
+                theme::BG_HOVER
+            } else {
+                Color32::TRANSPARENT
+            };
+            let row_rect = rect.shrink2(egui::vec2(4.0, 0.0));
+            if fill != Color32::TRANSPARENT {
+                ui.painter()
+                    .rect_filled(row_rect, CornerRadius::same(6), fill);
+            }
 
-                let icon_slot_left = 8.0 + row.depth as f32 * 14.0;
-                let expanded = row.kind == EntryKind::Directory && row.expanded;
-                let color = if row.kind == EntryKind::Error {
-                    theme::ERROR
-                } else if selected || expanded {
-                    theme::TEXT_PRIMARY
-                } else {
-                    theme::TEXT_SECONDARY
-                };
-                let icon_color = if row.kind == EntryKind::Error {
-                    theme::ERROR
-                } else if selected || expanded {
-                    theme::TEXT_PRIMARY
-                } else {
-                    theme::TEXT_TERTIARY
-                };
-                let name = sanitize_display(&row.name, 200);
-                let text_left = rect.left() + 28.0 + row.depth as f32 * 14.0;
-                // A 6px dot sits 8px in from the row's right edge. Text stops
-                // before it so the label never covers the mark.
-                let dot_center = row
-                    .mark
-                    .as_ref()
-                    .map(|_| egui::pos2(rect.right() - 8.0 - 3.0, rect.center().y));
-                let text_right = dot_center
-                    .map(|center| center.x - 3.0 - 6.0)
-                    .unwrap_or(rect.right() - 6.0);
-                let width = (text_right - text_left).max(1.0);
-                theme::paint_ellipsized_centered(
-                    ui.painter(),
-                    text_left,
-                    rect.center().y,
-                    name,
-                    FontId::proportional(12.5),
-                    color,
-                    width,
-                );
-                // The label helper centers its galley on the row center, so
-                // the markers use that same optical center.
-                let marker_center = egui::pos2(rect.left() + icon_slot_left + 8.0, rect.center().y);
-                match row.kind {
-                    EntryKind::Directory | EntryKind::File => {
-                        if let Some(icon) = row.icon {
-                            paint_entry_icon(ui, marker_center, icon);
-                        }
-                    }
-                    EntryKind::Symlink => {
-                        ui.painter().text(
-                            marker_center,
-                            Align2::CENTER_CENTER,
-                            "@",
-                            FontId::monospace(10.0),
-                            icon_color,
-                        );
-                    }
-                    EntryKind::Other => {
-                        ui.painter().text(
-                            marker_center,
-                            Align2::CENTER_CENTER,
-                            "?",
-                            FontId::monospace(10.0),
-                            icon_color,
-                        );
-                    }
-                    EntryKind::Error => {
-                        ui.painter().text(
-                            marker_center,
-                            Align2::CENTER_CENTER,
-                            "!",
-                            FontId::monospace(10.0),
-                            icon_color,
-                        );
+            let icon_slot_left = 8.0 + row.depth as f32 * 14.0;
+            let expanded = row.kind == EntryKind::Directory && row.expanded;
+            let color = if row.kind == EntryKind::Error {
+                theme::ERROR
+            } else if selected || expanded {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            };
+            let icon_color = if row.kind == EntryKind::Error {
+                theme::ERROR
+            } else if selected || expanded {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_TERTIARY
+            };
+            let name = sanitize_display(&row.name, 200);
+            let text_left = rect.left() + 28.0 + row.depth as f32 * 14.0;
+            // A 6px dot sits 8px in from the row's right edge. Text stops
+            // before it so the label never covers the mark.
+            let dot_center = row
+                .mark
+                .as_ref()
+                .map(|_| egui::pos2(rect.right() - 8.0 - 3.0, rect.center().y));
+            let text_right = dot_center
+                .map(|center| center.x - 3.0 - 6.0)
+                .unwrap_or(rect.right() - 6.0);
+            let width = (text_right - text_left).max(1.0);
+            theme::paint_ellipsized_centered(
+                ui.painter(),
+                text_left,
+                rect.center().y,
+                name,
+                FontId::proportional(12.5),
+                color,
+                width,
+            );
+            // The label helper centers its galley on the row center, so
+            // the markers use that same optical center.
+            let marker_center = egui::pos2(rect.left() + icon_slot_left + 8.0, rect.center().y);
+            match row.kind {
+                EntryKind::Directory | EntryKind::File => {
+                    if let Some(icon) = row.icon {
+                        paint_entry_icon(ui, marker_center, icon);
                     }
                 }
-
-                let pointer_on_dot = if let (Some(mark), Some(center)) = (&row.mark, dot_center) {
-                    paint_status_dot(
-                        ui,
-                        scope.with(("tree-dot", index)),
-                        rect,
-                        center,
-                        mark.color(),
-                        &mark.tooltip(),
-                    )
-                } else {
-                    false
-                };
-                let path_tooltip = if let Some(error) = row.error {
-                    sanitize_display(error, 600)
-                } else {
-                    sanitize_display(&row.tooltip.text(), 600)
-                };
-                // The kind strip owns the tooltip while the pointer is in it.
-                let response = if pointer_on_dot {
-                    response
-                } else {
-                    response.on_hover_text(path_tooltip)
-                };
-                if scroll_to == Some(index) {
-                    response.scroll_to_me(Some(Align::Center));
+                EntryKind::Symlink => {
+                    ui.painter().text(
+                        marker_center,
+                        Align2::CENTER_CENTER,
+                        "@",
+                        FontId::monospace(10.0),
+                        icon_color,
+                    );
                 }
-                if response.clicked() {
-                    clicked = Some(ExplorerRowAction::Click(index));
+                EntryKind::Other => {
+                    ui.painter().text(
+                        marker_center,
+                        Align2::CENTER_CENTER,
+                        "?",
+                        FontId::monospace(10.0),
+                        icon_color,
+                    );
+                }
+                EntryKind::Error => {
+                    ui.painter().text(
+                        marker_center,
+                        Align2::CENTER_CENTER,
+                        "!",
+                        FontId::monospace(10.0),
+                        icon_color,
+                    );
                 }
             }
-        });
+
+            let pointer_on_dot = if let (Some(mark), Some(center)) = (&row.mark, dot_center) {
+                paint_status_dot(
+                    ui,
+                    scope.with(("tree-dot", index)),
+                    rect,
+                    center,
+                    mark.color(),
+                    &mark.tooltip(),
+                )
+            } else {
+                false
+            };
+            let path_tooltip = if let Some(error) = row.error {
+                sanitize_display(error, 600)
+            } else {
+                sanitize_display(&row.tooltip.text(), 600)
+            };
+            if let Some(frame) = ops.as_deref_mut() {
+                visible.push((index, rect));
+                if response.secondary_clicked() {
+                    let at = response.interact_pointer_pos().unwrap_or(rect.center());
+                    frame.open_context_menu(Some(index), at);
+                    clicked = Some(ExplorerRowAction::Select(index));
+                }
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    // Only the primary button drags, and only once the pointer
+                    // has moved: a press held still stays a click.
+                    let at = response.interact_pointer_pos().unwrap_or(rect.center());
+                    frame.start_drag(ui, index, at);
+                }
+                if response.drag_stopped_by(egui::PointerButton::Primary)
+                    && frame.ops.drag().is_none()
+                {
+                    // egui calls a press held for long a drag, not a click.
+                    clicked = Some(ExplorerRowAction::Click(index));
+                }
+                frame.anchor_keyboard_menu(index, rect);
+            }
+            // The kind strip owns the tooltip while the pointer is in it.
+            let response = if pointer_on_dot {
+                response
+            } else {
+                response.on_hover_text(path_tooltip)
+            };
+            if scroll_to == Some(index) {
+                response.scroll_to_me(Some(Align::Center));
+            }
+            if response.clicked() {
+                clicked = Some(ExplorerRowAction::Click(index));
+            }
+        }
+    });
+    if let Some(frame) = ops {
+        frame.ops.scroll_target(scrolled.state.clamped_offset().y);
+        frame.drag_frame(ui, tree_rect, &visible);
+    }
     if let Some(clicked) = clicked {
         ui.memory_mut(|memory| memory.request_focus(tree_id));
         result.row = Some(clicked);
@@ -2346,6 +4794,9 @@ fn explorer_tree_rows_ui(
     }
 }
 
+/// Paint the head line and the linked-worktree name of the git view. With
+/// `control` the head is the control that opens the branch list, and its
+/// rectangle and activation are returned.
 fn paint_repos_aside_ui(
     ui: &mut Ui,
     clip: egui::Rect,
@@ -2353,24 +4804,36 @@ fn paint_repos_aside_ui(
     head_hover: &str,
     shown_name: Option<&str>,
     scope: egui::Id,
-) {
+    control: Option<&BranchIds>,
+) -> Option<HeadControl> {
     let head = sanitize_display(head, 160);
     let shown = shown_name
         .map(|name| sanitize_display(name, 160))
         .filter(|name| !name.is_empty());
-    let Some(name) = shown else {
-        if !head.is_empty() {
-            paint_clipped_label(
-                ui,
-                clip,
-                clip.left(),
-                &head,
-                clip.width(),
-                scope.with("source-control-head"),
-                Some(head_hover),
-            );
+    // With a control the tooltip belongs to it: `Switch branch` first, then
+    // the existing hover text.
+    let label_hover = |hover: &'_ str| control.is_none().then_some(hover.to_owned());
+    let head_control = |ui: &mut Ui, text_rect: egui::Rect| {
+        let ids = control?;
+        if text_rect.width() < 1.0 {
+            return None;
         }
-        return;
+        Some(head_control_ui(ui, text_rect, clip, ids, head_hover))
+    };
+    let Some(name) = shown else {
+        if head.is_empty() {
+            return None;
+        }
+        let text_rect = paint_clipped_label(
+            ui,
+            clip,
+            clip.left(),
+            &head,
+            clip.width(),
+            scope.with("source-control-head"),
+            label_hover(head_hover).as_deref(),
+        );
+        return head_control(ui, text_rect);
     };
     let gap = 4.0;
     let icon = theme::LINKED_WORKTREE_ICON;
@@ -2389,20 +4852,22 @@ fn paint_repos_aside_ui(
         head_w = (head_w - (overflow - name_cut)).max(0.0);
     }
     let mut x = clip.left();
+    let mut control_result = None;
     if head_w >= 1.0 && !head.is_empty() {
-        paint_clipped_label(
+        let text_rect = paint_clipped_label(
             ui,
             clip,
             x,
             &head,
             head_w,
             scope.with("source-control-head"),
-            Some(head_hover),
+            label_hover(head_hover).as_deref(),
         );
+        control_result = head_control(ui, text_rect);
         x += head_w + gap;
     }
     if x + icon > clip.right() {
-        return;
+        return control_result;
     }
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(x + icon * 0.5, clip.center().y),
@@ -2420,7 +4885,7 @@ fn paint_repos_aside_ui(
     if name_w < 1.0 {
         ui.interact(icon_rect, scope.with("linked-worktree"), Sense::hover())
             .on_hover_text(sanitize_display(&hover, 600));
-        return;
+        return control_result;
     }
     let text_rect = paint_clipped_label(ui, clip, x, &name, name_w, scope, None);
     ui.interact(
@@ -2429,6 +4894,47 @@ fn paint_repos_aside_ui(
         Sense::hover(),
     )
     .on_hover_text(sanitize_display(&hover, 600));
+    control_result
+}
+
+/// The head line as a keyboard-reachable control named `Switch branch`.
+fn head_control_ui(
+    ui: &mut Ui,
+    text_rect: egui::Rect,
+    clip: egui::Rect,
+    ids: &BranchIds,
+    hover: &str,
+) -> HeadControl {
+    let hit = branch_switcher::head_hit_rect(text_rect, clip);
+    let response = ui.interact(hit, ids.head(), Sense::click());
+    if response.hovered() {
+        ui.painter().rect_stroke(
+            hit,
+            CornerRadius::same(6),
+            Stroke::new(1.0, theme::BORDER_CONTROL),
+            StrokeKind::Inside,
+        );
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.has_focus() {
+        theme::paint_focus_ring(ui, hit, CornerRadius::same(6), theme::BG_HEADER);
+    }
+    let keyboard = response.has_focus()
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+        });
+    let activated = response.clicked() || keyboard;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, SWITCH_BRANCH));
+    let tooltip = if hover.is_empty() {
+        SWITCH_BRANCH.to_owned()
+    } else {
+        format!("{SWITCH_BRANCH}\n{}", sanitize_display(hover, 600))
+    };
+    response.on_hover_text(tooltip);
+    HeadControl {
+        rect: hit,
+        activated,
+    }
 }
 
 fn explorer_header_icons_ui(
@@ -2494,7 +5000,13 @@ fn explorer_header_icons_ui(
     None
 }
 
-fn git_body_ui(ui: &mut Ui, body: &GitBodyView, scope: egui::Id, result: &mut ExplorerCardResult) {
+fn git_body_ui(
+    ui: &mut Ui,
+    body: &GitBodyView,
+    scope: egui::Id,
+    result: &mut ExplorerCardResult,
+    mut discard: Option<&mut DiscardFrame<'_>>,
+) {
     if !body.has_status {
         let message = if body.failed {
             "Git status unavailable"
@@ -2532,7 +5044,12 @@ fn git_body_ui(ui: &mut Ui, body: &GitBodyView, scope: egui::Id, result: &mut Ex
                         .color(theme::TEXT_TERTIARY),
                 );
                 for (row_index, row) in group.rows.iter().enumerate() {
-                    if git_row_ui(ui, scope.with((group.title, row_index)), row) {
+                    if git_row_ui(
+                        ui,
+                        scope.with((group.title, row_index)),
+                        row,
+                        discard.as_deref_mut(),
+                    ) {
                         clicked = Some((group_index, row_index));
                     }
                 }
@@ -2543,12 +5060,29 @@ fn git_body_ui(ui: &mut Ui, body: &GitBodyView, scope: egui::Id, result: &mut Ex
     }
 }
 
-fn git_row_ui(ui: &mut Ui, id: egui::Id, row: &GitRowView) -> bool {
+fn git_row_ui(
+    ui: &mut Ui,
+    id: egui::Id,
+    row: &GitRowView,
+    discard: Option<&mut DiscardFrame<'_>>,
+) -> bool {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
-    let response = ui.interact(rect, id, Sense::CLICK);
-    let fill = if row.selected {
+    let undo = discard.zip(row.undo);
+    // Read before the row's widget registers: Tab takes focus off the row
+    // there, and Undo must exist for Tab to reach it.
+    let keyboard = undo.as_ref().is_some_and(|(frame, at)| {
+        Discards::keyboard_in_row(ui.ctx(), &frame.ids, &frame.rows[*at].row_ref(), id)
+    });
+    // Focusable: Undo is reached by Tab from its row, and Enter opens the row.
+    let response = ui.interact(rect, id, Sense::click());
+    let pointer_in_row = ui
+        .ctx()
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|position| rect.contains(position));
+    // Keyboard focus on a row is its inset fill, never a ring.
+    let fill = if row.selected || response.has_focus() {
         theme::BG_SELECTED
-    } else if response.hovered() {
+    } else if response.hovered() || pointer_in_row {
         theme::BG_HOVER
     } else {
         Color32::TRANSPARENT
@@ -2564,22 +5098,12 @@ fn git_row_ui(ui: &mut Ui, id: egui::Id, row: &GitRowView) -> bool {
     let dot_center = egui::pos2(rect.right() - 8.0 - 3.0, rect.center().y);
     let relative = sanitize_display(&row.name, 240);
     let text_left = rect.left() + 28.0;
-    let text_right = dot_center.x - 3.0 - 6.0;
-    let width = (text_right - text_left).max(1.0);
+    let mut text_right = dot_center.x - 3.0 - 6.0;
     let name_color = if row.selected {
         theme::TEXT_PRIMARY
     } else {
         theme::TEXT_SECONDARY
     };
-    theme::paint_ellipsized_centered(
-        ui.painter(),
-        text_left,
-        rect.center().y,
-        relative,
-        FontId::proportional(12.5),
-        name_color,
-        width,
-    );
     let pointer_on_dot = paint_status_dot(
         ui,
         id.with("status-dot"),
@@ -2588,6 +5112,40 @@ fn git_row_ui(ui: &mut Ui, id: egui::Id, row: &GitRowView) -> bool {
         change_kind_color(row.kind),
         row.kind.label(),
     );
+    // After the dot's hit strip, so the buttons are the topmost widgets there.
+    let mut replaced = false;
+    let mut on_controls = false;
+    if let Some((frame, at)) = undo {
+        let slot = Slot {
+            rect,
+            text_left,
+            controls_right: text_right,
+            row_id: id,
+            keyboard,
+            gate_busy: frame.gate_busy,
+        };
+        let paint = frame.state.row_ui(ui, &frame.ids, &frame.rows[at], &slot);
+        text_right = paint.text_right;
+        replaced = paint.replaced;
+        // The buttons carry their own tooltips; the row's would cover them.
+        on_controls = paint.left < slot.controls_right
+            && ui
+                .ctx()
+                .input(|input| input.pointer.hover_pos())
+                .is_some_and(|position| rect.contains(position) && position.x >= paint.left);
+    }
+    if !replaced {
+        let width = (text_right - text_left).max(1.0);
+        theme::paint_ellipsized_centered(
+            ui.painter(),
+            text_left,
+            rect.center().y,
+            relative,
+            FontId::proportional(12.5),
+            name_color,
+            width,
+        );
+    }
     let mut tooltip = sanitize_display(&row.tooltip, 600);
     if let Some(original) = &row.original {
         tooltip = format!(
@@ -2595,19 +5153,160 @@ fn git_row_ui(ui: &mut Ui, id: egui::Id, row: &GitRowView) -> bool {
             sanitize_display(original, 400)
         );
     }
-    let clicked = response.clicked();
-    if !pointer_on_dot {
+    let clicked = response.clicked()
+        || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+    if !pointer_on_dot && !on_controls {
         response.on_hover_text(tooltip);
     }
     clicked
 }
 
+/// The read-only card of a remote preview: no editor, always labeled
+/// read-only.
 pub(crate) fn preview_card_ui(
     ui: &mut Ui,
     state: PreviewCardState<'_>,
     ids: PreviewCardIds,
     layout: &theme::Layout,
 ) -> PreviewCardResult {
+    let paste = || None;
+    file_view_card_ui(
+        ui,
+        FileViewCard {
+            ids: FileViewIds {
+                base: ids,
+                save: ids.focus.with("save"),
+                unsaved: ids.focus.with("unsaved"),
+                editor: ids.focus.with("editor"),
+            },
+            base: state,
+            editor: None,
+            file_size: None,
+            read_only_label: true,
+            interactive: true,
+            paste: &paste,
+            notice: None,
+            media: None,
+            markup: None,
+        },
+        layout,
+    )
+}
+
+/// Everything the file view card paints and reads for one frame.
+pub(crate) struct FileViewCard<'a> {
+    pub(crate) base: PreviewCardState<'a>,
+    pub(crate) ids: FileViewIds,
+    /// The editor of an editable document: it brings the Save control, the
+    /// unsaved-changes indicator and the text itself.
+    pub(crate) editor: Option<&'a mut EditorView>,
+    /// Size of the file on disk, shown while the document is edited.
+    pub(crate) file_size: Option<u64>,
+    /// A document the user cannot write shows the read-only label.
+    pub(crate) read_only_label: bool,
+    /// `false` while a dialog owns the keyboard.
+    pub(crate) interactive: bool,
+    pub(crate) paste: &'a dyn Fn() -> Option<String>,
+    /// A state of the document that needs the user's attention.
+    pub(crate) notice: Option<&'a Notice>,
+    /// The media view of an image, font or SVG. For an SVG, the editor above
+    /// is its `Source` mode.
+    pub(crate) media: Option<&'a mut MediaView>,
+    /// The rendered face of a Markdown or HTML file, with its toggle.
+    pub(crate) markup: Option<MarkupParts<'a>>,
+}
+
+/// What the file view card needs to show a Markdown or HTML file.
+pub(crate) struct MarkupParts<'a> {
+    pub(crate) view: &'a mut RenderedView,
+    pub(crate) mode: &'a mut DocMode,
+    /// Where the card leaves the link the user activated.
+    pub(crate) link: &'a mut Option<LinkActivation>,
+    /// And its target as written, when that is resolved elsewhere.
+    pub(crate) raw: Option<&'a mut Option<Arc<str>>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileViewIds {
+    pub(crate) base: PreviewCardIds,
+    pub(crate) save: egui::Id,
+    pub(crate) unsaved: egui::Id,
+    pub(crate) editor: egui::Id,
+}
+
+/// The shortcut actions pressed this frame, with their key events consumed.
+///
+/// Save needs only that the file view is visible, which it is whenever this
+/// runs. Refresh and Copy path additionally need keyboard focus in the card
+/// or the editor.
+fn take_shortcut_actions(ctx: &egui::Context, in_view: bool) -> Vec<PreviewAction> {
+    let mut actions = Vec::new();
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            match preview_shortcut_action(*key, *modifiers, true) {
+                Some(PreviewAction::Save) => {
+                    actions.push(PreviewAction::Save);
+                    false
+                }
+                Some(action) if in_view => {
+                    actions.push(action);
+                    false
+                }
+                _ => true,
+            }
+        });
+    });
+    actions
+}
+
+pub(crate) fn file_view_card_ui(
+    ui: &mut Ui,
+    card: FileViewCard<'_>,
+    layout: &theme::Layout,
+) -> PreviewCardResult {
+    let FileViewCard {
+        base: state,
+        ids: all_ids,
+        editor,
+        file_size,
+        read_only_label,
+        interactive,
+        paste,
+        notice,
+        mut media,
+        mut markup,
+    } = card;
+    let ids = all_ids.base;
+    let editable = editor.is_some();
+    let unsaved = editor.as_ref().is_some_and(|editor| editor.is_modified());
+    // Markdown and HTML show a rendered face while the file shows its text. It
+    // stays while the same file is read again, where it is: a click on it may
+    // have begun.
+    let markup_mode = markup.as_ref().and_then(|parts| {
+        let document = state.document?;
+        matches!(
+            file_view_mode(document, editable),
+            FileViewMode::Editable | FileViewMode::ReadOnly
+        )
+        .then_some(*parts.mode)
+    });
+    let label_state = file_view_label_state(
+        editable,
+        media.as_deref(),
+        state.document,
+        state.loading,
+        markup_mode,
+    );
     let mut result = PreviewCardResult::default();
     let card_rect = ui.available_rect_before_wrap();
     theme::paint_card(ui.painter(), card_rect, layout, theme::BG_CARD);
@@ -2620,12 +5319,19 @@ pub(crate) fn preview_card_ui(
                 .interact_pos()
                 .is_some_and(|pos| card_rect.contains(pos))
     });
-    if state.focus_pending || pressed_here {
+    if interactive && (state.focus_pending || pressed_here) {
         focus_response.request_focus();
     }
-    if ui.memory(|memory| memory.has_focus(ids.focus)) {
-        if let Some(action) = preview_shortcut_action_from_input(ui.ctx()) {
+    if interactive {
+        let rendered_focus = markup.as_ref().map(|parts| parts.view.focus_id());
+        let in_view = ui.memory(|memory| {
+            memory.has_focus(ids.focus)
+                || memory.has_focus(all_ids.editor)
+                || rendered_focus.is_some_and(|id| memory.has_focus(id))
+        });
+        for action in take_shortcut_actions(ui.ctx(), in_view) {
             match action {
+                PreviewAction::Save => result.save |= editable && unsaved,
                 PreviewAction::Refresh => result.refresh = true,
                 PreviewAction::CopyPath => result.copy_path = true,
                 PreviewAction::Close => {
@@ -2663,6 +5369,27 @@ pub(crate) fn preview_card_ui(
         .on_hover_text("Close the preview and return to the live terminal");
     if close_action.activated {
         result.surface = PreviewUiAction::Close;
+    }
+    if editable {
+        let save_action = right
+            .add_enabled_ui(unsaved && interactive, |ui| {
+                theme::ghost_action_with(
+                    ui,
+                    all_ids.save,
+                    PreviewAction::Save.label(),
+                    false,
+                    layout.button_height,
+                    theme::BG_HEADER,
+                    unsaved,
+                )
+            })
+            .inner;
+        save_action
+            .response
+            .on_hover_text("Save the document to its file");
+        if save_action.activated && unsaved {
+            result.save = true;
+        }
     }
     if layout.compact {
         let more = theme::ghost_action(
@@ -2730,9 +5457,11 @@ pub(crate) fn preview_card_ui(
             .max_rect(left_rect)
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
-    theme::section_label(&mut left, "PREVIEW");
+    theme::section_label(&mut left, mode_label(label_state));
     if let Some(name) = state.path_name {
-        let remaining = (left_rect.right() - left.min_rect().right() - 6.0).max(0.0);
+        // Keep room for the unsaved-changes dot after the name.
+        let dot_room = if unsaved { 16.0 } else { 0.0 };
+        let remaining = (left_rect.right() - left.min_rect().right() - 6.0 - dot_room).max(0.0);
         let chars = ((remaining / 6.2).floor() as usize).min(filename_chars);
         if chars >= 4 {
             left.label(
@@ -2743,8 +5472,11 @@ pub(crate) fn preview_card_ui(
             .on_hover_text(sanitize_display(state.path_full.unwrap_or(name), 900));
         }
     }
+    if unsaved {
+        paint_unsaved_dot(&mut left, all_ids.unsaved);
+    }
     let pill_space = (left_rect.right() - left.min_rect().right() - 6.0).max(0.0);
-    if pill_space > 74.0 {
+    if read_only_label && pill_space > 74.0 {
         theme::pill(
             &mut left,
             "read-only",
@@ -2758,18 +5490,112 @@ pub(crate) fn preview_card_ui(
     }
     theme::paint_card_border(ui, card_rect, layout);
 
-    let meta_height = if layout.hide_preview_meta { 0.0 } else { 18.0 };
+    let band_height = if notice.is_some() {
+        NOTICE_BAND_HEIGHT
+    } else {
+        0.0
+    };
+    if let Some(notice) = notice {
+        let band_rect = egui::Rect::from_min_size(
+            egui::pos2(card_rect.left(), header_rect.bottom()),
+            egui::vec2(card_rect.width(), band_height),
+        );
+        result.notice_action = notice_band_ui(ui, band_rect, notice, ids.focus, layout);
+    }
+    // Markdown, HTML and SVG share one thin row: the info text at the left and
+    // the `Rendered`/`Source` toggle at the right end. Raster images and fonts
+    // paint their own meta line.
+    let toggle_face = match media.as_deref() {
+        Some(media) => media
+            .svg()
+            .map(|svg| (svg.mode() == SvgMode::Source, svg.source_available())),
+        None => markup_mode.map(|mode| (mode == DocMode::Source, true)),
+    };
+    let meta_height = if toggle_face.is_some() {
+        FILE_INFO_ROW_HEIGHT
+    } else if layout.hide_preview_meta || media.is_some() {
+        0.0
+    } else {
+        18.0
+    };
     let meta_rect = egui::Rect::from_min_size(
-        egui::pos2(card_rect.left(), header_rect.bottom()),
+        egui::pos2(card_rect.left(), header_rect.bottom() + band_height),
         egui::vec2(card_rect.width(), meta_height),
     );
     let body_top = meta_rect.bottom();
     let body_rect = egui::Rect::from_min_max(egui::pos2(card_rect.left(), body_top), card_rect.max);
-    let mut body =
-        ui.new_child(UiBuilder::new().max_rect(body_rect.shrink2(egui::vec2(10.0, 6.0))));
-    if !layout.hide_preview_meta {
+    // The content starts right below the thin row.
+    let body_inset_top = if toggle_face.is_some() { 0.0 } else { 6.0 };
+    let mut body = ui.new_child(UiBuilder::new().max_rect(egui::Rect::from_min_max(
+        egui::pos2(body_rect.left() + 10.0, body_rect.top() + body_inset_top),
+        egui::pos2(body_rect.right() - 10.0, body_rect.bottom() - 6.0),
+    )));
+    if let Some((source_shown, source_available)) = toggle_face {
+        if let Some(media) = media.as_deref_mut() {
+            // So that the info text has the size of what is shown.
+            media.prepare(ui.ctx());
+        }
+        let toggle = file_toggle_ui(
+            ui,
+            meta_rect,
+            layout.header_padding_x,
+            ids.focus,
+            source_shown,
+            source_available,
+        );
+        if let Some(source) = toggle.clicked {
+            match (
+                media.as_deref_mut().and_then(MediaView::svg_mut),
+                markup.as_mut(),
+            ) {
+                (Some(svg), _) => svg.set_mode(if source {
+                    SvgMode::Source
+                } else {
+                    SvgMode::Rendered
+                }),
+                (None, Some(parts)) => {
+                    *parts.mode = if source {
+                        DocMode::Source
+                    } else {
+                        DocMode::Rendered
+                    };
+                }
+                (None, None) => {}
+            }
+        }
+        let toggle_left = toggle.left;
+        let info = file_info_text(
+            state.document,
+            editor.as_deref(),
+            media.as_deref_mut(),
+            layout.compact,
+            file_size,
+        );
+        reading_mark_ui(
+            ui,
+            meta_rect,
+            layout.header_padding_x,
+            ids.focus.with("reading"),
+            state.loading && markup_mode == Some(DocMode::Rendered),
+        );
+        if let Some(info) = info {
+            let info_rect = egui::Rect::from_min_max(
+                egui::pos2(meta_rect.left() + layout.header_padding_x, meta_rect.top()),
+                egui::pos2(
+                    (toggle_left - 8.0).max(meta_rect.left() + layout.header_padding_x),
+                    meta_rect.bottom(),
+                ),
+            );
+            paint_info_text(ui, info_rect, ids.focus.with("info"), &info);
+        }
+    } else if !layout.hide_preview_meta {
         if let Some(document) = state.document {
-            let meta = preview_meta(document, layout.compact);
+            let meta = match editor.as_deref() {
+                Some(editor) => {
+                    preview_meta_with(document, layout.compact, editor.line_count(), file_size)
+                }
+                None => preview_meta(document, layout.compact),
+            };
             let mut meta_ui = ui.new_child(
                 UiBuilder::new()
                     .max_rect(meta_rect.shrink2(egui::vec2(layout.header_padding_x, 0.0)))
@@ -2782,7 +5608,7 @@ pub(crate) fn preview_card_ui(
         }
     }
 
-    if state.loading {
+    if state.loading && markup_mode != Some(DocMode::Rendered) {
         body.horizontal(|ui| {
             ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));
             ui.label(theme::body("Loading preview…"));
@@ -2800,20 +5626,378 @@ pub(crate) fn preview_card_ui(
         );
         body.add_space(4.0);
     }
+    if let Some(media) = media {
+        let output = media.ui(&mut body);
+        if output.source_requested {
+            // The source of an SVG is the document: the editor when it can be
+            // edited, otherwise the read-only text or its safe message.
+            match (editor, state.document) {
+                (Some(editor), _) => {
+                    let rect = body.available_rect_before_wrap();
+                    editor.show(
+                        &mut body,
+                        &EditorParams {
+                            id: all_ids.editor,
+                            card_focus: ids.focus,
+                            rect,
+                            interactive,
+                            paste,
+                        },
+                    );
+                }
+                (None, Some(document)) => match file_view_mode(document, false) {
+                    FileViewMode::ReadOnly => preview_code_ui(&mut body, document),
+                    FileViewMode::Empty => preview_empty_card(&mut body, document, layout),
+                    _ => preview_state_card(&mut body, document, layout),
+                },
+                (None, None) => {}
+            }
+        }
+        return result;
+    }
     let Some(document) = state.document else {
         return result;
     };
-    if !document.is_text() {
-        preview_state_card(&mut body, document, layout);
-        return result;
+    if let (Some(parts), Some(_)) = (markup.as_mut(), markup_mode) {
+        if *parts.mode == DocMode::Rendered {
+            let produced = parts.view.ui(&mut body, &RenderedParams { interactive });
+            if produced.link.is_some() {
+                *parts.link = produced.link;
+                if let Some(raw) = parts.raw.as_deref_mut() {
+                    *raw = produced.raw;
+                }
+            }
+            if produced.escape {
+                body.memory_mut(|memory| memory.request_focus(ids.focus));
+            }
+            return result;
+        }
     }
-    if document.lines.is_empty() {
-        preview_empty_card(&mut body, document, layout);
-        return result;
+    match file_view_mode(document, editor.is_some()) {
+        FileViewMode::Message => preview_state_card(&mut body, document, layout),
+        FileViewMode::Editable => {
+            if let Some(editor) = editor {
+                let rect = body.available_rect_before_wrap();
+                editor.show(
+                    &mut body,
+                    &EditorParams {
+                        id: all_ids.editor,
+                        card_focus: ids.focus,
+                        rect,
+                        interactive,
+                        paste,
+                    },
+                );
+            }
+        }
+        FileViewMode::Empty => preview_empty_card(&mut body, document, layout),
+        FileViewMode::ReadOnly => preview_code_ui(&mut body, document),
     }
-    preview_code_ui(&mut body, document);
     result
 }
+
+/// The info text of the thin row, on one line in `rect`, elided with `…` where
+/// it does not fit. It is placed by the center of its box, the way the
+/// toggle's labels are, so that they share one vertical center.
+fn paint_info_text(ui: &mut Ui, rect: egui::Rect, id: egui::Id, text: &str) {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat::simple(FontId::monospace(10.5), theme::TEXT_TERTIARY),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+    let galley = ui.painter().layout_job(job);
+    let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+    let shown = egui::Rect::from_min_size(pos, galley.size());
+    ui.painter().galley(pos, galley, theme::TEXT_TERTIARY);
+    ui.interact(shown.intersect(rect), id, Sense::hover())
+        .on_hover_text(text);
+}
+
+/// Seconds a shown document is read again before a mark says so.
+const READING_MARK_AFTER: f64 = 1.0;
+/// Side of that mark, which is in the padding at the left of the thin row.
+const READING_MARK: f32 = 7.0;
+
+/// The mark that a shown document is being read again for long. It is in the
+/// padding `pad` of the thin row `row`, so that nothing moves for it.
+fn reading_mark_ui(ui: &mut Ui, row: egui::Rect, pad: f32, id: egui::Id, reading: bool) {
+    if !reading {
+        ui.data_mut(|data| data.remove::<f64>(id));
+        return;
+    }
+    let now = ui.input(|input| input.time);
+    let since = ui.data_mut(|data| *data.get_temp_mut_or(id, now));
+    let left = READING_MARK_AFTER - (now - since);
+    if left > 0.0 {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(left));
+        return;
+    }
+    let center = egui::pos2(row.left() + pad / 2.0, row.center().y);
+    let rect = egui::Rect::from_center_size(center, egui::Vec2::splat(READING_MARK));
+    egui::Spinner::new().color(theme::ACCENT).paint_at(ui, rect);
+    let mark = ui
+        .interact(rect, id, Sense::hover())
+        .on_hover_text("Still reading the file\u{2026}");
+    mark.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::ProgressIndicator,
+            true,
+            "Still reading the file",
+        )
+    });
+}
+
+/// What the toggle of the thin row reports for a frame.
+struct ToggleOutcome {
+    /// The face the user asked for: `true` for `Source`.
+    clicked: Option<bool>,
+    /// The left edge of the toggle, where the info text must end.
+    left: f32,
+}
+
+/// The `Rendered` | `Source` segmented control at the right end of the thin
+/// row `row`. Both segments keep their place whichever is selected; `Source`
+/// is left out when the file has no source to show.
+fn file_toggle_ui(
+    ui: &mut Ui,
+    row: egui::Rect,
+    pad: f32,
+    salt: egui::Id,
+    source_shown: bool,
+    source_available: bool,
+) -> ToggleOutcome {
+    let labels: &[&str] = if source_available {
+        &["Rendered", "Source"]
+    } else {
+        &["Rendered"]
+    };
+    let ids: Vec<egui::Id> = labels.iter().map(|label| salt.with(label)).collect();
+    let selected = usize::from(source_shown && source_available);
+    let outcome = theme::row_segmented(ui, row, row.right() - pad, &ids, labels, selected);
+    ToggleOutcome {
+        clicked: outcome.clicked.map(|index| index == 1),
+        left: outcome.left,
+    }
+}
+
+/// The one info text of the thin row. Text files and Markdown or HTML show
+/// the text facts. An SVG shows its picture facts while rendered and the text
+/// facts beside its source.
+fn file_info_text(
+    document: Option<&PreviewDocument>,
+    editor: Option<&EditorView>,
+    media: Option<&mut MediaView>,
+    compact: bool,
+    file_size: Option<u64>,
+) -> Option<String> {
+    let text_facts = || {
+        document.map(|document| match editor {
+            Some(editor) => preview_meta_with(document, compact, editor.line_count(), file_size),
+            None => preview_meta(document, compact),
+        })
+    };
+    match media {
+        Some(media) => match media.svg().map(crate::media_view::SvgContent::mode) {
+            Some(SvgMode::Source) => text_facts().or_else(|| media.info_line()),
+            _ => media.info_line(),
+        },
+        None => text_facts(),
+    }
+}
+
+/// The state of the file view body, for its header label.
+fn file_view_label_state(
+    editing: bool,
+    media: Option<&MediaView>,
+    document: Option<&PreviewDocument>,
+    loading: bool,
+    markup_mode: Option<DocMode>,
+) -> FileViewState {
+    match markup_mode {
+        Some(DocMode::Rendered) => return FileViewState::Rendered,
+        Some(DocMode::Source) => return FileViewState::Source { editing },
+        None => {}
+    }
+    if let Some(media) = media {
+        return match media.svg().map(crate::media_view::SvgContent::mode) {
+            Some(SvgMode::Rendered) => FileViewState::Rendered,
+            Some(SvgMode::Source) => FileViewState::Source { editing },
+            None => FileViewState::Media,
+        };
+    }
+    match document {
+        None => FileViewState::Loading,
+        Some(_) if loading => FileViewState::Loading,
+        Some(document) => match file_view_mode(document, editing) {
+            FileViewMode::Editable => FileViewState::Text { editing: true },
+            FileViewMode::Message => FileViewState::Message,
+            FileViewMode::ReadOnly | FileViewMode::Empty => FileViewState::Text { editing: false },
+        },
+    }
+}
+
+/// What the body of the file view shows. Every arm of the file view body
+/// dispatch is one of these; the media and diff views add theirs here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileViewMode {
+    /// A text document with an editor.
+    Editable,
+    /// A text document that is shown, not edited.
+    ReadOnly,
+    /// A text file with no content.
+    Empty,
+    /// A safe message: binary, too large, unreadable or unavailable.
+    Message,
+}
+
+fn file_view_mode(document: &PreviewDocument, has_editor: bool) -> FileViewMode {
+    if !document.is_text() {
+        FileViewMode::Message
+    } else if has_editor {
+        FileViewMode::Editable
+    } else if document.lines.is_empty() {
+        FileViewMode::Empty
+    } else {
+        FileViewMode::ReadOnly
+    }
+}
+
+/// Height of the notice band under the header.
+const NOTICE_BAND_HEIGHT: f32 = 30.0;
+
+/// The words of a notice and the answers it offers.
+fn notice_parts(notice: &Notice) -> (String, &'static [NoticeAction], bool) {
+    match notice {
+        Notice::DiskChanged => (
+            "This file changed on disk.".to_owned(),
+            &[NoticeAction::Reload, NoticeAction::KeepMyEdits],
+            false,
+        ),
+        Notice::Conflict => (
+            "The file changed on disk since you opened it. Overwrite it with your version?"
+                .to_owned(),
+            &[NoticeAction::Overwrite, NoticeAction::CancelOverwrite],
+            false,
+        ),
+        Notice::Deleted => (
+            "This file no longer exists. Save recreates it.".to_owned(),
+            &[],
+            false,
+        ),
+        Notice::SaveFailed(reason) => (
+            format!("Not saved: {}", sanitize_display(reason, 300)),
+            &[NoticeAction::Dismiss],
+            true,
+        ),
+        Notice::NeedsUpdatedHelper => (
+            "Saving needs the updated server helper.".to_owned(),
+            &[],
+            false,
+        ),
+        Notice::KeptRootUnavailable => (
+            crate::unsaved::REASON_KEPT_ROOT_UNAVAILABLE.to_owned(),
+            &[],
+            true,
+        ),
+    }
+}
+
+fn notice_action_label(action: NoticeAction) -> &'static str {
+    match action {
+        NoticeAction::Reload => "Reload",
+        NoticeAction::KeepMyEdits => "Keep my edits",
+        NoticeAction::Overwrite => "Overwrite",
+        NoticeAction::CancelOverwrite => "Cancel",
+        NoticeAction::Dismiss => "Dismiss",
+    }
+}
+
+/// Stable widget id of a notice band action, scoped by the card's focus id.
+pub(crate) fn notice_action_id(card_focus: egui::Id, action: NoticeAction) -> egui::Id {
+    card_focus.with(("notice-action", notice_action_label(action)))
+}
+
+/// The band inside the file view card that says the file changed on disk,
+/// that a save would overwrite, that the file is gone, or why a save failed,
+/// with the actions that answer it.
+fn notice_band_ui(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    notice: &Notice,
+    card_focus: egui::Id,
+    layout: &theme::Layout,
+) -> Option<NoticeAction> {
+    let (text, actions, is_error) = notice_parts(notice);
+    let (fill, tone) = if is_error {
+        (theme::ERROR_TINT, theme::ERROR)
+    } else {
+        (theme::WARNING_TINT, theme::WARNING)
+    };
+    ui.painter().rect_filled(rect, 0.0, fill);
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
+        0.0,
+        tone,
+    );
+    let content = rect.shrink2(egui::vec2(layout.header_padding_x, 0.0));
+    let mut chosen = None;
+    let mut right = ui.new_child(
+        UiBuilder::new()
+            .max_rect(content)
+            .layout(egui::Layout::right_to_left(Align::Center)),
+    );
+    for action in actions.iter().rev() {
+        let answer = theme::ghost_action(
+            &mut right,
+            notice_action_id(card_focus, *action),
+            notice_action_label(*action),
+            false,
+            layout.button_height,
+            fill,
+        );
+        if answer.activated {
+            chosen = Some(*action);
+        }
+    }
+    let left_rect = egui::Rect::from_min_max(
+        content.min,
+        egui::pos2(
+            (right.min_rect().left() - 8.0).max(content.left()),
+            content.bottom(),
+        ),
+    );
+    let mut left = ui.new_child(
+        UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+    );
+    left.add(
+        egui::Label::new(
+            RichText::new(&text)
+                .font(FontId::proportional(11.0))
+                .color(tone),
+        )
+        .truncate(),
+    )
+    .on_hover_text(text);
+    chosen
+}
+
+/// The dot that says the document has unsaved changes. A shape, not only a
+/// color, with the same words as its tooltip and its accessible name.
+fn paint_unsaved_dot(ui: &mut Ui, id: egui::Id) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+    let response = ui.interact(rect, id, Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), 3.5, theme::WARNING);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, UNSAVED_CHANGES_LABEL));
+    response.on_hover_text(UNSAVED_CHANGES_LABEL);
+}
+
+/// Name of the unsaved-changes indicator.
+pub const UNSAVED_CHANGES_LABEL: &str = "Unsaved changes";
 
 /// Empty space between the folders target and the source-control target.
 const HEADER_ICON_GAP: f32 = 4.0;
@@ -2836,8 +6020,9 @@ fn root_name_width(
     spacing: f32,
     icon_extent: f32,
     show_icon: bool,
+    extra_reserve: f32,
 ) -> f32 {
-    let reserve = header_icon_reserve(icon_extent, spacing, show_icon);
+    let reserve = header_icon_reserve(icon_extent, spacing, show_icon) + extra_reserve;
     let name_left = label_right + spacing;
     let name_right = content_right - reserve;
     (name_right - name_left).max(0.0)
@@ -3147,7 +6332,7 @@ fn paint_status_dot(
     pointer_in_strip
 }
 
-fn paint_card_header(ui: &Ui, rect: egui::Rect, layout: &theme::Layout, fill: Color32) {
+pub(crate) fn paint_card_header(ui: &Ui, rect: egui::Rect, layout: &theme::Layout, fill: Color32) {
     let radius = CornerRadius {
         nw: layout.card_radius,
         ne: layout.card_radius,
@@ -3168,12 +6353,12 @@ fn paint_card_header(ui: &Ui, rect: egui::Rect, layout: &theme::Layout, fill: Co
 ///
 /// The image keeps the default white tint, so the upstream artwork is drawn
 /// exactly as shipped in every row state.
-fn paint_entry_icon(ui: &Ui, center: egui::Pos2, icon: explorer_icons::IconId) {
+pub(crate) fn paint_entry_icon(ui: &Ui, center: egui::Pos2, icon: explorer_icons::IconId) {
     let rect = egui::Rect::from_center_size(center, egui::Vec2::splat(ENTRY_ICON_SIZE));
     egui::Image::from_bytes(icon.uri(), icon.bytes()).paint_at(ui, rect);
 }
 
-fn tone_strip(
+pub(crate) fn tone_strip(
     ui: &mut Ui,
     layout: &theme::Layout,
     height: f32,
@@ -3218,11 +6403,20 @@ fn tone_strip(
 }
 
 fn preview_meta(document: &PreviewDocument, compact: bool) -> String {
-    let size = document
-        .size
+    preview_meta_with(document, compact, document.line_count(), document.size)
+}
+
+/// The meta line for a document whose line count and size are not the loaded
+/// ones, as while it is being edited.
+fn preview_meta_with(
+    document: &PreviewDocument,
+    compact: bool,
+    line_count: usize,
+    size: Option<u64>,
+) -> String {
+    let size = size
         .map(theme::format_bytes)
         .unwrap_or_else(|| "size unknown".to_owned());
-    let line_count = document.line_count();
     let lines = if line_count == 1 {
         "1 line".to_owned()
     } else {
@@ -3290,8 +6484,6 @@ fn preview_empty_card(ui: &mut Ui, document: &PreviewDocument, _layout: &theme::
 }
 
 fn preview_code_ui(ui: &mut Ui, document: &PreviewDocument) {
-    const ROW_HEIGHT: f32 = 18.0;
-    const GUTTER_WIDTH: f32 = 44.0;
     let body_rect = ui.available_rect_before_wrap();
     if body_rect.width() <= GUTTER_WIDTH || body_rect.height() <= 0.0 {
         return;
@@ -3306,56 +6498,74 @@ fn preview_code_ui(ui: &mut Ui, document: &PreviewDocument) {
     );
     let mut code_ui = ui.new_child(UiBuilder::new().max_rect(code_rect));
     code_ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+    // Rows are placed by hand at exactly `ROW_HEIGHT` and the gutter is painted
+    // from the very offset the rows were placed with. `ScrollArea::show_rows`
+    // was the cause of a bug here: it sizes its rows from the item spacing in
+    // effect when it is called (the theme's 6 points) while the rows were
+    // painted with none, so it asked for a quarter too few of them and the text
+    // ended above the bottom of the viewport while the gutter, which counts in
+    // `ROW_HEIGHT`, kept numbering lines. And the offset the scroll area returns
+    // after the frame is one scroll step ahead of the rows painted in it, so
+    // the gutter drifted from the text while scrolling.
     let output = ScrollArea::both()
         .id_salt("made-preview-code")
         .auto_shrink([false, false])
-        .show_rows(
-            &mut code_ui,
-            ROW_HEIGHT,
-            document.lines.len(),
-            |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for index in range {
-                    let line = &document.lines[index];
-                    let mut job = LayoutJob::default();
-                    job.wrap.max_width = f32::INFINITY;
-                    if line.spans.is_empty() {
+        .show_viewport(&mut code_ui, |ui, viewport| {
+            let total = document.lines.len();
+            ui.set_min_height(total as f32 * ROW_HEIGHT);
+            let origin = ui.max_rect().min;
+            let first = ((viewport.min.y / ROW_HEIGHT).floor().max(0.0) as usize).min(total);
+            let last = (((viewport.max.y / ROW_HEIGHT).ceil().max(0.0) as usize) + 1).min(total);
+            for (index, line) in document.lines.iter().enumerate().take(last).skip(first) {
+                let mut job = LayoutJob::default();
+                job.wrap.max_width = f32::INFINITY;
+                if line.spans.is_empty() {
+                    job.append(
+                        " ",
+                        0.0,
+                        TextFormat {
+                            font_id: FontId::monospace(13.0),
+                            color: theme::TEXT_SECONDARY,
+                            line_height: Some(ROW_HEIGHT),
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    for span in &line.spans {
+                        let color = Color32::from_rgb(span.color[0], span.color[1], span.color[2]);
                         job.append(
-                            " ",
+                            &span.text,
                             0.0,
                             TextFormat {
                                 font_id: FontId::monospace(13.0),
-                                color: theme::TEXT_SECONDARY,
+                                color,
+                                italics: span.italic,
+                                underline: if span.underline {
+                                    Stroke::new(1.0, color)
+                                } else {
+                                    Stroke::NONE
+                                },
                                 line_height: Some(ROW_HEIGHT),
                                 ..Default::default()
                             },
                         );
-                    } else {
-                        for span in &line.spans {
-                            let color =
-                                Color32::from_rgb(span.color[0], span.color[1], span.color[2]);
-                            job.append(
-                                &span.text,
-                                0.0,
-                                TextFormat {
-                                    font_id: FontId::monospace(13.0),
-                                    color,
-                                    italics: span.italic,
-                                    underline: if span.underline {
-                                        Stroke::new(1.0, color)
-                                    } else {
-                                        Stroke::NONE
-                                    },
-                                    line_height: Some(ROW_HEIGHT),
-                                    ..Default::default()
-                                },
-                            );
-                        }
                     }
-                    ui.add(Label::new(job).selectable(false));
                 }
-            },
-        );
+                let row = egui::Rect::from_min_size(
+                    egui::pos2(origin.x, origin.y + index as f32 * ROW_HEIGHT),
+                    egui::vec2(code_rect.width(), ROW_HEIGHT),
+                );
+                // `put` would center the line in its row, hiding the start of
+                // a long one; a line starts at the gutter edge.
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(row)
+                        .layout(egui::Layout::left_to_right(Align::Center)),
+                    |ui| ui.add(Label::new(job).selectable(false)),
+                );
+            }
+            viewport.min.y
+        });
 
     // The gutter is painted after the code viewport and is clipped to its own
     // fixed column, so horizontal code scrolling never moves line numbers.
@@ -3368,7 +6578,7 @@ fn preview_code_ui(ui: &mut Ui, document: &PreviewDocument) {
         ],
         Stroke::new(1.0, theme::BORDER_HEADER),
     );
-    let offset = output.state.clamped_offset().y;
+    let offset = output.inner;
     let first = ((offset / ROW_HEIGHT).floor() as isize - 1).max(0) as usize;
     let visible = (gutter_rect.height() / ROW_HEIGHT).ceil() as usize + 3;
     let last = (first + visible).min(document.lines.len());
@@ -3385,24 +6595,6 @@ fn preview_code_ui(ui: &mut Ui, document: &PreviewDocument) {
             theme::TEXT_TERTIARY,
         );
     }
-}
-
-fn preview_shortcut_action_from_input(ctx: &egui::Context) -> Option<PreviewAction> {
-    let events = ctx.input(|input| input.events.clone());
-    for event in events {
-        if let egui::Event::Key {
-            key,
-            pressed: true,
-            modifiers,
-            ..
-        } = event
-        {
-            if let Some(action) = preview_shortcut_action(key, modifiers) {
-                return Some(action);
-            }
-        }
-    }
-    None
 }
 
 fn preview_kind_heading(kind: PreviewKind) -> &'static str {
@@ -3447,6 +6639,19 @@ pub enum RemoteExplorerAction {
     Select(made_remote::protocol::RemotePath),
     SelectGit(made_remote::protocol::RemotePath),
     OpenPreview(made_remote::protocol::RemotePath),
+    /// A row of `Merge Changes`: its file is opened where its conflict markers
+    /// are.
+    OpenConflicted(made_remote::protocol::RemotePath),
+    /// A row of a git view section other than the merge one: its change is
+    /// shown as a diff.
+    OpenChange {
+        path: made_remote::protocol::RemotePath,
+        /// The section the row is listed under.
+        title: &'static str,
+        /// The previous path of a staged rename.
+        original: Option<made_remote::protocol::RemotePath>,
+        deleted: bool,
+    },
     RetryRoot,
 }
 
@@ -3472,6 +6677,40 @@ pub struct RemoteExplorerCache {
     key: Option<(made_remote::protocol::RemotePath, u64)>,
     rows: RemoteRows,
     file_marks: std::collections::HashMap<made_remote::protocol::RemotePath, Vec<ChangeKind>>,
+    /// The rows as the file operations see them, by display path.
+    ops_rows: Vec<TreeRow>,
+    /// The exact remote path of every listed row and of the root, by display
+    /// path: what an operation on a row is sent as.
+    paths: std::collections::HashMap<PathBuf, made_remote::protocol::RemotePath>,
+    /// The environment a remote file operation passes where a local one
+    /// passes its guard; never used to reach a file.
+    env: Option<OpsEnv>,
+}
+
+impl RemoteExplorerCache {
+    /// The exact remote path behind the display path of a listed row or the
+    /// root.
+    #[must_use]
+    pub fn remote_path(&self, path: &Path) -> Option<made_remote::protocol::RemotePath> {
+        self.paths.get(path).cloned()
+    }
+}
+
+/// What a remote explorer frame offers beyond the tree: the branch list of
+/// the head line, the file operations and Undo.
+#[derive(Default)]
+pub struct RemoteExplorerExtras<'a> {
+    pub branches: Option<&'a mut BranchSwitcher>,
+    pub file_ops: Option<RemoteOpsContext<'a>>,
+    /// Undo in the git view, answered by the server.
+    pub discards: Option<&'a mut crate::discard_support::RemoteDiscards>,
+}
+
+/// What the remote explorer needs to offer file operations in one frame.
+pub struct RemoteOpsContext<'a> {
+    pub ops: &'a mut ExplorerFileOps,
+    /// Whether deleting a path would throw away unsaved edits.
+    pub loses_unsaved: &'a dyn Fn(&Path) -> bool,
 }
 
 impl ExplorerRowSource for RemoteRows {
@@ -3520,7 +6759,36 @@ pub fn remote_explorer_ui(
     options: RemoteExplorerOptions,
     cache: &mut RemoteExplorerCache,
 ) -> Vec<RemoteExplorerAction> {
+    remote_explorer_ui_with(
+        ui,
+        root,
+        projection,
+        layout,
+        options,
+        cache,
+        RemoteExplorerExtras::default(),
+    )
+}
+
+/// [`remote_explorer_ui`] with the branch list of the head line. The list is
+/// the same card as the local one; what it asks for is run on the server by
+/// the owning tab.
+pub fn remote_explorer_ui_with(
+    ui: &mut Ui,
+    root: &made_remote::protocol::RemotePath,
+    projection: &crate::remote_workspace::WorkspaceProjection,
+    layout: &theme::Layout,
+    options: RemoteExplorerOptions,
+    cache: &mut RemoteExplorerCache,
+    extras: RemoteExplorerExtras<'_>,
+) -> Vec<RemoteExplorerAction> {
     use crate::remote_workspace::{ExplorerMode, Freshness};
+    let RemoteExplorerExtras {
+        branches,
+        file_ops,
+        discards,
+    } = extras;
+    let card_width = ui.available_width();
 
     let scope = options.scope;
     let native_backdrop = options.native_backdrop;
@@ -3578,6 +6846,25 @@ pub fn remote_explorer_ui(
                     0,
                 );
             }
+            cache.ops_rows.clear();
+            cache.paths.clear();
+            cache.paths.insert(
+                crate::explorer_file_ops::remote_display_path(header_root),
+                header_root.clone(),
+            );
+            for row in &cache.rows.rows {
+                let display = crate::explorer_file_ops::remote_display_path(&row.path);
+                cache.paths.insert(display.clone(), row.path.clone());
+                cache.ops_rows.push(TreeRow {
+                    path: display,
+                    name: row.name.clone(),
+                    depth: row.depth,
+                    kind: row.kind,
+                    expanded: row.expanded,
+                    selected: row.selected,
+                    error: None,
+                });
+            }
             cache.key = Some(cache_key);
         }
         match directory {
@@ -3602,7 +6889,29 @@ pub fn remote_explorer_ui(
             }
         }
     };
-    let git = git_open.then(|| remote_git_body(root, git_view, projection.git_selected.as_ref()));
+    let mut discards = discards.map(crate::discard_support::RemoteDiscards::parts_mut);
+    let discard_rows = discards.as_ref().map_or(&[][..], |(_, rows)| *rows);
+    let git = git_open.then(|| {
+        remote_git_body(
+            root,
+            git_view,
+            projection.git_selected.as_ref(),
+            discard_rows,
+        )
+    });
+    let discard_notice = discards
+        .as_ref()
+        .filter(|_| git_open)
+        .and_then(|(state, rows)| {
+            state
+                .surface(&|row| rows.iter().any(|candidate| candidate.row_ref() == *row))
+                .notice
+        });
+    if !git_open {
+        if let Some((state, _)) = discards.as_mut() {
+            state.cancel();
+        }
+    }
     let view = ExplorerCardView {
         git_open,
         show_icon,
@@ -3615,8 +6924,90 @@ pub fn remote_explorer_ui(
         git,
         scroll_to_selection: false,
         retry_available: allow_root_retry,
+        branch_ids: branches
+            .as_ref()
+            .filter(|_| git_open)
+            .map(|_| BranchIds::new(scope)),
+        branch_notice: branches
+            .as_ref()
+            .and_then(|branches| branches.notice().map(str::to_owned)),
+        discard_notice,
     };
-    let result = explorer_card_ui(ui, &view, scope, native_backdrop, layout);
+    let ops_root = crate::explorer_file_ops::remote_display_path(header_root);
+    let ops_selection = projection
+        .selected
+        .as_ref()
+        .map(crate::explorer_file_ops::remote_display_path);
+    if cache.env.is_none() {
+        cache.env = OpsEnv::for_remote();
+    }
+    let mut file_ops = file_ops;
+    if git_open {
+        // Files only: the git view offers no file operations.
+        if let Some(context) = file_ops.as_mut() {
+            context.ops.close_transient();
+        }
+    }
+    let result = {
+        let mut frame = file_ops
+            .as_mut()
+            .filter(|_| !git_open && !root_failed)
+            .map(|context| OpsFrame {
+                ops: &mut *context.ops,
+                env: cache.env.as_ref(),
+                rows: &cache.ops_rows,
+                root: &ops_root,
+                loses_unsaved: context.loses_unsaved,
+                selection: ops_selection.as_deref(),
+                scope,
+            });
+        let mut discard =
+            discards
+                .as_mut()
+                .filter(|_| git_open)
+                .map(|(state, rows)| DiscardFrame {
+                    state,
+                    rows,
+                    ids: DiscardIds::new(scope),
+                    gate_busy: false,
+                });
+        let result = explorer_card_ui(
+            ui,
+            &view,
+            scope,
+            native_backdrop,
+            layout,
+            frame.as_mut(),
+            discard.as_mut(),
+        );
+        if let Some(frame) = frame.as_mut() {
+            frame.overlays_ui(ui.ctx());
+        }
+        result
+    };
+    if result.discard_notice_dismissed {
+        if let Some((state, _)) = discards.as_mut() {
+            state.dismiss_result();
+        }
+    }
+    if let Some(branches) = branches {
+        if result.branch_notice_dismissed {
+            branches.dismiss_notice();
+        }
+        match result.head.filter(|_| git_open) {
+            Some(head) => {
+                if head.activated {
+                    let pointer = ui.input(|input| input.pointer.any_click());
+                    branches.toggle_from(pointer);
+                }
+                if branches.is_open() {
+                    let width = (card_width - 16.0).clamp(180.0, 320.0);
+                    branches.popup_ui(ui.ctx(), &BranchIds::new(scope), head.rect, width);
+                }
+            }
+            None => branches.close(),
+        }
+    }
     let mut actions = Vec::new();
     if projection.mode == ExplorerMode::Git && !show_icon {
         actions.push(RemoteExplorerAction::SetMode(ExplorerMode::Files));
@@ -3667,7 +7058,21 @@ pub fn remote_explorer_ui(
         {
             actions.push(RemoteExplorerAction::SelectGit(row.path.clone()));
             if !row.directory {
-                actions.push(RemoteExplorerAction::OpenPreview(row.path.clone()));
+                let title = git_view
+                    .and_then(|git| git.groups.get(group_index))
+                    .map_or("", |group| group.title);
+                actions.push(if title == GROUP_MERGE {
+                    RemoteExplorerAction::OpenConflicted(row.path.clone())
+                } else if title.is_empty() {
+                    RemoteExplorerAction::OpenPreview(row.path.clone())
+                } else {
+                    RemoteExplorerAction::OpenChange {
+                        path: row.path.clone(),
+                        title,
+                        original: row.original.clone(),
+                        deleted: row.kind == made_remote::git::ChangeKind::Deleted,
+                    }
+                });
             }
         }
     }
@@ -3878,6 +7283,7 @@ fn remote_git_body(
     root: &made_remote::protocol::RemotePath,
     git_view: Option<&crate::remote_workspace::RemoteGitView>,
     selected: Option<&made_remote::protocol::RemotePath>,
+    discard_rows: &[RowView],
 ) -> GitBodyView {
     use crate::remote_workspace::Freshness;
     let Some(git) = git_view else {
@@ -3889,6 +7295,7 @@ fn remote_git_body(
         };
     };
     let mut groups = Vec::new();
+    let mut next = 0;
     for group in &git.groups {
         if group.rows.is_empty() {
             continue;
@@ -3897,6 +7304,12 @@ fn remote_git_body(
             .rows
             .iter()
             .map(|row| {
+                // The discard row of exactly this row, or none.
+                let undo = discard_rows
+                    .get(next)
+                    .is_some_and(|discard| discard.is_server_row(group.title, &row.path))
+                    .then_some(next);
+                next += 1;
                 let name = remote_relative_text(root, &row.path);
                 let name = if name.is_empty() {
                     remote_file_name(&row.path)
@@ -3918,6 +7331,7 @@ fn remote_git_body(
                         .original
                         .as_ref()
                         .map(|path| remote_relative_text(root, path)),
+                    undo,
                 }
             })
             .collect();
@@ -4012,9 +7426,7 @@ fn remote_root_name(path: &made_remote::protocol::RemotePath) -> String {
 }
 
 pub(crate) fn remote_path_text(path: &made_remote::protocol::RemotePath) -> String {
-    path.to_utf8()
-        .map(str::to_owned)
-        .unwrap_or_else(|_| String::from_utf8_lossy(path.as_bytes()).into_owned())
+    crate::explorer_file_ops::remote_marked_text(path)
 }
 
 pub(crate) fn remote_file_name(path: &made_remote::protocol::RemotePath) -> String {
@@ -4094,11 +7506,11 @@ mod tests {
 
     #[test]
     fn root_name_width_stops_before_the_icon_and_its_gap() {
-        let width = root_name_width(80.0, 200.0, 8.0, 24.0, true);
+        let width = root_name_width(80.0, 200.0, 8.0, 24.0, true, 0.0);
         assert_eq!(width, 200.0 - 52.0 - 8.0 - 80.0 - 8.0);
         assert!(width + 80.0 + 8.0 <= 200.0 - 52.0 - 8.0);
-        assert_eq!(root_name_width(80.0, 200.0, 8.0, 24.0, false), 112.0);
-        assert_eq!(root_name_width(190.0, 200.0, 8.0, 24.0, true), 0.0);
+        assert_eq!(root_name_width(80.0, 200.0, 8.0, 24.0, false, 0.0), 112.0);
+        assert_eq!(root_name_width(190.0, 200.0, 8.0, 24.0, true, 0.0), 0.0);
     }
 
     #[test]
@@ -4377,6 +7789,9 @@ mod tests {
 
     #[test]
     fn attached_linked_worktree_header_uses_the_folder_name_not_the_branch() {
+        if crate::isolated_home::isolated("explorer_view::tests::attached_linked_worktree_header_uses_the_folder_name_not_the_branch") {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = temp.path().join("main");
         let linked = temp.path().join("checkout-dir");
@@ -5694,6 +9109,9 @@ mod tests {
 
     #[test]
     fn new_file_rows_show_a_success_dot_including_inside_an_untracked_directory() {
+        if crate::isolated_home::isolated("explorer_view::tests::new_file_rows_show_a_success_dot_including_inside_an_untracked_directory") {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let run_git = |args: &[&str]| {
@@ -6277,6 +9695,357 @@ mod tests {
         pane
     }
 
+    fn settle(pane: &mut ExplorerPane, log: &mut DiagnosticLog) {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            pane.tick(log);
+            let idle = pane.reload_queue.is_empty()
+                && pane.tree.as_ref().unwrap().loading_dirs().next().is_none();
+            if idle || Instant::now() > end {
+                assert!(idle, "timed out");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn crowded_pane(root: &Path, log: &mut DiagnosticLog, count: usize) -> (ExplorerPane, PathBuf) {
+        let p = root.join("p");
+        let mut dirs = vec![p.clone()];
+        for n in 0..count {
+            let dir = p.join(format!("d{n:03}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("old.txt"), "o").unwrap();
+            dirs.push(dir);
+        }
+        let mut pane = unwatched_pane(root, log);
+        for dir in dirs {
+            pane.toggle_dir(dir);
+            settle(&mut pane, log);
+        }
+        (pane, p)
+    }
+
+    fn replace_crowd(root: &Path, p: &Path) {
+        fs::rename(p, root.parent().unwrap().join("away")).unwrap();
+        for n in 0..100 {
+            let dir = p.join(format!("d{n:03}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("new.txt"), "n").unwrap();
+        }
+    }
+
+    fn stale_rows(pane: &ExplorerPane) -> (usize, usize) {
+        let rows = pane.tree.as_ref().unwrap().rows();
+        let count = |name| rows.iter().filter(|r| r.name == name).count();
+        (count("old.txt"), count("new.txt"))
+    }
+
+    #[test]
+    fn a_created_burst_over_more_folders_than_one_tick_reloads_them_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let (mut pane, p) = crowded_pane(&root, &mut log, 100);
+        assert_eq!(stale_rows(&pane), (100, 0));
+        replace_crowd(&root, &p);
+        let generation = pane.generation;
+        pane.apply_tree_events(vec![WatchEvent::created(&p, generation)], &mut log);
+        settle(&mut pane, &mut log);
+        assert_eq!(stale_rows(&pane), (0, 100));
+    }
+
+    #[test]
+    fn a_rescan_over_more_folders_than_one_tick_reloads_them_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let (mut pane, p) = crowded_pane(&root, &mut log, 100);
+        replace_crowd(&root, &p);
+        let generation = pane.generation;
+        pane.apply_tree_events(vec![WatchEvent::rescan(&root, generation)], &mut log);
+        settle(&mut pane, &mut log);
+        assert_eq!(stale_rows(&pane), (0, 100));
+    }
+
+    #[test]
+    fn the_reload_backlog_is_bounded_per_tick_deduplicated_and_dropped_with_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let (mut pane, p) = crowded_pane(&root, &mut log, 100);
+        let generation = pane.generation;
+        let burst = vec![WatchEvent::created(&p, generation); 3];
+        pane.apply_tree_events(burst, &mut log);
+        assert_eq!(pane.reload_queue.len(), 102, "each folder once");
+        pane.apply_tree_events(vec![WatchEvent::rescan(&root, generation)], &mut log);
+        assert_eq!(pane.reload_queue.len(), 102, "a rescan adds nothing new");
+        pane.drain_reload_queue();
+        assert_eq!(pane.reload_queue.len(), 102 - MAX_RELOAD_DIRS_PER_EVENT);
+        assert!(pane.has_pending_reloads());
+        // Work that arrives later goes behind, so it cannot starve the rest.
+        let last = pane.reload_queue.back().cloned().unwrap();
+        pane.apply_tree_events(
+            vec![WatchEvent::created(root.join("zz"), generation)],
+            &mut log,
+        );
+        assert_eq!(pane.reload_queue.back(), Some(&root));
+        assert_eq!(
+            pane.reload_queue.get(pane.reload_queue.len() - 2),
+            Some(&last)
+        );
+        pane.install_root(&root);
+        assert!(pane.reload_queue.is_empty() && !pane.has_pending_reloads());
+    }
+
+    /// A worker that accepts 64 jobs and never runs them, so a stall is exact.
+    fn stalled_worker() -> TreeWorker {
+        let (jobs, job_rx) = mpsc::sync_channel::<TreeJob>(64);
+        std::mem::forget(job_rx);
+        let (_result_tx, results) = mpsc::sync_channel::<TreeResult>(1);
+        TreeWorker { jobs, results }
+    }
+
+    #[test]
+    fn a_stalled_worker_never_makes_the_drain_drop_a_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let (mut pane, p) = crowded_pane(&root, &mut log, 200);
+        pane.tree_worker = stalled_worker();
+        let generation = pane.generation;
+        pane.apply_tree_events(vec![WatchEvent::created(&p, generation)], &mut log);
+        for _ in 0..6 {
+            pane.drain_reload_queue();
+        }
+        let waiting = pane.reload_queue.clone();
+        pane.drain_reload_queue();
+        assert_eq!(pane.reload_queue, waiting, "no start while requests wait");
+        let loading = pane.tree.as_ref().unwrap().loading_dirs().count();
+        assert_eq!(
+            loading,
+            MAX_PENDING_TREE_LOADS + pane.pending_tree_loads.len(),
+            "every folder marked loading has a request in the worker or waiting"
+        );
+        assert_eq!(pane.pending_tree_loads.len(), MAX_PENDING_TREE_LOADS);
+        assert_eq!(
+            pane.reload_queue.len(),
+            202 - 2 * MAX_RELOAD_DIRS_PER_EVENT,
+            "the drain stopped while requests were waiting"
+        );
+    }
+
+    #[test]
+    fn a_dropped_load_unmarks_the_folder_and_asks_for_it_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let mut pane = unwatched_pane(&root, &mut log);
+        pane.tree_worker = TreeWorker::blocked();
+        let dirs: Vec<PathBuf> = (0..=MAX_PENDING_TREE_LOADS)
+            .map(|n| root.join(format!("d{n:03}")))
+            .collect();
+        for dir in &dirs {
+            fs::create_dir(dir).unwrap();
+            pane.queue_load(dir.clone());
+        }
+        let tree = pane.tree.as_ref().unwrap();
+        assert_eq!(tree.loading_dirs().count(), MAX_PENDING_TREE_LOADS);
+        assert!(
+            !tree.is_loading(&dirs[0]),
+            "the dropped folder is not stuck"
+        );
+        assert_eq!(pane.reload_queue.front(), Some(&dirs[0]));
+    }
+
+    #[test]
+    fn the_drain_skips_folders_that_are_neither_listed_nor_expanded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let mut pane = unwatched_pane(&root, &mut log);
+        let gone = root.join("gone");
+        pane.reload_queue.push_back(gone.clone());
+        pane.drain_reload_queue();
+        assert!(pane.reload_queue.is_empty());
+        let tree = pane.tree.as_ref().unwrap();
+        assert!(!tree.is_loading(&gone) && tree.listing(&gone).is_none());
+    }
+
+    #[test]
+    fn a_backlog_asks_for_a_repaint_from_the_tree_even_with_no_file_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let mut pane = unwatched_pane(&root, &mut log);
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        pane.set_ui_scope(egui::Id::unique("backlog-repaint"));
+        let mut delay = |pane: &mut ExplorerPane| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 620.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                pane.tree_ui(ui, &mut log, &theme::Layout::for_window(900.0, 620.0));
+            });
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        delay(&mut pane);
+        delay(&mut pane);
+        assert!(
+            delay(&mut pane) > Duration::from_secs(60),
+            "idle pane asks for nothing"
+        );
+        pane.reload_queue.push_back(root.clone());
+        let request = pane.tree.as_mut().unwrap().begin_load(&root).unwrap();
+        let guard = pane.tree.as_ref().unwrap().path_guard().clone();
+        pane.pending_tree_loads.offer(request, guard);
+        // A folder marked loading animates; keep the check about the backlog.
+        pane.tree.as_mut().unwrap().cancel_load(&root);
+        delay(&mut pane);
+        let gated = delay(&mut pane);
+        assert!(
+            gated > Duration::ZERO && gated <= Duration::from_millis(200),
+            "gated by the worker: a slow poll, got {gated:?}"
+        );
+        pane.pending_tree_loads.take();
+        assert_eq!(delay(&mut pane), Duration::ZERO, "it can progress");
+    }
+
+    #[test]
+    fn a_dropped_first_load_still_opens_its_folder_once_the_worker_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let (mut pane, p) = crowded_pane(&root, &mut log, 200);
+        pane.tree_worker = stalled_worker();
+        let generation = pane.generation;
+        pane.apply_tree_events(vec![WatchEvent::created(&p, generation)], &mut log);
+        for _ in 0..3 {
+            pane.drain_reload_queue();
+        }
+        let clicked: Vec<PathBuf> = (0..70).map(|n| root.join(format!("q{n:02}"))).collect();
+        for dir in &clicked {
+            fs::create_dir(dir).unwrap();
+            pane.toggle_dir(dir.clone());
+        }
+        // The jobs the stalled worker took are gone with it.
+        let waiting: Vec<PathBuf> = pane
+            .pending_tree_loads
+            .jobs
+            .iter()
+            .map(|(request, _)| request.dir().to_path_buf())
+            .collect();
+        let lost: Vec<PathBuf> = pane
+            .tree
+            .as_ref()
+            .unwrap()
+            .loading_dirs()
+            .filter(|dir| !waiting.iter().any(|w| w == dir))
+            .map(Path::to_path_buf)
+            .collect();
+        for dir in lost {
+            pane.tree.as_mut().unwrap().cancel_load(&dir);
+        }
+        pane.tree_worker = TreeWorker::start();
+        settle(&mut pane, &mut log);
+        let tree = pane.tree.as_ref().unwrap();
+        for dir in &clicked {
+            assert!(tree.is_loaded(dir) && tree.is_expanded(dir), "{dir:?}");
+        }
+    }
+
+    #[test]
+    fn a_requeued_folder_is_not_queued_twice() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let mut pane = unwatched_pane(&root, &mut log);
+        pane.tree_worker = TreeWorker::blocked();
+        let dirs: Vec<PathBuf> = (0..=MAX_PENDING_TREE_LOADS)
+            .map(|n| root.join(format!("d{n:03}")))
+            .collect();
+        pane.reload_queue.push_back(dirs[0].clone());
+        for dir in &dirs {
+            fs::create_dir(dir).unwrap();
+            pane.queue_load(dir.clone());
+        }
+        assert_eq!(
+            pane.reload_queue.iter().filter(|d| **d == dirs[0]).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn skipped_entries_do_not_use_up_the_budget_of_a_tick() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("r");
+        fs::create_dir(&root).unwrap();
+        let mut log = DiagnosticLog::new();
+        let mut pane = unwatched_pane(&root, &mut log);
+        for n in 0..(2 * MAX_RELOAD_DIRS_PER_EVENT) {
+            pane.reload_queue.push_back(root.join(format!("gone{n}")));
+        }
+        pane.reload_queue.push_back(root.clone());
+        pane.drain_reload_queue();
+        assert!(pane.reload_queue.is_empty());
+        assert!(pane.tree.as_ref().unwrap().is_loading(&root));
+    }
+
+    #[test]
+    fn a_refused_background_reload_leaves_the_open_file_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut pane, _log, _file) = pane_with_open_file(temp.path(), "open.txt", "text");
+        let root = pane.root.clone().unwrap();
+        fs::write(root.join("a"), "now a file").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let before = pane.preview.error.clone();
+        for dir in [root.join("a/b"), outside.path().join("b")] {
+            pane.queue_reload(dir);
+            assert_eq!(pane.preview.error, before);
+        }
+    }
+
+    #[test]
+    fn a_new_root_forgets_the_reloads_the_old_one_asked_for() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("first.txt"), "1").unwrap();
+        let mut log = DiagnosticLog::new();
+        let mut pane = unwatched_pane(temp.path(), &mut log);
+        let root = pane.root.clone().expect("root");
+        pane.tree_worker = TreeWorker::blocked();
+        pane.queue_reload(root.clone());
+        pane.queue_reload(root.clone());
+        assert!(pane.reload_after.contains(&root));
+
+        // The same folder as a new root is listed once, not once more for
+        // what its predecessor waited for.
+        pane.tree_worker = TreeWorker::start();
+        pane.install_root(&root);
+        assert!(pane.reload_after.is_empty());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !pane.is_root_ready() {
+            pane.tick(&mut log);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let tree = pane.tree.as_ref().unwrap();
+        assert!(tree.is_loaded(&root) && !tree.is_loading(&root));
+    }
+
     #[test]
     fn tree_queue_saturation_keeps_cached_rows_and_does_not_install_errors() {
         let temp = tempfile::tempdir().unwrap();
@@ -6523,7 +10292,11 @@ mod tests {
         assert!(text.contains("Close"));
         assert!(text.contains("Refresh"));
         assert!(text.contains("Copy path"));
-        assert!(text.contains("read-only"));
+        assert!(text.contains("Save"), "a writable file is editable");
+        assert!(
+            !text.contains("read-only"),
+            "a writable file shows no read-only label"
+        );
         assert!(!text.contains("Select a file"));
     }
 
@@ -6628,7 +10401,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_preview_keeps_close_and_read_only_reachable() {
+    fn compact_preview_keeps_save_and_close_reachable() {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("compact.rs");
         fs::write(&file, "fn main() {}\n").unwrap();
@@ -6652,8 +10425,9 @@ mod tests {
         });
         output.textures_delta.clear();
         let text = output_text(&output);
-        assert!(text.contains("PREVIEW"));
-        assert!(text.contains("read-only"));
+        assert!(text.contains("EDITOR"));
+        assert!(text.contains("Save"));
+        assert!(!text.contains("read-only"));
         assert!(text.contains("Close"));
         assert!(text.contains("…"));
         assert!(ctx
@@ -7019,6 +10793,8 @@ mod tests {
             claude: None,
             mode: ExplorerMode::Files,
             cleanup_unconfirmed: false,
+            delete: None,
+            branch_write: None,
         }
     }
 
@@ -7170,6 +10946,7 @@ mod tests {
             subject: None,
             linked_worktree: false,
             worktree_name: Some("PlantSuite".to_owned()),
+            toplevel: None,
             groups: vec![crate::remote_workspace::RemoteGitGroup {
                 title: crate::worktree::GROUP_CHANGES,
                 rows: vec![crate::remote_workspace::RemoteGitRow {
@@ -7276,6 +11053,130 @@ mod tests {
             "preview must not paint SSH chrome: {text:?}"
         );
     }
+    /// The document stays as it is, and after a second a mark in the thin row
+    /// says that it is being read.
+    #[test]
+    fn a_document_read_again_for_long_has_a_mark_and_nothing_moves() {
+        let text = "# Title\n\nSome words.\n";
+        let path = PathBuf::from("a.md");
+        let size = text.len() as u64;
+        let document = PreviewDocument::from_text(path, text, size, &Highlighter::new());
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let layout = theme::Layout::for_window(1280.0, 800.0);
+        let focus = egui::Id::unique("reading-mark-test");
+        let mut view = RenderedView::new(MarkupKind::Markdown);
+        view.set_debounce(std::time::Duration::ZERO);
+        view.set_source(text, RootGeneration::INITIAL);
+        let mut mode = DocMode::Rendered;
+        // Whether the mark shows at a time, and every text and where it is.
+        let mut frame = |time: f64, loading: bool, mode: &mut DocMode| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                let card = FileViewCard {
+                    base: PreviewCardState {
+                        path_name: Some("a.md"),
+                        path_full: Some("/work/a.md"),
+                        document: Some(&document),
+                        loading,
+                        error: None,
+                        focus_pending: false,
+                    },
+                    ids: FileViewIds {
+                        base: PreviewCardIds {
+                            focus,
+                            close: focus.with("close"),
+                            refresh: focus.with("refresh"),
+                            copy: focus.with("copy"),
+                        },
+                        save: focus.with("save"),
+                        unsaved: focus.with("unsaved"),
+                        editor: focus.with("editor"),
+                    },
+                    editor: None,
+                    file_size: None,
+                    read_only_label: true,
+                    interactive: true,
+                    paste: &|| None,
+                    notice: None,
+                    media: None,
+                    markup: Some(MarkupParts {
+                        view: &mut view,
+                        mode,
+                        link: &mut None,
+                        raw: None,
+                    }),
+                };
+                let _ = file_view_card_ui(ui, card, &layout);
+            });
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    texts.push((text.galley.job.text.clone(), text.pos));
+                }
+            }
+            let wake = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            let mark = ctx.read_response(focus.with("reading"));
+            (mark.map(|mark| mark.rect), texts, wake)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !frame(0.0, false, &mut mode)
+            .1
+            .iter()
+            .any(|(text, _)| text == "Title")
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        frame(0.1, false, &mut mode);
+        let (mark, before, _) = frame(0.2, false, &mut mode);
+        assert_eq!(mark, None);
+        // `read_response` answers for the frame just run and the one before it,
+        // so each state gets two frames.
+        for (time, shown) in [
+            (10.0, false),
+            (10.5, false),
+            (10.9, false),
+            (11.1, true),
+            (40.0, true),
+        ] {
+            frame(time, true, &mut mode);
+            let (mark, texts, wake) = frame(time + 0.01, true, &mut mode);
+            assert_eq!(mark.is_some(), shown, "at {time}");
+            assert_eq!(texts, before, "at {time}: nothing moves");
+            // Something paints it when its time comes.
+            assert!(wake <= std::time::Duration::from_secs(1), "{wake:?}");
+            if let Some(mark) = mark {
+                let info = texts.iter().find(|(text, _)| text.contains("Markdown"));
+                let info = info.expect("the info text").1;
+                assert!(
+                    mark.right() <= info.x && mark.left() >= 0.0,
+                    "{mark:?} {info:?}"
+                );
+            }
+        }
+        // It is gone when that is over, and the next time counts anew.
+        for (time, loading) in [(41.0, false), (42.0, true), (42.9, true)] {
+            frame(time, loading, &mut mode);
+            let (mark, texts, _) = frame(time + 0.01, loading, &mut mode);
+            assert_eq!((mark, &texts), (None, &before), "at {time}");
+        }
+        frame(43.1, true, &mut mode);
+        assert!(frame(43.11, true, &mut mode).0.is_some());
+        // The source has its own line for that.
+        mode = DocMode::Source;
+        frame(50.0, true, &mut mode);
+        assert!(frame(50.01, true, &mut mode).0.is_none());
+    }
+
     #[test]
     fn remote_git_failure_uses_the_local_unavailable_state_and_keeps_last_rows() {
         use crate::remote_workspace::{
@@ -7294,6 +11195,7 @@ mod tests {
             subject: None,
             linked_worktree: false,
             worktree_name: Some("PlantSuite".to_owned()),
+            toplevel: None,
             groups: Vec::new(),
             freshness: Freshness::Unavailable(made_remote::protocol::ErrorCode::Unavailable),
             folder_marks: std::collections::HashMap::new(),
@@ -7313,6 +11215,7 @@ mod tests {
             subject: None,
             linked_worktree: false,
             worktree_name: Some("PlantSuite".to_owned()),
+            toplevel: None,
             groups: vec![RemoteGitGroup {
                 title: crate::worktree::GROUP_CHANGES,
                 rows: vec![RemoteGitRow {
@@ -7343,6 +11246,7 @@ mod tests {
             subject: None,
             linked_worktree: false,
             worktree_name: Some("PlantSuite".to_owned()),
+            toplevel: None,
             groups: Vec::new(),
             freshness: Freshness::Unavailable(made_remote::protocol::ErrorCode::Unavailable),
             folder_marks: std::collections::HashMap::new(),
@@ -7452,6 +11356,8 @@ mod tests {
             claude: None,
             mode: ExplorerMode::Files,
             cleanup_unconfirmed: false,
+            delete: None,
+            branch_write: None,
         };
         let mut rows = Vec::new();
         collect_remote_rows(
@@ -7499,5 +11405,281 @@ mod tests {
         let text = output_text(&output);
         assert!(text.contains("PlantSuite"), "{text}");
         assert!(!text.contains("vscode"), "{text}");
+    }
+
+    /// A pane with `name` open and loaded, ready for typing.
+    #[test]
+    fn revealing_a_folder_leaves_the_git_view_and_asks_for_the_explorer() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("docs/images")).unwrap();
+        let mut pane = ExplorerPane::new(temp.path(), RootGeneration::INITIAL);
+        let mut log = DiagnosticLog::new();
+        wait_for_root(&mut pane, &mut log);
+        pane.git_header.show_icon = true;
+        pane.source_control_open = true;
+        assert!(pane.source_control_open());
+        let root = pane.root.clone().unwrap();
+        pane.reveal_folder(&root.join("docs/images"));
+        assert!(!pane.source_control_open(), "the file tree shows");
+        assert!(pane.take_reveal_request());
+        assert!(!pane.take_reveal_request(), "once");
+    }
+
+    /// A link of a document kept open after a root change leads inside its own
+    /// root: what the explorer does not show is neither opened nor revealed.
+    #[test]
+    fn a_retained_document_follows_links_only_into_the_current_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("old");
+        fs::create_dir_all(old.join("next/sub")).unwrap();
+        fs::write(old.join("a.md"), "a\n").unwrap();
+        fs::write(old.join("next/b.md"), "b\n").unwrap();
+        let (mut pane, _, _) = pane_with_open_file(&old, "guide.md", "# Guide\n");
+        type_into_editor(&mut pane, "edit");
+        let retained = pane.detach_retained().expect("unsaved edits");
+        let mut pane = ExplorerPane::new(old.join("next"), RootGeneration::new(1));
+        let mut log = DiagnosticLog::new();
+        wait_for_root(&mut pane, &mut log);
+        pane.adopt_retained(retained);
+        let open = pane.preview_path().unwrap().to_path_buf();
+        let mut follow = |raw: &str| {
+            let made_explorer::markup::links::TargetKind::File(file) =
+                made_explorer::markup::links::classify(raw).kind
+            else {
+                panic!("{raw} is no path")
+            };
+            pane.follow_link(LinkActivation::File(file));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pane.link_pending() {
+                assert!(Instant::now() < deadline);
+                pane.poll_link_lookup();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let revealed = pane.take_reveal_request();
+            (
+                pane.take_link_notice(),
+                revealed,
+                pane.prompt_intent().cloned(),
+            )
+        };
+        let outside = Some(LINK_OUTSIDE_FOLDER.to_owned());
+        assert_eq!(follow("a.md"), (outside.clone(), false, None));
+        assert_eq!(follow("."), (outside, false, None));
+        assert_eq!(follow("next/sub"), (None, true, None));
+        let (notice, _, prompt) = follow("next/b.md");
+        assert_eq!(notice, None);
+        assert!(matches!(prompt, Some(Intent::OpenFile(_))));
+        assert_eq!(
+            pane.preview_path(),
+            Some(open.as_path()),
+            "kept until answered"
+        );
+        assert!(pane.has_unsaved_edits());
+    }
+
+    fn pane_with_open_file(
+        temp: &Path,
+        name: &str,
+        content: &str,
+    ) -> (ExplorerPane, DiagnosticLog, PathBuf) {
+        let file = temp.join(name);
+        fs::write(&file, content).unwrap();
+        let mut pane = ExplorerPane::new(temp, RootGeneration::INITIAL);
+        let mut log = DiagnosticLog::new();
+        wait_for_root(&mut pane, &mut log);
+        pane.open_preview(file.clone());
+        wait_for_preview(&mut pane, &mut log);
+        (pane, log, file)
+    }
+
+    fn type_into_editor(pane: &mut ExplorerPane, text: &str) {
+        let editing = pane
+            .file
+            .as_mut()
+            .and_then(|file| file.editing.as_mut())
+            .expect("an editable file");
+        editing.editor.document_mut().text_mut().push_str(text);
+        editing.editor.refresh_modified();
+    }
+
+    fn tick_until(
+        pane: &mut ExplorerPane,
+        log: &mut DiagnosticLog,
+        mut done: impl FnMut(&ExplorerPane) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !done(pane) {
+            pane.tick(log);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(done(pane), "timed out");
+    }
+
+    #[test]
+    fn a_clean_load_that_lands_after_typing_began_still_checks_the_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        // Big enough for the reload to take longer than the typing.
+        let content = "alpha\n".repeat(200_000);
+        let (mut pane, mut log, file) = pane_with_open_file(temp.path(), "a.txt", &content);
+
+        // The disk changes; the pane asks for a clean reload and, before it
+        // answers, the user types.
+        fs::write(&file, "theirs\n".repeat(200_000)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pane.preview_loading() && Instant::now() < deadline {
+            pane.tick(&mut log);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(pane.preview_loading(), "the change asked for a reload");
+        type_into_editor(&mut pane, "mine");
+
+        tick_until(&mut pane, &mut log, |pane| {
+            pane.notice() == Some(&Notice::DiskChanged)
+        });
+        assert!(pane.has_unsaved_edits(), "the edits stay");
+    }
+
+    #[test]
+    fn a_disk_check_the_worker_had_no_room_for_is_asked_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut pane, mut log, file) = pane_with_open_file(temp.path(), "a.txt", "alpha\n");
+        type_into_editor(&mut pane, "mine");
+
+        // A worker that takes nothing: its queue is full from the start.
+        let (jobs, _held) = mpsc::sync_channel::<FileJob>(0);
+        let (_unused, results) = mpsc::channel::<FileEvent>();
+        let session = pane.file.as_mut().unwrap();
+        let real = std::mem::replace(&mut session.worker, FileWorker { jobs, results });
+        // The change is noticed while the check has nowhere to go.
+        fs::write(&file, "theirs\n").unwrap();
+        let noticed = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < noticed {
+            pane.tick(&mut log);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pane.notice().is_none());
+
+        // The real worker is back: the check that did not fit goes out.
+        pane.file.as_mut().unwrap().worker = real;
+        tick_until(&mut pane, &mut log, |pane| {
+            pane.notice() == Some(&Notice::DiskChanged)
+        });
+    }
+
+    #[test]
+    fn activating_a_git_view_row_asks_before_replacing_a_document_with_unsaved_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.txt"), "alpha\n").unwrap();
+        fs::write(root.join("changed.txt"), "beta\n").unwrap();
+        let mut pane = ExplorerPane::new(&root, RootGeneration::INITIAL);
+        let mut log = DiagnosticLog::new();
+        wait_for_root(&mut pane, &mut log);
+        let canonical = pane.root().expect("root").to_path_buf();
+        let a = canonical.join("a.txt");
+        let changed = canonical.join("changed.txt");
+        pane.open_preview(a.clone());
+        wait_for_preview(&mut pane, &mut log);
+        type_into_editor(&mut pane, "mine");
+        pane.apply_git_chrome(ExplorerGitChrome {
+            header: GitHeader {
+                show_icon: true,
+                ..GitHeader::default()
+            },
+            status: Some(GitStatusSnapshot {
+                groups: vec![crate::worktree::GitStatusGroup {
+                    title: crate::worktree::GROUP_CHANGES,
+                    rows: vec![GitStatusRow {
+                        letter: 'M',
+                        kind: ChangeKind::Modified,
+                        path: changed.clone(),
+                        relative: PathBuf::from("changed.txt"),
+                        is_directory: false,
+                        original_relative: None,
+                    }],
+                }],
+                ..Default::default()
+            }),
+            ..ExplorerGitChrome::default()
+        });
+        pane.source_control_open = true;
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        pane.set_ui_scope(egui::Id::unique("git-row-prompt"));
+        let mut render = |pane: &mut ExplorerPane, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 620.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                pane.tree_ui(ui, &mut log, &theme::Layout::for_window(900.0, 620.0));
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let row = text_positions(&render(&mut pane, Vec::new()))
+            .into_iter()
+            .find(|(label, _)| label.contains("changed.txt"))
+            .expect("the changed file is a row of the git view")
+            .1
+            + egui::vec2(6.0, 6.0);
+        let _ = render(&mut pane, vec![egui::Event::PointerMoved(row)]);
+        for pressed in [true, false] {
+            let _ = render(
+                &mut pane,
+                vec![egui::Event::PointerButton {
+                    pos: row,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+
+        assert!(
+            matches!(
+                pane.prompt_intent(),
+                Some(Intent::OpenDiff(target)) if target.path == changed
+            ),
+            "the git view asks before replacing the document"
+        );
+        assert_eq!(pane.preview_path(), Some(a.as_path()));
+        assert_eq!(pane.editor_text(), Some("alpha\nmine"));
+        pane.answer_prompt(Choice::Cancel);
+        assert_eq!(pane.preview_path(), Some(a.as_path()));
+        assert_eq!(
+            pane.editor_text(),
+            Some("alpha\nmine"),
+            "Cancel keeps the edits"
+        );
+    }
+
+    #[test]
+    fn a_save_hands_the_worker_the_document_and_encodes_nothing_on_the_ui_thread() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut pane, _log, _file) = pane_with_open_file(temp.path(), "a.txt", "alpha\r\n");
+        type_into_editor(&mut pane, "mine");
+
+        // The worker's queue, read by the test instead of the worker.
+        let (jobs, queued) = mpsc::sync_channel::<FileJob>(1);
+        let (_unused, results) = mpsc::channel::<FileEvent>();
+        let session = pane.file.as_mut().unwrap();
+        let _real = std::mem::replace(&mut session.worker, FileWorker { jobs, results });
+        pane.start_save(false);
+
+        // The job is the document as it was typed, not its encoded bytes: the
+        // line alignment that encodes it runs on the worker.
+        let Ok(FileJob::Save { document, .. }) = queued.try_recv() else {
+            panic!("a save job is queued");
+        };
+        assert_eq!(document.text(), "alpha\nmine");
+        assert!(document.is_modified());
+        assert!(pane.save_in_flight());
     }
 }

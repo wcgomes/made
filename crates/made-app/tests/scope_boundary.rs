@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use made_app::integration_status::V1_SCOPE;
 use made_app::integrations::{CLAUDE_CODE, GROK, OPENCODE, PRODUCT};
 use made_app::worktree::{
-    is_read_only_git_args, GitCommand, READ_ONLY_GIT_ARGUMENTS, WORKTREE_MANAGEMENT_AVAILABLE,
+    is_branch_write_args, is_discard_write_args, is_read_only_git_args, GitCommand,
+    BRANCH_WRITE_ARGUMENTS, DISCARD_WRITE_ARGUMENTS, EMPTY_TREE_SHA1, EMPTY_TREE_SHA256,
+    READ_ONLY_GIT_ARGUMENTS, WORKTREE_MANAGEMENT_AVAILABLE,
 };
 
 const WORKTREE_SOURCE: &str = include_str!("../src/worktree.rs");
@@ -230,4 +232,582 @@ fn the_app_core_has_no_acp_or_multi_agent_protocol_types() {
         assert!(!lower.contains("agentprotocol"));
         assert!(!lower.contains("agent_protocol"));
     }
+}
+
+const GIT_SOURCES: &[(&str, &str)] = &[
+    ("git.rs", include_str!("../../made-remote/src/git.rs")),
+    (
+        "git_diff.rs",
+        include_str!("../../made-remote/src/git_diff.rs"),
+    ),
+    (
+        "git_branch.rs",
+        include_str!("../../made-remote/src/git_branch.rs"),
+    ),
+    (
+        "git_recoverable.rs",
+        include_str!("../../made-remote/src/git_recoverable.rs"),
+    ),
+    (
+        "git_discard.rs",
+        include_str!("../../made-remote/src/git_discard.rs"),
+    ),
+];
+
+/// The constants that may spell `"restore"`, by source: the discard write
+/// templates and the `restore -h` probe, which prints usage and changes
+/// nothing. No other line of the git layer names that verb.
+const RESTORE_CONSTANTS: &[(&str, &[&str])] = &[
+    ("git.rs", &["RESTORE_USAGE_ARGS"]),
+    (
+        "git_discard.rs",
+        &[
+            "RESTORE_ARGS",
+            "RESTORE_FILE_ARGS",
+            "UNSTAGE_ARGS",
+            "UNSTAGE_FILE_ARGS",
+            "UNSTAGE_SHA1_ARGS",
+            "UNSTAGE_SHA1_FILE_ARGS",
+            "UNSTAGE_SHA256_ARGS",
+            "UNSTAGE_SHA256_FILE_ARGS",
+        ],
+    ),
+];
+
+/// The names of the `const` items whose text spells `"restore"` in `source`,
+/// one per occurrence, in source order.
+fn constants_naming_restore(source: &str) -> Vec<String> {
+    source
+        .match_indices("\"restore\"")
+        .map(|(at, _)| {
+            let start = source[..at]
+                .rfind("const ")
+                .unwrap_or_else(|| panic!("\"restore\" outside a const at byte {at}"));
+            let name: String = source[start + "const ".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            // The occurrence must be inside that const's array, not after it.
+            let end = source[start..]
+                .find("];")
+                .map_or(source.len(), |end| start + end);
+            assert!(at < end, "\"restore\" outside a const at byte {at}");
+            name
+        })
+        .collect()
+}
+
+/// Source-control writes stay limited to the three branch operations:
+/// switch, create (with an optional upstream) and safe delete.
+#[test]
+fn the_only_git_writes_are_the_three_branch_operations() {
+    assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 4);
+    let verbs: Vec<_> = BRANCH_WRITE_ARGUMENTS.iter().map(|args| args[0]).collect();
+    assert_eq!(verbs, ["switch", "switch", "switch", "branch"]);
+    for args in BRANCH_WRITE_ARGUMENTS {
+        assert!(is_branch_write_args(args));
+        // Never forced, never destructive, never a rename.
+        for forbidden in [
+            "-D",
+            "--force",
+            "-f",
+            "-C",
+            "-m",
+            "-M",
+            "--move",
+            "--discard-changes",
+            "--merge",
+            "--orphan",
+            "--detach",
+            "--delete",
+            "--set-upstream-to",
+        ] {
+            assert!(!args.contains(&forbidden), "{args:?}");
+        }
+        assert!(
+            !READ_ONLY_GIT_ARGUMENTS.contains(args),
+            "a write is in the read allowlist"
+        );
+    }
+    assert!(BRANCH_WRITE_ARGUMENTS.contains(&["branch", "-d", "--end-of-options"].as_slice()));
+    for banned in [
+        &["add", "."][..],
+        &["restore", "--staged", "x"],
+        &["reset", "--hard"],
+        &["checkout", "--", "x"],
+        &["commit", "-m", "x"],
+        &["commit", "--amend"],
+        &["stash"],
+        &["merge", "x"],
+        &["rebase", "x"],
+        &["cherry-pick", "x"],
+        &["tag", "x"],
+        &["fetch"],
+        &["pull"],
+        &["push"],
+        &["branch", "-D", "x"],
+        &["branch", "-m", "a", "b"],
+        &["switch", "--force", "x"],
+        &["worktree", "add", "/tmp/x"],
+    ] {
+        assert!(!is_branch_write_args(banned), "{banned:?}");
+        assert!(!is_read_only_git_args(banned), "{banned:?}");
+    }
+}
+
+/// The read allowlist stays read-only after the diff and branch reads join it.
+#[test]
+fn the_read_allowlist_stays_read_only() {
+    assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
+    for command in GitCommand::ALL {
+        let args = command.args();
+        assert!(is_read_only_git_args(args), "{}", command.label());
+        assert!(
+            [
+                "rev-parse",
+                "worktree",
+                "log",
+                "status",
+                "config",
+                "diff",
+                "for-each-ref",
+                "symbolic-ref",
+                "remote",
+                "ls-files",
+                "restore",
+                "cat-file"
+            ]
+            .contains(&args[0]),
+            "{}",
+            command.label()
+        );
+        // The only `restore` of the read set prints usage and changes nothing.
+        if args[0] == "restore" {
+            assert_eq!(args, ["restore", "-h"]);
+        }
+        // `config` reads: never a `--add`, `--unset`, `--replace-all` ...
+        if args[0] == "config" {
+            assert!(args.contains(&"--get-regexp"));
+        }
+        for forbidden in [
+            "--ext-diff",
+            "--textconv",
+            "--output",
+            "-d",
+            "-D",
+            "--delete",
+            "--create",
+            "--force",
+            "--fetch",
+        ] {
+            assert!(
+                !args.contains(&forbidden),
+                "{} has {forbidden}",
+                command.label()
+            );
+        }
+    }
+    // The diff reads pin the no-conversion switches.
+    for command in [
+        GitCommand::DiffStaged,
+        GitCommand::DiffWorkingTree,
+        GitCommand::DiffUntracked,
+    ] {
+        assert!(command.args().contains(&"--no-ext-diff"));
+        assert!(command.args().contains(&"--no-textconv"));
+    }
+}
+
+/// No source of the git layer spells a git verb outside the allowlists.
+#[test]
+fn the_git_sources_name_no_other_git_verb() {
+    for (name, source) in GIT_SOURCES {
+        for verb in [
+            "add",
+            "commit",
+            "reset",
+            "stash",
+            "merge",
+            "rebase",
+            "cherry-pick",
+            "tag",
+            "fetch",
+            "pull",
+            "push",
+            "checkout",
+            "clean",
+            "rm",
+            "mv",
+            "revert",
+            "apply",
+            "gc",
+            "prune",
+            "init",
+            "clone",
+            "update-ref",
+        ] {
+            assert!(
+                !source.contains(&format!("\"{verb}\"")),
+                "{name} names the git verb {verb:?}"
+            );
+        }
+        for flag in [
+            "\"-D\"",
+            "\"--force\"",
+            "\"-f\"",
+            "\"--hard\"",
+            "\"--discard-changes\"",
+        ] {
+            assert!(!source.contains(flag), "{name} passes {flag}");
+        }
+    }
+}
+
+/// `restore` is spelled only by the discard write templates and the usage
+/// probe; `reset`, `checkout`, `clean`, `rm` and `stash` stay banned in every
+/// source, and no source names a restore of a branch, a commit or a source
+/// other than `HEAD` and the two empty trees.
+#[test]
+fn the_restore_verb_is_spelled_only_by_the_discard_templates_and_the_probe() {
+    for (name, source) in GIT_SOURCES {
+        let allowed = RESTORE_CONSTANTS
+            .iter()
+            .find(|(file, _)| file == name)
+            .map_or(&[][..], |(_, constants)| *constants);
+        let found = constants_naming_restore(source);
+        for constant in &found {
+            assert!(
+                allowed.contains(&constant.as_str()),
+                "{name} spells \"restore\" in {constant}"
+            );
+        }
+        // Every allowed constant exists: the guard cannot pass over nothing.
+        assert_eq!(found.len(), allowed.len(), "{name}: {found:?}");
+        for constant in allowed {
+            assert!(
+                found.iter().any(|name| name == constant),
+                "{name}: {constant}"
+            );
+        }
+        for verb in ["reset", "checkout", "clean", "rm", "stash"] {
+            assert!(
+                !source.contains(&format!("\"{verb}\"")),
+                "{name} names the git verb {verb:?}"
+            );
+        }
+    }
+}
+
+/// The discard writes are exactly eight `restore` vectors, beside the
+/// unchanged branch writes; the object-format read and the usage probe are
+/// read-only templates that write nothing.
+#[test]
+fn the_discard_writes_are_exactly_eight_restore_vectors_and_the_probes_write_nothing() {
+    assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 4);
+    assert_eq!(DISCARD_WRITE_ARGUMENTS.len(), 8);
+    let separator = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+    let mut worktree = 0;
+    let mut staged = 0;
+    let mut sources = Vec::new();
+    for args in DISCARD_WRITE_ARGUMENTS {
+        assert!(is_discard_write_args(args));
+        assert!(!is_branch_write_args(args), "{args:?}");
+        assert!(!is_read_only_git_args(args), "{args:?}");
+        assert!(!READ_ONLY_GIT_ARGUMENTS.contains(args), "{args:?}");
+        assert!(!BRANCH_WRITE_ARGUMENTS.contains(args), "{args:?}");
+        assert_eq!(args[0], "restore");
+        assert_eq!(*args.last().unwrap(), "--");
+        match args[1] {
+            "--worktree" => worktree += 1,
+            "--staged" => staged += 1,
+            other => panic!("{args:?} acts on {other}"),
+        }
+        // A restore never names a source of its own except the two empty
+        // trees of an unborn unstage, and only for the staged side.
+        for argument in &args[2..args.len() - 1] {
+            if let Some(source) = argument.strip_prefix("--source=") {
+                assert_eq!(args[1], "--staged", "{args:?}");
+                sources.push(source.to_owned());
+            } else {
+                assert!(separator.contains(argument), "{args:?} has {argument}");
+            }
+        }
+        assert_eq!(
+            args.contains(&separator[0]),
+            args.contains(&separator[1]),
+            "{args:?}"
+        );
+        for forbidden in [
+            "--force",
+            "-f",
+            "--ours",
+            "--theirs",
+            "--merge",
+            "--recurse-submodules",
+            "--ignore-unmerged",
+            "--overlay",
+            "--patch",
+            "-p",
+            "--worktree-and-staged",
+        ] {
+            assert!(!args.contains(&forbidden), "{args:?}");
+        }
+    }
+    assert_eq!((worktree, staged), (2, 6));
+    sources.sort();
+    let mut expected = vec![
+        EMPTY_TREE_SHA1.to_owned(),
+        EMPTY_TREE_SHA1.to_owned(),
+        EMPTY_TREE_SHA256.to_owned(),
+        EMPTY_TREE_SHA256.to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(sources, expected);
+    for banned in [
+        &["restore", "--staged", "--worktree", "--"][..],
+        &["restore", "--source=HEAD~1", "--worktree", "--"],
+        &["restore", "--staged", "x"],
+        &["reset", "--", "x"],
+        &["checkout", "--", "x"],
+        &["clean", "-fd"],
+        &["rm", "--cached", "x"],
+        &["stash"],
+    ] {
+        assert!(!is_discard_write_args(banned), "{banned:?}");
+    }
+
+    // The two reads are in the read set, take no operands and write nothing.
+    for (command, expected) in [
+        (
+            GitCommand::ObjectFormat,
+            &["rev-parse", "--show-object-format"][..],
+        ),
+        (GitCommand::RestoreUsage, &["restore", "-h"][..]),
+    ] {
+        assert!(GitCommand::ALL.contains(&command));
+        assert_eq!(command.args(), expected);
+        assert!(is_read_only_git_args(command.args()));
+        assert!(!is_discard_write_args(command.args()));
+        assert!(!command.takes_operands());
+    }
+}
+
+/// The only `cat-file` vectors are the presence check, whose names arrive on
+/// standard input, and the raw content of one object whose validated id is its
+/// only operand. Both only read and neither is reachable from a server request.
+#[test]
+fn the_object_reads_are_the_two_fixed_cat_file_vectors_and_stay_local() {
+    let mut vectors = Vec::new();
+    for command in GitCommand::ALL {
+        if command.args()[0] == "cat-file" {
+            assert!(is_read_only_git_args(command.args()));
+            assert!(!is_branch_write_args(command.args()));
+            assert!(!is_discard_write_args(command.args()));
+            assert!(!command.takes_operands(), "no file operands");
+            vectors.push(command.args());
+        }
+    }
+    assert_eq!(
+        vectors,
+        [
+            &["cat-file", "--batch-check"][..],
+            &["cat-file", "blob"][..]
+        ]
+    );
+    for (name, source) in GIT_SOURCES {
+        // Conversions and listings of every object are in no source.
+        for banned in [
+            "--textconv",
+            "--filters",
+            "--batch",
+            "--batch-all-objects",
+            "--batch-command",
+            "--follow-symlinks",
+        ] {
+            assert!(
+                !source.contains(&format!("\"{banned}\"")),
+                "{name} names {banned}"
+            );
+        }
+        let spelled = source.matches("\"cat-file\"").count();
+        assert_eq!(spelled, if *name == "git.rs" { 2 } else { 0 }, "{name}");
+    }
+    // The content read is given one operand, checked to be an object id.
+    let discard = GIT_SOURCES
+        .iter()
+        .find(|(name, _)| *name == "git_discard.rs")
+        .unwrap()
+        .1;
+    assert_eq!(discard.matches("GitCommand::ObjectContent").count(), 1);
+    assert_eq!(discard.matches("GitCommand::ObjectCheck").count(), 1);
+    for (name, source) in GIT_SOURCES {
+        if *name != "git_discard.rs" && *name != "git.rs" {
+            assert!(!source.contains("GitCommand::Object"), "{name}");
+        }
+    }
+    // Every request a server can make, exhaustively, maps to another read.
+    use made_remote::protocol::GitRead;
+    for read in [
+        GitRead::ShowToplevel,
+        GitRead::Branch,
+        GitRead::GitDir,
+        GitRead::CommonDir,
+        GitRead::WorktreeList,
+        GitRead::CommitId,
+        GitRead::CommitSubject,
+        GitRead::Status,
+    ] {
+        match read {
+            GitRead::ShowToplevel
+            | GitRead::Branch
+            | GitRead::GitDir
+            | GitRead::CommonDir
+            | GitRead::WorktreeList
+            | GitRead::CommitId
+            | GitRead::CommitSubject
+            | GitRead::Status => {}
+        }
+        assert_ne!(GitCommand::from(read).args()[0], "cat-file");
+    }
+}
+
+/// One place starts git, and it gives every process, reads and writes, the
+/// unpredictable transport name and no redirection variable; lists reach git
+/// as a complete file, never through a pipe.
+#[test]
+fn every_git_process_disallows_every_transport_by_an_unpredictable_name() {
+    let mut starts = 0;
+    for (name, source) in GIT_SOURCES {
+        starts += source.matches("Command::new(").count();
+        assert!(!source.contains(".stdin.take()"), "{name} feeds a pipe");
+        assert!(
+            !source.contains("Stdio::piped()\n            } else"),
+            "{name}"
+        );
+    }
+    assert_eq!(starts, 1, "git is started in one place");
+    let git = GIT_SOURCES[0].1;
+    assert_eq!(
+        git.matches(".env(\"GIT_ALLOW_PROTOCOL\", protocol)")
+            .count(),
+        1
+    );
+    assert_eq!(git.matches("GIT_ALLOW_PROTOCOL\"").count(), 1);
+    let value = git
+        .split_once("fn allowed_protocol()")
+        .unwrap()
+        .1
+        .split_once("\n}\n")
+        .unwrap()
+        .0;
+    assert!(value.contains("[0_u8; 16]") && value.contains("getrandom::fill("));
+    assert!(value.contains("{byte:02x}"), "letters and digits only");
+    assert!(git.contains("\"GIT_REDIRECT_\""));
+}
+
+/// The sources above are the whole git layer: the only module they take from
+/// another place is the unit tests of the runner, which no release contains.
+#[test]
+fn the_git_sources_take_in_only_the_tests_of_the_runner() {
+    for (name, source) in GIT_SOURCES {
+        let expected = usize::from(*name == "git.rs");
+        assert_eq!(source.matches("#[path").count(), expected, "{name}");
+    }
+    let (_, git) = GIT_SOURCES[0];
+    assert!(
+        git.contains("\n#[cfg(test)]\n#[path = "),
+        "the module from another place is not only for tests"
+    );
+}
+
+/// Write forms of the verbs the read set uses, and verbs that touch the index,
+/// refs, notes, submodules or large-file state, stay out of every source and
+/// out of the allowlists; `spawn` takes a typed template, not argument text.
+#[test]
+fn no_write_form_of_a_read_verb_or_index_verb_exists() {
+    for command in GitCommand::ALL {
+        let args = command.args();
+        match args[0] {
+            // `symbolic-ref <name> <target>` writes; only the fixed read form.
+            "symbolic-ref" => assert_eq!(args, ["symbolic-ref", "--short", "-q", "HEAD"]),
+            // `remote add|remove|rename|set-url|update|prune` write or fetch.
+            "remote" => assert_eq!(args, ["remote"]),
+            // `ls-files` only lists: never `--refresh`, `--others`, `--deleted`
+            // or any option beyond the fixed read of the recoverability.
+            "ls-files" => assert_eq!(args, ["ls-files", "-v", "-s", "-z", "--"]),
+            "config" => {
+                assert!(args.contains(&"--get-regexp"), "{args:?}");
+                assert!(args.contains(&"--name-only"), "{args:?}");
+                for forbidden in [
+                    "--add",
+                    "--unset",
+                    "--unset-all",
+                    "--replace-all",
+                    "--edit",
+                    "--rename-section",
+                    "--remove-section",
+                    "--file",
+                    "--global",
+                ] {
+                    assert!(!args.contains(&forbidden), "{args:?}");
+                }
+            }
+            _ => {}
+        }
+    }
+    for (name, source) in GIT_SOURCES {
+        for verb in [
+            "update-index",
+            "read-tree",
+            "write-tree",
+            "submodule",
+            "lfs",
+            "notes",
+            "replace",
+            "maintenance",
+            "set-url",
+            "--unset",
+            "--unset-all",
+            "--add",
+            "--replace-all",
+            "--edit",
+        ] {
+            assert!(
+                !source.contains(&format!("\"{verb}\"")),
+                "{name} names {verb:?}"
+            );
+        }
+    }
+    // The runner takes a closed, typed template: no free argument text.
+    let git = GIT_SOURCES[0].1;
+    assert!(
+        !git.contains("pub(crate) args: &'static [&'static str]"),
+        "`Run` carries untyped argument text"
+    );
+    assert!(git.contains("pub(crate) template: Template"));
+}
+
+/// Only the running app lets documents load remote images, at its start, and
+/// only the image loader reaches the fetcher, so nothing else makes a request
+/// for what a document names.
+#[test]
+fn only_the_running_app_allows_remote_document_images() {
+    let mut sources = Vec::new();
+    read_sources(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut sources,
+    );
+    let naming = |needle: &str| -> Vec<String> {
+        sources
+            .iter()
+            .filter(|(_, text)| text.contains(needle))
+            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    };
+    assert_eq!(naming("allow_remote"), ["main.rs", "rendered_images.rs"]);
+    assert_eq!(naming("image_fetch"), ["rendered_images.rs"]);
+    let main = include_str!("../src/main.rs");
+    assert_eq!(main.matches("ImageService::allow_remote();").count(), 1);
+    let (before, _) = main.split_once("eframe::run_native(").unwrap();
+    assert!(before.contains("allow_remote"), "before the window opens");
 }

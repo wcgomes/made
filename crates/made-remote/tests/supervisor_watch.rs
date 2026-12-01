@@ -6,6 +6,10 @@
 //! host.
 #![cfg(unix)]
 
+#[path = "../../made-app/tests/isolated_home/mod.rs"]
+mod isolated_home;
+
+use isolated_home::isolated;
 use made_remote::{
     protocol::*,
     supervisor::{capability_bytes, write_envelope, ChildLaunch, Endpoint, Supervisor},
@@ -424,6 +428,9 @@ fn names(entries: &[DirectoryEntry]) -> Vec<String> {
 
 #[test]
 fn a_current_supervisor_advertises_directory_watches() {
+    if isolated("a_current_supervisor_advertises_directory_watches") {
+        return;
+    }
     let (companion, mut conn) = Companion::boot();
     let id = conn.send(Operation::Capabilities);
     match conn.reply(id) {
@@ -435,6 +442,9 @@ fn a_current_supervisor_advertises_directory_watches() {
 
 #[test]
 fn nested_writes_and_git_changes_are_pushed_and_refreshed_within_budget() {
+    if isolated("nested_writes_and_git_changes_are_pushed_and_refreshed_within_budget") {
+        return;
+    }
     let (companion, mut conn) = Companion::boot();
     let root = companion.workspace.clone();
     fs::create_dir_all(root.join("a/deep")).unwrap();
@@ -523,6 +533,9 @@ fn nested_writes_and_git_changes_are_pushed_and_refreshed_within_budget() {
 
 #[test]
 fn a_companion_watch_is_per_attachment_and_the_root_only_watch_still_works() {
+    if isolated("a_companion_watch_is_per_attachment_and_the_root_only_watch_still_works") {
+        return;
+    }
     let (mut companion, mut conn) = Companion::boot();
     let root = companion.workspace.clone();
     fs::create_dir(root.join("a")).unwrap();
@@ -578,6 +591,9 @@ fn a_companion_watch_is_per_attachment_and_the_root_only_watch_still_works() {
 /// before they finish.
 #[test]
 fn latency_and_loop_stall_on_a_ten_thousand_file_repository() {
+    if isolated("latency_and_loop_stall_on_a_ten_thousand_file_repository") {
+        return;
+    }
     let (companion, mut conn) = Companion::boot();
     let root = companion.workspace.clone();
     for dir in 0..100 {

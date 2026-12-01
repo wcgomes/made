@@ -3,6 +3,9 @@
 //! test writes. No real `claude` is ever run.
 #![cfg(unix)]
 
+mod bounded_child;
+mod private_home;
+
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -23,7 +26,10 @@ const CHILD: &str = "MADE_CLAUDE_AGENTS_CHILD";
 /// the contents of `$HOME/title` as the window title whenever that file
 /// appears. Every inherited `CLAUDE*` variable is removed.
 fn isolated(name: &str) -> bool {
+    use bounded_child::BoundedOutput as _;
+
     if std::env::var_os(CHILD).is_some() {
+        private_home::require();
         return false;
     }
     let home = tempfile::tempdir().unwrap();
@@ -68,6 +74,7 @@ fn isolated(name: &str) -> bool {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    private_home::mark(&mut command, home.path());
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("CLAUDE") {
             command.env_remove(key);
@@ -87,10 +94,9 @@ fn isolated(name: &str) -> bool {
         .env("SHELL", "/bin/bash")
         .env_remove(made_bridge::config::CONFIG_CONTENT_ENV)
         .env_remove(made_platform::SHELL_ENV)
-        .output()
-        .unwrap();
+        .bounded_output(None);
     assert!(
-        output.status.success(),
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)

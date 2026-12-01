@@ -30,7 +30,7 @@ use crate::tui::TerminalTarget;
 use crate::ui;
 use crate::updates::{UpdateAction, UpdatePanel, UpdateScheduler};
 use crate::window_chrome::{self, ChromeLayout, ViewportFacts, WindowRequest};
-use crate::workbench::{platform_family_label, Workbench};
+use crate::workbench::{platform_family_label, RunningWrites, Workbench};
 use crate::workspace::{
     LaunchPlan, WorkspaceError, WorkspaceLaunch, WorkspaceSelection, WorkspaceSource,
 };
@@ -424,6 +424,8 @@ pub struct AppModel {
     draft_for: Option<PromptIdentity>,
     prompt_draft: String,
     remote_closes: Vec<Receiver<crate::remote_session::CloseReport>>,
+    /// Git writes that closed tabs left running, which quitting stops.
+    closed_writes: Vec<RunningWrites>,
     remote_close_notice: Option<String>,
     /// The Open workspace screen while it is shown.
     screen: Option<Screen>,
@@ -451,6 +453,42 @@ pub struct AppModel {
     update_notice: Option<String>,
     /// The last command-line apply outcome, shown in Diagnostics.
     update_apply_outcome: Option<String>,
+    /// The application's quit prompt, while documents have unsaved edits.
+    quit: Option<QuitPrompt>,
+    /// Why the quit prompt is open again after Save All could not finish.
+    quit_note: Option<String>,
+    /// The user's choice let the window close: a close request is not asked
+    /// about again.
+    quit_confirmed: bool,
+}
+
+/// Where the quit prompt is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitPrompt {
+    /// Waiting for Save All, Don't Save or Cancel.
+    Asking,
+    /// Save All was chosen and the documents are being written.
+    Saving,
+}
+
+/// The user's answer to the quit prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitChoice {
+    /// Save every document with unsaved edits, then quit.
+    SaveAll,
+    /// Quit without saving.
+    DontSave,
+    /// Keep the application and every document open.
+    Cancel,
+}
+
+/// A document with unsaved edits, and the workspace it is open in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsavedDocument {
+    /// The workspace tab that holds the document.
+    pub workspace: WorkspaceId,
+    /// The path the document saves to.
+    pub path: PathBuf,
 }
 
 impl std::fmt::Debug for AppModel {
@@ -549,6 +587,7 @@ impl AppModel {
             draft_for: None,
             prompt_draft: String::new(),
             remote_closes: Vec::new(),
+            closed_writes: Vec::new(),
             remote_close_notice: None,
             screen: None,
             screen_staged: Vec::new(),
@@ -562,6 +601,9 @@ impl AppModel {
             update_history: Vec::new(),
             update_notice: None,
             update_apply_outcome: None,
+            quit: None,
+            quit_note: None,
+            quit_confirmed: false,
         }
     }
 
@@ -1700,8 +1742,24 @@ impl AppModel {
         true
     }
 
-    /// Shut down only this tab. Closing the final tab returns to the picker.
+    /// Close this tab. A document with unsaved edits is asked about first:
+    /// the tab is brought forward and its own unsaved-changes dialog opens, and
+    /// the tab closes only once the user's choice allows it. Returns whether
+    /// the tab closed now.
     pub fn close_workspace(&mut self, id: WorkspaceId) -> bool {
+        let Some(workbench) = self.workspace_mut(id) else {
+            return false;
+        };
+        if workbench.has_unsaved_edits() {
+            workbench.request_close_tab();
+            self.switch_workspace(id);
+            return false;
+        }
+        self.force_close_workspace(id)
+    }
+
+    /// Shut down only this tab. Closing the final tab returns to the picker.
+    fn force_close_workspace(&mut self, id: WorkspaceId) -> bool {
         let Some(index) = self.workspaces.iter().position(|(key, _)| *key == id) else {
             return false;
         };
@@ -1714,6 +1772,8 @@ impl AppModel {
         for state in self.app_states.iter_mut() {
             state.on_workspace_closed(id);
         }
+        self.closed_writes.retain(RunningWrites::is_running);
+        self.closed_writes.extend(workbench.take_running_writes());
         workbench.shutdown();
         if self.active == Some(id) {
             self.reset_ui_focus = true;
@@ -2162,22 +2222,150 @@ impl AppModel {
         for (_, workbench) in &mut self.workspaces {
             workbench.tick(ctx);
         }
+        // A tab whose shell exited cleanly closes by itself, but never over
+        // unsaved edits: the document stays until the user decides.
         let exited: Vec<WorkspaceId> = self
             .workspaces
             .iter()
-            .filter(|(_, workbench)| workbench.shell_exited_cleanly())
+            .filter(|(_, workbench)| {
+                workbench.shell_exited_cleanly() && !workbench.has_unsaved_edits()
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in exited {
-            self.close_workspace(id);
+            self.force_close_workspace(id);
+        }
+        // Tabs whose unsaved-changes dialog ended in a choice that lets them close.
+        let ready: Vec<WorkspaceId> = self
+            .workspaces
+            .iter_mut()
+            .filter_map(|(id, workbench)| workbench.take_close_tab_ready().then_some(*id))
+            .collect();
+        for id in ready {
+            self.force_close_workspace(id);
         }
         self.push_integration_diagnostics();
         self.poll_updates(ctx);
-        if ctx.input(|input| input.viewport().close_requested()) {
-            self.shutdown();
-        }
+        self.poll_quit(ctx);
         self.frame_count = self.frame_count.saturating_add(1);
         self.pump_smoke(ctx);
+    }
+
+    /// Documents with unsaved edits in every workspace, in tab order.
+    pub fn unsaved_documents(&self) -> Vec<UnsavedDocument> {
+        self.workspaces
+            .iter()
+            .filter_map(|(id, workbench)| {
+                workbench
+                    .unsaved_document_path()
+                    .map(|path| UnsavedDocument {
+                        workspace: *id,
+                        path: path.to_path_buf(),
+                    })
+            })
+            .collect()
+    }
+
+    /// Whether the quit prompt is open: the window asked to close while
+    /// documents have unsaved edits.
+    pub fn quit_prompt_open(&self) -> bool {
+        self.quit.is_some()
+    }
+
+    /// Why the quit prompt is open again after Save All could not finish.
+    pub fn quit_note(&self) -> Option<&str> {
+        self.quit_note.as_deref()
+    }
+
+    /// Whether Save All is writing the documents before quitting.
+    pub fn quit_is_saving(&self) -> bool {
+        self.quit == Some(QuitPrompt::Saving)
+    }
+
+    /// The user answered the quit prompt.
+    pub fn answer_quit(&mut self, ctx: &egui::Context, choice: QuitChoice) {
+        if self.quit != Some(QuitPrompt::Asking) {
+            return;
+        }
+        self.quit_note = None;
+        match choice {
+            QuitChoice::Cancel => self.quit = None,
+            QuitChoice::DontSave => self.finish_quit(ctx),
+            QuitChoice::SaveAll => {
+                for (_, workbench) in &mut self.workspaces {
+                    workbench.save_for_quit();
+                }
+                self.quit = Some(QuitPrompt::Saving);
+            }
+        }
+    }
+
+    /// Everything the user chose to keep is settled: close the window.
+    fn finish_quit(&mut self, ctx: &egui::Context) {
+        self.quit = None;
+        self.quit_confirmed = true;
+        self.shutdown();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Handle a window close request and a running Save All.
+    ///
+    /// Closing the window with unsaved edits does not close it: the quit prompt
+    /// asks once, naming every document, and the window closes when the user's
+    /// choice allows it.
+    fn poll_quit(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if self.quit_confirmed || self.unsaved_documents().is_empty() {
+                self.shutdown();
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.quit.is_none() {
+                    self.quit = Some(QuitPrompt::Asking);
+                }
+            }
+        }
+        if self.quit != Some(QuitPrompt::Saving) {
+            return;
+        }
+        if self.unsaved_documents().is_empty() {
+            self.finish_quit(ctx);
+            return;
+        }
+        let attention = self
+            .workspaces
+            .iter()
+            .find(|(_, workbench)| {
+                // A failure still on show from an earlier save says nothing
+                // about the write that is under way.
+                workbench.save_needs_attention() && !workbench.save_in_flight()
+            })
+            .map(|(id, _)| *id);
+        let writing = self
+            .workspaces
+            .iter()
+            .any(|(_, workbench)| workbench.save_in_flight());
+        if attention.is_some() || !writing {
+            // A save failed or conflicted, or one could not even start: the
+            // application stays open and the tab that needs the user is shown.
+            self.quit = None;
+            if let Some(id) = attention {
+                self.switch_workspace(id);
+            } else {
+                // Every write finished, yet a document still has edits: the
+                // user typed while it was being saved. Say so, and ask again.
+                let names: Vec<String> = self
+                    .unsaved_documents()
+                    .iter()
+                    .filter_map(|document| document.path.file_name())
+                    .map(|name| crate::sanitize::sanitize_display(&name.to_string_lossy(), 120))
+                    .collect();
+                self.quit_note = Some(format!(
+                    "{} changed while it was being saved, so Save All did not finish.",
+                    names.join(", ")
+                ));
+                self.quit = Some(QuitPrompt::Asking);
+            }
+        }
     }
 
     fn pump_smoke(&mut self, ctx: &egui::Context) {
@@ -2292,6 +2480,8 @@ impl AppModel {
         if !self.show_about {
             self.update_confirming = false;
         }
+        let ctx = ui.ctx().clone();
+        ui::quit_prompt_ui(self, &ctx);
         let actions = std::mem::take(&mut panel.actions);
         if !actions.is_empty() {
             let ctx = ui.ctx().clone();
@@ -2324,17 +2514,43 @@ impl AppModel {
         }
         self.shutdown_done = true;
         self.cancel_pending_start();
+        // Every SSH tab is closed at the same time and has the time of one:
+        // the process ends with the threads that close them.
+        let closed_by = Instant::now() + crate::remote_session::CLOSE_TIMEOUT;
         for (_, workbench) in &mut self.workspaces {
             if let Some(watch) = workbench.take_remote_close() {
                 self.remote_closes.push(watch);
             }
+        }
+        for (_, workbench) in &mut self.workspaces {
+            // Quitting is the only place a running branch write is stopped.
+            workbench.abandon_branch_writes();
+            workbench.abandon_discard_writes();
             workbench.shutdown();
+        }
+        for writes in &mut self.closed_writes {
+            writes.abandon_on_quit();
         }
         for state in self.app_states.iter_mut() {
             state.shutdown();
         }
-        self.poll_remote_closes();
+        self.await_remote_closes(closed_by);
         let _ = made_platform::host_platform().cleanup();
+    }
+
+    /// Wait for the closes of SSH tabs that are under way, also of tabs closed
+    /// before, all together and until `limit` at the latest. Until its close is
+    /// sent, a server goes on with a deletion that quitting must stop.
+    fn await_remote_closes(&mut self, limit: Instant) {
+        use crate::remote_session::CloseReport;
+        for watch in std::mem::take(&mut self.remote_closes) {
+            let left = limit.saturating_duration_since(Instant::now());
+            let report = watch.recv_timeout(left).unwrap_or(CloseReport::Unconfirmed);
+            if report != CloseReport::Confirmed {
+                self.remote_close_notice = Some(report.label().to_owned());
+                self.ssh_notice = Some(report.label().to_owned());
+            }
+        }
     }
 
     /// Number of frames processed. Used by the smoke marker and performance
@@ -2464,6 +2680,13 @@ impl AppModel {
     fn restart_to_update(&mut self, ctx: &egui::Context) {
         self.update_confirming = false;
         if self.updates.ready_version().is_none() {
+            return;
+        }
+        // Restarting closes the application: it does not get to discard
+        // unsaved edits the quit prompt would have asked about.
+        if !self.unsaved_documents().is_empty() {
+            self.update_notice =
+                Some("Save or discard unsaved edits before restarting to update.".to_owned());
             return;
         }
         // Refuse before anything closes, for example while another window
@@ -4785,6 +5008,11 @@ mod tests {
 
     #[test]
     fn native_backdrop_status_is_stored_and_exposed() {
+        if crate::isolated_home::isolated(
+            "app::tests::native_backdrop_status_is_stored_and_exposed",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let mut model = AppModel::new(
             LaunchArgs {
@@ -4823,6 +5051,11 @@ mod tests {
 
     #[test]
     fn the_remote_cleanup_notice_floats_in_the_corner_not_in_the_strip() {
+        if crate::isolated_home::isolated(
+            "app::tests::the_remote_cleanup_notice_floats_in_the_corner_not_in_the_strip",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let picker = crate::WorkspacePicker::new(temp.path()).unwrap();
         let mut model = AppModel::from_launch(
@@ -4880,6 +5113,11 @@ mod tests {
 
     #[test]
     fn confirmed_remote_close_shows_no_notice_and_unconfirmed_does() {
+        if crate::isolated_home::isolated(
+            "app::tests::confirmed_remote_close_shows_no_notice_and_unconfirmed_does",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let picker = crate::WorkspacePicker::new(temp.path()).unwrap();
         let mut model = AppModel::from_launch(
@@ -4946,17 +5184,7 @@ mod tests {
     }
 
     fn capabilities() -> Capabilities {
-        Capabilities {
-            target: RemoteTarget::LinuxX64,
-            tmux: false,
-            opencode: false,
-            shell_cwd: false,
-            helper_version: "probe".to_owned(),
-            grok: false,
-            python3: false,
-            watch_dirs: false,
-            start_shell: false,
-        }
+        Capabilities::new(RemoteTarget::LinuxX64, "probe")
     }
 
     fn prompt(id: u64, text: &str) -> PromptRequest {
@@ -5368,6 +5596,11 @@ mod tests {
 
     #[test]
     fn a_staging_failure_is_an_error_line_with_text_and_never_a_blank_panel() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_staging_failure_is_an_error_line_with_text_and_never_a_blank_panel",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         fail_stage(&mut fixture);
         assert_eq!(fixture.model.screen_connection_failure(), Some(MISSING));
@@ -5422,6 +5655,11 @@ mod tests {
 
     #[test]
     fn the_empty_folder_text_shows_only_for_a_known_listing() {
+        if crate::isolated_home::isolated(
+            "app::tests::the_empty_folder_text_shows_only_for_a_known_listing",
+        ) {
+            return;
+        }
         const EMPTY: &str = "No child folders here.";
         let painted = |fixture: &mut Fixture| {
             frame(fixture, Vec::new());
@@ -5454,53 +5692,18 @@ mod tests {
         assert!(painted(&mut fixture).iter().any(|text| text == EMPTY));
     }
 
-    /// Run test `name` again in a child process with a temporary home and
-    /// temp directory, since starting a workbench needs isolated app paths. Returns
-    /// `true` in the parent once the child passed.
-    fn in_isolated_child(name: &str) -> bool {
-        const CHILD: &str = "MADE_APP_MODEL_TEST_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            return false;
-        }
-        let home = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("app::tests::{name}"), "--nocapture"])
-            .env(CHILD, "1")
-            .env("HOME", home.path())
-            .env("XDG_CONFIG_HOME", home.path().join("config"))
-            .env("XDG_DATA_HOME", home.path().join("data"))
-            .env("XDG_STATE_HOME", home.path().join("state"))
-            .env("XDG_CACHE_HOME", home.path().join("cache"))
-            .env("TMPDIR", home.path())
-            // Windows resolves app paths and the temp directory from these.
-            .env("USERPROFILE", home.path())
-            .env("APPDATA", home.path().join("roaming"))
-            .env("LOCALAPPDATA", home.path().join("local"))
-            .env("TEMP", home.path())
-            .env("TMP", home.path())
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        true
-    }
-
     /// Open workspace over a server already running a remote tab, folder
     /// browsed: the close control and Escape both return to that tab.
     #[test]
     fn open_workspace_over_a_used_ssh_server_closes_with_the_control_and_escape() {
-        use crate::remote_workspace::RemoteWorkspace;
-        use made_remote::protocol::{Identity, TabCapability};
-
-        if in_isolated_child(
-            "open_workspace_over_a_used_ssh_server_closes_with_the_control_and_escape",
+        if crate::isolated_home::isolated(
+            "app::tests::open_workspace_over_a_used_ssh_server_closes_with_the_control_and_escape",
         ) {
             return;
         }
+        use crate::remote_workspace::RemoteWorkspace;
+        use made_remote::protocol::{Identity, TabCapability};
+
         let mut fixture = Fixture::opened(None, Some("/home/me"));
         fixture.list("/home/me", &["/home/me/app"]);
         let workspace = RemoteWorkspace::new(
@@ -5543,6 +5746,9 @@ mod tests {
 
     #[test]
     fn a_connection_failure_dismisses_with_escape_and_clears_on_host_change_or_success() {
+        if crate::isolated_home::isolated("app::tests::a_connection_failure_dismisses_with_escape_and_clears_on_host_change_or_success") {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         fail_stage(&mut fixture);
         let dismiss = crate::ui::picker_control_id("dismiss-failure");
@@ -5575,6 +5781,11 @@ mod tests {
 
     #[test]
     fn a_probe_failure_of_the_selected_host_is_written_once() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_probe_failure_of_the_selected_host_is_written_once",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         finish_test(&mut fixture, Err(failure(SshFailureClass::AuthFailed)));
@@ -5594,6 +5805,11 @@ mod tests {
 
     #[test]
     fn a_remote_launch_of_an_undetected_program_names_its_catalog_label() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_remote_launch_of_an_undetected_program_names_its_catalog_label",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, true);
         for (tui, label) in [
             (crate::integrations::OPENCODE, "OpenCode"),
@@ -5613,6 +5829,11 @@ mod tests {
 
     #[test]
     fn a_successful_test_shows_no_report_only_the_connected_host_and_its_marks() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_successful_test_shows_no_report_only_the_connected_host_and_its_marks",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_test_host(fixture.id);
         // While it runs: only the Connecting state, no text.
@@ -5655,6 +5876,11 @@ mod tests {
 
     #[test]
     fn success_and_neutral_ssh_notices_add_no_text_on_the_screen() {
+        if crate::isolated_home::isolated(
+            "app::tests::success_and_neutral_ssh_notices_add_no_text_on_the_screen",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_test_host(fixture.id);
         fixture.model.cancel_ssh_probe();
@@ -5671,6 +5897,11 @@ mod tests {
 
     #[test]
     fn every_notice_kind_is_dismissible_and_returns_when_it_changes() {
+        if crate::isolated_home::isolated(
+            "app::tests::every_notice_kind_is_dismissible_and_returns_when_it_changes",
+        ) {
+            return;
+        }
         use crate::app::ScreenNotice;
         let mut fixture = Fixture::consent(None);
         // Consent refusal: a screen notice, dismissed with Escape on its control.
@@ -5737,6 +5968,9 @@ mod tests {
 
     #[test]
     fn an_address_error_is_dismissible() {
+        if crate::isolated_home::isolated("app::tests::an_address_error_is_dismissible") {
+            return;
+        }
         use crate::app::ScreenNotice;
         let mut fixture = Fixture::new(None, false);
         let missing = fixture._temp.path().join("missing-folder");
@@ -5770,6 +6004,11 @@ mod tests {
 
     #[test]
     fn a_failed_test_report_clears_on_a_later_success_or_a_host_change() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_failed_test_report_clears_on_a_later_success_or_a_host_change",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         let detail = SshFailureClass::AuthFailed.detail().to_owned();
         fixture.model.screen_test_host(fixture.id);
@@ -5797,6 +6036,11 @@ mod tests {
 
     #[test]
     fn a_failed_test_report_is_dismissed_by_pointer_and_keyboard_without_closing() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_failed_test_report_is_dismissed_by_pointer_and_keyboard_without_closing",
+        ) {
+            return;
+        }
         let dismiss = crate::ui::picker_control_id("dismiss-report");
         let fail = |fixture: &mut Fixture| {
             fixture.model.screen_test_host(fixture.id);
@@ -5877,6 +6121,11 @@ mod tests {
 
     #[test]
     fn enter_in_the_password_field_submits_like_continue() {
+        if crate::isolated_home::isolated(
+            "app::tests::enter_in_the_password_field_submits_like_continue",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         fixture.stage().prompts.send(prompt(1, PASSWORD)).unwrap();
         for _ in 0..2 {
@@ -5899,6 +6148,11 @@ mod tests {
 
     #[test]
     fn a_repainted_prompt_keeps_another_live_field_focused() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_repainted_prompt_keeps_another_live_field_focused",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         fixture.stage().prompts.send(prompt(1, PASSWORD)).unwrap();
         for _ in 0..2 {
@@ -5935,6 +6189,11 @@ mod tests {
 
     #[test]
     fn remote_git_is_read_on_first_connect_with_an_initial_directory() {
+        if crate::isolated_home::isolated(
+            "app::tests::remote_git_is_read_on_first_connect_with_an_initial_directory",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv/app"), Some("/home/me"));
         assert_eq!(fixture.root(), Some(PathBuf::from("/srv/app")));
         assert!(
@@ -5950,6 +6209,11 @@ mod tests {
 
     #[test]
     fn tree_expands_collapses_and_moves_with_the_keyboard() {
+        if crate::isolated_home::isolated(
+            "app::tests::tree_expands_collapses_and_moves_with_the_keyboard",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.list("/srv", &["/srv/a", "/srv/b"]);
         assert_eq!(
@@ -5992,6 +6256,11 @@ mod tests {
 
     #[test]
     fn refresh_relists_the_root_and_every_expanded_folder() {
+        if crate::isolated_home::isolated(
+            "app::tests::refresh_relists_the_root_and_every_expanded_folder",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.list("/srv", &["/srv/a", "/srv/b"]);
         fixture.model.screen_toggle(0);
@@ -6013,6 +6282,11 @@ mod tests {
 
     #[test]
     fn refresh_keeps_nested_expansion_and_a_deep_selection() {
+        if crate::isolated_home::isolated(
+            "app::tests::refresh_keeps_nested_expansion_and_a_deep_selection",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.list("/srv", &["/srv/a", "/srv/z"]);
         fixture.model.screen_toggle(0);
@@ -6049,6 +6323,11 @@ mod tests {
 
     #[test]
     fn a_root_listing_prunes_the_subtree_of_a_removed_folder() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_root_listing_prunes_the_subtree_of_a_removed_folder",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.list("/srv", &["/srv/a", "/srv/b"]);
         fixture.model.screen_toggle(0);
@@ -6071,6 +6350,11 @@ mod tests {
 
     #[test]
     fn a_late_listing_never_reexpands_a_collapsed_folder() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_late_listing_never_reexpands_a_collapsed_folder",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.list("/srv", &["/srv/a", "/srv/b"]);
         // Expand, then collapse again before the children arrive.
@@ -6114,6 +6398,11 @@ mod tests {
 
     #[test]
     fn a_rejected_stage_password_is_never_cached_or_resubmitted() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_rejected_stage_password_is_never_cached_or_resubmitted",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         fixture.stage().prompts.send(prompt(1, PASSWORD)).unwrap();
         fixture.sync();
@@ -6142,6 +6431,11 @@ mod tests {
 
     #[test]
     fn a_cached_password_the_stage_rejects_is_forgotten_and_not_resent() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_cached_password_the_stage_rejects_is_forgotten_and_not_resent",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         crate::credential_cache::remember(&fixture.key(), "stale");
         fixture.stage().prompts.send(prompt(1, PASSWORD)).unwrap();
@@ -6161,6 +6455,11 @@ mod tests {
 
     #[test]
     fn a_stage_password_joins_the_cache_after_staging_succeeds() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_stage_password_joins_the_cache_after_staging_succeeds",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         fixture.stage().prompts.send(prompt(1, PASSWORD)).unwrap();
         fixture.sync();
@@ -6173,6 +6472,11 @@ mod tests {
 
     #[test]
     fn a_cancelled_stage_forgets_the_cached_password_it_sent() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_cancelled_stage_forgets_the_cached_password_it_sent",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         crate::credential_cache::remember(&fixture.key(), "stale");
         fixture.stage().prompts.send(prompt(1, PASSWORD)).unwrap();
@@ -6193,6 +6497,11 @@ mod tests {
 
     #[test]
     fn a_cached_password_the_browse_rejects_is_forgotten_and_not_resent() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_cached_password_the_browse_rejects_is_forgotten_and_not_resent",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::browsing(None);
         crate::credential_cache::remember(&fixture.key(), "stale");
         fixture.server().prompt(1, PASSWORD);
@@ -6208,6 +6517,11 @@ mod tests {
 
     #[test]
     fn a_browse_password_joins_the_cache_once_the_grant_opens() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_browse_password_joins_the_cache_once_the_grant_opens",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::browsing(None);
         fixture.server().prompt(1, PASSWORD);
         fixture.sync();
@@ -6229,6 +6543,11 @@ mod tests {
 
     #[test]
     fn a_browse_that_fails_authentication_forgets_the_cached_password_it_sent() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_browse_that_fails_authentication_forgets_the_cached_password_it_sent",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::browsing(None);
         crate::credential_cache::remember(&fixture.key(), "stale");
         fixture.server().prompt(1, PASSWORD);
@@ -6246,6 +6565,11 @@ mod tests {
 
     #[test]
     fn the_open_timeout_waits_while_a_browse_prompt_awaits_the_user() {
+        if crate::isolated_home::isolated(
+            "app::tests::the_open_timeout_waits_while_a_browse_prompt_awaits_the_user",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::browsing(None);
         fixture.server().prompt(1, PASSWORD);
         fixture.sync();
@@ -6273,6 +6597,11 @@ mod tests {
 
     #[test]
     fn a_changed_host_key_ending_the_browse_offers_to_forget_the_key() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_changed_host_key_ending_the_browse_offers_to_forget_the_key",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::browsing(None);
         fixture
             .server()
@@ -6292,6 +6621,9 @@ mod tests {
 
     #[test]
     fn a_stale_address_check_never_reroots() {
+        if crate::isolated_home::isolated("app::tests::a_stale_address_check_never_reroots") {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.model.screen_navigate("/opt").unwrap();
         fixture.model.screen_up();
@@ -6309,6 +6641,11 @@ mod tests {
 
     #[test]
     fn an_address_typed_while_the_host_is_not_connected_says_so() {
+        if crate::isolated_home::isolated(
+            "app::tests::an_address_typed_while_the_host_is_not_connected_says_so",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::consent(None);
         assert!(fixture.model.screen_navigate("/srv").is_err());
         let message = fixture.model.screen_address_message().expect("a message");
@@ -6327,6 +6664,11 @@ mod tests {
 
     #[test]
     fn a_launch_check_applies_only_to_the_current_launch_path() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_launch_check_applies_only_to_the_current_launch_path",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.list("/srv", &["/srv/a"]);
         let open = fixture.model.open_workspace().unwrap();
@@ -6358,6 +6700,11 @@ mod tests {
 
     #[test]
     fn a_launch_check_for_a_moved_target_starts_nothing() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_launch_check_for_a_moved_target_starts_nothing",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         fixture.list("/srv", &["/srv/a"]);
         fixture.model.screen_launch(LaunchKind::Terminal);
@@ -6380,6 +6727,11 @@ mod tests {
 
     #[test]
     fn editing_the_selected_host_ends_the_grant_and_reconnects() {
+        if crate::isolated_home::isolated(
+            "app::tests::editing_the_selected_host_ends_the_grant_and_reconnects",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         assert!(fixture.model.screen_staged.contains(&fixture.id));
         let server = fixture.server();
@@ -6404,6 +6756,11 @@ mod tests {
 
     #[test]
     fn removing_the_selected_host_ends_the_grant_and_forgets_its_staging() {
+        if crate::isolated_home::isolated(
+            "app::tests::removing_the_selected_host_ends_the_grant_and_forgets_its_staging",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::opened(Some("/srv"), None);
         let server = fixture.server();
         fixture.model.screen_request_remove(fixture.id);
@@ -6418,6 +6775,9 @@ mod tests {
 
     #[test]
     fn consent_refusal_writes_nothing_and_stops() {
+        if crate::isolated_home::isolated("app::tests::consent_refusal_writes_nothing_and_stops") {
+            return;
+        }
         let mut fixture = Fixture::consent(None);
         fixture.model.screen_answer_consent(false);
         assert!(!fixture.model.screen_consent_pending());
@@ -6432,6 +6792,9 @@ mod tests {
 
     #[test]
     fn consent_approval_is_saved_and_stages() {
+        if crate::isolated_home::isolated("app::tests::consent_approval_is_saved_and_stages") {
+            return;
+        }
         let fixture = Fixture::staging(None);
         assert!(fixture
             .model
@@ -6442,6 +6805,11 @@ mod tests {
 
     #[test]
     fn an_undetected_host_probes_then_asks_for_consent() {
+        if crate::isolated_home::isolated(
+            "app::tests::an_undetected_host_probes_then_asks_for_consent",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         assert!(fixture.link_is(|link| matches!(link, RemoteLink::Probing)));
@@ -6460,6 +6828,11 @@ mod tests {
 
     #[test]
     fn an_unknown_host_key_needs_approval_and_cancel_stops_the_attempt() {
+        if crate::isolated_home::isolated(
+            "app::tests::an_unknown_host_key_needs_approval_and_cancel_stops_the_attempt",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         fixture.model.seams.probes[0]
@@ -6485,6 +6858,11 @@ mod tests {
 
     #[test]
     fn a_changed_host_key_prompt_is_refused_with_the_forget_key_feedback() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_changed_host_key_prompt_is_refused_with_the_forget_key_feedback",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         fixture.model.seams.probes[0]
@@ -6507,6 +6885,11 @@ mod tests {
 
     #[test]
     fn a_stale_card_of_a_replaced_probe_is_never_answered_or_cached() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_stale_card_of_a_replaced_probe_is_never_answered_or_cached",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         fixture
@@ -6567,6 +6950,9 @@ mod tests {
 
     #[test]
     fn a_background_install_never_shows_a_card_and_fails_on_an_unanswerable_prompt() {
+        if crate::isolated_home::isolated("app::tests::a_background_install_never_shows_a_card_and_fails_on_an_unanswerable_prompt") {
+            return;
+        }
         for text in [
             "Enter passphrase for key '/home/me/.ssh/id_ed25519': ",
             "The authenticity of host 'lab.invalid' can't be established.",
@@ -6602,6 +6988,9 @@ mod tests {
 
     #[test]
     fn a_background_install_answers_its_login_from_the_password_cache_without_a_card() {
+        if crate::isolated_home::isolated("app::tests::a_background_install_answers_its_login_from_the_password_cache_without_a_card") {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         crate::credential_cache::remember(&fixture.key(), "cached");
         let script = scripted_install(&mut fixture);
@@ -6626,6 +7015,11 @@ mod tests {
 
     #[test]
     fn a_failed_install_attempt_records_a_bounded_reason_never_the_detail() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_failed_install_attempt_records_a_bounded_reason_never_the_detail",
+        ) {
+            return;
+        }
         for (class, reason) in [
             (SshFailureClass::Timeout, "timeout"),
             (SshFailureClass::Cancelled, "cancelled"),
@@ -6657,6 +7051,11 @@ mod tests {
 
     #[test]
     fn a_failed_reverification_keeps_a_recorded_success() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_failed_reverification_keeps_a_recorded_success",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         let id = fixture.id;
         fixture
@@ -6721,6 +7120,11 @@ mod tests {
 
     #[test]
     fn a_rerun_never_demotes_an_installed_outcome_but_retries_a_failed_one() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_rerun_never_demotes_an_installed_outcome_but_retries_a_failed_one",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         let id = fixture.id;
         fixture
@@ -6752,6 +7156,11 @@ mod tests {
 
     #[test]
     fn a_probe_card_answers_only_the_test_that_emitted_it() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_probe_card_answers_only_the_test_that_emitted_it",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         let stale = crate::ssh_servers::ProbeTicket {
@@ -6784,6 +7193,11 @@ mod tests {
 
     #[test]
     fn an_expired_card_is_neither_answered_nor_held() {
+        if crate::isolated_home::isolated(
+            "app::tests::an_expired_card_is_neither_answered_nor_held",
+        ) {
+            return;
+        }
         // Connection test card.
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
@@ -6822,6 +7236,9 @@ mod tests {
 
     #[test]
     fn a_draft_never_moves_to_another_prompt() {
+        if crate::isolated_home::isolated("app::tests::a_draft_never_moves_to_another_prompt") {
+            return;
+        }
         let mut fixture = Fixture::staging(None);
         fixture.stage().prompts.send(prompt(1, PASSWORD)).unwrap();
         fixture.sync();
@@ -6854,6 +7271,11 @@ mod tests {
 
     #[test]
     fn a_rejected_probe_password_is_never_resubmitted() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_rejected_probe_password_is_never_resubmitted",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
         fixture.probe().prompts.send(prompt(1, PASSWORD)).unwrap();
@@ -6883,6 +7305,11 @@ mod tests {
 
     #[test]
     fn a_cached_password_the_probe_rejects_is_forgotten_and_not_resent() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_cached_password_the_probe_rejects_is_forgotten_and_not_resent",
+        ) {
+            return;
+        }
         let mut fixture = Fixture::new(None, false);
         crate::credential_cache::remember(&fixture.key(), "stale");
         fixture.model.screen_select_host(HostId::Ssh(fixture.id));
@@ -6902,5 +7329,461 @@ mod tests {
             .unwrap();
         fixture.model.poll_ssh_probe();
         assert!(!crate::credential_cache::cached(fixture.id));
+    }
+
+    // ── Quitting with SSH tabs: the close reaches the server ────────────────
+
+    mod quitting_remote_tabs {
+        use super::*;
+        use crate::remote_session::CLOSE_TIMEOUT;
+        use crate::workbench::{client_of, remote_workbench_over, start_attach};
+        use made_platform::ssh::SshEvent;
+        use made_remote::protocol::{
+            encode, FrameDecoder, Operation, RemotePath, WireEnvelope, MAX_IN_FLIGHT,
+        };
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Wire {
+            written: Vec<u8>,
+            events: VecDeque<SshEvent>,
+            detached: bool,
+        }
+
+        /// A connection that takes bytes from `open` on, or never, records them
+        /// and answers a close unless it is `silent`.
+        #[derive(Clone)]
+        struct Recording {
+            wire: Arc<Mutex<Wire>>,
+            open: Option<Instant>,
+            silent: bool,
+        }
+
+        impl Recording {
+            fn new(open: Option<Instant>) -> Self {
+                Self {
+                    wire: Arc::default(),
+                    open,
+                    silent: false,
+                }
+            }
+
+            fn sent(&self) -> Vec<WireEnvelope> {
+                let wire = self.wire.lock().unwrap();
+                let mut decoder = FrameDecoder::new();
+                let mut frames = Vec::new();
+                let mut at = 0;
+                while at < wire.written.len() {
+                    let (taken, frame) = decoder.push(&wire.written[at..]).unwrap();
+                    at += taken;
+                    frames.extend(frame);
+                }
+                frames
+            }
+
+            fn closes(&self) -> usize {
+                self.sent()
+                    .iter()
+                    .filter(|frame| matches!(frame.operation, Operation::Close))
+                    .count()
+            }
+        }
+
+        impl made_remote::client::ClientStream for Recording {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+                if self.open.is_none_or(|open| Instant::now() < open) {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                self.wire.lock().unwrap().written.extend_from_slice(bytes);
+                if let Some(close) = self
+                    .sent()
+                    .into_iter()
+                    .find(|frame| matches!(frame.operation, Operation::Close))
+                    .filter(|_| !self.silent)
+                {
+                    let closed = WireEnvelope::new(
+                        close.identity,
+                        close.request_id,
+                        Operation::Closed {
+                            confirmed: true,
+                            write_continues: false,
+                        },
+                    );
+                    let bytes = encode(&closed).unwrap();
+                    self.wire
+                        .lock()
+                        .unwrap()
+                        .events
+                        .push_back(SshEvent::Data(bytes));
+                }
+                Ok(())
+            }
+            fn poll(&mut self) -> Option<SshEvent> {
+                self.wire.lock().unwrap().events.pop_front()
+            }
+            fn detach(&mut self) {
+                self.wire.lock().unwrap().detached = true;
+            }
+        }
+
+        fn model(temp: &Path) -> AppModel {
+            AppModel::from_launch(
+                WorkspaceLaunch::Picker {
+                    picker: crate::WorkspacePicker::new(temp).unwrap(),
+                    error: None,
+                },
+                AppOptions::new(),
+            )
+        }
+
+        fn open_tab(model: &mut AppModel, stream: &Recording) -> WorkspaceId {
+            let root = RemotePath::new("/home/vscode").unwrap();
+            let (workbench, _) = remote_workbench_over(stream.clone(), root);
+            model.insert_workbench(workbench, WorkspaceSource::Picker);
+            model.workspaces.last().unwrap().0
+        }
+
+        fn soon() -> Option<Instant> {
+            Some(Instant::now() + Duration::from_millis(700))
+        }
+
+        /// Scenario `Closing a tab or quitting during a remote discard`: the
+        /// server learns that the application quits, on every tab, before the
+        /// process can end.
+        #[test]
+        fn the_close_of_every_tab_is_sent_before_shutdown_returns() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::the_close_of_every_tab_is_sent_before_shutdown_returns") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let mut model = model(temp.path());
+            let streams = [Recording::new(soon()), Recording::new(soon())];
+            for stream in &streams {
+                open_tab(&mut model, stream);
+            }
+            model.shutdown();
+            for stream in &streams {
+                assert_eq!(stream.closes(), 1, "the server was not told");
+            }
+            assert_eq!(model.remote_close_notice(), None, "both were confirmed");
+        }
+
+        /// A tab that was closed just before is not forgotten, and closing it
+        /// waited for nothing.
+        #[test]
+        fn a_tab_closed_just_before_quitting_is_waited_for_too() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::a_tab_closed_just_before_quitting_is_waited_for_too") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let mut model = model(temp.path());
+            let stream = Recording::new(soon());
+            let id = open_tab(&mut model, &stream);
+            assert!(model.close_workspace(id));
+            assert!(stream.sent().is_empty(), "closing a tab waited");
+            model.shutdown();
+            assert_eq!(stream.closes(), 1);
+        }
+
+        /// A connection that takes nothing, or never answers, holds quitting up
+        /// for the time one tab may take, however many there are.
+        #[test]
+        fn dead_connections_hold_quitting_up_once_for_all_tabs() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::dead_connections_hold_quitting_up_once_for_all_tabs") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let mut model = model(temp.path());
+            let mut silent = Recording::new(Some(Instant::now()));
+            silent.silent = true;
+            let dead = Recording::new(None);
+            for stream in [&dead, &silent, &dead.clone(), &silent.clone()] {
+                open_tab(&mut model, stream);
+            }
+            // Nor does a close that never reports at all.
+            let (_reports, watch) = mpsc::channel();
+            model.remote_closes.push(watch);
+            let began = Instant::now();
+            model.shutdown();
+            let took = began.elapsed();
+            assert!(took >= CLOSE_TIMEOUT, "gave up early: {took:?}");
+            assert!(took < CLOSE_TIMEOUT * 2, "waited tab by tab: {took:?}");
+            assert_eq!(
+                model.remote_close_notice(),
+                Some("remote cleanup unconfirmed")
+            );
+        }
+
+        /// Requests that wait for a busy server leave no room for another: the
+        /// close is sent all the same, and nothing queued goes before it.
+        #[test]
+        fn a_close_finds_room_when_every_request_slot_is_taken() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::a_close_finds_room_when_every_request_slot_is_taken") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            for quits in [true, false] {
+                let mut model = model(temp.path());
+                let stream = Recording::new(soon());
+                let id = open_tab(&mut model, &stream);
+                let client = client_of(model.workbench().unwrap());
+                for _ in 0..MAX_IN_FLIGHT {
+                    client.request(Operation::WriteQuery, None).unwrap();
+                }
+                assert!(
+                    client.request(Operation::WriteQuery, None).is_err(),
+                    "control"
+                );
+                drop(client);
+                if quits {
+                    model.shutdown();
+                } else {
+                    assert!(model.close_workspace(id));
+                    model.await_remote_closes(Instant::now() + CLOSE_TIMEOUT);
+                }
+                assert_eq!(stream.closes(), 1, "quits: {quits}");
+                let before = stream
+                    .sent()
+                    .iter()
+                    .take_while(|frame| !matches!(frame.operation, Operation::Close))
+                    .count();
+                assert!(before <= 1, "{before} requests went before the close");
+                model.shutdown();
+            }
+        }
+
+        /// Closes that never report end in the time of one, not each in its own.
+        #[test]
+        fn closes_that_never_report_hold_quitting_up_for_the_time_of_one() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::closes_that_never_report_hold_quitting_up_for_the_time_of_one") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let mut model = model(temp.path());
+            let mut never = Vec::new();
+            for _ in 0..2 {
+                let (reports, watch) = mpsc::channel();
+                never.push(reports);
+                model.remote_closes.push(watch);
+            }
+            let began = Instant::now();
+            model.shutdown();
+            let took = began.elapsed();
+            assert!(took >= CLOSE_TIMEOUT, "gave up early: {took:?}");
+            assert!(took < CLOSE_TIMEOUT * 2, "waited one by one: {took:?}");
+        }
+
+        /// What the user confirmed and a slow link has not taken yet goes out
+        /// before the close, once and in order, as far as the link takes it in
+        /// time; what was only asked to be read does not.
+        #[test]
+        fn confirmed_writes_that_wait_go_out_before_the_close() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::confirmed_writes_that_wait_go_out_before_the_close") {
+                return;
+            }
+            let folder = RemotePath::new("/home/vscode").unwrap();
+            let create = |name: String| Operation::FileCreate {
+                folder: folder.clone(),
+                name,
+                directory: false,
+            };
+            let temp = tempfile::tempdir().unwrap();
+            for (quits, writes) in [(true, 2), (false, 2), (true, 15), (false, 15)] {
+                let mut model = model(temp.path());
+                let stream = Recording::new(soon());
+                let id = open_tab(&mut model, &stream);
+                let client = client_of(model.workbench().unwrap());
+                // What is being sent; the rest waits behind it.
+                client.request(Operation::WriteQuery, None).unwrap();
+                thread::sleep(Duration::from_millis(50));
+                for at in 0..writes {
+                    if writes < 3 {
+                        client.request(Operation::BranchRead, None).unwrap();
+                    }
+                    client.request(create(at.to_string()), None).unwrap();
+                }
+                // One more, after a read, that the client was not handed yet.
+                let workbench = model.workbench_mut().unwrap();
+                let workspace = workbench.remote_workspace_mut().unwrap();
+                workspace.load_directory(folder.clone()).unwrap();
+                workspace.set_features(crate::remote_workspace::RemoteFeatures {
+                    file_ops: true,
+                    ..Default::default()
+                });
+                workspace.create_entry(&folder, "last", false).unwrap();
+                drop(client);
+                if quits {
+                    model.shutdown();
+                } else {
+                    assert!(model.close_workspace(id));
+                    model.await_remote_closes(Instant::now() + CLOSE_TIMEOUT);
+                }
+                let sent: Vec<_> = stream.sent().into_iter().map(|f| f.operation).collect();
+                let mut wanted = vec![Operation::WriteQuery];
+                wanted.extend((0..writes).map(|at| create(at.to_string())));
+                wanted.push(create("last".to_owned()));
+                wanted.push(Operation::Close);
+                assert_eq!(sent, wanted, "quits: {quits}, {writes} writes");
+                assert_eq!(model.remote_close_notice(), None);
+                model.shutdown();
+            }
+        }
+
+        /// A link that takes nothing keeps no one waiting for what is queued.
+        #[test]
+        fn confirmed_writes_do_not_hold_up_the_close_of_a_dead_connection() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::confirmed_writes_do_not_hold_up_the_close_of_a_dead_connection") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let mut model = model(temp.path());
+            let stream = Recording::new(None);
+            open_tab(&mut model, &stream);
+            let client = client_of(model.workbench().unwrap());
+            let folder = RemotePath::new("/home/vscode").unwrap();
+            while client
+                .request(
+                    Operation::FileCreate {
+                        folder: folder.clone(),
+                        name: "x".to_owned(),
+                        directory: false,
+                    },
+                    None,
+                )
+                .is_ok()
+            {}
+            drop(client);
+            let began = Instant::now();
+            model.shutdown();
+            let took = began.elapsed();
+            assert!(
+                took < CLOSE_TIMEOUT + Duration::from_millis(500),
+                "{took:?}"
+            );
+            assert!(stream.sent().is_empty());
+            assert_eq!(
+                model.remote_close_notice(),
+                Some("remote cleanup unconfirmed")
+            );
+        }
+
+        /// What is being attached goes out before the close, which would mean
+        /// nothing without it.
+        #[test]
+        fn a_tab_that_is_attaching_sends_its_attachment_first() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::a_tab_that_is_attaching_sends_its_attachment_first") {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let mut model = model(temp.path());
+            let stream = Recording::new(soon());
+            open_tab(&mut model, &stream);
+            // It waits behind a frame that the connection has not taken yet.
+            let client = client_of(model.workbench().unwrap());
+            client.request(Operation::WriteQuery, None).unwrap();
+            drop(client);
+            thread::sleep(Duration::from_millis(50));
+            start_attach(model.workbench_mut().unwrap());
+            model.shutdown();
+            let sent = stream.sent();
+            let at = |wanted: fn(&Operation) -> bool| {
+                sent.iter().position(|frame| wanted(&frame.operation))
+            };
+            let attach = at(|operation| matches!(operation, Operation::Attach { .. }));
+            let close = at(|operation| matches!(operation, Operation::Close));
+            assert!(attach.is_some(), "the attachment was dropped");
+            assert!(attach < close, "{attach:?} {close:?}");
+        }
+
+        /// Every way to quit tells the server first: the window's close request
+        /// (its button, the caption's Close and the platform's quit key), the
+        /// answer of the quit prompt, the end of the event loop and the drop of
+        /// the model.
+        #[test]
+        fn every_way_to_quit_sends_the_close_first() {
+            if crate::isolated_home::isolated(
+                "app::tests::quitting_remote_tabs::every_way_to_quit_sends_the_close_first",
+            ) {
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            type Quit = fn(AppModel);
+            let ways: [(&str, Quit); 3] = [
+                ("the window is asked to close", |mut model| {
+                    let ctx = egui::Context::default();
+                    let mut raw = egui::RawInput::default();
+                    let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+                    viewport.events.push(egui::ViewportEvent::Close);
+                    let mut output = ctx.run_ui(raw, |ui| model.poll_quit(ui.ctx()));
+                    output.textures_delta.clear();
+                    assert!(model.shutdown_done);
+                    std::mem::forget(model);
+                }),
+                ("the quit prompt is answered", |mut model| {
+                    model.quit = Some(QuitPrompt::Asking);
+                    model.answer_quit(&egui::Context::default(), QuitChoice::DontSave);
+                    assert!(model.shutdown_done);
+                    std::mem::forget(model);
+                }),
+                ("the model goes", drop),
+            ];
+            for (way, quit) in ways {
+                let mut model = model(temp.path());
+                let stream = Recording::new(soon());
+                open_tab(&mut model, &stream);
+                quit(model);
+                assert_eq!(stream.closes(), 1, "{way}");
+            }
+        }
+
+        /// The updater that a restart hands over to finds the close sent.
+        #[test]
+        fn a_restart_to_update_sends_the_close_before_it_hands_over() {
+            if crate::isolated_home::isolated("app::tests::quitting_remote_tabs::a_restart_to_update_sends_the_close_before_it_hands_over") {
+                return;
+            }
+            use crate::updates::{Restarter, UpdateCapability, UpdateFailure};
+
+            struct Ready {
+                stream: Recording,
+                closes: Arc<Mutex<Option<usize>>>,
+            }
+            impl UpdateCapability for Ready {
+                fn kept(&mut self) -> Option<String> {
+                    Some("99.0.0".to_owned())
+                }
+                fn check(&mut self) -> Result<Option<String>, UpdateFailure> {
+                    Ok(None)
+                }
+                fn download(&mut self, version: &str) -> Result<String, UpdateFailure> {
+                    Ok(version.to_owned())
+                }
+                fn restarter(&self) -> Restarter {
+                    let (stream, closes) = (self.stream.clone(), Arc::clone(&self.closes));
+                    Box::new(move |_| {
+                        *closes.lock().unwrap() = Some(stream.closes());
+                        Ok(())
+                    })
+                }
+            }
+
+            let temp = tempfile::tempdir().unwrap();
+            let mut model = model(temp.path());
+            let closes = Arc::default();
+            let mut stream = Recording::new(None);
+            let ready = Ready {
+                stream: stream.clone(),
+                closes: Arc::clone(&closes),
+            };
+            let mut scheduler = UpdateScheduler::start(Box::new(ready), false, Instant::now());
+            scheduler.run_until_idle(Instant::now);
+            assert!(scheduler.ready_version().is_some(), "control");
+            model.set_updates(scheduler, None);
+            stream.open = soon();
+            open_tab(&mut model, &stream);
+            model.restart_to_update(&egui::Context::default());
+            assert_eq!(*closes.lock().unwrap(), Some(1));
+        }
     }
 }
