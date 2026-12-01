@@ -563,6 +563,9 @@ pub enum SshFailureKind {
     /// The installed same-version companion differs and needs an approved
     /// replacement. Nothing was written or deleted.
     UpdateRequired,
+    /// The companion reported that the session this attach names is gone or
+    /// expired. A retry cannot change that, and no replacement was started.
+    SessionUnavailable,
     Io,
 }
 
@@ -577,6 +580,7 @@ impl SshFailureKind {
             Self::Cancelled => "cancelled",
             Self::MissingCapability => "missing_capability",
             Self::UpdateRequired => "update_required",
+            Self::SessionUnavailable => "session_unavailable",
             Self::Io => "io",
         }
     }
@@ -647,6 +651,13 @@ impl SshFailure {
         Self::new(SshFailureKind::Cancelled, "ssh connection cancelled")
     }
 
+    fn session_unavailable() -> Self {
+        Self::new(
+            SshFailureKind::SessionUnavailable,
+            "The remote session is gone or has expired on the server. Made did not start a replacement.",
+        )
+    }
+
     fn update_required() -> Self {
         Self::new(
             SshFailureKind::UpdateRequired,
@@ -683,6 +694,9 @@ const STAGE_UPDATE_REQUIRED_MARKER: &str = "MADE-STAGE-UPDATE-REQUIRED";
 /// The preserved original stays at the app-owned replacement path for the next
 /// attempt. It carries no path or hash and is classified as update-required.
 const STAGE_RECOVERY_REQUIRED_MARKER: &str = "MADE-STAGE-RECOVERY-REQUIRED";
+/// Fixed marker the companion prints when an attach names a session that is
+/// gone or expired (exit code 76). An older companion exits 1 without it.
+const SESSION_UNAVAILABLE_MARKER: &str = "MADE-SESSION-UNAVAILABLE";
 
 /// Classify bounded OpenSSH diagnostic text. The returned value does not retain
 /// the input. Callers must drop the original bytes.
@@ -701,6 +715,9 @@ pub fn classify_ssh_stderr(bytes: &[u8]) -> SshFailure {
     if text.contains(STAGE_UPDATE_REQUIRED_MARKER) || text.contains(STAGE_RECOVERY_REQUIRED_MARKER)
     {
         return SshFailure::update_required();
+    }
+    if text.contains(SESSION_UNAVAILABLE_MARKER) {
+        return SshFailure::session_unavailable();
     }
     if is_timeout_text(&lower) {
         return SshFailure::timeout();

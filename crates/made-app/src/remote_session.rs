@@ -24,6 +24,9 @@ pub enum SshFailureClass {
     /// The installed same-version companion differs and needs its own
     /// per-attempt approval. This is not a generic transport failure.
     UpdateRequired,
+    /// The session the tab attaches to is gone or expired on the server. A
+    /// retry cannot bring it back, and nothing replaced it.
+    SessionUnavailable,
     Other,
 }
 
@@ -44,6 +47,9 @@ impl SshFailureClass {
             }
             Self::UpdateRequired => {
                 "The installed companion under this version differs from the packaged files. Approve updating it before the session can open."
+            }
+            Self::SessionUnavailable => {
+                "The remote session is gone or has expired on the server. Made did not start a replacement."
             }
             Self::Other => "The SSH attempt failed. No local shell was started.",
         }
@@ -115,6 +121,7 @@ pub fn class_from_kind(kind: made_platform::ssh::SshFailureKind) -> SshFailureCl
         SshFailureKind::Cancelled => SshFailureClass::Cancelled,
         SshFailureKind::MissingCapability => SshFailureClass::MissingCapability,
         SshFailureKind::UpdateRequired => SshFailureClass::UpdateRequired,
+        SshFailureKind::SessionUnavailable => SshFailureClass::SessionUnavailable,
         SshFailureKind::Io => SshFailureClass::Other,
     }
 }

@@ -42,6 +42,10 @@ impl ClientStream for SshProcess {
     }
 }
 
+/// How many cancelled or expired request ids are remembered. A peer answers
+/// late within moments, so only the most recent ones matter.
+const MAX_ABANDONED_IDS: usize = 256;
+
 struct Pending {
     request: WireEnvelope,
     deadline: Instant,
@@ -72,11 +76,12 @@ struct State {
     control: VecDeque<WireEnvelope>,
     data: VecDeque<WireEnvelope>,
     pending: HashMap<u64, Pending>,
+    /// Ids this client sent and then cancelled or let expire, and those whose
+    /// reply in parts an error ended, oldest first: an error overtakes the
+    /// frames of its reply. A reply that arrives for one is the peer answering
+    /// late, not a forgery.
+    abandoned: VecDeque<u64>,
     terminal_pending: HashSet<u64>,
-    /// The requests cancelled, or ended by an error, last: an error overtakes
-    /// the frames of its reply, so what the server still says to them is
-    /// drained, not treated as forged.
-    ended_early: VecDeque<u64>,
     /// The requests that say which root the server keeps for a document, until
     /// the root has changed.
     declared: HashSet<u64>,
@@ -102,6 +107,7 @@ impl State {
         self.control.clear();
         self.data.clear();
         self.pending.clear();
+        self.abandoned.clear();
         self.terminal_pending.clear();
         self.declared.clear();
         self.replies.clear();
@@ -424,13 +430,17 @@ impl State {
         {
             return Ok(());
         }
-        if self.ended_early.contains(&correlated.request_id) {
-            return Ok(());
-        }
-        let pending = self
-            .pending
-            .get_mut(&correlated.request_id)
-            .ok_or(ProtocolError::Identity)?;
+        let Some(pending) = self.pending.get_mut(&correlated.request_id) else {
+            // Every frame of a reply that was still on its way when the
+            // request was cancelled, expired or ended by an error is dropped;
+            // any other id was never issued, or has been answered, and ends
+            // the attachment.
+            return if self.abandoned.contains(&correlated.request_id) {
+                Ok(())
+            } else {
+                Err(ProtocolError::Identity)
+            };
+        };
         pending.progress.accept(&correlated)?;
         let done = pending.progress.is_done();
         if done {
@@ -443,15 +453,18 @@ impl State {
             ) && !matches!(correlated.operation, Operation::Attached);
         let id = correlated.request_id;
         let closed = matches!(correlated.operation, Operation::Closed { .. });
-        let error = matches!(correlated.operation, Operation::Error { .. });
+        // An error overtakes the frames of a reply in parts. A reply of one
+        // frame has none on its way.
+        let overtaken = matches!(correlated.operation, Operation::Error { .. })
+            && answered_in_parts(&pending.request.operation);
         if matches!(correlated.operation, Operation::ShellStarted { .. }) {
             self.child_replaced();
         }
         self.deliver(correlated)?;
         if done {
             self.pending.remove(&id);
-            if error {
-                self.note_ended_early(id);
+            if overtaken {
+                self.note_abandoned(id);
             }
             if attachment_failed {
                 self.attach_request = None;
@@ -468,11 +481,11 @@ impl State {
         }
         Ok(())
     }
-    fn note_ended_early(&mut self, id: u64) {
-        if self.ended_early.len() >= MAX_QUEUED_CHUNKS {
-            self.ended_early.pop_front();
+    fn note_abandoned(&mut self, id: u64) {
+        if self.abandoned.len() >= MAX_ABANDONED_IDS {
+            self.abandoned.pop_front();
         }
-        self.ended_early.push_back(id);
+        self.abandoned.push_back(id);
     }
     fn cancel(&mut self, id: u64) {
         let Some(pending) = self.pending.remove(&id) else {
@@ -481,8 +494,11 @@ impl State {
         if self.attach_request == Some(id) {
             self.attach_request = None;
         }
-        self.note_ended_early(id);
         let unsent = self.control.iter().any(|f| f.request_id == id);
+        // A request that never left cannot be answered, late or otherwise.
+        if !unsent {
+            self.note_abandoned(id);
+        }
         self.control.retain(|f| f.request_id != id);
         if !unsent
             && self.control.len() < MAX_IN_FLIGHT
@@ -498,6 +514,22 @@ impl State {
             }
         }
     }
+}
+
+/// Whether the reply to a request can take more than one frame.
+const fn answered_in_parts(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::List { .. }
+            | Operation::Preview { .. }
+            | Operation::Refresh { .. }
+            | Operation::GitRead { .. }
+            | Operation::DocumentOpen { .. }
+            | Operation::MediaRead { .. }
+            | Operation::DocumentImageRead { .. }
+            | Operation::DiffRead { .. }
+            | Operation::BranchRead
+    )
 }
 
 /// Whether an operation completes or stops a write that the user confirmed.
@@ -546,8 +578,8 @@ impl RemoteClient {
             control: VecDeque::new(),
             data: VecDeque::new(),
             pending: HashMap::new(),
+            abandoned: VecDeque::new(),
             terminal_pending: HashSet::new(),
-            ended_early: VecDeque::new(),
             declared: HashSet::new(),
             replies: VecDeque::new(),
             roots: VecDeque::new(),
@@ -829,13 +861,16 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>) {
                 Err(_) => state.disconnect(),
             }
         }
+        // The stream ended in this pass: what it delivered before the end is
+        // decoded first, and nothing is read after it.
+        let mut ended = false;
         if held.is_none() && state.connected {
             for _ in 0..16 {
                 match stream.poll() {
                     None => break,
                     Some(SshEvent::Data(bytes)) => inbound.extend_from_slice(&bytes),
                     Some(_) => {
-                        state.disconnect();
+                        ended = true;
                         break;
                     }
                 }
@@ -862,6 +897,10 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>) {
                 }
             }
             inbound.drain(..offset);
+        }
+        // A `Closed` reply already ended the session and kept its reply.
+        if ended && state.connected {
+            state.disconnect();
         }
         let wake = if std::mem::take(&mut state.wake_pending) {
             state.wake.clone()
@@ -1119,6 +1158,12 @@ mod tests {
         };
         let ids: Vec<_> = (0..MAX_IN_FLIGHT).map(|_| ask().unwrap()).collect();
         assert_eq!(ask(), Err(ProtocolError::Limit));
+        // They have gone out: what never left has no late reply.
+        let started = Instant::now();
+        while !client.state.lock().unwrap().control.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(2), "never sent");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         client.cancel_request(ids[0]);
         let mut state = client.state.lock().unwrap();
         let reply = |request_id, identity: &Identity| {
@@ -1206,6 +1251,109 @@ mod tests {
             state.receive(frame(second, "b.png", 2)),
             Err(ProtocolError::Identity)
         );
+    }
+
+    #[test]
+    fn a_late_reply_to_an_expired_request_is_dropped() {
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client = RemoteClient::new(NullStream, identity(), root).unwrap();
+        let id = client
+            .request(
+                Operation::GitRead {
+                    command: GitRead::Status,
+                },
+                None,
+            )
+            .unwrap();
+        // The request has gone out before it expires.
+        let started = Instant::now();
+        while !client.state.lock().unwrap().control.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(2), "never sent");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        client
+            .state
+            .lock()
+            .unwrap()
+            .pending
+            .get_mut(&id)
+            .unwrap()
+            .deadline = Instant::now();
+        let started = Instant::now();
+        while client.state.lock().unwrap().pending.contains_key(&id) {
+            assert!(started.elapsed() < Duration::from_secs(2), "never expired");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(matches!(
+            client.poll_reply().map(|reply| reply.operation),
+            Some(Operation::Error {
+                code: ErrorCode::Timeout
+            })
+        ));
+        let mut state = client.state.lock().unwrap();
+        let late = WireEnvelope::new(state.identity.clone(), id, Operation::Ack);
+        assert!(state.receive(late).is_ok());
+        assert!(state.connected);
+        assert!(state.replies.is_empty());
+    }
+
+    #[test]
+    fn only_the_most_recent_abandoned_ids_are_remembered_and_a_disconnect_forgets_them() {
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client = RemoteClient::new(NullStream, identity(), root).unwrap();
+        // Holding the lock keeps the transport thread from sending anything;
+        // taking each frame off the queue stands for it having been sent.
+        let mut state = client.state.lock().unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..=MAX_ABANDONED_IDS {
+            let id = state.external_id + 1;
+            let request = WireEnvelope::new(state.identity.clone(), id, Operation::Capabilities);
+            state.submit(request, None, Instant::now()).unwrap();
+            state.control.pop_front();
+            state.cancel(id);
+            state.control.clear();
+            ids.push(id);
+        }
+        let identity = state.identity.clone();
+        let late = |id| {
+            WireEnvelope::new(
+                identity.clone(),
+                id,
+                Operation::Error {
+                    code: ErrorCode::Io,
+                },
+            )
+        };
+        assert_eq!(
+            state.receive(late(ids[0])),
+            Err(ProtocolError::Identity),
+            "the oldest id was evicted"
+        );
+        assert!(state.receive(late(ids[1])).is_ok());
+        assert!(state.receive(late(ids[MAX_ABANDONED_IDS])).is_ok());
+        state.disconnect();
+        assert!(state.abandoned.is_empty());
+    }
+
+    #[test]
+    fn a_request_cancelled_before_it_was_sent_is_not_a_late_reply_to_tolerate() {
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client = RemoteClient::new(NullStream, identity(), root).unwrap();
+        // The lock keeps the request queued: cancelling it drops it unsent.
+        let mut state = client.state.lock().unwrap();
+        let id = state.external_id + 1;
+        let request = WireEnvelope::new(state.identity.clone(), id, Operation::Capabilities);
+        state.submit(request, None, Instant::now()).unwrap();
+        state.cancel(id);
+        assert!(state.abandoned.is_empty());
+        let reply = WireEnvelope::new(
+            state.identity.clone(),
+            id,
+            Operation::Error {
+                code: ErrorCode::Io,
+            },
+        );
+        assert_eq!(state.receive(reply), Err(ProtocolError::Identity));
     }
 
     #[test]

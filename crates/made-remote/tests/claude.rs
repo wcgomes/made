@@ -685,6 +685,61 @@ mod tracker {
     }
 
     #[test]
+    fn two_live_processes_with_one_session_id_push_one_session_the_wire_accepts() {
+        let temp = tempfile::tempdir().unwrap();
+        // Claude Code 20 runs under the tab's shell 10; hook shells 21 and 22
+        // are both still alive when their records are read.
+        let table = Table::with(&[(10, 1), (20, 10), (21, 20), (22, 20)]);
+        let (mut tab, path) = shell_tab(temp.path(), &table);
+        let start = Instant::now();
+        tab.tick(start, true);
+        append(
+            &path,
+            &record("outer", "/work/o", "SessionStart", "idle", &[99, 20, 10]),
+        );
+        append(
+            &path,
+            &record(
+                "twin",
+                "/work/a",
+                "UserPromptSubmit",
+                "working",
+                &[21, 20, 10],
+            ),
+        );
+        append(
+            &path,
+            &record(
+                "twin",
+                "/work/a",
+                "UserPromptSubmit",
+                "working",
+                &[22, 20, 10],
+            ),
+        );
+        let pushed = tab.tick(start + Duration::from_millis(100), true);
+        let identity = Identity {
+            authority: AuthorityId([1; 16]),
+            tab: TabCapability::random().unwrap(),
+            epoch: 1,
+            generation: 1,
+        };
+        for operation in pushed.iter().cloned().chain([tab.state()]) {
+            encode(&WireEnvelope::new(identity.clone(), 1, operation))
+                .expect("the wire refuses a repeated session id");
+        }
+        let current = state(&mut tab);
+        let listed: Vec<_> = current
+            .sessions
+            .iter()
+            .map(|s| (s.session_id.as_str(), s.pid, s.nested))
+            .collect();
+        // The most recent process speaks for the id; `twin` still runs under
+        // process 20, which anchors `outer`, so it stays nested.
+        assert_eq!(listed, [("outer", 20, false), ("twin", 22, true)]);
+    }
+
+    #[test]
     fn the_snapshot_stays_inside_the_frame_bound() {
         let temp = tempfile::tempdir().unwrap();
         let mut pairs = vec![(10, 1)];

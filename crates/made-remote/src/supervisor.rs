@@ -332,10 +332,13 @@ impl NativeSession {
 }
 
 /// Primary grid retained across alternate-screen entry. Alacritty does not
-/// expose the inactive grid, so the transition is split before it is lost.
+/// expose the inactive grid, so it is captured right before the sequence that
+/// leaves it. While the primary screen is active the core holds it itself and
+/// nothing is kept.
 pub struct VtState {
     core: TerminalCore,
-    primary: PrimaryRetention,
+    primary: Option<PrimaryRetention>,
+    enter: AlternateScreenEntry,
 }
 
 struct PrimaryRetention {
@@ -348,47 +351,49 @@ impl VtState {
     pub fn new(rows: u16, cols: u16) -> Self {
         let mut core = TerminalCore::with_size(size_of(rows, cols), SCROLLBACK_LINES);
         core.resize(usize::from(rows.max(1)), usize::from(cols.max(1)));
-        let primary = PrimaryRetention::capture(&core);
-        Self { core, primary }
+        Self {
+            core,
+            primary: None,
+            enter: AlternateScreenEntry::default(),
+        }
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
         self.core
             .resize(usize::from(rows.max(1)), usize::from(cols.max(1)));
-        if !self.core.alternate_screen() {
-            self.primary = PrimaryRetention::capture(&self.core);
-        }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        let mut index = 0;
-        while index < bytes.len() {
-            if bytes[index] == 0x1b {
-                if !self.core.alternate_screen() {
-                    self.primary = PrimaryRetention::capture(&self.core);
-                }
-                let end = index + sequence_end(&bytes[index..]);
-                self.core.feed(&bytes[index..end]);
-                index = end;
-            } else {
-                let next = bytes[index..]
-                    .iter()
-                    .position(|byte| *byte == 0x1b)
-                    .map(|offset| index + offset)
-                    .unwrap_or(bytes.len());
-                self.core.feed(&bytes[index..next]);
-                index = next;
+        let mut fed = 0;
+        for (index, byte) in bytes.iter().enumerate() {
+            if !self.enter.completes_on(*byte) {
+                continue;
+            }
+            // The final byte has not reached the core yet, so the primary
+            // screen is still exactly what the program is about to leave.
+            if index > fed {
+                self.core.feed(&bytes[fed..index]);
+                fed = index;
             }
             if !self.core.alternate_screen() {
-                self.primary = PrimaryRetention::capture(&self.core);
+                self.primary = Some(PrimaryRetention::capture(&self.core));
             }
+        }
+        if fed < bytes.len() {
+            self.core.feed(&bytes[fed..]);
+        }
+        if !self.core.alternate_screen() {
+            self.primary = None;
         }
         // OSC 52 copies are applied by the client's own core; do not retain them.
         let _ = self.core.take_clipboard_store();
     }
 
     pub fn resnapshot(&self) -> Vec<u8> {
-        encode_resnapshot(&self.core, &self.primary)
+        match &self.primary {
+            Some(primary) => encode_resnapshot(&self.core, primary),
+            None => encode_resnapshot(&self.core, &PrimaryRetention::capture(&self.core)),
+        }
     }
 
     pub fn alternate_screen(&self) -> bool {
@@ -421,42 +426,80 @@ fn size_of(rows: u16, cols: u16) -> TerminalSize {
     }
 }
 
-fn sequence_end(bytes: &[u8]) -> usize {
-    if bytes.is_empty() {
-        return 0;
-    }
-    if bytes[0] != 0x1b {
-        return 1;
-    }
-    if bytes.len() == 1 {
-        return 1;
-    }
-    match bytes[1] {
-        b'[' => {
-            let mut index = 2;
-            while index < bytes.len() && index < 66 {
-                let byte = bytes[index];
-                index += 1;
-                if (0x40..=0x7e).contains(&byte) {
-                    break;
-                }
+/// Finds the final byte of a `CSI ? Pm h` that selects the alternate screen
+/// (1049, alone or in a list: the only mode the terminal core enters it on),
+/// one byte at a time so a sequence split across reads is still found. It follows the parser's own transitions:
+/// ESC restarts a sequence, CAN and SUB abort it, other C0 controls run
+/// without ending it.
+#[derive(Default)]
+struct AlternateScreenEntry {
+    state: EntryState,
+    param: u16,
+    alternate: bool,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum EntryState {
+    #[default]
+    Ground,
+    Escape,
+    CsiStart,
+    CsiPrivate,
+    CsiIgnore,
+}
+
+impl AlternateScreenEntry {
+    /// Whether `byte` ends a sequence that enters the alternate screen.
+    fn completes_on(&mut self, byte: u8) -> bool {
+        match byte {
+            0x1b => {
+                self.state = EntryState::Escape;
+                return false;
             }
-            index
-        }
-        b']' => {
-            let mut index = 2;
-            while index < bytes.len() && index < 258 {
-                if bytes[index] == 0x07 {
-                    return index + 1;
-                }
-                if bytes[index] == 0x1b && index + 1 < bytes.len() && bytes[index + 1] == b'\\' {
-                    return index + 2;
-                }
-                index += 1;
+            0x18 | 0x1a => {
+                self.state = EntryState::Ground;
+                return false;
             }
-            index
+            0x00..=0x1f | 0x7f => return false,
+            _ => {}
         }
-        _ => 2.min(bytes.len()),
+        match (self.state, byte) {
+            (EntryState::Ground, _) => {}
+            (EntryState::Escape, b'[') => self.state = EntryState::CsiStart,
+            (EntryState::Escape, _) => self.state = EntryState::Ground,
+            (EntryState::CsiStart, b'?') => {
+                self.state = EntryState::CsiPrivate;
+                self.param = 0;
+                self.alternate = false;
+            }
+            (EntryState::CsiPrivate, b'0'..=b'9') => {
+                self.param = self
+                    .param
+                    .saturating_mul(10)
+                    .saturating_add(u16::from(byte - b'0'));
+            }
+            (EntryState::CsiPrivate, b';' | b':') => self.end_param(),
+            (
+                EntryState::CsiStart | EntryState::CsiPrivate | EntryState::CsiIgnore,
+                0x40..=0x7e,
+            ) => {
+                self.end_param();
+                let entered =
+                    self.state == EntryState::CsiPrivate && self.alternate && byte == b'h';
+                self.state = EntryState::Ground;
+                return entered;
+            }
+            (EntryState::CsiStart | EntryState::CsiPrivate, _) => {
+                self.state = EntryState::CsiIgnore
+            }
+            (EntryState::CsiIgnore, _) => {}
+        }
+        false
+    }
+
+    fn end_param(&mut self) {
+        self.alternate |= self.param == 1049;
+        self.param = 0;
     }
 }
 
@@ -658,6 +701,24 @@ impl OutputQueue {
             self.control.try_send(frame)
         }
     }
+}
+
+/// The frame that answers `request` with `operation`, and whether it is that
+/// frame. The writer drops a frame the wire refuses, which would leave the
+/// request pending until its client times it out, so such a reply becomes an
+/// `Error` for the request instead.
+pub fn reply_frame(request: &WireEnvelope, operation: Operation) -> (WireEnvelope, bool) {
+    let response = WireEnvelope::new(request.identity.clone(), request.request_id, operation);
+    if encode(&response).is_ok() {
+        return (response, true);
+    }
+    let error = Operation::Error {
+        code: ErrorCode::Io,
+    };
+    (
+        WireEnvelope::new(request.identity.clone(), request.request_id, error),
+        false,
+    )
 }
 
 /// Next resnapshot frame. `completed` stays false until the single `done: true`
@@ -1481,7 +1542,9 @@ impl Supervisor {
                     let close = matches!(request.operation, Operation::Close);
                     match self.dispatch(&request) {
                         Ok(replies) => self.reply_all(&request, replies),
-                        Err(code) => self.reply(&request, Operation::Error { code }),
+                        Err(code) => {
+                            self.reply(&request, Operation::Error { code });
+                        }
                     }
                     if close {
                         thread::sleep(Duration::from_millis(20));
@@ -1550,9 +1613,12 @@ impl Supervisor {
                 || generation_exempt(&request.operation))
     }
 
-    fn reply(&mut self, request: &WireEnvelope, operation: Operation) {
-        let response = WireEnvelope::new(request.identity.clone(), request.request_id, operation);
+    /// Whether `operation` went out as given; false when `request` got an
+    /// `Error` instead, which ends its reply.
+    fn reply(&mut self, request: &WireEnvelope, operation: Operation) -> bool {
+        let (response, as_given) = reply_frame(request, operation);
         self.enqueue(response);
+        as_given
     }
 
     fn reply_all(&mut self, request: &WireEnvelope, replies: Vec<Operation>) {
@@ -1560,7 +1626,9 @@ impl Supervisor {
             self.reply_stream(request, replies);
         } else {
             for operation in replies {
-                self.reply(request, operation);
+                if !self.reply(request, operation) {
+                    break;
+                }
             }
         }
     }
@@ -1588,11 +1656,11 @@ impl Supervisor {
             return;
         }
         for operation in replies {
-            held.push_back(WireEnvelope::new(
-                request.identity.clone(),
-                request.request_id,
-                operation,
-            ));
+            let (frame, as_given) = reply_frame(request, operation);
+            held.push_back(frame);
+            if !as_given {
+                break;
+            }
         }
         self.flush_stream();
     }
@@ -2076,7 +2144,9 @@ impl Supervisor {
             {
                 match result {
                     Ok(replies) => self.reply_all(&request, replies),
-                    Err(code) => self.reply(&request, Operation::Error { code }),
+                    Err(code) => {
+                        self.reply(&request, Operation::Error { code });
+                    }
                 }
             }
             self.start_heavy();
@@ -2626,7 +2696,10 @@ impl Supervisor {
     }
 }
 
-fn writer_loop(
+/// Writes queued frames to the attachment's socket until it ends. A frame the
+/// wire refuses is dropped on its own; only the socket failing ends the
+/// attachment.
+pub fn writer_loop(
     mut writer: TcpStream,
     control_rx: Receiver<WireEnvelope>,
     data_rx: Receiver<WireEnvelope>,
@@ -2657,18 +2730,21 @@ fn writer_loop(
                 }
             },
         };
-        if write_frame_retry(&mut writer, &frame).is_err() {
-            break;
+        let bytes = encode(&frame);
+        // Written or dropped, it no longer holds a place of the streamed ones.
+        let streams = is_streamed(&frame.operation);
+        if let Ok(bytes) = bytes {
+            if write_bytes_retry(&mut writer, &bytes).is_err() {
+                break;
+            }
         }
-        if is_streamed(&frame.operation) {
+        if streams {
             streamed.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
 
-fn write_frame_retry(writer: &mut TcpStream, frame: &WireEnvelope) -> io::Result<()> {
-    let bytes =
-        encode(frame).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid frame"))?;
+fn write_bytes_retry(writer: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
     let mut offset = 0;
     while offset < bytes.len() {
         match writer.write(&bytes[offset..]) {

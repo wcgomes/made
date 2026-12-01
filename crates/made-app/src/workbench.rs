@@ -81,6 +81,18 @@ const REMOTE_SHELL_SETTLE: Duration = Duration::from_secs(2);
 /// Longest the companion has to answer a request to start the remote shell
 /// before the exit banner shows.
 const REMOTE_SHELL_START_TIMEOUT: Duration = Duration::from_secs(10);
+/// Attempts the silent reconnection of a lost SSH transport makes before the
+/// card with Reconnect shows: at once, then after `RECONNECT_BACKOFF`.
+const RECONNECT_ATTEMPTS: u8 = 3;
+/// Pauses before the second and the third silent attempt, counted from the
+/// failure of the one before.
+const RECONNECT_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+/// Longest the silent reconnection runs from the loss; an attempt still
+/// unfinished then is cancelled.
+const RECONNECT_BUDGET: Duration = Duration::from_secs(15);
+/// How long the tab stays attached, its resnapshot applied, before a lost
+/// transport gets a full silent budget again.
+const RECONNECT_REFILL: Duration = Duration::from_secs(30);
 
 static NEXT_PANE: AtomicU64 = AtomicU64::new(1);
 
@@ -357,6 +369,16 @@ struct RemoteTab {
     /// Where the clean exit of this tab's TUI stands on the way to the remote
     /// shell that takes its place.
     shell_start: ShellStart,
+    /// What the silent reconnection has used since the last loss.
+    reconnect: Option<Reconnect>,
+    /// The failure of an attached session, or of a silent attempt, that the
+    /// silent reconnection has not looked at yet.
+    lost: Option<String>,
+    /// The tab is closing or the app is shutting down: nothing reconnects.
+    closing: bool,
+    /// The scripted ends of the probes a reconnect started; no SSH runs.
+    #[cfg(test)]
+    probe_scripts: Vec<crate::ssh_servers::ScriptedAttempt<crate::ssh_servers::ProbeReport>>,
 }
 
 /// The clean exit of a remote TUI launched from the launch bar is answered by
@@ -374,6 +396,50 @@ enum ShellStart {
     Requested(u64, Instant),
     /// The shell cannot be started: the exit banner shows.
     Failed,
+}
+
+/// The silent reconnection of a tab that had attached: what a loss of its
+/// transport has used of the budget, until the tab stays attached for
+/// `RECONNECT_REFILL`.
+struct Reconnect {
+    state: ReconnectState,
+    /// When the first loss of this budget happened: `RECONNECT_BUDGET` runs
+    /// from here, across attempts that attach and drop again.
+    began: Instant,
+    /// Attempts started in this budget.
+    started: u8,
+    /// The failure the card shows when the budget ends.
+    original: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectState {
+    /// An attempt runs, from its probe to the completing resnapshot.
+    Attempting,
+    /// The next attempt starts at this moment; the last screen stays.
+    Waiting(Instant),
+    /// Attached again, the resnapshot applied, since this moment.
+    Attached(Instant),
+    /// Spent, or something needs the user: the tab shows its card, and no
+    /// silent attempt starts until the budget refills.
+    Closed,
+}
+
+/// What one look at the silent reconnection decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectStep {
+    Idle,
+    /// Start an attempt now.
+    Start,
+    /// Hold the last screen until the next attempt.
+    Wait,
+    /// The budget is spent: the card shows the failure the loss began with.
+    Spent,
+    /// The attempt is unfinished at the end of the budget: cancel it and show
+    /// that card.
+    Cancel,
+    /// The tab keeps the card it already has.
+    Leave,
 }
 
 /// Whether the tab's SSH attachment is connected and current: the session
@@ -518,6 +584,18 @@ fn note_hook_event(list: IntegrationList, slots: &mut Slots<Box<dyn TabState>>) 
 // END remote-path
 
 impl RemoteTab {
+    /// Whether a failure now ends an attached session, or an attempt of the
+    /// silent reconnection: only those may be answered by another silent
+    /// attempt. A failed first connection, or a failed Reconnect, may not.
+    fn silent_loss(&self) -> bool {
+        self.attached_once
+            && (matches!(self.phase, RemotePhase::Ready)
+                || self
+                    .reconnect
+                    .as_ref()
+                    .is_some_and(|reconnect| reconnect.state == ReconnectState::Attempting))
+    }
+
     fn connecting(
         snapshot: crate::ssh_servers::ServerSnapshot,
         directory: made_remote::protocol::RemotePath,
@@ -593,6 +671,11 @@ impl RemoteTab {
             upload: None,
             next_upload: 1,
             shell_start: ShellStart::Idle,
+            reconnect: None,
+            lost: None,
+            closing: false,
+            #[cfg(test)]
+            probe_scripts: Vec::new(),
         })
     }
 }
@@ -1170,6 +1253,11 @@ impl Workbench {
             upload: None,
             next_upload: 1,
             shell_start: ShellStart::Idle,
+            reconnect: None,
+            lost: None,
+            closing: false,
+            #[cfg(test)]
+            probe_scripts: Vec::new(),
         };
         Self::start_with(
             PRODUCT,
@@ -2776,9 +2864,22 @@ impl Workbench {
             RemotePhase::Connecting | RemotePhase::Staging | RemotePhase::AwaitingAttach => {
                 Some(G::Connecting)
             }
-            RemotePhase::Ready => (remote.workspace.connection()
-                != crate::remote_workspace::ConnectionState::Connected)
-                .then_some(G::NotConnected),
+            RemotePhase::Ready => {
+                if remote.workspace.connection()
+                    != crate::remote_workspace::ConnectionState::Connected
+                {
+                    Some(G::NotConnected)
+                } else if remote
+                    .reconnect
+                    .as_ref()
+                    .is_some_and(|reconnect| reconnect.state == ReconnectState::Attempting)
+                {
+                    // A silent attempt attached, its resnapshot not applied yet.
+                    Some(G::Connecting)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -3118,17 +3219,32 @@ impl Workbench {
     }
 
     pub fn reconnect_remote(&mut self) -> bool {
-        let Some(remote) = self.remote.as_mut() else {
+        let Some(remote) = self.remote.as_ref() else {
             return false;
         };
         if !remote.attached_once || !matches!(remote.phase, RemotePhase::Failed) {
             return false;
         }
-        remote.session_open = crate::remote_session::SessionOpen::Reattach;
-        remote.client_epoch = remote.workspace.identity().epoch.saturating_add(1);
-        if remote.client_epoch == remote.workspace.identity().epoch {
+        self.start_reconnect()
+    }
+
+    /// One reconnect attempt: a fresh probe revalidates the host's trust, and
+    /// the attach that follows is a reattach of the same remote session, never
+    /// a new child. Reconnect starts it on the user's word, the silent
+    /// reconnection on its own.
+    fn start_reconnect(&mut self) -> bool {
+        let Some(remote) = self.remote.as_mut() else {
+            return false;
+        };
+        // Each attempt asks for an epoch the companion has not seen, also when
+        // an earlier one failed after its attach reached the server.
+        let seen = remote.workspace.identity().epoch.max(remote.client_epoch);
+        let epoch = seen.saturating_add(1);
+        if epoch == seen {
             return false;
         }
+        remote.session_open = crate::remote_session::SessionOpen::Reattach;
+        remote.client_epoch = epoch;
         remote.phase = RemotePhase::Connecting;
         remote.detail =
             "Reconnecting. The previous session is not replaced until attach succeeds.".to_owned();
@@ -3138,15 +3254,23 @@ impl Workbench {
         remote.deferred_shell_cwd = None;
         remote.workspace.disconnect();
         let snapshot = remote.snapshot.clone();
-        remote.probe = Some(crate::ssh_servers::spawn_probe(
-            crate::ssh_servers::ProbeRequest {
-                ticket: crate::ssh_servers::ProbeTicket {
-                    authority: snapshot.server().id(),
-                    attempt: remote.client_epoch,
-                },
-                server: snapshot,
+        let request = crate::ssh_servers::ProbeRequest {
+            ticket: crate::ssh_servers::ProbeTicket {
+                authority: snapshot.server().id(),
+                attempt: remote.client_epoch,
             },
-        ));
+            server: snapshot,
+        };
+        #[cfg(test)]
+        {
+            let (probe, script) = crate::ssh_servers::scripted_probe(request.ticket);
+            remote.probe_scripts.push(script);
+            remote.probe = Some(probe);
+        }
+        #[cfg(not(test))]
+        {
+            remote.probe = Some(crate::ssh_servers::spawn_probe(request));
+        }
         true
     }
 
@@ -3155,6 +3279,7 @@ impl Workbench {
     pub fn take_remote_close(&mut self) -> Option<Receiver<crate::remote_session::CloseReport>> {
         let remote = self.remote.as_mut()?;
         remote.cancel.store(true, Ordering::Release);
+        remote.closing = true;
         if let Some(probe) = remote.probe.as_ref() {
             probe.cancel();
         }
@@ -3232,6 +3357,7 @@ impl Workbench {
         remote.prompt = None;
         crate::credential_cache::wipe_in_place(&mut remote.prompt_draft);
         remote.secret.failed(None);
+        remote.workspace.disconnect();
         remote.phase = RemotePhase::Failed;
         remote.detail = detail.to_owned();
         remote.update_approved = false;
@@ -4809,6 +4935,13 @@ impl Workbench {
         self.poll_integrations(Instant::now());
         self.poll_follow_up_shell(Instant::now());
         self.pump_remote_upload();
+        let now = Instant::now();
+        self.poll_reconnect(now);
+        // Hidden tabs reconnect too: nothing else wakes the window for the
+        // backoff or for the attempt's own thread.
+        if let Some(delay) = self.reconnect_wake(now) {
+            ctx.request_repaint_after(delay);
+        }
         // Remote output belongs to this tab, not the window. A hidden tab
         // must not drive an immediate repaint of the active local tab: that
         // turned every remote output frame into a full-window repaint at the
@@ -4865,6 +4998,12 @@ impl Workbench {
             return;
         }
         let approved = remote.approved_fingerprint.clone();
+        // A silent attempt never trusts a host by itself, not even one whose
+        // fingerprint this tab approved before: the user sees the prompt.
+        let silent = remote
+            .reconnect
+            .as_ref()
+            .is_some_and(|reconnect| reconnect.state == ReconnectState::Attempting);
         let prompt = remote
             .probe
             .as_ref()
@@ -4886,7 +5025,9 @@ impl Workbench {
         ) {
             return self.cancel_remote_attempt("the remote host key changed and was refused");
         }
-        if crate::remote_session::may_answer_yes(&class, approved.as_deref(), &prompt.text) {
+        if !silent
+            && crate::remote_session::may_answer_yes(&class, approved.as_deref(), &prompt.text)
+        {
             let answer = made_platform::ssh_askpass::PromptAnswer::new(b"yes".to_vec()).ok();
             if let Some(probe) = remote.probe.as_ref() {
                 let _ = probe.answer(prompt.id, answer);
@@ -4928,6 +5069,34 @@ impl Workbench {
         let Some(failure) = failure else {
             return;
         };
+        // The ssh process ended; the client's thread may still hold frames it
+        // received before. Apply them first, so a refusal or the child's exit
+        // that came with the end is not turned into a silent retry, and the
+        // last output is not lost. Nothing is accepted after the release. A
+        // client that already reports itself disconnected has nothing left to
+        // apply, and the classified failure is the better account of the end.
+        if self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.client.as_ref())
+            .is_some_and(|client| client.is_connected())
+        {
+            self.pump_remote_client();
+            self.pump_remote_terminal();
+        }
+        // A failure belongs to the client that observed it. One that arrives
+        // after its client was released, or after those frames ended the
+        // attempt, is not the failure of whatever runs now.
+        if self
+            .remote
+            .as_ref()
+            .is_none_or(|remote| remote.client.is_none())
+        {
+            if let Some(remote) = self.remote.as_ref() {
+                remote.failures.take_tail();
+            }
+            return;
+        }
         // The card stays a fixed sentence; ssh's own last words go to the
         // local log only, so a drop can be diagnosed afterwards.
         if let Some(tail) = self
@@ -4946,6 +5115,7 @@ impl Workbench {
         if let Some(client) = self.remote.as_mut().and_then(|remote| remote.client.take()) {
             client.disconnect();
         }
+        self.release_lost_transport();
         self.apply_attempt_error(
             crate::ssh_servers::AttemptError::from_failure(&failure),
             OpenRetry::Companion,
@@ -5128,13 +5298,27 @@ impl Workbench {
     }
 
     fn apply_attempt_error(&mut self, error: crate::ssh_servers::AttemptError, retry: OpenRetry) {
+        // A session that had attached and dropped is not a failed attempt.
+        let dropped = self.remote.as_ref().is_some_and(|remote| {
+            remote.attached_once && matches!(remote.phase, RemotePhase::Ready)
+        });
         self.diag.log_mut().record(
             LogLevel::Error,
-            format!("remote attempt failed: {}", error.detail),
+            format!(
+                "remote {} {}",
+                if dropped {
+                    "session ended:"
+                } else {
+                    "attempt failed:"
+                },
+                error.detail
+            ),
         );
         let Some(remote) = self.remote.as_mut() else {
             return;
         };
+        remote.workspace.disconnect();
+        let silent = remote.silent_loss();
         remote.secret.failed(Some(error.class));
         remote.prompt = None;
         crate::credential_cache::wipe_in_place(&mut remote.prompt_draft);
@@ -5177,6 +5361,17 @@ impl Workbench {
         remote.host_fingerprint = None;
         remote.host_retry = None;
         remote.phase = RemotePhase::Failed;
+        // Only a lost link or a timeout is worth another silent attempt;
+        // every other class needs the user or will not change by itself.
+        if silent
+            && matches!(
+                error.class,
+                crate::remote_session::SshFailureClass::Timeout
+                    | crate::remote_session::SshFailureClass::Other
+            )
+        {
+            remote.lost = Some(error.detail.clone());
+        }
         remote.detail = error.detail;
         remote.companion_provisioned = false;
         // Terminal failures end this update attempt. A later normal stage
@@ -5832,15 +6027,41 @@ impl Workbench {
         self.diag
             .log_mut()
             .record(LogLevel::Error, "remote transport disconnected");
-        // Remote Claude Code status and title do not outlive the transport.
-        self.teardown_tab_states();
+        self.release_lost_transport();
         if let Some(remote) = self.remote.as_mut() {
-            remote.workspace.disconnect();
+            let silent = remote.silent_loss();
             remote.phase = RemotePhase::Failed;
             remote.detail =
                 "SSH disconnected. Queued input was discarded and will not be replayed.".to_owned();
+            if silent {
+                remote.lost = Some(remote.detail.clone());
+            }
+        }
+    }
+
+    /// Drop everything the lost transport carried: its client, queued work,
+    /// stale remote state and the session rows. Nothing is replayed. A paste
+    /// that was on its way says it was not pasted, whichever way the loss
+    /// came; a tab that reconnects silently says nothing else.
+    fn release_lost_transport(&mut self) {
+        // Remote Claude Code status and title do not outlive the transport.
+        self.teardown_tab_states();
+        let uploading = self
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.upload.is_some());
+        if uploading {
+            if let Some(terminal) = self.terminal.as_mut() {
+                terminal.fail_remote_image_paste();
+            }
+        }
+        if let Some(remote) = self.remote.as_mut() {
+            remote.workspace.disconnect();
             remote.companion_provisioned = false;
             remote.client = None;
+            // The released client's slot is not read again: a failure it
+            // reports later is not the failure of the next attempt.
+            remote.failures = crate::ssh_servers::SshFailureSlot::default();
             remote.attach_request = None;
             remote.capabilities_request = None;
             // BEGIN remote-path (AIA-02)
@@ -5854,9 +6075,6 @@ impl Workbench {
             remote.shell_start = ShellStart::Idle;
             // Stale remote session rows must not outlive the transport.
             self.session_map.clear();
-        }
-        if let Some(terminal) = self.terminal.as_mut() {
-            terminal.fail_remote_image_paste();
         }
     }
 
@@ -5984,6 +6202,10 @@ impl Workbench {
                 .project_unavailable(made_remote::protocol::ErrorCode::Unavailable);
             return;
         }
+        let silent = remote
+            .reconnect
+            .as_ref()
+            .is_some_and(|reconnect| reconnect.state == ReconnectState::Attempting);
         remote.attached_once = true;
         remote.phase = RemotePhase::Ready;
         remote.shell_start = ShellStart::Idle;
@@ -6007,8 +6229,13 @@ impl Workbench {
             return;
         };
         let target = self.terminal_target;
-        let (rows, cols) = remote_open_size(open, self.terminal.as_ref());
-        let mut pane = TerminalPane::open_remote(target, rows, cols);
+        // A silent reattach keeps the pane of the lost attachment, its input
+        // closed, so the last screen stays until the resnapshot replaces it.
+        let kept = if silent { self.terminal.take() } else { None };
+        let mut pane = kept.unwrap_or_else(|| {
+            let (rows, cols) = remote_open_size(open, self.terminal.as_ref());
+            TerminalPane::open_remote(target, rows, cols)
+        });
         pane.attach_remote_transport(Box::new(client.terminal_transport()));
         self.terminal = Some(pane);
         // A new remote terminal waits for its own fresh emission.
@@ -6257,6 +6484,279 @@ impl Workbench {
         if let Some(terminal) = self.terminal.as_mut() {
             terminal.force_exit_banner();
             terminal.set_open_shell_failure(Some(reason.to_owned()));
+        }
+    }
+
+    /// The silent reconnection of a tab that had attached. A loss of its
+    /// transport starts the path of Reconnect by itself: at once, then after
+    /// one and after three seconds, for at most `RECONNECT_BUDGET` from the
+    /// loss. While it runs the last screen stays, the terminal takes no input
+    /// and the tab shows its reconnecting badge, no card. The budget is spent,
+    /// or something needs the user, and the card with Reconnect shows; the
+    /// budget refills after `RECONNECT_REFILL` attached with the resnapshot
+    /// applied, so a link that keeps dropping ends in the card.
+    fn poll_reconnect(&mut self, now: Instant) {
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        let lost = remote.lost.take();
+        if remote.closing {
+            return;
+        }
+        let ended = lost.is_some()
+            && self.terminal.as_ref().is_none_or(|terminal| {
+                terminal.exit_status().is_some() || terminal.exit_banner_message().is_some()
+            });
+        let attached = remote_session_attached(remote);
+        // A tab that stayed attached for the refill time gets a full budget
+        // at its next loss, whether or not a tick saw the time pass.
+        if lost.is_some()
+            && remote.reconnect.as_ref().is_some_and(|reconnect| {
+                matches!(
+                    reconnect.state,
+                    ReconnectState::Attached(since)
+                        if now.saturating_duration_since(since) >= RECONNECT_REFILL
+                )
+            })
+        {
+            remote.reconnect = None;
+        }
+        // An attempt that is still on its way, also one that attached and
+        // waits for its completing resnapshot.
+        let unfinished = matches!(
+            remote.phase,
+            RemotePhase::Connecting | RemotePhase::Staging | RemotePhase::AwaitingAttach
+        ) || (matches!(remote.phase, RemotePhase::Ready) && !attached);
+        let needs_user = remote.prompt.is_some()
+            || matches!(
+                remote.phase,
+                RemotePhase::NeedsConsent
+                    | RemotePhase::NeedsHostApproval
+                    | RemotePhase::NeedsUpdate
+            );
+        let failed = matches!(remote.phase, RemotePhase::Failed);
+        let mut log = Vec::new();
+        let step = match (lost, remote.reconnect.as_mut()) {
+            // A loss, or a failed attempt, that a silent attempt may answer.
+            (Some(_), Some(reconnect)) if ended || reconnect.state == ReconnectState::Closed => {
+                reconnect.state = ReconnectState::Closed;
+                ReconnectStep::Leave
+            }
+            (Some(_), None) if ended => ReconnectStep::Leave,
+            (Some(_), Some(reconnect)) => {
+                let delay = RECONNECT_BACKOFF.get(usize::from(reconnect.started).wrapping_sub(1));
+                match delay {
+                    Some(delay) if now + *delay < reconnect.began + RECONNECT_BUDGET => {
+                        reconnect.state = ReconnectState::Waiting(now + *delay);
+                        log.push((
+                            LogLevel::Info,
+                            format!(
+                                "remote auto-reconnect attempt {} of {RECONNECT_ATTEMPTS} failed; the next starts in {} s",
+                                reconnect.started,
+                                delay.as_secs()
+                            ),
+                        ));
+                        ReconnectStep::Wait
+                    }
+                    _ => ReconnectStep::Spent,
+                }
+            }
+            (Some(detail), None) => {
+                remote.reconnect = Some(Reconnect {
+                    state: ReconnectState::Attempting,
+                    began: now,
+                    started: 1,
+                    original: detail,
+                });
+                log.push((
+                    LogLevel::Info,
+                    format!("remote auto-reconnect attempt 1 of {RECONNECT_ATTEMPTS} started"),
+                ));
+                ReconnectStep::Start
+            }
+            (None, Some(reconnect)) => match reconnect.state {
+                ReconnectState::Waiting(at) if now >= at => {
+                    reconnect.started = reconnect.started.saturating_add(1);
+                    reconnect.state = ReconnectState::Attempting;
+                    log.push((
+                        LogLevel::Info,
+                        format!(
+                            "remote auto-reconnect attempt {} of {RECONNECT_ATTEMPTS} started",
+                            reconnect.started
+                        ),
+                    ));
+                    ReconnectStep::Start
+                }
+                ReconnectState::Waiting(_) => ReconnectStep::Idle,
+                ReconnectState::Attempting if needs_user || failed => {
+                    reconnect.state = ReconnectState::Closed;
+                    log.push((
+                        LogLevel::Warn,
+                        format!(
+                            "remote auto-reconnect attempt {} stopped: {}",
+                            reconnect.started,
+                            if needs_user {
+                                "it needs the user"
+                            } else {
+                                "a retry would not change its failure"
+                            }
+                        ),
+                    ));
+                    ReconnectStep::Leave
+                }
+                ReconnectState::Attempting if attached => {
+                    log.push((
+                        LogLevel::Info,
+                        format!(
+                            "remote auto-reconnect attempt {} attached",
+                            reconnect.started
+                        ),
+                    ));
+                    reconnect.state = ReconnectState::Attached(now);
+                    ReconnectStep::Idle
+                }
+                ReconnectState::Attempting
+                    if unfinished && now >= reconnect.began + RECONNECT_BUDGET =>
+                {
+                    log.push((
+                        LogLevel::Warn,
+                        format!(
+                            "remote auto-reconnect attempt {} cancelled at the end of its {} s budget",
+                            reconnect.started,
+                            RECONNECT_BUDGET.as_secs()
+                        ),
+                    ));
+                    reconnect.state = ReconnectState::Closed;
+                    ReconnectStep::Cancel
+                }
+                ReconnectState::Attempting => ReconnectStep::Idle,
+                ReconnectState::Attached(since) if attached => {
+                    if now.saturating_duration_since(since) >= RECONNECT_REFILL {
+                        log.push((
+                            LogLevel::Info,
+                            format!(
+                                "remote auto-reconnect budget refilled after {} s attached",
+                                RECONNECT_REFILL.as_secs()
+                            ),
+                        ));
+                        remote.reconnect = None;
+                    }
+                    ReconnectStep::Idle
+                }
+                ReconnectState::Attached(_) if needs_user || failed => {
+                    reconnect.state = ReconnectState::Closed;
+                    ReconnectStep::Idle
+                }
+                ReconnectState::Attached(_) => ReconnectStep::Idle,
+                // A Reconnect the user started: attached, it counts like any
+                // other attach.
+                ReconnectState::Closed if attached => {
+                    reconnect.state = ReconnectState::Attached(now);
+                    ReconnectStep::Idle
+                }
+                ReconnectState::Closed => ReconnectStep::Idle,
+            },
+            (None, None) => ReconnectStep::Idle,
+        };
+        let started = remote
+            .reconnect
+            .as_ref()
+            .map_or(0, |reconnect| reconnect.started);
+        let original = remote
+            .reconnect
+            .as_ref()
+            .map(|reconnect| reconnect.original.clone());
+        match step {
+            ReconnectStep::Idle | ReconnectStep::Leave => {}
+            ReconnectStep::Wait => self.hold_lost_session(),
+            ReconnectStep::Start => {
+                self.hold_lost_session();
+                if !self.start_reconnect() {
+                    self.end_reconnect(started, original, &mut log);
+                }
+            }
+            ReconnectStep::Spent => self.end_reconnect(started, original, &mut log),
+            ReconnectStep::Cancel => {
+                let detail = original.unwrap_or_default();
+                self.cancel_remote_attempt(&detail);
+            }
+        }
+        for (level, line) in log {
+            self.diag.log_mut().record(level, line);
+        }
+        self.sync_input_notices();
+    }
+
+    /// Keys typed while a silent attempt runs are discarded without a word;
+    /// once the card shows, the terminal says again why they were not sent.
+    fn sync_input_notices(&mut self) {
+        let silent = self.remote.as_ref().is_some_and(|remote| {
+            remote.reconnect.as_ref().is_some_and(|reconnect| {
+                matches!(
+                    reconnect.state,
+                    ReconnectState::Attempting | ReconnectState::Waiting(_)
+                )
+            })
+        });
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.set_input_notices(!silent);
+        }
+    }
+
+    /// The tab's session was lost and a silent attempt answers it: what the
+    /// lost transport carried is dropped, the terminal keeps its screen and
+    /// takes no input, and the tab reads as reconnecting.
+    fn hold_lost_session(&mut self) {
+        self.release_lost_transport();
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.pause_input();
+        }
+        if let Some(remote) = self.remote.as_mut() {
+            remote.phase = RemotePhase::Connecting;
+            remote.detail =
+                "Reconnecting. The previous session is not replaced until attach succeeds."
+                    .to_owned();
+        }
+    }
+
+    /// The silent budget is spent: the card with Reconnect shows the failure
+    /// the loss began with.
+    fn end_reconnect(
+        &mut self,
+        started: u8,
+        original: Option<String>,
+        log: &mut Vec<(LogLevel, String)>,
+    ) {
+        log.push((
+            LogLevel::Warn,
+            format!("remote auto-reconnect ended after {started} attempts; the card shows"),
+        ));
+        if let Some(remote) = self.remote.as_mut() {
+            if let Some(reconnect) = remote.reconnect.as_mut() {
+                reconnect.state = ReconnectState::Closed;
+            }
+            remote.workspace.disconnect();
+            remote.phase = RemotePhase::Failed;
+            if let Some(original) = original {
+                remote.detail = original;
+            }
+        }
+    }
+
+    /// How soon the window must look at this tab again for its silent
+    /// reconnection, shown or hidden.
+    fn reconnect_wake(&self, now: Instant) -> Option<Duration> {
+        let reconnect = self.remote.as_ref()?.reconnect.as_ref()?;
+        match reconnect.state {
+            ReconnectState::Waiting(at) => Some(at.saturating_duration_since(now)),
+            // The attempt's own threads wake nothing: look at it often, but
+            // only until the budget ends it.
+            ReconnectState::Attempting => Some(
+                (reconnect.began + RECONNECT_BUDGET)
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(50)),
+            ),
+            ReconnectState::Attached(_) | ReconnectState::Closed => None,
         }
     }
 
@@ -17789,9 +18289,13 @@ mod tests {
                         && docs.workspace().projection().root_state
                             == crate::remote_workspace::Freshness::Current
                 });
+                // As after a while: the next loss has a budget of its own.
+                docs.bench.workbench.remote.as_mut().unwrap().reconnect = None;
             }
 
             fn reattach_begun(docs: &mut Docs) {
+                // The loss starts a silent attempt, which reaches its companion.
+                docs.frame(Vec::new());
                 let identity = Identity {
                     epoch: docs.bench.identity.epoch + 1,
                     ..docs.bench.identity.clone()
@@ -17813,9 +18317,10 @@ mod tests {
                     .unwrap();
                 {
                     let remote = docs.bench.workbench.remote.as_mut().unwrap();
+                    assert!(remote.probe.take().is_some(), "no silent attempt");
+                    assert_eq!(remote.client_epoch, identity.epoch);
                     remote.id_map.clear();
                     remote.client = Some(client);
-                    remote.session_open = crate::remote_session::SessionOpen::Reattach;
                     remote.attach_request = Some(id);
                 }
                 let envelope = |operation| WireEnvelope::new(identity.clone(), id, operation);
@@ -18622,6 +19127,1732 @@ mod tests {
                 .and_then(TerminalPane::exit_banner_message)
         }
 
+        /// Fail the silent attempt that runs, as a link that stays down does.
+        fn fail_attempt(bench: &mut RemoteBench) {
+            bench
+                .workbench
+                .finish_remote_probe(Err(crate::ssh_servers::AttemptError {
+                    class: crate::remote_session::SshFailureClass::Other,
+                    detail: "The SSH attempt failed. No local shell was started.".to_owned(),
+                    fingerprint: None,
+                }));
+        }
+
+        /// Let the silent reconnection of a lost tab run out against a link
+        /// that stays down, on the injected clock `from`; the card with
+        /// Reconnect shows.
+        fn spend_silent_budget(bench: &mut RemoteBench, from: Instant) {
+            let mut at = from;
+            for _ in 0..RECONNECT_ATTEMPTS {
+                bench.workbench.poll_reconnect(at);
+                fail_attempt(bench);
+                bench.workbench.poll_reconnect(at);
+                at += Duration::from_secs(4);
+            }
+        }
+
+        /// Silent reconnection after a lost transport (SSH-07): the attempts,
+        /// their budget and refill, what needs the user, and the screen and
+        /// input meanwhile. Time is the injected `Instant` of `poll_reconnect`.
+        mod silent_reconnect {
+            use super::*;
+            use crate::remote_session::SshFailureClass;
+            use crate::ssh_servers::AttemptError;
+
+            const ORIGINAL: &str =
+                "SSH disconnected. Queued input was discarded and will not be replayed.";
+
+            fn secs(base: Instant, seconds: f32) -> Instant {
+                base + Duration::from_secs_f32(seconds)
+            }
+
+            /// The transport of the attached tab drops: its client reports it.
+            fn lose(bench: &mut RemoteBench) {
+                bench
+                    .workbench
+                    .remote
+                    .as_ref()
+                    .unwrap()
+                    .client
+                    .as_ref()
+                    .unwrap()
+                    .disconnect();
+                bench.pump();
+            }
+
+            fn attempts(bench: &RemoteBench) -> usize {
+                bench.workbench.remote.as_ref().unwrap().probe_scripts.len()
+            }
+
+            fn card(bench: &RemoteBench) -> bool {
+                bench.workbench.remote_can_reconnect()
+            }
+
+            fn silent(bench: &RemoteBench) -> bool {
+                bench.workbench.remote_connecting() && !card(bench)
+            }
+
+            fn auto_log(bench: &RemoteBench) -> Vec<String> {
+                bench
+                    .workbench
+                    .diag
+                    .log()
+                    .entries()
+                    .filter(|entry| entry.message.contains("auto-reconnect"))
+                    .map(|entry| entry.message.clone())
+                    .collect()
+            }
+
+            fn input_closed(bench: &RemoteBench) -> bool {
+                bench.workbench.terminal.as_ref().unwrap().input_paused()
+            }
+
+            /// The attempt reached its companion: a client on a new stream
+            /// sends the attach, with the epoch the tab chose for it.
+            fn reach_companion(bench: &mut RemoteBench) -> u64 {
+                let remote = bench.workbench.remote.as_mut().unwrap();
+                remote.probe = None;
+                let mut identity = bench.identity.clone();
+                identity.epoch = remote.client_epoch;
+                let stream = FakeRemoteStream {
+                    events: Arc::new(Mutex::new(VecDeque::new())),
+                    written: Arc::new(Mutex::new(Vec::new())),
+                    stalled: Arc::default(),
+                };
+                let client = made_remote::client::RemoteClient::new(
+                    stream.clone(),
+                    identity.clone(),
+                    bench.root.clone(),
+                )
+                .unwrap();
+                bench.stream = stream;
+                bench.identity = identity;
+                bench.workbench.arm_remote_client(client);
+                bench
+                    .workbench
+                    .remote
+                    .as_ref()
+                    .unwrap()
+                    .attach_request
+                    .unwrap()
+            }
+
+            /// What the tab wrote since, once the client's thread has sent it.
+            fn await_written(bench: &mut RemoteBench) -> Vec<WireEnvelope> {
+                for _ in 0..400 {
+                    bench.pump();
+                    let written = bench.take_written();
+                    if !written.is_empty() {
+                        return written;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Vec::new()
+            }
+
+            /// Pump until the attach reply has been taken.
+            fn settle_attach(bench: &mut RemoteBench) {
+                for _ in 0..400 {
+                    bench.pump();
+                    if bench
+                        .workbench
+                        .remote
+                        .as_ref()
+                        .unwrap()
+                        .attach_request
+                        .is_none()
+                    {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+
+            /// The companion answers the attach; its resnapshot is `screen`.
+            fn complete_attach(bench: &mut RemoteBench, attach: u64, screen: &[u8]) {
+                bench.send(WireEnvelope::new(
+                    bench.identity.clone(),
+                    attach,
+                    Operation::Attached,
+                ));
+                bench.send(WireEnvelope::new(
+                    bench.identity.clone(),
+                    attach,
+                    Operation::TerminalOutput {
+                        data: Chunk::new(screen.to_vec()).unwrap(),
+                        done: true,
+                    },
+                ));
+                for _ in 0..400 {
+                    bench.pump();
+                    let remote = bench.workbench.remote.as_ref().unwrap();
+                    if remote.attach_request.is_none() && !remote.holding_input {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+
+            /// A silent attempt that attaches, the resnapshot applied.
+            fn recover(bench: &mut RemoteBench, at: Instant, screen: &[u8]) {
+                let attach = reach_companion(bench);
+                complete_attach(bench, attach, screen);
+                bench.workbench.poll_reconnect(at);
+            }
+
+            fn fail_with(bench: &mut RemoteBench, class: SshFailureClass) {
+                bench.workbench.finish_remote_probe(Err(AttemptError {
+                    class,
+                    detail: class.detail().to_owned(),
+                    fingerprint: None,
+                }));
+            }
+
+            fn tick(bench: &mut RemoteBench) {
+                let ctx = egui::Context::default();
+                crate::theme::install(&ctx);
+                bench.workbench.tick_remote(&ctx);
+            }
+
+            fn observed(bench: &mut RemoteBench, stderr: &[u8]) {
+                let failures = crate::ssh_servers::SshFailureSlot::default();
+                failures.put(made_platform::ssh::classify_ssh_stderr(stderr));
+                bench.workbench.remote.as_mut().unwrap().failures = failures;
+            }
+
+            fn transport_line(bench: &RemoteBench) -> String {
+                bench
+                    .workbench
+                    .diagnostics_snapshot()
+                    .to_text()
+                    .lines()
+                    .find(|line| line.starts_with("ssh transport"))
+                    .unwrap_or_default()
+                    .to_owned()
+            }
+
+            /// The refusal the companion sent and the end of the ssh process
+            /// reach the tab in the same tick: the refusal is applied.
+            #[test]
+            fn a_refusal_that_arrives_with_the_ssh_exit_shows_the_card_and_is_not_retried() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_refusal_that_arrives_with_the_ssh_exit_shows_the_card_and_is_not_retried") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                assert_eq!(attempts(&bench), 1);
+                let attach = reach_companion(&mut bench);
+                let _ = await_written(&mut bench);
+                bench.send(WireEnvelope::new(
+                    bench.identity.clone(),
+                    attach,
+                    Operation::Error {
+                        code: made_remote::protocol::ErrorCode::Stale,
+                    },
+                ));
+                thread::sleep(Duration::from_millis(150));
+                observed(
+                    &mut bench,
+                    b"made-remote: attachment ended: supervisor closed, UnexpectedEof",
+                );
+                tick(&mut bench);
+                bench.workbench.poll_reconnect(secs(t0, 0.1));
+                assert!(card(&bench), "the refusal must show the card");
+                assert_eq!(attempts(&bench), 1, "and no silent retry follows");
+            }
+
+            /// What the companion sent before the ssh process ended is applied:
+            /// the last output reaches the screen and the child's exit stops
+            /// the silent phase.
+            #[test]
+            fn frames_received_before_the_ssh_exit_are_applied_before_it() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::frames_received_before_the_ssh_exit_are_applied_before_it") {
+                    return;
+                }
+                let (mut bench, attach) = attached_bench("shell");
+                bench.send(WireEnvelope::new(
+                    bench.identity.clone(),
+                    attach,
+                    Operation::TerminalOutput {
+                        data: Chunk::new(b"final-words".to_vec()).unwrap(),
+                        done: false,
+                    },
+                ));
+                bench.send(WireEnvelope::new(
+                    bench.identity.clone(),
+                    attach,
+                    Operation::TerminalExit { code: 3 },
+                ));
+                thread::sleep(Duration::from_millis(150));
+                observed(&mut bench, b"Connection closed by remote host.");
+                tick(&mut bench);
+                bench.workbench.poll_reconnect(Instant::now());
+                assert!(bench
+                    .workbench
+                    .terminal
+                    .as_ref()
+                    .unwrap()
+                    .screen_text()
+                    .contains("final-words"));
+                assert_eq!(attempts(&bench), 0, "the child ended: no silent attempt");
+            }
+
+            /// A session the server no longer has is never answered by a retry,
+            /// and Reconnect shows the same fixed message without a replacement.
+            #[test]
+            fn an_unavailable_session_is_no_silent_retry_and_reconnect_starts_no_replacement() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::an_unavailable_session_is_no_silent_retry_and_reconnect_starts_no_replacement") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                observed(&mut bench, b"MADE-SESSION-UNAVAILABLE\n");
+                tick(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                assert!(card(&bench));
+                assert_eq!(attempts(&bench), 0);
+                assert_eq!(
+                    bench.workbench.remote_detail(),
+                    Some(SshFailureClass::SessionUnavailable.detail())
+                );
+                // The user's Reconnect asks for the same session again, and is
+                // answered the same way.
+                assert!(bench.workbench.reconnect_remote());
+                assert_eq!(attempts(&bench), 1);
+                assert_eq!(
+                    bench.workbench.remote.as_ref().unwrap().session_open,
+                    crate::remote_session::SessionOpen::Reattach
+                );
+                let attach = reach_companion(&mut bench);
+                let _ = await_written(&mut bench);
+                let _ = attach;
+                observed(&mut bench, b"MADE-SESSION-UNAVAILABLE\n");
+                tick(&mut bench);
+                bench.workbench.poll_reconnect(secs(t0, 1.0));
+                assert!(card(&bench));
+                assert_eq!(attempts(&bench), 1, "no silent attempt after Reconnect");
+                assert_eq!(
+                    bench.workbench.remote_detail(),
+                    Some(SshFailureClass::SessionUnavailable.detail())
+                );
+            }
+
+            /// Spec SSH-07 `The budget refills only after 30 s attached`: a loss
+            /// after that time starts a new budget without a tick in between.
+            #[test]
+            fn a_loss_after_thirty_seconds_attached_gets_a_full_budget_without_a_tick() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_loss_after_thirty_seconds_attached_gets_a_full_budget_without_a_tick") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                recover(&mut bench, secs(t0, 1.0), b"one");
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(secs(t0, 100.0));
+                let reconnect = bench.workbench.remote.as_ref().unwrap();
+                let reconnect = reconnect.reconnect.as_ref().unwrap();
+                assert_eq!(reconnect.started, 1, "a new budget, not the old one");
+                assert_eq!(reconnect.began, secs(t0, 100.0));
+                assert_eq!(attempts(&bench), 2);
+                assert!(matches!(reconnect.state, ReconnectState::Attempting));
+            }
+
+            /// An attempt that attached but never gets its completing resnapshot
+            /// ends with the budget, and nothing wakes the window after that.
+            #[test]
+            fn the_budget_also_ends_an_attempt_that_attached_without_its_resnapshot() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::the_budget_also_ends_an_attempt_that_attached_without_its_resnapshot") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                let attach = reach_companion(&mut bench);
+                let _ = await_written(&mut bench);
+                bench.send(WireEnvelope::new(
+                    bench.identity.clone(),
+                    attach,
+                    Operation::Attached,
+                ));
+                settle_attach(&mut bench);
+                bench.workbench.poll_reconnect(secs(t0, 5.0));
+                assert!(
+                    !card(&bench) && input_closed(&bench),
+                    "still waiting for the resnapshot"
+                );
+                let wake = bench.workbench.reconnect_wake(secs(t0, 5.0)).unwrap();
+                assert!(wake <= Duration::from_millis(50));
+                let wake = bench.workbench.reconnect_wake(secs(t0, 14.99)).unwrap();
+                assert!(wake <= Duration::from_millis(20), "{wake:?}");
+                bench.workbench.poll_reconnect(secs(t0, 15.5));
+                assert!(card(&bench), "the card shows at the end of the budget");
+                assert_eq!(bench.workbench.reconnect_wake(secs(t0, 15.5)), None);
+                assert_eq!(transport_line(&bench), "ssh transport: disconnected");
+            }
+
+            /// The transport line never says connected while the card shows.
+            #[test]
+            fn every_end_of_a_session_leaves_the_transport_disconnected() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::every_end_of_a_session_leaves_the_transport_disconnected") {
+                    return;
+                }
+                // A budget that is spent.
+                let (mut bench, _attach) = attached_bench("shell");
+                lose(&mut bench);
+                spend_silent_budget(&mut bench, Instant::now());
+                assert!(card(&bench));
+                assert_eq!(transport_line(&bench), "ssh transport: disconnected");
+                // An observed failure that needs the user, not a retry.
+                let (mut bench, _attach) = attached_bench("shell");
+                observed(&mut bench, b"Permission denied (publickey).");
+                tick(&mut bench);
+                assert!(card(&bench) || !bench.workbench.remote_attached());
+                assert_eq!(transport_line(&bench), "ssh transport: disconnected");
+                // An attempt that attached and then failed on the way.
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                let attach = reach_companion(&mut bench);
+                complete_attach(&mut bench, attach, b"x");
+                observed(&mut bench, b"Permission denied (publickey).");
+                tick(&mut bench);
+                assert_eq!(transport_line(&bench), "ssh transport: disconnected");
+                // A session that attached again and then failed with the budget
+                // already spent.
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                recover(&mut bench, secs(t0, 1.0), b"one");
+                bench
+                    .workbench
+                    .remote
+                    .as_mut()
+                    .unwrap()
+                    .reconnect
+                    .as_mut()
+                    .unwrap()
+                    .started = RECONNECT_ATTEMPTS;
+                bench
+                    .workbench
+                    .remote
+                    .as_mut()
+                    .unwrap()
+                    .client
+                    .take()
+                    .unwrap()
+                    .disconnect();
+                bench.workbench.apply_attempt_error(
+                    AttemptError {
+                        class: SshFailureClass::Other,
+                        detail: SshFailureClass::Other.detail().to_owned(),
+                        fingerprint: None,
+                    },
+                    OpenRetry::Companion,
+                );
+                bench.workbench.poll_reconnect(secs(t0, 5.0));
+                assert!(card(&bench));
+                assert_eq!(transport_line(&bench), "ssh transport: disconnected");
+            }
+
+            /// Keys typed while a silent attempt runs leave no notice; once the
+            /// card shows the terminal says why they were not sent, as before.
+            #[test]
+            fn keys_typed_in_the_silent_phase_leave_no_notice_but_the_card_keeps_it() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::keys_typed_in_the_silent_phase_leave_no_notice_but_the_card_keeps_it") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                assert!(silent(&bench));
+                for _ in 0..3 {
+                    bench.workbench.terminal.as_mut().unwrap().send_key(
+                        made_terminal::Key::Char('x'),
+                        made_terminal::Modifiers::NONE,
+                        bench.workbench.diag.log_mut(),
+                    );
+                }
+                assert!(!bench
+                    .workbench
+                    .terminal
+                    .as_ref()
+                    .unwrap()
+                    .has_input_notice());
+                spend_silent_budget(&mut bench, secs(t0, 1.0));
+                assert!(card(&bench));
+                bench.workbench.terminal.as_mut().unwrap().send_key(
+                    made_terminal::Key::Char('x'),
+                    made_terminal::Modifiers::NONE,
+                    bench.workbench.diag.log_mut(),
+                );
+                assert!(bench
+                    .workbench
+                    .terminal
+                    .as_ref()
+                    .unwrap()
+                    .has_input_notice());
+            }
+
+            /// A drop of an attached session is not logged as a failed attempt.
+            #[test]
+            fn the_end_of_an_attached_session_is_not_logged_as_a_failed_attempt() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::the_end_of_an_attached_session_is_not_logged_as_a_failed_attempt") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                observed(&mut bench, b"Connection closed by remote host.");
+                tick(&mut bench);
+                let log: Vec<String> = bench
+                    .workbench
+                    .diag
+                    .log()
+                    .entries()
+                    .map(|entry| entry.message.clone())
+                    .collect();
+                assert!(
+                    log.iter()
+                        .any(|line| line.starts_with("remote session ended:")),
+                    "{log:?}"
+                );
+                assert!(
+                    !log.iter().any(|line| line.contains("attempt failed")),
+                    "{log:?}"
+                );
+            }
+
+            /// A paste on its way says it was not pasted, on both routes.
+            #[test]
+            fn a_pending_image_upload_is_announced_whichever_way_the_session_ends() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_pending_image_upload_is_announced_whichever_way_the_session_ends") {
+                    return;
+                }
+                for route in ["client", "ssh"] {
+                    let (mut bench, _attach) = attached_bench("shell");
+                    bench.workbench.remote.as_mut().unwrap().upload = Some(PendingUpload {
+                        upload_id: 1,
+                        bytes: vec![1],
+                        offset: 0,
+                        begin_id: None,
+                        begin_acked: false,
+                        inflight_chunk: None,
+                        commit_id: None,
+                    });
+                    if route == "client" {
+                        lose(&mut bench);
+                    } else {
+                        observed(&mut bench, b"Connection closed by remote host.");
+                    }
+                    tick(&mut bench);
+                    assert!(
+                        bench
+                            .workbench
+                            .terminal
+                            .as_ref()
+                            .unwrap()
+                            .has_input_notice(),
+                        "{route}"
+                    );
+                }
+            }
+
+            /// A failure of a client that was released is not the failure of
+            /// the attempt that runs now.
+            #[test]
+            fn a_late_failure_of_a_released_client_does_not_count_against_a_new_attempt() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_late_failure_of_a_released_client_does_not_count_against_a_new_attempt") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                assert_eq!(attempts(&bench), 1);
+                // The released client's stream reports its end late.
+                observed(&mut bench, b"Connection closed by remote host.");
+                tick(&mut bench);
+                bench.workbench.poll_reconnect(secs(t0, 0.1));
+                assert!(silent(&bench), "the running attempt is not failed by it");
+                assert_eq!(attempts(&bench), 1);
+                assert_eq!(
+                    bench
+                        .workbench
+                        .remote
+                        .as_ref()
+                        .unwrap()
+                        .reconnect
+                        .as_ref()
+                        .unwrap()
+                        .state,
+                    ReconnectState::Attempting
+                );
+            }
+
+            /// While a silent attempt has attached but its completing
+            /// resnapshot is not applied, the badge keeps reconnecting.
+            #[test]
+            fn the_badge_keeps_reconnecting_until_the_resnapshot_is_applied() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::the_badge_keeps_reconnecting_until_the_resnapshot_is_applied") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                let attach = reach_companion(&mut bench);
+                let _ = await_written(&mut bench);
+                bench.send(WireEnvelope::new(
+                    bench.identity.clone(),
+                    attach,
+                    Operation::Attached,
+                ));
+                settle_attach(&mut bench);
+                bench.workbench.poll_reconnect(secs(t0, 2.0));
+                assert_eq!(
+                    bench.workbench.remote_transport_glyph(),
+                    Some(crate::theme::HostStatusGlyph::Connecting)
+                );
+                bench.send(WireEnvelope::new(
+                    bench.identity.clone(),
+                    attach,
+                    Operation::TerminalOutput {
+                        data: Chunk::new(b"snap".to_vec()).unwrap(),
+                        done: true,
+                    },
+                ));
+                for _ in 0..400 {
+                    bench.pump();
+                    if !bench.workbench.remote.as_ref().unwrap().holding_input {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                bench.workbench.poll_reconnect(secs(t0, 3.0));
+                assert_eq!(bench.workbench.remote_transport_glyph(), None);
+            }
+
+            /// A client that already reports itself disconnected does not hide
+            /// the classified failure behind a generic drop.
+            #[test]
+            fn a_classified_failure_wins_over_a_client_that_was_already_disconnected() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_classified_failure_wins_over_a_client_that_was_already_disconnected") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                bench
+                    .workbench
+                    .remote
+                    .as_ref()
+                    .unwrap()
+                    .client
+                    .as_ref()
+                    .unwrap()
+                    .disconnect();
+                observed(&mut bench, b"Permission denied (publickey).");
+                tick(&mut bench);
+                bench.workbench.poll_reconnect(Instant::now());
+                assert!(card(&bench));
+                assert_eq!(
+                    attempts(&bench),
+                    0,
+                    "an authentication failure is not retried"
+                );
+                assert_ne!(bench.workbench.remote_detail(), Some(ORIGINAL));
+            }
+
+            /// Spec SSH-07 `A short loss is recovered silently`.
+            #[test]
+            fn a_short_loss_is_recovered_without_a_card_and_without_input() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_short_loss_is_recovered_without_a_card_and_without_input") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                let ctx = egui::Context::default();
+                crate::theme::install(&ctx);
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                // At once, with the last screen, no card, the reconnecting
+                // badge and no input.
+                assert_eq!(attempts(&bench), 1);
+                assert!(silent(&bench));
+                assert_eq!(
+                    bench.workbench.remote_transport_glyph(),
+                    Some(crate::theme::HostStatusGlyph::Connecting)
+                );
+                assert!(bench
+                    .workbench
+                    .terminal
+                    .as_ref()
+                    .unwrap()
+                    .screen_text()
+                    .contains("terminal-live"));
+                assert!(input_closed(&bench));
+                let text = ui_text(&workbench_frame(
+                    &ctx,
+                    &mut bench.workbench,
+                    900.0,
+                    Vec::new(),
+                ));
+                assert!(!text.contains("Connection lost"), "{text}");
+                assert!(!text.contains("Reconnect"), "{text}");
+                // Typing in the gap reaches nothing, starts nothing and does
+                // not fill the log.
+                bench.take_written();
+                let warnings = bench.workbench.diag.log().entries().len();
+                for _ in 0..50 {
+                    bench.workbench.terminal.as_mut().unwrap().send_key(
+                        made_terminal::Key::Char('x'),
+                        made_terminal::Modifiers::NONE,
+                        bench.workbench.diag.log_mut(),
+                    );
+                }
+                assert_eq!(bench.workbench.diag.log().entries().len(), warnings);
+                assert!(bench.take_written().is_empty());
+                assert!(!bench
+                    .workbench
+                    .terminal
+                    .as_ref()
+                    .unwrap()
+                    .has_pending_input());
+                assert!(silent(&bench), "typing started no reconnect or shell");
+                assert_eq!(attempts(&bench), 1);
+
+                // The attempt attaches the same session: a reattach, never an
+                // open, and the screen is the resnapshot.
+                let attach = reach_companion(&mut bench);
+                let written = await_written(&mut bench);
+                assert!(
+                    matches!(written.as_slice(), [first] if matches!(first.operation, Operation::Attach { .. })),
+                    "{written:?}"
+                );
+                assert!(silent(&bench));
+                complete_attach(&mut bench, attach, b"after-the-gap");
+                bench.workbench.poll_reconnect(secs(t0, 2.0));
+                assert!(bench.workbench.remote_attached());
+                assert!(!card(&bench) && !input_closed(&bench));
+                assert_eq!(bench.workbench.remote_transport_glyph(), None);
+                assert!(bench
+                    .workbench
+                    .terminal
+                    .as_ref()
+                    .unwrap()
+                    .screen_text()
+                    .contains("after-the-gap"));
+                assert_eq!(
+                    auto_log(&bench),
+                    [
+                        "remote auto-reconnect attempt 1 of 3 started",
+                        "remote auto-reconnect attempt 1 attached"
+                    ]
+                );
+            }
+
+            /// The same, for the failure the SSH process reports itself.
+            #[test]
+            fn an_observed_failure_of_the_attached_session_starts_the_same_path() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::an_observed_failure_of_the_attached_session_starts_the_same_path") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                let client = bench
+                    .workbench
+                    .remote
+                    .as_mut()
+                    .unwrap()
+                    .client
+                    .take()
+                    .unwrap();
+                client.disconnect();
+                for class in [SshFailureClass::Other, SshFailureClass::Timeout] {
+                    bench.workbench.apply_attempt_error(
+                        AttemptError {
+                            class,
+                            detail: class.detail().to_owned(),
+                            fingerprint: None,
+                        },
+                        OpenRetry::Companion,
+                    );
+                    assert!(
+                        card(&bench),
+                        "until the silent reconnection looks at the tab"
+                    );
+                    bench.workbench.poll_reconnect(t0);
+                    assert!(silent(&bench), "{class:?}");
+                    assert!(input_closed(&bench));
+                    // The next failure is the next test's.
+                    let remote = bench.workbench.remote.as_mut().unwrap();
+                    remote.reconnect = None;
+                    remote.phase = RemotePhase::Ready;
+                }
+                assert_eq!(attempts(&bench), 2);
+            }
+
+            /// Spec SSH-07 `Exhausted budget shows Reconnect`: attempts at 0,
+            /// then 1 s and 3 s after the failure before, then the card with
+            /// the failure the loss began with and Reconnect.
+            #[test]
+            fn the_attempts_back_off_and_the_card_shows_the_original_failure() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::the_attempts_back_off_and_the_card_shows_the_original_failure") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("grok");
+                let t0 = Instant::now();
+                let ctx = egui::Context::default();
+                crate::theme::install(&ctx);
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                assert_eq!(attempts(&bench), 1);
+
+                fail_attempt(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                assert!(silent(&bench));
+                assert_eq!(
+                    bench.workbench.reconnect_wake(t0),
+                    Some(Duration::from_secs(1))
+                );
+                bench.workbench.poll_reconnect(secs(t0, 0.5));
+                assert_eq!(attempts(&bench), 1, "not before a second");
+                bench.workbench.poll_reconnect(secs(t0, 1.0));
+                assert_eq!(attempts(&bench), 2);
+                assert!(silent(&bench));
+
+                fail_attempt(&mut bench);
+                bench.workbench.poll_reconnect(secs(t0, 1.25));
+                assert_eq!(
+                    bench.workbench.reconnect_wake(secs(t0, 1.25)),
+                    Some(Duration::from_secs(3))
+                );
+                bench.workbench.poll_reconnect(secs(t0, 4.0));
+                assert_eq!(attempts(&bench), 2, "not before three seconds");
+                bench.workbench.poll_reconnect(secs(t0, 4.25));
+                assert_eq!(attempts(&bench), 3);
+                assert!(silent(&bench));
+                let text = ui_text(&workbench_frame(
+                    &ctx,
+                    &mut bench.workbench,
+                    900.0,
+                    Vec::new(),
+                ));
+                assert!(!text.contains("Connection lost"), "{text}");
+
+                // The third failure is the last: the card, Reconnect and the
+                // failure of the first loss, whatever the later ones said.
+                bench.workbench.finish_remote_probe(Err(AttemptError {
+                    class: SshFailureClass::Timeout,
+                    detail: SshFailureClass::Timeout.detail().to_owned(),
+                    fingerprint: None,
+                }));
+                bench.workbench.poll_reconnect(secs(t0, 4.5));
+                assert!(card(&bench));
+                assert_eq!(bench.workbench.remote_detail(), Some(ORIGINAL));
+                assert_eq!(attempts(&bench), 3);
+                bench.workbench.poll_reconnect(secs(t0, 60.0));
+                assert_eq!(attempts(&bench), 3, "no fourth attempt");
+                let text = ui_text(&workbench_frame(
+                    &ctx,
+                    &mut bench.workbench,
+                    900.0,
+                    Vec::new(),
+                ));
+                assert!(text.contains("Connection lost"), "{text}");
+                assert!(text.contains("Reconnect"), "{text}");
+                let log = auto_log(&bench);
+                assert_eq!(
+                    log,
+                    [
+                        "remote auto-reconnect attempt 1 of 3 started",
+                        "remote auto-reconnect attempt 1 of 3 failed; the next starts in 1 s",
+                        "remote auto-reconnect attempt 2 of 3 started",
+                        "remote auto-reconnect attempt 2 of 3 failed; the next starts in 3 s",
+                        "remote auto-reconnect attempt 3 of 3 started",
+                        "remote auto-reconnect ended after 3 attempts; the card shows",
+                    ]
+                );
+                for line in &log {
+                    assert!(
+                        !line.contains("example")
+                            && !line.contains("vscode")
+                            && !line.contains('/'),
+                        "{line}"
+                    );
+                }
+
+                // The manual Reconnect remains, and works after exhaustion.
+                assert!(bench.workbench.reconnect_remote());
+                assert!(bench.workbench.remote_connecting() && !card(&bench));
+                assert_eq!(attempts(&bench), 4);
+                fail_attempt(&mut bench);
+                bench.workbench.poll_reconnect(secs(t0, 61.0));
+                assert!(card(&bench), "a failed Reconnect is not retried silently");
+                assert_eq!(attempts(&bench), 4);
+            }
+
+            /// Spec SSH-07 `Exhausted budget shows Reconnect`: an attempt
+            /// still unfinished when the budget ends is cancelled.
+            #[test]
+            fn an_unfinished_attempt_is_cancelled_when_the_budget_ends() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::an_unfinished_attempt_is_cancelled_when_the_budget_ends") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                bench.workbench.poll_reconnect(secs(t0, 14.9));
+                assert!(silent(&bench));
+                assert!(!bench.workbench.remote.as_ref().unwrap().probe_scripts[0]
+                    .cancelled
+                    .load(Ordering::Acquire));
+                bench.workbench.poll_reconnect(secs(t0, 15.0));
+                assert!(card(&bench));
+                assert_eq!(bench.workbench.remote_detail(), Some(ORIGINAL));
+                let remote = bench.workbench.remote.as_ref().unwrap();
+                assert!(remote.probe.is_none());
+                assert!(remote.probe_scripts[0].cancelled.load(Ordering::Acquire));
+                assert!(auto_log(&bench)
+                    .last()
+                    .is_some_and(|line| line.contains("cancelled at the end of its 15 s budget")));
+            }
+
+            /// Spec SSH-07 `Interactive need stops the silent phase`.
+            #[test]
+            fn what_needs_the_user_or_cannot_change_stops_the_silent_phase() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::what_needs_the_user_or_cannot_change_stops_the_silent_phase") {
+                    return;
+                }
+                for class in [
+                    SshFailureClass::AuthFailed,
+                    SshFailureClass::ChangedHostKey,
+                    SshFailureClass::Cancelled,
+                    SshFailureClass::MissingCapability,
+                    SshFailureClass::UpdateRequired,
+                    SshFailureClass::UnknownHost,
+                ] {
+                    let (mut bench, _attach) = attached_bench("shell");
+                    let t0 = Instant::now();
+                    lose(&mut bench);
+                    bench.workbench.poll_reconnect(t0);
+                    assert_eq!(attempts(&bench), 1);
+                    fail_with(&mut bench, class);
+                    bench.workbench.poll_reconnect(secs(t0, 0.1));
+                    bench.workbench.poll_reconnect(secs(t0, 60.0));
+                    assert_eq!(attempts(&bench), 1, "{class:?}: no repeat");
+                    assert!(!silent(&bench), "{class:?}");
+                    let remote = bench.workbench.remote.as_ref().unwrap();
+                    assert_eq!(
+                        remote.reconnect.as_ref().unwrap().state,
+                        ReconnectState::Closed,
+                        "{class:?}"
+                    );
+                    assert!(
+                        auto_log(&bench)
+                            .last()
+                            .is_some_and(|line| line.contains("stopped")),
+                        "{class:?}: {:?}",
+                        auto_log(&bench)
+                    );
+                }
+            }
+
+            #[test]
+            fn a_prompt_that_needs_the_user_stops_it_and_a_host_is_never_trusted_silently() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_prompt_that_needs_the_user_stops_it_and_a_host_is_never_trusted_silently") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                let fingerprint = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
+                // The tab approved this very key before: still not by itself.
+                bench
+                    .workbench
+                    .remote
+                    .as_mut()
+                    .unwrap()
+                    .approved_fingerprint = Some(fingerprint.to_owned());
+                let prompt = made_platform::ssh_askpass::PromptRequest {
+                    id: 1,
+                    text: format!(
+                        "The authenticity of host 'example (192.0.2.1)' can't be established.\nED25519 key fingerprint is {fingerprint}.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? "
+                    ),
+                    expires_at: Instant::now() + Duration::from_secs(300),
+                };
+                let remote = bench.workbench.remote.as_mut().unwrap();
+                remote.probe_scripts[0].prompts.try_send(prompt).unwrap();
+                bench.workbench.poll_remote_prompt();
+                assert!(bench.workbench.remote_auth().is_some(), "shown to the user");
+                assert!(
+                    bench.workbench.remote.as_ref().unwrap().probe_scripts[0]
+                        .answer()
+                        .is_none(),
+                    "not answered yes"
+                );
+                bench.workbench.poll_reconnect(secs(t0, 0.1));
+                assert_eq!(
+                    bench
+                        .workbench
+                        .remote
+                        .as_ref()
+                        .unwrap()
+                        .reconnect
+                        .as_ref()
+                        .unwrap()
+                        .state,
+                    ReconnectState::Closed
+                );
+                // Whatever the user's answer leads to, no silent retry follows.
+                bench.workbench.cancel_remote_attempt("cancelled");
+                bench.workbench.poll_reconnect(secs(t0, 60.0));
+                assert_eq!(attempts(&bench), 1);
+                assert!(card(&bench));
+            }
+
+            #[test]
+            fn consent_and_update_cards_stop_the_silent_phase() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::consent_and_update_cards_stop_the_silent_phase") {
+                    return;
+                }
+                for phase in [RemotePhase::NeedsConsent, RemotePhase::NeedsUpdate] {
+                    let (mut bench, _attach) = attached_bench("shell");
+                    let t0 = Instant::now();
+                    lose(&mut bench);
+                    bench.workbench.poll_reconnect(t0);
+                    bench.workbench.remote.as_mut().unwrap().phase = phase;
+                    bench.workbench.poll_reconnect(secs(t0, 0.1));
+                    bench.workbench.poll_reconnect(secs(t0, 60.0));
+                    assert_eq!(attempts(&bench), 1);
+                    assert!(
+                        bench.workbench.remote_needs_consent()
+                            || bench.workbench.remote_needs_update()
+                    );
+                }
+            }
+
+            /// Never auto-reconnect: never attached; a child already ended;
+            /// a closing tab.
+            #[test]
+            fn some_losses_are_never_answered_silently() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::some_losses_are_never_answered_silently") {
+                    return;
+                }
+                // Never attached.
+                let mut bench = remote_bench();
+                let t0 = Instant::now();
+                bench.workbench.fail_remote_transport();
+                bench.workbench.poll_reconnect(t0);
+                assert_eq!(attempts(&bench), 0);
+                assert!(bench.workbench.remote.as_ref().unwrap().reconnect.is_none());
+
+                // The child already ended.
+                let (mut bench, attach) = attached_bench("shell");
+                remote_exit(&bench, attach, 3);
+                tick_collect(&mut bench, 3);
+                assert!(banner(&bench).is_some());
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                assert_eq!(attempts(&bench), 0);
+                assert!(card(&bench));
+
+                // The tab is closing.
+                let (mut bench, _attach) = attached_bench("shell");
+                lose(&mut bench);
+                let _close = bench.workbench.take_remote_close();
+                bench.workbench.poll_reconnect(t0);
+                assert_eq!(attempts(&bench), 0);
+                assert!(!silent(&bench));
+            }
+
+            /// A failed first connection, or a failed Reconnect, is not a
+            /// loss of an attached session.
+            #[test]
+            fn a_failed_reconnect_by_the_user_is_not_retried_silently() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_failed_reconnect_by_the_user_is_not_retried_silently") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                bench.workbench.fail_remote_transport();
+                bench.workbench.remote.as_mut().unwrap().lost = None;
+                assert!(bench.workbench.reconnect_remote());
+                fail_attempt(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                bench.workbench.poll_reconnect(secs(t0, 60.0));
+                assert!(card(&bench));
+                assert_eq!(attempts(&bench), 1);
+            }
+
+            /// Spec SSH-07 `Flapping ends in the card`: the budget refills
+            /// only after 30 s attached with the resnapshot applied.
+            #[test]
+            fn a_flapping_link_ends_in_the_card_and_the_budget_refills_after_30_seconds() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_flapping_link_ends_in_the_card_and_the_budget_refills_after_30_seconds") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                recover(&mut bench, secs(t0, 2.0), b"one");
+                // Gone again after 3 s: not refilled, so a pause of 1 s.
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(secs(t0, 5.0));
+                assert!(silent(&bench));
+                assert_eq!(attempts(&bench), 1);
+                bench.workbench.poll_reconnect(secs(t0, 6.0));
+                assert_eq!(attempts(&bench), 2);
+                recover(&mut bench, secs(t0, 7.0), b"two");
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(secs(t0, 9.0));
+                bench.workbench.poll_reconnect(secs(t0, 12.0));
+                assert_eq!(attempts(&bench), 3);
+                recover(&mut bench, secs(t0, 13.0), b"three");
+                // The third drop is the last: the card at once.
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(secs(t0, 14.0));
+                assert!(card(&bench));
+                assert_eq!(bench.workbench.remote_detail(), Some(ORIGINAL));
+                assert_eq!(attempts(&bench), 3);
+
+                // Attached 20 s is not 30 s: the window of the loss is over.
+                let (mut bench, _attach) = attached_bench("shell");
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                recover(&mut bench, secs(t0, 1.0), b"one");
+                bench.workbench.poll_reconnect(secs(t0, 21.0));
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(secs(t0, 22.0));
+                assert!(card(&bench), "no silent attempt inside the spent window");
+                assert_eq!(attempts(&bench), 1);
+
+                // Attached 30 s with the resnapshot applied: full budget.
+                let (mut bench, _attach) = attached_bench("shell");
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                recover(&mut bench, secs(t0, 1.0), b"one");
+                bench.workbench.poll_reconnect(secs(t0, 30.9));
+                assert!(bench.workbench.remote.as_ref().unwrap().reconnect.is_some());
+                bench.workbench.poll_reconnect(secs(t0, 31.0));
+                assert!(bench.workbench.remote.as_ref().unwrap().reconnect.is_none());
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(secs(t0, 40.0));
+                assert!(silent(&bench));
+                assert_eq!(attempts(&bench), 2, "attempt at once, as for a first loss");
+                assert!(auto_log(&bench)
+                    .iter()
+                    .any(|line| line.contains("refilled after 30 s")));
+            }
+
+            /// The time stays unrefilled while the resnapshot is not applied.
+            #[test]
+            fn the_refill_waits_for_the_completing_resnapshot() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::the_refill_waits_for_the_completing_resnapshot") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                let attach = reach_companion(&mut bench);
+                bench.send(WireEnvelope::new(
+                    bench.identity.clone(),
+                    attach,
+                    Operation::Attached,
+                ));
+                settle_attach(&mut bench);
+                // Attached, but the completing frame has not arrived.
+                assert!(bench.workbench.remote.as_ref().unwrap().holding_input);
+                assert!(input_closed(&bench));
+                bench.workbench.poll_reconnect(secs(t0, 2.0));
+                bench.workbench.poll_reconnect(secs(t0, 14.0));
+                assert_eq!(
+                    bench
+                        .workbench
+                        .remote
+                        .as_ref()
+                        .unwrap()
+                        .reconnect
+                        .as_ref()
+                        .unwrap()
+                        .state,
+                    ReconnectState::Attempting
+                );
+                // Nothing typed is kept for later: input opens on the
+                // completing frame, and only what is typed then is sent.
+                for _ in 0..5 {
+                    bench.workbench.terminal.as_mut().unwrap().send_key(
+                        made_terminal::Key::Char('q'),
+                        made_terminal::Modifiers::NONE,
+                        bench.workbench.diag.log_mut(),
+                    );
+                }
+                bench.send(WireEnvelope::new(
+                    bench.identity.clone(),
+                    attach,
+                    Operation::TerminalOutput {
+                        data: Chunk::new(b"snap".to_vec()).unwrap(),
+                        done: true,
+                    },
+                ));
+                for _ in 0..400 {
+                    bench.pump();
+                    if !bench.workbench.remote.as_ref().unwrap().holding_input {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(!input_closed(&bench));
+                bench.take_written();
+                bench.workbench.terminal.as_mut().unwrap().send_key(
+                    made_terminal::Key::Char('z'),
+                    made_terminal::Modifiers::NONE,
+                    bench.workbench.diag.log_mut(),
+                );
+                let sent: Vec<u8> = await_written(&mut bench)
+                    .into_iter()
+                    .filter_map(|frame| match frame.operation {
+                        Operation::TerminalInput { data } => Some(data.as_bytes().to_vec()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                assert_eq!(sent, b"z");
+            }
+
+            /// Every attempt asks for a new epoch, also after one that failed
+            /// late; an older epoch cannot attach again.
+            #[test]
+            fn every_attempt_uses_a_new_epoch() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::every_attempt_uses_a_new_epoch") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                let mut epochs = Vec::new();
+                for (index, at) in [0.0, 1.0, 4.0].into_iter().enumerate() {
+                    if index > 0 {
+                        bench.workbench.poll_reconnect(secs(t0, at));
+                    }
+                    let remote = bench.workbench.remote.as_ref().unwrap();
+                    epochs.push(remote.client_epoch);
+                    // The ticket of the probe carries the attempt's epoch.
+                    assert_eq!(remote.workspace.identity().epoch, 1);
+                    if index < 2 {
+                        fail_attempt(&mut bench);
+                        bench.workbench.poll_reconnect(secs(t0, at));
+                    }
+                }
+                assert_eq!(epochs, [2, 3, 4]);
+                let attach = reach_companion(&mut bench);
+                let written = await_written(&mut bench);
+                assert!(matches!(written[0].operation, Operation::Attach { .. }));
+                assert_eq!(written[0].identity.epoch, 4);
+                complete_attach(&mut bench, attach, b"x");
+                let remote = bench.workbench.remote.as_mut().unwrap();
+                assert_eq!(remote.workspace.identity().epoch, 4);
+                remote.workspace.disconnect();
+                assert!(
+                    remote.workspace.reattach(3).is_err() && remote.workspace.reattach(4).is_err(),
+                    "an epoch that is not newer is rejected"
+                );
+            }
+
+            /// A hidden tab reconnects too, wakes the window for its backoff,
+            /// and does not touch another tab.
+            #[test]
+            fn a_hidden_tab_reconnects_independently_and_asks_to_be_woken() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_hidden_tab_reconnects_independently_and_asks_to_be_woken") {
+                    return;
+                }
+                let (mut hidden, _attach) = attached_bench("shell");
+                let (mut shown, _other) = attached_bench("shell");
+                hidden.workbench.set_visible(false);
+                let ctx = egui::Context::default();
+                lose(&mut hidden);
+                hidden.workbench.tick_remote(&ctx);
+                assert!(silent(&hidden));
+                assert_eq!(attempts(&hidden), 1);
+                assert_eq!(
+                    hidden.workbench.reconnect_wake(Instant::now()),
+                    Some(Duration::from_millis(50))
+                );
+                fail_attempt(&mut hidden);
+                hidden.workbench.tick_remote(&ctx);
+                let wake = hidden.workbench.reconnect_wake(Instant::now()).unwrap();
+                assert!(wake <= Duration::from_secs(1) && wake > Duration::from_millis(500));
+                // The other tab is attached and untouched.
+                shown.workbench.tick_remote(&ctx);
+                assert!(shown.workbench.remote_attached());
+                assert!(shown.workbench.remote.as_ref().unwrap().reconnect.is_none());
+                assert_eq!(attempts(&shown), 0);
+            }
+
+            /// Whether a frame writes on the server, or is a step of a write.
+            fn writes(frame: &WireEnvelope) -> bool {
+                made_remote::client::confirmed_write(&frame.operation)
+                    || matches!(
+                        frame.operation,
+                        Operation::SaveBegin { .. }
+                            | Operation::SaveChunk { .. }
+                            | Operation::DiscardBegin { .. }
+                            | Operation::DiscardChunk { .. }
+                    )
+            }
+
+            /// Answer what a companion that can do everything is asked, but for
+            /// what completes a write. The frames it was sent.
+            fn served(bench: &mut RemoteBench, passes: usize) -> Vec<WireEnvelope> {
+                let mut seen = Vec::new();
+                for _ in 0..passes {
+                    bench.pump();
+                    for frame in bench.take_written() {
+                        let answer = match &frame.operation {
+                            Operation::RootValidate { path } => Some(root_result(&frame, path)),
+                            Operation::List { path } => Some(listed(path)),
+                            Operation::Capabilities => Some(Operation::CapabilitiesResult {
+                                capabilities: made_remote::protocol::Capabilities {
+                                    editing: true,
+                                    file_ops: true,
+                                    git_branches: true,
+                                    git_discard: true,
+                                    ..made_remote::protocol::Capabilities::new(
+                                        made_remote::protocol::RemoteTarget::LinuxX64,
+                                        APP_VERSION,
+                                    )
+                                },
+                            }),
+                            Operation::SaveBegin { .. }
+                            | Operation::SaveChunk { .. }
+                            | Operation::DiscardBegin { .. }
+                            | Operation::DiscardChunk { .. }
+                            | Operation::TerminalResize { .. }
+                            | Operation::RetainRoot { .. }
+                            | Operation::Heartbeat => Some(Operation::Ack),
+                            Operation::WriteQuery => {
+                                Some(Operation::WriteRunning { running: None })
+                            }
+                            Operation::GitRead { .. }
+                            | Operation::SessionState
+                            | Operation::GrokState => Some(Operation::Error {
+                                code: ErrorCode::Unavailable,
+                            }),
+                            _ => None,
+                        };
+                        if let Some(answer) = answer {
+                            bench.reply(&frame, answer);
+                        }
+                        seen.push(frame);
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                seen
+            }
+
+            /// An attached tab whose companion can do everything.
+            fn able_bench() -> RemoteBench {
+                let (mut bench, _attach) = attached_bench("shell");
+                bench
+                    .workbench
+                    .remote_workspace_mut()
+                    .unwrap()
+                    .set_features(crate::remote_workspace::RemoteFeatures {
+                        editing: true,
+                        media: true,
+                        file_ops: true,
+                        git_diff: true,
+                        git_branches: true,
+                        git_discard: true,
+                        ..crate::remote_workspace::RemoteFeatures::default()
+                    });
+                let _ = served(&mut bench, 40);
+                bench
+            }
+
+            fn save(workspace: &mut crate::remote_workspace::RemoteWorkspace) {
+                workspace
+                    .save_document(crate::remote_workspace::SaveRequest {
+                        path: remote_path("/home/vscode/notes.txt"),
+                        bytes: b"mine\n".to_vec(),
+                        expected: made_remote::protocol::FileVersionWire::from_version(
+                            &made_explorer::save::FileVersion::of_contents(b"theirs\n", None),
+                        ),
+                        overwrite: false,
+                        owner: None,
+                    })
+                    .unwrap();
+            }
+
+            fn discard(workspace: &mut crate::remote_workspace::RemoteWorkspace) {
+                use made_remote::protocol::{DiscardItem, DiscardItems, DiscardVerb, GitPath};
+                let root = workspace.root().clone();
+                workspace
+                    .start_discard(
+                        DiscardVerb::Unstage,
+                        DiscardItems(vec![DiscardItem {
+                            letter: Some('M'),
+                            ..DiscardItem::path(GitPath::new(b"notes.txt").unwrap())
+                        }]),
+                        crate::remote_discard::DiscardPlace {
+                            toplevel: root.clone(),
+                            root,
+                        },
+                    )
+                    .unwrap();
+            }
+
+            /// What a loss cut off reaches the server no second time, however
+            /// often an attempt fails, and is told once: a save and a file
+            /// operation as lost, a branch write and an Undo as unknown.
+            #[test]
+            fn what_a_loss_cut_off_is_never_sent_again_and_told_once() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::what_a_loss_cut_off_is_never_sent_again_and_told_once") {
+                    return;
+                }
+                use crate::remote_discard::{DiscardEnd, LOST_UNKNOWN};
+                use crate::remote_workspace::{ActionKind, BranchWritePhase, RemoteWorkspace};
+                type Start = fn(&mut RemoteWorkspace);
+                let kinds: [(&str, Start); 4] = [
+                    ("save", save),
+                    ("file", |workspace| {
+                        workspace
+                            .create_entry(&remote_path("/home/vscode"), "new.txt", false)
+                            .unwrap();
+                    }),
+                    ("branch", |workspace| {
+                        workspace
+                            .start_branch_write(made_remote::git_branch::BranchWrite::Create {
+                                name: "topic".to_owned(),
+                            })
+                            .unwrap();
+                    }),
+                    ("undo", discard),
+                ];
+                for (kind, start) in kinds {
+                    let mut bench = able_bench();
+                    start(bench.workbench.remote_workspace_mut().unwrap());
+                    bench
+                        .workbench
+                        .remote_workspace_mut()
+                        .unwrap()
+                        .pump_discards(Instant::now());
+                    let sent = served(&mut bench, 40);
+                    assert!(
+                        sent.iter().any(|frame| {
+                            made_remote::client::confirmed_write(&frame.operation)
+                        }),
+                        "{kind}: {sent:?}"
+                    );
+                    let t0 = Instant::now();
+                    lose(&mut bench);
+                    bench.workbench.poll_reconnect(t0);
+                    fail_attempt(&mut bench);
+                    bench.workbench.poll_reconnect(t0);
+                    bench.workbench.poll_reconnect(secs(t0, 1.0));
+                    assert_eq!(attempts(&bench), 2, "{kind}");
+                    recover(&mut bench, secs(t0, 2.0), b"again");
+                    let mut after = served(&mut bench, 60);
+                    bench
+                        .workbench
+                        .remote_workspace_mut()
+                        .unwrap()
+                        .pump_discards(Instant::now());
+                    after.extend(served(&mut bench, 40));
+                    assert!(!after.iter().any(writes), "{kind}: sent again: {after:?}");
+                    let asked = after
+                        .iter()
+                        .any(|frame| matches!(frame.operation, Operation::WriteQuery));
+                    let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                    let lost = workspace.take_lost();
+                    let told = |kind| lost.iter().filter(|lost| lost.kind == kind).count();
+                    match kind {
+                        "save" => assert_eq!(told(ActionKind::Save), 1, "{lost:?}"),
+                        "file" => assert_eq!(told(ActionKind::FileOp), 1, "{lost:?}"),
+                        "branch" => {
+                            assert_eq!(told(ActionKind::BranchWrite), 1, "{lost:?}");
+                            let view = workspace.projection().branch_write.as_ref().unwrap();
+                            assert_eq!(view.phase, BranchWritePhase::Unknown);
+                            assert!(asked, "what writes is asked");
+                        }
+                        _ => {
+                            let events = workspace.take_discard_events();
+                            assert_eq!(events.len(), 1, "{events:?}");
+                            assert_eq!(events[0].end, DiscardEnd::Unknown(LOST_UNKNOWN.to_owned()));
+                            assert!(asked, "what writes is asked");
+                        }
+                    }
+                }
+            }
+
+            /// The answer to a save that arrives with the end of the connection
+            /// is its answer: the save is no lost one.
+            #[test]
+            fn a_save_answered_with_the_end_of_the_connection_is_not_told_as_lost() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_save_answered_with_the_end_of_the_connection_is_not_told_as_lost") {
+                    return;
+                }
+                use crate::remote_workspace::{ActionKind, RemoteResult};
+                let mut bench = able_bench();
+                save(bench.workbench.remote_workspace_mut().unwrap());
+                let sent = served(&mut bench, 40);
+                let commit = sent
+                    .iter()
+                    .find(|frame| matches!(frame.operation, Operation::SaveCommit { .. }))
+                    .expect("the save was sent");
+                let Operation::SaveCommit { save_id } = &commit.operation else {
+                    unreachable!()
+                };
+                bench.reply(
+                    commit,
+                    Operation::SaveResult {
+                        save_id: *save_id,
+                        outcome: made_remote::protocol::SaveWire::Saved {
+                            version: made_remote::protocol::FileVersionWire::from_version(
+                                &made_explorer::save::FileVersion::of_contents(b"mine\n", None),
+                            ),
+                            recreated: false,
+                        },
+                    },
+                );
+                thread::sleep(Duration::from_millis(150));
+                observed(&mut bench, b"Connection closed by remote host.");
+                bench.workbench.take_observed_failure();
+                let remote = bench.workbench.remote.as_mut().unwrap();
+                assert!(remote.client.is_none(), "the end was acted on");
+                let saved = remote
+                    .file_results
+                    .iter()
+                    .filter(|result| matches!(result, RemoteResult::Saved { .. }))
+                    .count();
+                assert_eq!(saved, 1);
+                let lost = remote.workspace.take_lost();
+                assert!(
+                    !lost.iter().any(|lost| lost.kind == ActionKind::Save),
+                    "{lost:?}"
+                );
+            }
+
+            /// An open diff stays, is read again once the tab is attached, and
+            /// does not rest for what the lost connection left unanswered.
+            #[test]
+            fn an_open_diff_survives_and_is_read_again() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::an_open_diff_survives_and_is_read_again") {
+                    return;
+                }
+                let status = b" M src/lib.rs\0";
+                let (mut bench, mut reads) = settled_diff(status);
+                let settled = reads;
+                // A read is in flight, and the one before it timed out.
+                let diff = bench.workbench.remote_diff.as_mut().unwrap();
+                diff.status = Some(0);
+                diff.timeouts = 1;
+                diff.rest_until = Some(Instant::now());
+                bench.workbench.process_remote_file();
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                bench.workbench.process_remote_file();
+                let diff = bench.workbench.remote_diff.as_ref().expect("kept");
+                assert!(diff.rest_until.is_none() && diff.timeouts == 0);
+                let attach = reach_companion(&mut bench);
+                complete_attach(&mut bench, attach, b"again");
+                bench.workbench.poll_reconnect(secs(t0, 1.0));
+                bench
+                    .workbench
+                    .remote_workspace_mut()
+                    .unwrap()
+                    .set_features(crate::remote_workspace::RemoteFeatures {
+                        git_diff: true,
+                        ..crate::remote_workspace::RemoteFeatures::default()
+                    });
+                pump_until(&mut bench, |bench, frame| {
+                    bench.workbench.process_remote_file();
+                    if let Some(frame) = frame {
+                        match &frame.operation {
+                            Operation::RootValidate { path } => {
+                                bench.reply(&frame, root_result(&frame, path));
+                            }
+                            _ => answer_diff(bench, &frame, status, &mut reads),
+                        }
+                        return false;
+                    }
+                    let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                    reads > settled
+                        && status_is_current(bench)
+                        && diff.reading.is_none()
+                        && diff.due.is_none()
+                });
+                assert!(reads > settled, "read again");
+                let diff = bench.workbench.remote_diff.as_ref().expect("kept");
+                assert!(!diff.view.is_refreshing() && diff.reading.is_none());
+            }
+
+            /// Closing a tab, or quitting, while a silent attempt runs: the
+            /// attach goes first and the close follows it, and between two
+            /// attempts there is no one to tell. No attempt starts after it.
+            #[test]
+            fn a_close_during_a_silent_attempt_is_sent_behind_its_attach() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_close_during_a_silent_attempt_is_sent_behind_its_attach") {
+                    return;
+                }
+                use crate::remote_session::CloseReport;
+                let mut bench = able_bench();
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                let attach = reach_companion(&mut bench);
+                let report = bench.workbench.take_remote_close().unwrap();
+                let mut sent = Vec::new();
+                let limit = Instant::now() + Duration::from_secs(2);
+                let closed = loop {
+                    for frame in bench.take_written() {
+                        match &frame.operation {
+                            Operation::Attach { .. } => bench.send(WireEnvelope::new(
+                                bench.identity.clone(),
+                                attach,
+                                Operation::Attached,
+                            )),
+                            Operation::Close => bench.reply(
+                                &frame,
+                                Operation::Closed {
+                                    confirmed: true,
+                                    write_continues: false,
+                                },
+                            ),
+                            _ => {}
+                        }
+                        sent.push(frame.operation);
+                    }
+                    if let Ok(report) = report.try_recv() {
+                        break report;
+                    }
+                    assert!(Instant::now() < limit, "{sent:?}");
+                    thread::sleep(Duration::from_millis(2));
+                };
+                assert_eq!(closed, CloseReport::Confirmed);
+                assert!(
+                    matches!(sent[..], [Operation::Attach { .. }, Operation::Close]),
+                    "{sent:?}"
+                );
+
+                let mut bench = able_bench();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                fail_attempt(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                assert!(silent(&bench), "between two attempts");
+                let report = bench.workbench.take_remote_close().unwrap();
+                assert_eq!(report.try_recv(), Ok(CloseReport::Unconfirmed));
+                bench.workbench.poll_reconnect(secs(t0, 2.0));
+                assert_eq!(attempts(&bench), 1, "no attempt after the close");
+            }
+
+            /// The root a document with edits was kept under outlives the
+            /// connection on the server: the edits survive, the root is not
+            /// declared again, and the save goes to its own folder.
+            #[cfg(unix)]
+            #[test]
+            fn a_kept_root_and_its_edits_survive_through_a_real_supervisor() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_kept_root_and_its_edits_survive_through_a_real_supervisor") {
+                    return;
+                }
+                let temp = tempfile::tempdir().unwrap();
+                let base = std::fs::canonicalize(temp.path()).unwrap();
+                let on_disk = base.join("work/one.txt");
+                for folder in ["work", "next"] {
+                    std::fs::create_dir(base.join(folder)).unwrap();
+                }
+                std::fs::write(&on_disk, "1\n").unwrap();
+                let remote = |path: &std::path::Path| {
+                    RemotePath::new(path.as_os_str().as_encoded_bytes().to_vec()).unwrap()
+                };
+                let (root, next) = (remote(&base.join("work")), remote(&base.join("next")));
+                let mut bench = remote_bench_at(root.clone());
+                let mut companion = loopback_companion(&bench, &base.join("work"));
+                let _ = bench.attach();
+                let wait = Duration::from_secs(120);
+                let shows = |bench: &RemoteBench, root: &RemotePath| {
+                    let workspace = bench.workbench.remote_workspace().unwrap();
+                    workspace.features().is_some()
+                        && workspace.root() == root
+                        && workspace.projection().root_state
+                            == crate::remote_workspace::Freshness::Current
+                };
+                assert!(run_for(&mut bench, wait, |bench| shows(bench, &root)));
+                bench.workbench.start_remote_file(remote(&on_disk));
+                assert!(run_for(&mut bench, wait, |bench| {
+                    let file = bench.workbench.remote_file.as_ref();
+                    file.is_some_and(crate::remote_file_view::RemoteFileView::is_editing)
+                }));
+                let file = bench.workbench.remote_file.as_mut().unwrap();
+                let editor = file.editor_mut().unwrap();
+                editor.document_mut().text_mut().push_str("edited\n");
+                editor.note_document_changed();
+                bench.workbench.process_remote_file();
+                let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                workspace.select_root(next.clone()).unwrap();
+                assert!(run_for(&mut bench, wait, |bench| shows(bench, &next)));
+                let declared = |companion: &LoopbackCompanion| {
+                    companion
+                        .sent()
+                        .iter()
+                        .filter(|sent| matches!(sent, Operation::RetainRoot { .. }))
+                        .count()
+                };
+                assert_eq!(declared(&companion), 1);
+
+                companion.drop_connection();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(Instant::now());
+                assert!(silent(&bench));
+                bench.workbench.process_remote_file();
+                bench.root = next.clone();
+                bench.identity.generation = bench
+                    .workbench
+                    .remote_workspace()
+                    .unwrap()
+                    .identity()
+                    .generation;
+                let _ = reach_companion(&mut bench);
+                companion.connect_again(&bench);
+                assert!(run_for(&mut bench, wait, |bench| {
+                    shows(bench, &next) && bench.workbench.remote_attached()
+                }));
+                bench.workbench.poll_reconnect(Instant::now());
+                assert!(!silent(&bench) && !card(&bench));
+                let file = bench.workbench.remote_file.as_mut().expect("kept open");
+                assert!(file.is_dirty());
+                assert_eq!(file.owner().map(|owner| &owner.path), Some(&root));
+                let outcome = file.save_requested();
+                bench.workbench.drive_remote_file(outcome);
+                assert!(
+                    run_for(&mut bench, wait, |bench| {
+                        let file = bench.workbench.remote_file.as_ref().unwrap();
+                        !file.is_dirty() || file.notice().is_some()
+                    }),
+                    "the save was answered"
+                );
+                let file = bench.workbench.remote_file.as_ref().unwrap();
+                assert_eq!(file.notice(), None);
+                assert!(!file.is_dirty());
+                assert!(std::fs::read_to_string(&on_disk)
+                    .unwrap()
+                    .contains("edited"));
+                assert_eq!(std::fs::read_dir(base.join("next")).unwrap().count(), 0);
+                assert_eq!(declared(&companion), 0, "kept, so not declared again");
+            }
+        }
+
         /// Answer the start the way the companion does, relay the modes it
         /// leaves, and wait for the tab to present as the plain remote shell
         /// started in `path` with its explorer there.
@@ -18929,6 +21160,10 @@ mod tests {
                 !bench.workbench.shell_exited_cleanly(),
                 "a lost transport is not a clean exit"
             );
+            // The tab first reconnects silently; Reconnect is offered once
+            // that has not recovered the link.
+            assert!(!bench.workbench.remote_can_reconnect());
+            spend_silent_budget(&mut bench, Instant::now());
             assert!(bench.workbench.remote_can_reconnect());
         }
 
@@ -18969,6 +21204,8 @@ mod tests {
             remote_exit(&bench, attach, 0);
             let written = tick_collect(&mut bench, 40);
             assert!(!written.iter().any(is_start_shell));
+            assert!(!bench.workbench.remote_can_reconnect());
+            spend_silent_budget(&mut bench, Instant::now());
             assert!(
                 bench.workbench.remote_can_reconnect(),
                 "the tab offers Reconnect on its transport card"
@@ -20291,7 +22528,41 @@ mod tests {
             stop: Arc<std::sync::atomic::AtomicBool>,
             relay: Option<thread::JoinHandle<()>>,
             runner: Option<thread::JoinHandle<Result<(), ErrorCode>>>,
+            addr: std::net::SocketAddr,
+            /// The frames of the attachment.
+            sent: Arc<Mutex<Vec<u8>>>,
             _temp: tempfile::TempDir,
+        }
+
+        #[cfg(unix)]
+        impl LoopbackCompanion {
+            /// The connection drops, as the supervisor sees it.
+            fn drop_connection(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                self.relay.take().unwrap().join().unwrap();
+            }
+
+            /// Carry the tab's new stream to the same supervisor.
+            fn connect_again(&mut self, bench: &RemoteBench) {
+                self.stop = Arc::default();
+                self.sent = Arc::default();
+                let relay = companion_relay(bench, self.addr, self.stop.clone(), self.sent.clone());
+                self.relay = Some(relay);
+            }
+
+            /// What was sent on this connection.
+            fn sent(&self) -> Vec<Operation> {
+                let bytes = self.sent.lock().unwrap().clone();
+                let mut decoder = made_remote::protocol::FrameDecoder::new();
+                let mut offset = 0;
+                let mut operations = Vec::new();
+                while offset < bytes.len() {
+                    let (used, frame) = decoder.push(&bytes[offset..]).unwrap();
+                    offset += used;
+                    operations.extend(frame.map(|frame| frame.operation));
+                }
+                operations
+            }
         }
 
         #[cfg(unix)]
@@ -20312,8 +22583,7 @@ mod tests {
             bench: &RemoteBench,
             workspace: &std::path::Path,
         ) -> LoopbackCompanion {
-            use made_remote::supervisor::{capability_bytes, ChildLaunch, Endpoint, Supervisor};
-            use std::io::{Read, Write};
+            use made_remote::supervisor::{ChildLaunch, Endpoint, Supervisor};
             use std::os::unix::fs::PermissionsExt;
 
             let temp = tempfile::tempdir().unwrap();
@@ -20360,7 +22630,32 @@ mod tests {
                 }
                 thread::sleep(Duration::from_millis(20));
             };
-            let mut socket = std::net::TcpStream::connect(endpoint.addr).unwrap();
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let relay = companion_relay(bench, endpoint.addr, stop.clone(), sent.clone());
+            LoopbackCompanion {
+                stop,
+                relay: Some(relay),
+                runner: Some(runner),
+                addr: endpoint.addr,
+                sent,
+                _temp: temp,
+            }
+        }
+
+        /// Carry what the tab's stream holds to the supervisor, and back. What
+        /// was sent is kept in `sent`.
+        #[cfg(unix)]
+        fn companion_relay(
+            bench: &RemoteBench,
+            addr: std::net::SocketAddr,
+            stopped: Arc<std::sync::atomic::AtomicBool>,
+            sent: Arc<Mutex<Vec<u8>>>,
+        ) -> thread::JoinHandle<()> {
+            use made_remote::supervisor::capability_bytes;
+            use std::io::{Read, Write};
+
+            let mut socket = std::net::TcpStream::connect(addr).unwrap();
             socket.set_nodelay(true).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_millis(5)))
@@ -20370,14 +22665,13 @@ mod tests {
             preamble.extend_from_slice(&bench.identity.epoch.to_be_bytes());
             let written = bench.stream.written.clone();
             let events = bench.stream.events.clone();
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stopped = stop.clone();
-            let relay = thread::spawn(move || {
+            thread::spawn(move || {
                 let mut first = Some(preamble);
                 let mut chunk = vec![0u8; 65536];
                 while !stopped.load(Ordering::Relaxed) {
                     let out = std::mem::take(&mut *written.lock().unwrap());
                     if !out.is_empty() {
+                        sent.lock().unwrap().extend_from_slice(&out);
                         let mut bytes = first.take().unwrap_or_default();
                         bytes.extend(out);
                         if socket.write_all(&bytes).is_err() {
@@ -20393,13 +22687,7 @@ mod tests {
                         Err(_) => {}
                     }
                 }
-            });
-            LoopbackCompanion {
-                stop,
-                relay: Some(relay),
-                runner: Some(runner),
-                _temp: temp,
-            }
+            })
         }
 
         #[cfg(unix)]

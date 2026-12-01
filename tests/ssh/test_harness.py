@@ -2,12 +2,14 @@ import os
 import pathlib
 import signal
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 from harness import (
-    Harness, PREREQUISITES, cleanup_owned_companions, cross_build_blockage,
+    Harness, PREREQUISITES, cleanup_owned_companions, close_pipes, cross_build_blockage,
     linux_arm64_elf, owned_companion_pids, remote_proof_directory, tools, wipe_secret,
 )
 import parity
@@ -205,6 +207,32 @@ class CompanionCleanupTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'still running'):
                 harness.__exit__()
         self.assertTrue(root.exists())
+
+
+    def test_teardown_tolerates_a_write_that_failed_on_an_exited_peer(self):
+        # A frontend the supervisor closed exits on its own. A write to it fails
+        # with BrokenPipeError and leaves its bytes in the buffered stdin, which
+        # close() flushes again; that must not fail the harness teardown.
+        harness = self.harness_double()
+        process = subprocess.Popen(
+            [sys.executable, '-c', 'pass'], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        harness.processes.append(process)
+        process.wait(timeout=10)
+        with self.assertRaises(BrokenPipeError):
+            process.stdin.write(b'late input\n')
+            process.stdin.flush()
+        with mock.patch('harness.cleanup_owned_companions'):
+            harness.__exit__()
+        self.assertTrue(process.stdin.closed)
+        self.assertTrue(process.stdout.closed and process.stderr.closed)
+
+    def test_pipe_close_still_raises_for_a_live_process(self):
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.stdin.close.side_effect = BrokenPipeError
+        with self.assertRaises(BrokenPipeError):
+            close_pipes(process)
 
 
 class GrokNoInterpreterTests(unittest.TestCase):

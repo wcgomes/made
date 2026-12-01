@@ -21,6 +21,7 @@ use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -54,6 +55,12 @@ fn main() {
         Err(error) if error.to_string() == RECOVERY_REQUIRED => {
             eprintln!("{RECOVERY_REQUIRED}");
             std::process::exit(75);
+        }
+        // The session this attach names is gone or expired. Fixed result like
+        // the two above; an older companion exits 1 with the generic line.
+        Err(error) if error.to_string() == SESSION_UNAVAILABLE => {
+            eprintln!("{SESSION_UNAVAILABLE}");
+            std::process::exit(76);
         }
         Err(_) => {
             eprintln!(
@@ -217,6 +224,12 @@ fn frontend() -> io::Result<()> {
             {
                 thread::sleep(Duration::from_millis(10))
             }
+            // An attach to a session whose runtime directory holds no endpoint:
+            // the session is gone. Anything else (a failed Open, an I/O or a
+            // symlink error) stays the generic failure.
+            Ok(None) if matches!(first.operation, Operation::Attach { .. }) => {
+                return Err(io::Error::other(SESSION_UNAVAILABLE))
+            }
             Ok(None) | Err(_) => {
                 return Err(io::Error::other(
                     "session unavailable or expired; explicit replacement required",
@@ -233,16 +246,198 @@ fn frontend() -> io::Result<()> {
     let mut stream = connection.into_stream();
     stream.set_read_timeout(None)?;
     write_envelope(&mut stream, &first)?;
+    // Each direction runs on its own thread and the first to end decides: a
+    // blocked stdin read must not keep this process alive once the supervisor
+    // has closed the socket.
+    let (ended_tx, ended) = mpsc::channel();
     let output = stream.try_clone()?;
+    let downstream = ended_tx.clone();
     let reader = thread::spawn(move || {
         let stdout = io::stdout();
-        relay(output, stdout.lock())
+        let mut tap = ClosedFrameTap::new(output);
+        let result = relay(&mut tap, stdout.lock());
+        let _ = downstream.send(Ended::Downstream {
+            result,
+            closed: tap.ended_after_closed(),
+        });
     });
-    // Raw framing is verified at the authenticated supervisor. No retry/replay.
-    let result = relay(&mut stdin, &mut stream);
-    let _ = stream.shutdown(std::net::Shutdown::Both);
-    let _ = reader.join();
-    result
+    let mut upstream = stream.try_clone()?;
+    // The buffered reader is process-wide, so the thread's lock sees whatever
+    // the first frame's read already buffered.
+    drop(stdin);
+    thread::spawn(move || {
+        // Raw framing is verified at the authenticated supervisor. No retry/replay.
+        let _ = ended_tx.send(Ended::Upstream(relay(io::stdin().lock(), &mut upstream)));
+    });
+    match ended.recv() {
+        Ok(Ended::Upstream(result)) => {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            let _ = reader.join();
+            result.map_err(|error| {
+                eprintln!("{}", error.diagnostic(Direction::ToSocket));
+                error.error
+            })
+        }
+        // Everything the supervisor sent is already written and flushed.
+        Ok(Ended::Downstream { result, closed }) => match downstream_outcome(result, closed) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                eprintln!("{}", error.diagnostic(Direction::FromSocket));
+                Err(error.error)
+            }
+        },
+        Err(_) => Err(fail()),
+    }
+}
+
+/// How the supervisor's side ending counts. After a confirmed `Closed`, the
+/// socket going away, or a read error on it, is the clean end of the session
+/// the user asked for; a failure to write what was read is not.
+fn downstream_outcome(result: Result<(), RelayError>, closed: bool) -> Result<(), RelayError> {
+    match result {
+        Ok(()) if closed => Ok(()),
+        Err(error) if closed && error.fault == Fault::Read => Ok(()),
+        Ok(()) => Err(RelayError {
+            fault: Fault::Closed,
+            error: io::ErrorKind::UnexpectedEof.into(),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// The relay that ended first.
+enum Ended {
+    Upstream(Result<(), RelayError>),
+    Downstream {
+        result: Result<(), RelayError>,
+        /// The last frame the supervisor sent was `Closed`: it ended the
+        /// session on request, which is not a failure.
+        closed: bool,
+    },
+}
+
+/// Passes the supervisor's bytes through and remembers whether the last
+/// complete frame was a `Closed` reply. It only follows the length prefixes
+/// and looks at small frames; terminal output is never inspected.
+struct ClosedFrameTap<R> {
+    inner: R,
+    header: Vec<u8>,
+    remaining: usize,
+    payload: Vec<u8>,
+    oversized: bool,
+    last_closed: bool,
+}
+
+/// A `Closed` frame is far smaller than this.
+const CLOSED_SCAN_LIMIT: usize = 1024;
+
+impl<R> ClosedFrameTap<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            header: Vec::new(),
+            remaining: 0,
+            payload: Vec::new(),
+            oversized: false,
+            last_closed: false,
+        }
+    }
+
+    fn ended_after_closed(&self) -> bool {
+        self.last_closed && self.header.is_empty() && self.remaining == 0
+    }
+
+    fn scan(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.remaining == 0 {
+                let take = (4 - self.header.len()).min(bytes.len());
+                self.header.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                if self.header.len() < 4 {
+                    return;
+                }
+                let length = u32::from_be_bytes([
+                    self.header[0],
+                    self.header[1],
+                    self.header[2],
+                    self.header[3],
+                ]);
+                self.header.clear();
+                self.remaining = length as usize;
+                self.payload.clear();
+                self.oversized = false;
+                continue;
+            }
+            let take = self.remaining.min(bytes.len());
+            if self.payload.len() + take <= CLOSED_SCAN_LIMIT {
+                self.payload.extend_from_slice(&bytes[..take]);
+            } else {
+                self.oversized = true;
+            }
+            self.remaining -= take;
+            bytes = &bytes[take..];
+            if self.remaining == 0 {
+                const MARKER: &[u8] = b"\"op\":\"Closed\"";
+                self.last_closed =
+                    !self.oversized && self.payload.windows(MARKER.len()).any(|w| w == MARKER);
+            }
+        }
+    }
+}
+
+impl<R: io::Read> io::Read for ClosedFrameTap<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.scan(&buffer[..read]);
+        Ok(read)
+    }
+}
+
+/// Which way a relay copies, so a failure can name the end that broke.
+#[derive(Clone, Copy)]
+enum Direction {
+    /// This process's stdin to the supervisor socket.
+    ToSocket,
+    /// The supervisor socket to this process's stdout.
+    FromSocket,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Read,
+    Write,
+    /// The writing end made no progress for [`RELAY_STALL_LIMIT`].
+    Stall,
+    /// The supervisor closed the socket without being asked to.
+    Closed,
+}
+
+/// Why a relay ended: the failing step and its error.
+#[derive(Debug)]
+struct RelayError {
+    fault: Fault,
+    error: io::Error,
+}
+
+impl RelayError {
+    /// The one stderr line for this end of the attachment. It names the broken
+    /// step and the error kind only: no path, payload or secret, and none of
+    /// the words the app reads as a timeout or an authentication failure, so
+    /// it still classifies as a plain I/O failure.
+    fn diagnostic(&self, direction: Direction) -> String {
+        let cause = match (direction, self.fault) {
+            (Direction::ToSocket, Fault::Read) => "relay stdin read",
+            (Direction::ToSocket, Fault::Write) => "socket write",
+            (Direction::FromSocket, Fault::Read) => "socket read",
+            (Direction::FromSocket, Fault::Write) => "relay stdout write",
+            (_, Fault::Stall) => "relay stall",
+            (_, Fault::Closed) => "supervisor closed",
+        };
+        format!(
+            "made-remote: attachment ended: {cause}, {:?}",
+            self.error.kind()
+        )
+    }
 }
 
 /// Copy bytes without relying on `io::copy`. Its socket/pipe specialization
@@ -250,7 +445,17 @@ fn frontend() -> io::Result<()> {
 /// spliced frame can sit in the stdout pipe without waking the SSH channel
 /// reader, so the client waits forever for a frame that was already consumed.
 /// A buffered read/write loop is portable and always issues a real write.
-fn relay(mut input: impl io::Read, mut output: impl io::Write) -> io::Result<()> {
+fn relay(mut input: impl io::Read, mut output: impl io::Write) -> Result<(), RelayError> {
+    // A write reports a timeout only once `write_all_retry` gave up on it at
+    // the stall limit; shorter ones are retried there.
+    let write_fault = |error: io::Error| RelayError {
+        fault: if error.kind() == io::ErrorKind::TimedOut {
+            Fault::Stall
+        } else {
+            Fault::Write
+        },
+        error,
+    };
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let read = match input.read(&mut buffer) {
@@ -260,12 +465,17 @@ fn relay(mut input: impl io::Read, mut output: impl io::Write) -> io::Result<()>
             // so only an interrupted read is retried; any other error ends
             // the relay instead of spinning.
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(RelayError {
+                    fault: Fault::Read,
+                    error,
+                })
+            }
         };
-        write_all_retry(&mut output, &buffer[..read], RELAY_STALL_LIMIT)?;
+        write_all_retry(&mut output, &buffer[..read], RELAY_STALL_LIMIT).map_err(write_fault)?;
         // `Stdout` is line-buffered; every v1 frame is minified JSON with no
         // newline, so an unflushed frame would wait for unrelated output.
-        output.flush()?;
+        output.flush().map_err(write_fault)?;
     }
 }
 
@@ -729,6 +939,9 @@ fn all_artifacts() -> Vec<&'static str> {
 }
 /// Fixed marker shared with the platform stage script and its classifier.
 const UPDATE_REQUIRED: &str = "MADE-STAGE-UPDATE-REQUIRED";
+/// Fixed marker for an attach whose session is unavailable or expired; the
+/// frontend exits 76 with it and never starts a replacement.
+const SESSION_UNAVAILABLE: &str = "MADE-SESSION-UNAVAILABLE";
 /// Promotion and its immediate restoration both failed. The original remains
 /// at the fixed `.replace` path for the next attempt.
 const RECOVERY_REQUIRED: &str = "MADE-STAGE-RECOVERY-REQUIRED";
@@ -1043,7 +1256,9 @@ fn stage() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{all_artifacts, relay};
+    use super::{
+        all_artifacts, downstream_outcome, relay, ClosedFrameTap, Direction, Fault, RelayError,
+    };
     use std::io::{self, Write};
 
     #[derive(Default)]
@@ -1132,7 +1347,154 @@ mod tests {
         }
         let mut output = Recorder::default();
         let error = relay(TimesOut, &mut output).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.fault, Fault::Read);
+        assert_eq!(error.error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_relay_failure_names_the_broken_step_and_the_error_kind() {
+        struct Fails(io::ErrorKind);
+        impl io::Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        impl io::Write for Fails {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let read = relay(Fails(io::ErrorKind::ConnectionReset), Recorder::default()).unwrap_err();
+        assert_eq!(read.fault, Fault::Read);
+        assert_eq!(
+            read.diagnostic(Direction::ToSocket),
+            "made-remote: attachment ended: relay stdin read, ConnectionReset"
+        );
+        assert_eq!(
+            read.diagnostic(Direction::FromSocket),
+            "made-remote: attachment ended: socket read, ConnectionReset"
+        );
+        let write = relay(&b"frame"[..], Fails(io::ErrorKind::BrokenPipe)).unwrap_err();
+        assert_eq!(write.fault, Fault::Write);
+        assert_eq!(
+            write.diagnostic(Direction::ToSocket),
+            "made-remote: attachment ended: socket write, BrokenPipe"
+        );
+        assert_eq!(
+            write.diagnostic(Direction::FromSocket),
+            "made-remote: attachment ended: relay stdout write, BrokenPipe"
+        );
+        let stall = RelayError {
+            fault: Fault::Stall,
+            error: io::ErrorKind::TimedOut.into(),
+        };
+        assert_eq!(
+            stall.diagnostic(Direction::ToSocket),
+            "made-remote: attachment ended: relay stall, TimedOut"
+        );
+    }
+
+    #[test]
+    fn a_relay_diagnostic_is_a_plain_io_failure_without_paths_or_payload() {
+        use made_platform::ssh::{classify_ssh_stderr, SshFailureKind};
+        let kinds = [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::WriteZero,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::Other,
+        ];
+        for direction in [Direction::ToSocket, Direction::FromSocket] {
+            for fault in [Fault::Read, Fault::Write, Fault::Stall, Fault::Closed] {
+                for kind in kinds {
+                    let error = RelayError {
+                        fault,
+                        error: io::Error::new(kind, "secret payload at /home/user/.ssh/id"),
+                    };
+                    let line = error.diagnostic(direction);
+                    assert!(!line.contains("secret") && !line.contains('/'), "{line}");
+                    assert_eq!(
+                        classify_ssh_stderr(line.as_bytes()).kind(),
+                        SshFailureKind::Io,
+                        "{line}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_tap_reports_a_session_that_ended_with_a_closed_frame() {
+        use made_remote::protocol::{
+            encode, AuthorityId, Chunk, Identity, Operation, TabCapability, WireEnvelope,
+        };
+        use std::io::Read;
+        let identity = Identity {
+            authority: AuthorityId([1; 16]),
+            tab: TabCapability::random().unwrap(),
+            epoch: 1,
+            generation: 1,
+        };
+        let frame = |operation| encode(&WireEnvelope::new(identity.clone(), 2, operation)).unwrap();
+        let output = frame(Operation::TerminalOutput {
+            data: Chunk::new(vec![b'x'; 60_000]).unwrap(),
+            done: false,
+        });
+        let closed = frame(Operation::Closed {
+            confirmed: true,
+            write_continues: false,
+        });
+        let ended = |frames: &[&[u8]], split: usize| {
+            let bytes: Vec<u8> = frames.concat();
+            let mut tap = ClosedFrameTap::new(&bytes[..]);
+            let mut buffer = vec![0u8; split];
+            while tap.read(&mut buffer).unwrap() > 0 {}
+            tap.ended_after_closed()
+        };
+        for split in [1, 3, 7, 64, 100_000] {
+            assert!(ended(&[&output, &closed], split), "split {split}");
+            assert!(!ended(&[&closed, &output], split), "frame after Closed");
+            assert!(!ended(&[&output], split), "no Closed frame");
+        }
+        // A frame cut short is not an ended session.
+        assert!(!ended(&[&closed, &closed[..closed.len() - 1]], 5));
+    }
+
+    #[test]
+    fn a_read_error_after_a_confirmed_close_is_still_a_clean_end() {
+        let failure = |fault| RelayError {
+            fault,
+            error: io::ErrorKind::ConnectionReset.into(),
+        };
+        assert!(downstream_outcome(Ok(()), true).is_ok());
+        assert!(downstream_outcome(Err(failure(Fault::Read)), true).is_ok());
+        // Not confirmed, or a failure to write what was read: not clean.
+        let eof = downstream_outcome(Ok(()), false).unwrap_err();
+        assert_eq!(eof.fault, Fault::Closed);
+        assert_eq!(
+            downstream_outcome(Err(failure(Fault::Read)), false)
+                .unwrap_err()
+                .fault,
+            Fault::Read
+        );
+        assert_eq!(
+            downstream_outcome(Err(failure(Fault::Write)), true)
+                .unwrap_err()
+                .fault,
+            Fault::Write
+        );
     }
 
     #[test]
