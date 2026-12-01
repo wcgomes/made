@@ -2381,3 +2381,261 @@ fn pid_alive(pid: u32) -> bool {
         .status()
         .is_ok_and(|status| status.success())
 }
+
+/// A fake ssh in `root` that runs `script` (shell) after it answered `-V`.
+#[cfg(unix)]
+fn fake_ssh(root: &std::path::Path, script: &str) -> made_platform::ssh::SshProcess {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let known_hosts = root.join("known_hosts");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&known_hosts)
+        .unwrap();
+    let fake = root.join("ssh");
+    write_executable(
+        &fake,
+        format!("#!/bin/sh\nif [ \"$1\" = -V ]; then printf 'OpenSSH_9.6p1\\n' >&2; exit 0; fi\n{script}\n"),
+    );
+    let askpass = root.join("askpass");
+    write_executable(&askpass, "#!/bin/sh\nexit 0\n");
+    let mut options = options();
+    options.executable = fake;
+    options.askpass_executable = askpass;
+    options.private_directory = root.to_path_buf();
+    options.known_hosts = known_hosts;
+    made_platform::ssh::SshProcess::spawn(options).unwrap()
+}
+
+/// Everything a fake ssh reports until its end, and how long after its start
+/// the end came.
+#[cfg(unix)]
+fn reported(script: &str) -> (Vec<u8>, made_platform::ssh::SshEvent, std::time::Duration) {
+    use made_platform::ssh::SshEvent;
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut process = fake_ssh(temp.path(), script);
+    let started = Instant::now();
+    let mut output = Vec::new();
+    loop {
+        match process.poll() {
+            Some(SshEvent::Data(bytes)) => output.extend(bytes),
+            Some(end) => {
+                assert!(process.is_finished());
+                assert!(process.poll().is_none());
+                return (output, end, started.elapsed());
+            }
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the end was not reported"
+        );
+    }
+}
+
+/// The output of an ssh that answers and ends at once reaches the caller also
+/// where it is read after the exit: here it is even written after it.
+#[test]
+#[cfg(unix)]
+fn output_still_to_come_at_the_exit_is_delivered_before_the_end_is_reported() {
+    use made_platform::ssh::{SshEvent, SshFailureKind};
+
+    // For longer than one silence may be, each of them being far shorter.
+    let late =
+        "(for part in la te ' ' output; do sleep 0.6; printf %s \"$part\"; done) 2>/dev/null &";
+    let (output, end, _) = reported(&format!("printf 'early '\n{late}\nexit 0"));
+    assert_eq!(output, b"early late output");
+    assert!(matches!(end, SshEvent::Eof), "{end:?}");
+    let (output, end, _) = reported(&format!("{late}\nprintf 'hash' >&2\nexit 3"));
+    assert_eq!(output, b"late output");
+    let SshEvent::Failed(failure) = end else {
+        panic!("{end:?}")
+    };
+    assert_eq!(failure.kind(), SshFailureKind::Io);
+}
+
+/// Where the output ends with ssh, the end is reported at once.
+#[test]
+#[cfg(unix)]
+fn the_end_of_the_output_ends_the_wait_for_it() {
+    let at_once = (0..5).any(|_| {
+        let (output, _, after) = reported("printf out\nexit 0");
+        assert_eq!(output, b"out");
+        after < std::time::Duration::from_millis(1_500)
+    });
+    assert!(
+        at_once,
+        "the end was put off although no output was to come"
+    );
+}
+
+/// More than the queue of one process holds, after its exit.
+#[test]
+#[cfg(unix)]
+fn much_output_left_at_the_exit_is_delivered_whole() {
+    let (output, _, _) = reported(
+        "started=\"${0%/*}/started\"\n\
+         (printf x; : > \"$started\"; head -c 20000000 /dev/zero) 2>/dev/null &\n\
+         while [ ! -e \"$started\" ]; do sleep 0.01; done\nexit 0",
+    );
+    assert_eq!(output.len(), 20_000_001);
+}
+
+/// A process that ssh left behind and that holds its output does not put off
+/// the report for long, silent or not.
+#[test]
+#[cfg(unix)]
+fn a_process_left_behind_holding_the_output_does_not_hang_the_end() {
+    use made_platform::ssh::SshEvent;
+    use std::time::Duration;
+
+    let (output, end, after) = reported("printf out\nsleep 40 2>/dev/null &\nexit 0");
+    assert_eq!(output, b"out");
+    assert!(matches!(end, SshEvent::Exited(Some(0))), "{end:?}");
+    assert!(after < Duration::from_secs(8), "{after:?}");
+    let (output, end, after) = reported(
+        "(n=0; while [ $n -lt 80 ]; do printf x; sleep 0.5; n=$((n+1)); done) 2>/dev/null &\nexit 0",
+    );
+    assert!(output.len() > 5, "{} bytes", output.len());
+    assert!(matches!(end, SshEvent::Exited(Some(0))), "{end:?}");
+    assert!(after < Duration::from_secs(25), "{after:?}");
+}
+
+/// What cannot be written to an ssh that ended does not hide its output, and
+/// is taken until the end was reported, whether a poll has seen it or not.
+#[test]
+#[cfg(unix)]
+fn a_write_to_an_ended_ssh_does_not_replace_its_output_or_its_end() {
+    use made_platform::ssh::SshEvent;
+    use std::time::{Duration, Instant};
+
+    for polled in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut process = fake_ssh(
+            temp.path(),
+            "cd \"${0%/*}\"\n\
+             (while [ ! -e go ]; do sleep 0.05; done; printf late) 2>/dev/null </dev/null &\n\
+             : > gone\nexit 0",
+        );
+        let started = Instant::now();
+        while !temp.path().join("gone").exists() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Past the exit.
+        std::thread::sleep(Duration::from_millis(300));
+        if polled {
+            assert!(process.poll().is_none());
+        }
+        for _ in 0..3 {
+            process.write(b"to nobody").unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::fs::write(temp.path().join("go"), "").unwrap();
+        let mut output = Vec::new();
+        let end = loop {
+            match process.poll() {
+                Some(SshEvent::Data(bytes)) => output.extend(bytes),
+                Some(end) => break end,
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+            assert!(started.elapsed() < Duration::from_secs(40));
+        };
+        assert_eq!(output, b"late", "{polled}");
+        assert!(matches!(end, SshEvent::Eof), "{polled}: {end:?}");
+        assert!(process.write(b"after its end").is_err());
+    }
+}
+
+/// The same for what was on its way to it when it ended, also where the exit was
+/// seen by a write and the first poll came long after.
+#[test]
+#[cfg(unix)]
+fn a_write_that_an_ending_ssh_did_not_read_does_not_replace_its_output_or_its_end() {
+    use made_platform::ssh::{SshEvent, SSH_CHUNK_BYTES};
+    use std::time::{Duration, Instant};
+
+    for polled_late in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut process = fake_ssh(
+            temp.path(),
+            "cd \"${0%/*}\"\nwhile [ ! -e end ]; do sleep 0.05; done\n\
+         (while [ ! -e go ]; do sleep 0.05; done; printf late) 2>/dev/null </dev/null &\n\
+         : > gone\nexit 0",
+        );
+        // More than a pipe holds: a write is under way at the end.
+        for _ in 0..4 {
+            process.write(&[7; SSH_CHUNK_BYTES]).unwrap();
+        }
+        std::fs::write(temp.path().join("end"), "").unwrap();
+        let started = Instant::now();
+        while !temp.path().join("gone").exists() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Past the exit, where the write fails.
+        std::thread::sleep(Duration::from_millis(300));
+        if polled_late {
+            process.write(b"to nobody").unwrap();
+        }
+        std::fs::write(temp.path().join("go"), "").unwrap();
+        if polled_late {
+            std::thread::sleep(Duration::from_millis(2_300));
+        }
+        let mut output = Vec::new();
+        let end = loop {
+            match process.poll() {
+                Some(SshEvent::Data(bytes)) => output.extend(bytes),
+                Some(end) => break end,
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+            assert!(started.elapsed() < Duration::from_secs(40));
+        };
+        assert_eq!(output, b"late", "{polled_late}");
+        assert!(matches!(end, SshEvent::Eof), "{polled_late}: {end:?}");
+    }
+}
+
+/// An ssh that lives and no longer reads is reported, and what is written to it
+/// from then on is refused.
+#[test]
+#[cfg(unix)]
+fn a_living_ssh_that_closed_its_input_is_reported_and_takes_no_more() {
+    use made_platform::ssh::{SshEvent, SshFailureKind};
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut process = fake_ssh(
+        temp.path(),
+        "exec </dev/null\n: > \"${0%/*}/closed\"\nexec sleep 300",
+    );
+    let started = Instant::now();
+    while !temp.path().join("closed").exists() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    process.write(b"to nobody").unwrap();
+    let failure = loop {
+        match process.poll() {
+            Some(SshEvent::Failed(failure)) => break failure,
+            Some(event) => panic!("{event:?}"),
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "nothing was reported"
+        );
+    };
+    assert_eq!(failure.kind(), SshFailureKind::Io);
+    assert!(!process.is_finished(), "it lives");
+    while process.write(b"to nobody").is_ok() {
+        assert!(started.elapsed() < Duration::from_secs(60), "all was taken");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

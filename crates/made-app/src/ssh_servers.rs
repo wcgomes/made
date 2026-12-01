@@ -2120,7 +2120,7 @@ mod stage_tests {
                 identity_file: None,
             },
             command: SshCommand::Stage,
-            timeout: Some(Duration::from_secs(4)),
+            timeout: Some(Duration::from_secs(20)),
         })
         .unwrap()
     }
@@ -2172,6 +2172,67 @@ mod stage_tests {
             started.elapsed() > Duration::from_millis(900),
             "the regression must outlive the removed 750ms window"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stage_whose_report_is_read_after_the_exit_is_done() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut process = spawned_stage(
+            temp.path(),
+            "#!/bin/sh\n\
+             if [ \"$1\" = -V ]; then printf 'OpenSSH_9.6p1\\n' >&2; exit 0; fi\n\
+             head -c 4 >/dev/null\n\
+             (sleep 0.3; printf 'MADE-STAGED-1\\n') 2>/dev/null &\n\
+             exit 0\n",
+        );
+        drive(&mut process, b"1234", Duration::from_secs(20)).unwrap();
+    }
+
+    /// A live client that goes on writing to an ssh that was refused learns why,
+    /// whether a process that ssh left behind holds its output or not.
+    #[test]
+    #[cfg(unix)]
+    fn a_client_that_keeps_writing_still_learns_why_its_connection_failed() {
+        use made_platform::ssh::SshFailureKind;
+        use made_remote::client::ClientStream;
+
+        for held in ["", "sleep 60 2>/dev/null &\n"] {
+            let temp = tempfile::tempdir().unwrap();
+            let failures = SshFailureSlot::default();
+            let mut stream = ObservingStream {
+                inner: spawned_stage(
+                    temp.path(),
+                    &format!(
+                        "#!/bin/sh\n\
+                         if [ \"$1\" = -V ]; then printf 'OpenSSH_9.6p1\\n' >&2; exit 0; fi\n\
+                         sleep 0.2\n{held}\
+                         printf 'me@fixture: Permission denied (publickey).\\n' >&2\n\
+                         exit 255\n"
+                    ),
+                ),
+                failure: std::sync::Arc::clone(&failures.failure),
+                tail: std::sync::Arc::clone(&failures.tail),
+            };
+            // As the client's thread does it: each pass writes, then polls, and
+            // a write that fails ends the session.
+            let started = Instant::now();
+            let failure = loop {
+                match stream.write(b"frame") {
+                    Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => {
+                        panic!("{held:?}: the session ended without a reason: {error}")
+                    }
+                    _ => {}
+                }
+                assert!(stream.poll().is_none(), "{held:?}");
+                if let Some(failure) = failures.take() {
+                    break failure;
+                }
+                assert!(started.elapsed() < Duration::from_secs(60), "{held:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(failure.kind(), SshFailureKind::AuthFailed, "{held:?}");
+        }
     }
 
     #[test]
