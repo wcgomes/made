@@ -449,6 +449,55 @@ fn switching_updates_the_head_line_the_tree_and_closes_the_list() {
     );
 }
 
+/// A repository that asks git for Windows line endings gets them: the files the
+/// switch wrote have CRLF, which is neither a failure nor a change.
+#[test]
+fn switching_writes_crlf_where_the_repository_asks_for_it_and_reports_no_change() {
+    if isolated("switching_writes_crlf_where_the_repository_asks_for_it_and_reports_no_change") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = overwrite_repo(temp.path());
+    git(&root, &["config", "core.autocrlf", "true"]);
+    let mut pane = GitPane::new(&root);
+    pane.open_list();
+
+    pane.switch_to(&local("fix-b"));
+
+    assert_eq!(current_branch(&root), "fix-b");
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "fixed\r\n");
+    assert_eq!(pane.message(), None, "no failure is shown");
+    assert!(!pane.list_open(), "the list closes on success");
+    assert_eq!(git(&root, &["status", "--porcelain"]), "");
+    // Switching away needs nothing carried along or overwritten.
+    pane.open_list();
+    pane.switch_to(&local("feature/a"));
+    assert_eq!(current_branch(&root), "feature/a");
+    assert_eq!(pane.message(), None);
+}
+
+/// A name no platform can store as a ref file is refused by git, inline.
+#[test]
+fn a_branch_name_too_long_for_git_is_refused_inline_and_creates_nothing() {
+    if isolated("a_branch_name_too_long_for_git_is_refused_inline_and_creates_nothing") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = branches_repo(temp.path());
+    let before = local_branches(&root);
+    let mut pane = GitPane::new(&root);
+    pane.open_list();
+
+    pane.create(&"y".repeat(300));
+    pane.finish_write();
+
+    let message = pane.message().expect("git's refusal is shown");
+    assert!(message.contains("yyy"), "{message}");
+    assert!(pane.list_open(), "the list stays open");
+    assert_eq!(current_branch(&root), "main");
+    assert_eq!(local_branches(&root), before);
+}
+
 #[test]
 fn a_dirty_tree_is_never_forced_and_git_says_why_inline() {
     if isolated("a_dirty_tree_is_never_forced_and_git_says_why_inline") {
@@ -1039,7 +1088,9 @@ fn hostile_names_are_shown_sanitized_and_truncated_and_acted_on_exactly() {
     }
     let temp = tempfile::tempdir().unwrap();
     let root = branches_repo(temp.path());
-    let long = format!("long-{}", "x".repeat(195));
+    // As long as a loose ref can be on every platform: Windows limits the whole
+    // path of its lock and log files.
+    let long = format!("long-{}", "x".repeat(105));
     let names = [
         "meta;touch$IFS;HACKED",
         "uni-é-日本",

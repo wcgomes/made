@@ -401,12 +401,18 @@ fn a_pure_rename_has_both_paths_and_no_hunks() {
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     fs::create_dir(repository.join("dir")).unwrap();
-    git_run(&repository, &["mv", "run.sh", "dir/we ird\"name.sh"]);
+    // Windows has no quotes in names.
+    let name = if cfg!(windows) {
+        "dir/we ird name.sh"
+    } else {
+        "dir/we ird\"name.sh"
+    };
+    git_run(&repository, &["mv", "run.sh", name]);
     let diff = ready(GitRunner::new().read_diff(
         &repository,
         &DiffRequest {
             side: DiffSide::Staged,
-            path: "dir/we ird\"name.sh".into(),
+            path: name.into(),
             original: Some("run.sh".into()),
         },
     ));
@@ -414,7 +420,7 @@ fn a_pure_rename_has_both_paths_and_no_hunks() {
         diff.status,
         DiffStatus::Renamed {
             from: "run.sh".into(),
-            to: "dir/we ird\"name.sh".into()
+            to: name.into()
         }
     );
     assert_eq!(diff.content, DiffContent::Text(Vec::new()));
@@ -476,17 +482,17 @@ fn paths_are_literal_and_never_read_as_options_or_patterns() {
     let temp = tempfile::tempdir().unwrap();
     let repository = init_repository(temp.path());
     fs::write(repository.join("-dash.txt"), "d\n").unwrap();
-    fs::write(repository.join("star*.txt"), "s\n").unwrap();
+    fs::write(repository.join("star[X].txt"), "s\n").unwrap();
     fs::write(repository.join("starX.txt"), "x\n").unwrap();
     git_run(&repository, &["add", "starX.txt"]);
     let runner = GitRunner::new();
     let dash = ready(runner.read_diff(&repository, &request(DiffSide::Untracked, "-dash.txt")));
     assert_eq!(changed(&hunks(&dash)[0], DiffLineKind::Added), ["d"]);
-    let star = ready(runner.read_diff(&repository, &request(DiffSide::Untracked, "star*.txt")));
+    let star = ready(runner.read_diff(&repository, &request(DiffSide::Untracked, "star[X].txt")));
     assert_eq!(changed(&hunks(&star)[0], DiffLineKind::Added), ["s"]);
-    // Staged: `star*.txt` is not staged, so a pattern reading would match
+    // Staged: `star[X].txt` is not staged, so a pattern reading would match
     // `starX.txt`; the literal name matches nothing.
-    let staged = ready(runner.read_diff(&repository, &request(DiffSide::Staged, "star*.txt")));
+    let staged = ready(runner.read_diff(&repository, &request(DiffSide::Staged, "star[X].txt")));
     assert_eq!(staged.content, DiffContent::NoChanges);
     for path in ["../outside.txt", "/etc/hosts", ""] {
         assert!(

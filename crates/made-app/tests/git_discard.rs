@@ -70,10 +70,17 @@ fn discards(place: Place) -> Discards {
 /// temporary working tree. Reads and hashes only.
 fn recorded(name: &str, content: &str) -> RecordedState {
     let dir = tempfile::tempdir().unwrap();
-    let flat = name.replace('/', "_");
+    let flat = name.replace(['/', '\\'], "_");
     std::fs::write(dir.path().join(&flat), content).unwrap();
     record_states(dir.path(), &[PathBuf::from(flat)]).remove(0)
 }
+
+/// What the interface calls the Trash here.
+const TRASH: &str = if cfg!(windows) {
+    "Recycle Bin"
+} else {
+    "Trash"
+};
 
 fn effects(discards: &mut Discards) -> Vec<Effect> {
     std::iter::from_fn(|| discards.take_effect()).collect()
@@ -3008,7 +3015,7 @@ fn the_git_view_paints_the_question_in_the_row_with_check_and_cancel() {
     pane.key(Key::Escape, Modifiers::NONE);
     pane.ask_undo(Section::Untracked, "new.txt");
     pane.answer_discard_effects(true);
-    assert!(pane.text().contains("Move new.txt to Trash?"));
+    assert!(pane.text().contains(&format!("Move new.txt to {TRASH}?")));
     pane.key(Key::Escape, Modifiers::NONE);
     pane.ask_undo(Section::Untracked, "new.txt");
     pane.answer_discard_effects(false);
@@ -3468,6 +3475,38 @@ fn undo_restores_a_modified_and_a_deleted_file_and_changes_nothing_else() {
     assert_eq!(status(&root), vec![" M c.txt".to_owned()]);
 }
 
+/// A repository that asks git for Windows line endings gets them: the restored
+/// file is the same text with CRLF, which is neither a failure nor a change.
+#[test]
+fn undo_restores_crlf_where_the_repository_asks_for_it_and_reports_no_change() {
+    if app_harness::isolated(
+        "undo_restores_crlf_where_the_repository_asks_for_it_and_reports_no_change",
+    ) {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = plain(temp.path(), &[("a.txt", "base\n")]);
+    git(&root, &["config", "core.autocrlf", "true"]);
+    fs::write(root.join("a.txt"), "edited\r\n").unwrap();
+    let mut undo = Undo::open(&root, &temp.path().join("trash"));
+
+    undo.undo(Section::Changes, "a.txt");
+
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "base\r\n");
+    let discards = undo.explorer().discards();
+    assert_eq!(
+        discards.result().map(|summary| summary.lines()),
+        Some(vec!["Changes: 1 done".to_owned()]),
+        "no failure is reported"
+    );
+    assert!(discards.inline().is_none(), "no refusal is shown");
+    assert!(
+        !undo.has_row(Section::Changes, "a.txt"),
+        "it is not listed as modified"
+    );
+    assert!(status(&root).is_empty(), "{:?}", status(&root));
+}
+
 /// Scenario `Unstage keeps the working tree`.
 #[test]
 fn undo_unstages_additions_deletions_modifications_and_renames_keeping_the_files() {
@@ -3590,7 +3629,10 @@ fn undo_moves_untracked_files_to_the_trash_or_deletes_them_and_keeps_folders() {
 
     undo.ask(Section::Untracked, "scratch.log");
     let text = undo.text();
-    assert!(text.contains("Move scratch.log to Trash?"), "{text}");
+    assert!(
+        text.contains(&format!("Move scratch.log to {TRASH}?")),
+        "{text}"
+    );
     assert!(root.join("scratch.log").exists(), "nothing before Confirm");
     undo.confirm();
     undo.finish();
@@ -3651,7 +3693,7 @@ fn a_trash_found_unavailable_after_confirming_asks_again_permanently() {
     undo.trash_fails();
 
     undo.ask(Section::Untracked, "n.txt");
-    assert!(undo.text().contains("Move n.txt to Trash?"));
+    assert!(undo.text().contains(&format!("Move n.txt to {TRASH}?")));
     undo.confirm();
     let id = undo.id;
     undo.app.pump_until(|app| {
@@ -3851,6 +3893,13 @@ fn a_file_removed_from_the_index_and_kept_on_disk_is_kept_by_undo_all_end_to_end
     assert!(status(&root).is_empty(), "{:?}", status(&root));
 }
 
+#[cfg(windows)]
+fn set_readonly(path: &Path, readonly: bool) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(readonly);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
 /// Scenario `File changed while the question is open`, `Permission change
 /// while the question is open`.
 #[test]
@@ -3884,7 +3933,8 @@ fn files_rewritten_while_a_question_is_open_are_kept_and_reported() {
     let text = undo.text();
     assert!(text.contains("changed since you asked"), "{text}");
 
-    // An untracked file given other permissions.
+    // An untracked file given other permissions: another mode, or on Windows
+    // the read-only attribute.
     undo.app.click(
         undo.ids()
             .dismiss(&undo.view_row(Section::Changes, "a.txt").row_ref()),
@@ -3901,8 +3951,13 @@ fn files_rewritten_while_a_question_is_open_are_kept_and_reported() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(root.join("n.txt"), fs::Permissions::from_mode(0o755)).unwrap();
     }
+    #[cfg(windows)]
+    set_readonly(&root.join("n.txt"), true);
     undo.confirm();
     undo.finish();
+    // A read-only file would outlive the temporary folder.
+    #[cfg(windows)]
+    set_readonly(&root.join("n.txt"), false);
     assert!(root.join("n.txt").exists(), "kept");
     assert!(undo.trashed().is_empty());
     let text = undo.text();

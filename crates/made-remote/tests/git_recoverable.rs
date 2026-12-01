@@ -205,11 +205,22 @@ fn a_conflicted_entry_is_not_recoverable() {
     let merge = Command::new("git")
         .arg("-C")
         .arg(&repository)
-        .args(["merge", "other"])
+        // Who merges, or git may not begin to on a host that has no name for
+        // them.
+        .args([
+            "-c",
+            "user.name=Made Test",
+            "-c",
+            "user.email=made-test@example.invalid",
+            "merge",
+            "other",
+        ])
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .output()
         .unwrap();
-    assert!(!merge.status.success(), "the merge conflicts");
+    assert!(!merge.status.success(), "the merge conflicts: {merge:?}");
+    let unmerged = git_run(&repository, &["ls-files", "-u"]);
+    assert!(!unmerged.is_empty(), "{merge:?}");
 
     assert!(!recoverable(&repository.join("top.txt")));
     // The conflicted file is part of nothing recoverable around it either.
@@ -489,7 +500,9 @@ fn with_submodule(base: &Path) -> PathBuf {
             "submodule",
             "add",
             "-q",
-            library.to_str().unwrap(),
+            // A canonical path on Windows has a prefix that git reads as a
+            // host name.
+            library.to_str().unwrap().trim_start_matches(r"\\?\"),
             "deps/lib",
         ],
     );
@@ -788,10 +801,11 @@ fn child_determines_with_a_hostile_environment() {
     isolated_home::private_home::require();
     let repository = PathBuf::from(repository);
     assert!(recoverable(&repository.join("tracked")));
-    write(&repository.join("tracked/star*.txt"), "s\n");
+    // As a pattern it names `a.txt`, which is recoverable.
+    write(&repository.join("tracked/[a].txt"), "s\n");
     assert!(!recoverable(&repository.join("tracked")));
     assert!(
-        !recoverable(&repository.join("tracked/star*.txt")),
+        !recoverable(&repository.join("tracked/[a].txt")),
         "a literal name, not a pattern"
     );
 }

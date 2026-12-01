@@ -1349,35 +1349,36 @@ fn repository_allowed_transports_never_run_for_any_read() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
-    let source = base.join("source");
-    init_repository(&source);
-    git_run(&source, &["config", "uploadpack.allowFilter", "true"]);
     let script = |name: &str, body: &str| {
         let path = base.join(name);
         fs::write(&path, body).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         path
     };
-    for (name, filter, empty) in [
-        ("evil", "blob:none", false),
-        ("empty", "blob:none", true),
-        ("evil-trees", "tree:0", false),
-        ("empty-trees", "tree:0", true),
+    for (name, missing, empty) in [
+        ("evil", &["blob"][..], false),
+        ("empty", &["blob"], true),
+        ("evil-trees", &["blob", "tree"], false),
+        ("empty-trees", &["blob", "tree"], true),
     ] {
-        git_run(
-            &base,
-            &[
-                "clone",
-                "-q",
-                "--no-checkout",
-                &format!("--filter={filter}"),
-                &format!("file://{}", source.display()),
-                name,
-            ],
-        );
+        // A partial clone that never fetched these. Not a real clone: before
+        // git 2.34 writing its index fetches them again.
         let repository = base.join(name);
-        if filter == "blob:none" {
-            git_run(&repository, &["read-tree", "HEAD"]);
+        init_repository(&repository);
+        let objects = git_run(
+            &repository,
+            &["cat-file", "--batch-check", "--batch-all-objects"],
+        );
+        for line in objects.lines() {
+            let mut fields = line.split(' ');
+            let (id, kind) = (fields.next().unwrap(), fields.next().unwrap());
+            if missing.contains(&kind) {
+                let file = repository
+                    .join(".git/objects")
+                    .join(&id[..2])
+                    .join(&id[2..]);
+                fs::remove_file(file).unwrap();
+            }
         }
         fs::write(repository.join("root.txt"), "edited").unwrap();
         let bin = base.join(format!("{name}-bin"));
@@ -1399,7 +1400,7 @@ fn repository_allowed_transports_never_run_for_any_read() {
         fs::write(
             repository.join(".git/config"),
             format!(
-                "{config}\n[remote \"origin\"]\n\turl = x\n\tvcs = {vcs}\n[protocol \"{transport}\"]\n\tallow = always\n"
+                "{config}\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tpartialClone = origin\n[remote \"origin\"]\n\tpromisor = true\n\turl = x\n\tvcs = {vcs}\n[protocol \"{transport}\"]\n\tallow = always\n"
             ),
         )
         .unwrap();

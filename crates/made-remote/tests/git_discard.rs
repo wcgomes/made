@@ -102,11 +102,20 @@ fn git_try(directory: &Path, args: &[&str]) -> (bool, String) {
     )
 }
 
+/// `path` as git takes it for a repository: a canonical path on Windows has a
+/// prefix that git reads as a host name.
+fn git_url(path: &Path) -> String {
+    let path = path.to_str().unwrap();
+    path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+}
+
 /// `a.txt`, `b.txt`, `c.txt`, `dir/d.txt` and `t.txt`, committed on `main`.
 fn fixture(base: &Path) -> PathBuf {
     let repository = base.join("repo");
     fs::create_dir_all(repository.join("dir")).unwrap();
     git_run(&repository, &["init", "-q", "-b", "main"]);
+    // Whatever the configuration of the host says.
+    git_run(&repository, &["config", "core.autocrlf", "false"]);
     for (name, text) in [
         ("a.txt", "one\n"),
         ("b.txt", "two\n"),
@@ -573,7 +582,7 @@ fn a_staged_submodule_pointer_is_unstaged_without_entering_the_submodule() {
             "submodule",
             "add",
             "-q",
-            upstream.to_str().unwrap(),
+            &git_url(&upstream),
             "subm",
         ],
     );
@@ -869,7 +878,8 @@ fn literal_paths_are_acted_on_exactly_as_operands_when_the_option_is_missing() {
     let old = old_restore_git(&base, "old-restore-git", &log);
     let runner = with_limits(&old, GitLimits::BOUNDED);
     each_name_is_discarded_exactly(&runner, &repository, &names);
-    let logged = fs::read_to_string(&log).unwrap();
+    // Where the filesystem holds such a name, it is in the log as it is.
+    let logged = String::from_utf8_lossy(&fs::read(&log).unwrap()).into_owned();
     assert!(logged.contains("restore --worktree -- "), "{logged}");
     assert!(!logged.contains("--pathspec-from-file=-"), "{logged}");
     assert!(logged.contains("|literal=1"), "{logged}");
@@ -2182,6 +2192,22 @@ fn the_status_re_read_skips_paths_whose_state_changed() {
     assert_eq!(status(&repository), before, "nothing was written");
 }
 
+/// The line endings the user chose are part of a file's content on disk.
+#[test]
+fn a_restore_writes_the_line_endings_the_user_chose() {
+    if isolated("a_restore_writes_the_line_endings_the_user_chose") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    git_run(&repository, &["config", "core.autocrlf", "true"]);
+    fs::write(repository.join("a.txt"), "edited\r\n").unwrap();
+    done(plain().write_discard(&repository, &restore(&repository, &[("a.txt", 'M')])));
+    assert_eq!(read(&repository, "a.txt"), "one\r\n");
+    assert_eq!(status(&repository), "");
+    assert_eq!(git_run(&repository, &["show", ":a.txt"]), "one");
+}
+
 #[test]
 fn a_conflicted_path_and_an_untracked_path_are_never_written() {
     if isolated("a_conflicted_path_and_an_untracked_path_are_never_written") {
@@ -2195,10 +2221,20 @@ fn a_conflicted_path_and_an_untracked_path_are_never_written() {
     git_run(&repository, &["switch", "-q", "main"]);
     fs::write(repository.join("a.txt"), "main\n").unwrap();
     git_run(&repository, &["commit", "-q", "-am", "main"]);
-    assert!(!git_try(&repository, &["merge", "other"]).0);
+    // Who merges, or git may not begin to on a host that has no name for them.
+    let merge = [
+        "-c",
+        "user.name=Made Test",
+        "-c",
+        "user.email=made-test@example.invalid",
+        "merge",
+        "other",
+    ];
+    let (merged, said) = git_try(&repository, &merge);
+    assert!(!merged, "{said}");
     fs::write(repository.join("untracked.txt"), "u\n").unwrap();
     let before = status(&repository);
-    assert!(before.contains("UU a.txt"), "{before}");
+    assert!(before.contains("UU a.txt"), "{before}\n{said}");
 
     let runner = plain();
     for kind_request in [
@@ -4804,32 +4840,38 @@ fn names_are_not_composed_for_git() {
     });
 }
 
-/// A clone whose file contents are all missing, with `config` applied, and a
-/// helper program for the transport it names, whose marker is returned.
+/// Remove every object of one of `kinds`, as in a partial clone that never
+/// fetched them. Not a real clone: before git 2.34 writing its index fetches
+/// them again.
+#[cfg(unix)]
+fn remove_objects(repository: &Path, kinds: &[&str]) {
+    let listed = git_run(
+        repository,
+        &["cat-file", "--batch-check", "--batch-all-objects"],
+    );
+    for line in listed.lines() {
+        let mut fields = line.split(' ');
+        let (id, kind) = (fields.next().unwrap(), fields.next().unwrap());
+        if kinds.contains(&kind) {
+            remove_object(repository, id);
+        }
+    }
+}
+
+/// A partial clone whose committed file contents are all missing, with `config`
+/// applied, and a helper program for the transport it names, whose marker is
+/// returned.
 #[cfg(unix)]
 fn partial_clone(mode: &Mode, name: &str, empty_transport: bool) -> (PathBuf, PathBuf, PathBuf) {
-    let source = mode.base.join(format!("{name}-src"));
-    fs::create_dir(&source).unwrap();
-    git_run(&source, &["init", "-q", "-b", "main"]);
-    for file in ["f", "g", "h"] {
-        write(&source, file, &format!("{file}\n"));
-    }
-    git_run(&source, &["add", "-A"]);
-    git_run(&source, &["commit", "-q", "-m", "c"]);
-    git_run(&source, &["config", "uploadpack.allowFilter", "true"]);
-    git_run(
-        &mode.base,
-        &[
-            "clone",
-            "-q",
-            "--no-checkout",
-            "--filter=blob:none",
-            &format!("file://{}", source.display()),
-            name,
-        ],
-    );
     let repository = mode.base.join(name);
-    git_run(&repository, &["read-tree", "HEAD"]);
+    fs::create_dir(&repository).unwrap();
+    git_run(&repository, &["init", "-q", "-b", "main"]);
+    for file in ["f", "g", "h"] {
+        write(&repository, file, &format!("{file}\n"));
+    }
+    git_run(&repository, &["add", "-A"]);
+    git_run(&repository, &["commit", "-q", "-m", "c"]);
+    remove_objects(&repository, &["blob"]);
     for file in ["f", "g", "h"] {
         write(&repository, file, "edited\n");
     }
@@ -4849,7 +4891,15 @@ fn partial_clone(mode: &Mode, name: &str, empty_transport: bool) -> (PathBuf, Pa
         helper,
         &format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", marker.display()),
     );
-    git_run(&repository, &["config", "remote.origin.url", "x"]);
+    for (key, value) in [
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialclonefilter", "blob:none"),
+        ("remote.origin.url", "x"),
+    ] {
+        git_run(&repository, &["config", key, value]);
+    }
     if empty_transport {
         fs::write(
             repository.join(".git/config"),
@@ -6135,9 +6185,21 @@ fn a_short_name_is_not_the_exact_name() {
         &["update-index", "--add", "--cacheinfo", &entry],
     );
     git_run(&repository, &["commit", "-q", "-m", "short"]);
-    skipped(
-        plain().write_discard(&repository, &restore(&repository, &[(short, 'M')])),
-        SkipReason::NameNotExact,
+    // Whichever letter git lists it with: it may look for the short name among
+    // the names of the folder, and not find it.
+    let outcome = |letter| {
+        let request = restore(&repository, &[(short, letter)]);
+        results(plain().write_discard(&repository, &request))[0].1
+    };
+    let found = match outcome('D') {
+        PathOutcome::Skipped(SkipReason::NoLongerAsConfirmed) => outcome('M'),
+        other => other,
+    };
+    assert_eq!(
+        found,
+        PathOutcome::Skipped(SkipReason::NameNotExact),
+        "{}",
+        status(&repository)
     );
     assert_eq!(read(&repository, "a-long-name.txt"), "long\n");
 }

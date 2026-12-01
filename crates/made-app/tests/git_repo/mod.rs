@@ -42,13 +42,15 @@ pub fn workspace(temp: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
     root.canonicalize().unwrap()
 }
 
-/// A repository whose first commit holds `files`, canonical.
+/// A repository whose first commit holds `files`, canonical. Its files are kept
+/// byte for byte, whatever line endings the machine's git is set to write.
 pub fn repo(temp: &Path, files: &[(&str, &[u8])]) -> PathBuf {
     let root = workspace(temp, "repo", files);
     git(&root, &["init", "-q", "-b", "main"]);
     git(&root, &["config", "user.name", "Made Test"]);
     git(&root, &["config", "user.email", "made@example.invalid"]);
     git(&root, &["config", "commit.gpgsign", "false"]);
+    git(&root, &["config", "core.autocrlf", "false"]);
     git(&root, &["add", "."]);
     git(&root, &["commit", "-q", "-m", "base"]);
     root

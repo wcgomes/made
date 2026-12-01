@@ -259,10 +259,14 @@ fn windows_names_are_refused_before_anything_is_written() {
     }
     assert_eq!(snapshot(&fx.root), before);
 
-    // The same names are legal on a POSIX root.
-    let posix = fx.ops();
-    done(posix.create_file(&fx.root, "a:b"));
-    assert!(fx.root.join("a:b").is_file());
+    // The same names are legal on a POSIX root; on Windows this one is a stream
+    // of another file.
+    #[cfg(unix)]
+    {
+        let posix = fx.ops();
+        done(posix.create_file(&fx.root, "a:b"));
+        assert!(fx.root.join("a:b").is_file());
+    }
 }
 
 // ---------------------------------------------------------------------------

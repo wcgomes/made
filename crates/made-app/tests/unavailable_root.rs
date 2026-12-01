@@ -169,19 +169,43 @@ fn switching_to_a_branch_without_the_explorer_root_says_the_folder_is_gone_and_k
         !app.explorer(id).branch_switcher().is_running()
             && git(&root, &["rev-parse", "--abbrev-ref", "HEAD"]) == "nosub"
     });
-    assert!(!sub.exists(), "the branch has no such folder");
 
-    // The explorer says so, and shows no other folder in its place.
-    app.pump_until(|app| {
-        app.explorer(id)
-            .root_unavailable()
-            .is_some_and(|detail| detail.contains("no longer exist"))
-    });
-    let text = output_text(&app.settle());
+    // Windows removes no folder that a process runs in, here the terminal's
+    // shell: git deletes what is in the folder and leaves it, empty.
+    let stays = sub.exists();
     assert!(
-        text.contains("no longer exists"),
-        "the explorer says the folder is gone:\n{text}"
+        !stays || cfg!(windows),
+        "the branch has no such folder, and nothing here keeps it"
     );
+    if stays {
+        // The explorer shows the folder as it is: empty, and not gone.
+        app.pump_until(|app| {
+            let workbench = app.model.workspace_mut(id).expect("workspace");
+            let explorer = workbench.explorer_mut().expect("explorer");
+            explorer.visible_row_count() == 0
+        });
+        app.settle();
+        assert_eq!(
+            fs::read_dir(&sub).unwrap().count(),
+            0,
+            "git removed what the folder held"
+        );
+        assert_eq!(app.explorer(id).root_unavailable(), None);
+    } else {
+        // The explorer says so.
+        app.pump_until(|app| {
+            app.explorer(id)
+                .root_unavailable()
+                .is_some_and(|detail| detail.contains("no longer exist"))
+        });
+    }
+    let text = output_text(&app.settle());
+    assert_eq!(
+        text.contains("no longer exists"),
+        !stays,
+        "the explorer says the folder is gone, if it is:\n{text}"
+    );
+    // It shows no other folder in its place.
     assert!(
         !text.contains("top.txt"),
         "no other folder's content stands in for it:\n{text}"
