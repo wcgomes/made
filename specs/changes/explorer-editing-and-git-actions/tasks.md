@@ -134,6 +134,18 @@ Shared touch-point note: C3 also changes `TreeModel::select` in `crates/made-exp
 
 Note (C5): the determination also reads `rev-parse --show-superproject-working-tree` (closed read set, read-only) to tell an entry inside a submodule whose `.git` is a folder, forces `core.filemode=true` on its status read, and treats anything named `.git` (any letter case) at or under the entry as not recoverable, because git never lists it.
 
+### C6. Denied renames on Windows
+
+Uncommitted on `01a5c78`; not ticked, and Checkpoint C6 is its own because Checkpoint C was ticked before.
+
+- [ ] C6.1 Add tests that a rename and a move of a folder wait for a reader that goes away, that a rename that stays denied says so, changes nothing and works later, and on Windows that a file shared with nobody for a moment is renamed and moved (path: crates/made-app/tests/explorer_file_ops.rs)
+- [ ] C6.2 Try a denied rename or move again on a root with Windows name rules, with unit tests of which failures are tried again and how often (path: crates/made-app/src/explorer_file_ops.rs)
+- [ ] C6.3 Tell the Windows error that a file is shared with nobody (path: crates/made-platform/src/open_regular.rs)
+- [ ] C6.4 Export it (path: crates/made-platform/src/lib.rs)
+
+### Checkpoint C6
+- [ ] verify `Rename and move wait for a passing reader on a Windows root` passes in `a_rename_on_a_windows_root_waits_for_a_reader_that_goes_away`, `a_move_on_a_windows_root_waits_for_a_reader_that_goes_away`, `a_rename_on_a_windows_root_that_stays_denied_says_so_and_changes_nothing` and, on Windows only, `a_file_that_a_program_shares_with_nobody_for_a_moment_is_renamed_and_moved` (tests/explorer_file_ops.rs), and in `a_denied_operation_on_a_windows_root_is_tried_again_a_bounded_number_of_times`, `a_denied_operation_on_a_posix_root_is_not_tried_again`, `another_failure_is_not_tried_again` and `a_file_shared_with_nobody_is_tried_again_where_the_error_means_that` (src/explorer_file_ops.rs)
+
 ### Checkpoint C
 - [x] verify every local scenario of `Explorer File Operations` and `Explorer file operation presentation`, including `Git-recoverable delete without a trash`, `Delete not recoverable from git without a trash`, `A folder is recoverable only if all its contents are`, `Outside a repository or recoverability undetermined`, `Symlinks are judged as the link`, `Change between the check and the deletion`, `Trash found unavailable after confirming`, `Permanent deletion that fails partway`, `Permanent delete confirmation states permanence` and `Recoverable delete confirmation is ordinary` (the SSH variants at model level), and the operations half of `Write path traversal blocked`, pass
 
@@ -176,6 +188,18 @@ Note (C5): the determination also reads `rev-parse --show-superproject-working-t
 - [x] E2.5 Register `branch_switcher` (path: crates/made-app/src/lib.rs)
 
 Note (E2): `GitRunner::read_metadata` falls back to the existing `BranchCurrent` read (`symbolic-ref`) only when `rev-parse --abbrev-ref HEAD` fails because `HEAD` is an unknown revision (a branch with no commit), never after a timeout or any other failure, so the git view and head line exist for an unborn branch.
+
+### E3. Bare repositories
+
+Uncommitted on `01a5c78`; not ticked.
+
+- [ ] E3.1 Extend `an_embedded_bare_repository_is_not_used_for_reads_or_writes` to every shape git takes for one, to a git that does not know `safe.bareRepository`, and to what must stay usable (path: crates/made-remote/tests/git_branch.rs)
+- [ ] E3.2 Add tests of the refusal and its status, of the filesystem bound and of what git finds first (path: crates/made-remote/tests/git_pipes/mod.rs)
+- [ ] E3.3 Look for a bare repository before every git process of the runner (path: crates/made-remote/src/git.rs)
+
+### Checkpoint E3
+- [ ] verify `Embedded bare repository is not used` (Hardened git branch writes) passes in `an_embedded_bare_repository_is_not_used_for_reads_or_writes` (git_branch.rs) and `a_bare_repository_is_refused_with_git_s_own_status`, `a_bare_repository_on_another_filesystem_is_not_found` and `what_git_finds_before_a_bare_repository_is_left_to_git` (git_pipes)
+  - The emulated old git and the cases of links, pipes and modes run on Unix only; discards share the runner and have no test of their own for it.
 
 ### Checkpoint E
 - [x] verify every scenario of `Branch switcher`, `Source control writes limited to branches`, `Hardened git branch writes`, and `Branch list read is hardened` (Hardened read-only git reads) pass locally

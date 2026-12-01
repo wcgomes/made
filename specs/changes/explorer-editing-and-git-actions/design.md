@@ -36,6 +36,7 @@ The realized reads defend against repository-defined code: fsmonitor, filter dri
 - Submodule recursion is disabled so a switch never fetches or checks out submodules; partial clones fail without network because transports stay disallowed.
 - Branch names never go through a shell. Delete passes the name after an end-of-options separator. Switch and create do not use it, because git 2.24 through 2.43 `switch` mishandles `--end-of-options`; they instead reject names that begin with `-` and accept only full `refs/remotes/...` start points, so a name or start point can never parse as an option. `git branch -d` semantics provide the merged check, so Made does not reimplement it.
 - Writes take git's normal locks (unlike reads, which avoid optional locks) because a switch or ref update must not race another git process.
+- Bare repositories: the configuration of a bare repository inside a working tree came with that tree, so it must not be used. `safe.bareRepository=explicit` does this only from git 2.38 on, and the Linux companion is built and tested with git 2.30, so Made looks for the repository itself before it starts git (`bare_repository_above`). The walk is git's, and what looks like a git directory is refused also where git would not take it, so a mistake errs towards no git information. Cost: a folder that is a bare repository shows none. The setting stays as a second bound. Between the look and git's own, a same-user process can change the folder.
 
 ### Trash
 
@@ -46,6 +47,10 @@ Recoverability is judged from git's own status of the entry: every file and syml
 Trash usability is learned before the first dialog. A side-effect-free probe (`trash_usable_for`, with `trash_dir_for` resolving the folder the trash would use from the platform's rules, creating nothing) answers `Usable`, `Unavailable` or `Unknown`. `Unavailable` is returned only when the platform says so for certain (for example a read-only volume); wherever the rules cannot be checked without trying (network volumes, an entry that is gone, the Windows Recycle Bin) the answer is `Unknown`. While the probe runs the dialog is in the `Probing` stage and offers no action; a probe that takes longer than 3 s is treated as `Unknown`. `Unavailable` skips the Trash dialog and goes straight to the matching permanent-delete confirmation, so the Trash question is never asked when it cannot succeed. For `Usable` and `Unknown` the Trash dialog is shown and the attempt stays authoritative: a Move to Trash that fails as unavailable after the user confirmed shows the matching permanent-delete confirmation, and nothing is deleted before that second confirmation. The spec requires only that the dialog which authorizes a permanent deletion describes it truthfully and that nothing is deleted before it is given.
 
 A recursive permanent delete, locally or on the server, must remove symlinks as links without descending into them, so a symlink to a folder outside the root cannot widen the deletion. A partial failure (for example a permission-denied child) leaves the rest removed and is reported, because rolling back a partial delete is impossible.
+
+### Denied renames on Windows
+
+Windows denies moving a folder while anything in it is open, and a file while a program that does not share it has it open. Made's own listing or preview, or a virus scanner, does that for an instant, so a rename failed by chance. The whole guarded operation is tried again after 20, 40, 80, 160 and 320 ms (620 ms in all) and only for these two errors; a POSIX root never waits. The waits are on the worker of the operation, so nothing else does. Remote roots have POSIX name rules and are not affected.
 
 ### Remote capability
 
