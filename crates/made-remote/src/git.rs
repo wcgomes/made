@@ -176,7 +176,8 @@ const HARDENED_CONFIG: &[&str] = &[
     "protocol.ext.allow=never",
     "protocol.fd.allow=never",
     // A bare repository found inside a working tree (an embedded `*.git`
-    // folder) is not used unless it is named explicitly.
+    // folder) is not used unless it is named explicitly. Git before 2.38 does
+    // not know it: see [`bare_repository_above`].
     "safe.bareRepository=explicit",
 ];
 
@@ -1092,6 +1093,16 @@ impl GitRunner {
     ) -> Result<GitOutput, GitRunError> {
         let write = run.template.is_write();
         let mut deadline = deadline;
+        if let Some(folder) = bare_repository_above(directory, &device) {
+            // As git ends where it finds no repository it may use.
+            return Err(GitRunError::Failed {
+                code: Some(128),
+                stderr: crate::git_branch::bounded(&format!(
+                    "Made does not use bare repositories: {} is one.",
+                    folder.display().to_string().trim_start_matches(r"\\?\")
+                )),
+            });
+        }
         let protocol = allowed_protocol()?;
         let mut process = Command::new(&self.program);
         for setting in HARDENED_CONFIG {
@@ -1653,6 +1664,152 @@ impl Drop for StartedGit<'_> {
             thread::sleep(Duration::from_millis(5));
         }
     }
+}
+
+/// The folder that git, looking for the repository of `directory`, would take
+/// for one because it is a git directory itself: a bare repository, such as one
+/// that another repository's working tree contains, whose configuration came
+/// with that working tree. Made never uses one, whatever the version of git.
+///
+/// The walk is git's: at every folder a `.git` first, then the folder itself,
+/// no further than the filesystem it starts on, as `device` tells them apart.
+/// Git directories that git keeps for a working tree are not bare repositories,
+/// and are told by their path as git tells them. What cannot be looked at is
+/// left to git.
+fn bare_repository_above(
+    directory: &Path,
+    device: &dyn Fn(&Path) -> Option<u64>,
+) -> Option<PathBuf> {
+    let directory = fs::canonicalize(directory).ok()?;
+    let start = device(&directory);
+    for folder in directory.ancestors() {
+        if device(folder) != start {
+            return None;
+        }
+        let inner = folder.join(".git");
+        match fs::metadata(&inner) {
+            // A file names the repository, or git ends at it.
+            Ok(metadata) if metadata.is_file() => return None,
+            Ok(metadata) if metadata.is_dir() && is_valid_git_directory(&inner) => return None,
+            // Git passes over anything else.
+            _ => {}
+        }
+        if is_kept_by_git(folder) {
+            if is_valid_git_directory(folder) {
+                return None;
+            }
+        } else if may_be_git_directory(folder) {
+            return Some(folder.to_path_buf());
+        }
+    }
+    None
+}
+
+/// The filesystem of `folder` where git tells filesystems apart, which is not
+/// on Windows.
+fn device(folder: &Path) -> Option<u64> {
+    if made_platform::NAMES_RESOLVE_AS_ON_WINDOWS {
+        return None;
+    }
+    made_platform::entry_state(folder)
+        .ok()
+        .map(|entry| entry.device)
+}
+
+/// Whether the git directory `folder` is the `.git` of a working tree, or what
+/// git keeps in one for a linked worktree or a submodule.
+fn is_kept_by_git(folder: &Path) -> bool {
+    let names: Vec<_> = folder.iter().collect();
+    names.last().is_some_and(|name| *name == ".git")
+        || names
+            .windows(3)
+            .any(|names| names[0] == ".git" && (names[1] == "worktrees" || names[1] == "modules"))
+}
+
+/// What the `HEAD` of a folder is, as git reads it.
+enum Head {
+    /// A link, with what it names.
+    Link(PathBuf),
+    /// A file, with its first bytes.
+    File(Vec<u8>),
+}
+
+fn read_head(folder: &Path) -> Option<Head> {
+    let head = folder.join("HEAD");
+    let metadata = fs::symlink_metadata(&head).ok()?;
+    if metadata.is_symlink() {
+        return fs::read_link(&head).ok().map(Head::Link);
+    }
+    let file = made_platform::open_regular_file_nofollow(&head, false).ok()?;
+    let mut start = Vec::new();
+    file.take(255).read_to_end(&mut start).ok()?;
+    Some(Head::File(start))
+}
+
+/// White space as git's own character table has it.
+const fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn starts_with_object_id(bytes: &[u8]) -> bool {
+    bytes.len() >= 40 && bytes[..40].iter().all(u8::is_ascii_hexdigit)
+}
+
+/// Whether git takes `folder`, a `.git` or one that git keeps in it, for a git
+/// directory, exactly: where it does not, it goes on looking, and may find
+/// another.
+fn is_valid_git_directory(folder: &Path) -> bool {
+    let names_a_commit = match read_head(folder) {
+        Some(Head::Link(target)) => made_platform::os_str_to_bytes(target.as_os_str())
+            .is_some_and(|target| target.starts_with(b"refs/")),
+        Some(Head::File(start)) => {
+            start.strip_prefix(b"ref:").is_some_and(|rest| {
+                let spaces = rest.iter().take_while(|byte| is_space(**byte)).count();
+                rest[spaces..].starts_with(b"refs/")
+            }) || starts_with_object_id(&start)
+        }
+        None => false,
+    };
+    // Reached through the folder's own entry, which needs the right to search it.
+    let searchable = |folder: PathBuf| fs::metadata(folder.join(".")).is_ok_and(|m| m.is_dir());
+    names_a_commit
+        && common_directory(folder).is_some_and(|common| {
+            searchable(common.join("objects")) && searchable(common.join("refs"))
+        })
+}
+
+/// Where the objects and refs of the git directory `folder` are.
+fn common_directory(folder: &Path) -> Option<PathBuf> {
+    let pointer = folder.join("commondir");
+    if fs::symlink_metadata(&pointer).is_err() {
+        return Some(folder.to_path_buf());
+    }
+    let mut named = Vec::new();
+    made_platform::open_regular_nonblocking(&pointer)
+        .ok()?
+        .take(MAX_GIT_POINTER_BYTES)
+        .read_to_end(&mut named)
+        .ok()?;
+    while named
+        .last()
+        .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
+    {
+        named.pop();
+    }
+    Some(folder.join(made_platform::os_string_from_bytes(&named)?))
+}
+
+/// Whether git could take `folder` itself for a git directory: anything that
+/// looks like one is refused, also where git would not take it.
+fn may_be_git_directory(folder: &Path) -> bool {
+    let names_a_commit = match read_head(folder) {
+        Some(Head::Link(_)) => true,
+        Some(Head::File(start)) => start.starts_with(b"ref:") || starts_with_object_id(&start),
+        None => false,
+    };
+    names_a_commit
+        && (folder.join("commondir").exists()
+            || (folder.join("objects").exists() && folder.join("refs").exists()))
 }
 
 /// The app-owned directory for the lists of a discard.

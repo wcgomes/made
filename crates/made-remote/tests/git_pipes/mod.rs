@@ -1,4 +1,5 @@
-//! The unit tests of `src/git.rs` about git's output pipes.
+//! The unit tests of `src/git.rs` that need what it keeps to itself: about
+//! git's output pipes, and about the repository git would find.
 //!
 //! What no fake git can bring about from outside: the give-up on pipes that
 //! stay open, where the end of file is awaited as it is on Windows, and
@@ -627,4 +628,110 @@ fn a_pass_over_a_full_pipe_ends_after_a_fixed_amount_and_loses_nothing() {
         assert!(!drain(&mut capture), "the pass went on to a dry pipe");
     }
     FLOOD.set(None);
+}
+
+/// A bare repository inside a folder is refused as git refuses a command, and
+/// by name; what cannot be looked at is left to git.
+#[test]
+fn a_bare_repository_is_refused_with_git_s_own_status() {
+    if isolated("git::tests::a_bare_repository_is_refused_with_git_s_own_status") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let bare = temp.path().join("bare");
+    git_directory(&bare);
+    let runner = GitRunner::new();
+    let failed = |directory: &Path| match runner.execute(GitCommand::ShowToplevel, directory, false)
+    {
+        Err(GitRunError::Failed { code, stderr }) => (code, stderr),
+        _ => panic!("no repository is here"),
+    };
+    let (code, said) = failed(&bare.join("refs"));
+    assert_eq!(code, Some(128));
+    assert!(
+        said.starts_with("Made does not use bare repositories: ")
+            && said.contains("bare")
+            && !said.contains(r"\\?\"),
+        "{said}"
+    );
+    let (code, said) = failed(&temp.path().join("absent"));
+    assert_eq!(code, Some(128));
+    assert!(!said.contains("Made does not use"), "{said}");
+}
+
+/// Git looks no further than the filesystem it starts on.
+#[test]
+fn a_bare_repository_on_another_filesystem_is_not_found() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let bare = base.join("bare");
+    git_directory(&bare);
+    fs::create_dir_all(bare.join("mounted/below")).unwrap();
+    let below = bare.join("mounted/below");
+    let one = |_: &Path| Some(1);
+    assert_eq!(bare_repository_above(&below, &one), Some(bare.clone()));
+    let mounted = |folder: &Path| Some(u64::from(folder.starts_with(bare.join("mounted"))));
+    assert_eq!(bare_repository_above(&below, &mounted), None);
+    assert_eq!(bare_repository_above(&bare, &mounted), Some(bare.clone()));
+}
+
+/// A folder with the parts of a git directory.
+fn git_directory(folder: &Path) {
+    for part in ["objects", "refs"] {
+        fs::create_dir_all(folder.join(part)).unwrap();
+    }
+    fs::write(folder.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+}
+
+/// A repository of its own inside a bare one is found first, and only what git
+/// takes for one is.
+#[test]
+fn what_git_finds_before_a_bare_repository_is_left_to_git() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let bare = base.join("bare");
+    git_directory(&bare);
+    let found = |folder: &Path| bare_repository_above(folder, &|_| None);
+    let working = bare.join("working");
+    git_directory(&working.join(".git"));
+    assert_eq!(found(&working), None);
+    // Its objects in the common directory it names, from itself.
+    let shared = bare.join("shared");
+    fs::create_dir_all(shared.join(".git")).unwrap();
+    fs::write(shared.join(".git/HEAD"), "ref: \t refs/heads/main\n").unwrap();
+    fs::write(shared.join(".git/commondir"), "../../working/.git\r\n").unwrap();
+    assert_eq!(found(&shared), None);
+    fs::write(shared.join(".git/commondir"), "../nowhere\n").unwrap();
+    assert_eq!(found(&shared), Some(bare.clone()));
+    let pointer = bare.join("pointer");
+    fs::create_dir(&pointer).unwrap();
+    fs::write(pointer.join(".git"), "gitdir: ../working/.git\n").unwrap();
+    assert_eq!(found(&pointer), None);
+    // On a commit instead of a branch.
+    fs::write(shared.join(".git/commondir"), "../../working/.git\n").unwrap();
+    fs::write(shared.join(".git/HEAD"), format!("{}\n", "0a".repeat(20))).unwrap();
+    assert_eq!(found(&shared), None);
+    // What git keeps for a submodule, unless git finds nothing in it and goes on.
+    let submodule = bare.join(".git/modules/sub");
+    git_directory(&submodule);
+    assert_eq!(found(&submodule), None);
+    assert_eq!(found(&submodule.join("refs")), None);
+    fs::write(submodule.join("HEAD"), "ref: nowhere\n").unwrap();
+    assert_eq!(found(&submodule), Some(bare.clone()));
+    // What git reads as no space is no space here.
+    fs::write(working.join(".git/HEAD"), "ref:\u{b}refs/heads/main\n").unwrap();
+    assert_eq!(found(&working), Some(bare.clone()));
+    #[cfg(unix)]
+    {
+        let linked = bare.join("linked");
+        git_directory(&linked.join(".git"));
+        fs::remove_file(linked.join(".git/HEAD")).unwrap();
+        std::os::unix::fs::symlink("refs/heads/main", linked.join(".git/HEAD")).unwrap();
+        assert_eq!(found(&linked), None);
+        let pipe = bare.join("pipe");
+        fs::create_dir(&pipe).unwrap();
+        let made = Command::new("mkfifo").arg(pipe.join(".git")).status();
+        assert!(made.unwrap().success());
+        assert_eq!(found(&pipe), Some(bare));
+    }
 }

@@ -83,6 +83,8 @@ fn fixture(base: &Path) -> PathBuf {
     let repository = base.join("repo");
     fs::create_dir_all(&repository).unwrap();
     git_run(&repository, &["init", "-q", "-b", "main"]);
+    // Whatever the configuration of the host says.
+    git_run(&repository, &["config", "core.autocrlf", "false"]);
     fs::write(repository.join("a.txt"), "one\n").unwrap();
     fs::write(repository.join("b.txt"), "two\n").unwrap();
     git_run(&repository, &["add", "-A"]);
@@ -498,6 +500,26 @@ fn listing_never_fetches_or_runs_a_repository_program() {
 }
 
 // --- switch -------------------------------------------------------------------------
+
+/// The line endings the user chose are part of a file's content on disk.
+#[test]
+fn a_switch_writes_the_line_endings_the_user_chose() {
+    if isolated("a_switch_writes_the_line_endings_the_user_chose") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let repository = fixture(temp.path());
+    git_run(&repository, &["config", "core.autocrlf", "true"]);
+    assert_eq!(
+        GitRunner::new().write_branch(&repository, &switch("feature/a")),
+        BranchOutcome::Done
+    );
+    assert_eq!(
+        fs::read_to_string(repository.join("b.txt")).unwrap(),
+        "feature\r\n"
+    );
+    assert_eq!(git_run(&repository, &["status", "--porcelain"]), "");
+}
 
 #[test]
 fn switching_updates_the_head_and_the_working_tree() {
@@ -2444,18 +2466,182 @@ fn an_embedded_bare_repository_is_not_used_for_reads_or_writes() {
     let embedded = repository.join("embedded.git");
     fs::create_dir_all(&embedded).unwrap();
     git_run(&embedded, &["init", "-q", "--bare", "-b", "trunk"]);
+    // The same with an empty `.git` in it, which git passes over, and one that
+    // names its objects elsewhere.
+    let bare = |folder: PathBuf| {
+        fs::create_dir_all(&folder).unwrap();
+        git_run(&folder, &["init", "-q", "--bare", "-b", "trunk"]);
+        folder
+    };
+    let passed_over = bare(repository.join("passed-over.git"));
+    fs::create_dir(passed_over.join(".git")).unwrap();
+    let elsewhere = repository.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("HEAD"), "ref: refs/heads/trunk\n").unwrap();
+    fs::write(elsewhere.join("commondir"), "../embedded.git\n").unwrap();
+    let inside = embedded.join("inside");
+    fs::create_dir(&inside).unwrap();
+    // A `.git` in it that git finds no repository in: what its `HEAD` names is
+    // no ref, or its objects are where nothing is.
+    let pretends = |name: &str| {
+        let pretended = bare(repository.join(name)).join(".git");
+        for folder in ["objects", "refs"] {
+            fs::create_dir_all(pretended.join(folder)).unwrap();
+        }
+        fs::write(pretended.join("HEAD"), "ref: refs/heads/trunk\n").unwrap();
+        pretended
+    };
+    let no_ref = pretends("no-ref.git");
+    fs::write(no_ref.join("HEAD"), "ref: nowhere\n").unwrap();
+    let no_common = pretends("no-common.git");
+    fs::write(no_common.join("commondir"), "nowhere\n").unwrap();
+    let detached = bare(repository.join("detached.git"));
+    let commit = git_run(&repository, &["rev-parse", "HEAD"]);
+    fs::write(detached.join("HEAD"), format!("{commit}\n")).unwrap();
+    // In a worktree that lies in the `.git` of another: only what git itself
+    // keeps there is its own.
+    let hidden = repository.join(".git/hidden");
+    git_run(
+        &repository,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "hidden",
+            hidden.to_str().unwrap(),
+        ],
+    );
+    let in_hidden = bare(hidden.join("embedded.git"));
+    // The git directory of a submodule, where git keeps it.
+    fs::create_dir(repository.join(".git/modules")).unwrap();
+    let kept = "--separate-git-dir=.git/modules/sub";
+    git_run(&repository, &["init", "-q", kept, "sub"]);
+    let refused = vec![
+        embedded.clone(),
+        inside,
+        passed_over,
+        elsewhere,
+        no_ref.parent().unwrap().to_path_buf(),
+        // Git passes over it and finds the one around it.
+        no_ref,
+        no_common.parent().unwrap().to_path_buf(),
+        detached,
+        in_hidden,
+    ];
+    #[cfg(unix)]
+    let (refused, _locked) = {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        /// A folder locked by its mode, which could not be removed.
+        struct Locked(PathBuf);
+        impl Drop for Locked {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let mut refused = refused;
+        let linked_head = bare(repository.join("linked-head.git"));
+        fs::remove_file(linked_head.join("HEAD")).unwrap();
+        symlink("refs/heads/trunk", linked_head.join("HEAD")).unwrap();
+        refused.push(linked_head);
+        // Reached through a link from a folder of the enclosing tree.
+        let way = repository.join("way");
+        symlink(embedded.join("refs/heads"), &way).unwrap();
+        refused.push(way);
+        // A `.git` that is neither a folder nor a file, and one git may not
+        // look into, where the mode denies it.
+        let pipe = bare(repository.join("pipe.git"));
+        assert!(Command::new("mkfifo")
+            .arg(pipe.join(".git"))
+            .status()
+            .unwrap()
+            .success());
+        refused.push(pipe);
+        let locked = pretends("locked.git");
+        let objects = Locked(locked.join("objects"));
+        fs::set_permissions(&objects.0, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::metadata(objects.0.join(".")).is_err() {
+            refused.push(locked.parent().unwrap().to_path_buf());
+        }
+        // A link whose `HEAD` names no ref is no repository either.
+        let wrong = pretends("wrong-link.git");
+        fs::remove_file(wrong.join("HEAD")).unwrap();
+        symlink("nowhere", wrong.join("HEAD")).unwrap();
+        refused.push(wrong.parent().unwrap().to_path_buf());
+        (refused, objects)
+    };
+    // A folder that only looks like one is a folder of the enclosing tree.
+    let notes = repository.join("notes");
+    for folder in ["objects", "refs"] {
+        fs::create_dir_all(notes.join(folder)).unwrap();
+        // One of them alone does not make a repository.
+        let half = repository.join(format!("only-{folder}"));
+        fs::create_dir_all(half.join(folder)).unwrap();
+        fs::write(half.join("HEAD"), "ref: refs/heads/trunk\n").unwrap();
+    }
+    fs::write(notes.join("HEAD"), "of the department\n").unwrap();
+    let enclosed = [
+        notes,
+        repository.join("only-objects"),
+        repository.join("only-refs"),
+    ];
     let runner = GitRunner::new();
-    assert!(matches!(
-        runner.read_branches(&embedded),
-        BranchListRead::Unavailable { .. }
-    ));
-    for write in [create("topic"), switch("trunk")] {
+    #[cfg(unix)]
+    let runners = {
+        // A git before 2.38, which does not know `safe.bareRepository`.
+        let old = script(
+            temp.path(),
+            "old-bare-git.sh",
+            "#!/bin/sh\nfor argument; do shift; [ \"$argument\" = safe.bareRepository=explicit ] && argument=safe.bareRepository=all; set -- \"$@\" \"$argument\"; done\nexec git \"$@\"\n",
+        );
+        [
+            runner.clone(),
+            GitRunner::with_limits(&old, GitLimits::BOUNDED),
+        ]
+    };
+    #[cfg(not(unix))]
+    let runners = [runner.clone()];
+    for runner in &runners {
+        for folder in &refused {
+            assert!(
+                matches!(
+                    runner.read_branches(folder),
+                    BranchListRead::Unavailable { .. }
+                ),
+                "{}",
+                folder.display()
+            );
+            for write in [create("topic"), switch("trunk")] {
+                assert!(
+                    !matches!(
+                        runner.write_branch(folder, &write),
+                        BranchOutcome::Done | BranchOutcome::Unchanged
+                    ),
+                    "{write:?}"
+                );
+            }
+        }
+        assert!(!embedded.join("refs/heads/topic").exists());
+        for folder in &enclosed {
+            assert!(
+                matches!(runner.read_branches(folder), BranchListRead::Ready(_)),
+                "{}",
+                folder.display()
+            );
+        }
+    }
+    // The folder of a repository's own data is left to git, which uses it.
+    #[cfg(unix)]
+    for folder in [
+        ".git",
+        ".git/refs",
+        ".git/worktrees/hidden",
+        ".git/modules/sub",
+    ] {
+        let found = runners[1].read_branches(&repository.join(folder));
         assert!(
-            !matches!(
-                runner.write_branch(&embedded, &write),
-                BranchOutcome::Done | BranchOutcome::Unchanged
-            ),
-            "{write:?}"
+            matches!(found, BranchListRead::Ready(_)),
+            "{folder}: {found:?}"
         );
     }
     // The enclosing working tree and its linked worktrees are unaffected.
@@ -2476,6 +2662,22 @@ fn an_embedded_bare_repository_is_not_used_for_reads_or_writes() {
         runner.write_branch(&linked, &create("from-linked")),
         BranchOutcome::Done
     );
+    // A linked worktree inside a bare repository has a `.git` of its own.
+    let within = embedded.join("tree");
+    git_run(
+        &repository,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            within.to_str().unwrap(),
+            "feature/a",
+        ],
+    );
+    assert!(matches!(
+        runner.read_branches(&within),
+        BranchListRead::Ready(_)
+    ));
 }
 
 // --- round two: hook configuration shapes, pipes held by descendants ----------------
