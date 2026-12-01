@@ -1539,6 +1539,17 @@ impl ExplorerPane {
         }
     }
 
+    /// The directory watched for the shown file now.
+    pub fn preview_watched_directory(&self) -> Option<PathBuf> {
+        self.file.as_ref()?.refresher.watched_directory()
+    }
+
+    /// How often a file operation took the watch of the shown file away, and
+    /// how often it was put back.
+    pub fn preview_watch_pauses(&self) -> Option<(usize, usize)> {
+        Some(self.file.as_ref()?.refresher.watch_pauses())
+    }
+
     /// Loaded preview document, if any. Never exposes a write path.
     pub fn preview_document(&self) -> Option<&PreviewDocument> {
         self.preview.document.as_ref()
@@ -2506,9 +2517,9 @@ impl ExplorerPane {
         } else {
             to.join(rest)
         };
-        if file.refresher.select(&new_path).is_err() {
+        if file.refresher.follow(&new_path).is_err() {
             // The guard refused: put the watcher back on the old path.
-            let _ = file.refresher.select(&current);
+            let _ = file.refresher.follow(&current);
             return false;
         }
         let canonical = file
@@ -2918,6 +2929,7 @@ impl ExplorerPane {
         let env = self.ops_env();
         self.file_ops.poll(env.as_ref());
         self.apply_file_op_effects(log);
+        self.file_ops.resume_watches();
         self.drain_reload_queue();
         self.poll_preview_events(log);
         self.poll_preview_results(log);

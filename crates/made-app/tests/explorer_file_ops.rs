@@ -24,6 +24,7 @@ use made_app::explorer_file_ops::{
 use made_app::explorer_view::{ExplorerGitChrome, ExplorerPane, GitHeader, PreviewUiAction};
 use made_app::{theme, DiagnosticLog};
 use made_explorer::file_ops::NameRules;
+use made_explorer::preview_refresh::watched_directories_under;
 use made_explorer::root_switch::RootGeneration;
 use made_explorer::tree::EntryKind;
 use made_platform::trash::{TrashError, TrashUsability};
@@ -341,7 +342,7 @@ impl Tree {
         let ops = self.pane.file_ops();
         format!(
             "field {:?} with reason {:?}, notice {:?}, selection {:?}, focus {:?} \
-             (field {:?}, tree {:?}); the same rename now: {:?}",
+             (field {:?}, tree {:?}), watched in it {:?}; the same rename now: {:?}",
             self.field_text(),
             ops.inline().and_then(|field| field.error()),
             ops.notice(),
@@ -349,6 +350,7 @@ impl Tree {
             self.ctx.memory(|memory| memory.focused()),
             inline_field_id(self.scope()),
             self.pane.tree_focus_id(),
+            watched_directories_under(from),
             fs::rename(from, to)
         )
     }
@@ -916,6 +918,424 @@ fn rename_keeps_the_folder_state_and_selects_the_renamed_entry() {
         tree.pane.selected_path(),
         Some(root.join("renamed").as_path())
     );
+}
+
+// A shown file in an entry: the watch of its folder is out of the way while
+// the entry is renamed, moved or deleted, and back afterwards.
+
+const SHOWN: &str = "outer/old/inner/child.txt";
+
+/// A tree that shows `outer/old/inner/child.txt`, with edits or without.
+fn showing_a_file(root: &Path, dirty: bool) -> Tree {
+    let mut tree = Tree::new(root);
+    for folder in ["outer", "outer/old", "outer/old/inner"] {
+        tree.expand(&root.join(folder));
+    }
+    let shown = root.join(SHOWN);
+    if dirty {
+        open_dirty(&mut tree, &shown, "!");
+    } else {
+        tree.click_row(&shown);
+        tree.pump_until(|tree| tree.pane.editor_text().is_some() && !tree.pane.preview_loading());
+    }
+    assert_eq!(tree.pane.editor_text(), Some(shown_text(dirty)));
+    assert_eq!(
+        tree.pane.preview_watched_directory(),
+        shown.parent().map(Path::to_path_buf)
+    );
+    assert_eq!(tree.pane.preview_watch_pauses(), Some((0, 0)));
+    tree
+}
+
+/// The text of the shown file, with the edits of [`open_dirty`] or without.
+fn shown_text(dirty: bool) -> &'static str {
+    if dirty {
+        "child\n!"
+    } else {
+        "child\n"
+    }
+}
+
+fn shown_workspace(temp: &Path) -> PathBuf {
+    canonical_workspace(temp, &[(SHOWN, "child\n"), ("target/t.txt", "t")], &[])
+}
+
+/// The shown file is at `path`, watched there, with its edits and its text,
+/// and a change on disk is noticed there.
+#[track_caller]
+fn assert_shown_and_watched(tree: &mut Tree, path: &Path, dirty: bool) {
+    assert_eq!(tree.pane.preview_path(), Some(path));
+    assert_eq!(tree.pane.has_unsaved_edits(), dirty);
+    let text = tree.pane.editor_text().expect("the document stays");
+    assert_eq!(text, shown_text(dirty));
+    assert_eq!(
+        tree.pane.preview_watched_directory(),
+        path.parent().map(Path::to_path_buf)
+    );
+    assert_eq!(tree.pane.preview_watch_pauses(), Some((1, 1)));
+    // Let the read that covers the gap end, so that the watch is what notices.
+    tree.idle();
+    tree.pump_until(|tree| !tree.pane.preview_loading());
+    fs::write(path, "changed on disk\n").unwrap();
+    tree.pump_until(|tree| shows_the_change(tree, dirty));
+}
+
+/// Whether the file that was changed on disk is shown as changed: a clean
+/// document is reloaded, a dirty one says so and keeps its edits.
+fn shows_the_change(tree: &Tree, dirty: bool) -> bool {
+    if dirty {
+        tree.pane.notice().is_some() && tree.pane.editor_text() == Some(shown_text(dirty))
+    } else {
+        tree.pane.editor_text() == Some("changed on disk\n")
+    }
+}
+
+#[test]
+fn renaming_a_folder_two_levels_above_the_shown_file_keeps_it_shown_and_watched() {
+    for dirty in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = shown_workspace(temp.path());
+        let mut tree = showing_a_file(&root, dirty);
+
+        tree.select_by_keyboard(&root.join("outer"));
+        tree.press(Key::F2);
+        tree.settle();
+        tree.name_and_enter("renamed");
+
+        assert!(
+            root.join("renamed/old/inner/child.txt").is_file(),
+            "{}",
+            tree.why_not_renamed(&root.join("outer"), &root.join("renamed"))
+        );
+        assert_eq!(
+            tree.pane.selected_path(),
+            Some(root.join("renamed").as_path())
+        );
+        assert!(tree.pane.is_dir_expanded(&root.join("renamed/old/inner")));
+        assert_shown_and_watched(&mut tree, &root.join("renamed/old/inner/child.txt"), dirty);
+    }
+}
+
+#[test]
+fn moving_a_folder_above_the_shown_file_keeps_it_shown_and_watched() {
+    for dirty in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = shown_workspace(temp.path());
+        let mut tree = showing_a_file(&root, dirty);
+
+        tree.drag(&root.join("outer/old"), DragTo::Row(root.join("target")));
+        tree.pump_until(|tree| {
+            tree.pane.file_ops().notice().is_some()
+                || tree.pane.selected_path() == Some(root.join("target/old").as_path())
+        });
+
+        assert_eq!(tree.pane.file_ops().notice(), None);
+        assert_shown_and_watched(&mut tree, &root.join("target/old/inner/child.txt"), dirty);
+    }
+}
+
+#[test]
+fn the_shown_file_stays_scrolled_where_it_was_when_a_folder_above_it_is_renamed() {
+    for name in ["renamed", "target"] {
+        // `target` is taken: that rename is refused.
+        let temp = tempfile::tempdir().unwrap();
+        let lines: String = (0..400).map(|n| format!("line {n:03}\n")).collect();
+        let root = canonical_workspace(temp.path(), &[(SHOWN, &lines), ("target/t.txt", "t")], &[]);
+        let mut tree = Tree::new(&root);
+        for folder in ["outer", "outer/old", "outer/old/inner"] {
+            tree.expand(&root.join(folder));
+        }
+        tree.click_row(&root.join(SHOWN));
+        tree.pump_until(|tree| tree.pane.editor_text().is_some() && !tree.pane.preview_loading());
+        tree.move_to(egui::pos2(PREVIEW_RIGHT / 2.0, HEIGHT / 2.0));
+        tree.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -2000.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        }]);
+        for _ in 0..60 {
+            tree.render();
+        }
+        // The first number in the gutter.
+        let first_line = |tree: &mut Tree| {
+            output_text(&tree.settle())
+                .lines()
+                .filter(|text| text.len() == 5)
+                .find_map(|text| text.trim().parse::<usize>().ok())
+                .expect("line numbers are painted")
+        };
+        let before = first_line(&mut tree);
+        assert!(before > 50, "it is scrolled to {before}");
+
+        tree.select_by_keyboard(&root.join("outer"));
+        tree.press(Key::F2);
+        tree.settle();
+        tree.name_and_enter(name);
+        if tree.field_text().is_some() {
+            tree.press(Key::Escape);
+        }
+        tree.pump_until(|tree| !tree.pane.preview_loading());
+
+        assert_eq!(root.join("outer").exists(), name == "target");
+        assert_eq!(first_line(&mut tree), before);
+    }
+}
+
+#[test]
+fn a_rename_that_fails_puts_the_watch_of_the_shown_file_back() {
+    #[cfg(unix)]
+    if permissions::ignores_permissions() {
+        return;
+    }
+    for dirty in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = shown_workspace(temp.path());
+        let mut tree = showing_a_file(&root, dirty);
+        let denied = Denied::renaming_old(&root);
+
+        tree.select_by_keyboard(&root.join("outer/old"));
+        tree.press(Key::F2);
+        tree.settle();
+        tree.name_and_enter("renamed");
+
+        let notice = tree.pane.file_ops().notice().expect("a notice").to_owned();
+        assert!(notice.contains("permission denied"), "{notice}");
+        drop(denied);
+        assert_shown_and_watched(&mut tree, &root.join(SHOWN), dirty);
+    }
+}
+
+/// The delete confirmation of `outer`, confirmed, until it is answered.
+fn delete_outer(tree: &mut Tree, root: &Path) {
+    tree.select_by_keyboard(&root.join("outer"));
+    tree.press(Key::Delete);
+    tree.wait_for_stage(DeleteStage::Trash);
+    tree.click_widget(dialog_action_id(tree.scope(), "confirm"));
+}
+
+#[test]
+fn a_folder_with_the_shown_file_goes_to_the_trash_with_no_watch_in_it() {
+    for dirty in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = shown_workspace(temp.path());
+        let mut tree = showing_a_file(&root, dirty);
+        let trash = folder_trash(&temp.path().join("bin"));
+        let watched = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&watched);
+        tree.pane.file_ops_mut().set_trash(Arc::new(move |path| {
+            *seen.lock().unwrap() = Some(watched_directories_under(path));
+            trash(path)
+        }));
+
+        delete_outer(&mut tree, &root);
+        tree.pump_until(|tree| tree.pane.file_ops().dialog().is_none());
+        tree.idle();
+
+        assert_eq!(tree.pane.file_ops().notice(), None);
+        assert_eq!(*watched.lock().unwrap(), Some(Vec::new()));
+        assert!(!root.join("outer").exists());
+        assert!(!tree.pane.has_unsaved_edits(), "the document went with it");
+        assert!(watched_directories_under(&root).is_empty());
+    }
+}
+
+#[test]
+fn a_trash_that_fails_puts_the_watch_back_and_a_change_made_meanwhile_is_noticed() {
+    for dirty in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = shown_workspace(temp.path());
+        let mut tree = showing_a_file(&root, dirty);
+        let shown = root.join(SHOWN);
+        let changed = shown.clone();
+        tree.pane.file_ops_mut().set_trash(Arc::new(move |path| {
+            assert!(watched_directories_under(path).is_empty());
+            fs::write(&changed, "changed on disk\n").unwrap();
+            Err(TrashError::NotFound {
+                path: path.to_path_buf(),
+            })
+        }));
+
+        delete_outer(&mut tree, &root);
+        tree.pump_until(|tree| tree.pane.file_ops().notice().is_some());
+
+        assert_eq!(tree.pane.preview_watch_pauses(), Some((1, 1)));
+        assert_eq!(
+            tree.pane.preview_watched_directory(),
+            shown.parent().map(Path::to_path_buf)
+        );
+        tree.pump_until(|tree| shows_the_change(tree, dirty));
+        assert_eq!(tree.pane.has_unsaved_edits(), dirty);
+    }
+}
+
+#[test]
+fn a_folder_with_the_shown_file_is_deleted_permanently() {
+    for dirty in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = shown_workspace(temp.path());
+        let mut tree = showing_a_file(&root, dirty);
+        tree.pane.file_ops_mut().set_trash(unavailable_trash());
+
+        delete_outer(&mut tree, &root);
+        tree.wait_for_stage(DeleteStage::Permanent);
+        assert_eq!(
+            tree.pane.preview_watch_pauses(),
+            Some((1, 1)),
+            "the trash took it away and found no way to remove the folder"
+        );
+        tree.click_widget(dialog_action_id(tree.scope(), "confirm"));
+        tree.pump_until(|tree| tree.pane.file_ops().dialog().is_none());
+        tree.idle();
+
+        assert_eq!(tree.pane.file_ops().notice(), None);
+        assert!(!root.join("outer").exists());
+        assert!(!tree.pane.has_unsaved_edits());
+        assert!(watched_directories_under(&root).is_empty());
+    }
+}
+
+/// Another tab shows a file of the folder: its watch is out of the way too.
+#[test]
+fn a_folder_with_a_file_another_tab_shows_is_renamed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = shown_workspace(temp.path());
+    let mut other = showing_a_file(&root, false);
+    let mut tree = Tree::new(&root);
+    tree.select_by_keyboard(&root.join("outer"));
+    tree.press(Key::F2);
+    tree.settle();
+    tree.name_and_enter("renamed");
+
+    assert!(
+        root.join("renamed").join("old").is_dir(),
+        "{}",
+        tree.why_not_renamed(&root.join("outer"), &root.join("renamed"))
+    );
+    assert_eq!(other.pane.preview_watch_pauses(), Some((1, 0)));
+    other.pump_until(|tree| tree.pane.editor_text().is_none());
+    assert_says_missing(&mut other);
+}
+
+#[track_caller]
+fn assert_says_missing(tree: &mut Tree) {
+    let text = output_text(&tree.settle());
+    assert!(text.contains("no longer"), "it says so: {text}");
+    assert!(!text.contains("child\n"), "the old text is gone: {text}");
+}
+
+fn rename_in(tree: &mut Tree, root: &Path, from: &str, to: &str) {
+    tree.select_by_keyboard(&root.join(from));
+    tree.press(Key::F2);
+    tree.settle();
+    tree.name_and_enter(to);
+    assert!(
+        root.join(to).join("old").is_dir(),
+        "{}",
+        tree.why_not_renamed(&root.join(from), &root.join(to))
+    );
+}
+
+/// The other tab takes a look between the two renames, or it does not.
+#[test]
+fn a_folder_renamed_and_back_in_one_tab_is_still_watched_in_another() {
+    for (dirty, looks) in [(false, false), (false, true), (true, false), (true, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = shown_workspace(temp.path());
+        let mut other = showing_a_file(&root, dirty);
+        let mut tree = Tree::new(&root);
+
+        rename_in(&mut tree, &root, "outer", "away");
+        if looks {
+            if dirty {
+                other.pump_until(|tree| tree.pane.notice().is_some());
+                assert_eq!(other.pane.editor_text(), Some(shown_text(true)));
+            } else {
+                other.pump_until(|tree| tree.pane.editor_text().is_none());
+                assert_says_missing(&mut other);
+            }
+        }
+        rename_in(&mut tree, &root, "away", "outer");
+        other.pump_until(|tree| {
+            tree.pane.editor_text() == Some(shown_text(dirty)) && tree.pane.notice().is_none()
+        });
+        assert_shown_and_watched(&mut other, &root.join(SHOWN), dirty);
+    }
+}
+
+#[test]
+fn a_folder_trashed_in_one_tab_and_restored_by_another_program_is_shown_again_in_another() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = shown_workspace(temp.path());
+    let bin = temp.path().join("bin");
+    let mut other = showing_a_file(&root, false);
+    let mut tree = Tree::new(&root);
+    tree.pane.file_ops_mut().set_trash(folder_trash(&bin));
+    delete_outer(&mut tree, &root);
+    tree.pump_until(|tree| tree.pane.file_ops().dialog().is_none());
+    tree.idle();
+    other.pump_until(|tree| tree.pane.editor_text().is_none());
+    assert_says_missing(&mut other);
+
+    fs::rename(bin.join("outer"), root.join("outer")).unwrap();
+    other.pump_until(|tree| tree.pane.editor_text() == Some(shown_text(false)));
+    assert_shown_and_watched(&mut other, &root.join(SHOWN), false);
+}
+
+#[test]
+fn a_permanent_deletion_that_fails_puts_the_watch_back() {
+    #[cfg(unix)]
+    if permissions::ignores_permissions() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = shown_workspace(temp.path());
+    let mut tree = showing_a_file(&root, false);
+    tree.pane.file_ops_mut().set_trash(unavailable_trash());
+    delete_outer(&mut tree, &root);
+    tree.wait_for_stage(DeleteStage::Permanent);
+    assert_eq!(tree.pane.preview_watch_pauses(), Some((1, 1)));
+
+    let undeletable = Undeletable::new(&root.join(SHOWN));
+    tree.click_widget(dialog_action_id(tree.scope(), "confirm"));
+    tree.pump_until(|tree| tree.pane.file_ops().dialog().is_none());
+    tree.idle();
+    drop(undeletable);
+
+    assert!(tree.pane.file_ops().notice().is_some());
+    assert!(root.join(SHOWN).is_file());
+    assert_eq!(tree.pane.preview_watch_pauses(), Some((2, 2)));
+    assert_eq!(
+        tree.pane.preview_watched_directory(),
+        root.join(SHOWN).parent().map(Path::to_path_buf)
+    );
+}
+
+/// Keeps one file from being deleted until it is dropped: a program that shares
+/// it with nobody has it open on Windows, its folder is read-only elsewhere.
+struct Undeletable {
+    #[cfg(windows)]
+    _holder: fs::File,
+    #[cfg(unix)]
+    _locked: permissions::Locked,
+}
+
+impl Undeletable {
+    fn new(file: &Path) -> Self {
+        #[cfg(windows)]
+        use std::os::windows::fs::OpenOptionsExt;
+        Self {
+            #[cfg(windows)]
+            _holder: fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0x1) // FILE_SHARE_READ
+                .open(file)
+                .unwrap(),
+            #[cfg(unix)]
+            _locked: permissions::Locked::new(file.parent().unwrap()),
+        }
+    }
 }
 
 /// Denies every rename of `outer/old` until it is dropped, as a program that

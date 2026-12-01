@@ -21,12 +21,25 @@
 //! Watcher setup is best-effort for a missing/unreadable parent: the selection
 //! still works and can be refreshed explicitly, which yields the loader's safe
 //! missing/unreadable message.
+//!
+//! Windows watches a directory through an open handle, and lets nobody rename,
+//! move or remove a folder while there is a handle below it. Whoever does that
+//! to an entry first takes a [`WatchPause`] for it ([`pause_watches_under`]):
+//! every preview watch in the process at or under the entry is released until
+//! the pause ends, when it is put back and its file is read again.
+//!
+//! A directory that is not there when the pause ends, because it was renamed,
+//! moved or deleted, may come back: renamed back here or in another tab, or
+//! restored by another program. Its watch stays wanted. It is tried again at
+//! the end of every pause, and once a second while the owner polls: each try is
+//! a short-lived thread that asks whether the directory exists, and only a
+//! preview whose directory a pause saw go pays it.
 
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -238,9 +251,276 @@ struct RefreshSignal;
 struct ActiveSelection {
     selection: PreviewSelection,
     path: PathBuf,
-    events: Option<Receiver<Vec<RefreshSignal>>>,
-    _watcher: Option<RecommendedWatcher>,
-    _thread: Option<JoinHandle<()>>,
+}
+
+/// How long a pause waits for the platform to let go of all it releases.
+const RELEASE_LIMIT: Duration = Duration::from_secs(1);
+
+/// How often a lost directory is looked for.
+const LOST_RETRY: Duration = Duration::from_secs(1);
+
+/// The running watch of one directory for one file.
+struct DirectoryWatch {
+    events: Receiver<Vec<RefreshSignal>>,
+    _watcher: RecommendedWatcher,
+    thread: JoinHandle<()>,
+}
+
+impl DirectoryWatch {
+    /// Watches the directory of `target`, if it can be watched.
+    fn start(target: &Path, debounce: Duration) -> Option<Self> {
+        let parent = target.parent().filter(|parent| parent.is_dir())?;
+        let (raw_tx, raw_rx, raw_overflow) = raw_event_channel();
+        let callback_overflow = Arc::clone(&raw_overflow);
+        let mut watcher = notify::recommended_watcher(move |result| {
+            try_send_raw_event(&raw_tx, &callback_overflow, result);
+        })
+        .ok()?;
+        watcher.watch(parent, RecursiveMode::NonRecursive).ok()?;
+
+        let target = target.to_path_buf();
+        let watched_parent = parent.to_path_buf();
+        let (events, thread) = start_debounce(
+            raw_rx,
+            raw_overflow,
+            debounce,
+            move |event| {
+                if !is_content_event(&event.kind) {
+                    // Reading the preview must not feed its own watcher.
+                    return Vec::new();
+                }
+                let relevant = event
+                    .paths
+                    .iter()
+                    .filter_map(|event_path| normalize_event_path(event_path, &watched_parent))
+                    .any(|event_path| event_path == target || event_path == watched_parent);
+                if relevant {
+                    vec![RefreshSignal]
+                } else {
+                    Vec::new()
+                }
+            },
+            |_| {},
+            || RefreshSignal,
+        );
+        Some(Self {
+            events,
+            _watcher: watcher,
+            thread,
+        })
+    }
+
+    /// Stops watching. The returned thread ends when the platform holds the
+    /// directory no more: on Windows the watcher's own thread closes the handle
+    /// after the watcher is dropped, and then lets go of the raw event channel,
+    /// which ends the debounce thread.
+    fn stop(self) -> JoinHandle<()> {
+        self.thread
+    }
+}
+
+/// The watch of one [`PreviewRefresher`], reachable from the registry so that a
+/// pause can release it.
+struct WatchSlot {
+    target: Option<PathBuf>,
+    watch: Option<DirectoryWatch>,
+    debounce: Duration,
+    /// A pause took the watch, or kept it from starting, and it is not back.
+    away: bool,
+    /// When to look again for the directory that was missing as its pause
+    /// ended. It is reported as changed then, and once more when it is back.
+    lost: Option<Instant>,
+    /// A thread is looking for it.
+    looking: bool,
+    /// The watch came back: what happened meanwhile was not seen.
+    reread: bool,
+    released: usize,
+    restored: usize,
+}
+
+impl WatchSlot {
+    fn directory(&self) -> Option<&Path> {
+        self.target.as_deref()?.parent()
+    }
+
+    fn send_away(&mut self) {
+        if !self.away {
+            self.away = true;
+            self.released += 1;
+        }
+    }
+
+    /// Takes what a finished try to watch the target came to.
+    fn arrive(&mut self, watch: Option<DirectoryWatch>) {
+        if self.away {
+            if watch.is_some() {
+                self.away = false;
+                self.lost = None;
+                self.restored += 1;
+                self.reread = true;
+            } else {
+                self.reread |= self.lost.is_none();
+                self.lost = Some(Instant::now() + LOST_RETRY);
+            }
+        }
+        self.watch = watch;
+    }
+
+    /// Whether it is time to look for a lost directory.
+    fn is_due(&self) -> bool {
+        !self.looking && self.lost.is_some_and(|next| Instant::now() >= next)
+    }
+}
+
+/// Every preview watch in the process, and the entries they must stay out of.
+struct WatchRegistry {
+    slots: Vec<Weak<Mutex<WatchSlot>>>,
+    paused: Vec<(u64, PathBuf)>,
+    next_pause: u64,
+}
+
+impl WatchRegistry {
+    /// Whether a pause covers `directory`.
+    fn covers(&self, directory: &Path) -> bool {
+        self.paused
+            .iter()
+            .any(|(_, entry)| directory.starts_with(entry))
+    }
+
+    fn live(&self) -> Vec<Arc<Mutex<WatchSlot>>> {
+        self.slots.iter().filter_map(Weak::upgrade).collect()
+    }
+}
+
+/// Locked before any slot, never after one.
+static WATCHES: Mutex<WatchRegistry> = Mutex::new(WatchRegistry {
+    slots: Vec::new(),
+    paused: Vec::new(),
+    next_pause: 0,
+});
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Watches the directory of the slot's target, unless a pause covers it.
+fn attach(slot: &Arc<Mutex<WatchSlot>>) {
+    attach_with(slot, DirectoryWatch::start);
+}
+
+/// [`attach`] with what starts a watch. It is started outside the locks, since
+/// that can take a while, and what happened meanwhile decides whether it stays.
+fn attach_with(
+    slot: &Arc<Mutex<WatchSlot>>,
+    start: impl FnOnce(&Path, Duration) -> Option<DirectoryWatch>,
+) {
+    let (target, debounce) = {
+        let registry = lock(&WATCHES);
+        let mut state = lock(slot);
+        let Some(target) = state.target.clone() else {
+            return;
+        };
+        if state.directory().is_some_and(|dir| registry.covers(dir)) {
+            state.send_away();
+            return;
+        }
+        (target, state.debounce)
+    };
+    let watch = start(&target, debounce);
+    let registry = lock(&WATCHES);
+    let mut state = lock(slot);
+    if state.watch.is_some() || state.target.as_ref() != Some(&target) {
+        // Another call was faster; what it did stands.
+    } else if state.directory().is_some_and(|dir| registry.covers(dir)) {
+        state.send_away();
+    } else {
+        state.arrive(watch);
+    }
+}
+
+/// While it lives, no preview of this process watches a directory at or under
+/// one entry. When it ends, the released watches are put back and their files
+/// are reported as changed once, so that they are read again. One whose
+/// directory is not there is put back when it is.
+#[must_use = "the watches come back when the pause is dropped"]
+#[derive(Debug)]
+pub struct WatchPause {
+    id: u64,
+}
+
+/// Releases every preview watch at or under `entry` and returns once the
+/// platform holds nothing there. Waits for a moment: not for a UI thread.
+pub fn pause_watches_under(entry: &Path) -> WatchPause {
+    // Watched directories are canonical; the entry itself may be a link.
+    let entry = match (entry.parent(), entry.file_name()) {
+        (Some(parent), Some(name)) => parent
+            .canonicalize()
+            .map_or_else(|_| entry.to_path_buf(), |parent| parent.join(name)),
+        _ => entry.to_path_buf(),
+    };
+    let mut released = Vec::new();
+    let id = {
+        let mut registry = lock(&WATCHES);
+        let id = registry.next_pause;
+        registry.next_pause += 1;
+        for slot in registry.live() {
+            let mut state = lock(&slot);
+            if state
+                .directory()
+                .is_some_and(|directory| directory.starts_with(&entry))
+            {
+                if let Some(watch) = state.watch.take() {
+                    state.send_away();
+                    released.push(watch);
+                }
+            }
+        }
+        registry.paused.push((id, entry));
+        id
+    };
+    // All are stopped before any is waited for.
+    let stopped: Vec<JoinHandle<()>> = released.into_iter().map(DirectoryWatch::stop).collect();
+    wait_for_all(&stopped, RELEASE_LIMIT);
+    WatchPause { id }
+}
+
+/// Waits until every thread ended, `limit` in all at most.
+fn wait_for_all(threads: &[JoinHandle<()>], limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while threads.iter().any(|thread| !thread.is_finished()) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+impl Drop for WatchPause {
+    fn drop(&mut self) {
+        let slots = {
+            let mut registry = lock(&WATCHES);
+            registry.paused.retain(|(id, _)| *id != self.id);
+            registry.live()
+        };
+        for slot in slots {
+            let away = lock(&slot).away;
+            if away {
+                attach(&slot);
+            }
+        }
+    }
+}
+
+/// The directories at or under `path` that previews of this process watch now.
+#[must_use]
+pub fn watched_directories_under(path: &Path) -> Vec<PathBuf> {
+    lock(&WATCHES)
+        .live()
+        .iter()
+        .filter_map(|slot| {
+            let state = lock(slot);
+            state.watch.as_ref()?;
+            let directory = state.directory()?;
+            directory.starts_with(path).then(|| directory.to_path_buf())
+        })
+        .collect()
 }
 
 /// Owns the open preview selection and its debounced file watcher.
@@ -255,6 +535,7 @@ pub struct PreviewRefresher {
     selection: Option<ActiveSelection>,
     next_sequence: u64,
     debounce: Duration,
+    slot: Arc<Mutex<WatchSlot>>,
 }
 
 impl PreviewRefresher {
@@ -277,6 +558,21 @@ impl PreviewRefresher {
     #[must_use]
     pub fn from_guard(guard: PathGuard, generation: RootGeneration, debounce: Duration) -> Self {
         let loader = PreviewLoader::from_guard(guard.clone(), generation);
+        let slot = Arc::new(Mutex::new(WatchSlot {
+            target: None,
+            watch: None,
+            debounce,
+            away: false,
+            lost: None,
+            looking: false,
+            reread: false,
+            released: 0,
+            restored: 0,
+        }));
+        let mut registry = lock(&WATCHES);
+        registry.slots.retain(|slot| slot.strong_count() > 0);
+        registry.slots.push(Arc::downgrade(&slot));
+        drop(registry);
         Self {
             guard,
             loader,
@@ -284,6 +580,7 @@ impl PreviewRefresher {
             selection: None,
             next_sequence: 0,
             debounce,
+            slot,
         }
     }
 
@@ -328,6 +625,22 @@ impl PreviewRefresher {
             .map(|selection| selection.path.as_path())
     }
 
+    /// Returns the directory watched for the current selection now.
+    #[must_use]
+    pub fn watched_directory(&self) -> Option<PathBuf> {
+        let state = lock(&self.slot);
+        state.watch.as_ref()?;
+        state.directory().map(Path::to_path_buf)
+    }
+
+    /// Returns how often a [`WatchPause`] took the watch away, and how often it
+    /// was put back, at the same path or at the one selected since.
+    #[must_use]
+    pub fn watch_pauses(&self) -> (usize, usize) {
+        let state = lock(&self.slot);
+        (state.released, state.restored)
+    }
+
     /// Returns `true` when `selection` is still current.
     #[must_use]
     pub fn is_current(&self, selection: PreviewSelection) -> bool {
@@ -342,6 +655,14 @@ impl PreviewRefresher {
     /// missing/unreadable parent only disables automatic refresh. A path outside
     /// the root is rejected by the guard.
     pub fn select(&mut self, path: impl AsRef<Path>) -> Result<PreviewSelection, PreviewError> {
+        self.select_as(path.as_ref(), false)
+    }
+
+    fn select_as(
+        &mut self,
+        path: &Path,
+        same_file: bool,
+    ) -> Result<PreviewSelection, PreviewError> {
         let path = self.guard.resolve_for_create(path)?;
         let sequence = self.next_sequence;
         self.next_sequence = self
@@ -352,14 +673,37 @@ impl PreviewRefresher {
             generation: self.generation,
             sequence,
         };
-        let active = self.start_watching(path, selection);
-        self.selection = Some(active);
+        self.watch(Some(path.clone()), same_file);
+        self.selection = Some(ActiveSelection { selection, path });
         Ok(selection)
+    }
+
+    /// Selects the new path of the selected file after it was renamed or moved:
+    /// what happened to the file while its watch was away is still reported.
+    pub fn follow(&mut self, path: impl AsRef<Path>) -> Result<PreviewSelection, PreviewError> {
+        self.select_as(path.as_ref(), true)
     }
 
     /// Clears the selection and stops watching the old path.
     pub fn clear_selection(&mut self) {
         self.selection = None;
+        self.watch(None, false);
+    }
+
+    /// Watches the directory of `target` in place of the one watched so far.
+    /// The same file at another path comes back from a pause; another file has
+    /// nothing to come back from.
+    fn watch(&self, target: Option<PathBuf>, same_file: bool) {
+        let old = {
+            let mut state = lock(&self.slot);
+            state.away &= same_file;
+            state.lost = None;
+            state.target = target;
+            state.reread = false;
+            state.watch.take()
+        };
+        drop(old);
+        attach(&self.slot);
     }
 
     /// Switches to a new root and generation, invalidating the old selection.
@@ -382,7 +726,7 @@ impl PreviewRefresher {
         self.loader = PreviewLoader::from_guard(guard.clone(), generation);
         self.guard = guard;
         self.generation = generation;
-        self.selection = None;
+        self.clear_selection();
         Ok(())
     }
 
@@ -393,14 +737,27 @@ impl PreviewRefresher {
     /// also discards stale queued events.
     pub fn poll_event(&mut self) -> Option<PreviewRefreshEvent> {
         let active = self.selection.as_ref()?;
-        let mut changed = false;
-        if let Some(events) = &active.events {
-            while let Ok(batch) = events.try_recv() {
+        let mut state = lock(&self.slot);
+        if state.is_due() {
+            state.lost = Some(Instant::now() + LOST_RETRY);
+            let slot = Arc::clone(&self.slot);
+            state.looking = thread::Builder::new()
+                .name("made-preview-watch".to_owned())
+                .spawn(move || {
+                    attach(&slot);
+                    lock(&slot).looking = false;
+                })
+                .is_ok();
+        }
+        let mut changed = std::mem::take(&mut state.reread);
+        if let Some(watch) = &state.watch {
+            while let Ok(batch) = watch.events.try_recv() {
                 if !batch.is_empty() {
                     changed = true;
                 }
             }
         }
+        drop(state);
         if !changed {
             return None;
         }
@@ -524,89 +881,6 @@ impl PreviewRefresher {
         };
         self.refresh(event.selection).map(Some)
     }
-
-    fn start_watching(&self, path: PathBuf, selection: PreviewSelection) -> ActiveSelection {
-        let Some(parent) = path.parent() else {
-            return ActiveSelection {
-                selection,
-                path,
-                events: None,
-                _watcher: None,
-                _thread: None,
-            };
-        };
-
-        if !parent.is_dir() {
-            return ActiveSelection {
-                selection,
-                path,
-                events: None,
-                _watcher: None,
-                _thread: None,
-            };
-        }
-
-        let (raw_tx, raw_rx, raw_overflow) = raw_event_channel();
-        let callback_overflow = Arc::clone(&raw_overflow);
-        let mut watcher = match notify::recommended_watcher(move |result| {
-            try_send_raw_event(&raw_tx, &callback_overflow, result);
-        }) {
-            Ok(watcher) => watcher,
-            Err(_) => {
-                return ActiveSelection {
-                    selection,
-                    path,
-                    events: None,
-                    _watcher: None,
-                    _thread: None,
-                };
-            }
-        };
-
-        if watcher.watch(parent, RecursiveMode::NonRecursive).is_err() {
-            return ActiveSelection {
-                selection,
-                path,
-                events: None,
-                _watcher: None,
-                _thread: None,
-            };
-        }
-
-        let target = path.clone();
-        let watched_parent = parent.to_path_buf();
-        let (events, thread) = start_debounce(
-            raw_rx,
-            raw_overflow,
-            self.debounce,
-            move |event| {
-                if !is_content_event(&event.kind) {
-                    // Reading the preview must not feed its own watcher.
-                    return Vec::new();
-                }
-                let relevant = event
-                    .paths
-                    .iter()
-                    .filter_map(|event_path| normalize_event_path(event_path, &watched_parent))
-                    .any(|event_path| event_path == target || event_path == watched_parent);
-                if relevant {
-                    vec![RefreshSignal]
-                } else {
-                    Vec::new()
-                }
-            },
-            |_| {},
-            || RefreshSignal,
-        );
-
-        ActiveSelection {
-            selection,
-            path,
-            events: Some(events),
-            _watcher: Some(watcher),
-            _thread: Some(thread),
-        }
-    }
 }
 
 /// Convenience alias matching the module name.
@@ -614,9 +888,105 @@ pub type PreviewRefresh = PreviewRefresher;
 
 #[cfg(test)]
 mod tests {
-    use super::is_content_event;
+    use super::{
+        attach, attach_with, is_content_event, lock, pause_watches_under, wait_for_all,
+        DirectoryWatch, PreviewRefresher,
+    };
+    use crate::root_switch::RootGeneration;
     use notify::event::{AccessKind, AccessMode, MetadataKind, ModifyKind};
     use notify::EventKind;
+    use std::fs;
+
+    /// A refresher whose watch of `a/f.txt` is about to start, and its root.
+    fn unwatched(temp: &tempfile::TempDir) -> (PreviewRefresher, std::path::PathBuf) {
+        let root = temp.path().canonicalize().unwrap();
+        for folder in ["a", "b"] {
+            fs::create_dir(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join("f.txt"), "x").unwrap();
+        }
+        let mut refresher = PreviewRefresher::new(&root, RootGeneration::INITIAL).unwrap();
+        refresher.select(root.join("a/f.txt")).unwrap();
+        drop(lock(&refresher.slot).watch.take());
+        (refresher, root)
+    }
+
+    #[test]
+    fn a_pause_that_begins_while_a_watch_starts_keeps_it_away_until_it_ends() {
+        let temp = tempfile::tempdir().unwrap();
+        let (refresher, root) = unwatched(&temp);
+        let mut pause = None;
+        attach_with(&refresher.slot, |target, debounce| {
+            let watch = DirectoryWatch::start(target, debounce);
+            pause = Some(pause_watches_under(&root.join("a")));
+            watch
+        });
+        assert_eq!(refresher.watched_directory(), None);
+        drop(pause);
+        assert_eq!(refresher.watched_directory(), Some(root.join("a")));
+        assert_eq!(refresher.watch_pauses(), (1, 1));
+    }
+
+    #[test]
+    fn a_selection_that_changes_while_a_watch_starts_is_not_watched_at_the_old_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut refresher, root) = unwatched(&temp);
+        let slot = std::sync::Arc::clone(&refresher.slot);
+        attach_with(&slot, |target, debounce| {
+            let watch = DirectoryWatch::start(target, debounce);
+            refresher.select(root.join("b/f.txt")).unwrap();
+            // As when the platform has no watch for the new place.
+            drop(lock(&slot).watch.take());
+            watch
+        });
+        assert!(lock(&slot).watch.is_none(), "a watch of `a` for `b/f.txt`");
+        // A cleared selection neither.
+        attach_with(&slot, |target, debounce| {
+            let watch = DirectoryWatch::start(target, debounce);
+            refresher.clear_selection();
+            watch
+        });
+        assert!(lock(&slot).watch.is_none());
+    }
+
+    #[test]
+    fn several_watches_are_waited_for_together() {
+        use std::time::{Duration, Instant};
+
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(held));
+        let mut threads: Vec<_> = (0..20)
+            .map(|_| {
+                let held = std::sync::Arc::clone(&held);
+                std::thread::spawn(move || {
+                    let _ = lock(&held).recv();
+                })
+            })
+            .collect();
+        // Some end, in whatever order; the others are not waited for twice.
+        threads.push(std::thread::spawn(|| {}));
+        let started = Instant::now();
+        wait_for_all(&threads, Duration::from_millis(250));
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(250), "{waited:?}");
+        assert!(waited < Duration::from_millis(2500), "{waited:?}");
+        drop(hold);
+        wait_for_all(&threads, Duration::from_secs(60));
+        assert!(threads.iter().all(std::thread::JoinHandle::is_finished));
+    }
+
+    #[test]
+    fn the_first_of_two_watches_that_start_at_once_stays() {
+        let temp = tempfile::tempdir().unwrap();
+        let (refresher, root) = unwatched(&temp);
+        drop(pause_watches_under(&root.join("b")));
+        lock(&refresher.slot).send_away();
+        attach_with(&refresher.slot, |_, _| {
+            attach(&refresher.slot);
+            None
+        });
+        assert_eq!(refresher.watched_directory(), Some(root.join("a")));
+        assert_eq!(refresher.watch_pauses(), (1, 1));
+    }
 
     #[test]
     fn access_and_metadata_events_are_not_content_changes() {

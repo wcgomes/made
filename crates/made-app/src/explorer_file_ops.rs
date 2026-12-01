@@ -50,6 +50,7 @@ use made_explorer::paths::PathGuard;
 use made_explorer::permanent_delete::{
     PermanentDelete, PermanentDeleteError, PermanentDeleteOutcome,
 };
+use made_explorer::preview_refresh::{pause_watches_under, WatchPause};
 use made_explorer::root_switch::{GenerationGate, RootGeneration};
 use made_explorer::tree::{EntryKind, TreeRow};
 use made_remote::protocol::{
@@ -830,6 +831,9 @@ struct Finished {
     generation: RootGeneration,
     work: Work,
     outcome: Outcome,
+    /// Keeps the shown files in the entry unwatched until what the operation
+    /// means for them is applied.
+    pause: Option<WatchPause>,
 }
 
 /// The waits before a rename or a move that was denied is tried again.
@@ -883,18 +887,24 @@ fn run(job: Job) -> Finished {
     } = job;
     let generation = env.generation;
     let ops = FileOps::new(env.guard.clone(), env.generation, rules);
+    let mut pause = None;
     let outcome = match &work {
         Work::Create { folder, name, kind } => Outcome::Op(match kind {
             EntryKind::Directory => ops.create_folder(folder, name),
             _ => ops.create_file(folder, name),
         }),
         Work::Rename { entry, name } => {
+            pause = Some(pause_watches_under(entry));
             Outcome::Op(past_a_passing_reader(rules, || ops.rename(entry, name)))
         }
-        Work::Move { entry, destination } => Outcome::Op(past_a_passing_reader(rules, || {
-            ops.move_entry(entry, destination)
-        })),
+        Work::Move { entry, destination } => {
+            pause = Some(pause_watches_under(entry));
+            Outcome::Op(past_a_passing_reader(rules, || {
+                ops.move_entry(entry, destination)
+            }))
+        }
         Work::Trash { entry } => {
+            pause = Some(pause_watches_under(entry));
             let mut unavailable = false;
             let outcome = ops.delete_with(entry, |path| {
                 trash(path).map_err(|error| {
@@ -910,6 +920,7 @@ fn run(job: Job) -> Finished {
             if *recheck && probe(entry) != Recoverability::Recoverable {
                 Outcome::NoLongerRecoverable
             } else {
+                pause = Some(pause_watches_under(entry));
                 Outcome::Permanent(PermanentDelete::new(env.guard, env.generation).delete(entry))
             }
         }
@@ -920,6 +931,7 @@ fn run(job: Job) -> Finished {
         generation,
         work,
         outcome,
+        pause,
     }
 }
 
@@ -973,6 +985,8 @@ pub struct ExplorerFileOps {
     /// Deletes whose dialog was dismissed while they ran: job and entry.
     background: Vec<(u64, PathBuf)>,
     effects: VecDeque<TreeEffect>,
+    /// The pauses of the operations whose effects are not applied yet.
+    pauses: Vec<WatchPause>,
     /// Row index a keyboard-opened context menu waits to anchor to.
     keyboard_menu_row: Option<usize>,
     /// The tree gets the keyboard focus back on the next frame.
@@ -1182,6 +1196,7 @@ impl ExplorerFileOps {
             drag: None,
             background: Vec::new(),
             effects: VecDeque::new(),
+            pauses: Vec::new(),
             painted: true,
             keyboard_menu_row: None,
             restore_tree_focus: false,
@@ -1314,6 +1329,7 @@ impl ExplorerFileOps {
         self.drag = None;
         self.background.clear();
         self.effects.clear();
+        self.pauses.clear();
         self.keyboard_menu_row = None;
         self.autoscroll = 0.0;
     }
@@ -1402,6 +1418,12 @@ impl ExplorerFileOps {
     /// Takes the effects of finished operations.
     pub fn take_effects(&mut self) -> Vec<TreeEffect> {
         self.effects.drain(..).collect()
+    }
+
+    /// Ends the pauses of the finished operations, once their effects are
+    /// applied: the shown files are watched again where they are now.
+    pub fn resume_watches(&mut self) {
+        self.pauses.clear();
     }
 
     /// Whether the tree gets the keyboard focus back, once.
@@ -1770,8 +1792,10 @@ impl ExplorerFileOps {
             token,
             work,
             outcome,
+            pause,
             ..
         } = finished;
+        self.pauses.extend(pause);
         match outcome {
             Outcome::Op(outcome) => match work {
                 Work::Create { folder, name, .. } => {

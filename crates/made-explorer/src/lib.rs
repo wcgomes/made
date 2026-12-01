@@ -65,8 +65,8 @@ pub use permanent_delete::{
 };
 pub use preview::{Preview, PreviewKind, PreviewLoader, BINARY_SNIFF_LEN, PREVIEW_SIZE_LIMIT};
 pub use preview_refresh::{
-    DocumentState, PreviewError, PreviewRefresh, PreviewRefreshEvent, PreviewRefresher,
-    PreviewSelection, RefreshOutcome,
+    pause_watches_under, watched_directories_under, DocumentState, PreviewError, PreviewRefresh,
+    PreviewRefreshEvent, PreviewRefresher, PreviewSelection, RefreshOutcome, WatchPause,
 };
 pub use root_switch::{GenerationGate, RootGeneration, StaleGeneration};
 pub use save::{
