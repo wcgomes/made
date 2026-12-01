@@ -4493,6 +4493,14 @@ def wait_for(path, timeout=20):
         time.sleep(0.05)
 
 
+def text_or_none(path):
+    """What `path` holds, or None in the gap where git removed it to write it."""
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return None
+
+
 RESTORE_PATTERN = "*' restore --worktree '*"
 
 
@@ -4569,7 +4577,7 @@ def discard_close(h, fx, workspace):
             raise AssertionError('the close did not say that git continues')
         (slow / 'release').write_text('')
         deadline = time.monotonic() + 20
-        while (work / 'a').read_text() != 'a\n':
+        while text_or_none(work / 'a') != 'a\n':
             if time.monotonic() > deadline:
                 raise TimeoutError('git did not finish after the close')
             time.sleep(0.1)

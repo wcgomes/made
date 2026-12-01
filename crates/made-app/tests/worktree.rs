@@ -2740,8 +2740,8 @@ mod discard_ops {
         held.open();
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            // Git removes its lock after it wrote the file.
-            if fs::read_to_string(main.join("README.md")).unwrap() == "# fixture\n"
+            // Git removes the file before it writes it, and its lock after.
+            if fs::read_to_string(main.join("README.md")).is_ok_and(|text| text == "# fixture\n")
                 && !main.join(".git/index.lock").exists()
             {
                 break;
