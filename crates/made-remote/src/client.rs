@@ -85,6 +85,10 @@ struct State {
     /// The requests that say which root the server keeps for a document, until
     /// the root has changed.
     declared: HashSet<u64>,
+    /// The root generation the server named when it refused a root request as
+    /// stale: it changed the root and its answer was lost. Only what selects
+    /// the next root goes out under it, until that root is set.
+    server_generation: Option<u64>,
     replies: VecDeque<WireEnvelope>,
     roots: VecDeque<RootResolution>,
     sessions: VecDeque<WireEnvelope>,
@@ -110,6 +114,7 @@ impl State {
         self.abandoned.clear();
         self.terminal_pending.clear();
         self.declared.clear();
+        self.server_generation = None;
         self.replies.clear();
         self.roots.clear();
         self.sessions.clear();
@@ -155,6 +160,23 @@ impl State {
             .ok_or(ProtocolError::Limit)?;
         Ok(self.internal_id)
     }
+    /// Who a request is from. What selects a root, with what is said about the
+    /// root it leaves, is of the generation the server is at; everything else
+    /// is of the root this client holds, and refused by the server otherwise.
+    fn request_identity(&self, operation: &Operation) -> Identity {
+        let mut identity = self.identity.clone();
+        if let Some(generation) = self.server_generation.filter(|_| {
+            matches!(
+                operation,
+                Operation::RootSelect { .. }
+                    | Operation::RetainRoot { .. }
+                    | Operation::ReleaseRoot
+            )
+        }) {
+            identity.generation = generation;
+        }
+        identity
+    }
     fn submit(
         &mut self,
         frame: WireEnvelope,
@@ -162,7 +184,9 @@ impl State {
         now: Instant,
     ) -> Result<(), ProtocolError> {
         if !self.connected
-            || !frame.identity.matches(&self.identity)
+            || !frame
+                .identity
+                .matches(&self.request_identity(&frame.operation))
             || frame.request_id <= self.external_id
             || frame.request_id >= (1u64 << 63)
         {
@@ -251,7 +275,9 @@ impl State {
                                 identity: frame.identity.clone(),
                                 request_id: frame.request_id,
                                 result: Err(*code),
-                                generation: frame.identity.generation,
+                                generation: self
+                                    .server_generation
+                                    .unwrap_or(frame.identity.generation),
                             })
                         }
                         Operation::SessionState | Operation::Focus { .. } => {
@@ -416,6 +442,22 @@ impl State {
         if self.replies.len() >= MAX_QUEUED_CHUNKS {
             return Err(ProtocolError::Limit);
         }
+        if let Some(pending) = self.pending.get(&frame.request_id) {
+            if frame.identity.generation > self.identity.generation
+                && matches!(
+                    frame.operation,
+                    Operation::Error {
+                        code: ErrorCode::Stale
+                    }
+                )
+                && matches!(
+                    pending.request.operation,
+                    Operation::RootSelect { .. } | Operation::RootValidate { .. }
+                )
+            {
+                self.server_generation = Some(frame.identity.generation);
+            }
+        }
         let mut correlated = frame;
         if let Some(pending) = self.pending.get(&correlated.request_id) {
             // A root change must not leave the in-flight heartbeat Ack unmatched.
@@ -442,6 +484,13 @@ impl State {
             };
         };
         pending.progress.accept(&correlated)?;
+        if matches!(
+            pending.request.operation,
+            Operation::RetainRoot { .. } | Operation::ReleaseRoot
+        ) {
+            // Asked under the generation the server is at, for this client's.
+            correlated.identity.generation = self.identity.generation;
+        }
         let done = pending.progress.is_done();
         if done {
             pending.progress.finish()?;
@@ -581,6 +630,7 @@ impl RemoteClient {
             abandoned: VecDeque::new(),
             terminal_pending: HashSet::new(),
             declared: HashSet::new(),
+            server_generation: None,
             replies: VecDeque::new(),
             roots: VecDeque::new(),
             sessions: VecDeque::new(),
@@ -621,7 +671,7 @@ impl RemoteClient {
             .external_id
             .checked_add(1)
             .ok_or(ProtocolError::Limit)?;
-        let frame = WireEnvelope::new(state.identity.clone(), id, operation);
+        let frame = WireEnvelope::new(state.request_identity(&operation), id, operation);
         state.submit(frame, grant, Instant::now())?;
         Ok(id)
     }
@@ -674,6 +724,7 @@ impl RemoteClient {
         state.roots.clear();
         state.sessions.clear();
         state.root = root;
+        state.server_generation = None;
         state.identity.generation = generation;
         Ok(())
     }
@@ -1085,6 +1136,27 @@ mod tests {
             view_directory: None,
             sessions: Vec::new(),
         }
+    }
+
+    /// The generation a server named is of its connection.
+    #[test]
+    fn the_generation_a_server_named_goes_with_the_connection() {
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client = RemoteClient::new(NullStream, identity(), root.clone()).unwrap();
+        let operation = Operation::RootSelect { path: root.clone() };
+        let id = client.request(operation.clone(), Some(&root)).unwrap();
+        let mut state = client.state.lock().unwrap();
+        let named = Identity {
+            generation: 4,
+            ..state.identity.clone()
+        };
+        let stale = Operation::Error {
+            code: ErrorCode::Stale,
+        };
+        state.receive(WireEnvelope::new(named, id, stale)).unwrap();
+        assert_eq!(state.request_identity(&operation).generation, 4);
+        state.disconnect();
+        assert_eq!(state.request_identity(&operation).generation, 1);
     }
 
     #[test]

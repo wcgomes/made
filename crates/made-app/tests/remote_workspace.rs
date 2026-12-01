@@ -3648,6 +3648,7 @@ mod editing {
         assert!(workspace.next_command().is_none());
         // An older helper is never sent either; nor a lost connection.
         let mut old = model(2);
+        old.set_features(RemoteFeatures::default());
         assert_eq!(
             old.retain_root(old.owning_root()),
             Err(ActionError::NeedsUpdatedHelper)
@@ -3742,13 +3743,621 @@ mod editing {
             root_frames(&mut workspace),
             ["retain 1", "release", "retain 1", "select /project/last"]
         );
+    }
+
+    /// Select `root` and take the request, which is then on its way.
+    fn selecting(workspace: &mut RemoteWorkspace, root: &str) -> WireEnvelope {
+        workspace.select_root(path(root)).unwrap();
+        let mut selects = std::iter::from_fn(|| workspace.next_command())
+            .filter(|request| matches!(request.operation, Operation::RootSelect { .. }));
+        let select = selects.next().expect("the root is selected");
+        assert!(selects.next().is_none());
+        select
+    }
+
+    /// What the client hands over for an answer to a root request.
+    fn resolved(
+        workspace: &mut RemoteWorkspace,
+        request: &WireEnvelope,
+        result: Result<RemotePath, ErrorCode>,
+        generation: u64,
+    ) -> Result<Option<RemoteResult>, made_remote::protocol::ProtocolError> {
+        workspace.accept_root(made_remote::protocol::RootResolution {
+            identity: request.identity.clone(),
+            request_id: request.request_id,
+            result,
+            generation,
+        })
+    }
+
+    fn selected(workspace: &mut RemoteWorkspace, request: &WireEnvelope) {
+        let Operation::RootSelect { path } = &request.operation else {
+            panic!("{:?}", request.operation)
+        };
+        let generation = workspace.identity().generation + 1;
+        resolved(workspace, request, Ok(path.clone()), generation).unwrap();
+    }
+
+    fn root_of(workspace: &RemoteWorkspace) -> String {
+        String::from_utf8_lossy(workspace.root().as_bytes()).into_owned()
+    }
+
+    fn drained(workspace: &mut RemoteWorkspace) -> Vec<WireEnvelope> {
+        std::iter::from_fn(|| workspace.next_command()).collect()
+    }
+
+    fn reads(requests: &[WireEnvelope]) -> bool {
+        requests
+            .iter()
+            .any(|request| matches!(request.operation, Operation::List { .. }))
+    }
+
+    /// The server refuses what is sent under the root it left: one change is
+    /// answered before the next is sent, and only the last one asked for is.
+    #[test]
+    fn a_root_change_waits_for_the_one_on_its_way_and_the_last_one_wins() {
+        let mut workspace = capable(1);
+        let first = selecting(&mut workspace, "/a");
+        for root in ["/b", "/c", "/d", "/e"] {
+            workspace.select_root(path(root)).unwrap();
+            assert!(drained(&mut workspace).is_empty(), "{root} waits");
+        }
+        assert!(!workspace.root_settled());
+        assert_eq!(
+            workspace.projection().requested_root,
+            Some(path("/e")),
+            "the last one is what the tab is going to"
+        );
+        selected(&mut workspace, &first);
+        let sent = drained(&mut workspace);
+        assert!(!reads(&sent), "nothing is read of a root that is left");
+        let [last] = &sent[..] else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(last.operation, Operation::RootSelect { path: path("/e") });
+        assert_eq!(last.identity.generation, 2);
+        assert_eq!(workspace.projection().root_state, Freshness::Loading);
+        selected(&mut workspace, last);
+        assert_eq!(root_of(&workspace), "/e");
+        assert_eq!(workspace.projection().root_state, Freshness::Current);
+        assert!(workspace.root_settled());
+        assert!(reads(&drained(&mut workspace)));
+
+        // Back to the one on its way: there is nothing more to ask for.
+        let there = selecting(&mut workspace, "/a");
+        workspace.select_root(path("/b")).unwrap();
+        workspace.select_root(path("/a")).unwrap();
+        selected(&mut workspace, &there);
+        assert_eq!(root_of(&workspace), "/a");
+        assert_eq!(workspace.projection().root_state, Freshness::Current);
+        assert!(drained(&mut workspace)
+            .iter()
+            .all(|request| !matches!(request.operation, Operation::RootSelect { .. })));
+
+        // Back to where it was, and one that fails, do not hold up the next.
+        let away = selecting(&mut workspace, "/gone");
+        workspace.select_root(path("/a")).unwrap();
+        resolved(&mut workspace, &away, Err(ErrorCode::Unavailable), 4).unwrap();
+        let sent = drained(&mut workspace);
+        assert_eq!(sent.len(), 1);
+        selected(&mut workspace, &sent[0]);
+        assert_eq!(root_of(&workspace), "/a");
+        assert_eq!(workspace.projection().root_state, Freshness::Current);
+    }
+
+    /// What is said about the kept root while a change is on its way is of the
+    /// root after it, in order and ahead of the change that waits.
+    #[test]
+    fn what_is_said_about_the_kept_root_waits_for_the_change_on_its_way() {
+        let mut workspace = capable(1);
+        let owner = workspace.owning_root();
+        workspace.keep_document_root(Some(owner.clone()));
+        workspace.select_root(path("/project/next")).unwrap();
+        let retain = next(&mut workspace);
+        let select = next(&mut workspace);
+        assert!(matches!(retain.operation, Operation::RetainRoot { .. }));
+        feed(&mut workspace, &retain, Operation::Ack);
         workspace.keep_document_root(None);
         workspace.release_root().unwrap();
-        workspace.select_root(path("/project/next")).unwrap();
-        assert!(!workspace.root_declared(&owner));
+        workspace.select_root(path("/project/third")).unwrap();
+        workspace.retain_root(owner.clone()).unwrap();
+        assert!(workspace.next_command().is_none(), "it would be refused");
+        selected(&mut workspace, &select);
+        let sent = drained(&mut workspace);
+        assert!(sent
+            .iter()
+            .all(|request| request.identity.generation == workspace.identity().generation));
+        let [release, retain, select] = &sent[..] else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(release.operation, Operation::ReleaseRoot);
         assert_eq!(
-            root_frames(&mut workspace),
-            ["release", "select /project/next"]
+            retain.operation,
+            Operation::RetainRoot {
+                owner: owner.clone()
+            }
+        );
+        assert!(matches!(select.operation, Operation::RootSelect { .. }));
+        // Their answers are taken, and a refusal is noticed.
+        feed(&mut workspace, release, Operation::Ack);
+        feed(
+            &mut workspace,
+            retain,
+            Operation::Error {
+                code: ErrorCode::Unauthorized,
+            },
+        );
+        assert!(!workspace.root_declared(&owner));
+        selected(&mut workspace, select);
+        assert_eq!(root_of(&workspace), "/project/third");
+    }
+
+    /// What the helper can do is asked again by a root change that dropped the
+    /// answer: a root to keep waits for it, and is not refused meanwhile.
+    #[test]
+    fn a_root_to_keep_waits_for_what_the_helper_can_do() {
+        for (helper, released) in [(true, false), (false, false), (true, true)] {
+            let mut workspace = model(1);
+            let owner = workspace.owning_root();
+            workspace.keep_document_root(Some(owner.clone()));
+            let select = selecting(&mut workspace, "/project/next");
+            selected(&mut workspace, &select);
+            drained(&mut workspace);
+            workspace.retain_root(owner.clone()).unwrap();
+            assert!(!workspace.root_declared(&owner) && drained(&mut workspace).is_empty());
+            if released {
+                assert_eq!(
+                    workspace.release_root(),
+                    Err(ActionError::NeedsUpdatedHelper)
+                );
+            }
+            workspace.set_features(RemoteFeatures {
+                editing: helper,
+                ..RemoteFeatures::default()
+            });
+            let sent = drained(&mut workspace);
+            let sends = helper && !released;
+            assert_eq!(sent.len(), usize::from(sends));
+            assert_eq!(workspace.root_declared(&owner), sends);
+            if sends {
+                assert_eq!(sent[0].identity.generation, 2);
+                assert_eq!(sent[0].operation, Operation::RetainRoot { owner });
+            }
+            let lost = workspace.take_lost();
+            assert_eq!(lost.len(), usize::from(!helper), "{lost:?}");
+            assert!(lost.iter().all(|lost| lost.kind == ActionKind::Retain));
+        }
+    }
+
+    /// The root has changed, whatever has no room behind what waited for it:
+    /// that is asked for later, the folder the shell reported too.
+    #[test]
+    fn a_root_change_is_over_when_there_is_no_room_for_what_follows_it() {
+        for waiting in 0..9 {
+            let mut workspace = capable(1);
+            workspace.set_watch_dirs(true);
+            let select = selecting(&mut workspace, "/next");
+            for _ in 0..waiting {
+                workspace.release_root().unwrap();
+            }
+            let identity = workspace.identity().clone();
+            workspace.report_shell_cwd(&identity, path("/cd")).unwrap();
+            let there = resolved(&mut workspace, &select, Ok(path("/next")), 2);
+            assert_eq!(there, Ok(Some(RemoteResult::Root(path("/next")))));
+            assert_eq!(workspace.identity().generation, 2, "{waiting}");
+            assert_eq!(workspace.projection().root_state, Freshness::Current);
+            let mut sent = Vec::new();
+            if waiting > 2 {
+                // Not tried over and over while there is no room.
+                let unanswered = drained(&mut workspace);
+                workspace.expire(Instant::now()).unwrap();
+                assert!(drained(&mut workspace).is_empty(), "{waiting}");
+                for request in unanswered.into_iter().rev() {
+                    workspace.requeue(request);
+                }
+            }
+            for round in 0..6 {
+                for request in drained(&mut workspace) {
+                    let answer = match &request.operation {
+                        Operation::Cancel { .. } => continue,
+                        Operation::ReleaseRoot => Operation::Ack,
+                        Operation::WatchDir { path } => Operation::Changed { path: path.clone() },
+                        _ => Operation::Error {
+                            code: ErrorCode::Unavailable,
+                        },
+                    };
+                    assert_eq!(request.identity.generation, 2);
+                    sent.push(request.operation.clone());
+                    if !matches!(request.operation, Operation::RootValidate { .. }) {
+                        feed(&mut workspace, &request, answer);
+                    }
+                }
+                workspace.expire(Instant::now()).unwrap();
+                if round > 2 {
+                    assert!(drained(&mut workspace).is_empty(), "{waiting} {round}");
+                }
+            }
+            let count =
+                |what: fn(&Operation) -> bool| sent.iter().filter(|sent| what(sent)).count();
+            assert_eq!(
+                count(|sent| matches!(sent, Operation::RootValidate { .. })),
+                1
+            );
+            assert!(count(|sent| matches!(sent, Operation::List { .. })) >= 1);
+            assert!(count(|sent| matches!(sent, Operation::GitRead { .. })) >= 8);
+            assert!(count(|sent| matches!(sent, Operation::SessionState)) >= 1);
+        }
+    }
+
+    /// A view with no usable folder ends the follow: the folder the shell
+    /// reported meanwhile is asked about all the same.
+    #[test]
+    fn a_folder_reported_during_a_change_that_is_given_up_is_asked_about() {
+        let mut workspace = capable(1);
+        let _select = selecting(&mut workspace, "/a");
+        let identity = workspace.identity().clone();
+        workspace.report_shell_cwd(&identity, path("/cd")).unwrap();
+        assert!(drained(&mut workspace).is_empty());
+        let mut snapshot = active_snapshot(1, "/a");
+        snapshot.sessions[0].directory = None;
+        let event = Operation::SessionSnapshot { snapshot };
+        workspace
+            .accept_session_event(WireEnvelope::new(identity, 1, event))
+            .unwrap();
+        assert!(drained(&mut workspace)
+            .iter()
+            .any(|sent| sent.operation == Operation::RootValidate { path: path("/cd") }));
+    }
+
+    /// A change that is not answered holds the one that waits for it only so
+    /// long; one nothing waits for has the time of a slow server.
+    #[test]
+    fn a_root_change_that_is_not_answered_holds_the_next_one_only_so_long() {
+        use made_remote::protocol::RPC_TIMEOUT;
+        let now = Instant::now();
+        // Nothing waits: a slow answer is taken, and what is kept open has not
+        // run out of time with it.
+        let mut workspace = capable(1);
+        let owner = workspace.owning_root();
+        let change = selecting(&mut workspace, "/slow");
+        workspace.retain_root(owner.clone()).unwrap();
+        let said = Instant::now();
+        std::thread::sleep(Duration::from_millis(30));
+        let late = now + 2 * RPC_BOUND;
+        assert!(workspace.expire(late).unwrap().is_empty());
+        assert!(drained(&mut workspace).is_empty());
+        selected(&mut workspace, &change);
+        let retain = next(&mut workspace);
+        assert_eq!(retain.operation, Operation::RetainRoot { owner });
+        // From here on it has.
+        let held = said + RPC_BOUND + Duration::from_millis(15);
+        assert!(!workspace.expire(held).unwrap().contains(&retain.request_id));
+        let ended = workspace.expire(Instant::now() + RPC_BOUND).unwrap();
+        assert!(ended.contains(&retain.request_id));
+        assert_eq!(root_of(&workspace), "/slow");
+
+        // The server took it, or did not, or is an older one that names no
+        // generation; a document is kept open meanwhile.
+        for (took, names) in [(true, true), (false, true), (true, false)] {
+            let mut workspace = capable(1);
+            let owner = workspace.owning_root();
+            let first = selecting(&mut workspace, "/a");
+            workspace.keep_document_root(Some(owner.clone()));
+            workspace.retain_root(owner.clone()).unwrap();
+            workspace.select_root(path("/b")).unwrap();
+            workspace.select_root(path("/c")).unwrap();
+            let soon = now + RPC_BOUND - Duration::from_secs(1);
+            assert!(workspace.expire(soon).unwrap().is_empty());
+            assert!(drained(&mut workspace).is_empty());
+            let ended = workspace.expire(Instant::now() + RPC_BOUND).unwrap();
+            assert_eq!(ended, [first.request_id]);
+            let mut sent = drained(&mut workspace);
+            sent.retain(|sent| !matches!(sent.operation, Operation::Cancel { .. }));
+            let [select] = &sent[..] else {
+                panic!("what is kept is said once it is known where: {sent:?}")
+            };
+            assert_eq!(select.operation, Operation::RootSelect { path: path("/c") });
+            assert!(!workspace.root_settled());
+            // What the first one answers after that is nothing.
+            assert!(resolved(&mut workspace, &first, Ok(path("/a")), 2).is_err());
+            assert_eq!(root_of(&workspace), "/project");
+            if !names {
+                resolved(&mut workspace, select, Err(ErrorCode::Stale), 1).unwrap();
+                assert_eq!(
+                    workspace.projection().root_state,
+                    Freshness::Unavailable(ErrorCode::Stale)
+                );
+                assert!(!reads(&drained(&mut workspace)));
+                continue;
+            }
+            let retain = Operation::RetainRoot {
+                owner: owner.clone(),
+            };
+            let generation = if took {
+                resolved(&mut workspace, select, Err(ErrorCode::Stale), 2).unwrap();
+                let sent = drained(&mut workspace);
+                let [kept, again] = &sent[..] else {
+                    panic!("{sent:?}")
+                };
+                assert_eq!(kept.operation, retain);
+                assert_eq!(again.operation, select.operation);
+                feed(&mut workspace, kept, Operation::Ack);
+                resolved(&mut workspace, again, Ok(path("/c")), 3).unwrap();
+                3
+            } else {
+                selected(&mut workspace, select);
+                let sent = drained(&mut workspace);
+                assert_eq!(sent[0].operation, retain);
+                assert_eq!(sent[0].identity.generation, 2);
+                feed(&mut workspace, &sent[0], Operation::Ack);
+                2
+            };
+            assert!(workspace.root_declared(&owner));
+            assert_eq!(workspace.identity().generation, generation);
+            assert_eq!(root_of(&workspace), "/c");
+            assert_eq!(workspace.projection().root_state, Freshness::Current);
+            assert!(workspace.take_lost().is_empty());
+        }
+
+        // Not answered for ever either: what is kept is not held with it.
+        let mut workspace = capable(1);
+        let owner = workspace.owning_root();
+        selecting(&mut workspace, "/a");
+        workspace.retain_root(owner).unwrap();
+        workspace.select_root(path("/b")).unwrap();
+        workspace.expire(Instant::now() + RPC_BOUND).unwrap();
+        drained(&mut workspace);
+        workspace.expire(Instant::now() + RPC_TIMEOUT).unwrap();
+        assert_eq!(
+            workspace.projection().root_state,
+            Freshness::Unavailable(ErrorCode::Timeout)
+        );
+        let last = selecting(&mut workspace, "/d");
+        resolved(&mut workspace, &last, Err(ErrorCode::Stale), 2).unwrap();
+        let last = drained(&mut workspace).pop().unwrap();
+        resolved(&mut workspace, &last, Ok(path("/d")), 3).unwrap();
+        assert_eq!(root_of(&workspace), "/d");
+    }
+
+    /// A server that says which generation it is at took a root change whose
+    /// answer was lost: the root is selected again under it. One that does not
+    /// say, as an older one, leaves the tab as it was: unavailable.
+    #[test]
+    fn a_stale_refusal_that_names_the_generation_selects_the_root_again() {
+        let stale = Err(ErrorCode::Stale);
+        let mut workspace = capable(1);
+        let first = selecting(&mut workspace, "/a");
+        resolved(&mut workspace, &first, stale.clone(), 7).unwrap();
+        let sent = drained(&mut workspace);
+        let [again] = &sent[..] else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(again.operation, first.operation);
+        let there = Ok(path("/a"));
+        resolved(&mut workspace, again, there, 8).unwrap();
+        assert_eq!(root_of(&workspace), "/a");
+        assert_eq!(workspace.identity().generation, 8);
+        assert_eq!(workspace.projection().root_state, Freshness::Current);
+        drained(&mut workspace);
+
+        // Not for ever, whatever it names.
+        let mut request = selecting(&mut workspace, "/b");
+        for generation in 9..12 {
+            resolved(&mut workspace, &request, stale.clone(), generation).unwrap();
+            let mut sent = drained(&mut workspace);
+            assert_eq!(sent.len(), 1, "{generation}");
+            request = sent.remove(0);
+        }
+        resolved(&mut workspace, &request, stale.clone(), 12).unwrap();
+        assert!(drained(&mut workspace).is_empty());
+        assert_eq!(
+            workspace.projection().root_state,
+            Freshness::Unavailable(ErrorCode::Stale)
+        );
+        assert!(workspace.root_settled());
+
+        // An older server names nothing.
+        let mut workspace = capable(1);
+        let first = selecting(&mut workspace, "/a");
+        resolved(&mut workspace, &first, stale, 1).unwrap();
+        assert!(drained(&mut workspace).is_empty());
+        assert_eq!(
+            workspace.projection().root_state,
+            Freshness::Unavailable(ErrorCode::Stale)
+        );
+        assert!(workspace.root_settled());
+    }
+
+    /// The connection is lost while a root is selected, and back.
+    #[test]
+    fn a_root_change_lost_with_the_connection_ends_where_it_was_going() {
+        let stale = || Err(ErrorCode::Stale);
+        let reattached = |workspace: &mut RemoteWorkspace| {
+            workspace.disconnect();
+            let epoch = workspace.identity().epoch + 1;
+            workspace.reattach(epoch).unwrap();
+            features(workspace);
+            let sent = drained(workspace);
+            let [validate] = &sent[..] else {
+                panic!("{sent:?}")
+            };
+            assert!(matches!(validate.operation, Operation::RootValidate { .. }));
+            validate.clone()
+        };
+        // The server took it, and another one was waiting or not; also when
+        // the connection is lost again before the root is settled.
+        for (waiting, target) in [(None, "/a"), (Some("/b"), "/b")] {
+            for losses in 1..4 {
+                let mut workspace = capable(1);
+                let owner = workspace.owning_root();
+                workspace.keep_document_root(Some(owner.clone()));
+                selecting(&mut workspace, "/a");
+                if let Some(root) = waiting {
+                    workspace.select_root(path(root)).unwrap();
+                }
+                for loss in 1..=losses {
+                    let validate = reattached(&mut workspace);
+                    resolved(&mut workspace, &validate, stale(), 1 + loss).unwrap();
+                }
+                let sent = drained(&mut workspace);
+                let [retain, select] = &sent[..] else {
+                    panic!("{sent:?}")
+                };
+                // The root the edits are of is declared again, ahead of it.
+                assert_eq!(
+                    retain.operation,
+                    Operation::RetainRoot {
+                        owner: owner.clone()
+                    }
+                );
+                assert_eq!(
+                    select.operation,
+                    Operation::RootSelect { path: path(target) }
+                );
+                let there = Ok(path(target));
+                resolved(&mut workspace, select, there, 2 + losses).unwrap();
+                assert_eq!(root_of(&workspace), target);
+                assert_eq!(workspace.projection().root_state, Freshness::Current);
+                let sent = drained(&mut workspace);
+                assert!(reads(&sent));
+                assert!(
+                    sent.iter()
+                        .any(|request| matches!(request.operation, Operation::GrokState)),
+                    "it is the resnapshot"
+                );
+            }
+        }
+        // It never reached the server: the tab is where it was.
+        let mut workspace = capable(1);
+        selecting(&mut workspace, "/a");
+        let validate = reattached(&mut workspace);
+        resolved(&mut workspace, &validate, Ok(path("/project")), 1).unwrap();
+        assert_eq!(root_of(&workspace), "/project");
+        assert_eq!(workspace.projection().root_state, Freshness::Current);
+        assert!(drained(&mut workspace)
+            .iter()
+            .all(|request| !matches!(request.operation, Operation::RootSelect { .. })));
+        // A later loss with none on its way does not bring it back.
+        let validate = reattached(&mut workspace);
+        resolved(&mut workspace, &validate, stale(), 5).unwrap();
+        let sent = drained(&mut workspace);
+        assert_eq!(
+            sent.last().unwrap().operation,
+            Operation::RootSelect {
+                path: path("/project")
+            }
+        );
+        // An older server says nothing: unavailable, and nothing is sent.
+        let mut workspace = capable(1);
+        selecting(&mut workspace, "/a");
+        let validate = reattached(&mut workspace);
+        resolved(&mut workspace, &validate, stale(), 1).unwrap();
+        assert!(drained(&mut workspace).is_empty());
+        assert_eq!(
+            workspace.projection().root_state,
+            Freshness::Unavailable(ErrorCode::Stale)
+        );
+    }
+
+    /// An answer that cannot be used ends the change: the tab says the root is
+    /// unavailable, and another one can be selected.
+    #[test]
+    fn a_root_answer_that_cannot_be_used_leaves_no_change_under_way() {
+        for case in 0..4 {
+            let mut workspace = capable(1);
+            let request = if case == 3 {
+                workspace.disconnect();
+                workspace.reattach(2).unwrap();
+                next(&mut workspace)
+            } else {
+                selecting(&mut workspace, "/a")
+            };
+            if case == 2 {
+                // Not an answer to it at all.
+                assert!(workspace.accept(reply(&request, Operation::Ack)).is_err());
+            } else {
+                let (result, generation) = match case {
+                    0 => (Ok(path("/elsewhere")), 2),
+                    1 => (Ok(path("/a")), 0),
+                    _ => (Ok(path("/elsewhere")), 1),
+                };
+                assert!(resolved(&mut workspace, &request, result, generation).is_err());
+            }
+            assert_eq!(
+                workspace.projection().root_state,
+                Freshness::Unavailable(ErrorCode::InvalidRequest),
+                "{case}"
+            );
+            assert!(workspace.root_settled(), "{case}");
+            assert_eq!(root_of(&workspace), "/project");
+            let again = selecting(&mut workspace, "/b");
+            selected(&mut workspace, &again);
+            assert_eq!(root_of(&workspace), "/b");
+            assert_eq!(workspace.projection().root_state, Freshness::Current);
+        }
+    }
+
+    /// A folder the shell reports while the root changes is asked about when
+    /// the change is over, and the last one reported is followed.
+    #[test]
+    fn a_burst_of_shell_folders_settles_on_the_last_one() {
+        let mut workspace = capable(1);
+        let report = |workspace: &mut RemoteWorkspace, folder: &str| {
+            let identity = workspace.identity().clone();
+            workspace.report_shell_cwd(&identity, path(folder)).unwrap();
+        };
+        let validate = |workspace: &mut RemoteWorkspace| {
+            let mut sent = drained(workspace);
+            sent.retain(|request| matches!(request.operation, Operation::RootValidate { .. }));
+            assert!(sent.len() <= 1);
+            sent.pop()
+        };
+        report(&mut workspace, "/1");
+        let asked = validate(&mut workspace).expect("at once");
+        resolved(&mut workspace, &asked, Ok(path("/1")), 1).unwrap();
+        let select = next(&mut workspace);
+        for folder in ["/2", "/3", "/4"] {
+            report(&mut workspace, folder);
+            assert!(validate(&mut workspace).is_none(), "it would be refused");
+        }
+        selected(&mut workspace, &select);
+        let asked = validate(&mut workspace).expect("the last one is asked about");
+        assert_eq!(
+            asked.operation,
+            Operation::RootValidate { path: path("/4") }
+        );
+        assert_eq!(asked.identity.generation, 2);
+        resolved(&mut workspace, &asked, Ok(path("/4")), 2).unwrap();
+        let select = drained(&mut workspace)
+            .into_iter()
+            .find(|request| matches!(request.operation, Operation::RootSelect { .. }))
+            .unwrap();
+        selected(&mut workspace, &select);
+        assert_eq!(root_of(&workspace), "/4");
+        assert_eq!(workspace.shell_cwd(), Some(&path("/4")));
+        assert!(validate(&mut workspace).is_none(), "it was answered");
+        // One that was asked about when the root began to change, and one
+        // after a change that failed.
+        report(&mut workspace, "/5");
+        let select = selecting(&mut workspace, "/a");
+        selected(&mut workspace, &select);
+        let asked = validate(&mut workspace).expect("asked about again");
+        assert_eq!(
+            asked.operation,
+            Operation::RootValidate { path: path("/5") }
+        );
+        let select = selecting(&mut workspace, "/gone");
+        resolved(&mut workspace, &select, Err(ErrorCode::Unavailable), 4).unwrap();
+        assert!(validate(&mut workspace).is_some());
+        // Refused as stale by a server that is ahead: after the root.
+        report(&mut workspace, "/6");
+        let asked = validate(&mut workspace).unwrap();
+        resolved(&mut workspace, &asked, Err(ErrorCode::Stale), 9).unwrap();
+        let select = drained(&mut workspace).pop().unwrap();
+        resolved(&mut workspace, &select, Ok(path("/a")), 10).unwrap();
+        assert_eq!(
+            validate(&mut workspace).unwrap().operation,
+            Operation::RootValidate { path: path("/6") }
         );
     }
 

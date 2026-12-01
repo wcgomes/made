@@ -4535,29 +4535,30 @@ mod discard {
         }
         let mut peer = Peer::start(
             |workspace| {
-                let source = workspace.parent().unwrap().join("source");
-                repository(&source, &["f", "h"]);
-                run(&source, &["config", "uploadpack.allowFilter", "true"]);
-                fs::remove_dir(workspace).unwrap();
-                run(
-                    workspace.parent().unwrap(),
-                    &[
-                        "clone",
-                        "-q",
-                        "--no-checkout",
-                        "--filter=blob:none",
-                        &format!("file://{}", source.display()),
-                        "work",
-                    ],
-                );
-                run(workspace, &["read-tree", "HEAD"]);
+                // A partial clone that never fetched its contents. Not a real
+                // clone: before git 2.34 writing its index fetches them again.
+                repository(workspace, &["f", "h"]);
+                for path in ["HEAD:f", "HEAD:h"] {
+                    let id = run(workspace, &["rev-parse", path]);
+                    let id = String::from_utf8(id).unwrap();
+                    let (folder, file) = id.trim().split_at(2);
+                    fs::remove_file(workspace.join(".git/objects").join(folder).join(file))
+                        .unwrap();
+                }
                 write(workspace, "f", "edited\n");
                 write(workspace, "h", "staged\n");
                 run(workspace, &["add", "h"]);
                 write(workspace, "h", "edited\n");
-                run(workspace, &["config", "remote.origin.url", "x"]);
-                run(workspace, &["config", "remote.origin.vcs", "evil"]);
-                run(workspace, &["config", "protocol.evil.allow", "always"]);
+                for (key, value) in [
+                    ("core.repositoryformatversion", "1"),
+                    ("extensions.partialClone", "origin"),
+                    ("remote.origin.promisor", "true"),
+                    ("remote.origin.url", "x"),
+                    ("remote.origin.vcs", "evil"),
+                    ("protocol.evil.allow", "always"),
+                ] {
+                    run(workspace, &["config", key, value]);
+                }
             },
             |base, supervisor| {
                 let helper = base.join("git-remote-evil");
@@ -4581,6 +4582,17 @@ mod discard {
             },
         );
         let root = peer.root.clone();
+        // Control: the same git without Made's allowlist runs the helper.
+        let ran = peer.base().join("ran");
+        let _ = Command::new(peer.base().join("wrapped-git.sh"))
+            .arg("-C")
+            .arg(&root)
+            .args(["-c", "protocol.allow=never", "cat-file", "-e", "HEAD:f"])
+            .env_remove("GIT_ALLOW_PROTOCOL")
+            .output()
+            .unwrap();
+        assert!(ran.exists(), "control: the helper runs");
+        fs::remove_file(&ran).unwrap();
         let rows = peer.recorded(&lettered(&[("f", 'M'), ("h", 'M')]));
         let results = peer.write(DiscardVerb::Restore, &rows);
         assert!(matches!(
@@ -5930,6 +5942,92 @@ mod rendered_documents {
         tab.close();
     }
 
+    /// A refusal as stale says which generation the tab is at: a root can be
+    /// selected under it, and it is all that says so. What is asked of the old
+    /// root stays refused, and another connection learns nothing.
+    #[test]
+    fn a_stale_refusal_names_the_generation_and_lets_nothing_of_the_old_root_in() {
+        if isolated(
+            "rendered_documents::a_stale_refusal_names_the_generation_and_lets_nothing_of_the_old_root_in",
+        ) {
+            return;
+        }
+        let mut tab = Tab::start(|root| fs::write(root.join("a.png"), "a").unwrap());
+        let old = tab.root.clone();
+        let next = old.parent().unwrap().join("outside");
+        fs::create_dir_all(&next).unwrap();
+        let stale = tab.identity.clone();
+        tab.select(&next);
+        let refusal = |tab: &mut Tab, identity: &Identity, operation: Operation| {
+            tab.next += 1;
+            write_envelope(
+                &mut tab.stream,
+                &WireEnvelope::new(identity.clone(), tab.next, operation),
+            )
+            .unwrap();
+            loop {
+                let frame = made_remote::supervisor::read_envelope(&mut tab.stream).unwrap();
+                if frame.request_id == tab.next {
+                    assert_eq!(
+                        frame.operation,
+                        Operation::Error {
+                            code: ErrorCode::Stale
+                        }
+                    );
+                    assert!(frame.identity.tab.authenticates(&identity.tab));
+                    assert_eq!(frame.identity.epoch, identity.epoch);
+                    return frame.identity.generation;
+                }
+            }
+        };
+        for operation in [
+            Operation::RootValidate { path: wire(&old) },
+            Operation::RootSelect { path: wire(&old) },
+            Operation::List { path: wire(&old) },
+            read_of(&old.join("a.md"), b"a.png"),
+            Operation::FileCreate {
+                folder: wire(&old),
+                name: "new.txt".to_owned(),
+                directory: false,
+            },
+            Operation::SaveBegin {
+                save_id: 1,
+                path: wire(&old.join("a.png")),
+                expected: FileVersionWire {
+                    size: 1,
+                    modified: None,
+                    hash: 1,
+                },
+                overwrite: true,
+                owner: None,
+                total: 1,
+            },
+        ] {
+            assert_eq!(refusal(&mut tab, &stale, operation), 2);
+        }
+        assert!(!old.join("new.txt").exists());
+        // Nobody else is told: not another epoch or tab of this connection.
+        for at in 0..2 {
+            let mut other = stale.clone();
+            match at {
+                0 => other.epoch += 1,
+                _ => other.tab = TabCapability::random().unwrap(),
+            }
+            let named = refusal(
+                &mut tab,
+                &other,
+                Operation::RootValidate { path: wire(&old) },
+            );
+            assert_eq!(named, stale.generation);
+        }
+        // The client that missed the answer goes on from the one it was told.
+        tab.identity.generation = 2;
+        tab.select(&old);
+        assert_eq!(tab.identity.generation, 3);
+        assert_eq!(tab.bytes(&old.join("a.png"), None), b"a");
+        tab.close();
+    }
+
     #[test]
     fn a_document_image_of_another_tab_generation_or_epoch_is_refused() {
         if isolated(
@@ -6257,8 +6355,15 @@ mod rendered_documents {
             let mut answered = Vec::new();
             let limit = Instant::now() + Duration::from_secs(30);
             let mut quiet = Instant::now();
-            while quiet.elapsed() < Duration::from_millis(700) {
-                assert!(Instant::now() < limit);
+            // Both answers first, however slow the host is, then silence.
+            let later = [first + 1, first + 2];
+            while !later.iter().all(|id| answered.contains(id))
+                || quiet.elapsed() < Duration::from_millis(700)
+            {
+                assert!(
+                    Instant::now() < limit,
+                    "{frames} frames, then {answered:?} of {later:?}"
+                );
                 let Ok(frame) = made_remote::supervisor::read_envelope(&mut tab.stream) else {
                     continue;
                 };
@@ -6278,7 +6383,6 @@ mod rendered_documents {
                 }
             }
             assert!(frames <= FEW_FRAMES, "{frames} frames");
-            assert!(answered.contains(&(first + 1)) && answered.contains(&(first + 2)));
             // Nothing follows, as it would overtake what was sent.
             assert_eq!(ended, None);
         }

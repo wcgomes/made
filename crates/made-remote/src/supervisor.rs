@@ -1530,12 +1530,7 @@ impl Supervisor {
             };
             if let Some(request) = request {
                 if !self.accept_request(&request) {
-                    self.reply(
-                        &request,
-                        Operation::Error {
-                            code: ErrorCode::Stale,
-                        },
-                    );
+                    self.refuse_stale(&request);
                 } else if is_heavy(&request.operation) {
                     self.submit_heavy(&request);
                 } else {
@@ -1611,6 +1606,23 @@ impl Supervisor {
         transport_matches(&request.identity, &self.identity)
             && (request.identity.generation == self.identity.generation
                 || generation_exempt(&request.operation))
+    }
+
+    /// The refusal of a request of another root generation. It carries the one
+    /// the tab is at, so that a client that missed the answer to a root change
+    /// can select a root again; it makes no request of the old one acceptable.
+    fn refuse_stale(&mut self, request: &WireEnvelope) {
+        let mut identity = request.identity.clone();
+        if transport_matches(&identity, &self.identity) {
+            identity.generation = self.identity.generation;
+        }
+        self.enqueue(WireEnvelope::new(
+            identity,
+            request.request_id,
+            Operation::Error {
+                code: ErrorCode::Stale,
+            },
+        ));
     }
 
     /// Whether `operation` went out as given; false when `request` got an

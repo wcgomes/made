@@ -471,6 +471,16 @@ fn rearm_shell_start(remote: &mut RemoteTab, client: &made_remote::client::Remot
     }
 }
 
+/// A root change drops what was asked under the old root, the question what the
+/// helper can do with it: it is asked again while that is not known.
+fn ask_capabilities_again(remote: &mut RemoteTab, client: &made_remote::client::RemoteClient) {
+    if remote.workspace.features().is_none() {
+        remote.capabilities_request = client
+            .request(made_remote::protocol::Operation::Capabilities, None)
+            .ok();
+    }
+}
+
 // BEGIN remote-path (AIA-02)
 /// Whether a supervisor whose `Capabilities.helper_version` is `helper`
 /// decodes the Claude Code operations. An older supervisor treats an unknown
@@ -928,6 +938,19 @@ fn remote_status_hash(projection: &crate::remote_workspace::WorkspaceProjection)
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     git.data.hash(&mut hasher);
     Some(hasher.finish())
+}
+
+/// Who the next connection of a tab speaks for, and the root it holds: the
+/// one the tab shows, which a reconnect finds where it was.
+fn attempt_identity(
+    remote: &RemoteTab,
+) -> (
+    made_remote::protocol::Identity,
+    made_remote::protocol::RemotePath,
+) {
+    let mut identity = remote.workspace.identity().clone();
+    identity.epoch = remote.client_epoch;
+    (identity, remote.workspace.root().clone())
 }
 
 /// Drop the open remote file. One kept across a root change also has its root
@@ -3714,13 +3737,20 @@ impl Workbench {
                 loading = false;
             }
         }
-        // Reading a shown document again does not take its rendering away.
-        if self
+        // Reading a shown document again does not take it away: a mark tells of
+        // it over the rendering, and nothing over the source or the message
+        // that is in its place.
+        if let Some((file, mode)) = self
             .remote_file
             .as_ref()
-            .is_some_and(|file| file.doc_mode().is_some())
+            .and_then(|file| Some((file, file.doc_mode()?)))
         {
-            loading &= !has_document;
+            let shown = self.remote_preview.document.as_ref();
+            let rendered = mode == crate::rendered_view::DocMode::Rendered
+                && shown.is_some_and(|document| {
+                    document.is_text() && (file.is_editing() || !document.lines.is_empty())
+                });
+            loading &= !has_document || rendered;
         }
         let scope = egui::Id::unique(("made-remote-preview", self.pane_id()));
         let ids = crate::explorer_view::FileViewIds {
@@ -5430,9 +5460,7 @@ impl Workbench {
             return;
         };
         let metadata = remote.snapshot.server().metadata().clone();
-        let mut identity = remote.workspace.identity().clone();
-        identity.epoch = remote.client_epoch;
-        let root = remote.workspace.launch_directory().clone();
+        let (identity, root) = attempt_identity(remote);
         let version = APP_VERSION.to_owned();
         let (tx, rx) = mpsc::channel();
         remote.client_rx = Some(rx);
@@ -5759,6 +5787,7 @@ impl Workbench {
                             rearm_claude_state(remote, &client);
                             // END remote-path
                             rearm_shell_start(remote, &client);
+                            ask_capabilities_again(remote, &client);
                         }
                     }
                 }
@@ -5902,6 +5931,7 @@ impl Workbench {
                     // BEGIN remote-path (AIA-02)
                     rearm_claude_state(remote, &client);
                     // END remote-path
+                    ask_capabilities_again(remote, &client);
                 }
                 match client.request(operation.clone(), grant.as_ref()) {
                     Ok(client_id) => {
@@ -14906,13 +14936,11 @@ mod tests {
             }
             use crate::remote_workspace::Freshness;
             let mut bench = ready_bench();
-            // The safety net runs over a root that was read.
-            bench
-                .workbench
-                .remote_workspace_mut()
-                .unwrap()
-                .begin_resnapshot()
-                .unwrap();
+            // The safety net runs over a root that was read, when it is told to.
+            let never = Duration::from_secs(86_400);
+            let workspace = bench.workbench.remote_workspace_mut().unwrap();
+            workspace.begin_resnapshot().unwrap();
+            workspace.set_safety_net(never, never);
             let pic = remote_path("/home/vscode/deep/pic.png");
             bench.workbench.start_remote_file(pic.clone());
             let png = made_platform::ClipboardImage::new(37, 23, vec![0x7F; 37 * 23 * 4])
@@ -15001,6 +15029,9 @@ mod tests {
                 || shown(&mut bench).1.is_empty()
             {
                 assert!(Instant::now() < deadline, "the picture was never shown");
+                // Its bytes may come after the preview that was waited for.
+                bench.pump();
+                bench.workbench.process_remote_file();
                 shown(&mut bench);
                 thread::sleep(Duration::from_millis(5));
             }
@@ -15009,12 +15040,10 @@ mod tests {
             assert_eq!(picture.len(), 1);
             assert_eq!(picture[0].1, egui::vec2(37.0, 23.0));
             let start = Instant::now();
+            let workspace = bench.workbench.remote_workspace_mut().unwrap();
+            workspace.set_safety_net(Duration::from_secs(3), Duration::from_secs(15));
             for seconds in [0, 3] {
-                bench
-                    .workbench
-                    .remote_workspace_mut()
-                    .unwrap()
-                    .refresh_safety_net(start + Duration::from_secs(seconds));
+                workspace.refresh_safety_net(start + Duration::from_secs(seconds));
             }
             // Stale, and the same picture under it, as long as it is.
             for _ in 0..20 {
@@ -17315,6 +17344,8 @@ mod tests {
                 /// Root checks, and questions what the helper can do, that are
                 /// not answered yet.
                 held_roots: Option<Vec<WireEnvelope>>,
+                /// Reads of a file that are not answered yet.
+                held_reads: Option<Vec<WireEnvelope>>,
                 asked: Vec<WireEnvelope>,
                 sent: Vec<Operation>,
                 output: egui::FullOutput,
@@ -17354,6 +17385,7 @@ mod tests {
                         links: VecDeque::new(),
                         images: BTreeMap::new(),
                         held_roots: None,
+                        held_reads: None,
                         asked: Vec::new(),
                         sent: Vec::new(),
                         output: egui::FullOutput::default(),
@@ -17384,6 +17416,14 @@ mod tests {
                         relative.and_then(|name| files.get(name).cloned())
                     };
                     let operation = match &frame.operation {
+                        Operation::Preview { .. }
+                        | Operation::Refresh { .. }
+                        | Operation::DocumentOpen { .. }
+                            if self.held_reads.is_some() =>
+                        {
+                            self.held_reads.as_mut().unwrap().push(frame.clone());
+                            return;
+                        }
                         Operation::Preview { path } | Operation::Refresh { path } => {
                             let found = text(path, &self.files);
                             Operation::PreviewResult {
@@ -17904,6 +17944,164 @@ mod tests {
                     thread::sleep(Duration::from_millis(1));
                 }
                 assert!(!docs.text().contains("Before"));
+            }
+
+            /// A frame is a sixtieth of a second for egui.
+            #[test]
+            fn a_document_read_again_for_long_has_a_mark_and_nothing_moves() {
+                if isolated("a_document_read_again_for_long_has_a_mark_and_nothing_moves") {
+                    return;
+                }
+                fn mark(docs: &Docs) -> Option<egui::Rect> {
+                    let pane = docs.bench.workbench.pane_id();
+                    let focus =
+                        egui::Id::unique(("made-remote-preview", pane)).with("preview-focus");
+                    let mark = docs.ctx.read_response(focus.with("reading"));
+                    mark.map(|mark| mark.rect)
+                }
+                /// Every text of the window and where it is.
+                fn texts(docs: &Docs) -> Vec<(String, egui::Pos2)> {
+                    let shapes = docs.output.shapes.iter();
+                    shapes
+                        .filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text) => {
+                                Some((text.galley.job.text.clone(), text.pos))
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                }
+                fn read_again(docs: &mut Docs) {
+                    docs.held_reads = Some(Vec::new());
+                    docs.workspace().refresh_preview().unwrap();
+                }
+                fn answered(docs: &mut Docs) {
+                    for frame in docs.held_reads.take().unwrap() {
+                        docs.answer(&frame);
+                    }
+                }
+                /// `frames` in which nothing moves, the mark from a second on
+                /// when it is `marked`.
+                fn unmoved(docs: &mut Docs, frames: u32, marked: bool) {
+                    let before = texts(docs);
+                    for frame in 1..=frames {
+                        docs.frame(Vec::new());
+                        assert_eq!(texts(docs), before, "frame {frame}");
+                        // Of this frame or the one before it.
+                        if marked && frame > 65 {
+                            assert!(mark(docs).is_some(), "frame {frame}");
+                        } else if !marked || frame < 60 {
+                            assert_eq!(mark(docs), None, "frame {frame}");
+                        }
+                    }
+                }
+                /// Neither the mark nor the line that a file is loaded.
+                fn over(docs: &mut Docs) {
+                    docs.frame(Vec::new());
+                    docs.until("the mark to go", |docs| mark(docs).is_none());
+                    docs.rest();
+                    assert!(!docs.text().contains("Loading preview"));
+                    unmoved(docs, 90, false);
+                    // The bounded poll of the tab, and no paint before it.
+                    let wake = docs.output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                    assert!(wake >= Duration::from_millis(30), "{wake:?}");
+                }
+                let mut docs = Docs::new(&[("notes.md", "# Before\n"), ("empty.md", "")]);
+                docs.open("notes.md");
+                unmoved(&mut docs, 90, false);
+                // Read again with the same text, and with another.
+                for text in ["# Before\n", "# After\n"] {
+                    docs.files.insert("notes.md".to_owned(), text.to_owned());
+                    read_again(&mut docs);
+                    unmoved(&mut docs, 150, true);
+                    let info = text_rect(&docs.output, "Markdown")
+                        .expect("the info text")
+                        .0;
+                    assert!(mark(&docs).unwrap().right() <= info.left());
+                    answered(&mut docs);
+                    let word = text.trim().trim_start_matches("# ");
+                    docs.until("the document", |docs| docs.text().contains(word));
+                    over(&mut docs);
+                }
+                // A short one has none, however many there are.
+                for _ in 0..4 {
+                    read_again(&mut docs);
+                    unmoved(&mut docs, 50, false);
+                    answered(&mut docs);
+                    over(&mut docs);
+                }
+                // The source says nothing, and the rendering takes it up.
+                docs.file().set_doc_mode(DocMode::Source);
+                docs.rest();
+                read_again(&mut docs);
+                unmoved(&mut docs, 90, false);
+                docs.file().set_doc_mode(DocMode::Rendered);
+                docs.frame(Vec::new());
+                unmoved(&mut docs, 90, true);
+                answered(&mut docs);
+                over(&mut docs);
+                // Read again while it is hidden.
+                read_again(&mut docs);
+                docs.bench.workbench.set_visible(false);
+                let ctx = docs.ctx.clone();
+                docs.bench.workbench.tick_remote(&ctx);
+                for frame in docs.bench.take_written() {
+                    docs.answer(&frame);
+                }
+                answered(&mut docs);
+                docs.bench.workbench.tick_remote(&ctx);
+                docs.bench.workbench.set_visible(true);
+                docs.frame(Vec::new());
+                over(&mut docs);
+                // It goes with the connection, the unsaved edits stay.
+                docs.edit("\n# Edited\n");
+                docs.rest();
+                read_again(&mut docs);
+                unmoved(&mut docs, 90, true);
+                docs.bench.workbench.fail_remote_transport();
+                docs.held_reads = None;
+                docs.rest();
+                assert_eq!(mark(&docs), None);
+                assert!(docs.text().contains("Edited"));
+                reattach(&mut docs);
+                docs.until("the preview", |docs| {
+                    docs.workspace().projection().preview.is_some()
+                });
+                over(&mut docs);
+                assert!(docs.text().contains("Edited") && docs.file().is_dirty());
+                docs.bench.workbench.close_preview();
+                docs.rest();
+                // An empty file that can be edited is rendered, one that cannot
+                // has a message in its place, which says nothing either.
+                docs.open("empty.md");
+                assert!(docs.file().is_editing());
+                read_again(&mut docs);
+                unmoved(&mut docs, 90, true);
+                answered(&mut docs);
+                over(&mut docs);
+                docs.can(Capabilities {
+                    editing: false,
+                    ..everything()
+                });
+                docs.act(crate::explorer_view::RemoteExplorerAction::OpenPreview(at(
+                    "empty.md",
+                )));
+                docs.until("the empty file", |docs| {
+                    docs.bench.workbench.remote_preview.document.is_some()
+                });
+                docs.rest();
+                assert!(!docs.file().is_editing());
+                read_again(&mut docs);
+                unmoved(&mut docs, 90, false);
+                answered(&mut docs);
+                docs.files.remove("empty.md");
+                docs.workspace().refresh_preview().unwrap();
+                docs.rest();
+                assert_eq!(docs.file().doc_mode(), Some(DocMode::Rendered));
+                read_again(&mut docs);
+                unmoved(&mut docs, 90, false);
+                answered(&mut docs);
+                over(&mut docs);
             }
 
             /// Scenario `Link to the web asks first` and, for a remote tab,
@@ -19212,19 +19410,15 @@ mod tests {
             fn reach_companion(bench: &mut RemoteBench) -> u64 {
                 let remote = bench.workbench.remote.as_mut().unwrap();
                 remote.probe = None;
-                let mut identity = bench.identity.clone();
-                identity.epoch = remote.client_epoch;
+                let (identity, root) = attempt_identity(remote);
                 let stream = FakeRemoteStream {
                     events: Arc::new(Mutex::new(VecDeque::new())),
                     written: Arc::new(Mutex::new(Vec::new())),
                     stalled: Arc::default(),
                 };
-                let client = made_remote::client::RemoteClient::new(
-                    stream.clone(),
-                    identity.clone(),
-                    bench.root.clone(),
-                )
-                .unwrap();
+                let client =
+                    made_remote::client::RemoteClient::new(stream.clone(), identity.clone(), root)
+                        .unwrap();
                 bench.stream = stream;
                 bench.identity = identity;
                 bench.workbench.arm_remote_client(client);
@@ -20816,13 +21010,6 @@ mod tests {
                 bench.workbench.poll_reconnect(Instant::now());
                 assert!(silent(&bench));
                 bench.workbench.process_remote_file();
-                bench.root = next.clone();
-                bench.identity.generation = bench
-                    .workbench
-                    .remote_workspace()
-                    .unwrap()
-                    .identity()
-                    .generation;
                 let _ = reach_companion(&mut bench);
                 companion.connect_again(&bench);
                 assert!(run_for(&mut bench, wait, |bench| {
@@ -20850,6 +21037,510 @@ mod tests {
                     .contains("edited"));
                 assert_eq!(std::fs::read_dir(base.join("next")).unwrap().count(), 0);
                 assert_eq!(declared(&companion), 0, "kept, so not declared again");
+            }
+
+            /// A tab on a real supervisor, with unsaved edits open.
+            #[cfg(unix)]
+            struct Edited {
+                bench: RemoteBench,
+                companion: LoopbackCompanion,
+                base: std::path::PathBuf,
+                /// What was sent on the connections that were lost.
+                before: Vec<Operation>,
+                _temp: tempfile::TempDir,
+            }
+
+            #[cfg(unix)]
+            impl Edited {
+                const WAIT: Duration = Duration::from_secs(120);
+
+                fn open() -> Self {
+                    let temp = tempfile::tempdir().unwrap();
+                    let base = std::fs::canonicalize(temp.path()).unwrap();
+                    for folder in ["work", "next", "third", "fourth", "fifth"] {
+                        std::fs::create_dir(base.join(folder)).unwrap();
+                    }
+                    std::fs::write(base.join("work/one.txt"), "1\n").unwrap();
+                    let root = wire_path(&base.join("work"));
+                    let mut bench = remote_bench_at(root.clone());
+                    let companion = loopback_companion(&bench, &base.join("work"));
+                    let _ = bench.attach();
+                    let mut edited = Self {
+                        bench,
+                        companion,
+                        base,
+                        before: Vec::new(),
+                        _temp: temp,
+                    };
+                    edited.shows("work");
+                    let file = edited.at("work/one.txt");
+                    edited.bench.workbench.start_remote_file(file);
+                    assert!(run_for(&mut edited.bench, Self::WAIT, |bench| {
+                        let file = bench.workbench.remote_file.as_ref();
+                        file.is_some_and(crate::remote_file_view::RemoteFileView::is_editing)
+                    }));
+                    let file = edited.bench.workbench.remote_file.as_mut().unwrap();
+                    let editor = file.editor_mut().unwrap();
+                    editor.document_mut().text_mut().push_str("edited\n");
+                    editor.note_document_changed();
+                    edited.bench.workbench.process_remote_file();
+                    edited
+                }
+
+                fn at(&self, relative: &str) -> RemotePath {
+                    wire_path(&self.base.join(relative))
+                }
+
+                fn workspace(&mut self) -> &mut crate::remote_workspace::RemoteWorkspace {
+                    self.bench.workbench.remote_workspace_mut().unwrap()
+                }
+
+                fn root(&self) -> String {
+                    let workspace = self.bench.workbench.remote_workspace().unwrap();
+                    let root = workspace.root().to_utf8().unwrap().to_owned();
+                    root.rsplit('/').next().unwrap().to_owned()
+                }
+
+                fn select(&mut self, folder: &str) {
+                    let path = self.at(folder);
+                    self.workspace().select_root(path).unwrap();
+                }
+
+                /// Until the tab is usable at some root. A hidden tab only marks
+                /// what changed, and a folder just created may be told of as
+                /// changed: its listing is read again when it is shown.
+                fn settled(&mut self) {
+                    use crate::remote_workspace::Freshness;
+                    let settled = run_for(&mut self.bench, Self::WAIT, |bench| {
+                        let workspace = bench.workbench.remote_workspace().unwrap();
+                        bench.workbench.remote_attached()
+                            && workspace.features().is_some()
+                            && workspace.root_settled()
+                            && workspace.projection().root_state == Freshness::Current
+                            && workspace
+                                .projection()
+                                .directories
+                                .get(workspace.root())
+                                .is_some_and(|directory| match directory.freshness {
+                                    Freshness::Current => true,
+                                    Freshness::Stale => !bench.workbench.visible,
+                                    _ => false,
+                                })
+                    });
+                    let state = self.workspace().projection().root_state;
+                    let listing = self.listing();
+                    assert!(settled, "stuck at {}: {state:?}, {listing:?}", self.root());
+                }
+
+                fn listing(&self) -> Option<crate::remote_workspace::Freshness> {
+                    let workspace = self.bench.workbench.remote_workspace().unwrap();
+                    let directories = &workspace.projection().directories;
+                    Some(directories.get(workspace.root())?.freshness)
+                }
+
+                fn shows(&mut self, folder: &str) {
+                    self.settled();
+                    assert_eq!(self.root(), folder);
+                }
+
+                /// The connection drops, and the tab is silently attached again.
+                fn lose(&mut self) {
+                    self.companion.drop_connection();
+                    self.before.extend(self.companion.sent());
+                    let epoch = self.bench.identity.epoch;
+                    lose(&mut self.bench);
+                    // Attempts after the first wait for a while.
+                    let mut at = Instant::now();
+                    for _ in 0..20 {
+                        self.bench.workbench.poll_reconnect(at);
+                        if self.bench.workbench.remote.as_ref().unwrap().client_epoch > epoch {
+                            break;
+                        }
+                        at += Duration::from_millis(500);
+                    }
+                    assert!(silent(&self.bench));
+                    self.bench.workbench.process_remote_file();
+                    let _ = reach_companion(&mut self.bench);
+                    assert!(self.bench.identity.epoch > epoch);
+                    self.companion.connect_again(&self.bench);
+                }
+
+                fn sent(&self) -> Vec<Operation> {
+                    let mut sent = self.before.clone();
+                    sent.extend(self.companion.sent());
+                    sent
+                }
+
+                /// The edits are still there and are saved where they belong,
+                /// with everything asked for once.
+                fn save(mut self) {
+                    let file = self.bench.workbench.remote_file.as_mut().expect("kept");
+                    assert!(file.is_dirty());
+                    let outcome = file.save_requested();
+                    self.bench.workbench.drive_remote_file(outcome);
+                    assert!(run_for(&mut self.bench, Self::WAIT, |bench| {
+                        let file = bench.workbench.remote_file.as_ref().unwrap();
+                        !file.is_dirty() || file.notice().is_some()
+                    }));
+                    let root = self.root();
+                    let file = self.bench.workbench.remote_file.as_ref().unwrap();
+                    assert_eq!(file.notice(), None, "at {root}");
+                    assert!(!file.is_dirty());
+                    let text = std::fs::read_to_string(self.base.join("work/one.txt"));
+                    assert_eq!(text.unwrap(), "1\nedited\n");
+                    for folder in ["next", "third", "fourth", "fifth"] {
+                        let entries = std::fs::read_dir(self.base.join(folder)).unwrap();
+                        assert_eq!(entries.count(), 0, "{folder}");
+                    }
+                    let commits = self
+                        .sent()
+                        .iter()
+                        .filter(|sent| matches!(sent, Operation::SaveCommit { .. }))
+                        .count();
+                    assert_eq!(commits, 1);
+                    assert!(self
+                        .bench
+                        .workbench
+                        .remote
+                        .as_ref()
+                        .unwrap()
+                        .client
+                        .as_ref()
+                        .unwrap()
+                        .is_connected());
+                }
+            }
+
+            fn wire_path(path: &std::path::Path) -> RemotePath {
+                RemotePath::new(path.as_os_str().as_encoded_bytes().to_vec()).unwrap()
+            }
+
+            fn selects(sent: &[Operation]) -> Vec<String> {
+                sent.iter()
+                    .filter_map(|sent| match sent {
+                        Operation::RootSelect { path } => {
+                            let path = path.to_utf8().unwrap();
+                            Some(path.rsplit('/').next().unwrap().to_owned())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            }
+
+            /// The next root is asked for while the answer to the first one is
+            /// still to be taken: the server refused it, for good.
+            #[cfg(unix)]
+            #[test]
+            fn root_changes_on_top_of_one_another_settle_on_the_last_through_a_real_supervisor() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::root_changes_on_top_of_one_another_settle_on_the_last_through_a_real_supervisor") {
+                    return;
+                }
+                for burst in [
+                    &["next", "third"][..],
+                    &["next", "work"],
+                    &["next", "third", "fourth", "fifth", "next"],
+                    &["next", "third", "next", "third", "work"],
+                ] {
+                    let mut tab = Edited::open();
+                    for folder in burst {
+                        tab.select(folder);
+                        // Sent, and no answer is taken before the next.
+                        tab.bench.pump();
+                    }
+                    let last = *burst.last().unwrap();
+                    tab.shows(last);
+                    // What is asked for while one is on its way is sent once
+                    // that is answered, and only the last of it.
+                    let sent = selects(&tab.sent());
+                    assert_eq!(sent.first().map(String::as_str), Some("next"));
+                    assert!(sent.len() <= 2, "{sent:?}");
+                    assert!(sent.last().map(String::as_str) == Some(last));
+                    let lists: Vec<_> = tab
+                        .sent()
+                        .into_iter()
+                        .filter_map(|sent| match sent {
+                            Operation::List { path } => Some(path),
+                            _ => None,
+                        })
+                        .collect();
+                    for passed in ["third", "fourth", "fifth"] {
+                        assert!(passed == last || !lists.contains(&tab.at(passed)));
+                    }
+                    // And it is not the end of it.
+                    tab.select("fourth");
+                    tab.shows("fourth");
+                    tab.save();
+                }
+            }
+
+            /// The server took a root change and the connection went with its
+            /// answer.
+            #[cfg(unix)]
+            #[test]
+            fn a_lost_answer_to_a_root_change_is_settled_after_a_silent_reconnect_through_a_real_supervisor(
+            ) {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_lost_answer_to_a_root_change_is_settled_after_a_silent_reconnect_through_a_real_supervisor") {
+                    return;
+                }
+                use made_remote::protocol::RootResolver;
+                for (waiting, losses, visible) in [
+                    (None, 1, true),
+                    (Some("third"), 1, true),
+                    (None, 2, true),
+                    (None, 1, false),
+                ] {
+                    let mut tab = Edited::open();
+                    tab.bench.workbench.set_visible(visible);
+                    tab.select("next");
+                    tab.bench.pump();
+                    if let Some(folder) = waiting {
+                        tab.select(folder);
+                    }
+                    for loss in 0..losses {
+                        if loss > 0 {
+                            // Attached, and refused: the root is selected again.
+                            assert!(run_for(&mut tab.bench, Edited::WAIT, |bench| {
+                                let workspace = bench.workbench.remote_workspace().unwrap();
+                                bench.workbench.remote_attached() && !workspace.root_settled()
+                            }));
+                            tab.bench.pump();
+                        }
+                        // Its answer arrives, and is lost with the connection.
+                        let client = client_of(&tab.bench.workbench);
+                        let deadline = Instant::now() + Edited::WAIT;
+                        while client.root_resolver().poll().is_none() {
+                            assert!(Instant::now() < deadline);
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        drop(client);
+                        tab.lose();
+                    }
+                    tab.shows(waiting.unwrap_or("next"));
+                    tab.select("fourth");
+                    tab.shows("fourth");
+                    if !visible {
+                        // What changed while it was hidden is read when it is shown.
+                        let file = tab.base.join("fourth/new.txt");
+                        std::fs::write(&file, "").unwrap();
+                        std::fs::remove_file(&file).unwrap();
+                        assert!(run_for(&mut tab.bench, Edited::WAIT, |bench| {
+                            let workspace = bench.workbench.remote_workspace().unwrap();
+                            let listing = &workspace.projection().directories[workspace.root()];
+                            listing.freshness == crate::remote_workspace::Freshness::Stale
+                        }));
+                        tab.bench.workbench.set_visible(true);
+                        tab.shows("fourth");
+                    }
+                    tab.save();
+                }
+            }
+
+            /// A root change that goes out right after the attach drops the
+            /// question what the helper can do: it is asked again.
+            #[cfg(unix)]
+            #[test]
+            fn a_root_change_right_after_a_silent_reconnect_keeps_the_edits_savable_through_a_real_supervisor(
+            ) {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_root_change_right_after_a_silent_reconnect_keeps_the_edits_savable_through_a_real_supervisor") {
+                    return;
+                }
+                for _ in 0..4 {
+                    let mut tab = Edited::open();
+                    tab.lose();
+                    assert!(run_for(&mut tab.bench, Edited::WAIT, |bench| {
+                        bench.workbench.remote_attached()
+                    }));
+                    assert!(tab.workspace().features().is_none(), "not answered yet");
+                    tab.select("next");
+                    tab.shows("next");
+                    tab.save();
+                }
+            }
+
+            /// However far a root change got when the connection went, the tab
+            /// is usable after it: at the root asked for last, or at the one
+            /// that was confirmed when it was not told of.
+            #[cfg(unix)]
+            #[test]
+            fn a_connection_lost_at_any_moment_of_a_root_change_leaves_a_usable_tab_through_a_real_supervisor(
+            ) {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_connection_lost_at_any_moment_of_a_root_change_leaves_a_usable_tab_through_a_real_supervisor") {
+                    return;
+                }
+                for wait in [0, 1, 2, 3, 5, 12, 30, 60] {
+                    for waiting in [None, Some("third")] {
+                        let mut tab = Edited::open();
+                        tab.select("next");
+                        tab.bench.pump();
+                        if let Some(folder) = waiting {
+                            tab.select(folder);
+                        }
+                        // Answers are taken as they come, or not at all.
+                        let until = Instant::now() + Duration::from_millis(wait);
+                        while Instant::now() < until {
+                            if waiting.is_none() {
+                                tab.bench.pump();
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        tab.lose();
+                        tab.settled();
+                        let ends = ["work", waiting.unwrap_or("next")];
+                        assert!(ends.contains(&tab.root().as_str()), "{wait} {}", tab.root());
+                        tab.save();
+                    }
+                }
+            }
+        }
+
+        /// The requests of one kind that were written, once the first is there.
+        fn written(
+            bench: &mut RemoteBench,
+            kind: fn(&Operation) -> bool,
+        ) -> (WireEnvelope, Vec<WireEnvelope>) {
+            let mut sent = Vec::new();
+            let mut found = None;
+            pump_until(bench, |_, frame| {
+                sent.extend(frame);
+                found = sent.iter().find(|frame| kind(&frame.operation)).cloned();
+                found.is_some()
+            });
+            (found.unwrap(), sent)
+        }
+
+        fn is_select(operation: &Operation) -> bool {
+            matches!(operation, Operation::RootSelect { .. })
+        }
+
+        fn is_capabilities(operation: &Operation) -> bool {
+            matches!(operation, Operation::Capabilities)
+        }
+
+        fn select_result(frame: &WireEnvelope, generation: u64) -> Operation {
+            let Operation::RootSelect { path } = &frame.operation else {
+                panic!("{:?}", frame.operation)
+            };
+            Operation::RootResult {
+                requested: path.clone(),
+                path: path.clone(),
+                generation,
+            }
+        }
+
+        fn at_root(bench: &RemoteBench, root: &RemotePath) -> bool {
+            let workspace = bench.workbench.remote_workspace().unwrap();
+            workspace.root() == root
+                && workspace.root_settled()
+                && workspace.projection().root_state == crate::remote_workspace::Freshness::Current
+        }
+
+        /// What the helper can do is asked again by a root change that drops
+        /// the question, ahead of it and behind it, while it is not known.
+        #[test]
+        fn a_root_change_asks_again_what_the_helper_can_do_while_it_is_not_known() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_root_change_asks_again_what_the_helper_can_do_while_it_is_not_known") {
+                return;
+            }
+            let mut bench = remote_bench();
+            let attach = bench.attach();
+            let envelope = WireEnvelope::new(bench.identity.clone(), attach, Operation::Attached);
+            bench.send(envelope);
+            written(&mut bench, is_capabilities);
+            let next = remote_path("/next");
+            let select = |bench: &mut RemoteBench, root: &RemotePath| {
+                let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                workspace.select_root(root.clone()).unwrap();
+            };
+            select(&mut bench, &next);
+            let (change, sent) = written(&mut bench, is_select);
+            let asked = sent
+                .iter()
+                .position(|sent| is_capabilities(&sent.operation));
+            let changed = sent.iter().position(|sent| is_select(&sent.operation));
+            assert!(asked.expect("asked again") < changed.unwrap());
+            // Not answered with the change either.
+            bench.reply(&change, select_result(&change, 2));
+            let (question, _) = written(&mut bench, is_capabilities);
+            assert!(at_root(&bench, &next));
+            let capabilities = made_remote::protocol::Capabilities {
+                editing: true,
+                ..made_remote::protocol::Capabilities::new(
+                    made_remote::protocol::RemoteTarget::LinuxX64,
+                    "test",
+                )
+            };
+            bench.reply(&question, Operation::CapabilitiesResult { capabilities });
+            pump_until(&mut bench, |bench, _| {
+                let features = bench.workbench.remote_workspace().unwrap().features();
+                features.is_some_and(|features| features.editing)
+            });
+            // It is known now.
+            let third = remote_path("/third");
+            select(&mut bench, &third);
+            let (change, mut sent) = written(&mut bench, is_select);
+            bench.reply(&change, select_result(&change, 3));
+            pump_until(&mut bench, |bench, frame| {
+                sent.extend(frame);
+                at_root(bench, &third)
+            });
+            assert!(!sent.iter().any(|sent| is_capabilities(&sent.operation)));
+        }
+
+        /// A root change that is answered late, as by a slow file system, is
+        /// taken; one that another waited for is not, and its answer ends
+        /// nothing.
+        #[test]
+        fn a_root_change_answered_late_does_not_end_the_connection() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_root_change_answered_late_does_not_end_the_connection") {
+                return;
+            }
+            let late = made_remote::protocol::RPC_BOUND * 2;
+            for took in [true, false] {
+                let mut bench = ready_bench();
+                let select = |bench: &mut RemoteBench, root: &str| {
+                    let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                    workspace.select_root(remote_path(root)).unwrap();
+                };
+                let wait = |bench: &mut RemoteBench| {
+                    let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                    workspace.expire(Instant::now() + late).unwrap()
+                };
+                select(&mut bench, "/slow");
+                let (slow, _) = written(&mut bench, is_select);
+                wait(&mut bench);
+                bench.reply(&slow, select_result(&slow, 2));
+                pump_until(&mut bench, |bench, _| at_root(bench, &remote_path("/slow")));
+
+                select(&mut bench, "/a");
+                let (first, _) = written(&mut bench, is_select);
+                select(&mut bench, "/b");
+                assert!(!wait(&mut bench).is_empty());
+                let (mut second, _) = written(&mut bench, is_select);
+                assert_eq!(
+                    second.operation,
+                    Operation::RootSelect {
+                        path: remote_path("/b")
+                    }
+                );
+                let mut generation = 3;
+                if took {
+                    // The server was at it all the time.
+                    bench.reply(&first, select_result(&first, 3));
+                    let identity = Identity {
+                        generation: 3,
+                        ..second.identity.clone()
+                    };
+                    let stale = Operation::Error {
+                        code: ErrorCode::Stale,
+                    };
+                    bench.send(WireEnvelope::new(identity, second.request_id, stale));
+                    second = written(&mut bench, is_select).0;
+                    assert_eq!(second.identity.generation, 3);
+                    generation = 4;
+                }
+                bench.reply(&second, select_result(&second, generation));
+                pump_until(&mut bench, |bench, _| at_root(bench, &remote_path("/b")));
+                assert!(client_of(&bench.workbench).is_connected());
             }
         }
 

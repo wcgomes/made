@@ -3434,6 +3434,70 @@ def editing_retained_root(h, fx, workspace):
         close_quietly(tab)
 
 
+def editing_lost_root_answer(h, fx, workspace):
+    """The connection goes with the answer to a root change: a client that did
+    not see it is told the generation, and selects a root again under it."""
+    old = edit_dir(fx, 'lost-root-old')
+    new = edit_dir(fx, 'lost-root-new')
+    (old / 'kept.txt').write_text('kept\n')
+    (new / 'other.txt').write_text('new root\n')
+    tab = edit_tab(h, fx, old)
+    resumed = None
+    try:
+        _, version, _, _ = tab.document(old / 'kept.txt')
+        owner = {'generation': 1, 'path': rpath(old)}
+        tab.send('RootSelect', {'path': rpath(new)})
+        # Answered, and the answer is not read.
+        if not select.select([tab.process.stdout.fileno()], [], [], 20)[0]:
+            raise AssertionError('the root change was not answered')
+        tab.kill_transport()
+        resumed = EditTab(h, fx, old, identity=tab.identity,
+                          epoch=tab.identity['epoch'] + 1, mode='Attach')
+
+        def refused(op, data):
+            request = resumed.send(op, data)
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                try:
+                    frame = resumed.receive_frame(0.5)
+                except TimeoutError:
+                    continue
+                if frame.get('request_id') != request:
+                    resumed.absorb(frame['operation'])
+                    continue
+                if frame['operation'] != {'op': 'Error', 'data': {'code': 'Stale'}}:
+                    raise AssertionError(f'{op} of the old root: {frame["operation"]}')
+                return frame['identity']['generation']
+            raise TimeoutError(f'{op} was not answered')
+        for op, data in (('RootValidate', {'path': rpath(old)}),
+                         ('List', {'path': rpath(new)}),
+                         ('DocumentOpen', {'path': rpath(new / 'other.txt')}),
+                         ('FileCreate', {'folder': rpath(new), 'name': 'x.txt',
+                                         'directory': False})):
+            expect(refused(op, data), 2, f'the generation named for {op}')
+        if (new / 'x.txt').exists():
+            raise AssertionError('a request of the old root wrote in the new one')
+        # What selects the next root goes out under it, the root of the open
+        # document kept ahead of it.
+        resumed.identity['generation'] = 2
+        resumed.answer('RetainRoot', {'owner': owner})
+        selected = resumed.answer('RootSelect', {'path': rpath(new)})[0]['data']
+        expect(selected['generation'], 3, 'the generation after it')
+        resumed.identity['generation'] = 3
+        outcome = resumed.save(old / 'kept.txt', b'edited\n', version, owner=owner)
+        if 'Saved' not in outcome or (old / 'kept.txt').read_text() != 'edited\n':
+            raise AssertionError(f'the edits were not saved to their root: {outcome}')
+        expect(resumed.document(new / 'other.txt')[3], b'new root\n', 'the selected root')
+        resumed.close()
+        return 'a root change whose answer was lost with its connection left every request of ' \
+               'the old root refused, with the generation named; a root was selected under it ' \
+               'and the document of the old root saved there; ' + EDIT_BOUNDARY
+    finally:
+        close_quietly(resumed)
+        if resumed is None:
+            close_quietly(tab)
+
+
 def editing_file_operations(h, fx, workspace):
     work = edit_dir(fx, 'fileops')
     outside = work.parent / 'fileops-outside'
@@ -4857,6 +4921,7 @@ EDITING_SCENARIOS = (
     ('save-conflict', editing_save_conflict),
     ('save-interrupted-never-replayed', editing_save_interrupted),
     ('retained-document-owning-root', editing_retained_root),
+    ('root-change-answer-lost', editing_lost_root_answer),
     ('file-operations-and-escape', editing_file_operations),
     ('permanent-delete-outside-symlink', editing_permanent_delete),
     ('recoverable-and-not-recoverable', editing_recoverability),

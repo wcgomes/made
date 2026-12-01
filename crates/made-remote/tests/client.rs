@@ -816,6 +816,123 @@ fn a_root_change_keeps_what_was_said_about_the_kept_root_in_order() {
     assert!(client.is_connected());
 }
 
+/// A server that refuses a root request as stale names its generation: what
+/// selects the next root goes out under it, and nothing else does, until that
+/// root is set. The server never saw this client's answer to the last one.
+#[test]
+fn only_what_selects_a_root_goes_out_under_the_generation_the_server_named() {
+    let (client, fake) = client();
+    let root = RemotePath::new(b"/project".to_vec()).unwrap();
+    let next = RemotePath::new(b"/next".to_vec()).unwrap();
+    let validate = || {
+        client
+            .request(Operation::RootValidate { path: root.clone() }, Some(&root))
+            .unwrap()
+    };
+    let named = |generation: u64| Identity {
+        generation,
+        ..client.identity()
+    };
+    let stale = Operation::Error {
+        code: ErrorCode::Stale,
+    };
+    let mut resolver = client.root_resolver();
+    let mut refused = |id: u64, generation: u64| {
+        push(&fake, named(generation), id, stale.clone());
+        let mut resolution = None;
+        wait(|| {
+            resolution = resolver.poll();
+            resolution.is_some()
+        });
+        let resolution = resolution.unwrap();
+        assert_eq!(resolution.request_id, id);
+        assert_eq!(resolution.result, Err(ErrorCode::Stale));
+        resolution.generation
+    };
+    let generations = |fake: &Arc<Mutex<FakeState>>, count: usize| {
+        let mut sent = Vec::new();
+        wait(|| {
+            sent.extend(sent_frames(fake));
+            sent.len() >= count
+        });
+        sent.into_iter()
+            .map(|frame| frame.identity.generation)
+            .collect::<Vec<_>>()
+    };
+    let ask = || {
+        retain(&client);
+        client.request(Operation::ReleaseRoot, None).unwrap();
+        client
+            .request(Operation::RootSelect { path: next.clone() }, Some(&next))
+            .unwrap();
+        let select = validate() - 1;
+        client
+            .request(Operation::List { path: root.clone() }, None)
+            .unwrap();
+        select
+    };
+    // An older server names the generation it was asked under.
+    let id = validate();
+    assert_eq!(refused(id, 1), 1);
+    // A read refused as stale names nothing that is used.
+    let list = client
+        .request(Operation::List { path: root.clone() }, None)
+        .unwrap();
+    push(&fake, named(9), list, stale.clone());
+    wait(|| client.poll_reply().is_some());
+    generations(&fake, 2);
+    ask();
+    assert_eq!(generations(&fake, 5), [1; 5]);
+    let id = validate();
+    assert_eq!(refused(id, 4), 4);
+    generations(&fake, 1);
+    // The reset a root change makes keeps it.
+    client.reset_pending().unwrap();
+    let select = ask();
+    assert_eq!(generations(&fake, 5), [4, 4, 4, 1, 1]);
+    assert_eq!(client.identity().generation, 1);
+    // The answer to one of them is this client's, like any other.
+    push(&fake, named(4), select - 1, Operation::Ack);
+    let mut answer = None;
+    wait(|| {
+        answer = client.poll_reply();
+        answer.is_some()
+    });
+    let answer = answer.unwrap();
+    assert_eq!(answer.request_id, select - 1);
+    assert_eq!(answer.identity.generation, 1);
+    push(
+        &fake,
+        named(4),
+        select,
+        Operation::RootResult {
+            requested: next.clone(),
+            path: next.clone(),
+            generation: 5,
+        },
+    );
+    let mut resolver = client.root_resolver();
+    let mut resolution = None;
+    wait(|| {
+        resolution = resolver.poll();
+        resolution.is_some()
+    });
+    client
+        .set_root(next.clone(), resolution.unwrap().generation)
+        .unwrap();
+    // One that is behind is not believed.
+    let id = client
+        .request(Operation::RootValidate { path: next.clone() }, Some(&next))
+        .unwrap();
+    assert_eq!(refused(id, 4), 5);
+    retain(&client);
+    client
+        .request(Operation::List { path: next.clone() }, None)
+        .unwrap();
+    assert_eq!(generations(&fake, 3), [5, 5, 5]);
+    assert!(client.is_connected());
+}
+
 /// A close keeps nothing: what was said about the kept root, sent or not and
 /// in every slot there is, neither waits before it nor takes its room.
 #[test]

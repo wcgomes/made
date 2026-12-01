@@ -577,6 +577,22 @@ fn rpc_bound(operation: &Operation) -> Option<std::time::Duration> {
     }
 }
 
+/// Whether an operation says which root the server keeps for a document.
+const fn declares_root(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::RetainRoot { .. } | Operation::ReleaseRoot
+    )
+}
+
+/// Whether an operation selects a root or asks about one.
+const fn is_root_change(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::RootSelect { .. } | Operation::RootValidate { .. }
+    )
+}
+
 /// Whether an operation belongs to a discard job or asks what writes.
 const fn is_discard(operation: &Operation) -> bool {
     matches!(
@@ -730,6 +746,26 @@ pub struct RemoteWorkspace {
     shell: Option<RemotePath>,
     shell_report: Option<RemotePath>,
     follow_request: Option<u64>,
+    /// The root asked for last while another one is being selected: one change
+    /// is answered before the next is sent.
+    next_root: Option<(RemotePath, RootSource)>,
+    /// The root that was being selected when the connection was lost.
+    lost_root: Option<(RemotePath, RootSource)>,
+    /// The server is at a later root generation than this tab.
+    server_ahead: bool,
+    /// The resnapshot waits for a root to be selected again.
+    resync: bool,
+    /// Root changes refused as stale in a row.
+    root_refusals: u8,
+    /// The answer to a root change did not come in time: whether the server
+    /// took it is known with the answer to the next one.
+    root_unanswered: bool,
+    /// The snapshot of the root that did not fit behind what is pending.
+    snapshot_due: Option<Purpose>,
+    /// The folder the shell reported did not fit either.
+    shell_due: bool,
+    /// The root to keep, once it is known what the helper can do.
+    retain_due: Option<OwningRoot>,
     session_revision: u64,
     resnapshot: bool,
     close_state: CloseState,
@@ -862,6 +898,14 @@ fn follows_tui(source: RootSource) -> bool {
 /// checked again, like the local liveness retry.
 const CLAUDE_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Requests a snapshot of a root is made of, with the subscriptions of the
+/// root and of the folder of a shown diff.
+const SNAPSHOT_REQUESTS: usize = 13;
+
+/// Root changes in a row that may be refused as stale by a server that names
+/// another generation each time before the tab gives up.
+const MAX_ROOT_REFUSALS: u8 = 3;
+
 /// Notifications are the primary way a remote change reaches the Explorer and
 /// Git view; this timer is the backstop for a dropped event, a refused watch
 /// and a companion that predates `WatchDir`. Every pass reloads the
@@ -958,6 +1002,15 @@ impl RemoteWorkspace {
             selection: None,
             shell_report: None,
             follow_request: None,
+            next_root: None,
+            lost_root: None,
+            server_ahead: false,
+            resync: false,
+            root_refusals: 0,
+            root_unanswered: false,
+            snapshot_due: None,
+            shell_due: false,
+            retain_due: None,
             session_revision: 0,
             resnapshot: false,
             close_state: CloseState::Open,
@@ -1148,6 +1201,16 @@ impl RemoteWorkspace {
     /// Record what the server's helper can do, from its `Capabilities` reply.
     pub fn set_features(&mut self, features: RemoteFeatures) {
         self.features = Some(features);
+        if let Some(owner) = self.retain_due.take() {
+            if self.retain_root(owner).is_err() {
+                self.lost.push(ActionFailure {
+                    kind: ActionKind::Retain,
+                    code: ErrorCode::Unavailable,
+                    path: None,
+                    save_id: None,
+                });
+            }
+        }
     }
 
     /// What the helper can do; `None` until its `Capabilities` reply.
@@ -1363,18 +1426,24 @@ impl RemoteWorkspace {
 
     /// A document stays open after the root changed: tell the server to keep
     /// the root `owner` names, which the tab just left, so the document can
-    /// still be saved under it. One root at a time.
-    pub fn retain_root(&mut self, owner: OwningRoot) -> Result<u64, ActionError> {
+    /// still be saved under it. One root at a time. It waits for what the
+    /// helper can do, when that is not known yet.
+    pub fn retain_root(&mut self, owner: OwningRoot) -> Result<(), ActionError> {
+        if self.features.is_none() && self.connection == ConnectionState::Connected {
+            self.retain_due = Some(owner);
+            return Ok(());
+        }
         self.gate(|features| features.editing)?;
-        let id = self.enqueue_action(Operation::RetainRoot {
+        self.enqueue_action(Operation::RetainRoot {
             owner: owner.clone(),
         })?;
         self.declared_root = Some(owner);
-        Ok(id)
+        Ok(())
     }
 
     /// The kept document is gone: the server drops the root it kept.
     pub fn release_root(&mut self) -> Result<u64, ActionError> {
+        self.retain_due = None;
         self.gate(|features| features.editing)?;
         let id = self.enqueue_action(Operation::ReleaseRoot)?;
         self.declared_root = None;
@@ -1947,15 +2016,43 @@ impl RemoteWorkspace {
         if resolution.identity.authority != self.identity.authority
             || !resolution.identity.tab.authenticates(&self.identity.tab)
             || resolution.identity.epoch != self.identity.epoch
-            || resolution.generation < self.identity.generation
         {
             return Err(ProtocolError::Identity);
         }
+        if resolution.generation < self.identity.generation {
+            return self.refuse_root(resolution.request_id, ProtocolError::Identity);
+        }
+        self.root_unanswered &= operation
+            == Operation::Error {
+                code: ErrorCode::Timeout,
+            };
+        self.server_ahead = operation
+            == Operation::Error {
+                code: ErrorCode::Stale,
+            }
+            && resolution.generation > self.identity.generation;
         self.accept(WireEnvelope::new(
             self.identity.clone(),
             resolution.request_id,
             operation,
         ))
+    }
+
+    /// The answer to a root request cannot be used: the request is over, and
+    /// the root is unavailable until another one is selected.
+    fn refuse_root(
+        &mut self,
+        request_id: u64,
+        error: ProtocolError,
+    ) -> Result<Option<RemoteResult>, ProtocolError> {
+        if let Some(pending) = self.pending.remove(&request_id) {
+            self.apply(
+                &RemoteResult::Error(ErrorCode::InvalidRequest),
+                &pending.request.operation,
+                pending.purpose,
+            )?;
+        }
+        Err(error)
     }
 
     /// Reject stale, unsolicited, mismatched or malformed replies before applying.
@@ -1975,6 +2072,7 @@ impl RemoteWorkspace {
             .pending
             .get_mut(&reply.request_id)
             .ok_or(ProtocolError::Identity)?;
+        let purpose = pending.purpose;
         if let Err(error) = pending.progress.accept(&reply) {
             // Poisoned streams are discarded, including any accumulated content.
             let operation = pending.request.operation.clone();
@@ -1992,9 +2090,15 @@ impl RemoteWorkspace {
                 self.end_action(&failure);
                 self.lost.push(failure);
             }
+            if is_root_change(&operation) {
+                self.apply(
+                    &RemoteResult::Error(ErrorCode::InvalidRequest),
+                    &operation,
+                    purpose,
+                )?;
+            }
             return Err(error);
         }
-        let purpose = pending.purpose;
         let started = pending.started;
         let original = pending.request.operation.clone();
         let reply_id = reply.request_id;
@@ -2023,7 +2127,7 @@ impl RemoteWorkspace {
             } => {
                 // A server cannot use an authorized transition to redirect the client.
                 if path != requested {
-                    return Err(ProtocolError::Path);
+                    return self.refuse_root(reply_id, ProtocolError::Path);
                 }
                 if matches!(pending.request.operation, Operation::RootSelect { .. }) {
                     if self.root != path {
@@ -2034,6 +2138,18 @@ impl RemoteWorkspace {
                     }
                     self.root = path.clone();
                     self.identity.generation = generation;
+                    // What waited for the change goes out after it.
+                    for request in &mut self.outbox {
+                        if let Some(pending) = self
+                            .pending
+                            .get_mut(&request.request_id)
+                            .filter(|_| declares_root(&request.operation))
+                        {
+                            request.identity = self.identity.clone();
+                            pending.request = request.clone();
+                            pending.progress = ReplyProgress::new(request.clone())?;
+                        }
+                    }
                 }
                 self.projection.requested_root = None;
                 Some(RemoteResult::Root(path))
@@ -2590,6 +2706,15 @@ impl RemoteWorkspace {
         self.discards.abandon(true);
         self.connection = ConnectionState::Disconnected;
         self.integration = IntegrationState::Unknown;
+        let selecting = self.selecting_root();
+        if let Some(lost) = self.next_root.take().or(selecting) {
+            self.lost_root = Some(lost);
+        }
+        self.resync = false;
+        self.root_refusals = 0;
+        self.root_unanswered = false;
+        self.snapshot_due = None;
+        self.shell_due = false;
         self.pending.clear();
         self.outbox.clear();
         self.follow_request = None;
@@ -2727,8 +2852,32 @@ impl RemoteWorkspace {
         self.projection.mode = mode;
     }
     /// One envelope at a time; callers must never replay a drained envelope.
+    /// What is said about the kept root waits for a root change that was sent:
+    /// the server would refuse it as of the root that is being left. So it
+    /// does for the one after a change that was not answered.
     pub fn next_command(&mut self) -> Option<WireEnvelope> {
-        self.outbox.pop_front()
+        if self.holds_declared() {
+            let at = self
+                .outbox
+                .iter()
+                .position(|request| !declares_root(&request.operation))?;
+            return self.outbox.remove(at);
+        }
+        let request = self.outbox.pop_front()?;
+        // The time it was held is not the server's.
+        if let Some(pending) = self
+            .pending
+            .get_mut(&request.request_id)
+            .filter(|_| declares_root(&request.operation))
+        {
+            pending.started = Instant::now();
+        }
+        Some(request)
+    }
+
+    /// Whether what is said about the kept root waits for a root change.
+    fn holds_declared(&self) -> bool {
+        self.selecting_sent().is_some() || self.root_unanswered && self.follow_request.is_some()
     }
 
     /// Put back a drained envelope the transport could not take yet (its
@@ -2860,14 +3009,10 @@ impl RemoteWorkspace {
         // Which root the server keeps for a document is about the change, not
         // of the old root: another change before it was sent or answered keeps
         // it, in order.
-        let declares = |request: &WireEnvelope| {
-            matches!(
-                request.operation,
-                Operation::RetainRoot { .. } | Operation::ReleaseRoot
-            )
-        };
-        self.pending.retain(|_, pending| declares(&pending.request));
-        self.outbox.retain(declares);
+        self.pending
+            .retain(|_, pending| declares_root(&pending.request.operation));
+        self.outbox
+            .retain(|request| declares_root(&request.operation));
         self.follow_request = None;
     }
 
@@ -2883,6 +3028,18 @@ impl RemoteWorkspace {
             if self.connection == ConnectionState::Connected && self.close_state == CloseState::Open
             {
                 self.follow()?;
+            }
+        }
+        if self.connection == ConnectionState::Connected && self.close_state == CloseState::Open {
+            if self.shell_due {
+                self.check_reported_shell();
+            }
+            if let Some(purpose) = self
+                .snapshot_due
+                .filter(|_| self.pending.len() + SNAPSHOT_REQUESTS <= IN_FLIGHT_BUDGET)
+            {
+                self.snapshot_due = None;
+                self.snapshot_when_room(purpose)?;
             }
         }
         // Each activated link has its own bound, also while it waits for the
@@ -2904,13 +3061,23 @@ impl RemoteWorkspace {
                 self.settle_link(id);
             }
         }
+        let holds = self.holds_declared();
         let ids: Vec<_> = self
             .pending
             .iter()
-            .filter(|(_, p)| {
+            .filter(|(id, p)| {
+                let held = holds && declares_root(&p.request.operation);
+                if held && self.outbox.iter().any(|unsent| unsent.request_id == **id) {
+                    return false;
+                }
+                // A root change another one waits for is not waited for long.
+                let bound = if self.next_root.is_some() && self.follow_request == Some(**id) {
+                    Some(RPC_BOUND)
+                } else {
+                    rpc_bound(&p.request.operation)
+                };
                 !matches!(p.request.operation, Operation::LinkResolve { .. })
-                    && rpc_bound(&p.request.operation)
-                        .is_some_and(|bound| now.saturating_duration_since(p.started) >= bound)
+                    && bound.is_some_and(|bound| now.saturating_duration_since(p.started) >= bound)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -2918,6 +3085,9 @@ impl RemoteWorkspace {
             if let Some(pending) = self.pending.get(id) {
                 let operation = pending.request.operation.clone();
                 let purpose = pending.purpose;
+                if self.selecting_sent() == Some(*id) {
+                    self.root_unanswered = true;
+                }
                 self.cancel_request(*id)?;
                 if is_discard(&operation) {
                     self.discards.no_reply(*id, ErrorCode::Timeout, now);
@@ -3257,6 +3427,12 @@ impl RemoteWorkspace {
             return Err(ProtocolError::Identity);
         }
         self.cancel_where(|p| matches!(p.purpose, Purpose::Shell))?;
+        if let Some(id) = self.follow_request {
+            // Asked about under the root that is being left, it would be
+            // refused: it is checked when that change is over.
+            self.shell_report = Some(path);
+            return Ok(id);
+        }
         let id = self.enqueue(
             Operation::RootValidate { path: path.clone() },
             Some(&path),
@@ -3264,6 +3440,31 @@ impl RemoteWorkspace {
         )?;
         self.shell_report = Some(path);
         Ok(id)
+    }
+
+    /// Ask about the folder the shell reported last, when a root change kept it
+    /// from being answered: now, or when there is room or no root change.
+    fn check_reported_shell(&mut self) {
+        self.shell_due = false;
+        if self.follow_request.is_some() {
+            return;
+        }
+        let asked = self
+            .pending
+            .values()
+            .any(|pending| matches!(pending.purpose, Purpose::Shell));
+        if let Some(path) = self
+            .shell_report
+            .clone()
+            .filter(|path| !asked && self.shell.as_ref() != Some(path))
+        {
+            let sent = self.enqueue(
+                Operation::RootValidate { path: path.clone() },
+                Some(&path),
+                Purpose::Shell,
+            );
+            self.shell_due = sent == Err(ProtocolError::Limit);
+        }
     }
 
     pub fn integration_changed(
@@ -3398,6 +3599,7 @@ impl RemoteWorkspace {
                 self.clear_root_projection();
                 self.projection.root_state = Freshness::Unavailable(ErrorCode::Unavailable);
                 self.projection.source = RootSource::Session;
+                self.check_reported_shell();
             }
         }
         Ok(())
@@ -3449,6 +3651,21 @@ impl RemoteWorkspace {
         if follows_tui(self.projection.source) && !follows_tui(source) && path != self.root {
             self.tui_released = Some((self.root.clone(), Instant::now()));
         }
+        // The server is at another generation once it took a change, and what
+        // is sent before its answer is refused: the next one waits for it, and
+        // only the last one asked for is sent.
+        if let (Some(id), Some((selecting, _))) = (self.selecting_sent(), self.selecting_root()) {
+            self.next_root = (selecting != path).then(|| (path.clone(), source));
+            if let Some(pending) = self.pending.get_mut(&id).filter(|_| selecting == path) {
+                pending.purpose = Purpose::Follow(source);
+            }
+            self.projection.source = source;
+            self.projection.requested_root = Some(path);
+            return Ok(id);
+        }
+        self.next_root = None;
+        self.lost_root = None;
+        self.snapshot_due = None;
         // A single root transition owns the next generation. Drop old work
         // silently: the client is reset before RootSelect, and per-request
         // Cance frames would exhaust its bounded in-flight queue.
@@ -3468,6 +3685,64 @@ impl RemoteWorkspace {
         self.follow_request = Some(id);
         Ok(id)
     }
+    /// The root that is being selected.
+    fn selecting_root(&self) -> Option<(RemotePath, RootSource)> {
+        let pending = self.pending.get(&self.follow_request?)?;
+        match (&pending.request.operation, pending.purpose) {
+            (Operation::RootSelect { path }, Purpose::Follow(source)) => {
+                Some((path.clone(), source))
+            }
+            _ => None,
+        }
+    }
+
+    /// The request that selects a root, once it is on its way.
+    fn selecting_sent(&self) -> Option<u64> {
+        self.follow_request
+            .filter(|id| !self.outbox.iter().any(|request| request.request_id == *id))
+    }
+
+    /// Select the root asked for while the last one was. Whether there is one.
+    fn select_next_root(&mut self) -> Result<bool, ProtocolError> {
+        let Some((path, source)) = self.next_root.take() else {
+            return Ok(false);
+        };
+        self.transition(path, source)?;
+        Ok(true)
+    }
+
+    /// The server refused a root request as stale. When it named the generation
+    /// it is at, it took a root change whose answer this tab missed: the root
+    /// asked for last is selected under it. Whether it is.
+    fn select_again(
+        &mut self,
+        original: &Operation,
+        purpose: Purpose,
+    ) -> Result<bool, ProtocolError> {
+        if !std::mem::take(&mut self.server_ahead) || self.root_refusals >= MAX_ROOT_REFUSALS {
+            return Ok(false);
+        }
+        let here = (self.root.clone(), self.projection.source);
+        let (path, source) = match (original, purpose) {
+            (Operation::RootSelect { path }, Purpose::Follow(source)) => {
+                let refused = (path.clone(), source);
+                self.follow_request = None;
+                self.next_root.take().unwrap_or(refused)
+            }
+            (_, Purpose::Resnapshot) => {
+                self.resync = true;
+                self.lost_root.take().unwrap_or(here)
+            }
+            // The report is checked when the root is selected.
+            (_, Purpose::Shell) if self.follow_request.is_none() => here,
+            (_, Purpose::Shell) => return Ok(true),
+            _ => return Ok(false),
+        };
+        self.root_refusals += 1;
+        self.transition(path, source)?;
+        Ok(true)
+    }
+
     /// Subscriptions belong to one root generation of one attachment.
     fn clear_watches(&mut self) {
         self.released_streams.extend(self.streams.keys().copied());
@@ -3514,6 +3789,17 @@ impl RemoteWorkspace {
         self.enqueue(Operation::RootValidate { path }, None, Purpose::Resnapshot)?;
         Ok(())
     }
+    /// Ask for the snapshot of the root, now or when there is room.
+    fn snapshot_when_room(&mut self, purpose: Purpose) -> Result<(), ProtocolError> {
+        match self.snapshot_root(purpose) {
+            Err(ProtocolError::Limit) => {
+                self.snapshot_due = Some(purpose);
+                Ok(())
+            }
+            asked => asked,
+        }
+    }
+
     fn snapshot_root(&mut self, purpose: Purpose) -> Result<(), ProtocolError> {
         // The owned Grok inventory is independent of the OpenCode integration.
         // A fresh attachment discards previous-epoch state, so the resnapshot
@@ -4133,14 +4419,23 @@ impl RemoteWorkspace {
                 }
                 Purpose::Follow(source) => {
                     self.follow_request = None;
+                    self.root_refusals = 0;
                     self.projection.source = source;
                     if source == RootSource::Selection {
                         self.selection = Some(path.clone());
                     }
-                    self.projection.root_state = Freshness::Current;
-                    self.snapshot_root(purpose)?;
+                    if !self.select_next_root()? {
+                        self.projection.root_state = Freshness::Current;
+                        let resync = std::mem::take(&mut self.resync);
+                        // The root has changed, whatever has no room yet.
+                        let snapshot = if resync { Purpose::Resnapshot } else { purpose };
+                        self.snapshot_when_room(snapshot)?;
+                        self.check_reported_shell();
+                    }
                 }
                 Purpose::Resnapshot => {
+                    // The server never saw a root change that was lost.
+                    self.lost_root = None;
                     self.projection.root_state = Freshness::Current;
                     self.snapshot_root(purpose)?;
                 }
@@ -4386,6 +4681,8 @@ impl RemoteWorkspace {
                 self.projection.cleanup_unconfirmed = !confirmed;
                 self.disconnect();
             }
+            RemoteResult::Error(ErrorCode::Stale)
+                if is_root_change(original) && self.select_again(original, purpose)? => {}
             RemoteResult::Error(code) => match original {
                 Operation::RootSelect { .. } | Operation::RootValidate { .. } => match purpose {
                     Purpose::Follow(RootSource::View) => {
@@ -4393,7 +4690,9 @@ impl RemoteWorkspace {
                             snapshot.view_directory = None;
                         }
                         self.follow_request = None;
-                        self.follow()?;
+                        if !self.select_next_root()? {
+                            self.follow()?;
+                        }
                     }
                     Purpose::Shell => {
                         self.shell_report = None;
@@ -4417,11 +4716,16 @@ impl RemoteWorkspace {
                                 .map(|directory| (directory, Instant::now() + CLAUDE_RETRY));
                         }
                         self.follow_request = None;
-                        self.follow()?;
+                        if !self.select_next_root()? {
+                            self.follow()?;
+                        }
                     }
                     _ => {
                         self.follow_request = None;
-                        self.projection.root_state = Freshness::Unavailable(*code);
+                        if !self.select_next_root()? {
+                            self.projection.root_state = Freshness::Unavailable(*code);
+                            self.check_reported_shell();
+                        }
                     }
                 },
                 Operation::List { path } => {
