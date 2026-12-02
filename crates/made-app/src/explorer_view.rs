@@ -1051,7 +1051,6 @@ pub(crate) struct PreviewCardIds {
     pub(crate) focus: egui::Id,
     pub(crate) close: egui::Id,
     pub(crate) refresh: egui::Id,
-    pub(crate) copy: egui::Id,
 }
 
 /// Which explorer body the shared card is showing.
@@ -1068,6 +1067,9 @@ enum ExplorerRowAction {
     Click(usize),
     /// Keyboard movement: select without opening or toggling.
     Select(usize),
+    /// Pointer selection of several rows: select without opening, toggling or
+    /// scrolling.
+    Mark(usize),
     /// Keyboard expand/collapse: select and toggle a directory.
     Toggle(usize),
     /// Enter/Space: activate the already selected row.
@@ -3777,6 +3779,12 @@ impl ExplorerPane {
                         self.apply_selection_path(&path);
                     }
                 }
+                ExplorerRowAction::Mark(index) => {
+                    if let Some(path) = self.rows.get(index).map(|row| row.path.clone()) {
+                        self.apply_selection_path(&path);
+                        self.scroll_to_selection = false;
+                    }
+                }
                 ExplorerRowAction::Toggle(index) => {
                     if let Some(row) = self.rows.get(index).cloned() {
                         self.apply_selection_path(&row.path);
@@ -3841,7 +3849,6 @@ impl ExplorerPane {
                 focus: self.preview_focus_id(),
                 close: self.preview_action_id(PreviewAction::Close),
                 refresh: self.preview_action_id(PreviewAction::Refresh),
-                copy: self.preview_action_id(PreviewAction::CopyPath),
             },
             save: self.preview_action_id(PreviewAction::Save),
             unsaved: self.unsaved_indicator_id(),
@@ -4433,6 +4440,10 @@ fn explorer_tree_rows_ui(
         container.request_focus();
     }
     if let Some(frame) = ops.as_deref_mut() {
+        frame.sync_marks();
+        if container.clicked() {
+            frame.ops.clear_marks();
+        }
         if container.secondary_clicked() {
             let at = container
                 .interact_pointer_pos()
@@ -4477,6 +4488,7 @@ fn explorer_tree_rows_ui(
             if key == egui::Key::S && (modifiers.command || modifiers.ctrl) {
                 continue;
             }
+            let moved_from = cursor;
             match key {
                 egui::Key::ArrowDown => {
                     let next = cursor.map_or(0, |index| (index + 1).min(total - 1));
@@ -4571,6 +4583,30 @@ fn explorer_tree_rows_ui(
                 }
                 _ => {}
             }
+            // Shift extends the selection to the row moved to; any other
+            // movement or activation leaves one row selected.
+            let moves = matches!(
+                key,
+                egui::Key::ArrowDown
+                    | egui::Key::ArrowUp
+                    | egui::Key::Home
+                    | egui::Key::End
+                    | egui::Key::PageUp
+                    | egui::Key::PageDown
+            );
+            let activates = matches!(
+                key,
+                egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::Enter | egui::Key::Space
+            );
+            if let Some(frame) = ops.as_deref_mut() {
+                match cursor {
+                    Some(index) if moves && modifiers.shift && moved_from.is_some() => {
+                        frame.mark_range(index);
+                    }
+                    _ if moves || activates => frame.ops.clear_marks(),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -4636,7 +4672,9 @@ fn explorer_tree_rows_ui(
                 Sense::CLICK
             };
             let response = ui.interact(rect, scope.with(("tree-row", index)), sense);
-            let selected = row.selected || effective_first == Some(index);
+            let selected = row.selected
+                || effective_first == Some(index)
+                || ops.as_deref().is_some_and(|frame| frame.is_marked(index));
             let is_drop_folder = drop_folder.as_ref().is_some_and(|folder| {
                 ops.as_deref()
                     .and_then(|frame| frame.rows.get(index))
@@ -4764,7 +4802,7 @@ fn explorer_tree_rows_ui(
                     && frame.ops.drag().is_none()
                 {
                     // egui calls a press held for long a drag, not a click.
-                    clicked = Some(ExplorerRowAction::Click(index));
+                    clicked = row_click(ui, Some(&mut *frame), index);
                 }
                 frame.anchor_keyboard_menu(index, rect);
             }
@@ -4778,7 +4816,7 @@ fn explorer_tree_rows_ui(
                 response.scroll_to_me(Some(Align::Center));
             }
             if response.clicked() {
-                clicked = Some(ExplorerRowAction::Click(index));
+                clicked = row_click(ui, ops.as_deref_mut(), index);
             }
         }
     });
@@ -4791,6 +4829,25 @@ fn explorer_tree_rows_ui(
         result.row = Some(clicked);
     } else if let Some(action) = action {
         result.row = Some(action);
+    }
+}
+
+/// What a primary click on the row at `index` does. With Cmd (Ctrl elsewhere) it
+/// adds the row to the selected rows or takes it out, with Shift it selects
+/// every row up to it, and without either it selects and activates the row.
+fn row_click(ui: &Ui, frame: Option<&mut OpsFrame<'_>>, index: usize) -> Option<ExplorerRowAction> {
+    let Some(frame) = frame else {
+        return Some(ExplorerRowAction::Click(index));
+    };
+    let modifiers = ui.input(|input| input.modifiers);
+    if modifiers.shift {
+        frame.mark_range(index);
+        Some(ExplorerRowAction::Mark(index))
+    } else if modifiers.command {
+        frame.toggle_mark(index).map(ExplorerRowAction::Mark)
+    } else {
+        frame.ops.clear_marks();
+        Some(ExplorerRowAction::Click(index))
     }
 }
 
@@ -5391,58 +5448,20 @@ pub(crate) fn file_view_card_ui(
             result.save = true;
         }
     }
-    if layout.compact {
-        let more = theme::ghost_action(
-            &mut right,
-            ids.refresh.with("menu"),
-            "…",
-            false,
-            layout.button_height,
-            theme::BG_HEADER,
-        );
-        let more_response = more.response;
-        egui::Popup::menu(&more_response).show(|ui| {
-            if ui.button(PreviewAction::Refresh.label()).clicked() {
-                result.refresh = true;
-                ui.close();
-            }
-            if ui.button(PreviewAction::CopyPath.label()).clicked() {
-                result.copy_path = true;
-                ui.close();
-            }
-        });
-        more_response.on_hover_text("Preview actions");
-    } else {
-        let refresh_action = theme::ghost_action_with(
-            &mut right,
-            ids.refresh,
-            PreviewAction::Refresh.label(),
-            false,
-            layout.button_height,
-            theme::BG_HEADER,
-            has_path,
-        );
-        refresh_action
-            .response
-            .on_hover_text("Re-read the selected file");
-        if refresh_action.activated {
-            result.refresh = true;
-        }
-        let copy_action = theme::ghost_action_with(
-            &mut right,
-            ids.copy,
-            PreviewAction::CopyPath.label(),
-            false,
-            layout.button_height,
-            theme::BG_HEADER,
-            has_path,
-        );
-        copy_action
-            .response
-            .on_hover_text("Copy the selected file path");
-        if copy_action.activated {
-            result.copy_path = true;
-        }
+    let refresh_action = theme::ghost_action_with(
+        &mut right,
+        ids.refresh,
+        PreviewAction::Refresh.label(),
+        false,
+        layout.button_height,
+        theme::BG_HEADER,
+        has_path,
+    );
+    refresh_action
+        .response
+        .on_hover_text("Re-read the selected file");
+    if refresh_action.activated {
+        result.refresh = true;
     }
     let right_rect = right.min_rect();
     let left_rect = egui::Rect::from_min_max(
@@ -7025,6 +7044,7 @@ pub fn remote_explorer_ui_with(
         let index = match action {
             ExplorerRowAction::Click(index)
             | ExplorerRowAction::Select(index)
+            | ExplorerRowAction::Mark(index)
             | ExplorerRowAction::Toggle(index)
             | ExplorerRowAction::Activate(index) => index,
         };
@@ -10291,7 +10311,7 @@ mod tests {
         let text = output_text(&output);
         assert!(text.contains("Close"));
         assert!(text.contains("Refresh"));
-        assert!(text.contains("Copy path"));
+        assert!(!text.contains("Copy path"));
         assert!(text.contains("Save"), "a writable file is editable");
         assert!(
             !text.contains("read-only"),
@@ -10429,7 +10449,7 @@ mod tests {
         assert!(text.contains("Save"));
         assert!(!text.contains("read-only"));
         assert!(text.contains("Close"));
-        assert!(text.contains("…"));
+        assert!(text.contains("Refresh"));
         assert!(ctx
             .read_response(pane.preview_action_id(PreviewAction::Close))
             .is_some());
@@ -11023,7 +11043,6 @@ mod tests {
                     focus: egui::Id::unique("remote-preview-focus"),
                     close: egui::Id::unique("remote-preview-close"),
                     refresh: egui::Id::unique("remote-preview-refresh"),
-                    copy: egui::Id::unique("remote-preview-copy"),
                 },
                 &layout,
             );
@@ -11034,7 +11053,6 @@ mod tests {
             "PREVIEW",
             "README.md",
             "read-only",
-            "Copy path",
             "Refresh",
             "Close",
             "1",
@@ -11094,7 +11112,6 @@ mod tests {
                             focus,
                             close: focus.with("close"),
                             refresh: focus.with("refresh"),
-                            copy: focus.with("copy"),
                         },
                         save: focus.with("save"),
                         unsaved: focus.with("unsaved"),

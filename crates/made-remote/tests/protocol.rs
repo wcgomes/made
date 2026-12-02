@@ -1,3 +1,4 @@
+use made_remote::git_worktree::WorktreeRemoval;
 use made_remote::*;
 
 #[test]
@@ -1325,6 +1326,10 @@ fn browse_requests_and_replies_round_trip_under_one_grant() {
         BrowseOperation::BrowseClose,
         BrowseOperation::BrowseList { path: dir.clone() },
         BrowseOperation::BrowseCheck { path: dir.clone() },
+        BrowseOperation::BrowseWorktreeRemove {
+            path: dir.clone(),
+            worktree: child.clone(),
+        },
     ];
     for command in [
         GitRead::ShowToplevel,
@@ -1361,6 +1366,16 @@ fn browse_requests_and_replies_round_trip_under_one_grant() {
             BrowseOperation::BrowseOpened { home: None },
         ),
         (BrowseOperation::BrowseClose, BrowseOperation::BrowseClosed),
+        (
+            BrowseOperation::BrowseWorktreeRemove {
+                path: dir.clone(),
+                worktree: child.clone(),
+            },
+            BrowseOperation::BrowseWorktreeRemoved {
+                worktree: child.clone(),
+                outcome: WorktreeRemoval::Removed,
+            },
+        ),
         (
             BrowseOperation::BrowseList { path: dir.clone() },
             BrowseOperation::BrowseListed {
@@ -1842,6 +1857,7 @@ fn browse_grants_and_tab_grants_never_address_each_other() {
         "BrowseList",
         "BrowseCheck",
         "BrowseGitRead",
+        "BrowseWorktreeRemove",
         "BrowseClose",
     ] {
         browse_verb["operation"]["op"] = serde_json::json!(op);
@@ -4231,4 +4247,36 @@ fn directory_watch_verbs_are_confined_paired_and_additive() {
     let capabilities: Capabilities = serde_json::from_str(old).unwrap();
     assert!(!capabilities.watch_dirs);
     assert_eq!(PROTOCOL_MAJOR, 1);
+}
+
+#[test]
+fn a_worktree_removal_reply_is_bounded_and_answers_only_its_own_worktree() {
+    let identity = browse_identity();
+    let request = browse(
+        &identity,
+        7,
+        BrowseOperation::BrowseWorktreeRemove {
+            path: path("/srv/app"),
+            worktree: path("/srv/app-wt"),
+        },
+    );
+    let reply = |worktree: &str, message: String| {
+        browse(
+            &identity,
+            7,
+            BrowseOperation::BrowseWorktreeRemoved {
+                worktree: path(worktree),
+                outcome: WorktreeRemoval::Refused { message },
+            },
+        )
+    };
+    reply("/srv/app-wt", "no".into())
+        .validate_reply(&request)
+        .unwrap();
+    assert!(reply("/srv/other", "no".into())
+        .validate_reply(&request)
+        .is_err());
+    assert!(reply("/srv/app-wt", "x".repeat(2000))
+        .validate_reply(&request)
+        .is_err());
 }

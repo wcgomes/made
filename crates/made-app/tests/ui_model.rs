@@ -18877,3 +18877,333 @@ fn title_bar_the_expanded_about_card_stays_below_the_band() {
         }
     }
 }
+
+// ── Deleting a worktree from the Open workspace screen ──────────────────────
+
+/// A second or so passes, so a confirmation has been seen long enough to act.
+fn let_the_confirmation_arm(headless: &mut Headless) {
+    for _ in 0..12 {
+        headless.frame_after(0.1, Vec::new());
+    }
+}
+
+/// The painted row of the worktree at `index`.
+fn worktree_row(headless: &Headless, index: usize) -> egui::Rect {
+    headless
+        .response(egui::Id::unique(("made-worktree-row", index)))
+        .rect
+}
+
+fn worktree_index(headless: &Headless, name: &str) -> usize {
+    headless
+        .model
+        .open_workspace()
+        .unwrap()
+        .worktrees()
+        .iter()
+        .position(|item| item.path.ends_with(name))
+        .unwrap_or_else(|| panic!("{name} is listed"))
+}
+
+fn hover(headless: &mut Headless, at: egui::Pos2) -> egui::FullOutput {
+    headless.render_events(vec![egui::Event::PointerMoved(at)]);
+    headless.render()
+}
+
+#[test]
+fn a_hovered_worktree_row_offers_its_trash_and_confirms_in_the_row() {
+    if isolated("a_hovered_worktree_row_offers_its_trash_and_confirms_in_the_row") {
+        return;
+    }
+    use made_app::ui::{worktree_confirm_id, worktree_trash_id};
+    let temp = tempfile::tempdir().unwrap();
+    let Some(repo) = repo_with_worktrees(temp.path()) else {
+        return;
+    };
+    let fix_path = fs::canonicalize(repo.parent().unwrap().join("made-wt/fix")).unwrap();
+    let mut headless = screen_headless(&repo, 1280.0, 800.0, &[]);
+    until_git(&mut headless, counts_ready);
+    let fix = worktree_index(&headless, "fix");
+    assert!(
+        headless.ctx.read_response(worktree_trash_id(fix)).is_none(),
+        "no trash at rest"
+    );
+    // The main worktree has none, hovered or not.
+    let main_row = worktree_row(&headless, 0);
+    hover(&mut headless, main_row.center());
+    assert!(headless.ctx.read_response(worktree_trash_id(0)).is_none());
+
+    let row = worktree_row(&headless, fix);
+    hover(&mut headless, row.center());
+    let trash = headless.response(worktree_trash_id(fix)).rect;
+    assert!(row.contains_rect(trash), "{trash:?} in {row:?}");
+    assert!(trash.width() >= 24.0 && trash.height() >= 24.0);
+    assert!(row.right() - trash.right() <= 4.5, "at the right end");
+
+    // The trash asks; nothing is deleted and the row is not selected by it.
+    headless.click(worktree_trash_id(fix));
+    let output = headless.render();
+    assert_eq!(
+        headless.model.screen_worktree_confirming(),
+        Some(fix_path.as_path())
+    );
+    assert!(output_text(&output).contains("Delete fix?"));
+    // The question is right-aligned against the check.
+    let question = *text_rects(&output, "Delete fix?", 800.0)
+        .first()
+        .expect("the question is painted");
+    let check = headless.response(worktree_confirm_id("confirm")).rect;
+    assert!(
+        (check.left() - question.right() - 8.0).abs() < 1.5,
+        "{question:?} ends just before {check:?}"
+    );
+    assert_eq!(
+        headless
+            .model
+            .open_workspace()
+            .unwrap()
+            .worktree_selection(),
+        Some(0)
+    );
+    let check = headless.response(worktree_confirm_id("confirm")).rect;
+    let cancel = headless.response(worktree_confirm_id("cancel")).rect;
+    assert!(check.right() <= cancel.left() && row.contains_rect(check.union(cancel)));
+
+    // The x, and Escape, leave it; Escape does not close the screen.
+    headless.click(worktree_confirm_id("cancel"));
+    headless.render();
+    assert!(headless.model.screen_worktree_confirming().is_none());
+    hover(&mut headless, row.center());
+    headless.click(worktree_trash_id(fix));
+    headless.render();
+    headless.escape_down();
+    headless.render();
+    assert!(headless.model.screen_worktree_confirming().is_none());
+    assert!(headless.model.is_picker() && fix_path.is_dir());
+
+    // The check deletes it, and the list is read again.
+    hover(&mut headless, row.center());
+    headless.click(worktree_trash_id(fix));
+    let_the_confirmation_arm(&mut headless);
+    headless.click(worktree_confirm_id("confirm"));
+    until_git(&mut headless, |open| {
+        open.worktrees_shown() && open.worktrees().len() == 2
+    });
+    assert!(!fix_path.exists());
+    assert_eq!(headless.model.screen_launch_error(), None);
+    assert!(!headless.model.screen_worktree_deleting());
+}
+
+#[test]
+fn a_worktree_with_work_in_it_or_open_in_a_tab_is_not_deleted_and_says_why() {
+    if isolated("a_worktree_with_work_in_it_or_open_in_a_tab_is_not_deleted_and_says_why") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let Some(repo) = repo_with_worktrees(temp.path()) else {
+        return;
+    };
+    let wt = fs::canonicalize(repo.parent().unwrap().join("made-wt")).unwrap();
+    let mut headless = screen_headless(&repo, 1280.0, 800.0, &[]);
+    until_git(&mut headless, counts_ready);
+    // feature-a has an untracked file.
+    let feature = worktree_index(&headless, "feature-a");
+    assert!(headless.model.screen_ask_delete_worktree(feature));
+    headless.model.screen_answer_delete_worktree(true);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while headless.model.screen_worktree_deleting() {
+        headless.render();
+        assert!(Instant::now() < deadline, "the removal ends");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let error = headless.model.screen_launch_error().expect("a reason");
+    assert!(error.contains("modified or untracked"), "{error}");
+    assert!(wt.join("feature-a/new.txt").is_file());
+    let output = headless.render();
+    assert!(output_text(&output).contains("Worktree not deleted"));
+
+    // A tab that works in `fix` keeps it.
+    open_workspace(&mut headless.model, &wt.join("fix"));
+    headless.model.begin_new_workspace();
+    headless.render();
+    headless
+        .model
+        .screen_navigate(repo.to_str().unwrap())
+        .unwrap();
+    until_git(&mut headless, counts_ready);
+    let fix = worktree_index(&headless, "fix");
+    assert!(headless.model.screen_ask_delete_worktree(fix));
+    headless.model.screen_answer_delete_worktree(true);
+    assert!(!headless.model.screen_worktree_deleting());
+    let error = headless.model.screen_launch_error().expect("a reason");
+    assert!(error.contains("open in a tab"), "{error}");
+    assert!(wt.join("fix").is_dir());
+}
+
+#[test]
+fn deleting_the_worktree_the_screen_is_in_goes_to_the_main_one_by_keyboard_alone() {
+    if isolated("deleting_the_worktree_the_screen_is_in_goes_to_the_main_one_by_keyboard_alone") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let Some(repo) = repo_with_worktrees(temp.path()) else {
+        return;
+    };
+    let fix = fs::canonicalize(repo.parent().unwrap().join("made-wt/fix")).unwrap();
+    let mut headless = screen_headless(&fix, 1280.0, 800.0, &[]);
+    until_git(&mut headless, counts_ready);
+    let index = worktree_index(&headless, "fix");
+    assert_eq!(
+        headless
+            .model
+            .open_workspace()
+            .unwrap()
+            .worktree_selection(),
+        Some(index)
+    );
+    headless.focus(made_app::ui::worktree_list_id());
+    headless.press_key(egui::Key::Delete);
+    headless.render();
+    assert_eq!(
+        headless.model.screen_worktree_confirming(),
+        Some(fix.as_path())
+    );
+    let_the_confirmation_arm(&mut headless);
+    headless.press_key(egui::Key::Enter);
+    let wanted = repo.clone();
+    until_git(&mut headless, |open| {
+        open.launch_target().as_deref() == Some(wanted.as_path())
+            && open.worktrees_shown()
+            && open.worktrees().len() == 2
+    });
+    assert!(!fix.exists());
+}
+
+#[test]
+fn the_worktree_trash_slides_in_turns_red_and_fades_out() {
+    if isolated("the_worktree_trash_slides_in_turns_red_and_fades_out") {
+        return;
+    }
+    use made_app::ui::worktree_trash_id;
+    let temp = tempfile::tempdir().unwrap();
+    let Some(repo) = repo_with_worktrees(temp.path()) else {
+        return;
+    };
+    let mut headless = screen_headless(&repo, 1280.0, 800.0, &[]);
+    until_git(&mut headless, counts_ready);
+    let fix = worktree_index(&headless, "fix");
+    let row = worktree_row(&headless, fix);
+    // The left edge and the color of the trash's lid, if it is painted.
+    let slot = egui::Rect::from_min_max(
+        egui::pos2(row.right() - 28.0, row.top()),
+        row.right_bottom() + egui::vec2(12.0, 0.0),
+    );
+    let trash = |output: &egui::FullOutput| {
+        path_shapes(output)
+            .into_iter()
+            .filter(|path| slot.contains_rect(egui::Rect::from_points(&path.points)))
+            .map(|path| {
+                let color = match path.stroke.color {
+                    egui::epaint::ColorMode::Solid(color) => color,
+                    _ => egui::Color32::PLACEHOLDER,
+                };
+                (egui::Rect::from_points(&path.points).left(), color)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+    };
+    let step = 1.0 / 60.0;
+    assert!(trash(&headless.frame_after(step, Vec::new())).is_none());
+
+    // It slides in from the right, its target already in place.
+    headless.frame_after(step, vec![egui::Event::PointerMoved(row.center())]);
+    headless.frame_after(step, Vec::new());
+    let early = trash(&headless.frame_after(step, Vec::new())).expect("sliding in");
+    let target = headless.response(worktree_trash_id(fix)).rect;
+    for _ in 0..20 {
+        headless.frame_after(step, Vec::new());
+    }
+    let there = trash(&headless.frame_after(step, Vec::new())).expect("there");
+    assert!(early.0 > there.0 + 0.5, "{early:?} slides to {there:?}");
+    assert!(early.1.a() < there.1.a(), "and gains opacity");
+    assert_eq!(headless.response(worktree_trash_id(fix)).rect, target);
+
+    // The pointer on it makes it red, with no box behind it.
+    headless.frame_after(step, vec![egui::Event::PointerMoved(target.center())]);
+    for _ in 0..15 {
+        headless.frame_after(step, Vec::new());
+    }
+    let output = headless.frame_after(step, Vec::new());
+    assert_eq!(trash(&output).expect("hovered").1, made_app::theme::ERROR);
+
+    // Away from the row it stays where it is and fades.
+    headless.frame_after(
+        step,
+        vec![egui::Event::PointerMoved(egui::pos2(5.0, 795.0))],
+    );
+    headless.frame_after(step, Vec::new());
+    let fading = trash(&headless.frame_after(step, Vec::new())).expect("fading out");
+    assert!((fading.0 - there.0).abs() < 0.01 && fading.1.a() < there.1.a());
+    assert!(headless.ctx.read_response(worktree_trash_id(fix)).is_none());
+    for _ in 0..20 {
+        headless.frame_after(step, Vec::new());
+    }
+    assert!(trash(&headless.frame_after(step, Vec::new())).is_none());
+}
+
+#[test]
+fn the_worktree_check_and_x_take_their_color_from_the_pointer_only() {
+    if isolated("the_worktree_check_and_x_take_their_color_from_the_pointer_only") {
+        return;
+    }
+    use made_app::ui::{worktree_confirm_id, worktree_trash_id};
+    let temp = tempfile::tempdir().unwrap();
+    let Some(repo) = repo_with_worktrees(temp.path()) else {
+        return;
+    };
+    let mut headless = screen_headless(&repo, 1280.0, 800.0, &[]);
+    until_git(&mut headless, counts_ready);
+    let fix = worktree_index(&headless, "fix");
+    let row = worktree_row(&headless, fix);
+    hover(&mut headless, row.center());
+    headless.click(worktree_trash_id(fix));
+    let step = 1.0 / 60.0;
+    let color_of = |headless: &mut Headless, id: egui::Id| {
+        for _ in 0..60 {
+            headless.frame_after(step, Vec::new());
+        }
+        let output = headless.frame_after(step, Vec::new());
+        let button = headless.response(id).rect;
+        path_shapes(&output)
+            .into_iter()
+            .filter(|path| button.contains_rect(egui::Rect::from_points(&path.points)))
+            .filter_map(|path| match path.stroke.color {
+                egui::epaint::ColorMode::Solid(color) if color.a() > 0 => Some(color),
+                _ => None,
+            })
+            .next()
+            .expect("a glyph")
+    };
+    let check = worktree_confirm_id("confirm");
+    let cancel = worktree_confirm_id("cancel");
+    headless.frame_after(step, Vec::new());
+    headless.frame_after(step, Vec::new());
+    assert!(headless.ctx.memory(|memory| memory.has_focus(check)));
+    headless.frame_after(
+        step,
+        vec![egui::Event::PointerMoved(egui::pos2(5.0, 795.0))],
+    );
+    assert_eq!(
+        color_of(&mut headless, check),
+        made_app::theme::inactive_icon_color()
+    );
+    let at = headless.response(check).rect.center();
+    headless.frame_after(step, vec![egui::Event::PointerMoved(at)]);
+    assert_eq!(color_of(&mut headless, check), made_app::theme::ACCENT);
+    let at = headless.response(cancel).rect.center();
+    headless.frame_after(step, vec![egui::Event::PointerMoved(at)]);
+    assert_eq!(color_of(&mut headless, cancel), made_app::theme::ERROR);
+    assert_eq!(
+        color_of(&mut headless, check),
+        made_app::theme::inactive_icon_color()
+    );
+}

@@ -829,8 +829,17 @@ fn a_retained_document_keeps_refresh_copy_path_edits_and_later_root_changes() {
     assert!(harness.pane.is_retained(), "the view stays open");
 
     // Copy path copies the original path.
-    let before = harness.pane.preview_action_id(PreviewAction::CopyPath);
-    harness.click(before);
+    let card = harness.pane.preview_focus_id();
+    harness.ctx.memory_mut(|memory| memory.request_focus(card));
+    harness.settle();
+    harness.key(
+        Key::C,
+        Modifiers {
+            command: true,
+            shift: true,
+            ..Modifiers::NONE
+        },
+    );
     let copied = harness
         .copied_text()
         .expect("Copy path copies the path of the file");

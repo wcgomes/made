@@ -286,7 +286,9 @@ const WRITE_SCRUBBED_ENV: &[&str] = &[
 /// the app compatibility wrapper applies this override.
 pub const GIT_PROGRAM_ENV: &str = "MADE_GIT_BIN";
 
-/// Whether Made exposes worktree lifecycle management. Always false in v1.
+/// Whether Made creates, moves, locks, merges or prunes worktrees. Always
+/// false: the only worktree write is [`crate::git_worktree`]'s removal, on an
+/// explicit user action.
 pub const WORKTREE_MANAGEMENT_AVAILABLE: bool = false;
 
 /// Section title for unmerged paths. Empty sections are omitted.
@@ -1557,7 +1559,8 @@ fn rejects_show_scope(error: &GitRunError) -> bool {
 }
 
 /// The closed set of commands a runner starts: a read of the read allowlist,
-/// one of the branch writes or one of the discard writes.
+/// one of the branch writes, one of the discard writes or the removal of a
+/// linked worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Template {
     /// A command of the read-only set.
@@ -1566,6 +1569,8 @@ pub(crate) enum Template {
     Write(crate::git_branch::BranchTemplate),
     /// One of the discard operations: restore working-tree files or unstage.
     Discard(crate::git_discard::DiscardTemplate),
+    /// The removal of a linked worktree.
+    RemoveWorktree,
 }
 
 impl Template {
@@ -1575,13 +1580,17 @@ impl Template {
             Self::Read(command) => command.args(),
             Self::Write(template) => template.args(),
             Self::Discard(template) => template.args(),
+            Self::RemoveWorktree => crate::git_worktree::WORKTREE_REMOVE_ARGUMENTS,
         }
     }
 
     /// A write: hooks, submodule recursion and editors are disabled and git's
     /// normal locks are taken.
     pub(crate) const fn is_write(self) -> bool {
-        matches!(self, Self::Write(_) | Self::Discard(_))
+        matches!(
+            self,
+            Self::Write(_) | Self::Discard(_) | Self::RemoveWorktree
+        )
     }
 }
 
@@ -2041,7 +2050,7 @@ pub fn parse_worktree_entries(text: &str) -> Vec<WorktreeEntry> {
 }
 
 /// Every `worktree` record in order, with whether it is bare. Pure.
-fn parse_worktree_records(text: &str) -> Vec<(WorktreeEntry, bool)> {
+pub(crate) fn parse_worktree_records(text: &str) -> Vec<(WorktreeEntry, bool)> {
     let mut entries = Vec::new();
     let mut current: Option<(WorktreeEntry, bool)> = None;
     for line in text.lines() {

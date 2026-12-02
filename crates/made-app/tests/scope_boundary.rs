@@ -1,5 +1,5 @@
 //! V1 scope-boundary tests: OpenCode v2, Grok Build and Claude Code only, no chat UI, no
-//! worktree management, and no separate server requirement.
+//! worktree management beyond deleting a linked worktree, and no separate server requirement.
 
 use std::path::{Path, PathBuf};
 
@@ -8,7 +8,7 @@ use made_app::integrations::{CLAUDE_CODE, GROK, OPENCODE, PRODUCT};
 use made_app::worktree::{
     is_branch_write_args, is_discard_write_args, is_read_only_git_args, GitCommand,
     BRANCH_WRITE_ARGUMENTS, DISCARD_WRITE_ARGUMENTS, EMPTY_TREE_SHA1, EMPTY_TREE_SHA256,
-    READ_ONLY_GIT_ARGUMENTS, WORKTREE_MANAGEMENT_AVAILABLE,
+    READ_ONLY_GIT_ARGUMENTS, WORKTREE_MANAGEMENT_AVAILABLE, WORKTREE_REMOVE_ARGUMENTS,
 };
 
 const WORKTREE_SOURCE: &str = include_str!("../src/worktree.rs");
@@ -129,9 +129,13 @@ fn there_is_no_chat_ui_or_other_agent_integration() {
 }
 
 #[test]
-fn there_is_no_worktree_management_surface() {
+fn the_only_worktree_write_is_the_unforced_removal() {
     const { assert!(!V1_SCOPE.worktree_management) };
     const { assert!(!WORKTREE_MANAGEMENT_AVAILABLE) };
+    assert_eq!(WORKTREE_REMOVE_ARGUMENTS, ["worktree", "remove"]);
+    assert!(!is_read_only_git_args(WORKTREE_REMOVE_ARGUMENTS));
+    assert!(!is_branch_write_args(WORKTREE_REMOVE_ARGUMENTS));
+    assert!(!is_discard_write_args(WORKTREE_REMOVE_ARGUMENTS));
 
     for command in GitCommand::ALL {
         assert!(
@@ -151,6 +155,7 @@ fn there_is_no_worktree_management_surface() {
     let lower = WORKTREE_SOURCE.to_ascii_lowercase();
     for forbidden in [
         "worktree add",
+        "--force",
         "worktree remove",
         "worktree merge",
         "worktree prune",

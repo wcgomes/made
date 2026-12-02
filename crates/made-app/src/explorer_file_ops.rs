@@ -32,7 +32,7 @@
 //! every entry is treated as not recoverable, which lands on the permanent
 //! confirmation.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
@@ -131,8 +131,21 @@ pub enum OpsTarget {
         /// Kind of the row.
         kind: EntryKind,
     },
+    /// Several selected rows, in tree order.
+    Rows(Vec<(PathBuf, EntryKind)>),
     /// The empty tree area: the root.
     Empty,
+}
+
+impl OpsTarget {
+    /// The rows it stands for; none for the empty area.
+    fn into_rows(self) -> Vec<(PathBuf, EntryKind)> {
+        match self {
+            Self::Row { path, kind } => vec![(path, kind)],
+            Self::Rows(rows) => rows,
+            Self::Empty => Vec::new(),
+        }
+    }
 }
 
 /// One item of the context menu.
@@ -142,9 +155,11 @@ pub enum MenuItem {
     NewFile,
     /// Create a folder in the target folder.
     NewFolder,
+    /// Copy the path of the row.
+    CopyPath,
     /// Rename the row.
     Rename,
-    /// Delete the row.
+    /// Delete the row, or every selected row.
     Delete,
 }
 
@@ -155,15 +170,22 @@ impl MenuItem {
         match self {
             Self::NewFile => "New File",
             Self::NewFolder => "New Folder",
+            Self::CopyPath => "Copy Path",
             Self::Rename => "Rename",
             Self::Delete => "Delete",
         }
     }
 
+    /// Whether the item changes nothing, so it is offered even where file
+    /// operations are not.
+    const fn is_read_only(self) -> bool {
+        matches!(self, Self::CopyPath)
+    }
+
     /// The keyboard shortcut hint shown beside the label.
     const fn hint(self) -> &'static str {
         match self {
-            Self::NewFile | Self::NewFolder => "",
+            Self::NewFile | Self::NewFolder | Self::CopyPath => "",
             Self::Rename => "F2",
             Self::Delete => {
                 if matches!(PlatformFamily::current(), PlatformFamily::MacOs) {
@@ -176,17 +198,20 @@ impl MenuItem {
     }
 }
 
-/// The items a menu offers for `target`: all four for a row, New File and New
-/// Folder for the empty area. Rename and Delete are never offered for the root.
+/// The items a menu offers for `target`: all of them for a row, only
+/// Delete for several rows, New File and New Folder for the empty area. Rename
+/// and Delete are never offered for the root.
 #[must_use]
 pub fn menu_items(target: &OpsTarget) -> &'static [MenuItem] {
     match target {
         OpsTarget::Row { .. } => &[
             MenuItem::NewFile,
             MenuItem::NewFolder,
+            MenuItem::CopyPath,
             MenuItem::Rename,
             MenuItem::Delete,
         ],
+        OpsTarget::Rows(_) => &[MenuItem::Delete],
         OpsTarget::Empty => &[MenuItem::NewFile, MenuItem::NewFolder],
     }
 }
@@ -203,7 +228,7 @@ pub fn target_folder(target: &OpsTarget, root: &Path) -> PathBuf {
         OpsTarget::Row { path, .. } => path
             .parent()
             .map_or_else(|| root.to_path_buf(), Path::to_path_buf),
-        OpsTarget::Empty => root.to_path_buf(),
+        OpsTarget::Rows(_) | OpsTarget::Empty => root.to_path_buf(),
     }
 }
 
@@ -401,6 +426,39 @@ pub fn drop_verdict(
     }
 }
 
+/// Judges a drop of several entries together: one that is refused refuses them
+/// all, and nothing happens only when the folder already holds every one.
+#[must_use]
+pub fn group_drop_verdict(
+    sources: &[(PathBuf, EntryKind)],
+    hovered: Option<(&Path, EntryKind)>,
+    root: &Path,
+) -> DropVerdict {
+    let mut result = DropVerdict::NoOp;
+    for (source, _) in sources {
+        match drop_verdict(source, hovered, root) {
+            DropVerdict::OntoItself => return DropVerdict::OntoItself,
+            DropVerdict::NotAllowed => result = DropVerdict::NotAllowed,
+            DropVerdict::Target(folder) if result == DropVerdict::NoOp => {
+                result = DropVerdict::Target(folder);
+            }
+            DropVerdict::Target(_) | DropVerdict::NoOp => {}
+        }
+    }
+    result
+}
+
+/// The entries of `rows` that are not inside another of them: acting on a
+/// folder already acts on what it holds.
+#[must_use]
+pub fn outermost(rows: &[(PathBuf, EntryKind)]) -> Vec<(PathBuf, EntryKind)> {
+    let paths: BTreeSet<&Path> = rows.iter().map(|(path, _)| path.as_path()).collect();
+    rows.iter()
+        .filter(|(path, _)| !path.ancestors().skip(1).any(|above| paths.contains(above)))
+        .cloned()
+        .collect()
+}
+
 // ── Inline name field ───────────────────────────────────────────────────────
 
 /// What the inline name field is for.
@@ -506,12 +564,40 @@ pub enum DeleteStage {
     Permanent,
 }
 
-/// The delete confirmation.
+/// One entry of a delete.
 #[derive(Debug, Clone)]
-pub struct DeleteDialog {
+struct DeleteEntry {
     path: PathBuf,
     name: String,
     kind: EntryKind,
+}
+
+/// How a confirmed delete removes its entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteStep {
+    Trash,
+    Permanent { recheck: bool },
+}
+
+/// Names a delete of several entries lists before it says how many more.
+const MAX_LISTED_NAMES: usize = 5;
+
+/// The delete confirmation, and the delete itself once it is confirmed. Several
+/// entries are asked about together and removed one after the other.
+#[derive(Debug, Clone)]
+pub struct DeleteDialog {
+    /// The entries still to be asked about or removed; never empty.
+    entries: Vec<DeleteEntry>,
+    /// The entry the running question or removal is about.
+    cursor: usize,
+    /// The delete began with several entries.
+    batch: bool,
+    /// How the entries are removed, once confirmed.
+    step: DeleteStep,
+    /// Entries the Trash could not take; nothing of them was removed.
+    left: Vec<DeleteEntry>,
+    /// What went wrong so far.
+    failures: Vec<String>,
     items: Option<usize>,
     loses_unsaved_edits: bool,
     stage: DeleteStage,
@@ -526,10 +612,48 @@ pub struct DeleteDialog {
 }
 
 impl DeleteDialog {
-    /// The entry being deleted.
+    /// The entry being deleted, the first of several.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.entries
+            .first()
+            .map_or(Path::new(""), |entry| entry.path.as_path())
+    }
+
+    /// Every entry still to be deleted.
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.entries.iter().map(|entry| entry.path.as_path())
+    }
+
+    /// The entry the running question or removal is about.
+    fn current(&self) -> Option<&DeleteEntry> {
+        self.entries.get(self.cursor)
+    }
+
+    /// The folders among the entries.
+    fn folders(&self) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Directory)
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
+    /// The confirmed removal of the current entry.
+    fn work(&self) -> Option<Work> {
+        let entry = self.current()?.path.clone();
+        Some(match self.step {
+            DeleteStep::Trash => Work::Trash { entry },
+            DeleteStep::Permanent { recheck } => Work::DeletePermanently { entry, recheck },
+        })
+    }
+
+    /// Goes on with `entries` alone: the rest is done with.
+    fn narrow_to(&mut self, entries: Vec<DeleteEntry>) {
+        self.entries = entries;
+        self.cursor = 0;
+        self.items = None;
+        self.token = None;
     }
 
     /// Which confirmation is showing.
@@ -553,48 +677,64 @@ impl DeleteDialog {
     /// The words and the actions the dialog shows now.
     #[must_use]
     pub fn text(&self) -> DialogText {
-        let quoted = format!("\"{}\"", sanitize_display(&self.name, 80));
+        let several = self.entries.len() > 1;
+        let what = match self.entries.first() {
+            Some(entry) if !several => format!("\"{}\"", sanitize_display(&entry.name, 80)),
+            _ => format!("{} items", self.entries.len()),
+        };
         let mut lines = Vec::new();
         let (title, confirm) = match self.stage {
             DeleteStage::Trash => {
                 let bin = trash_name();
-                lines.push(format!(
-                    "{quoted} moves to the {bin}, where you can restore it."
-                ));
+                lines.push(if several {
+                    format!("{what} move to the {bin}, where you can restore them.")
+                } else {
+                    format!("{what} moves to the {bin}, where you can restore it.")
+                });
                 (
-                    format!("Move {quoted} to the {bin}?"),
+                    format!("Move {what} to the {bin}?"),
                     Some(DELETE_ACTIONS[0]),
                 )
             }
             DeleteStage::Probing => {
                 lines.push("Checking what this delete does\u{2026}".to_owned());
-                (format!("Delete {quoted}?"), None)
+                (format!("Delete {what}?"), None)
             }
-            DeleteStage::Working => (format!("Deleting {quoted}\u{2026}"), None),
+            DeleteStage::Working => (format!("Deleting {what}\u{2026}"), None),
             DeleteStage::Determining => {
                 lines.push("Checking what can be restored\u{2026}".to_owned());
-                (format!("Delete {quoted}?"), None)
+                (format!("Delete {what}?"), None)
             }
             DeleteStage::Ordinary => {
-                lines.push(format!("{quoted} will be deleted."));
-                (format!("Delete {quoted}?"), Some(DELETE_ACTIONS[1]))
+                lines.push(format!("{what} will be deleted."));
+                (format!("Delete {what}?"), Some(DELETE_ACTIONS[1]))
             }
             DeleteStage::Permanent => {
                 lines.push(format!(
-                    "{quoted} will be deleted permanently. This cannot be undone."
+                    "{what} will be deleted permanently. This cannot be undone."
                 ));
                 (
-                    format!("Delete {quoted} permanently?"),
+                    format!("Delete {what} permanently?"),
                     Some(DELETE_ACTIONS[2]),
                 )
             }
         };
+        if several {
+            for entry in self.entries.iter().take(MAX_LISTED_NAMES) {
+                lines.push(format!("\u{2022} {}", sanitize_display(&entry.name, 80)));
+            }
+            let more = self.entries.len().saturating_sub(MAX_LISTED_NAMES);
+            if more > 0 {
+                lines.push(format!("and {more} more"));
+            }
+        }
         if let Some(items) = self.items {
-            if self.kind == EntryKind::Directory {
-                lines.push(format!(
-                    "It contains {items} item{}.",
-                    if items == 1 { "" } else { "s" }
-                ));
+            let plural = if items == 1 { "" } else { "s" };
+            match (self.folders().len(), several) {
+                (0, _) => {}
+                (_, false) => lines.push(format!("It contains {items} item{plural}.")),
+                (1, true) => lines.push(format!("The folder contains {items} item{plural}.")),
+                (_, true) => lines.push(format!("The folders contain {items} item{plural}.")),
             }
         }
         if self.loses_unsaved_edits {
@@ -702,7 +842,10 @@ impl MenuState {
 /// A drag in progress.
 #[derive(Debug, Clone)]
 pub struct DragState {
+    /// The row that was grabbed.
     source: PathBuf,
+    /// Every entry that moves, the grabbed one included.
+    sources: Vec<(PathBuf, EntryKind)>,
     kind: EntryKind,
     name: String,
     pointer: Pos2,
@@ -711,10 +854,16 @@ pub struct DragState {
 }
 
 impl DragState {
-    /// The entry being dragged.
+    /// The entry being dragged: the grabbed row.
     #[must_use]
     pub fn source(&self) -> &Path {
         &self.source
+    }
+
+    /// Every entry that moves with it, itself included.
+    #[must_use]
+    pub fn sources(&self) -> &[(PathBuf, EntryKind)] {
+        &self.sources
     }
 
     /// The name shown near the pointer.
@@ -800,7 +949,7 @@ enum Work {
         recheck: bool,
     },
     Count {
-        entry: PathBuf,
+        entries: Vec<PathBuf>,
     },
 }
 
@@ -924,7 +1073,11 @@ fn run(job: Job) -> Finished {
                 Outcome::Permanent(PermanentDelete::new(env.guard, env.generation).delete(entry))
             }
         }
-        Work::Count { entry } => Outcome::Count(count_items(entry)),
+        Work::Count { entries } => Outcome::Count(
+            entries
+                .iter()
+                .try_fold(0_usize, |total, entry| Some(total + count_items(entry)?)),
+        ),
     };
     Finished {
         token,
@@ -982,8 +1135,19 @@ pub struct ExplorerFileOps {
     dialog: Option<DeleteDialog>,
     notice: Option<String>,
     drag: Option<DragState>,
-    /// Deletes whose dialog was dismissed while they ran: job and entry.
-    background: Vec<(u64, PathBuf)>,
+    /// Deletes whose dialog was dismissed while they ran.
+    background: Vec<DeleteDialog>,
+    /// The rows selected together with the tree's own selection, which is one
+    /// of them. Empty while only one row is selected.
+    marks: BTreeSet<PathBuf>,
+    /// Where a range selected with Shift starts.
+    mark_anchor: Option<PathBuf>,
+    /// Moves waiting for the one before them: entry and destination.
+    move_queue: VecDeque<(PathBuf, PathBuf)>,
+    /// The running move of the queue.
+    move_token: Option<u64>,
+    /// What went wrong with the moves of the queue so far.
+    move_failures: Vec<String>,
     effects: VecDeque<TreeEffect>,
     /// The pauses of the operations whose effects are not applied yet.
     pauses: Vec<WatchPause>,
@@ -1016,6 +1180,9 @@ pub struct RemoteJob {
     pub token: u64,
     /// What to run.
     pub op: RemoteOp,
+    /// One of several confirmed together. Its path is the exact one it was
+    /// confirmed with, whatever the tree lists by now.
+    pub batch: bool,
 }
 
 /// What a remote job asks the server.
@@ -1195,6 +1362,11 @@ impl ExplorerFileOps {
             notice: None,
             drag: None,
             background: Vec::new(),
+            marks: BTreeSet::new(),
+            mark_anchor: None,
+            move_queue: VecDeque::new(),
+            move_token: None,
+            move_failures: Vec::new(),
             effects: VecDeque::new(),
             pauses: Vec::new(),
             painted: true,
@@ -1328,6 +1500,10 @@ impl ExplorerFileOps {
         self.notice = None;
         self.drag = None;
         self.background.clear();
+        self.clear_marks();
+        self.move_queue.clear();
+        self.move_token = None;
+        self.move_failures.clear();
         self.effects.clear();
         self.pauses.clear();
         self.keyboard_menu_row = None;
@@ -1379,6 +1555,44 @@ impl ExplorerFileOps {
     #[must_use]
     pub const fn scroll_offset(&self) -> f32 {
         self.scroll_offset
+    }
+
+    /// Whether the row at `path` is one of several selected rows.
+    #[must_use]
+    pub fn is_marked(&self, path: &Path) -> bool {
+        self.marks.contains(path)
+    }
+
+    /// The rows selected together; empty while only one row is selected.
+    #[must_use]
+    pub const fn marks(&self) -> &BTreeSet<PathBuf> {
+        &self.marks
+    }
+
+    /// Leaves only the tree's own selection selected.
+    pub fn clear_marks(&mut self) {
+        self.marks.clear();
+        self.mark_anchor = None;
+    }
+
+    /// A deleted entry, and what it held, is not selected any more.
+    fn forget_marks(&mut self, deleted: &Path) {
+        self.marks.retain(|mark| !mark.starts_with(deleted));
+    }
+
+    /// The selected rows follow an entry that moved.
+    fn remap_marks(&mut self, from: &Path, to: &Path) {
+        if self.marks.is_empty() {
+            return;
+        }
+        self.marks = std::mem::take(&mut self.marks)
+            .into_iter()
+            .map(|mark| match mark.strip_prefix(from) {
+                Ok(rest) if rest.as_os_str().is_empty() => to.to_path_buf(),
+                Ok(rest) => to.join(rest),
+                Err(_) => mark,
+            })
+            .collect();
     }
 
     /// Whether the inline field names a new file or folder.
@@ -1545,7 +1759,7 @@ impl ExplorerFileOps {
             InlineKind::Rename { path, .. } => Work::Rename { entry: path, name },
         };
         let token = self.next_token();
-        if self.submit(env, token, work) {
+        if self.submit(Some(env), token, work) {
             if let Some(field) = self.inline.as_mut() {
                 field.token = Some(token);
                 field.error = None;
@@ -1561,70 +1775,91 @@ impl ExplorerFileOps {
         kind: EntryKind,
         loses_unsaved_edits: bool,
     ) {
-        if self.refused() {
+        self.begin_delete_all(env, vec![(path, kind)], loses_unsaved_edits);
+    }
+
+    /// Starts deleting every one of `rows`, with one confirmation for all.
+    pub fn begin_delete_all(
+        &mut self,
+        env: &OpsEnv,
+        rows: Vec<(PathBuf, EntryKind)>,
+        loses_unsaved_edits: bool,
+    ) {
+        let entries: Vec<DeleteEntry> = outermost(&rows)
+            .into_iter()
+            .map(|(path, kind)| DeleteEntry {
+                name: file_name(&path),
+                path,
+                kind,
+            })
+            .collect();
+        if entries.is_empty() || self.refused() {
             return;
         }
         self.menu = None;
         self.cancel_inline();
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
         // An entry whose delete is still running was dismissed, and cannot be
         // asked about again until it finishes.
-        if self.background.iter().any(|(_, running)| running == &path) {
+        if self.background.iter().any(|running| running.batch) {
+            self.notice = Some("The selected items are still being deleted.".to_owned());
+            return;
+        }
+        if let Some(entry) = entries.iter().find(|entry| {
+            self.background
+                .iter()
+                .any(|running| running.paths().any(|path| path == entry.path))
+        }) {
             self.notice = Some(format!(
                 "\"{}\" is still being deleted.",
-                sanitize_display(&name, 80)
+                sanitize_display(&entry.name, 80)
             ));
             return;
         }
-        let probe = self.next_token();
-        if self.remote {
-            // No Trash on a server: the dialog goes straight to what git can
-            // restore, and no delete action is offered until that is known.
-            self.dialog = Some(DeleteDialog {
-                path: path.clone(),
-                name,
-                kind,
-                items: None,
-                loses_unsaved_edits,
-                stage: DeleteStage::Determining,
-                focused_for: None,
-                arming: Arming::default(),
-                token: None,
-                probe_started: None,
-            });
-            self.start_determination(env, &path);
-            return;
-        }
-        self.dialog = Some(DeleteDialog {
-            path: path.clone(),
-            name,
-            kind,
+        let dialog = DeleteDialog {
+            batch: entries.len() > 1,
+            entries,
+            cursor: 0,
+            step: DeleteStep::Trash,
+            left: Vec::new(),
+            failures: Vec::new(),
             items: None,
             loses_unsaved_edits,
             stage: DeleteStage::Probing,
             focused_for: None,
             arming: Arming::default(),
-            token: Some(probe),
-            probe_started: Some(Instant::now()),
-        });
-        // Whether the Trash can take it decides which question is asked.
-        let queued = self.submit(
-            env,
-            probe,
-            Work::Probe {
-                entry: path.clone(),
-            },
-        );
-        if !queued {
-            // Not asked: an unknown Trash, which the confirmation settles.
-            self.finish_usability(env, probe, &path, TrashUsability::Unknown);
+            token: None,
+            probe_started: None,
+        };
+        let folders = dialog.folders();
+        self.dialog = Some(dialog);
+        if self.remote {
+            // No Trash on a server: the dialog goes straight to what git can
+            // restore, and no delete action is offered until that is known.
+            self.start_determination(Some(env));
+            return;
         }
-        if kind == EntryKind::Directory {
+        // Whether the Trash can take it decides which question is asked.
+        self.probe_current(env);
+        if !folders.is_empty() {
             let count = self.next_token();
-            self.submit(env, count, Work::Count { entry: path });
+            self.submit(Some(env), count, Work::Count { entries: folders });
+        }
+    }
+
+    /// Asks whether the Trash can take the dialog's current entry.
+    fn probe_current(&mut self, env: &OpsEnv) {
+        let token = self.next_token();
+        let Some(dialog) = self.dialog.as_mut() else {
+            return;
+        };
+        let Some(entry) = dialog.current().map(|entry| entry.path.clone()) else {
+            return;
+        };
+        dialog.token = Some(token);
+        dialog.probe_started = Some(Instant::now());
+        if !self.submit(Some(env), token, Work::Probe { entry }) {
+            // Not asked: an unknown Trash, which the confirmation settles.
+            self.finish_usability(env, token, TrashUsability::Unknown);
         }
     }
 
@@ -1633,22 +1868,20 @@ impl ExplorerFileOps {
         let Some(dialog) = self.dialog.as_mut() else {
             return;
         };
-        let entry = dialog.path.clone();
-        let work = match dialog.stage {
-            DeleteStage::Trash => Work::Trash { entry },
-            DeleteStage::Ordinary => Work::DeletePermanently {
-                entry,
-                recheck: true,
-            },
-            DeleteStage::Permanent => Work::DeletePermanently {
-                entry,
-                recheck: false,
-            },
+        dialog.step = match dialog.stage {
+            DeleteStage::Trash => DeleteStep::Trash,
+            DeleteStage::Ordinary => DeleteStep::Permanent { recheck: true },
+            DeleteStage::Permanent => DeleteStep::Permanent { recheck: false },
             DeleteStage::Probing | DeleteStage::Working | DeleteStage::Determining => return,
+        };
+        dialog.cursor = 0;
+        let batch = dialog.batch;
+        let Some(work) = dialog.work() else {
+            return;
         };
         let token = self.next_token();
         // A delete that cannot be queued leaves the dialog as it was.
-        if self.submit(env, token, work) {
+        if self.submit_as(Some(env), token, work, batch) {
             if let Some(dialog) = self.dialog.as_mut() {
                 dialog.stage = DeleteStage::Working;
                 dialog.token = Some(token);
@@ -1664,10 +1897,8 @@ impl ExplorerFileOps {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
-        if dialog.stage == DeleteStage::Working {
-            if let Some(token) = dialog.token {
-                self.background.push((token, dialog.path));
-            }
+        if dialog.stage == DeleteStage::Working && dialog.token.is_some() {
+            self.background.push(dialog);
         }
         self.restore_tree_focus = true;
     }
@@ -1684,7 +1915,7 @@ impl ExplorerFileOps {
         }
         let token = self.next_token();
         self.submit(
-            env,
+            Some(env),
             token,
             Work::Move {
                 entry: source.to_path_buf(),
@@ -1693,12 +1924,78 @@ impl ExplorerFileOps {
         );
     }
 
+    /// Moves every one of `sources` into the folder `destination`, one after
+    /// the other. What fails is told once, when the last one is done.
+    pub fn submit_moves(&mut self, env: &OpsEnv, sources: &[PathBuf], destination: &Path) {
+        if let [source] = sources {
+            self.submit_move(env, source, destination);
+            return;
+        }
+        if self.refused() {
+            return;
+        }
+        self.move_queue.extend(
+            sources
+                .iter()
+                .map(|source| (source.clone(), destination.to_path_buf())),
+        );
+        self.pump_moves(Some(env));
+    }
+
+    /// Starts the next queued move once the one before it is done.
+    fn pump_moves(&mut self, env: Option<&OpsEnv>) {
+        if self.move_token.is_some() {
+            return;
+        }
+        if let Some((entry, destination)) = self.move_queue.pop_front() {
+            let token = self.next_token();
+            let work = Work::Move { entry, destination };
+            if self.submit_as(env, token, work, true) {
+                self.move_token = Some(token);
+                return;
+            }
+            // The notice says that the queue is busy: the rest stays put.
+            self.move_queue.clear();
+        }
+        let failures = std::mem::take(&mut self.move_failures);
+        self.tell_failures(failures);
+    }
+
+    /// Says what went wrong with one or several entries.
+    fn tell_failures(&mut self, failures: Vec<String>) {
+        let more = failures.len().saturating_sub(1);
+        if let Some(first) = failures.into_iter().next() {
+            self.notice = Some(match more {
+                0 => first,
+                1 => format!("{first} One more item failed."),
+                _ => format!("{first} {more} more items failed."),
+            });
+        }
+    }
+
     /// Starts a drag of the row at `source`.
     pub fn begin_drag(&mut self, source: PathBuf, kind: EntryKind, pointer: Pos2) {
+        let sources = vec![(source.clone(), kind)];
+        self.begin_drag_all(source, kind, sources, pointer);
+    }
+
+    /// Starts a drag of `sources` by the row at `source`.
+    pub fn begin_drag_all(
+        &mut self,
+        source: PathBuf,
+        kind: EntryKind,
+        sources: Vec<(PathBuf, EntryKind)>,
+        pointer: Pos2,
+    ) {
         self.menu = None;
         self.drag = Some(DragState {
-            name: file_name(&source),
+            name: if sources.len() > 1 {
+                format!("{} items", sources.len())
+            } else {
+                file_name(&source)
+            },
             source,
+            sources,
             kind,
             pointer,
             verdict: None,
@@ -1736,7 +2033,21 @@ impl ExplorerFileOps {
         }
         match drag.verdict {
             Some(DropVerdict::Target(destination)) => {
-                self.submit_move(env, &drag.source, &destination);
+                // What the folder already holds stays where it is.
+                let moving: Vec<PathBuf> = drag
+                    .sources
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .filter(|path| path.parent() != Some(destination.as_path()))
+                    .collect();
+                self.submit_moves(env, &moving, &destination);
+            }
+            Some(DropVerdict::NotAllowed) if drag.sources.len() > 1 => {
+                self.notice = Some(format!(
+                    "Could not move {}: {}.",
+                    drag.name,
+                    reason_text(&FileOpError::MoveIntoSelf)
+                ));
             }
             Some(DropVerdict::NotAllowed) => {
                 self.notice = Some(format!(
@@ -1780,10 +2091,10 @@ impl ExplorerFileOps {
             let late =
                 dialog.stage == DeleteStage::Probing && started.elapsed() >= self.probe_timeout;
             late.then_some(())?;
-            Some((env.clone(), dialog.token?, dialog.path.clone()))
+            Some((env.clone(), dialog.token?))
         });
-        if let Some((env, token, entry)) = timed_out {
-            self.finish_usability(&env, token, &entry, TrashUsability::Unknown);
+        if let Some((env, token)) = timed_out {
+            self.finish_usability(&env, token, TrashUsability::Unknown);
         }
     }
 
@@ -1806,31 +2117,27 @@ impl ExplorerFileOps {
                     self.finish_inline(token, outcome.result, &name, &folder);
                 }
                 Work::Move { entry, destination } => {
-                    self.finish_move(&entry, &destination, outcome.result);
+                    self.finish_move(Some(env), token, &entry, &destination, outcome.result);
                 }
                 _ => {}
             },
             Outcome::Trash(outcome, unavailable) => {
-                self.finish_trash(env, token, &work, outcome.result, unavailable);
+                self.finish_trash(env, token, outcome.result, unavailable);
             }
             Outcome::Recoverability(recoverability) => {
-                self.finish_determination(token, recoverability)
+                self.finish_determination(Some(env), token, recoverability)
             }
-            Outcome::Usability(usability) => {
-                if let Work::Probe { entry } = &work {
-                    self.finish_usability(env, token, entry, usability);
-                }
-            }
+            Outcome::Usability(usability) => self.finish_usability(env, token, usability),
             Outcome::Permanent(outcome) => {
                 if let Ok(result) = outcome.accept(GenerationGate::new(env.generation)) {
-                    self.finish_permanent(token, result);
+                    self.finish_permanent(Some(env), token, result);
                 }
             }
-            Outcome::NoLongerRecoverable => self.finish_no_longer_recoverable(token),
+            Outcome::NoLongerRecoverable => self.finish_no_longer_recoverable(Some(env), token),
             Outcome::Count(items) => {
-                if let Work::Count { entry } = &work {
+                if let Work::Count { entries } = &work {
                     if let Some(dialog) = self.dialog.as_mut() {
-                        if &dialog.path == entry {
+                        if &dialog.folders() == entries {
                             dialog.items = items;
                         }
                     }
@@ -1841,37 +2148,54 @@ impl ExplorerFileOps {
 
     fn finish_move(
         &mut self,
+        env: Option<&OpsEnv>,
+        token: u64,
         entry: &Path,
         destination: &Path,
         result: Result<FileOpDone, FileOpError>,
     ) {
+        let queued = self.move_token == Some(token);
         match result {
-            Ok(FileOpDone::Moved { from, to, .. }) => {
-                self.effects.push_back(TreeEffect::Moved { from, to });
-            }
-            Ok(_) => {}
+            Ok(done) => self.effect_of(done),
             Err(error) => {
-                self.notice = Some(format!(
+                let text = format!(
                     "Could not move \"{}\" into \"{}\": {}.",
                     display_name(entry),
                     display_name(destination),
                     reason_text(&error)
-                ));
+                );
+                if queued {
+                    self.move_failures.push(text);
+                } else {
+                    self.notice = Some(text);
+                }
             }
+        }
+        if queued {
+            self.move_token = None;
+            self.pump_moves(env);
         }
     }
 
-    /// The repeated determination was no longer recoverable: nothing was
-    /// removed and the permanent confirmation takes the dialog's place.
-    fn finish_no_longer_recoverable(&mut self, token: u64) {
+    /// The repeated determination was no longer recoverable: the entry was not
+    /// removed, and the permanent confirmation for it and what follows it takes
+    /// the dialog's place.
+    fn finish_no_longer_recoverable(&mut self, env: Option<&OpsEnv>, token: u64) {
         if let Some(dialog) = self.live_dialog(token) {
+            let rest = dialog.entries.split_off(dialog.cursor);
+            dialog.narrow_to(rest);
             dialog.stage = DeleteStage::Permanent;
-            dialog.token = None;
-        } else if let Some(path) = self.take_background(token) {
-            self.notice = Some(format!(
-                "\"{}\" changed and was not deleted. Delete it again to confirm.",
-                display_name(&path)
-            ));
+            let failures = std::mem::take(&mut dialog.failures);
+            self.tell_failures(failures);
+        } else if let Some(running) = self.running_delete(token) {
+            if let Some(entry) = running.current() {
+                let text = format!(
+                    "\"{}\" changed and was not deleted. Delete it again to confirm.",
+                    display_name(&entry.path)
+                );
+                running.failures.push(text);
+            }
+            self.advance_delete(env, token);
         }
     }
 
@@ -1930,6 +2254,7 @@ impl ExplorerFileOps {
                 self.effects.push_back(TreeEffect::Created { path, kind });
             }
             FileOpDone::Moved { from, to, .. } => {
+                self.remap_marks(&from, &to);
                 self.effects.push_back(TreeEffect::Moved { from, to });
             }
             FileOpDone::Trashed { .. } | FileOpDone::NoChange => {}
@@ -1947,154 +2272,173 @@ impl ExplorerFileOps {
     /// one that cannot be told apart from it, asks the Trash question first
     /// (and handles a Trash found unavailable after the confirmation); a
     /// location with no Trash goes straight to what git can restore.
-    fn finish_usability(
-        &mut self,
-        env: &OpsEnv,
-        token: u64,
-        entry: &Path,
-        usability: TrashUsability,
-    ) {
+    fn finish_usability(&mut self, env: &OpsEnv, token: u64, usability: TrashUsability) {
         let Some(dialog) = self.live_dialog(token) else {
             return;
         };
         dialog.token = None;
         dialog.probe_started = None;
-        if usability == TrashUsability::Unavailable {
-            self.start_determination(env, entry);
-        } else {
+        if usability != TrashUsability::Unavailable {
+            // One that the Trash can take: one that it cannot is found after
+            // the confirmation.
+            dialog.cursor = 0;
             dialog.stage = DeleteStage::Trash;
+        } else if dialog.cursor + 1 < dialog.entries.len() {
+            dialog.cursor += 1;
+            self.probe_current(env);
+        } else {
+            self.start_determination(Some(env));
         }
     }
 
-    /// The entry of a delete whose dialog was dismissed, once it has finished.
-    fn take_background(&mut self, token: u64) -> Option<PathBuf> {
-        let at = self
-            .background
-            .iter()
-            .position(|(running, _)| *running == token)?;
-        Some(self.background.remove(at).1)
+    /// The confirmed delete whose job is `token`, its dialog open or dismissed.
+    fn running_delete(&mut self, token: u64) -> Option<&mut DeleteDialog> {
+        self.dialog
+            .iter_mut()
+            .chain(self.background.iter_mut())
+            .find(|running| running.token == Some(token))
+    }
+
+    /// The current entry of a confirmed delete is done with: the next one is
+    /// started, or the delete ends and says what went wrong.
+    fn advance_delete(&mut self, env: Option<&OpsEnv>, token: u64) {
+        let next = self.next_token();
+        let Some(running) = self.running_delete(token) else {
+            return;
+        };
+        running.cursor += 1;
+        let batch = running.batch;
+        if let Some(work) = running.work() {
+            running.token = Some(next);
+            if self.submit_as(env, next, work, batch) {
+                return;
+            }
+            // The queue is busy, and the notice says so: the rest stays.
+            self.end_delete(next);
+            return;
+        }
+        if running.left.is_empty() {
+            self.end_delete(token);
+            return;
+        }
+        // Nothing was removed of what the Trash could not take: ask what can be
+        // restored, then show the confirmation that matches a permanent
+        // deletion.
+        let left = std::mem::take(&mut running.left);
+        if self.live_dialog(token).is_some() {
+            let failures = self.dialog.as_mut().map(|dialog| {
+                dialog.narrow_to(left);
+                std::mem::take(&mut dialog.failures)
+            });
+            self.tell_failures(failures.unwrap_or_default());
+            self.start_determination(env);
+        } else {
+            running_failures(self.running_delete(token), &left);
+            self.end_delete(token);
+        }
+    }
+
+    /// Ends a confirmed delete, with a notice when something went wrong.
+    fn end_delete(&mut self, token: u64) {
+        let ended = if self.live_dialog(token).is_some() {
+            self.restore_tree_focus = true;
+            self.dialog.take()
+        } else {
+            self.background
+                .iter()
+                .position(|running| running.token == Some(token))
+                .map(|at| self.background.remove(at))
+        };
+        if let Some(ended) = ended {
+            self.tell_failures(ended.failures);
+        }
+    }
+
+    /// Records why the current entry of a confirmed delete was not removed.
+    fn delete_failed(&mut self, token: u64, error: &FileOpError) {
+        if let Some(running) = self.running_delete(token) {
+            if let Some(entry) = running.current() {
+                let text = format!(
+                    "Could not delete \"{}\": {}.",
+                    display_name(&entry.path),
+                    reason_text(error)
+                );
+                running.failures.push(text);
+            }
+        }
     }
 
     fn finish_trash(
         &mut self,
         env: &OpsEnv,
         token: u64,
-        work: &Work,
         result: Result<FileOpDone, FileOpError>,
         unavailable: bool,
     ) {
-        let Work::Trash { entry } = work else {
+        let Some(running) = self.running_delete(token) else {
             return;
         };
-        if self.live_dialog(token).is_none() {
-            // The dialog was dismissed while it ran: the result is a notice.
-            if let Some(path) = self.take_background(token) {
-                match result {
-                    Ok(FileOpDone::Trashed { path }) => {
-                        self.effects.push_back(TreeEffect::Deleted { path });
-                    }
-                    Err(FileOpError::Trash { .. }) if unavailable => {
-                        self.notice = Some(format!(
-                            "\"{}\" was not deleted: nothing was removed because there is no usable Trash here.",
-                            display_name(&path)
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        self.notice = Some(format!(
-                            "Could not delete \"{}\": {}.",
-                            display_name(&path),
-                            reason_text(&error)
-                        ));
-                    }
-                }
-            }
-            return;
-        }
         match result {
             Ok(FileOpDone::Trashed { path }) => {
-                self.dialog = None;
-                self.restore_tree_focus = true;
+                self.forget_marks(&path);
                 self.effects.push_back(TreeEffect::Deleted { path });
             }
+            Ok(_) => {}
             Err(FileOpError::Trash { .. }) if unavailable => {
-                // Nothing was removed: ask what can be restored, then show the
-                // confirmation that matches a permanent deletion.
-                self.start_determination(env, entry);
+                let entry = running.current().cloned();
+                running.left.extend(entry);
             }
-            Ok(_) => self.close_delete_with(None),
-            Err(error) => self.close_delete_with(Some(error)),
+            Err(error) => self.delete_failed(token, &error),
         }
+        self.advance_delete(Some(env), token);
     }
 
-    /// Closes the delete dialog, with the failure of the deletion if there is
-    /// one.
-    fn close_delete_with(&mut self, error: Option<FileOpError>) {
-        let Some(dialog) = self.dialog.take() else {
+    fn finish_determination(
+        &mut self,
+        env: Option<&OpsEnv>,
+        token: u64,
+        recoverability: Recoverability,
+    ) {
+        let Some(dialog) = self.live_dialog(token) else {
             return;
         };
-        self.restore_tree_focus = true;
-        if let Some(error) = error {
-            self.notice = Some(format!(
-                "Could not delete \"{}\": {}.",
-                sanitize_display(&dialog.name, 80),
-                reason_text(&error)
-            ));
-        }
-    }
-
-    fn finish_determination(&mut self, token: u64, recoverability: Recoverability) {
-        if let Some(dialog) = self.live_dialog(token) {
-            dialog.token = None;
-            dialog.stage = if recoverability == Recoverability::Recoverable {
-                DeleteStage::Ordinary
-            } else {
-                DeleteStage::Permanent
-            };
+        dialog.token = None;
+        if recoverability != Recoverability::Recoverable {
+            // One that cannot be restored decides for all.
+            dialog.cursor = 0;
+            dialog.stage = DeleteStage::Permanent;
+        } else if dialog.cursor + 1 < dialog.entries.len() {
+            dialog.cursor += 1;
+            self.determine_current(env);
+        } else {
+            dialog.cursor = 0;
+            dialog.stage = DeleteStage::Ordinary;
         }
     }
 
     fn finish_permanent(
         &mut self,
+        env: Option<&OpsEnv>,
         token: u64,
         result: Result<made_explorer::permanent_delete::Removed, PermanentDeleteError>,
     ) {
-        if self.live_dialog(token).is_none() {
-            // The dialog was dismissed while it ran: the result is a notice.
-            if self.take_background(token).is_some() {
-                match result {
-                    Ok(removed) => {
-                        self.effects
-                            .push_back(TreeEffect::Deleted { path: removed.path });
-                    }
-                    Err(PermanentDeleteError::Partial(partial)) => {
-                        self.notice = Some(partial_text(&partial));
-                        self.effects
-                            .push_back(TreeEffect::PartiallyDeleted { path: partial.path });
-                    }
-                    Err(PermanentDeleteError::Refused(error)) => {
-                        self.notice = Some(format!("Could not delete: {}.", reason_text(&error)));
-                    }
-                }
-            }
+        let Some(running) = self.running_delete(token) else {
             return;
-        }
+        };
         match result {
             Ok(removed) => {
-                self.dialog = None;
-                self.restore_tree_focus = true;
+                self.forget_marks(&removed.path);
                 self.effects
                     .push_back(TreeEffect::Deleted { path: removed.path });
             }
             Err(PermanentDeleteError::Partial(partial)) => {
-                self.notice = Some(partial_text(&partial));
-                self.dialog = None;
-                self.restore_tree_focus = true;
+                running.failures.push(partial_text(&partial));
                 self.effects
                     .push_back(TreeEffect::PartiallyDeleted { path: partial.path });
             }
-            Err(PermanentDeleteError::Refused(error)) => self.close_delete_with(Some(error)),
+            Err(PermanentDeleteError::Refused(error)) => self.delete_failed(token, &error),
         }
+        self.advance_delete(env, token);
     }
 
     fn next_token(&mut self) -> u64 {
@@ -2106,10 +2450,19 @@ impl ExplorerFileOps {
     /// on a thread of its own: the platform may wait on a network volume, and
     /// file operations must not wait behind it. Returns `false`, with a
     /// notice, when the queue is full; the state of the caller is unchanged.
-    fn submit(&mut self, env: &OpsEnv, token: u64, work: Work) -> bool {
+    fn submit(&mut self, env: Option<&OpsEnv>, token: u64, work: Work) -> bool {
+        self.submit_as(env, token, work, false)
+    }
+
+    /// [`Self::submit`], saying whether `work` is one of several confirmed
+    /// together.
+    fn submit_as(&mut self, env: Option<&OpsEnv>, token: u64, work: Work, batch: bool) -> bool {
         if self.remote {
-            return self.submit_remote(token, work);
+            return self.submit_remote(token, work, batch);
         }
+        let Some(env) = env else {
+            return false;
+        };
         if env.is_remote() {
             // The placeholder of a remote explorer is never a local root.
             self.notice = Some("That file operation is not available here.".to_owned());
@@ -2144,7 +2497,7 @@ impl ExplorerFileOps {
 
     /// Queues `work` for the server. There is no Trash and no item count on a
     /// remote workspace: those are not asked.
-    fn submit_remote(&mut self, token: u64, work: Work) -> bool {
+    fn submit_remote(&mut self, token: u64, work: Work, batch: bool) -> bool {
         let op = match &work {
             Work::Create { folder, name, kind } => RemoteOp::Create {
                 folder: folder.clone(),
@@ -2175,7 +2528,7 @@ impl ExplorerFileOps {
             return false;
         }
         self.remote_work.insert(token, work);
-        self.remote_jobs.push(RemoteJob { token, op });
+        self.remote_jobs.push(RemoteJob { token, op, batch });
         true
     }
 
@@ -2235,7 +2588,9 @@ impl ExplorerFileOps {
                 let folder = entry.parent().map(Path::to_path_buf).unwrap_or_default();
                 self.finish_inline(token, result, &name, &folder);
             }
-            Work::Move { entry, destination } => self.finish_move(&entry, &destination, result),
+            Work::Move { entry, destination } => {
+                self.finish_move(None, token, &entry, &destination, result);
+            }
             _ => {}
         }
     }
@@ -2244,6 +2599,7 @@ impl ExplorerFileOps {
     pub(crate) fn finish_remote_check(&mut self, token: u64, recoverable: bool) {
         self.remote_work.remove(&token);
         self.finish_determination(
+            None,
             token,
             if recoverable {
                 Recoverability::Recoverable
@@ -2260,14 +2616,16 @@ impl ExplorerFileOps {
         };
         match outcome {
             DeleteWire::Removed { path, removed } => self.finish_permanent(
+                None,
                 token,
                 Ok(made_explorer::permanent_delete::Removed {
                     path: remote_display_path(&path),
                     removed: usize::try_from(removed).unwrap_or(usize::MAX),
                 }),
             ),
-            DeleteWire::NoLongerRecoverable => self.finish_no_longer_recoverable(token),
+            DeleteWire::NoLongerRecoverable => self.finish_no_longer_recoverable(None, token),
             DeleteWire::Refused { reason } => self.finish_permanent(
+                None,
                 token,
                 Err(PermanentDeleteError::Refused(remote_failure(
                     reason,
@@ -2276,6 +2634,7 @@ impl ExplorerFileOps {
                 ))),
             ),
             DeleteWire::Partial { removed, failures } => self.finish_permanent(
+                None,
                 token,
                 Err(PermanentDeleteError::Partial(
                     made_explorer::permanent_delete::PartialDelete {
@@ -2302,10 +2661,11 @@ impl ExplorerFileOps {
         };
         match work {
             Work::Determine { .. } => {
-                self.finish_determination(token, Recoverability::NotRecoverable);
+                self.finish_determination(None, token, Recoverability::NotRecoverable);
             }
             Work::DeletePermanently { entry, .. } => {
-                self.finish_permanent(token, Err(PermanentDeleteError::Refused(failure(&entry))))
+                let error = PermanentDeleteError::Refused(failure(&entry));
+                self.finish_permanent(None, token, Err(error));
             }
             Work::Create { ref folder, .. } => {
                 let error = failure(folder);
@@ -2319,27 +2679,41 @@ impl ExplorerFileOps {
         }
     }
 
-    /// Asks what git can restore of `entry`; when the question cannot be
-    /// queued the answer is the cautious one.
-    fn start_determination(&mut self, env: &OpsEnv, entry: &Path) {
-        let determine = self.next_token();
+    /// Asks what git can restore of the dialog's entries, one after the other.
+    fn start_determination(&mut self, env: Option<&OpsEnv>) {
         if let Some(dialog) = self.dialog.as_mut() {
+            dialog.cursor = 0;
             dialog.stage = DeleteStage::Determining;
-            dialog.token = Some(determine);
         }
-        let queued = self.submit(
-            env,
-            determine,
-            Work::Determine {
-                entry: entry.to_path_buf(),
-            },
-        );
-        if !queued {
-            if let Some(dialog) = self.dialog.as_mut() {
-                dialog.stage = DeleteStage::Permanent;
-                dialog.token = None;
-            }
+        self.determine_current(env);
+    }
+
+    /// Asks what git can restore of the dialog's current entry; when the
+    /// question cannot be queued the answer is the cautious one.
+    fn determine_current(&mut self, env: Option<&OpsEnv>) {
+        let token = self.next_token();
+        let Some(dialog) = self.dialog.as_mut() else {
+            return;
+        };
+        let Some(entry) = dialog.current().map(|entry| entry.path.clone()) else {
+            return;
+        };
+        dialog.token = Some(token);
+        if !self.submit(env, token, Work::Determine { entry }) {
+            self.finish_determination(env, token, Recoverability::NotRecoverable);
         }
+    }
+}
+
+/// Records that the Trash could not take the entries of a dismissed delete.
+fn running_failures(running: Option<&mut DeleteDialog>, left: &[DeleteEntry]) {
+    if let Some(running) = running {
+        running.failures.extend(left.iter().map(|entry| {
+            format!(
+                "\"{}\" was not deleted: nothing was removed because there is no usable Trash here.",
+                display_name(&entry.path)
+            )
+        }));
     }
 }
 
@@ -2495,14 +2869,121 @@ impl OpsFrame<'_> {
         }
     }
 
-    /// Delete on the row at `index`.
+    /// The rows selected together, in tree order, when the row at `index` is
+    /// one of them.
+    fn marked_rows(&self, index: usize) -> Option<Vec<(PathBuf, EntryKind)>> {
+        if !self.is_marked(index) {
+            return None;
+        }
+        Some(
+            self.rows
+                .iter()
+                .filter(|row| self.ops.is_marked(&row.path))
+                .map(|row| (row.path.clone(), row.kind))
+                .collect(),
+        )
+    }
+
+    /// Whether the row at `index` is one of several selected rows.
+    pub(crate) fn is_marked(&self, index: usize) -> bool {
+        self.rows
+            .get(index)
+            .is_some_and(|row| self.ops.is_marked(&row.path))
+    }
+
+    /// Ends the selection of several rows once the tree's own selection is not
+    /// one of them. A row that is not listed, as one whose new folder is still
+    /// being read, stays selected but nothing acts on it.
+    pub(crate) fn sync_marks(&mut self) {
+        if self.ops.marks.is_empty() {
+            return;
+        }
+        let led = self
+            .selection
+            .is_some_and(|selected| self.ops.is_marked(selected));
+        if !led || self.ops.marks.len() < 2 {
+            self.ops.clear_marks();
+        }
+    }
+
+    /// Adds the row at `index` to the selected rows, or takes it out of them.
+    /// Returns the row that is the tree's own selection then.
+    pub(crate) fn toggle_mark(&mut self, index: usize) -> Option<usize> {
+        let Some(OpsTarget::Row { path, .. }) = self.row_target(index) else {
+            return None;
+        };
+        if self.ops.marks.is_empty() {
+            // The single selection becomes the first of the several.
+            let selected = self
+                .rows
+                .iter()
+                .position(|row| Some(row.path.as_path()) == self.selection);
+            if let Some(OpsTarget::Row { path, .. }) =
+                selected.and_then(|selected| self.row_target(selected))
+            {
+                self.ops.marks.insert(path);
+            }
+        }
+        let led = if self.ops.marks.remove(&path) {
+            if self.ops.marks.is_empty() {
+                // The only selected row stays selected.
+                index
+            } else {
+                // The nearest row above that is still selected, else below.
+                let marked = |at: &usize| self.is_marked(*at);
+                (0..index)
+                    .rev()
+                    .find(marked)
+                    .or_else(|| (index + 1..self.rows.len()).find(marked))?
+            }
+        } else {
+            self.ops.marks.insert(path.clone());
+            index
+        };
+        if self.ops.marks.len() < 2 {
+            self.ops.marks.clear();
+        }
+        self.ops.mark_anchor = Some(path);
+        Some(led)
+    }
+
+    /// Selects every row from where the range starts to the row at `index`,
+    /// which is the tree's own selection then.
+    pub(crate) fn mark_range(&mut self, index: usize) {
+        let anchor = if self.ops.marks.is_empty() {
+            self.selection
+        } else {
+            self.ops.mark_anchor.as_deref().or(self.selection)
+        };
+        let from = anchor
+            .and_then(|anchor| self.rows.iter().position(|row| row.path == anchor))
+            .unwrap_or(index);
+        let marks: BTreeSet<PathBuf> = (from.min(index)..=from.max(index))
+            .filter_map(|at| match self.row_target(at) {
+                Some(OpsTarget::Row { path, .. }) => Some(path),
+                _ => None,
+            })
+            .collect();
+        self.ops.mark_anchor = self.rows.get(from).map(|row| row.path.clone());
+        self.ops.marks = marks;
+    }
+
+    /// Delete on the row at `index`, or on every selected row when it is one of
+    /// several.
     pub(crate) fn start_delete(&mut self, index: usize) {
-        let (Some(env), Some(OpsTarget::Row { path, kind })) = (self.env, self.row_target(index))
-        else {
+        if let Some(rows) = self.marked_rows(index) {
+            self.delete_rows(rows);
+        } else if let Some(OpsTarget::Row { path, kind }) = self.row_target(index) {
+            self.delete_rows(vec![(path, kind)]);
+        }
+    }
+
+    fn delete_rows(&mut self, rows: Vec<(PathBuf, EntryKind)>) {
+        let Some(env) = self.env else {
             return;
         };
-        let loses = (self.loses_unsaved)(&path);
-        self.ops.begin_delete(env, path, kind, loses);
+        let loses = rows.iter().any(|(path, _)| (self.loses_unsaved)(path));
+        self.ops.begin_delete_all(env, rows, loses);
     }
 
     /// The context menu key or Shift+F10 on the row at `index`: the menu opens
@@ -2515,7 +2996,13 @@ impl OpsFrame<'_> {
     /// area when `index` is `None`.
     pub(crate) fn open_context_menu(&mut self, index: Option<usize>, at: Pos2) {
         let target = match index {
-            Some(index) => self.row_target(index),
+            Some(index) => match self.marked_rows(index) {
+                Some(rows) => Some(OpsTarget::Rows(rows)),
+                None => {
+                    self.ops.clear_marks();
+                    self.row_target(index)
+                }
+            },
             None => Some(OpsTarget::Empty),
         };
         if let Some(target) = target {
@@ -2532,6 +3019,7 @@ impl OpsFrame<'_> {
             return;
         };
         let source = drag.source.clone();
+        let sources = drag.sources.clone();
         if !self.rows.iter().any(|row| row.path == source) {
             // The entry is gone from the tree: nothing is being dragged.
             self.ops.drag = None;
@@ -2555,7 +3043,7 @@ impl OpsFrame<'_> {
                     .find(|(_, rect)| rect.contains(pointer))
                     .and_then(|(index, _)| self.rows.get(*index))
                     .map(|row| (row.path.as_path(), row.kind));
-                drop_verdict(&source, hovered, self.root)
+                group_drop_verdict(&sources, hovered, self.root)
             });
             self.ops.update_drag(pointer, verdict);
             let dt = ctx.input(|input| input.stable_dt);
@@ -2593,7 +3081,16 @@ impl OpsFrame<'_> {
             return;
         }
         if let Some(OpsTarget::Row { path, kind }) = self.row_target(index) {
-            self.ops.begin_drag(path, kind, pointer);
+            match self.marked_rows(index) {
+                Some(rows) => {
+                    self.ops
+                        .begin_drag_all(path, kind, outermost(&rows), pointer);
+                }
+                None => {
+                    self.ops.clear_marks();
+                    self.ops.begin_drag(path, kind, pointer);
+                }
+            }
         }
     }
 
@@ -2609,14 +3106,14 @@ impl OpsFrame<'_> {
     /// run, the delete dialog, and the name of the entry being dragged.
     pub(crate) fn overlays_ui(&mut self, ctx: &egui::Context) {
         if let Some((item, target)) = self.ops.menu_ui(ctx, self.scope) {
-            self.run_menu_item(item, target);
+            self.run_menu_item(ctx, item, target);
         }
         self.ops.dialog_ui(ctx, self.scope, self.env);
         self.ops.drag_overlay_ui(ctx, self.scope);
     }
 
     /// Carries out the menu item the user chose.
-    fn run_menu_item(&mut self, item: MenuItem, target: OpsTarget) {
+    fn run_menu_item(&mut self, ctx: &egui::Context, item: MenuItem, target: OpsTarget) {
         match item {
             MenuItem::NewFile => {
                 self.ops
@@ -2632,9 +3129,12 @@ impl OpsFrame<'_> {
                 }
             }
             MenuItem::Delete => {
-                if let (Some(env), OpsTarget::Row { path, kind }) = (self.env, target) {
-                    let loses = (self.loses_unsaved)(&path);
-                    self.ops.begin_delete(env, path, kind, loses);
+                self.delete_rows(target.into_rows());
+            }
+            MenuItem::CopyPath => {
+                if let OpsTarget::Row { path, .. } = target {
+                    ctx.copy_text(self.ops.path_text(&path));
+                    self.ops.restore_tree_focus = true;
                 }
             }
         }
@@ -2657,6 +3157,17 @@ impl OpsFrame<'_> {
 }
 
 impl ExplorerFileOps {
+    /// The path of a row as text for the clipboard: on a server, the server's
+    /// own path rather than its display path.
+    fn path_text(&self, path: &Path) -> String {
+        let remote = self.remote.then(|| remote_from_display(path)).flatten();
+        let text = remote.map_or_else(
+            || path.display().to_string(),
+            |path| remote_marked_text(&path),
+        );
+        sanitize_display(&text, 4096)
+    }
+
     /// Paints the context menu and returns the item chosen from it, with what
     /// it was opened on.
     pub(crate) fn menu_ui(
@@ -2712,6 +3223,27 @@ impl ExplorerFileOps {
                 menu.focus_pending = true;
             }
         });
+        // The pointer selects an item by moving over it, a key by stepping to
+        // it: whichever was used last. A pointer that rests there does not.
+        let pointed = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::PointerMoved(_)))
+                .then(|| input.pointer.latest_pos())
+                .flatten()
+        });
+        if let Some(index) = pointed.and_then(|at| {
+            items.iter().position(|item| {
+                ctx.read_response(menu_item_id(scope, *item))
+                    .is_some_and(|response| response.rect.contains(at))
+            })
+        }) {
+            if menu.focus != index {
+                menu.focus = index;
+                menu.focus_pending = true;
+            }
+        }
         // The area may be laid out invisibly first and painted again in the same
         // frame, so the focus is asked for until it has landed.
         let focus_pending = menu.focus_pending;
@@ -2734,7 +3266,8 @@ impl ExplorerFileOps {
                             if focus_pending && index == focus {
                                 ui.memory_mut(|memory| memory.request_focus(id));
                             }
-                            if menu_item_ui(ui, id, *item, unavailable.is_none()) {
+                            let enabled = unavailable.is_none() || item.is_read_only();
+                            if menu_item_ui(ui, id, *item, enabled, index == focus) {
                                 chosen = Some(*item);
                             }
                         }
@@ -3002,20 +3535,22 @@ pub(crate) fn autoscroll_delta(pointer_y: f32, top: f32, bottom: f32, dt: f32) -
 }
 
 /// One context menu row: a full-width target with the label and its shortcut
-/// hint, the hover fill of the tree rows, and a focus ring.
-fn menu_item_ui(ui: &mut Ui, id: egui::Id, item: MenuItem, enabled: bool) -> bool {
+/// hint. The selected item, by pointer or by keyboard, has the hover fill of the
+/// tree rows.
+fn menu_item_ui(ui: &mut Ui, id: egui::Id, item: MenuItem, enabled: bool, selected: bool) -> bool {
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
     let response = ui.interact(rect, id, Sense::click());
-    let hovered = response.hovered() && enabled;
-    if hovered {
+    if selected {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), theme::BG_HOVER);
+    }
+    if response.hovered() && enabled {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let color = if !enabled {
         theme::TEXT_TERTIARY
-    } else if hovered || response.has_focus() {
+    } else if selected {
         theme::TEXT_PRIMARY
     } else {
         theme::TEXT_SECONDARY
@@ -3035,9 +3570,6 @@ fn menu_item_ui(ui: &mut Ui, id: egui::Id, item: MenuItem, enabled: bool) -> boo
             FontId::proportional(11.0),
             theme::TEXT_TERTIARY,
         );
-    }
-    if response.has_focus() {
-        theme::paint_focus_ring(ui, rect, CornerRadius::same(6), theme::BG_CARD);
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, enabled, item.label()));
     let keyboard = response.has_focus()
@@ -3342,7 +3874,10 @@ impl RemoteFileOpsPump {
         job: RemoteJob,
         remote_path: &dyn Fn(&Path) -> Option<RemotePath>,
     ) {
-        let RemoteJob { token, op } = job;
+        let RemoteJob { token, op, batch } = job;
+        let exact = |entry: &Path| {
+            remote_path(entry).or_else(|| batch.then(|| remote_from_display(entry)).flatten())
+        };
         let missing = || "That entry is no longer listed.";
         let sent = match &op {
             RemoteOp::Create {
@@ -3365,8 +3900,8 @@ impl RemoteFileOpsPump {
                         .map_err(|error| error.reason())
                 })
                 .map(|_| self.files.push_back(token)),
-            RemoteOp::Move { entry, destination } => remote_path(entry)
-                .zip(remote_path(destination))
+            RemoteOp::Move { entry, destination } => exact(entry)
+                .zip(exact(destination))
                 .ok_or(missing())
                 .and_then(|(entry, destination)| {
                     workspace
@@ -3382,6 +3917,14 @@ impl RemoteFileOpsPump {
                         .map_err(|error| error.reason())
                 })
                 .map(|()| self.delete = Some(token)),
+            RemoteOp::Delete { entry, recheck } if batch => exact(entry)
+                .ok_or(missing())
+                .and_then(|entry| {
+                    workspace
+                        .delete_confirmed(entry, *recheck)
+                        .map_err(|error| error.reason())
+                })
+                .map(|_| self.delete = Some(token)),
             RemoteOp::Delete { .. } => workspace
                 .confirm_delete()
                 .map_err(|error| error.reason())

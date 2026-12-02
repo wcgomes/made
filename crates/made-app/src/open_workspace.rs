@@ -536,6 +536,21 @@ impl OpenWorkspace {
         }
     }
 
+    /// Whether the Worktrees item at `index` can be deleted: every one but the
+    /// main worktree, which is listed first.
+    pub fn worktree_deletable(&self, index: usize) -> bool {
+        index > 0 && index < self.worktrees().len()
+    }
+
+    /// The working tree git runs in to delete the one at `path`: the main one,
+    /// or the first usable one that is not `path`.
+    pub fn worktree_keeper(&self, path: &Path) -> Option<&Path> {
+        self.worktrees()
+            .iter()
+            .find(|item| !item.missing && item.path != path)
+            .map(|item| item.path.as_path())
+    }
+
     /// The selected worktree when the list is shown, else the launch target.
     pub fn effective_launch_path(&self) -> Option<PathBuf> {
         self.worktree_selection()

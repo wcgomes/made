@@ -914,3 +914,16 @@ fn an_invalid_launch_path_keeps_the_screen_and_starts_nothing() {
     model.ensure_workbench();
     assert_eq!(model.workspace_count(), 0, "nothing was launched");
 }
+
+#[test]
+fn the_picker_starts_in_the_users_home_wherever_the_process_was_started() {
+    if isolated("the_picker_starts_in_the_users_home_wherever_the_process_was_started") {
+        return;
+    }
+    use made_platform::Platform as _;
+    let home = made_platform::host_platform().home_dir().unwrap();
+    assert_ne!(std::env::current_dir().unwrap(), home);
+    let launch = made_app::workspace::WorkspaceLaunch::waiting_for_picker();
+    let start = launch.picker().expect("a picker").current_dir();
+    assert_eq!(start.canonicalize().unwrap(), home.canonicalize().unwrap());
+}

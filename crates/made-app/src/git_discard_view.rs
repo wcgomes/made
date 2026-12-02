@@ -2791,10 +2791,34 @@ impl Discards {
             replaced: false,
         };
         let center = slot.rect.center().y;
-        if self.run.as_ref().is_some_and(|run| match &run.origin {
+        let running_here = self.run.as_ref().is_some_and(|run| match &run.origin {
             Origin::Row(inline) => inline.item.row == row_ref,
             Origin::All => false,
-        }) {
+        });
+        let asking_here = self.inline.as_ref().is_some_and(|i| i.item.row == row_ref);
+        let has_message = self.row_message(&row_ref).is_some();
+        let pointer = ui
+            .ctx()
+            .input(|input| input.pointer.hover_pos())
+            .is_some_and(|position| slot.rect.contains(position));
+        // The button must exist for Tab to reach it from the row.
+        let show_undo = !running_here
+            && !asking_here
+            && !has_message
+            && row.offers_undo()
+            && (pointer || slot.keyboard);
+        let cancel_rect = button_rect(slot.controls_right, center);
+        let confirm_rect = cancel_rect.translate(egui::vec2(-(BUTTON + BUTTON_GAP), 0.0));
+        let undo_reveal = row_button_reveal(ui, ids.undo(&row_ref), show_undo);
+        let ask_reveal = row_button_reveal(ui, ids.confirm(&row_ref), asking_here);
+        if !show_undo {
+            fade_row_glyph(ui, cancel_rect, theme::IconGlyph::Undo, undo_reveal);
+        }
+        if !asking_here {
+            fade_row_glyph(ui, confirm_rect, theme::IconGlyph::Check, ask_reveal);
+            fade_row_glyph(ui, cancel_rect, theme::IconGlyph::Close, ask_reveal);
+        }
+        if running_here {
             let text = if self.is_still_running() {
                 STILL_RUNNING
             } else {
@@ -2805,21 +2829,22 @@ impl Discards {
             paint.text_right = left;
             return paint;
         }
-        if self.inline.as_ref().is_some_and(|i| i.item.row == row_ref) {
-            return self.asking_ui(ui, ids, row, slot);
+        if asking_here {
+            return self.asking_ui(ui, ids, row, slot, ask_reveal);
         }
         if let Some(message) = self.row_message(&row_ref) {
             let dismiss = button_rect(slot.controls_right, center);
-            if icon_button(
+            if row_button(
                 ui,
-                IconButton {
+                RowButton {
                     id: ids.dismiss(&row_ref),
                     rect: dismiss,
                     glyph: theme::IconGlyph::Close,
                     name: "Dismiss",
-                    tooltip: "Dismiss",
+                    tooltip: None,
+                    tone: theme::ERROR,
                     enabled: true,
-                    ring: Ring::Inside,
+                    reveal: 1.0,
                 },
             ) {
                 self.dismiss_result();
@@ -2849,36 +2874,24 @@ impl Discards {
             paint.replaced = true;
             return paint;
         }
-        if !row.offers_undo() {
-            return paint;
-        }
-        let ctx = ui.ctx().clone();
-        let pointer = ctx
-            .input(|input| input.pointer.hover_pos())
-            .is_some_and(|position| slot.rect.contains(position));
-        // The button must exist for Tab to reach it from the row.
-        let keyboard = slot.keyboard;
-        if !(pointer || keyboard) {
+        if !show_undo {
             return paint;
         }
         let usable = self.unavailable.is_none();
         let enabled = usable && self.run.is_none() && !self.busy_elsewhere && !slot.gate_busy;
-        let rect = button_rect(slot.controls_right, center);
+        let rect = cancel_rect;
         let label = self.named(row.undo_label().unwrap_or_default());
-        let activated = icon_button(
+        let activated = row_button(
             ui,
-            IconButton {
+            RowButton {
                 id: ids.undo(&row_ref),
                 rect,
                 glyph: theme::IconGlyph::Undo,
                 name: &label,
-                tooltip: if enabled || !usable {
-                    &label
-                } else {
-                    BUSY_MESSAGE
-                },
+                tooltip: (!enabled && usable).then_some(BUSY_MESSAGE),
+                tone: theme::TEXT_PRIMARY,
                 enabled,
-                ring: Ring::Inside,
+                reveal: undo_reveal,
             },
         );
         if activated {
@@ -2897,7 +2910,14 @@ impl Discards {
         }
     }
 
-    fn asking_ui(&mut self, ui: &mut Ui, ids: &DiscardIds, row: &RowView, slot: &Slot) -> RowPaint {
+    fn asking_ui(
+        &mut self,
+        ui: &mut Ui,
+        ids: &DiscardIds,
+        row: &RowView,
+        slot: &Slot,
+        reveal: f32,
+    ) -> RowPaint {
         let row_ref = row.row_ref();
         let ctx = ui.ctx().clone();
         let center = slot.rect.center().y;
@@ -2966,14 +2986,15 @@ impl Discards {
         };
         let cancel_rect = button_rect(slot.controls_right, center);
         let confirm_rect = cancel_rect.translate(egui::vec2(-(BUTTON + BUTTON_GAP), 0.0));
-        let confirm = IconButton {
+        let confirm = RowButton {
             id: ids.confirm(&row_ref),
             rect: confirm_rect,
             glyph: theme::IconGlyph::Check,
             name: &view.confirm_tooltip,
-            tooltip: &view.confirm_tooltip,
+            tooltip: None,
+            tone: theme::ACCENT,
             enabled: view.can_confirm && !slot.gate_busy,
-            ring: Ring::Inside,
+            reveal,
         };
         let asked = (&row_ref, view.question.text(), &view.confirm_tooltip);
         let Some(arming) = self.inline.as_mut().map(|inline| &mut inline.arming) else {
@@ -2983,7 +3004,7 @@ impl Discards {
                 replaced: false,
             };
         };
-        let confirmed = armed_button(ui, confirm, &asked, arming);
+        let confirmed = armed_row_button(ui, confirm, &asked, arming);
         // A press on the check before it acts does not cost the question the
         // keyboard.
         let kept = !uninvolved
@@ -2998,16 +3019,17 @@ impl Discards {
         if kept {
             ctx.memory_mut(|memory| memory.request_focus(ids.cancel(&row_ref)));
         }
-        let cancelled = icon_button(
+        let cancelled = row_button(
             ui,
-            IconButton {
+            RowButton {
                 id: ids.cancel(&row_ref),
                 rect: cancel_rect,
                 glyph: theme::IconGlyph::Close,
                 name: CANCEL_LABEL,
-                tooltip: CANCEL_LABEL,
+                tooltip: None,
+                tone: theme::ERROR,
                 enabled: true,
-                ring: Ring::Inside,
+                reveal,
             },
         );
         let right = confirm_rect.left() - TEXT_GAP;
@@ -3077,7 +3099,7 @@ impl Discards {
                     CHECKING
                 },
                 enabled,
-                ring: Ring::Outside(gap),
+                gap,
             },
         );
         if activated {
@@ -3477,44 +3499,155 @@ fn paint_question(ui: &mut Ui, left: f32, right: f32, center_y: f32, view: &Inli
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Ring {
-    /// Inside the button, for a button in a clipped list.
-    Inside,
-    /// Outside, with the given color of the surface beneath.
-    Outside(Color32),
+/// An icon button with a fixed rectangle, an enabled state and a focus ring
+/// outside it, `gap` being the color of the surface beneath.
+struct IconButton<'a> {
+    id: egui::Id,
+    rect: Rect,
+    glyph: theme::IconGlyph,
+    name: &'a str,
+    tooltip: &'a str,
+    enabled: bool,
+    gap: Color32,
 }
 
-pub(crate) struct IconButton<'a> {
-    pub(crate) id: egui::Id,
-    pub(crate) rect: Rect,
-    pub(crate) glyph: theme::IconGlyph,
-    pub(crate) name: &'a str,
-    pub(crate) tooltip: &'a str,
-    pub(crate) enabled: bool,
-    pub(crate) ring: Ring,
-}
-
-/// An icon button with a fixed rectangle and an enabled state. A disabled one
-/// still takes the click, so it never falls through to the row beneath, but
-/// does nothing. Returns whether it was activated.
+/// An [`IconButton`]. A disabled one still takes the click, so it never falls
+/// through to what is beneath, but does nothing. Returns whether it was
+/// activated.
 fn icon_button(ui: &mut Ui, button: IconButton<'_>) -> bool {
     let enabled = button.enabled;
     let response = paint_icon_button(ui, button);
     enabled && fresh_press(&response).is_some()
 }
 
-/// An [`icon_button`] that confirms `shown` and is enabled only once `arming`
-/// says that it acts.
-pub(crate) fn armed_button(
+/// How long a row button takes to slide in or fade out, in seconds.
+const ROW_BUTTON_SECONDS: f32 = 0.16;
+
+/// How far a row button slides in, in points.
+const ROW_BUTTON_SLIDE: f32 = 12.0;
+
+/// An icon button at the right end of a list row. It paints no fill and no
+/// outline: the pointer on it, or the keyboard moved onto it, gives its glyph
+/// `tone`.
+pub(crate) struct RowButton<'a> {
+    pub(crate) id: egui::Id,
+    pub(crate) rect: Rect,
+    pub(crate) glyph: theme::IconGlyph,
+    pub(crate) name: &'a str,
+    /// Its tooltip, when it says more than its name.
+    pub(crate) tooltip: Option<&'a str>,
+    pub(crate) tone: Color32,
+    /// A disabled one still takes the click, so it never falls through to the
+    /// row beneath, but does nothing.
+    pub(crate) enabled: bool,
+    /// How far it has slid in, from 0 to 1 ([`row_button_reveal`]). Only the
+    /// glyph moves: the target is in its place from the first frame.
+    pub(crate) reveal: f32,
+}
+
+/// How far the row buttons known as `id` are revealed. It must be called in
+/// every frame that paints the row, shown or not.
+pub(crate) fn row_button_reveal(ui: &Ui, id: egui::Id, shown: bool) -> f32 {
+    ui.ctx().animate_bool_with_time_and_easing(
+        id.with("reveal"),
+        shown,
+        ROW_BUTTON_SECONDS,
+        egui::emath::easing::cubic_out,
+    )
+}
+
+/// Paints the glyph of a row button that is gone, while it fades out.
+pub(crate) fn fade_row_glyph(ui: &Ui, rect: Rect, glyph: theme::IconGlyph, reveal: f32) {
+    if reveal > 0.0 {
+        theme::paint_icon(
+            ui.painter(),
+            rect,
+            glyph,
+            theme::inactive_icon_color().gamma_multiply(reveal),
+        );
+    }
+}
+
+/// A [`RowButton`]. Returns whether it was activated.
+pub(crate) fn row_button(ui: &mut Ui, button: RowButton<'_>) -> bool {
+    let enabled = button.enabled;
+    let response = paint_row_button(ui, button, enabled);
+    enabled && fresh_press(&response).is_some()
+}
+
+/// A [`RowButton`] that confirms `shown` and is enabled only once `arming` says
+/// that it acts.
+pub(crate) fn armed_row_button(
     ui: &mut Ui,
-    mut button: IconButton<'_>,
+    button: RowButton<'_>,
     shown: &impl Hash,
     arming: &mut Arming,
 ) -> bool {
-    button.enabled = arming.paint(ui, shown, button.rect, button.enabled);
-    let response = paint_icon_button(ui, button);
+    let acts = arming.paint(ui, shown, button.rect, button.enabled);
+    let response = paint_row_button(ui, button, acts);
     arming.confirms(&response)
+}
+
+fn paint_row_button(ui: &mut Ui, button: RowButton<'_>, enabled: bool) -> egui::Response {
+    let RowButton {
+        id,
+        rect,
+        glyph,
+        name,
+        tooltip,
+        tone,
+        reveal,
+        ..
+    } = button;
+    let response = ui.interact(rect, id, Sense::click());
+    // Only the pointer on it, or the keyboard moved onto it, colors it: the
+    // focus a confirmation places on its check by itself does not.
+    let stepped_to = id.with("stepped-to");
+    let moved = ui.input(|input| {
+        input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Tab
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight
+                        | egui::Key::ArrowUp
+                        | egui::Key::ArrowDown,
+                    pressed: true,
+                    ..
+                }
+            )
+        })
+    });
+    let stepped = response.has_focus()
+        && ui.ctx().data_mut(|data| {
+            let flag = data.get_temp_mut_or_default::<bool>(stepped_to);
+            *flag |= moved;
+            *flag
+        });
+    if !response.has_focus() {
+        ui.ctx().data_mut(|data| data.remove::<bool>(stepped_to));
+    }
+    let active = enabled && (response.hovered() || stepped);
+    let toned = ui
+        .ctx()
+        .animate_bool_with_time(id.with("tone"), active, 0.1);
+    let rest = if enabled {
+        theme::inactive_icon_color()
+    } else {
+        theme::TEXT_DISABLED
+    };
+    theme::paint_icon(
+        ui.painter(),
+        rect.translate(egui::vec2((1.0 - reveal) * ROW_BUTTON_SLIDE, 0.0)),
+        glyph,
+        rest.lerp_to_gamma(tone, toned).gamma_multiply(reveal),
+    );
+    if enabled && response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    response.on_hover_text(tooltip.unwrap_or(name).to_owned())
 }
 
 fn paint_icon_button(ui: &mut Ui, button: IconButton<'_>) -> egui::Response {
@@ -3525,7 +3658,7 @@ fn paint_icon_button(ui: &mut Ui, button: IconButton<'_>) -> egui::Response {
         name,
         tooltip,
         enabled,
-        ring,
+        gap,
     } = button;
     let response = ui.interact(rect, id, Sense::click());
     let hovered = enabled && response.hovered();
@@ -3543,12 +3676,7 @@ fn paint_icon_button(ui: &mut Ui, button: IconButton<'_>) -> egui::Response {
     };
     theme::paint_icon(ui.painter(), rect, glyph, color);
     if response.has_focus() {
-        match ring {
-            Ring::Inside => {
-                theme::paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(6));
-            }
-            Ring::Outside(gap) => theme::paint_focus_ring(ui, rect, CornerRadius::same(6), gap),
-        }
+        theme::paint_focus_ring(ui, rect, CornerRadius::same(6), gap);
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
     response.on_hover_text(tooltip.to_owned())

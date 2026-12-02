@@ -62,6 +62,9 @@ struct Tree {
     /// What the file view asked for in the latest frame.
     last_action: PreviewUiAction,
     cursor: egui::CursorIcon,
+    /// The keys held while the pointer acts.
+    held: Modifiers,
+    copied: Option<String>,
 }
 
 impl Tree {
@@ -82,13 +85,16 @@ impl Tree {
             pointer: Pos2::ZERO,
             last_action: PreviewUiAction::None,
             cursor: egui::CursorIcon::Default,
+            held: Modifiers::NONE,
+            copied: None,
         };
         tree.pump_until(|tree| tree.pane.is_root_ready() && tree.pane.visible_row_count() > 0);
         tree.settle();
         tree
     }
 
-    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+    fn frame(&mut self, mut events: Vec<egui::Event>) -> egui::FullOutput {
+        events.insert(0, egui::Event::ModifiersChanged(self.held));
         self.pane.tick(&mut self.log);
         self.time += 1.0 / 60.0;
         let raw = egui::RawInput {
@@ -120,6 +126,11 @@ impl Tree {
         });
         output.textures_delta.clear();
         self.cursor = output.platform_output.cursor_icon;
+        for command in &output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                self.copied = Some(text.clone());
+            }
+        }
         output
     }
 
@@ -487,7 +498,7 @@ fn listing(dir: &Path) -> Vec<String> {
 // ── Context menu: items and target folders ──────────────────────────────────
 
 #[test]
-fn rows_offer_four_items_and_the_empty_area_only_the_two_creates() {
+fn rows_offer_five_items_and_the_empty_area_only_the_two_creates() {
     let file = OpsTarget::Row {
         path: PathBuf::from("/w/a.txt"),
         kind: EntryKind::File,
@@ -499,11 +510,19 @@ fn rows_offer_four_items_and_the_empty_area_only_the_two_creates() {
     let all = [
         MenuItem::NewFile,
         MenuItem::NewFolder,
+        MenuItem::CopyPath,
         MenuItem::Rename,
         MenuItem::Delete,
     ];
     assert_eq!(menu_items(&file), all);
     assert_eq!(menu_items(&folder), all);
+    assert_eq!(
+        menu_items(&OpsTarget::Rows(vec![
+            (PathBuf::from("/w/a.txt"), EntryKind::File),
+            (PathBuf::from("/w/dir"), EntryKind::Directory),
+        ])),
+        [MenuItem::Delete]
+    );
     assert_eq!(
         menu_items(&OpsTarget::Empty),
         [MenuItem::NewFile, MenuItem::NewFolder],
@@ -544,7 +563,7 @@ fn secondary_click_opens_the_menu_on_a_file_row_a_folder_row_and_the_empty_area(
 
     tree.right_click_row(&root.join("a.txt"));
     let menu = tree.pane.file_ops().menu().expect("a menu on a file row");
-    assert_eq!(menu.items().len(), 4);
+    assert_eq!(menu.items().len(), 5);
     assert!(matches!(
         menu.target(),
         OpsTarget::Row {
@@ -569,7 +588,7 @@ fn secondary_click_opens_the_menu_on_a_file_row_a_folder_row_and_the_empty_area(
             ..
         }
     ));
-    assert_eq!(menu.items().len(), 4);
+    assert_eq!(menu.items().len(), 5);
     tree.press(Key::Escape);
 
     tree.right_click_empty();
@@ -614,12 +633,13 @@ fn shift_f10_opens_the_menu_for_the_focused_row_and_every_item_takes_the_keyboar
         .iter()
         .map(|item| menu_item_id(scope, *item))
         .collect();
-    assert!(tree.has_focus(ids[0]), "the first item has the focus ring");
+    assert!(tree.has_focus(ids[0]), "the first item has the keyboard");
     tree.press(Key::ArrowDown);
     assert!(tree.has_focus(ids[1]) && !tree.has_focus(ids[0]));
-    tree.press(Key::ArrowDown);
-    tree.press(Key::ArrowDown);
-    assert!(tree.has_focus(ids[3]), "the last item");
+    for _ in 0..3 {
+        tree.press(Key::ArrowDown);
+    }
+    assert!(tree.has_focus(ids[4]), "the last item");
     tree.press(Key::ArrowDown);
     assert!(tree.has_focus(ids[0]), "the focus wraps");
 
@@ -3936,4 +3956,405 @@ fn an_early_press_on_the_delete_action_confirms_nothing_and_does_not_restart_its
     tree.quick_click(aim);
     tree.pump_until(|tree| tree.dialog_stage().is_none());
     assert!(bin.join("a.txt").is_file());
+}
+
+// ── The selected menu item ──────────────────────────────────────────────────
+
+/// The rectangles of the accent-coloured strokes painted.
+fn focus_rings(output: &egui::FullOutput) -> usize {
+    fn visit(shape: &egui::Shape) -> usize {
+        match shape {
+            egui::Shape::Rect(rect) => usize::from(rect.stroke.color == theme::FOCUS),
+            egui::Shape::Vec(shapes) => shapes.iter().map(visit).sum(),
+            _ => 0,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .map(|clipped| visit(&clipped.shape))
+        .sum()
+}
+
+#[test]
+fn the_last_input_selects_the_menu_item_with_the_hover_fill_and_no_ring() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = canonical_workspace(temp.path(), &[("a.txt", "a")], &[]);
+    let mut tree = Tree::new(&root);
+    tree.right_click_row(&root.join("a.txt"));
+    let scope = tree.scope();
+    let items = tree.pane.file_ops().menu().expect("a menu").items();
+    let rects: Vec<Rect> = items
+        .iter()
+        .map(|item| tree.widget(menu_item_id(scope, *item)).unwrap().rect)
+        .collect();
+    let selected = |tree: &mut Tree| {
+        let output = tree.settle();
+        assert_eq!(focus_rings(&output), 0, "no item has a ring");
+        let fills = filled_rects(&output, theme::BG_HOVER);
+        let at: Vec<usize> = (0..rects.len())
+            .filter(|index| fills.contains(&rects[*index]))
+            .collect();
+        assert_eq!(at.len(), 1, "one item is selected: {at:?}");
+        at[0]
+    };
+    assert_eq!(selected(&mut tree), 0);
+    // The pointer takes the selection, and the keyboard goes on from it.
+    tree.move_to(rects[2].center());
+    assert_eq!(selected(&mut tree), 2);
+    tree.press(Key::ArrowDown);
+    assert_eq!(selected(&mut tree), 3, "a pointer at rest selects nothing");
+    tree.move_to(rects[1].center());
+    assert_eq!(selected(&mut tree), 1);
+    // Enter runs the item the pointer selected.
+    tree.move_to(rects[3].center());
+    tree.settle();
+    tree.press(Key::Enter);
+    tree.settle();
+    assert!(tree.pane.file_ops().inline().is_some(), "Rename started");
+}
+
+#[test]
+fn copy_path_copies_the_path_and_is_not_offered_for_several_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = canonical_workspace(temp.path(), &[("a.txt", "a"), ("b.txt", "b")], &[]);
+    let mut tree = Tree::new(&root);
+    let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+    tree.right_click_row(&a);
+    tree.choose(MenuItem::CopyPath);
+    assert_eq!(tree.copied.as_deref(), a.to_str());
+    tree.click_row(&a);
+    tree.click_row_holding(&b, Modifiers::COMMAND);
+    tree.right_click_row(&b);
+    let menu = tree.pane.file_ops().menu().expect("a menu");
+    assert_eq!(menu.items(), [MenuItem::Delete]);
+}
+
+// ── Several rows at once ────────────────────────────────────────────────────
+
+impl Tree {
+    fn click_row_holding(&mut self, path: &Path, held: Modifiers) {
+        self.held = held;
+        self.click_row(path);
+        self.held = Modifiers::NONE;
+        self.settle();
+    }
+
+    fn marked(&self) -> Vec<String> {
+        self.pane
+            .file_ops()
+            .marks()
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+}
+
+fn five_files(temp: &Path) -> PathBuf {
+    canonical_workspace(
+        temp,
+        &[
+            ("a.txt", "a"),
+            ("b.txt", "b"),
+            ("c.txt", "c"),
+            ("d.txt", "d"),
+            ("dir/in.txt", "i"),
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn modifier_clicks_select_several_rows_without_opening_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = five_files(temp.path());
+    let mut tree = Tree::new(&root);
+    tree.click_row(&root.join("a.txt"));
+    assert!(tree.marked().is_empty(), "one row is the plain selection");
+    tree.click_row_holding(&root.join("c.txt"), Modifiers::COMMAND);
+    assert_eq!(tree.marked(), ["a.txt", "c.txt"]);
+    assert_eq!(
+        tree.pane.selected_path(),
+        Some(root.join("c.txt").as_path())
+    );
+    assert_eq!(
+        tree.pane.preview_path(),
+        Some(root.join("a.txt").as_path()),
+        "only the plain click opened its file"
+    );
+    tree.click_row_holding(&root.join("dir"), Modifiers::COMMAND);
+    assert!(!tree.pane.is_dir_expanded(&root.join("dir")));
+    // All of them have the selection fill.
+    let rects: Vec<Rect> = ["a.txt", "c.txt", "dir"]
+        .iter()
+        .map(|name| tree.row_rect(&root.join(name)))
+        .collect();
+    let output = tree.render();
+    let fills = filled_rects(&output, theme::BG_SELECTED);
+    for rect in rects {
+        assert!(
+            fills.iter().any(|fill| fill.center() == rect.center()),
+            "{rect:?} in {fills:?}"
+        );
+    }
+    // The same click again takes a row out, and the selection stays on one of
+    // the others.
+    tree.click_row_holding(&root.join("dir"), Modifiers::COMMAND);
+    assert_eq!(tree.marked(), ["a.txt", "c.txt"]);
+    assert!(tree
+        .pane
+        .selected_path()
+        .is_some_and(|path| tree.pane.file_ops().is_marked(path)));
+    // Shift selects up to the row.
+    tree.click_row(&root.join("b.txt"));
+    assert!(tree.marked().is_empty(), "a plain click selects one row");
+    tree.click_row_holding(&root.join("d.txt"), Modifiers::SHIFT);
+    assert_eq!(tree.marked(), ["b.txt", "c.txt", "d.txt"]);
+    tree.click_row_holding(&root.join("a.txt"), Modifiers::SHIFT);
+    assert_eq!(tree.marked(), ["a.txt", "b.txt"], "from where it started");
+    // A click below the rows leaves one.
+    let empty = tree.empty_area();
+    tree.click_at(empty, egui::PointerButton::Primary);
+    assert!(tree.marked().is_empty());
+}
+
+#[test]
+fn shift_and_the_arrows_extend_the_selection_and_a_plain_arrow_ends_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = five_files(temp.path());
+    let mut tree = Tree::new(&root);
+    tree.select_by_keyboard(&root.join("b.txt"));
+    tree.key_with(Key::ArrowDown, Modifiers::SHIFT);
+    tree.key_with(Key::ArrowDown, Modifiers::SHIFT);
+    tree.settle();
+    assert_eq!(tree.marked(), ["b.txt", "c.txt", "d.txt"]);
+    tree.key_with(Key::ArrowUp, Modifiers::SHIFT);
+    tree.settle();
+    assert_eq!(tree.marked(), ["b.txt", "c.txt"]);
+    tree.press(Key::ArrowDown);
+    tree.settle();
+    assert!(tree.marked().is_empty());
+}
+
+#[test]
+fn collapsing_a_folder_takes_what_it_hides_out_of_the_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = five_files(temp.path());
+    let mut tree = Tree::new(&root);
+    tree.expand(&root.join("dir"));
+    tree.click_row(&root.join("a.txt"));
+    tree.click_row_holding(&root.join("dir/in.txt"), Modifiers::COMMAND);
+    assert_eq!(tree.marked().len(), 2);
+    tree.click_row(&root.join("dir"));
+    assert!(tree.marked().is_empty());
+}
+
+#[test]
+fn several_rows_are_deleted_with_one_confirmation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = five_files(temp.path());
+    let mut tree = Tree::new(&root);
+    let bin = temp.path().join("bin");
+    tree.pane.file_ops_mut().set_trash(folder_trash(&bin));
+    tree.expand(&root.join("dir"));
+    tree.click_row(&root.join("a.txt"));
+    tree.click_row_holding(&root.join("c.txt"), Modifiers::COMMAND);
+    tree.click_row_holding(&root.join("dir/in.txt"), Modifiers::COMMAND);
+    tree.click_row_holding(&root.join("dir"), Modifiers::COMMAND);
+    tree.press(Key::Delete);
+    tree.wait_for_stage(DeleteStage::Trash);
+    let dialog = tree.pane.file_ops().dialog().unwrap();
+    assert_eq!(
+        dialog.paths().count(),
+        3,
+        "what a selected folder holds goes with it"
+    );
+    let text = dialog.text();
+    let all = format!("{}\n{}", text.title, text.lines.join("\n"));
+    for expected in ["3 items", "a.txt", "c.txt", "dir"] {
+        assert!(all.contains(expected), "{expected}: {all}");
+    }
+    tree.click_widget(dialog_action_id(tree.scope(), "confirm"));
+    tree.pump_until(|tree| tree.pane.file_ops().dialog().is_none());
+    tree.idle();
+    assert_eq!(listing(&root), ["b.txt", "d.txt"]);
+    assert_eq!(listing(&bin), ["a.txt", "c.txt", "dir"]);
+    assert!(tree.marked().is_empty());
+    assert_eq!(tree.pane.file_ops().notice(), None);
+}
+
+#[test]
+fn what_the_trash_cannot_take_of_several_is_asked_about_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = five_files(temp.path());
+    let mut tree = Tree::new(&root);
+    let bin = temp.path().join("bin");
+    let takes = folder_trash(&bin);
+    let refuses = unavailable_trash();
+    let ops = tree.pane.file_ops_mut();
+    ops.set_trash(Arc::new(move |path: &Path| {
+        if path.ends_with("b.txt") {
+            refuses(path)
+        } else {
+            takes(path)
+        }
+    }));
+    tree.click_row(&root.join("a.txt"));
+    tree.click_row_holding(&root.join("c.txt"), Modifiers::SHIFT);
+    tree.press(Key::Delete);
+    tree.wait_for_stage(DeleteStage::Trash);
+    tree.click_widget(dialog_action_id(tree.scope(), "confirm"));
+    tree.wait_for_stage(DeleteStage::Permanent);
+    assert_eq!(listing(&bin), ["a.txt", "c.txt"]);
+    let dialog = tree.pane.file_ops().dialog().unwrap();
+    assert!(dialog.text().title.contains("b.txt"), "{:?}", dialog.text());
+    assert!(root.join("b.txt").is_file());
+    tree.click_widget(dialog_action_id(tree.scope(), "confirm"));
+    tree.pump_until(|tree| tree.pane.file_ops().dialog().is_none());
+    tree.idle();
+    assert!(!root.join("b.txt").exists());
+}
+
+#[test]
+fn one_entry_git_cannot_restore_makes_the_whole_confirmation_permanent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = five_files(temp.path());
+    for (lost, stage) in [
+        ("none", DeleteStage::Ordinary),
+        ("b.txt", DeleteStage::Permanent),
+    ] {
+        let mut tree = Tree::new(&root);
+        let ops = tree.pane.file_ops_mut();
+        ops.set_trash_usability(usability(TrashUsability::Unavailable));
+        ops.set_recoverability_probe(Arc::new(move |path: &Path| {
+            if path.ends_with(lost) {
+                Recoverability::NotRecoverable
+            } else {
+                Recoverability::Recoverable
+            }
+        }));
+        tree.click_row(&root.join("a.txt"));
+        tree.click_row_holding(&root.join("c.txt"), Modifiers::SHIFT);
+        tree.press(Key::Delete);
+        tree.wait_for_stage(stage);
+        tree.press(Key::Escape);
+        tree.settle();
+        assert!(tree.pane.file_ops().dialog().is_none());
+        assert_eq!(listing(&root).len(), 5, "nothing was removed");
+    }
+}
+
+#[test]
+fn one_failure_among_several_deletes_is_told_and_the_rest_goes_on() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = five_files(temp.path());
+    let mut tree = Tree::new(&root);
+    let bin = temp.path().join("bin");
+    let takes = folder_trash(&bin);
+    tree.pane
+        .file_ops_mut()
+        .set_trash(Arc::new(move |path: &Path| {
+            if path.ends_with("a.txt") {
+                Err(TrashError::NotFound {
+                    path: path.to_path_buf(),
+                })
+            } else {
+                takes(path)
+            }
+        }));
+    tree.click_row(&root.join("a.txt"));
+    tree.click_row_holding(&root.join("c.txt"), Modifiers::SHIFT);
+    tree.press(Key::Delete);
+    tree.wait_for_stage(DeleteStage::Trash);
+    tree.click_widget(dialog_action_id(tree.scope(), "confirm"));
+    tree.pump_until(|tree| tree.pane.file_ops().dialog().is_none());
+    tree.idle();
+    assert_eq!(listing(&bin), ["b.txt", "c.txt"]);
+    let notice = tree.pane.file_ops().notice().expect("a notice");
+    assert!(notice.starts_with("Could not delete \"a.txt\""), "{notice}");
+}
+
+#[test]
+fn dragging_one_of_several_rows_moves_them_all() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = five_files(temp.path());
+    let mut tree = Tree::new(&root);
+    tree.expand(&root.join("dir"));
+    tree.click_row(&root.join("a.txt"));
+    tree.click_row_holding(&root.join("c.txt"), Modifiers::SHIFT);
+    tree.begin_drag(&root.join("b.txt"));
+    tree.hover_target(&DragTo::Row(root.join("dir")));
+    assert!(output_text(&tree.render()).contains("3 items"));
+    tree.button(egui::PointerButton::Primary, false);
+    tree.pump_until(|_| {
+        ["a.txt", "b.txt", "c.txt"]
+            .iter()
+            .all(|name| root.join("dir").join(name).is_file())
+    });
+    tree.idle();
+    assert_eq!(listing(&root), ["d.txt", "dir"]);
+    assert_eq!(
+        tree.marked(),
+        ["a.txt", "b.txt", "c.txt"],
+        "the moved rows stay selected"
+    );
+    // A row that is not one of them moves alone.
+    tree.drag(&root.join("d.txt"), DragTo::Row(root.join("dir")));
+    tree.pump_until(|_| root.join("dir/d.txt").is_file());
+    assert!(tree.marked().is_empty());
+}
+
+#[test]
+fn more_rows_than_the_queue_holds_move_and_every_taken_name_is_counted() {
+    let temp = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (0..50).map(|index| format!("f{index:02}.txt")).collect();
+    let mut files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "x")).collect();
+    files.extend([("dir/f00.txt", "taken"), ("dir/f01.txt", "taken")]);
+    let root = canonical_workspace(temp.path(), &files, &[]);
+    let mut tree = Tree::new(&root);
+    let env = env_for(&root);
+    let sources: Vec<PathBuf> = names.iter().map(|name| root.join(name)).collect();
+    tree.pane
+        .file_ops_mut()
+        .submit_moves(&env, &sources, &root.join("dir"));
+    tree.pump_until(|tree| tree.pane.file_ops().notice().is_some());
+    assert_eq!(listing(&root), ["dir", "f00.txt", "f01.txt"]);
+    assert_eq!(
+        fs::read_to_string(root.join("dir/f00.txt")).unwrap(),
+        "taken"
+    );
+    let notice = tree.pane.file_ops().notice().unwrap();
+    assert!(
+        notice.contains("f00.txt") && notice.contains("One more item failed"),
+        "{notice}"
+    );
+}
+
+#[test]
+fn a_group_is_not_dropped_into_one_of_its_own_folders() {
+    let root = Path::new("/w");
+    let sources = [
+        (PathBuf::from("/w/a.txt"), EntryKind::File),
+        (PathBuf::from("/w/dir"), EntryKind::Directory),
+    ];
+    let judge = |path: &str, kind| {
+        made_app::explorer_file_ops::group_drop_verdict(
+            &sources,
+            Some((Path::new(path), kind)),
+            root,
+        )
+    };
+    assert_eq!(
+        judge("/w/dir", EntryKind::Directory),
+        DropVerdict::OntoItself
+    );
+    assert_eq!(
+        judge("/w/dir/sub", EntryKind::Directory),
+        DropVerdict::NotAllowed
+    );
+    assert_eq!(judge("/w/b.txt", EntryKind::File), DropVerdict::NoOp);
+    assert_eq!(
+        judge("/w/other", EntryKind::Directory),
+        DropVerdict::Target(PathBuf::from("/w/other"))
+    );
 }

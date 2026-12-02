@@ -3099,3 +3099,89 @@ mod discard_ops {
         );
     }
 }
+
+// Deleting a linked worktree.
+
+#[test]
+fn a_linked_worktree_is_deleted_without_forcing_and_its_branch_stays() {
+    if isolated("a_linked_worktree_is_deleted_without_forcing_and_its_branch_stays") {
+        return;
+    }
+    use made_app::worktree::{WorktreeRemoval, WORKTREE_DIRTY_MESSAGE};
+    let temp = tempfile::tempdir().unwrap();
+    let (main, feature, fix) = repository_with_worktrees(&temp);
+    let runner = GitRunner::from_env();
+
+    // Untracked work is never thrown away.
+    fs::write(feature.join("new.txt"), "work").unwrap();
+    assert_eq!(
+        runner.remove_linked_worktree(&main, &feature).message(),
+        Some(WORKTREE_DIRTY_MESSAGE)
+    );
+    assert!(feature.join("new.txt").is_file());
+    fs::remove_file(feature.join("new.txt")).unwrap();
+
+    // The main worktree, and a folder that is no worktree, are refused.
+    for refused in [&main, &temp.path().to_path_buf()] {
+        assert!(matches!(
+            runner.remove_linked_worktree(&fix, refused),
+            WorktreeRemoval::Refused { .. }
+        ));
+    }
+    assert!(main.join(".git").is_dir());
+
+    // A locked one is refused by git.
+    run_git(&main, &["worktree", "lock", fix.to_str().unwrap()]);
+    assert!(matches!(
+        runner.remove_linked_worktree(&main, &fix),
+        WorktreeRemoval::Refused { .. }
+    ));
+    assert!(fix.is_dir());
+
+    assert_eq!(
+        runner.remove_linked_worktree(&main, &feature),
+        WorktreeRemoval::Removed
+    );
+    assert!(!feature.exists());
+    assert!(run_git(&main, &["branch", "--list", "feature-a"]).contains("feature-a"));
+
+    // One whose folder is gone leaves the list.
+    run_git(&main, &["worktree", "unlock", fix.to_str().unwrap()]);
+    fs::remove_dir_all(&fix).unwrap();
+    assert_eq!(
+        runner.remove_linked_worktree(&main, &fix),
+        WorktreeRemoval::Removed
+    );
+    assert_eq!(
+        worktree_paths(&runner.read_open_workspace_target(&main)),
+        [main]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn deleting_a_worktree_runs_nothing_the_repository_configures() {
+    if isolated("deleting_a_worktree_runs_nothing_the_repository_configures") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (main, feature, _) = repository_with_worktrees(&temp);
+    let ran = temp.path().join("ran");
+    let touch = format!("touch '{}'; cat", ran.display());
+    // A file whose content git must look at again, through a filter.
+    let tracked = run_git(&feature, &["ls-files"]);
+    let name = tracked.lines().next().expect("a tracked file").to_owned();
+    fs::write(main.join(".git/info/attributes"), "* filter=evil\n").unwrap();
+    run_git(&main, &["config", "filter.evil.clean", &touch]);
+    run_git(&main, &["config", "core.fsmonitor", &touch]);
+    run_git(&main, &["config", "hook.evil.command", &touch]);
+    run_git(
+        &main,
+        &["config", "hook.evil.event", "reference-transaction"],
+    );
+    let content = fs::read(feature.join(&name)).unwrap();
+    fs::write(feature.join(&name), content).unwrap();
+    let outcome = GitRunner::from_env().remove_linked_worktree(&main, &feature);
+    assert_eq!(outcome, made_app::worktree::WorktreeRemoval::Removed);
+    assert!(!ran.exists(), "a program of the repository ran");
+}

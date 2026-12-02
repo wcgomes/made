@@ -1307,31 +1307,6 @@ pub fn icon_action(
             height,
             gap,
             rings: None,
-            inside_ring: false,
-        },
-    )
-}
-
-/// [`icon_action`] for a button inside a clipped list: its focus ring is
-/// painted fully inside the button, so no edge of it is clipped.
-pub fn icon_action_inside(
-    ui: &mut Ui,
-    id: egui::Id,
-    glyph: IconGlyph,
-    label: &str,
-    height: f32,
-) -> ActionResponse {
-    icon_action_with(
-        ui,
-        id,
-        IconActionOptions {
-            glyph,
-            label,
-            selected: false,
-            height,
-            gap: Color32::TRANSPARENT,
-            rings: None,
-            inside_ring: true,
         },
     )
 }
@@ -1357,7 +1332,6 @@ pub fn source_control_action(
             height,
             gap,
             rings: Some(rings),
-            inside_ring: false,
         },
     )
 }
@@ -1369,7 +1343,6 @@ struct IconActionOptions<'a> {
     height: f32,
     gap: Color32,
     rings: Option<SourceControlRings>,
-    inside_ring: bool,
 }
 
 fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -> ActionResponse {
@@ -1380,7 +1353,6 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         height,
         gap,
         rings,
-        inside_ring,
     } = options;
     let extent = icon_action_extent(height);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(extent, extent), egui::Sense::hover());
@@ -1404,11 +1376,7 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if response.has_focus() {
-        if inside_ring {
-            paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(6));
-        } else {
-            paint_focus_ring(ui, rect, CornerRadius::same(6), gap);
-        }
+        paint_focus_ring(ui, rect, CornerRadius::same(6), gap);
     }
     let keyboard = response.has_focus()
         && ui.input(|input| {

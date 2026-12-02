@@ -1673,8 +1673,8 @@ fn row_fills_stay_inside_the_clip_for_the_first_and_last_rows_while_scrolled() {
 }
 
 #[test]
-fn icon_buttons_in_a_row_keep_a_complete_focus_ring_inside_the_list() {
-    if isolated("icon_buttons_in_a_row_keep_a_complete_focus_ring_inside_the_list") {
+fn icon_buttons_in_a_row_are_told_by_their_glyph_color_with_no_ring_and_no_fill() {
+    if isolated("icon_buttons_in_a_row_are_told_by_their_glyph_color_with_no_ring_and_no_fill") {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -1684,20 +1684,42 @@ fn icon_buttons_in_a_row_keep_a_complete_focus_ring_inside_the_list() {
     pane.move_pointer(egui::pos2(5.0, 790.0));
     let ids = pane.ids();
 
-    let ring_of = |output: &egui::FullOutput, button: egui::Rect| {
-        let rings: Vec<_> = painted_rects(output)
+    // The colors of the glyph in `button`, once nothing moves any more.
+    let glyph_is = |pane: &mut GitPane, button: egui::Id, tone: egui::Color32| {
+        for _ in 0..60 {
+            pane.frame(Vec::new());
+        }
+        let output = pane.settle();
+        let button = pane.h.response(button).rect;
+        let boxes = painted_rects(&output)
             .into_iter()
-            .filter(|(_, shape)| shape.stroke.color == made_app::theme::FOCUS)
             .filter(|(_, shape)| button.expand(4.0).contains_rect(shape.rect))
-            .collect();
-        assert_eq!(rings.len(), 1, "one ring on the focused button");
-        let (clip, ring) = rings.into_iter().next().unwrap();
+            .filter(|(_, shape)| shape.fill.a() > 0 || shape.stroke.width > 0.0)
+            .count();
+        assert_eq!(boxes, 0, "no ring and no fill");
+        fn visit(shape: &egui::Shape, button: egui::Rect, colors: &mut Vec<egui::Color32>) {
+            match shape {
+                egui::Shape::Path(path)
+                    if button.contains_rect(egui::Rect::from_points(&path.points)) =>
+                {
+                    if let egui::epaint::ColorMode::Solid(color) = path.stroke.color {
+                        colors.push(color);
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| visit(shape, button, colors));
+                }
+                _ => {}
+            }
+        }
+        let mut colors = Vec::new();
+        for clipped in &output.shapes {
+            visit(&clipped.shape, button, &mut colors);
+        }
         assert!(
-            button.contains_rect(ring.rect),
-            "the ring {:?} is inside its button {button:?}",
-            ring.rect
+            !colors.is_empty() && colors.iter().all(|color| *color == tone),
+            "{colors:?} is not {tone:?}"
         );
-        assert!(clip.expand(0.5).contains_rect(ring.rect), "and not clipped");
     };
 
     // Down twice to fix-b, then Tab to its trash button.
@@ -1705,11 +1727,10 @@ fn icon_buttons_in_a_row_keep_a_complete_focus_ring_inside_the_list() {
     pane.key(Key::ArrowDown, Modifiers::NONE);
     pane.settle();
     pane.key(Key::Tab, Modifiers::NONE);
-    let output = pane.settle();
+    pane.settle();
     let focused = pane.h.ctx.memory(|memory| memory.focused());
     assert_eq!(focused, Some(ids.trash("fix-b")), "Tab reaches the trash");
-    let trash = pane.h.response(ids.trash("fix-b")).rect;
-    ring_of(&output, trash);
+    glyph_is(&mut pane, ids.trash("fix-b"), made_app::theme::ERROR);
 
     // Activate it: check and x take its place, the row keeps its fill.
     pane.key(Key::Enter, Modifiers::NONE);
@@ -1717,14 +1738,21 @@ fn icon_buttons_in_a_row_keep_a_complete_focus_ring_inside_the_list() {
     assert!(pane.h.pane.branch_switcher().is_confirming("fix-b"));
     let row = pane.h.response(pane.row(&local("fix-b"))).rect;
     assert_eq!(fills_on(&output, row, made_app::theme::BG_HOVER).len(), 1);
-    let confirm = pane.h.response(ids.confirm("fix-b")).rect;
-    ring_of(&output, confirm);
+    // The focus it is given by itself does not color it; the pointer does,
+    // once it acts.
+    glyph_is(
+        &mut pane,
+        ids.confirm("fix-b"),
+        made_app::theme::inactive_icon_color(),
+    );
+    let check = pane.h.response(ids.confirm("fix-b")).rect;
+    pane.move_pointer(check.center());
+    glyph_is(&mut pane, ids.confirm("fix-b"), made_app::theme::ACCENT);
+    pane.move_pointer(egui::pos2(5.0, 790.0));
 
     // Tab between check and x.
     pane.key(Key::Tab, Modifiers::NONE);
-    let output = pane.settle();
-    let cancel = pane.h.response(ids.cancel("fix-b")).rect;
-    ring_of(&output, cancel);
+    glyph_is(&mut pane, ids.cancel("fix-b"), made_app::theme::ERROR);
 }
 
 #[test]
