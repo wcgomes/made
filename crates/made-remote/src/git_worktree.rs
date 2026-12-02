@@ -84,6 +84,22 @@ fn unavailable(error: &GitRunError) -> WorktreeRemoval {
     }
 }
 
+/// Whether two spellings of an absolute path name the same place without
+/// asking the filesystem, which cannot answer for a folder that is gone. On
+/// Windows git writes `C:/x/y` where the system writes `C:\x\y` or
+/// `\\?\C:\x\y`, and letter case does not matter there.
+fn spelled_alike(a: &Path, b: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let plain = |path: &Path| {
+        let text = path.to_string_lossy().replace('\\', "/");
+        let text = text.strip_prefix("//?/").unwrap_or(&text);
+        text.trim_end_matches('/').to_lowercase()
+    };
+    plain(a) == plain(b)
+}
+
 impl GitRunner {
     /// Remove the linked worktree at `worktree` from the repository of the
     /// working tree at `directory`, which must be another one.
@@ -119,6 +135,7 @@ impl GitRunner {
         };
         let same = |path: &Path| {
             path == worktree
+                || spelled_alike(path, worktree)
                 || matches!(
                     (std::fs::canonicalize(path), std::fs::canonicalize(worktree)),
                     (Ok(a), Ok(b)) if a == b
@@ -199,5 +216,29 @@ impl GitRunner {
                 reason: bounded(&error.to_string()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spelled_alike;
+    use std::path::Path;
+
+    #[test]
+    fn git_and_windows_spellings_of_one_path_are_alike_only_on_windows() {
+        let git = Path::new("C:/Users/me/made-wt/fix");
+        for system in [
+            r"C:\Users\me\made-wt\fix",
+            r"\\?\C:\Users\Me\made-wt\fix",
+            r"c:\users\me\made-wt\fix\",
+        ] {
+            assert_eq!(
+                spelled_alike(git, Path::new(system)),
+                cfg!(windows),
+                "{system}"
+            );
+        }
+        assert!(!spelled_alike(git, Path::new(r"C:\Users\me\made-wt\fixed")));
+        assert!(!spelled_alike(Path::new("/srv/a"), Path::new("/srv/b")));
     }
 }
