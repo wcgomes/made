@@ -48,7 +48,13 @@ use made_app::Workbench;
 
 const SETTLE: Duration = Duration::from_secs(1);
 /// A source that must wake at once: shown within this after the delivery.
-const IMMEDIATE: Duration = Duration::from_millis(60);
+/// This tells a wake from a timer, not the RE-02 budget (50 ms, measured on
+/// the reference machine for the evidence): the window it times includes
+/// the shell or worker being scheduled on a shared runner (65 ms seen on
+/// macOS CI), and it stays below the 150 ms idle poll this change removed
+/// and the 250 ms renewal and attach timers, so a result that waits for a
+/// timer still fails.
+const IMMEDIATE: Duration = Duration::from_millis(120);
 /// Debounced watcher events show within the 150 ms debounce plus a frame.
 const WATCHED: Duration = Duration::from_millis(400);
 /// Follow changes show within the existing session-follow budget.

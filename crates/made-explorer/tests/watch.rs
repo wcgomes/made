@@ -296,6 +296,25 @@ fn watcher_wakes_after_an_event_and_stays_silent_while_idle() {
     let (count, wake) = counting_wake();
     watcher.set_wake(wake);
 
+    // macOS FSEvents delivers events for the fixture root, created just
+    // before the stream opened, to the new stream. Let them pass until the
+    // watcher has been quiet for a while, so the idle window below sees a
+    // quiet tree rather than that echo.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut seen = count.load(Ordering::SeqCst);
+    let mut quiet_since = Instant::now();
+    while quiet_since.elapsed() < Duration::from_secs(1) {
+        assert!(Instant::now() < deadline, "the watcher never went quiet");
+        while watcher.poll().is_some() {}
+        let now_seen = count.load(Ordering::SeqCst);
+        if now_seen != seen {
+            seen = now_seen;
+            quiet_since = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    count.store(0, Ordering::SeqCst);
+
     // The debounce thread blocks while nothing is pending: it neither wakes
     // the consumer nor flushes anything.
     std::thread::sleep(Duration::from_millis(400));

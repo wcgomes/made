@@ -24062,8 +24062,12 @@ mod tests {
 
             const SETTLE: Duration = Duration::from_secs(1);
             const IDLE: Duration = Duration::from_secs(10);
-            /// A wake must reach the window well before any poll would.
-            const WAKE_LATENCY: Duration = Duration::from_millis(25);
+            /// A wake must reach the window well before any poll would: below
+            /// the 150 ms idle poll this change removed and the 250 ms attach
+            /// and renewal timers. It is not the RE-02 budget, which is
+            /// measured on the reference machine; on a shared Windows runner a
+            /// wake took 36 to 44 ms, over the earlier 25 ms bound.
+            const WAKE_LATENCY: Duration = Duration::from_millis(120);
 
             /// What the fake companion knows about the tab's requests.
             #[derive(Default)]

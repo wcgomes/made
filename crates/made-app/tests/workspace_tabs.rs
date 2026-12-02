@@ -4874,6 +4874,29 @@ mod tab_presentation_characterization {
                 .and_then(made_app::Workbench::terminal)
                 .is_some_and(|terminal| terminal.pid().is_some())
         });
+        // The tooltip is read as what hovering adds to the screen, so the
+        // shell's startup output (its prompt) must be on screen before then;
+        // painted while the tooltip settles, it read as tooltip text.
+        let output_bytes = |model: &AppModel| {
+            model
+                .workspace(id)
+                .and_then(made_app::Workbench::terminal)
+                .map_or(0, |terminal| terminal.output_bytes())
+        };
+        lite.pump_until("shell output", |model| output_bytes(model) > 0);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen = output_bytes(&lite.model);
+        let mut quiet_since = Instant::now();
+        while quiet_since.elapsed() < Duration::from_millis(500) {
+            assert!(Instant::now() < deadline, "the shell never went quiet");
+            lite.render();
+            std::thread::sleep(Duration::from_millis(10));
+            let now = output_bytes(&lite.model);
+            if now != seen {
+                seen = now;
+                quiet_since = Instant::now();
+            }
+        }
         let folder = root.file_name().unwrap().to_string_lossy().into_owned();
         // Grok first so its label is observable, then Claude Code, then
         // OpenCode; or Claude Code first and Grok second.
