@@ -10229,8 +10229,14 @@ mod tests {
         assert!(pane.watcher_loading());
     }
 
+    /// Upper bound of a wait for a background root or preview load. It is a
+    /// test bound, not a product budget (those are measured on their own):
+    /// on a loaded `macos-15-intel` runner, with the whole crate's tests in
+    /// parallel, a preview load outlasted 3 s on unchanged code.
+    const LOAD_DEADLINE: Duration = Duration::from_secs(30);
+
     fn wait_for_root(pane: &mut ExplorerPane, log: &mut DiagnosticLog) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + LOAD_DEADLINE;
         while Instant::now() < deadline && !pane.is_root_ready() {
             pane.tick(log);
             std::thread::sleep(Duration::from_millis(5));
@@ -10239,7 +10245,7 @@ mod tests {
     }
 
     fn wait_for_preview(pane: &mut ExplorerPane, log: &mut DiagnosticLog) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + LOAD_DEADLINE;
         while Instant::now() < deadline && pane.preview_document().is_none() {
             pane.tick(log);
             std::thread::sleep(Duration::from_millis(5));
