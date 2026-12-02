@@ -5249,8 +5249,8 @@ use std::path::PathBuf;
 /// The open request's clock is paused while an SSH prompt awaits the user.
 pub const BROWSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How long the removal of a worktree may stay unanswered: a large one takes a
-/// while to delete.
+/// How long the removal or addition of a worktree may stay unanswered: a
+/// large one takes a while to delete or check out.
 pub const WORKTREE_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Most working trees one repository read shows. Later and duplicate entries
@@ -5374,6 +5374,16 @@ pub enum BrowseEvent {
         path: RemotePath,
         outcome: made_remote::git_worktree::WorktreeRemoval,
     },
+    /// The branch list of the repository at `path`.
+    Branches {
+        path: RemotePath,
+        read: made_remote::git_branch::BranchListRead,
+    },
+    /// The addition of a worktree with the new branch `name` finished.
+    WorktreeAdded {
+        name: String,
+        outcome: made_remote::git_worktree::WorktreeAddition,
+    },
     /// The grant ended; no tab was affected.
     Ended,
 }
@@ -5399,6 +5409,8 @@ enum BrowsePurpose {
     WorktreeCheck(u64, usize),
     Status(u64, PathBuf),
     RemoveWorktree(RemotePath),
+    BranchList(RemotePath),
+    AddWorktree(String),
 }
 
 struct BrowsePending {
@@ -5416,6 +5428,7 @@ struct GitSequence {
     target: RemotePath,
     toplevel: Option<RemotePath>,
     worktrees: Vec<WorktreeItem>,
+    bare_main: bool,
     checks: usize,
     truncated: bool,
 }
@@ -5549,6 +5562,7 @@ impl RemoteBrowse {
             target: target.clone(),
             toplevel: None,
             worktrees: Vec::new(),
+            bare_main: false,
             checks: 0,
             truncated: false,
         });
@@ -5576,6 +5590,35 @@ impl RemoteBrowse {
                 worktree: worktree.clone(),
             },
             BrowsePurpose::RemoveWorktree(worktree),
+        )
+    }
+
+    /// Read the branch list of the repository at `directory` for the New
+    /// worktree form.
+    pub fn read_branches(&mut self, directory: RemotePath) -> Result<u64, ProtocolError> {
+        self.send(
+            BrowseOperation::BrowseBranchList {
+                path: directory.clone(),
+            },
+            BrowsePurpose::BranchList(directory),
+        )
+    }
+
+    /// Add a worktree with the new branch `name` at `base` to the repository
+    /// at `directory`; the server derives its path.
+    pub fn add_worktree(
+        &mut self,
+        directory: RemotePath,
+        name: String,
+        base: made_remote::git_worktree::WorktreeBase,
+    ) -> Result<u64, ProtocolError> {
+        self.send(
+            BrowseOperation::BrowseWorktreeAdd {
+                path: directory,
+                name: name.clone(),
+                base,
+            },
+            BrowsePurpose::AddWorktree(name),
         )
     }
 
@@ -5609,12 +5652,16 @@ impl RemoteBrowse {
     /// Fail every request on the wire for [`BROWSE_TIMEOUT`] at `now`, except
     /// the open request while its timeout is paused. Waiting requests do not
     /// age; freed slots send the next ones. The server answers in order, so
-    /// while a worktree is being removed nothing else ages, and the removal
-    /// itself has [`WORKTREE_REMOVE_TIMEOUT`].
+    /// while a worktree is being removed or added nothing else ages, and that
+    /// write itself has [`WORKTREE_REMOVE_TIMEOUT`].
     pub fn expire(&mut self, now: Instant) -> Vec<BrowseEvent> {
         let mut events = Vec::new();
-        let is_removal =
-            |pending: &BrowsePending| matches!(pending.purpose, BrowsePurpose::RemoveWorktree(_));
+        let is_removal = |pending: &BrowsePending| {
+            matches!(
+                pending.purpose,
+                BrowsePurpose::RemoveWorktree(_) | BrowsePurpose::AddWorktree(_)
+            )
+        };
         if self.pending.iter().any(is_removal) {
             for pending in self.pending.iter_mut().filter(|p| !is_removal(p)) {
                 pending.sent = now;
@@ -5665,7 +5712,8 @@ impl RemoteBrowse {
                 pending.entries.extend(entries.iter().cloned());
                 pending.truncated = *truncated;
             }
-            BrowseOperation::BrowseGitResult { data, .. } => {
+            BrowseOperation::BrowseGitResult { data, .. }
+            | BrowseOperation::BrowseBranchListResult { data, .. } => {
                 pending.data.extend_from_slice(data.as_bytes());
             }
             _ => {}
@@ -5788,6 +5836,24 @@ impl RemoteBrowse {
                     outcome: outcome.clone(),
                 });
             }
+            BrowsePurpose::AddWorktree(name) => {
+                let BrowseOperation::BrowseWorktreeAdded { outcome, .. } = operation else {
+                    return self.fail(BrowsePurpose::AddWorktree(name), events);
+                };
+                events.push(BrowseEvent::WorktreeAdded {
+                    name,
+                    outcome: outcome.clone(),
+                });
+            }
+            BrowsePurpose::BranchList(path) => {
+                match made_remote::protocol::decode_structured::<
+                    made_remote::git_branch::BranchListRead,
+                >(&pending.data, MAX_BRANCH_WIRE_BYTES)
+                {
+                    Ok(read) => events.push(BrowseEvent::Branches { path, read }),
+                    Err(_) => self.fail(BrowsePurpose::BranchList(path), events),
+                }
+            }
             BrowsePurpose::List(path) => {
                 if !self.root.as_ref().is_some_and(|root| path.is_within(root)) {
                     return;
@@ -5852,12 +5918,13 @@ impl RemoteBrowse {
                 }
             }
             BrowsePurpose::Worktrees(generation) => {
-                let entries = made_remote::git::parse_worktree_entries(&String::from_utf8_lossy(
-                    &pending.data,
-                ));
+                let listed = String::from_utf8_lossy(&pending.data);
+                let entries = made_remote::git::parse_worktree_entries(&listed);
+                let bare_main = made_remote::git::first_worktree_is_bare(&listed);
                 let Some(sequence) = self.current_git(generation) else {
                     return;
                 };
+                sequence.bare_main = bare_main;
                 let toplevel = sequence.toplevel.clone();
                 // Distinct paths only, at most `MAX_WORKTREES`, in list order.
                 let mut seen = HashSet::new();
@@ -5984,6 +6051,18 @@ impl RemoteBrowse {
                     reason: "The server did not say whether it deleted the worktree.".to_owned(),
                 },
             }),
+            BrowsePurpose::AddWorktree(name) => events.push(BrowseEvent::WorktreeAdded {
+                name,
+                outcome: made_remote::git_worktree::WorktreeAddition::Unavailable {
+                    reason: "The server did not say whether it created the worktree.".to_owned(),
+                },
+            }),
+            BrowsePurpose::BranchList(path) => events.push(BrowseEvent::Branches {
+                path,
+                read: made_remote::git_branch::BranchListRead::Unavailable {
+                    reason: "The server did not send the branch list.".to_owned(),
+                },
+            }),
             BrowsePurpose::Address(requested) => events.push(BrowseEvent::AddressChecked {
                 requested,
                 result: Err(AddressError::NotReadable),
@@ -6045,7 +6124,7 @@ impl RemoteBrowse {
     }
 
     /// Publish the repository state, then read the counts of every listed
-    /// worktree when the target is a top level with linked worktrees, else of
+    /// worktree when the target is a top level, else of
     /// the working tree that contains the target.
     fn publish_git(&mut self, generation: u64, events: &mut Vec<BrowseEvent>) {
         let Some(sequence) = self.current_git(generation) else {
@@ -6056,7 +6135,8 @@ impl RemoteBrowse {
         };
         let target = remote_path_buf(&sequence.target);
         let worktrees = sequence.worktrees.clone();
-        let counted: Vec<PathBuf> = if Some(&toplevel) == target.as_ref() && worktrees.len() > 1 {
+        let bare_main = sequence.bare_main;
+        let counted: Vec<PathBuf> = if Some(&toplevel) == target.as_ref() && !worktrees.is_empty() {
             worktrees
                 .iter()
                 .filter(|item| !item.missing)
@@ -6071,6 +6151,7 @@ impl RemoteBrowse {
                 toplevel,
                 worktrees,
                 counts: CountsState::Pending,
+                bare_main,
             },
         });
         for path in counted {
@@ -6102,6 +6183,8 @@ fn is_git_read(purpose: &BrowsePurpose) -> bool {
             | BrowsePurpose::Worktrees(_)
             | BrowsePurpose::Status(..)
             | BrowsePurpose::RemoveWorktree(_)
+            | BrowsePurpose::BranchList(_)
+            | BrowsePurpose::AddWorktree(_)
     )
 }
 

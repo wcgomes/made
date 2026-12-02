@@ -63,7 +63,9 @@ pub use made_remote::git_discard::{
 };
 pub use made_remote::git_recoverable::Recoverability as GitRecoverability;
 pub use made_remote::git_worktree::{
-    WorktreeRemoval, WORKTREE_DIRTY_MESSAGE, WORKTREE_REMOVE_ARGUMENTS,
+    check_worktree_name, new_worktree_path, same_worktree_path, WorktreeAddition, WorktreeBase,
+    WorktreeRemoval, WORKTREE_ADD_ARGUMENTS, WORKTREE_DIRTY_MESSAGE, WORKTREE_FILTERS_MESSAGE,
+    WORKTREE_NO_MAIN_MESSAGE, WORKTREE_REMOVE_ARGUMENTS,
 };
 
 use crate::open_workspace::{CountsState, GitState, WorktreeItem};
@@ -248,6 +250,20 @@ impl GitRunner {
             .remove_linked_worktree(directory, worktree, &WriteControl::default())
     }
 
+    /// Add a worktree with the new branch `name` at `base` to the repository
+    /// of the working tree at `directory`, at the path the runner derives.
+    /// Synchronous: the Open workspace screen runs it on a thread. See
+    /// [`made_remote::git::GitRunner::add_worktree`].
+    pub fn add_worktree(
+        &self,
+        directory: &Path,
+        name: &str,
+        base: &WorktreeBase,
+        control: &WriteControl<'_>,
+    ) -> WorktreeAddition {
+        self.bounded().add_worktree(directory, name, base, control)
+    }
+
     /// Run one discard (restore working-tree files or unstage) in the
     /// repository whose working tree has its top level at `toplevel`,
     /// hardened as [`made_remote::git::GitRunner::write_discard`] describes.
@@ -364,10 +380,12 @@ impl GitRunner {
         if superseded() {
             return None;
         }
-        let entries = runner
+        let listed = runner
             .read_bytes(GitCommand::WorktreeList, target)
-            .map(|bytes| parse_worktree_entries(&String::from_utf8_lossy(&bytes)))
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default();
+        let bare_main = made_remote::git::first_worktree_is_bare(&listed);
+        let entries = parse_worktree_entries(&listed);
         let mut worktrees: Vec<WorktreeItem> = entries
             .into_iter()
             .map(|entry| {
@@ -393,6 +411,7 @@ impl GitRunner {
             toplevel,
             worktrees,
             counts: CountsState::Pending,
+            bare_main,
         })
     }
 
@@ -581,7 +600,7 @@ fn read_target(
             toplevel,
             worktrees,
             ..
-        } if toplevel == target && worktrees.len() > 1 => worktrees
+        } if toplevel == target && !worktrees.is_empty() => worktrees
             .iter()
             .filter(|item| !item.missing)
             .map(|item| item.path.clone())

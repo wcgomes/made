@@ -124,6 +124,9 @@ pub enum GitState {
         worktrees: Vec<WorktreeItem>,
         /// Change counts of the working tree at `toplevel`.
         counts: CountsState,
+        /// The repository's first listed worktree is bare: it has no main
+        /// worktree folder, so no new worktree can be placed beside it.
+        bare_main: bool,
     },
 }
 
@@ -226,6 +229,9 @@ pub struct OpenWorkspace {
     git_key: Option<NavigationKey>,
     git: Option<GitState>,
     worktree_selection: Option<usize>,
+    /// A worktree to select once the list is read again with it, for the
+    /// navigation it was asked under.
+    select_after_read: Option<(NavigationKey, PathBuf)>,
 }
 
 impl OpenWorkspace {
@@ -251,6 +257,7 @@ impl OpenWorkspace {
             git_key: None,
             git: None,
             worktree_selection: None,
+            select_after_read: None,
         };
         screen.navigation = screen.start_navigation(selected);
         screen
@@ -442,8 +449,47 @@ impl OpenWorkspace {
                 .worktrees()
                 .iter()
                 .position(|item| Some(&item.path) == target.as_ref() && !item.missing);
+            if let Some((key, path)) = self.select_after_read.take() {
+                if key == self.navigation_key() {
+                    if let Some(index) = self.worktrees().iter().position(|item| {
+                        crate::worktree::same_worktree_path(&item.path, &path) && !item.missing
+                    }) {
+                        self.worktree_selection = Some(index);
+                    }
+                }
+            }
         }
         true
+    }
+
+    /// Read the list again and select the worktree at `path` once it is
+    /// listed, unless the host, root or launch target changes first.
+    pub fn refresh_selecting(&mut self, path: PathBuf) {
+        self.select_after_read = Some((self.navigation_key(), path));
+        self.reset_git();
+    }
+
+    /// Whether `New worktree` is offered: the Worktrees list is shown, the
+    /// repository has a main worktree folder and an SSH host is connected.
+    pub fn new_worktree_available(&self) -> bool {
+        let connected = match self.selected {
+            HostId::Local => true,
+            HostId::Ssh(id) => self.connection(id) == ConnectionState::Connected,
+        };
+        connected
+            && self.worktrees_shown()
+            && matches!(
+                self.git_state(),
+                Some(GitState::Repository {
+                    bare_main: false,
+                    ..
+                })
+            )
+    }
+
+    /// The repository's main worktree, first in the list, when it is shown.
+    pub fn main_worktree(&self) -> Option<&Path> {
+        self.worktrees().first().map(|item| item.path.as_path())
     }
 
     /// Apply the change counts of the working tree at `path` for request
@@ -456,6 +502,7 @@ impl OpenWorkspace {
             toplevel,
             worktrees,
             counts: tree_counts,
+            ..
         }) = &mut self.git
         else {
             return false;
@@ -493,7 +540,7 @@ impl OpenWorkspace {
     }
 
     /// Whether the Worktrees list is shown: the launch target is the top level
-    /// of a working tree of a repository with at least one linked worktree.
+    /// of a working tree, whether or not the repository has a linked one.
     pub fn worktrees_shown(&self) -> bool {
         match (self.git_state(), self.launch_target()) {
             (
@@ -503,7 +550,7 @@ impl OpenWorkspace {
                     ..
                 }),
                 Some(target),
-            ) => *toplevel == target && worktrees.len() > 1,
+            ) => *toplevel == target && !worktrees.is_empty(),
             _ => false,
         }
     }

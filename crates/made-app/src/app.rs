@@ -2943,6 +2943,77 @@ impl WorktreeDelete {
     }
 }
 
+/// The branch list the New worktree form chooses its base from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum WorktreeBranches {
+    /// Being read.
+    #[default]
+    Loading,
+    /// Read.
+    Ready(crate::worktree::BranchList),
+    /// The read failed; the reason is in the notice line.
+    Failed,
+}
+
+/// Creating a worktree from the Open workspace screen.
+#[derive(Default)]
+pub(crate) struct WorktreeCreate {
+    /// The form is open for this host and working tree.
+    form: Option<(HostId, PathBuf)>,
+    /// The new branch name as typed.
+    pub(crate) name: String,
+    /// The chosen base.
+    pub(crate) base: Option<crate::worktree::WorktreeBase>,
+    /// The branches to choose from.
+    pub(crate) branches: WorktreeBranches,
+    /// The name field takes the keyboard on the next frame.
+    pub(crate) focus_pending: bool,
+    /// The answer of a local branch read.
+    branch_receiver: Option<std::sync::mpsc::Receiver<crate::worktree::BranchListRead>>,
+    /// The creation that runs: its host, working tree and branch name.
+    running: Option<(HostId, PathBuf, String)>,
+    /// The answer of a local creation.
+    receiver: Option<std::sync::mpsc::Receiver<crate::worktree::WorktreeAddition>>,
+}
+
+impl WorktreeCreate {
+    /// Whether the form is open.
+    pub(crate) fn is_open(&self) -> bool {
+        self.form.is_some()
+    }
+
+    /// Whether a creation runs.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Why the typed name is refused, when it is not empty.
+    pub(crate) fn name_problem(&self) -> Option<String> {
+        if self.name.is_empty() {
+            return None;
+        }
+        crate::worktree::check_worktree_name(&self.name).err()
+    }
+
+    /// Whether Create may be activated.
+    pub(crate) fn can_create(&self) -> bool {
+        self.is_open()
+            && !self.is_busy()
+            && crate::worktree::check_worktree_name(&self.name).is_ok()
+            && self.base.is_some()
+            && matches!(self.branches, WorktreeBranches::Ready(_))
+    }
+
+    fn close(&mut self) {
+        self.form = None;
+        self.name.clear();
+        self.base = None;
+        self.branches = WorktreeBranches::Loading;
+        self.focus_pending = false;
+        self.branch_receiver = None;
+    }
+}
+
 /// What a refused deletion of a worktree in use says.
 const WORKTREE_IN_USE: &str =
     "This worktree is open in a tab. Close that tab before deleting the worktree.";
@@ -2951,6 +3022,7 @@ const WORKTREE_IN_USE: &str =
 struct Screen {
     model: OpenWorkspace,
     worktree_delete: WorktreeDelete,
+    worktree_create: WorktreeCreate,
     git: crate::worktree::WorktreeReads,
     address_error: Option<AddressError>,
     /// The address error is that the SSH host is not connected.
@@ -2990,6 +3062,34 @@ fn picker_key(picker: &WorkspacePicker) -> (u64, u64, Option<usize>, PathBuf) {
         picker.selection(),
         picker.current_dir().to_path_buf(),
     )
+}
+
+/// Take the branch list read for the open New worktree form, and choose the
+/// branch of the selected worktree as the base when it is a local branch.
+fn apply_worktree_branches(screen: &mut Screen, read: crate::worktree::BranchListRead) {
+    let create = &mut screen.worktree_create;
+    if !create.is_open() {
+        return;
+    }
+    match read {
+        crate::worktree::BranchListRead::Ready(list) => {
+            let selected = screen
+                .model
+                .worktree_selection()
+                .and_then(|index| screen.model.worktrees().get(index))
+                .and_then(|item| item.label.clone());
+            if create.base.is_none() {
+                create.base = selected
+                    .filter(|label| list.locals.iter().any(|branch| &branch.name == label))
+                    .map(|name| crate::worktree::WorktreeBase::Local { name });
+            }
+            create.branches = WorktreeBranches::Ready(list);
+        }
+        crate::worktree::BranchListRead::Unavailable { reason } => {
+            create.branches = WorktreeBranches::Failed;
+            screen.launch_error = Some(format!("The branches could not be read: {reason}"));
+        }
+    }
 }
 
 fn remote_path(path: &Path) -> Option<RemotePath> {
@@ -3088,6 +3188,7 @@ impl AppModel {
             self.screen = Some(Screen {
                 model,
                 worktree_delete: WorktreeDelete::default(),
+                worktree_create: WorktreeCreate::default(),
                 git: crate::worktree::WorktreeReads::new(crate::worktree::GitRunner::from_env()),
                 address_error: None,
                 address_offline: false,
@@ -3118,6 +3219,7 @@ impl AppModel {
         self.refresh_host_states();
         self.pump_remote();
         self.poll_worktree_delete();
+        self.poll_worktree_create();
         let Some(screen) = self.screen.as_mut() else {
             return;
         };
@@ -3154,6 +3256,8 @@ impl AppModel {
         }
         let busy = screen.remote.is_some()
             || screen.worktree_delete.is_busy()
+            || screen.worktree_create.is_busy()
+            || screen.worktree_create.branch_receiver.is_some()
             || screen.model.git_state().is_none() && screen.model.launch_target().is_some();
         if busy {
             ctx.request_repaint_after(crate::metrics::ACTIVE_REPAINT_INTERVAL);
@@ -3675,6 +3779,7 @@ impl AppModel {
         let mut new_root: Option<RemotePath> = None;
         let mut launch: Option<(LaunchKind, RemotePath)> = None;
         let mut removed = None;
+        let mut added = None;
         let mut authenticated = false;
         for event in events {
             use crate::remote_workspace::BrowseEvent;
@@ -3748,6 +3853,19 @@ impl AppModel {
                     screen.model.apply_counts(generation, &path, counts);
                 }
                 BrowseEvent::WorktreeRemoved { path, outcome } => removed = Some((path, outcome)),
+                BrowseEvent::Branches { path, read } => {
+                    let current = crate::open_workspace::remote_key(&path).and_then(|path| {
+                        screen
+                            .worktree_create
+                            .form
+                            .as_ref()
+                            .filter(|(host, at)| *host == HostId::Ssh(id) && *at == path)
+                    });
+                    if current.is_some() {
+                        apply_worktree_branches(screen, read);
+                    }
+                }
+                BrowseEvent::WorktreeAdded { name, outcome } => added = Some((name, outcome)),
                 BrowseEvent::Ended => {}
             }
         }
@@ -3788,6 +3906,9 @@ impl AppModel {
             if let Some(path) = crate::open_workspace::remote_key(&path) {
                 self.finish_worktree_delete(HostId::Ssh(id), &path, &outcome);
             }
+        }
+        if let Some((name, outcome)) = added {
+            self.finish_worktree_create(HostId::Ssh(id), &name, &outcome);
         }
         if let Some((kind, path)) = launch {
             let target = crate::remote_workspace::remote_launch_target(kind, id);
@@ -4251,7 +4372,10 @@ impl AppModel {
         let Some(screen) = self.screen.as_mut() else {
             return false;
         };
-        if screen.worktree_delete.is_busy() || !screen.model.worktree_deletable(index) {
+        if screen.worktree_delete.is_busy()
+            || screen.worktree_create.is_busy()
+            || !screen.model.worktree_deletable(index)
+        {
             return false;
         }
         let path = screen.model.worktrees()[index].path.clone();
@@ -4282,7 +4406,7 @@ impl AppModel {
             return;
         };
         screen.worktree_delete.restore_focus = true;
-        if !confirm || screen.worktree_delete.is_busy() {
+        if !confirm || screen.worktree_delete.is_busy() || screen.worktree_create.is_busy() {
             return;
         }
         let host = screen.model.selected_host();
@@ -4439,6 +4563,277 @@ impl AppModel {
                 let _ = self.screen_navigate(keeper);
             }
             _ => self.screen_refresh(),
+        }
+    }
+
+    /// How creating a worktree stands, for the form that shows it.
+    pub(crate) fn worktree_create(&mut self) -> Option<&mut WorktreeCreate> {
+        self.screen
+            .as_mut()
+            .map(|screen| &mut screen.worktree_create)
+    }
+
+    /// Whether the New worktree form is open.
+    pub fn screen_new_worktree_open(&self) -> bool {
+        self.screen
+            .as_ref()
+            .is_some_and(|screen| screen.worktree_create.is_open())
+    }
+
+    /// Whether a worktree is being created.
+    pub fn screen_worktree_creating(&self) -> bool {
+        self.screen
+            .as_ref()
+            .is_some_and(|screen| screen.worktree_create.is_busy())
+    }
+
+    /// Open the New worktree form for the shown repository and read its
+    /// branches, or close it when it is open and nothing runs.
+    pub fn screen_toggle_new_worktree(&mut self) {
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        if screen.worktree_create.is_busy() {
+            return;
+        }
+        if screen.worktree_create.is_open() {
+            screen.worktree_create.close();
+            return;
+        }
+        if !screen.model.new_worktree_available() {
+            return;
+        }
+        let host = screen.model.selected_host();
+        let Some(directory) = screen.model.launch_target() else {
+            return;
+        };
+        let create = &mut screen.worktree_create;
+        create.close();
+        create.form = Some((host, directory.clone()));
+        create.focus_pending = true;
+        match host {
+            HostId::Local => {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let runner = crate::worktree::GitRunner::from_env();
+                let spawned = thread::Builder::new()
+                    .name("made-worktree-branches".to_owned())
+                    .spawn(move || {
+                        let _ = sender.send(runner.read_branches(&directory));
+                    });
+                if spawned.is_ok() {
+                    create.branch_receiver = Some(receiver);
+                } else {
+                    create.branches = WorktreeBranches::Failed;
+                    screen.launch_error = Some("The branches could not be read.".to_owned());
+                }
+            }
+            HostId::Ssh(_) => {
+                let sent = match (screen.remote.as_mut(), remote_path(&directory)) {
+                    (
+                        Some(RemoteSession {
+                            link: RemoteLink::Browsing(connection),
+                            ..
+                        }),
+                        Some(directory),
+                    ) => connection.browse_mut().read_branches(directory).is_ok(),
+                    _ => false,
+                };
+                if !sent {
+                    create.branches = WorktreeBranches::Failed;
+                    screen.launch_error = Some(
+                        "The server is not connected; the branches could not be read.".to_owned(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Close the New worktree form, unless a creation runs.
+    pub fn screen_close_new_worktree(&mut self) {
+        if let Some(screen) = self.screen.as_mut() {
+            if !screen.worktree_create.is_busy() {
+                screen.worktree_create.close();
+            }
+        }
+    }
+
+    /// Set the new branch name of the form.
+    pub fn screen_set_new_worktree_name(&mut self, name: &str) {
+        if let Some(screen) = self.screen.as_mut() {
+            if screen.worktree_create.is_open() && !screen.worktree_create.is_busy() {
+                screen.worktree_create.name = name.to_owned();
+            }
+        }
+    }
+
+    /// Choose the base of the new branch among the branches read.
+    pub fn screen_set_new_worktree_base(&mut self, base: crate::worktree::WorktreeBase) {
+        if let Some(screen) = self.screen.as_mut() {
+            if screen.worktree_create.is_open() && !screen.worktree_create.is_busy() {
+                screen.worktree_create.base = Some(base);
+            }
+        }
+    }
+
+    /// The base the form has chosen, once the branches are read.
+    pub fn screen_new_worktree_base(&self) -> Option<&crate::worktree::WorktreeBase> {
+        let create = &self.screen.as_ref()?.worktree_create;
+        matches!(create.branches, WorktreeBranches::Ready(_))
+            .then_some(create.base.as_ref())
+            .flatten()
+    }
+
+    /// Where the form's worktree would go, when the name makes a folder.
+    pub fn screen_new_worktree_path(&self) -> Option<PathBuf> {
+        let screen = self.screen.as_ref()?;
+        let create = &screen.worktree_create;
+        crate::worktree::check_worktree_name(&create.name).ok()?;
+        crate::worktree::new_worktree_path(screen.model.main_worktree()?, &create.name)
+    }
+
+    /// Create the worktree the form describes.
+    pub fn screen_create_worktree(&mut self) {
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        let create = &mut screen.worktree_create;
+        if !create.can_create() || screen.worktree_delete.is_busy() {
+            return;
+        }
+        let (Some((host, directory)), Some(base)) = (create.form.clone(), create.base.clone())
+        else {
+            return;
+        };
+        let name = create.name.clone();
+        screen.launch_error = None;
+        let started: Result<(), &'static str> = match host {
+            HostId::Local => {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let runner = crate::worktree::GitRunner::from_env();
+                let (at, branch, from) = (directory.clone(), name.clone(), base);
+                thread::Builder::new()
+                    .name("made-worktree-create".to_owned())
+                    .spawn(move || {
+                        let control = crate::worktree::WriteControl::default();
+                        let _ = sender.send(runner.add_worktree(&at, &branch, &from, &control));
+                    })
+                    .map(|_| create.receiver = Some(receiver))
+                    .map_err(|_| "The worktree could not be created. Nothing was changed.")
+            }
+            HostId::Ssh(_) => {
+                const OFFLINE: &str = "The server is not connected. Nothing was created.";
+                match (screen.remote.as_mut(), remote_path(&directory)) {
+                    (
+                        Some(RemoteSession {
+                            link: RemoteLink::Browsing(connection),
+                            ..
+                        }),
+                        Some(at),
+                    ) => connection
+                        .browse_mut()
+                        .add_worktree(at, name.clone(), base)
+                        .map(|_| ())
+                        .map_err(|_| OFFLINE),
+                    _ => Err(OFFLINE),
+                }
+            }
+        };
+        match started {
+            Ok(()) => screen.worktree_create.running = Some((host, directory, name)),
+            Err(error) => screen.launch_error = Some(error.to_owned()),
+        }
+    }
+
+    /// Apply local answers of the form, and close a form whose repository is
+    /// no longer the one shown.
+    fn poll_worktree_create(&mut self) {
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        let shown = (screen.model.selected_host(), screen.model.launch_target());
+        let create = &mut screen.worktree_create;
+        if let Some((host, at)) = &create.form {
+            let gone = screen.model.git_state().is_some() && !screen.model.worktrees_shown();
+            if (*host, Some(at.clone())) != shown || gone {
+                create.close();
+            }
+        }
+        if let Some((HostId::Ssh(id), ..)) = create.running {
+            let connected = screen.remote.as_ref().is_some_and(|session| {
+                session.id == id && matches!(session.link, RemoteLink::Browsing(_))
+            });
+            if !connected {
+                create.running = None;
+                create.receiver = None;
+            }
+        }
+        if let Some(read) = create
+            .branch_receiver
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok())
+        {
+            create.branch_receiver = None;
+            apply_worktree_branches(screen, read);
+        }
+        let screen = self.screen.as_mut().expect("screen is shown");
+        let create = &mut screen.worktree_create;
+        let outcome = match create.receiver.as_ref().map(|receiver| receiver.try_recv()) {
+            None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
+            Some(Ok(outcome)) => outcome,
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                crate::worktree::WorktreeAddition::Unavailable {
+                    reason: "Git did not say whether it created the worktree.".to_owned(),
+                }
+            }
+        };
+        create.receiver = None;
+        if let Some((host, _, name)) = create.running.clone() {
+            self.finish_worktree_create(host, &name, &outcome);
+        }
+    }
+
+    /// A creation ended: on success the form closes and the list is read
+    /// again with the new worktree selected, for the repository it was made
+    /// in; a failure keeps the form and says why.
+    fn finish_worktree_create(
+        &mut self,
+        host: HostId,
+        name: &str,
+        outcome: &crate::worktree::WorktreeAddition,
+    ) {
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        let Some((at_host, directory, running)) = screen.worktree_create.running.clone() else {
+            return;
+        };
+        if at_host != host || running != name {
+            return;
+        }
+        screen.worktree_create.running = None;
+        let here = screen.model.selected_host() == host
+            && screen.model.launch_target().as_ref() == Some(&directory);
+        if !here {
+            return;
+        }
+        match outcome {
+            crate::worktree::WorktreeAddition::Added { path } => {
+                screen.worktree_create.close();
+                let path = path.clone();
+                self.screen_refresh();
+                if let Some(screen) = self.screen.as_mut() {
+                    screen.model.refresh_selecting(path);
+                }
+            }
+            crate::worktree::WorktreeAddition::Unavailable { reason } => {
+                screen.launch_error = Some(format!("Worktree not created: {reason}"));
+                self.screen_refresh();
+            }
+            other => {
+                if let Some(message) = other.message() {
+                    screen.launch_error = Some(format!("Worktree not created: {message}"));
+                }
+            }
         }
     }
 
@@ -6480,6 +6875,7 @@ mod tests {
                 toplevel: "/srv/app".into(),
                 worktrees: vec![item("/srv/app"), item("/srv/app-wt")],
                 counts: crate::open_workspace::CountsState::Pending,
+                bare_main: false,
             },
         );
         assert!(
@@ -6527,6 +6923,163 @@ mod tests {
             fixture.model.screen_launch_error(),
             Some("Worktree not deleted: locked")
         );
+    }
+
+    #[test]
+    fn a_remote_worktree_is_created_by_the_server_from_the_form() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_remote_worktree_is_created_by_the_server_from_the_form",
+        ) {
+            return;
+        }
+        use crate::worktree::{
+            BranchList, BranchListRead, LocalBranch, RemoteBranch, WorktreeAddition, WorktreeBase,
+        };
+        let mut fixture = Fixture::opened(Some("/srv/app"), Some("/home/me"));
+        let screen = fixture.model.screen.as_mut().unwrap();
+        screen.model.invalidate_git();
+        let generation = screen.model.sync().expect("a git request").generation;
+        screen.model.apply_git(
+            generation,
+            crate::open_workspace::GitState::Repository {
+                toplevel: "/srv/app".into(),
+                worktrees: vec![crate::open_workspace::WorktreeItem {
+                    path: "/srv/app".into(),
+                    label: Some("main".into()),
+                    missing: false,
+                    counts: crate::open_workspace::CountsState::Pending,
+                }],
+                counts: crate::open_workspace::CountsState::Pending,
+                bare_main: false,
+            },
+        );
+        assert!(screen.model.new_worktree_available());
+        fixture.model.screen_toggle_new_worktree();
+        assert!(fixture.model.screen_new_worktree_open());
+        while let Some(read) =
+            fixture.request(|operation| matches!(operation, BrowseOperation::BrowseGitRead { .. }))
+        {
+            fixture.server().reply(
+                &read,
+                BrowseOperation::Error {
+                    code: made_remote::protocol::ErrorCode::Unavailable,
+                },
+            );
+            fixture.sync();
+        }
+        let list = fixture
+            .request(|operation| {
+                *operation
+                    == BrowseOperation::BrowseBranchList {
+                        path: path("/srv/app"),
+                    }
+            })
+            .expect("the branch-list request");
+        let bytes = made_remote::protocol::encode_structured(
+            &BranchListRead::Ready(BranchList {
+                current: Some("main".into()),
+                locals: vec![LocalBranch {
+                    name: "main".into(),
+                    upstream: None,
+                }],
+                remotes: vec![RemoteBranch {
+                    remote: "origin".into(),
+                    name: "dev".into(),
+                }],
+            }),
+            made_remote::protocol::MAX_BRANCH_WIRE_BYTES,
+        )
+        .unwrap();
+        fixture.server().reply(
+            &list,
+            BrowseOperation::BrowseBranchListResult {
+                path: path("/srv/app"),
+                offset: 0,
+                data: made_remote::protocol::Chunk::new(bytes).unwrap(),
+                done: true,
+            },
+        );
+        fixture.sync();
+        assert_eq!(
+            fixture.model.screen_new_worktree_base(),
+            Some(&WorktreeBase::Local {
+                name: "main".into()
+            })
+        );
+        fixture.model.screen_set_new_worktree_name("feat/x");
+        assert_eq!(
+            fixture.model.screen_new_worktree_path(),
+            Some(PathBuf::from("/srv/worktrees/app/feat-x"))
+        );
+        let dev = WorktreeBase::Remote {
+            remote: "origin".into(),
+            name: "dev".into(),
+        };
+        fixture.model.screen_set_new_worktree_base(dev.clone());
+        fixture.model.screen_create_worktree();
+        assert!(fixture.model.screen_worktree_creating());
+        assert!(
+            !fixture.model.screen_ask_delete_worktree(0),
+            "no deletion while creating"
+        );
+        let wanted = BrowseOperation::BrowseWorktreeAdd {
+            path: path("/srv/app"),
+            name: "feat/x".into(),
+            base: dev,
+        };
+        let request = fixture
+            .request(|operation| *operation == wanted)
+            .expect("the creation request");
+        fixture.server().reply(
+            &request,
+            BrowseOperation::BrowseWorktreeAdded {
+                name: "feat/x".into(),
+                outcome: WorktreeAddition::Added {
+                    path: "/srv/worktrees/app/feat-x".into(),
+                },
+            },
+        );
+        fixture.sync();
+        assert!(!fixture.model.screen_worktree_creating());
+        assert!(!fixture.model.screen_new_worktree_open());
+        assert_eq!(fixture.model.screen_launch_error(), None);
+        assert!(
+            fixture
+                .request(|operation| matches!(operation, BrowseOperation::BrowseGitRead { .. }))
+                .is_some(),
+            "the list is read again"
+        );
+    }
+
+    #[test]
+    fn a_remote_creation_has_the_long_timeout_and_says_the_outcome_is_unknown() {
+        use crate::remote_workspace::{RemoteBrowse, BROWSE_TIMEOUT, WORKTREE_REMOVE_TIMEOUT};
+        let mut browse = RemoteBrowse::open(AuthorityId([3; 16]), 1).unwrap();
+        let open = browse.next_frame().unwrap();
+        browse
+            .accept(BrowseEnvelope::new(
+                open.identity.clone(),
+                open.request_id,
+                BrowseOperation::BrowseOpened { home: None },
+            ))
+            .unwrap();
+        browse
+            .add_worktree(
+                path("/srv/app"),
+                "x".into(),
+                crate::worktree::WorktreeBase::Local {
+                    name: "main".into(),
+                },
+            )
+            .unwrap();
+        let now = Instant::now();
+        assert!(browse.expire(now + BROWSE_TIMEOUT * 3).is_empty());
+        let events = browse.expire(now + WORKTREE_REMOVE_TIMEOUT * 2);
+        assert!(matches!(
+            events.as_slice(),
+            [crate::remote_workspace::BrowseEvent::WorktreeAdded { outcome, .. }]
+                if outcome.message() == Some("The server did not say whether it created the worktree.")
+        ));
     }
 
     /// A removal outlives the timeout of the other requests, which do not age

@@ -286,9 +286,9 @@ const WRITE_SCRUBBED_ENV: &[&str] = &[
 /// the app compatibility wrapper applies this override.
 pub const GIT_PROGRAM_ENV: &str = "MADE_GIT_BIN";
 
-/// Whether Made creates, moves, locks, merges or prunes worktrees. Always
-/// false: the only worktree write is [`crate::git_worktree`]'s removal, on an
-/// explicit user action.
+/// Whether Made moves, locks, merges or prunes worktrees. Always false: the
+/// only worktree writes are [`crate::git_worktree`]'s removal and addition,
+/// each on an explicit user action.
 pub const WORKTREE_MANAGEMENT_AVAILABLE: bool = false;
 
 /// Section title for unmerged paths. Empty sections are omitted.
@@ -1571,6 +1571,8 @@ pub(crate) enum Template {
     Discard(crate::git_discard::DiscardTemplate),
     /// The removal of a linked worktree.
     RemoveWorktree,
+    /// The addition of a worktree with a new branch.
+    AddWorktree,
 }
 
 impl Template {
@@ -1581,6 +1583,7 @@ impl Template {
             Self::Write(template) => template.args(),
             Self::Discard(template) => template.args(),
             Self::RemoveWorktree => crate::git_worktree::WORKTREE_REMOVE_ARGUMENTS,
+            Self::AddWorktree => crate::git_worktree::WORKTREE_ADD_ARGUMENTS,
         }
     }
 
@@ -1589,7 +1592,7 @@ impl Template {
     pub(crate) const fn is_write(self) -> bool {
         matches!(
             self,
-            Self::Write(_) | Self::Discard(_) | Self::RemoveWorktree
+            Self::Write(_) | Self::Discard(_) | Self::RemoveWorktree | Self::AddWorktree
         )
     }
 }
@@ -2047,6 +2050,14 @@ pub fn parse_worktree_entries(text: &str) -> Vec<WorktreeEntry> {
         .filter(|(entry, bare)| !bare && !entry.path.as_os_str().is_empty())
         .map(|(entry, _)| entry)
         .collect()
+}
+
+/// Whether the first `worktree` record, the repository's main one, is bare:
+/// such a repository has no main worktree folder. Pure.
+pub fn first_worktree_is_bare(text: &str) -> bool {
+    parse_worktree_records(text)
+        .first()
+        .is_some_and(|(_, bare)| *bare)
 }
 
 /// Every `worktree` record in order, with whether it is bare. Pure.

@@ -1858,6 +1858,8 @@ fn browse_grants_and_tab_grants_never_address_each_other() {
         "BrowseCheck",
         "BrowseGitRead",
         "BrowseWorktreeRemove",
+        "BrowseBranchList",
+        "BrowseWorktreeAdd",
         "BrowseClose",
     ] {
         browse_verb["operation"]["op"] = serde_json::json!(op);
@@ -4279,4 +4281,98 @@ fn a_worktree_removal_reply_is_bounded_and_answers_only_its_own_worktree() {
     assert!(reply("/srv/app-wt", "x".repeat(2000))
         .validate_reply(&request)
         .is_err());
+}
+
+#[test]
+fn a_worktree_addition_and_its_branch_list_are_bounded_and_routed() {
+    use made_remote::git_worktree::{WorktreeAddition, WorktreeBase};
+    let identity = browse_identity();
+    let base = WorktreeBase::Remote {
+        remote: "origin".into(),
+        name: "dev".into(),
+    };
+    let request = browse(
+        &identity,
+        8,
+        BrowseOperation::BrowseWorktreeAdd {
+            path: path("/srv/app"),
+            name: "feat/x".into(),
+            base: base.clone(),
+        },
+    );
+    request.validate_request().unwrap();
+    let added = |name: &str, outcome: WorktreeAddition| {
+        browse(
+            &identity,
+            8,
+            BrowseOperation::BrowseWorktreeAdded {
+                name: name.into(),
+                outcome,
+            },
+        )
+    };
+    added(
+        "feat/x",
+        WorktreeAddition::Added {
+            path: "/srv/worktrees/app/feat-x".into(),
+        },
+    )
+    .validate_reply(&request)
+    .unwrap();
+    assert!(added(
+        "other",
+        WorktreeAddition::Refused {
+            message: "no".into()
+        }
+    )
+    .validate_reply(&request)
+    .is_err());
+    assert!(added(
+        "feat/x",
+        WorktreeAddition::Refused {
+            message: "x".repeat(2000)
+        }
+    )
+    .validate_reply(&request)
+    .is_err());
+    assert!(browse(
+        &identity,
+        9,
+        BrowseOperation::BrowseWorktreeAdd {
+            path: path("/srv/app"),
+            name: "x".repeat(2000),
+            base,
+        },
+    )
+    .validate_request()
+    .is_err());
+
+    // The branch list arrives in contiguous chunks under its own bound.
+    let list = browse(
+        &identity,
+        10,
+        BrowseOperation::BrowseBranchList {
+            path: path("/srv/app"),
+        },
+    );
+    let chunk = |offset: u64, bytes: &[u8], done: bool| {
+        browse(
+            &identity,
+            10,
+            BrowseOperation::BrowseBranchListResult {
+                path: path("/srv/app"),
+                offset,
+                data: Chunk::new(bytes.to_vec()).unwrap(),
+                done,
+            },
+        )
+    };
+    let mut progress = BrowseReplyProgress::new(list.clone()).unwrap();
+    progress.accept(&chunk(0, b"ab", false)).unwrap();
+    progress.accept(&chunk(2, b"c", true)).unwrap();
+    progress.finish().unwrap();
+    let mut gap = BrowseReplyProgress::new(list.clone()).unwrap();
+    gap.accept(&chunk(0, b"ab", false)).unwrap();
+    assert!(gap.accept(&chunk(5, b"c", true)).is_err());
+    assert!(chunk(MAX_BRANCH_WIRE_BYTES, b"c", true).validate().is_err());
 }

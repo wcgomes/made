@@ -3423,3 +3423,64 @@ fn the_browse_grant_removes_a_clean_linked_worktree_and_nothing_else() {
     }
     assert!(repo.join("tracked.txt").is_file() && base.join("plain").is_dir());
 }
+
+#[test]
+fn the_browse_grant_lists_branches_and_adds_a_worktree_beside_the_repository() {
+    use made_remote::git_branch::BranchListRead;
+    use made_remote::git_worktree::{WorktreeAddition, WorktreeBase};
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repo = base.join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("tracked.txt"), "one").unwrap();
+    git(&repo, &["add", "tracked.txt"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    git(&repo, &["branch", "dev"]);
+    let identity = browse_grant();
+    let add = |name: &str| BrowseOperation::BrowseWorktreeAdd {
+        path: native_remote(&repo),
+        name: name.into(),
+        base: WorktreeBase::Local { name: "dev".into() },
+    };
+    let run = run_browse(&browse_frames(
+        &identity,
+        vec![
+            BrowseOperation::BrowseOpen,
+            BrowseOperation::BrowseBranchList {
+                path: native_remote(&repo),
+            },
+            add("feat/x"),
+            add("dev"),
+            BrowseOperation::BrowseClose,
+        ],
+    ));
+    assert!(run.status.success());
+    let mut bytes = Vec::new();
+    for reply in run.replies_to(2) {
+        let BrowseOperation::BrowseBranchListResult { data, .. } = reply else {
+            panic!("not a branch-list chunk");
+        };
+        bytes.extend_from_slice(data.as_bytes());
+    }
+    let BranchListRead::Ready(list) =
+        decode_structured::<BranchListRead>(&bytes, MAX_BRANCH_WIRE_BYTES).unwrap()
+    else {
+        panic!("branch list unavailable");
+    };
+    assert_eq!(list.current.as_deref(), Some("main"));
+    assert!(list.locals.iter().any(|branch| branch.name == "dev"));
+    let outcome = |id: u64| match run.replies_to(id).as_slice() {
+        [BrowseOperation::BrowseWorktreeAdded { outcome, .. }] => outcome.clone(),
+        other => panic!("request {id}: {} replies", other.len()),
+    };
+    let created = base.join("worktrees").join("repo").join("feat-x");
+    assert_eq!(
+        outcome(3),
+        WorktreeAddition::Added {
+            path: created.clone()
+        }
+    );
+    assert!(created.join("tracked.txt").is_file());
+    assert!(matches!(outcome(4), WorktreeAddition::Refused { .. }));
+}

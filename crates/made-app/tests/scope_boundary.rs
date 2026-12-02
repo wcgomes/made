@@ -8,7 +8,8 @@ use made_app::integrations::{CLAUDE_CODE, GROK, OPENCODE, PRODUCT};
 use made_app::worktree::{
     is_branch_write_args, is_discard_write_args, is_read_only_git_args, GitCommand,
     BRANCH_WRITE_ARGUMENTS, DISCARD_WRITE_ARGUMENTS, EMPTY_TREE_SHA1, EMPTY_TREE_SHA256,
-    READ_ONLY_GIT_ARGUMENTS, WORKTREE_MANAGEMENT_AVAILABLE, WORKTREE_REMOVE_ARGUMENTS,
+    READ_ONLY_GIT_ARGUMENTS, WORKTREE_ADD_ARGUMENTS, WORKTREE_MANAGEMENT_AVAILABLE,
+    WORKTREE_REMOVE_ARGUMENTS,
 };
 
 const WORKTREE_SOURCE: &str = include_str!("../src/worktree.rs");
@@ -129,13 +130,29 @@ fn there_is_no_chat_ui_or_other_agent_integration() {
 }
 
 #[test]
-fn the_only_worktree_write_is_the_unforced_removal() {
+fn the_only_worktree_writes_are_the_unforced_removal_and_addition() {
     const { assert!(!V1_SCOPE.worktree_management) };
     const { assert!(!WORKTREE_MANAGEMENT_AVAILABLE) };
     assert_eq!(WORKTREE_REMOVE_ARGUMENTS, ["worktree", "remove"]);
-    assert!(!is_read_only_git_args(WORKTREE_REMOVE_ARGUMENTS));
-    assert!(!is_branch_write_args(WORKTREE_REMOVE_ARGUMENTS));
-    assert!(!is_discard_write_args(WORKTREE_REMOVE_ARGUMENTS));
+    assert_eq!(
+        WORKTREE_ADD_ARGUMENTS,
+        [
+            "worktree",
+            "add",
+            "--quiet",
+            "--no-track",
+            "--no-guess-remote",
+            "-b"
+        ]
+    );
+    for write in [WORKTREE_REMOVE_ARGUMENTS, WORKTREE_ADD_ARGUMENTS] {
+        assert!(!is_read_only_git_args(write));
+        assert!(!is_branch_write_args(write));
+        assert!(!is_discard_write_args(write));
+        assert!(!write
+            .iter()
+            .any(|arg| arg.starts_with("--force") || *arg == "-f"));
+    }
 
     for command in GitCommand::ALL {
         assert!(
@@ -194,7 +211,6 @@ fn no_core_module_exposes_a_worktree_lifecycle_function() {
                 "remove_worktree",
                 "merge_worktree",
                 "prune_worktree",
-                "add_worktree",
             ] {
                 assert!(
                     !name.contains(forbidden),
