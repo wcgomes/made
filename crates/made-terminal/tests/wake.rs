@@ -34,6 +34,22 @@ fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
+/// Drains the output queued so far into `output`, answering the console
+/// host's cursor-position query (`ESC[6n`): Windows conhost and PowerShell
+/// read no input until it is answered, so without the reply the shell never
+/// runs a command. `carry` holds the tail of the last read, so a query split
+/// between reads is still seen.
+fn pump(pty: &mut PtyProcess, output: &mut Vec<u8>, carry: &mut Vec<u8>) {
+    let bytes = pty.drain_output();
+    let mut scan = std::mem::take(carry);
+    scan.extend_from_slice(&bytes);
+    for _ in scan.windows(4).filter(|window| *window == b"\x1b[6n") {
+        let _ = pty.write(b"\x1b[1;1R");
+    }
+    *carry = scan[scan.len().saturating_sub(3)..].to_vec();
+    output.extend_from_slice(&bytes);
+}
+
 #[test]
 fn wake_follows_output_and_exit_of_a_real_shell() {
     let root = std::env::temp_dir();
@@ -56,7 +72,18 @@ fn wake_follows_output_and_exit_of_a_real_shell() {
         wait_until(Duration::from_secs(10), || count.load(Ordering::SeqCst) > 0),
         "no wake after PTY output"
     );
-    assert!(!pty.drain_output().is_empty());
+    let mut output = Vec::new();
+    let mut carry = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !String::from_utf8_lossy(&output).contains("wake-ok") {
+        assert!(
+            Instant::now() < deadline,
+            "the shell did not run the command: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        pump(&mut pty, &mut output, &mut carry);
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     let before = count.load(Ordering::SeqCst);
     pty.write(if cfg!(windows) {
@@ -65,10 +92,12 @@ fn wake_follows_output_and_exit_of_a_real_shell() {
         b"exit\n"
     })
     .expect("write exit");
-    assert!(
-        wait_until(Duration::from_secs(10), || pty.exit_status().is_some()),
-        "shell did not exit"
-    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pty.exit_status().is_none() {
+        assert!(Instant::now() < deadline, "shell did not exit");
+        pump(&mut pty, &mut output, &mut carry);
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(
         wait_until(Duration::from_secs(2), || count.load(Ordering::SeqCst)
             > before),
