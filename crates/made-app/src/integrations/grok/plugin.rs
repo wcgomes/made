@@ -41,10 +41,12 @@ pub(crate) fn spawn_ensure() -> Option<Receiver<EnsureOutcome>> {
         return None;
     }
     let (sender, receiver) = mpsc::channel();
+    let wake = crate::wake::ambient();
     match thread::Builder::new()
         .name("made-grok-plugin".to_owned())
         .spawn(move || {
             let _ = sender.send(ensure_shipped_grok_plugin());
+            wake.wake();
         }) {
         Ok(_) => Some(receiver),
         Err(error) => {

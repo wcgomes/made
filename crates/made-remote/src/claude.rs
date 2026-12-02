@@ -14,7 +14,9 @@
 //! and the app-owned listing coordination files, never anything under the
 //! remote user's `~/.claude`.
 
+use crate::filesystem::FileWatch;
 use crate::sanitize::sanitize_display;
+use made_explorer::Wake;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -629,8 +631,13 @@ impl SpoolTail {
 
 // ---- companion: owned sessions ---------------------------------------------------
 
-/// How often the tab's spool is read for new records.
-const SPOOL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How often the tab's spool is read for new records while a Claude Code
+/// session is live in the tab.
+pub(crate) const SPOOL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How often the spool is read while no session is live and its file watch is
+/// not established: the bound on how late the first record is seen then.
+pub(crate) const SPOOL_IDLE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How often owned Claude Code processes are checked for exit.
 const LIVENESS_INTERVAL: Duration = Duration::from_millis(250);
@@ -989,6 +996,11 @@ pub struct ClaudeTracker {
     root: Option<u32>,
     direct: bool,
     spool: Option<SpoolTail>,
+    /// Rings the supervisor when the spool file changes: the tracker is then
+    /// driven by those changes while no session is live. `None` (tests that
+    /// tick a tracker by hand): the spool is read on every tick.
+    wake: Option<Wake>,
+    watch: Option<FileWatch>,
     worker: Option<ListingWorker>,
     parent_of: Box<ParentOf>,
     sessions: OwnedSessions,
@@ -1036,6 +1048,8 @@ impl ClaudeTracker {
             root: root.filter(|pid| *pid != 0),
             direct,
             spool: spool.map(SpoolTail::new),
+            wake: None,
+            watch: None,
             worker,
             parent_of,
             sessions: OwnedSessions::default(),
@@ -1060,6 +1074,45 @@ impl ClaudeTracker {
     /// the launch's place has it bound, the launch had none.
     pub fn bind_spool(&mut self, spool: PathBuf) {
         self.spool = Some(SpoolTail::new(spool));
+        self.start_watch();
+    }
+
+    /// Ring `wake` when the spool changes, so an idle tab reads it when a
+    /// hook wrote something instead of on a timer.
+    pub fn set_wake(&mut self, wake: Wake) {
+        self.wake = Some(wake);
+        self.start_watch();
+    }
+
+    fn start_watch(&mut self) {
+        self.watch = match (&self.wake, &self.spool) {
+            (Some(wake), Some(spool)) => FileWatch::start(&spool.path, Arc::clone(wake)),
+            _ => None,
+        };
+    }
+
+    /// When the spool has to be read although nothing rang: while a Claude
+    /// Code session is live in the tab (its hooks, liveness and listings are
+    /// followed on the spool interval), or, until the file watch is
+    /// established, on the slow idle interval. `None`: only a change to the
+    /// spool wakes it.
+    pub fn next_wake(&self, now: Instant) -> Option<Instant> {
+        self.root?;
+        self.spool.as_ref()?;
+        self.poll_interval().map(|interval| now + interval)
+    }
+
+    /// How often the spool is read without a change reported: fast while a
+    /// session is live, slow without a live file watch, never with one.
+    fn poll_interval(&self) -> Option<Duration> {
+        if self.wake.is_none() || !self.sessions.sessions.is_empty() {
+            return Some(SPOOL_POLL_INTERVAL);
+        }
+        if self.watch.as_ref().is_some_and(FileWatch::is_live) {
+            None
+        } else {
+            Some(SPOOL_IDLE_INTERVAL)
+        }
     }
 
     /// The managed child was replaced (by the follow-up shell). Sessions the
@@ -1101,9 +1154,14 @@ impl ClaudeTracker {
     /// reattached one gets a fresh snapshot instead of a replay.
     pub fn tick(&mut self, now: Instant, deliver: bool) -> Vec<Operation> {
         if let Some(root) = self.root {
-            let poll = self
-                .last_spool_poll
-                .is_none_or(|last| now.saturating_duration_since(last) >= SPOOL_POLL_INTERVAL);
+            // A change the watch reported is always read.
+            let changed = self.watch.as_ref().is_some_and(FileWatch::take_changed);
+            let interval = self.poll_interval();
+            let poll = changed
+                || interval.is_some_and(|interval| {
+                    self.last_spool_poll
+                        .is_none_or(|last| now.saturating_duration_since(last) >= interval)
+                });
             let records = if poll {
                 self.last_spool_poll = Some(now);
                 self.spool.as_mut().map(SpoolTail::poll).unwrap_or_default()

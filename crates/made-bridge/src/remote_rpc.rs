@@ -3,6 +3,11 @@
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -13,7 +18,17 @@ pub struct RpcListener {
     listener: TcpListener,
     capability: [u8; 32],
     authority: [u8; 16],
+    /// Set by [`RpcListener::set_wake`]: a thread accepts.
+    acceptor: Option<Acceptor>,
 }
+/// What a listener with a wake callback accepted, in order, and how its
+/// thread is stopped.
+struct Acceptor {
+    accepted: Mutex<mpsc::Receiver<io::Result<(TcpStream, SocketAddr)>>>,
+    stop: Arc<AtomicBool>,
+}
+/// Connections an accepting thread holds before the owner takes them.
+const ACCEPTED_QUEUE: usize = 8;
 impl RpcListener {
     pub fn bind(capability: [u8; 32], authority: [u8; 16]) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -22,14 +37,76 @@ impl RpcListener {
             listener,
             capability,
             authority,
+            acceptor: None,
         })
+    }
+    /// Accept on a thread of the listener's own, which calls `wake` right
+    /// after each connection (or failure) is queued for [`Self::accept`], so
+    /// the owner can sleep until a client connects instead of polling. A
+    /// failure other than an interrupted or aborted accept is queued last and
+    /// ends the thread. Without it the listener starts no thread and `accept`
+    /// does not block. A second call does nothing.
+    pub fn set_wake(&mut self, wake: crate::Wake) -> io::Result<()> {
+        if self.acceptor.is_some() {
+            return Ok(());
+        }
+        let listener = self.listener.try_clone()?;
+        // The clone shares the socket: from now on only the thread accepts.
+        listener.set_nonblocking(false)?;
+        let (sender, accepted) = mpsc::sync_channel(ACCEPTED_QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        thread::Builder::new()
+            .name("made-rpc-accept".to_owned())
+            .spawn(move || loop {
+                let result = listener.accept();
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let end = match &result {
+                    Ok(_) => false,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        continue
+                    }
+                    Err(_) => true,
+                };
+                if sender.send(result).is_err() {
+                    break;
+                }
+                wake();
+                if end {
+                    break;
+                }
+            })?;
+        self.acceptor = Some(Acceptor {
+            accepted: Mutex::new(accepted),
+            stop,
+        });
+        Ok(())
     }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
     }
     /// The caller schedules authentication on bounded workers (at most eight).
     pub fn accept(&self) -> io::Result<Option<TcpStream>> {
-        match self.listener.accept() {
+        let accepted = match &self.acceptor {
+            Some(acceptor) => match acceptor
+                .accepted
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .try_recv()
+            {
+                Ok(accepted) => accepted,
+                Err(_) => return Ok(None),
+            },
+            None => self.listener.accept(),
+        };
+        match accepted {
             Ok((stream, peer)) if peer.ip().is_loopback() => Ok(Some(stream)),
             Ok(_) => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -66,6 +143,17 @@ impl RpcListener {
         // ~40 ms per relay hop on loopback.
         stream.set_nodelay(true)?;
         Ok(RpcConnection { stream, epoch })
+    }
+}
+impl Drop for RpcListener {
+    fn drop(&mut self) {
+        if let Some(acceptor) = &self.acceptor {
+            // Wake the thread out of its accept so it sees the stop.
+            acceptor.stop.store(true, Ordering::Release);
+            if let Ok(addr) = self.listener.local_addr() {
+                let _ = TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+            }
+        }
     }
 }
 pub struct RpcConnection {

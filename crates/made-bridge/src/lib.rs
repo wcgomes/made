@@ -28,3 +28,8 @@ pub mod server;
 pub mod state;
 
 pub use security::Token;
+
+/// Callback the bridge threads call right after queueing an event, so the
+/// consumer can sleep until there is something to drain. It must be cheap and
+/// must not block; it is never called while a bridge lock is held.
+pub type Wake = std::sync::Arc<dyn Fn() + Send + Sync>;

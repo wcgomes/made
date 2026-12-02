@@ -49,6 +49,7 @@ use crate::paths::{PathError, PathGuard};
 use crate::preview::{Preview, PreviewLoader};
 use crate::root_switch::{RootGeneration, StaleGeneration};
 use crate::save::FileVersion;
+use crate::wake::{Wake, WakeSlot};
 use crate::watch::{normalize_event_path, raw_event_channel, start_debounce, try_send_raw_event};
 
 /// Default debounce window for preview changes.
@@ -267,8 +268,9 @@ struct DirectoryWatch {
 }
 
 impl DirectoryWatch {
-    /// Watches the directory of `target`, if it can be watched.
-    fn start(target: &Path, debounce: Duration) -> Option<Self> {
+    /// Watches the directory of `target`, if it can be watched. The debounce
+    /// thread calls `wake` after each batch it queues.
+    fn start_with(target: &Path, debounce: Duration, wake: WakeSlot) -> Option<Self> {
         let parent = target.parent().filter(|parent| parent.is_dir())?;
         let (raw_tx, raw_rx, raw_overflow) = raw_event_channel();
         let callback_overflow = Arc::clone(&raw_overflow);
@@ -302,6 +304,7 @@ impl DirectoryWatch {
             },
             |_| {},
             || RefreshSignal,
+            wake,
         );
         Some(Self {
             events,
@@ -334,6 +337,7 @@ struct WatchSlot {
     looking: bool,
     /// The watch came back: what happened meanwhile was not seen.
     reread: bool,
+    wake: WakeSlot,
     released: usize,
     restored: usize,
 }
@@ -405,7 +409,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Watches the directory of the slot's target, unless a pause covers it.
 fn attach(slot: &Arc<Mutex<WatchSlot>>) {
-    attach_with(slot, DirectoryWatch::start);
+    let wake = lock(slot).wake.clone();
+    let started = wake.clone();
+    attach_with(slot, move |target, debounce| {
+        DirectoryWatch::start_with(target, debounce, started)
+    });
+    // A watch that came back reports its file as changed on the next poll.
+    if lock(slot).reread {
+        wake.call();
+    }
 }
 
 /// [`attach`] with what starts a watch. It is started outside the locks, since
@@ -566,6 +578,7 @@ impl PreviewRefresher {
             lost: None,
             looking: false,
             reread: false,
+            wake: WakeSlot::default(),
             released: 0,
             restored: 0,
         }));
@@ -728,6 +741,13 @@ impl PreviewRefresher {
         self.generation = generation;
         self.clear_selection();
         Ok(())
+    }
+
+    /// Calls `wake` after the watch queues a change for [`Self::poll_event`]
+    /// and after a watch that was lost or paused came back. Replaces any
+    /// earlier callback.
+    pub fn set_wake(&mut self, wake: Wake) {
+        lock(&self.slot).wake.set(wake);
     }
 
     /// Returns the next debounced change for the current selection.
@@ -916,7 +936,8 @@ mod tests {
         let (refresher, root) = unwatched(&temp);
         let mut pause = None;
         attach_with(&refresher.slot, |target, debounce| {
-            let watch = DirectoryWatch::start(target, debounce);
+            let watch =
+                DirectoryWatch::start_with(target, debounce, crate::wake::WakeSlot::default());
             pause = Some(pause_watches_under(&root.join("a")));
             watch
         });
@@ -932,7 +953,8 @@ mod tests {
         let (mut refresher, root) = unwatched(&temp);
         let slot = std::sync::Arc::clone(&refresher.slot);
         attach_with(&slot, |target, debounce| {
-            let watch = DirectoryWatch::start(target, debounce);
+            let watch =
+                DirectoryWatch::start_with(target, debounce, crate::wake::WakeSlot::default());
             refresher.select(root.join("b/f.txt")).unwrap();
             // As when the platform has no watch for the new place.
             drop(lock(&slot).watch.take());
@@ -941,7 +963,8 @@ mod tests {
         assert!(lock(&slot).watch.is_none(), "a watch of `a` for `b/f.txt`");
         // A cleared selection neither.
         attach_with(&slot, |target, debounce| {
-            let watch = DirectoryWatch::start(target, debounce);
+            let watch =
+                DirectoryWatch::start_with(target, debounce, crate::wake::WakeSlot::default());
             refresher.clear_selection();
             watch
         });

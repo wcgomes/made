@@ -864,7 +864,21 @@ pub mod decode {
         /// Starts loading and decoding `path`.
         #[must_use]
         pub fn spawn(loader: MediaLoader, path: impl Into<PathBuf>) -> Self {
-            let path = path.into();
+            Self::spawn_inner(loader, path.into(), None)
+        }
+
+        /// Like [`MediaTask::spawn`], and calls `wake` right after the outcome
+        /// is queued.
+        #[must_use]
+        pub fn spawn_with_wake(
+            loader: MediaLoader,
+            path: impl Into<PathBuf>,
+            wake: crate::Wake,
+        ) -> Self {
+            Self::spawn_inner(loader, path.into(), Some(wake))
+        }
+
+        fn spawn_inner(loader: MediaLoader, path: PathBuf, wake: Option<crate::Wake>) -> Self {
             let generation = loader.generation();
             let (sender, receiver) = mpsc::channel();
             let worker_path = path.clone();
@@ -874,6 +888,9 @@ pub mod decode {
                 .name("made-media-decode".to_owned())
                 .spawn(move || {
                     let _ = sender.send(load_and(&loader, &worker_path, decode_for_view));
+                    if let Some(wake) = wake {
+                        wake();
+                    }
                 });
             Self {
                 receiver,
@@ -887,12 +904,26 @@ pub mod decode {
         /// does with the bytes the server sent: no file is opened.
         #[must_use]
         pub fn spawn_decode(file: MediaFile) -> Self {
+            Self::spawn_decode_inner(file, None)
+        }
+
+        /// Like [`MediaTask::spawn_decode`], and calls `wake` right after the
+        /// outcome is queued.
+        #[must_use]
+        pub fn spawn_decode_with_wake(file: MediaFile, wake: crate::Wake) -> Self {
+            Self::spawn_decode_inner(file, Some(wake))
+        }
+
+        fn spawn_decode_inner(file: MediaFile, wake: Option<crate::Wake>) -> Self {
             let path = file.path.clone();
             let (sender, receiver) = mpsc::channel();
             let _ = thread::Builder::new()
                 .name("made-media-decode".to_owned())
                 .spawn(move || {
                     let _ = sender.send(decode_for_view(file));
+                    if let Some(wake) = wake {
+                        wake();
+                    }
                 });
             Self {
                 receiver,

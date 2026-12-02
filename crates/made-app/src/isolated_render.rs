@@ -63,7 +63,7 @@ const POLL: Duration = Duration::from_millis(5);
 /// How long a process that has closed its output may take to end.
 const ENDING: Duration = Duration::from_millis(500);
 /// How long a file view's drawing goes on without being renewed.
-const RENEWED: Duration = Duration::from_millis(500);
+pub(crate) const RENEWED: Duration = Duration::from_millis(500);
 
 /// How long a hidden one goes on while another one waits.
 const GIVES_WAY: Duration = Duration::from_millis(150);
@@ -714,6 +714,11 @@ impl ViewDrawing {
                     .and_then(|_held| draw(ask, bytes, Box::new(|_| true), &stop).result);
                 // The view may be gone.
                 drop(sender.send(drawn));
+                // The window it was painted in shows the picture.
+                let painted_in = locked(&state.renewal).pass.clone();
+                if let Some((ctx, _)) = painted_in {
+                    ctx.request_repaint();
+                }
             });
         // Without a thread the sender is gone, which `poll` reports.
         drop(spawned);

@@ -54,5 +54,5 @@ pub use input::{
     C1_BRACKETED_PASTE_START, PASTE_BYTE_LIMIT,
 };
 pub use pty::{
-    PtyError, PtyEvent, PtyOptions, PtyProcess, DEFAULT_WRITE_QUEUE_CAPACITY, WRITE_CHUNK_MAX,
+    PtyError, PtyEvent, PtyOptions, PtyProcess, Wake, DEFAULT_WRITE_QUEUE_CAPACITY, WRITE_CHUNK_MAX,
 };

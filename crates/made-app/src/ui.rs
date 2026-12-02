@@ -6023,8 +6023,6 @@ impl Workbench {
         self.explorer = explorer;
         if opened_source_control {
             self.refresh_git_status_if_stale();
-            ui.ctx()
-                .request_repaint_after(crate::metrics::ACTIVE_REPAINT_INTERVAL);
         }
     }
 
@@ -6475,29 +6473,39 @@ impl Workbench {
         let Some(notice) = self.notice().map(str::to_owned) else {
             return;
         };
-        egui::Area::new(egui::Id::unique(("made-toast", self.pane_id())))
-            .anchor(
-                Align2::RIGHT_BOTTOM,
-                egui::vec2(-layout.gutter, layout.toast_bottom_offset()),
-            )
-            .order(egui::Order::Foreground)
-            .interactable(false)
-            .show(ctx, |ui| {
-                ui.set_max_width(if layout.compact { 300.0 } else { 360.0 });
-                egui::Frame::new()
-                    .fill(theme::BG_ELEVATED)
-                    .stroke(Stroke::new(1.0, theme::BORDER_CONTROL))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(10, 8))
-                    .shadow(theme::SHADOW_TOAST)
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(sanitize_display(&notice, 240))
-                                .font(FontId::proportional(11.0))
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    });
-            });
+        // Drawn on its own layer with a measured rectangle rather than as an
+        // `egui::Area`, whose first appearance asks for follow-up frames to
+        // settle its size and order: the toast must cost one frame to show.
+        let id = egui::Id::unique(("made-toast", self.pane_id()));
+        let layer = egui::LayerId::new(egui::Order::Foreground, id);
+        let max_width = if layout.compact { 300.0 } else { 360.0 };
+        let margin = egui::vec2(10.0, 8.0);
+        let galley = ctx.layer_painter(layer).layout(
+            sanitize_display(&notice, 240),
+            FontId::proportional(11.0),
+            theme::TEXT_SECONDARY,
+            max_width - 2.0 * margin.x,
+        );
+        let size = galley.size() + 2.0 * margin;
+        let corner = CornerRadius::same(8);
+        let rect = egui::Rect::from_min_size(
+            ctx.content_rect().right_bottom()
+                + egui::vec2(-layout.gutter, layout.toast_bottom_offset())
+                - size,
+            size,
+        );
+        // Only painted: a widget on this layer would take the clicks and
+        // drags meant for what lies under the toast.
+        let painter = ctx.layer_painter(layer);
+        painter.add(theme::SHADOW_TOAST.as_shape(rect, corner));
+        painter.rect(
+            rect,
+            corner,
+            theme::BG_ELEVATED,
+            Stroke::new(1.0, theme::BORDER_CONTROL),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(rect.min + margin, galley, theme::TEXT_SECONDARY);
     }
 
     fn diagnostics_signature(&self) -> u64 {

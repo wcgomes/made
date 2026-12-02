@@ -68,6 +68,7 @@ use crate::explorer_icons;
 use crate::git_discard_view::{fresh_press, Arming, BUTTON_PADDING};
 use crate::sanitize::sanitize_display;
 use crate::theme;
+use crate::wake::{AppWake, WakingSender};
 
 /// Height of an explorer row, in points.
 pub const ROW_HEIGHT: f32 = 24.0;
@@ -1092,13 +1093,13 @@ struct Worker {
     jobs: SyncSender<Job>,
     results: Receiver<Finished>,
     /// For the questions that must not wait behind file operations.
-    results_tx: mpsc::Sender<Finished>,
+    results_tx: WakingSender<Finished>,
 }
 
 impl Worker {
-    fn start() -> Self {
+    fn start(wake: AppWake) -> Self {
         let (jobs, job_rx) = mpsc::sync_channel::<Job>(32);
-        let (results_tx, results) = mpsc::channel::<Finished>();
+        let (results_tx, results) = WakingSender::<Finished>::channel(wake);
         let result_tx = results_tx.clone();
         thread::Builder::new()
             .name("made-file-ops".to_owned())
@@ -1331,30 +1332,44 @@ impl std::fmt::Debug for ExplorerFileOps {
 
 impl Default for ExplorerFileOps {
     fn default() -> Self {
-        Self::new(
+        Self::for_host(AppWake::new())
+    }
+}
+
+impl ExplorerFileOps {
+    /// The state for a local root, named as the host's filesystem names;
+    /// its worker wakes the window through `wake`.
+    #[must_use]
+    pub fn for_host(wake: AppWake) -> Self {
+        Self::with_wake(
             if matches!(PlatformFamily::current(), PlatformFamily::Windows) {
                 NameRules::Windows
             } else {
                 NameRules::Posix
             },
+            wake,
         )
     }
-}
 
-impl ExplorerFileOps {
     /// Creates the state for a root whose filesystem follows `rules`.
     ///
     /// Until [`ExplorerFileOps::set_recoverability_probe`] is called, every
     /// permanent deletion counts as not recoverable.
     #[must_use]
     pub fn new(rules: NameRules) -> Self {
+        Self::with_wake(rules, AppWake::new())
+    }
+
+    /// [`Self::new`] whose worker wakes the window through `wake`.
+    #[must_use]
+    pub fn with_wake(rules: NameRules, wake: AppWake) -> Self {
         Self {
             rules,
             probe: Arc::new(|_| Recoverability::NotRecoverable),
             trash: Arc::new(move_to_trash),
             usability: Arc::new(trash_usable_for),
             probe_timeout: TRASH_PROBE_TIMEOUT,
-            worker: Worker::start(),
+            worker: Worker::start(wake),
             next_token: 0,
             menu: None,
             inline: None,

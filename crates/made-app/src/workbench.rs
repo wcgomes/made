@@ -7,7 +7,7 @@
 //! callers must not mistake that remaining launch cost for background work.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -49,6 +49,7 @@ use crate::session_map::{SessionActivity, SessionMap};
 use crate::terminal_view::{TerminalPane, DEFAULT_COLS, DEFAULT_ROWS};
 use crate::theme::EXPLORER_DEFAULT_WIDTH_WIDE;
 use crate::tui::TerminalTarget;
+use crate::wake::AppWake;
 use crate::workspace::{fallback_terminal_cwd, LaunchPlan, WorkspaceError};
 use crate::worktree::{
     BranchOps, DiscardKind, DiscardOps, DiscardQuestion, DiscardReply, GitDiffReads, GitGate,
@@ -785,6 +786,7 @@ impl RemotePreviewWorker {
     fn start() -> Self {
         let (jobs, job_rx) = mpsc::sync_channel::<RemotePreviewJob>(2);
         let (result_tx, results) = mpsc::sync_channel::<RemotePreviewResult>(8);
+        let wake = crate::wake::ambient();
         thread::Builder::new()
             .name("made-remote-preview".to_owned())
             .spawn(move || {
@@ -802,6 +804,7 @@ impl RemotePreviewWorker {
                     {
                         break;
                     }
+                    wake.wake();
                 }
             })
             .ok();
@@ -967,6 +970,22 @@ fn drop_remote_file(
     }
 }
 
+/// What a workbench starts from besides its launch plan: the remote tab it
+/// shows, if any, and the handle its workers wake the window with.
+struct Origin {
+    remote: Option<RemoteTab>,
+    wake: AppWake,
+}
+
+impl Origin {
+    fn local() -> Self {
+        Self {
+            remote: None,
+            wake: AppWake::new(),
+        }
+    }
+}
+
 /// One workspace owner; siblings share no process, bridge or load receiver.
 pub struct Workbench {
     pub(crate) platform: made_platform::HostPlatform,
@@ -1015,8 +1034,9 @@ pub struct Workbench {
     shell_capability: Option<made_platform::ShellCwdCapability>,
     shell_root_worker: ShellRootWorker,
     shell_root_unavailable: Option<ShellRootUnavailable>,
-    shell_root_check_in_flight: bool,
-    shell_root_checked_at: Instant,
+    /// What the worker watches: the shell-owned root, its generation and the
+    /// check interval; `None` while an agent owns the root.
+    shell_root_watch: Option<(PathBuf, RootGeneration, Duration)>,
     shell_root_check_interval: Duration,
     /// The integrations this tab was built with, in catalog order.
     integrations: IntegrationList,
@@ -1047,6 +1067,11 @@ pub struct Workbench {
     /// UI context captured during tick so the one bounded end-of-pass callback
     /// can be registered without editing the UI module's entry point.
     frame_ctx: Option<egui::Context>,
+    /// Makes the window run a frame; workers hold clones and call it after
+    /// the result they deliver. Bound by the first tick.
+    wake: AppWake,
+    /// Whether this tab's terminal is shown, for the wake of its output.
+    terminal_shown: Arc<AtomicBool>,
     pub(crate) last_activity: Instant,
     last_frame: Instant,
     last_tick_active: bool,
@@ -1154,7 +1179,7 @@ impl Workbench {
             terminal_cwd,
             terminal_target,
             started_at,
-            None,
+            Origin::local(),
         )
     }
 
@@ -1180,6 +1205,7 @@ impl Workbench {
         target: TerminalTarget,
         started_at: Instant,
     ) -> Result<Self, String> {
+        let wake = AppWake::new();
         let mut remote = RemoteTab::connecting(snapshot.clone(), directory)?;
         // BEGIN remote-path (AIA-02)
         remote.opencode = matches!(target, TerminalTarget::RemoteOpenCode { .. });
@@ -1195,6 +1221,7 @@ impl Workbench {
                 },
                 server: snapshot,
             },
+            wake.clone(),
         ));
         Ok(Self::start_with(
             integrations,
@@ -1203,7 +1230,10 @@ impl Workbench {
             PathBuf::new(),
             target,
             started_at,
-            Some(remote),
+            Origin {
+                remote: Some(remote),
+                wake,
+            },
         ))
     }
 
@@ -1289,7 +1319,10 @@ impl Workbench {
             PathBuf::new(),
             target,
             Instant::now(),
-            Some(remote),
+            Origin {
+                remote: Some(remote),
+                wake: AppWake::new(),
+            },
         )
     }
 
@@ -1300,8 +1333,9 @@ impl Workbench {
         terminal_cwd: PathBuf,
         terminal_target: TerminalTarget,
         started_at: Instant,
-        remote: Option<RemoteTab>,
+        origin: Origin,
     ) -> Self {
+        let Origin { remote, wake } = origin;
         let platform = host_platform();
         let mut app_paths = None;
         let mut path_error = None;
@@ -1383,25 +1417,24 @@ impl Workbench {
             shell_cwd_error: None,
             explorer: None,
             worktree: WorktreeState::default(),
-            worktree_worker: WorktreeWorker::start(),
+            worktree_worker: WorktreeWorker::start(wake.clone()),
             pending_worktree: PendingWorktreeRequest::default(),
-            git_status_worker: GitStatusWorker::start(),
+            git_status_worker: GitStatusWorker::start(wake.clone()),
             pending_git_status: PendingGitStatusRequest::default(),
             git_status: GitStatusRuntime::default(),
-            git_diff: GitDiffReads::new(GitRunner::from_env()),
-            branch_ops: BranchOps::new(GitRunner::from_env()),
+            git_diff: GitDiffReads::with_wake(GitRunner::from_env(), wake.clone()),
+            branch_ops: BranchOps::with_wake(GitRunner::from_env(), wake.clone()),
             branch_writing: false,
-            discard_ops: DiscardOps::new(GitRunner::from_env()),
-            support_ops: SupportOps::new(GitRunner::from_env()),
+            discard_ops: DiscardOps::with_wake(GitRunner::from_env(), wake.clone()),
+            support_ops: SupportOps::with_wake(GitRunner::from_env(), wake.clone()),
             discard_questions: std::collections::HashMap::new(),
             discard_step: None,
             discard_running: false,
             discard_root: None,
             shell_capability: None,
-            shell_root_worker: ShellRootWorker::start(),
+            shell_root_worker: ShellRootWorker::start(wake.clone()),
             shell_root_unavailable: None,
-            shell_root_check_in_flight: false,
-            shell_root_checked_at: Instant::now(),
+            shell_root_watch: None,
             integrations,
             tab_states,
             shell_root_check_interval: SHELL_ROOT_REVALIDATION_INTERVAL,
@@ -1428,6 +1461,8 @@ impl Workbench {
             startup_recorded: false,
             shutdown_done: false,
             frame_ctx: None,
+            wake,
+            terminal_shown: Arc::new(AtomicBool::new(false)),
             last_activity: Instant::now(),
             last_frame: Instant::now(),
             last_tick_active: false,
@@ -1556,7 +1591,7 @@ impl Workbench {
                 .as_ref()
                 .map(SessionFollowCoordinator::generation)
                 .unwrap_or(RootGeneration::INITIAL);
-            workbench.explorer = Some(local_explorer(&root, generation));
+            workbench.explorer = Some(local_explorer(&root, generation, workbench.wake.clone()));
             workbench.request_worktree(root, generation);
         }
         workbench
@@ -1677,6 +1712,7 @@ impl Workbench {
             paths: self.paths.as_ref(),
             pane_id: &self.pane_id,
             log: self.diag.log_mut(),
+            wake: &self.wake,
         };
         let mut contributions = Vec::new();
         let mut configured = false;
@@ -1708,6 +1744,7 @@ impl Workbench {
                     helper.as_deref(),
                     inherited.as_deref(),
                     original.as_deref(),
+                    &self.wake,
                 ),
             );
         }
@@ -2593,6 +2630,13 @@ impl Workbench {
     }
 
     /// The pane's URL confirmation card, if one is showing.
+    /// The local URL endpoint and the current launch's token, as the
+    /// `BROWSER` helper gets them. Test support.
+    #[doc(hidden)]
+    pub fn url_endpoint(&self) -> Option<(&Path, &str)> {
+        self.url_open.endpoint()
+    }
+
     pub fn url_card(&self) -> Option<&crate::url_open::UrlCard> {
         self.url_open.prompt().card()
     }
@@ -2770,6 +2814,9 @@ impl Workbench {
     pub fn set_notice(&mut self, notice: impl Into<String>) {
         let notice = sanitize_copy_text(&notice.into(), self.token(), 240);
         self.pending_notice = Some((notice, Instant::now() + NOTICE_TTL));
+        // The notice leaves the screen when it expires: one frame then, with
+        // a margin so the clock has passed the deadline.
+        self.wake.wake_after(NOTICE_TTL + Duration::from_millis(10));
     }
 
     /// Request focus for a session from the session map.
@@ -3292,7 +3339,7 @@ impl Workbench {
         }
         #[cfg(not(test))]
         {
-            remote.probe = Some(crate::ssh_servers::spawn_probe(request));
+            remote.probe = Some(crate::ssh_servers::spawn_probe(request, self.wake.clone()));
         }
         true
     }
@@ -3309,7 +3356,7 @@ impl Workbench {
         if let Some(stage) = remote.stage.as_ref() {
             stage.cancel();
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crate::wake::WakingSender::channel(self.wake.clone());
         if let Some(client) = remote.client.take() {
             // Only what the user confirmed goes before the close, and requests
             // that a busy server has not answered leave it room. An attachment
@@ -4966,50 +5013,33 @@ impl Workbench {
         self.pump_remote_upload();
         let now = Instant::now();
         self.poll_reconnect(now);
-        // Hidden tabs reconnect too: nothing else wakes the window for the
-        // backoff or for the attempt's own thread.
+        // The backoff and the attempt budget end are deadlines nothing else
+        // marks; the attempt's own threads wake the window when they finish.
         if let Some(delay) = self.reconnect_wake(now) {
             ctx.request_repaint_after(delay);
         }
         // Remote output belongs to this tab, not the window. A hidden tab
-        // must not drive an immediate repaint of the active local tab: that
-        // turned every remote output frame into a full-window repaint at the
-        // display refresh rate. Match the local terminal's output cadence;
-        // keyboard input still requests its own immediate repaint in the
-        // terminal view.
-        if terminal_changed {
-            if let Some(delay) = Self::remote_output_repaint_delay(self.visible) {
-                ctx.request_repaint_after(delay);
-            }
-        }
-        // The wake callback covers output; this bounded poll covers whatever it
-        // cannot signal, and replaces the idle cadence the local tick ends with,
-        // which a remote tab never reaches.
-        if self.visible
-            && self
-                .remote
-                .as_ref()
-                .is_some_and(|remote| remote.client.is_some())
-        {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        }
-        if self.visible
-            && self.remote.as_ref().is_some_and(|remote| {
-                remote.prompt.is_some()
-                    || remote.holding_input
-                    || remote.upload.is_some()
-                    || remote.workspace.moves_discard()
-                    || matches!(
-                        remote.phase,
-                        RemotePhase::Connecting
-                            | RemotePhase::NeedsConsent
-                            | RemotePhase::NeedsHostApproval
-                            | RemotePhase::Staging
-                            | RemotePhase::AwaitingAttach
+        // must not drive an immediate repaint of the active local tab: its
+        // output wakes at the coalescing interval instead. Keyboard input
+        // still requests its own immediate repaint in the terminal view.
+        let backlog = self
+            .terminal
+            .as_ref()
+            .is_some_and(TerminalPane::has_backlog);
+        if terminal_changed || backlog {
+            // A backlog the hidden pump left waits for its next coalesced
+            // drain; output a resnapshot fed waits one coalescing window.
+            let delay = Self::remote_output_repaint_delay(self.visible).unwrap_or_else(|| {
+                self.terminal
+                    .as_ref()
+                    .filter(|_| backlog)
+                    .map_or(
+                        crate::wake::HIDDEN_COALESCE,
+                        TerminalPane::hidden_drain_due_in,
                     )
-            })
-        {
-            ctx.request_repaint_after(crate::metrics::ACTIVE_REPAINT_INTERVAL);
+                    .max(crate::wake::MIN_WAKE_DELAY)
+            });
+            ctx.request_repaint_after(delay);
         }
     }
 
@@ -5265,9 +5295,15 @@ impl Workbench {
                 metadata,
                 APP_VERSION.to_owned(),
                 target,
+                self.wake.clone(),
             )
         } else {
-            crate::ssh_servers::spawn_consented_stage(metadata, APP_VERSION.to_owned(), target)
+            crate::ssh_servers::spawn_consented_stage(
+                metadata,
+                APP_VERSION.to_owned(),
+                target,
+                self.wake.clone(),
+            )
         });
         remote.phase = RemotePhase::Staging;
         remote.detail = if update {
@@ -5427,6 +5463,7 @@ impl Workbench {
                 },
                 server: snapshot,
             },
+            self.wake.clone(),
         ));
     }
 
@@ -5465,6 +5502,7 @@ impl Workbench {
         remote.client_rx = Some(rx);
         remote.phase = RemotePhase::Connecting;
         remote.detail = "Companion staged. Opening the authenticated session.".to_owned();
+        let wake = self.wake.clone();
         let _ = thread::Builder::new()
             .name("made-ssh-attach".to_owned())
             .spawn(move || {
@@ -5472,6 +5510,7 @@ impl Workbench {
                     &metadata, &version, &target, identity, root,
                 );
                 let _ = tx.send(result);
+                wake.wake();
             });
     }
 
@@ -5502,17 +5541,16 @@ impl Workbench {
             cols,
         );
         debug_assert!(crate::remote_session::allow_before_attached(&operation));
-        // Remote output arrives on the transport thread. Without a wake the
-        // window repaints only on the next poll, so an animation frame that
-        // lands after an idle gap waits for it.
-        if let Some(ctx) = self.frame_ctx.clone() {
-            let visible = remote.wake_visible.clone();
-            client.set_wake(move || {
-                if visible.load(Ordering::Relaxed) {
-                    ctx.request_repaint_after(crate::metrics::ACTIVE_REPAINT_INTERVAL);
-                }
-            });
-        }
+        // Everything the client delivers arrives on its transport thread and
+        // wakes the window from there. Only terminal output of a hidden tab
+        // is coalesced; replies, prompts and disconnects wake at once.
+        let output_wake = self.wake.terminal_callback(remote.wake_visible.clone());
+        let wake = self.wake.clone();
+        client.set_delivery_wake(move |delivery| match delivery {
+            made_remote::client::Delivery::TerminalOutput => output_wake(),
+            made_remote::client::Delivery::Other => wake.wake(),
+        });
+        remote.failures.set_wake(self.wake.callback());
         self.diag.log_mut().record(
             LogLevel::Info,
             format!("remote opening: {:?} epoch {}", launch, remote.client_epoch),
@@ -6778,13 +6816,11 @@ impl Workbench {
         let reconnect = self.remote.as_ref()?.reconnect.as_ref()?;
         match reconnect.state {
             ReconnectState::Waiting(at) => Some(at.saturating_duration_since(now)),
-            // The attempt's own threads wake nothing: look at it often, but
-            // only until the budget ends it.
-            ReconnectState::Attempting => Some(
-                (reconnect.began + RECONNECT_BUDGET)
-                    .saturating_duration_since(now)
-                    .min(Duration::from_millis(50)),
-            ),
+            // The attempt's own threads wake the window when they finish;
+            // the budget end is the deadline they cannot signal.
+            ReconnectState::Attempting => {
+                Some((reconnect.began + RECONNECT_BUDGET).saturating_duration_since(now))
+            }
             ReconnectState::Attached(_) | ReconnectState::Closed => None,
         }
     }
@@ -6796,7 +6832,9 @@ impl Workbench {
             .as_ref()
             .is_some_and(|remote| remote.holding_input);
         if !holding {
+            let hidden = !self.visible;
             if let Some(terminal) = self.terminal.as_mut() {
+                terminal.set_hidden(hidden);
                 let _ = terminal.pump(self.diag.log_mut());
             }
         } else {
@@ -6999,7 +7037,18 @@ impl Workbench {
         let frame_time = now.saturating_duration_since(self.last_frame);
         self.last_frame = now;
         self.frame_ctx = Some(ctx.clone());
+        self.wake.bind(ctx);
+        self.wake.frame_started();
+        let _ambient = self.wake.enter();
         self.finalize_paint_metrics();
+        // The notice leaves the screen at its deadline, with a margin so the
+        // clock has passed it. Asked again every frame: a request made
+        // between passes is not kept.
+        if let Some((_, until)) = self.pending_notice.as_ref() {
+            if *until > now {
+                ctx.request_repaint_after(*until - now + Duration::from_millis(10));
+            }
+        }
 
         self.tick_count = self.tick_count.saturating_add(1);
         if self.remote.is_some() {
@@ -7009,14 +7058,29 @@ impl Workbench {
         let mut active = false;
 
         let terminal_visible = self.visible && self.left_surface == LeftSurface::Terminal;
+        self.terminal_shown
+            .store(terminal_visible, Ordering::Relaxed);
         let mut hidden_output_bytes = 0_u64;
+        let mut backlog = false;
+        let mut hidden_drain_due_in = crate::wake::HIDDEN_COALESCE;
         if let Some(terminal) = self.terminal.as_mut() {
+            if !terminal.has_wake() {
+                terminal.set_wake(
+                    self.wake
+                        .terminal_callback(Arc::clone(&self.terminal_shown)),
+                );
+            }
             terminal.sync_visibility(ctx, self.diag.log_mut());
             let output_before = terminal.output_bytes();
-            if terminal.pump(self.diag.log_mut()) || terminal.has_pending_input() {
+            // Output of a terminal nobody sees does not make this a busy frame.
+            terminal.set_hidden(!terminal_visible);
+            let pumped = terminal.pump(self.diag.log_mut());
+            if (pumped && terminal_visible) || terminal.has_pending_input() {
                 active = true;
                 self.last_activity = now;
             }
+            backlog = terminal.has_backlog();
+            hidden_drain_due_in = terminal.hidden_drain_due_in();
             terminal.apply_clipboard_store(&self.platform, ctx, self.diag.log_mut());
             if !terminal_visible {
                 hidden_output_bytes = terminal.output_bytes().saturating_sub(output_before);
@@ -7092,6 +7156,11 @@ impl Workbench {
             }
         }
 
+        // The bridge's connections, snapshots and events wake the window. Events
+        // queued before the callback was set are drained right below.
+        if let Some(bridge) = session_bridge(self.integrations, &self.tab_states) {
+            bridge.set_wake(self.wake.callback());
+        }
         if self.drain_bridge_events() {
             active = true;
             self.last_activity = now;
@@ -7114,7 +7183,7 @@ impl Workbench {
         }
 
         self.poll_shell_root_revalidation(now);
-        self.maybe_schedule_shell_root_revalidation(now);
+        self.sync_shell_root_watch();
         self.poll_integrations(now);
         // After the integrations applied what the TUI reported before it
         // exited.
@@ -7132,6 +7201,13 @@ impl Workbench {
         if self.maybe_debounce_git_status(now) {
             active = true;
         }
+        // The debounce ends at a deadline no event marks.
+        if let Some(dirty_at) = self.git_status.dirty_at {
+            let due = dirty_at + GIT_STATUS_DEBOUNCE;
+            if due > now {
+                ctx.request_repaint_after(due - now);
+            }
+        }
         self.push_git_chrome();
         if self.pump_git_diff() {
             active = true;
@@ -7140,6 +7216,18 @@ impl Workbench {
         // holds the write gate and the branch write is told it is busy.
         if self.pump_discards(now) {
             active = true;
+        }
+        // The "still running" notice shows when its time comes.
+        if let Some((_, started)) = self.discard_step {
+            let due = started + DISCARD_PENDING_AFTER;
+            if due > now
+                && !self
+                    .explorer
+                    .as_ref()
+                    .is_some_and(|explorer| explorer.discards().is_still_running())
+            {
+                ctx.request_repaint_after(due - now);
+            }
         }
         if self.pump_branches(now) {
             active = true;
@@ -7184,14 +7272,18 @@ impl Workbench {
         if self.benchmark_frames || ((active || recent_activity) && sampleable) {
             self.metrics.record_frame(frame_time);
         }
-        self.last_tick_active = active || recent_activity;
+        // Whether another frame follows soon: a frame after an idle gap is
+        // not a measurement of frame pacing.
+        self.last_tick_active = active || backlog;
 
-        if active || recent_activity {
+        // Everything else wakes the window itself when it has news. Another
+        // frame follows soon only while output keeps coming, the pump left
+        // output behind, or input is being sent; a hidden terminal's backlog
+        // waits for its next coalesced drain instead.
+        if backlog && !terminal_visible {
+            ctx.request_repaint_after(hidden_drain_due_in.max(crate::wake::MIN_WAKE_DELAY));
+        } else if active || backlog {
             ctx.request_repaint_after(crate::metrics::ACTIVE_REPAINT_INTERVAL);
-        } else if self.bridge().is_some_and(BridgeHandle::is_connected) {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
 
@@ -7208,7 +7300,6 @@ impl Workbench {
         let Some(result) = latest else {
             return;
         };
-        self.shell_root_check_in_flight = false;
 
         let shell_authoritative = self.follow.as_ref().is_some_and(|follow| {
             !follow.is_agent_owned() && follow.generation() == result.generation
@@ -7262,30 +7353,28 @@ impl Workbench {
         }
     }
 
-    /// Offer a low-frequency check only while the shell owns the root. The
-    /// worker has a bounded one-slot queue and never blocks a frame.
-    fn maybe_schedule_shell_root_revalidation(&mut self, now: Instant) {
-        if self.shutdown_done || self.shell_root_check_in_flight {
-            return;
-        }
-        let Some(follow) = self.follow.as_ref() else {
-            return;
+    /// Tell the worker which root to watch: the shell-owned one, at the
+    /// configured interval, and nothing while an agent owns the root. The
+    /// worker reports the state it finds and then every change, so this runs
+    /// only when what is watched changed.
+    fn sync_shell_root_watch(&mut self) {
+        let wanted = if self.shutdown_done {
+            None
+        } else {
+            self.follow
+                .as_ref()
+                .filter(|follow| !follow.is_agent_owned())
+                .zip(self.explorer_root())
+                .map(|(follow, root)| {
+                    (
+                        root.to_path_buf(),
+                        follow.generation(),
+                        self.shell_root_check_interval,
+                    )
+                })
         };
-        if follow.is_agent_owned() {
-            return;
-        }
-        if now.saturating_duration_since(self.shell_root_checked_at)
-            < self.shell_root_check_interval
-        {
-            return;
-        }
-        let Some(root) = self.explorer_root().map(Path::to_path_buf) else {
-            return;
-        };
-        let generation = follow.generation();
-        if self.shell_root_worker.request(root, generation) {
-            self.shell_root_check_in_flight = true;
-            self.shell_root_checked_at = now;
+        if wanted != self.shell_root_watch && self.shell_root_worker.watch(wanted.clone()) {
+            self.shell_root_watch = wanted;
         }
     }
 
@@ -7652,7 +7741,7 @@ impl Workbench {
                 .explorer
                 .as_mut()
                 .and_then(ExplorerPane::detach_retained);
-            let mut explorer = local_explorer(&root, generation);
+            let mut explorer = local_explorer(&root, generation, self.wake.clone());
             if let Some(retained) = retained {
                 explorer.adopt_retained(retained);
             }
@@ -7712,10 +7801,11 @@ impl Workbench {
             self.instrumentation.cwd_root_started_at = None;
         }
         self.instrumentation.root_switch_origin = Some(origin);
+        let wake = self.wake.clone();
         let Some(explorer) = self.explorer.as_mut() else {
             return;
         };
-        *explorer = local_explorer(&root, generation);
+        *explorer = local_explorer(&root, generation, wake);
         if let Some(retained) = retained {
             explorer.adopt_retained(retained);
         }
@@ -8310,7 +8400,7 @@ impl Workbench {
         self.refresh_shell_capability();
         self.finalize_paint_metrics();
         self.shell_root_worker.shutdown();
-        self.shell_root_check_in_flight = false;
+        self.shell_root_watch = None;
 
         if let Some(mut terminal) = self.terminal.take() {
             terminal.terminate(self.diag.log_mut());
@@ -8743,7 +8833,7 @@ struct GitStatusWorker {
 }
 
 impl GitStatusWorker {
-    fn start() -> Self {
+    fn start(wake: AppWake) -> Self {
         let (jobs, job_rx) = mpsc::sync_channel::<GitStatusJob>(1);
         let (result_tx, results) = mpsc::sync_channel::<GitStatusResult>(4);
         thread::Builder::new()
@@ -8775,6 +8865,7 @@ impl GitStatusWorker {
                     {
                         break;
                     }
+                    wake.wake();
                 }
             })
             .ok();
@@ -8818,7 +8909,7 @@ impl PendingGitStatusRequest {
 }
 
 impl WorktreeWorker {
-    fn start() -> Self {
+    fn start(wake: AppWake) -> Self {
         let (jobs, job_rx) = mpsc::sync_channel::<WorktreeRequest>(4);
         let (result_tx, results) = mpsc::sync_channel::<WorktreeResult>(8);
         thread::Builder::new()
@@ -8836,6 +8927,7 @@ impl WorktreeWorker {
                     {
                         break;
                     }
+                    wake.wake();
                 }
             })
             .ok();
@@ -8853,6 +8945,7 @@ impl WorktreeWorker {
     }
 }
 
+#[derive(Clone)]
 struct ShellRootCheckRequest {
     path: PathBuf,
     generation: RootGeneration,
@@ -8864,37 +8957,71 @@ struct ShellRootCheckResult {
     result: Result<(), String>,
 }
 
-/// Private one-slot worker for low-frequency shell-root availability checks.
+/// What the shell-root worker is told: check now and then every `interval`,
+/// reporting the first answer and then only changes. `None` stops watching.
+struct ShellRootCommand(Option<(ShellRootCheckRequest, Duration)>);
+
+/// Private worker for shell-root availability checks.
 ///
-/// The UI thread only offers a path with `try_send` and polls results with
-/// `try_recv`; directory canonicalization and `read_dir` never run on the frame
-/// path. Dropping the workbench closes the job channel and joins the thread,
-/// releasing the check on tab close.
+/// The UI thread only tells it what to watch with `try_send` and polls
+/// results with `try_recv`; directory canonicalization and `read_dir` never
+/// run on the frame path. A watched root is checked on the worker's own
+/// timer and the window is woken only when the answer changes, so an idle
+/// window runs no frames for it. Dropping the workbench closes the command
+/// channel and joins the thread, releasing the check on tab close.
 struct ShellRootWorker {
-    jobs: Option<SyncSender<ShellRootCheckRequest>>,
+    jobs: Option<SyncSender<ShellRootCommand>>,
     results: Receiver<ShellRootCheckResult>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl ShellRootWorker {
-    fn start() -> Self {
-        let (jobs, job_rx) = mpsc::sync_channel::<ShellRootCheckRequest>(1);
+    fn start(wake: AppWake) -> Self {
+        let (jobs, job_rx) = mpsc::sync_channel::<ShellRootCommand>(2);
         let (result_tx, results) = mpsc::sync_channel::<ShellRootCheckResult>(4);
         let handle = thread::Builder::new()
             .name("made-shell-root-check".to_owned())
             .spawn(move || {
-                while let Ok(job) = job_rx.recv() {
-                    let result = probe_directory(&job.path);
+                let mut watch: Option<(ShellRootCheckRequest, Duration)> = None;
+                let mut last: Option<Result<(), String>> = None;
+                loop {
+                    let command = match &watch {
+                        Some((_, interval)) => job_rx.recv_timeout(*interval),
+                        None => job_rx
+                            .recv()
+                            .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    };
+                    let (request, report) = match command {
+                        Ok(ShellRootCommand(next)) => {
+                            last = None;
+                            watch = next;
+                            match &watch {
+                                Some((request, _)) => (request.clone(), true),
+                                None => continue,
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => match &watch {
+                            Some((request, _)) => (request.clone(), false),
+                            None => continue,
+                        },
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    let result = probe_directory(&request.path);
+                    if !report && last.as_ref() == Some(&result) {
+                        continue;
+                    }
+                    last = Some(result.clone());
                     if result_tx
                         .send(ShellRootCheckResult {
-                            path: job.path,
-                            generation: job.generation,
+                            path: request.path,
+                            generation: request.generation,
                             result,
                         })
                         .is_err()
                     {
                         break;
                     }
+                    wake.wake();
                 }
             })
             .ok();
@@ -8905,11 +9032,15 @@ impl ShellRootWorker {
         }
     }
 
-    fn request(&self, path: PathBuf, generation: RootGeneration) -> bool {
-        self.jobs.as_ref().is_some_and(|jobs| {
-            jobs.try_send(ShellRootCheckRequest { path, generation })
-                .is_ok()
-        })
+    /// Watch `path`: report its state now and whenever it changes, checking
+    /// every `interval`. `None` stops.
+    fn watch(&self, target: Option<(PathBuf, RootGeneration, Duration)>) -> bool {
+        let watch = target.map(|(path, generation, interval)| {
+            (ShellRootCheckRequest { path, generation }, interval)
+        });
+        self.jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.try_send(ShellRootCommand(watch)).is_ok())
     }
 
     fn try_recv(&self) -> Option<ShellRootCheckResult> {
@@ -8985,8 +9116,8 @@ fn diagnostics_log_path(paths: Option<&AppPaths>) -> Option<PathBuf> {
 /// An explorer for a local root. Its permanent deletes ask git, with the
 /// hardened read-only reads, whether everything they would remove can be
 /// restored; a remote explorer is not an [`ExplorerPane`] and installs none.
-fn local_explorer(root: &Path, generation: RootGeneration) -> ExplorerPane {
-    let mut explorer = ExplorerPane::new(root, generation);
+fn local_explorer(root: &Path, generation: RootGeneration, wake: AppWake) -> ExplorerPane {
+    let mut explorer = ExplorerPane::with_wake(root, generation, wake);
     let runner = GitRunner::from_env();
     explorer
         .file_ops_mut()
@@ -9318,33 +9449,57 @@ mod tests {
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
 
-        let mut worker = ShellRootWorker::start();
-        assert!(worker.request(root.clone(), RootGeneration::INITIAL));
+        let mut worker = ShellRootWorker::start(AppWake::new());
+        assert!(worker.watch(Some((
+            root.clone(),
+            RootGeneration::INITIAL,
+            Duration::from_secs(3600)
+        ))));
         let available = wait_for_shell_root_result(&worker);
         assert!(available.result.is_ok(), "{:?}", available.result);
 
         let renamed = temp.path().join("renamed");
         std::fs::rename(&root, &renamed).unwrap();
-        assert!(worker.request(root.clone(), RootGeneration::INITIAL));
+        assert!(worker.watch(Some((
+            root.clone(),
+            RootGeneration::INITIAL,
+            Duration::from_secs(3600)
+        ))));
         let renamed_away = wait_for_shell_root_result(&worker);
         assert!(renamed_away.result.is_err(), "rename removes the old path");
         std::fs::rename(&renamed, &root).unwrap();
-        assert!(worker.request(root.clone(), RootGeneration::INITIAL));
+        assert!(worker.watch(Some((
+            root.clone(),
+            RootGeneration::INITIAL,
+            Duration::from_secs(3600)
+        ))));
         let back = wait_for_shell_root_result(&worker);
         assert!(back.result.is_ok(), "{:?}", back.result);
 
         std::fs::remove_dir_all(&root).unwrap();
-        assert!(worker.request(root.clone(), RootGeneration::INITIAL));
+        assert!(worker.watch(Some((
+            root.clone(),
+            RootGeneration::INITIAL,
+            Duration::from_secs(3600)
+        ))));
         let unavailable = wait_for_shell_root_result(&worker);
         assert!(unavailable.result.is_err());
 
         std::fs::create_dir(&root).unwrap();
-        assert!(worker.request(root.clone(), RootGeneration::INITIAL));
+        assert!(worker.watch(Some((
+            root.clone(),
+            RootGeneration::INITIAL,
+            Duration::from_secs(3600)
+        ))));
         let recovered = wait_for_shell_root_result(&worker);
         assert!(recovered.result.is_ok(), "{:?}", recovered.result);
 
         worker.shutdown();
-        assert!(!worker.request(root, RootGeneration::INITIAL));
+        assert!(!worker.watch(Some((
+            root,
+            RootGeneration::INITIAL,
+            Duration::from_secs(3600)
+        ))));
     }
 
     fn wait_for_shell_root_result(worker: &ShellRootWorker) -> ShellRootCheckResult {
@@ -10025,9 +10180,9 @@ mod tests {
             shell_cwd_error: None,
             explorer: None,
             worktree: WorktreeState::default(),
-            worktree_worker: WorktreeWorker::start(),
+            worktree_worker: WorktreeWorker::start(AppWake::new()),
             pending_worktree: PendingWorktreeRequest::default(),
-            git_status_worker: GitStatusWorker::start(),
+            git_status_worker: GitStatusWorker::start(AppWake::new()),
             pending_git_status: PendingGitStatusRequest::default(),
             git_status: GitStatusRuntime::default(),
             git_diff: GitDiffReads::new(GitRunner::from_env()),
@@ -10040,10 +10195,9 @@ mod tests {
             discard_running: false,
             discard_root: None,
             shell_capability: None,
-            shell_root_worker: ShellRootWorker::start(),
+            shell_root_worker: ShellRootWorker::start(AppWake::new()),
             shell_root_unavailable: None,
-            shell_root_check_in_flight: false,
-            shell_root_checked_at: now,
+            shell_root_watch: None,
             shell_root_check_interval: SHELL_ROOT_REVALIDATION_INTERVAL,
             integrations: PRODUCT,
             tab_states: Slots::from_list(PRODUCT, |entry| {
@@ -10074,6 +10228,8 @@ mod tests {
             startup_recorded: false,
             shutdown_done: false,
             frame_ctx: None,
+            wake: AppWake::new(),
+            terminal_shown: Arc::new(AtomicBool::new(false)),
             last_activity: now,
             last_frame: now,
             last_tick_active: false,
@@ -19682,8 +19838,10 @@ mod tests {
                     !card(&bench) && input_closed(&bench),
                     "still waiting for the resnapshot"
                 );
+                // The attempt's threads wake the window; only the budget's
+                // end is a deadline to schedule.
                 let wake = bench.workbench.reconnect_wake(secs(t0, 5.0)).unwrap();
-                assert!(wake <= Duration::from_millis(50));
+                assert_eq!(wake, Duration::from_secs(10));
                 let wake = bench.workbench.reconnect_wake(secs(t0, 14.99)).unwrap();
                 assert!(wake <= Duration::from_millis(20), "{wake:?}");
                 bench.workbench.poll_reconnect(secs(t0, 15.5));
@@ -20580,10 +20738,8 @@ mod tests {
                 hidden.workbench.tick_remote(&ctx);
                 assert!(silent(&hidden));
                 assert_eq!(attempts(&hidden), 1);
-                assert_eq!(
-                    hidden.workbench.reconnect_wake(Instant::now()),
-                    Some(Duration::from_millis(50))
-                );
+                let wake = hidden.workbench.reconnect_wake(Instant::now()).unwrap();
+                assert!(wake > Duration::from_secs(1) && wake <= RECONNECT_BUDGET);
                 fail_attempt(&mut hidden);
                 hidden.workbench.tick_remote(&ctx);
                 let wake = hidden.workbench.reconnect_wake(Instant::now()).unwrap();
@@ -23894,6 +24050,373 @@ mod tests {
                 frame.operation,
                 Operation::WatchDir { .. } | Operation::UnwatchDir { .. }
             )));
+        }
+
+        /// RE-01, RE-02, RE-03 for SSH tabs: the tab driven the way eframe
+        /// drives it (a frame only when something asked for one), with a fake
+        /// companion answering between frames.
+        mod idle {
+            use super::*;
+            use crate::ssh_servers::{CompanionSession, SshFailureSlot};
+            use crate::updates::UpdatePanel;
+
+            const SETTLE: Duration = Duration::from_secs(1);
+            const IDLE: Duration = Duration::from_secs(10);
+            /// A wake must reach the window well before any poll would.
+            const WAKE_LATENCY: Duration = Duration::from_millis(25);
+
+            /// What the fake companion knows about the tab's requests.
+            #[derive(Default)]
+            struct Companion {
+                attach: Option<u64>,
+                watch: Option<u64>,
+            }
+
+            impl Companion {
+                /// Answer what the tab asked, as an idle companion would.
+                fn answer(&mut self, bench: &RemoteBench) {
+                    for frame in bench.take_written() {
+                        match &frame.operation {
+                            Operation::Open { .. } | Operation::Attach { .. } => {
+                                self.attach = Some(frame.request_id);
+                                bench.reply(&frame, Operation::Attached);
+                                bench.reply(
+                                    &frame,
+                                    Operation::TerminalOutput {
+                                        data: Chunk::new(b"$ ".to_vec()).unwrap(),
+                                        done: false,
+                                    },
+                                );
+                            }
+                            Operation::RootValidate { path } | Operation::RootSelect { path } => {
+                                bench.reply(&frame, root_result(&frame, path))
+                            }
+                            Operation::List { path } => bench.reply(&frame, listed(path)),
+                            Operation::Watch { path } => {
+                                self.watch = Some(frame.request_id);
+                                bench.reply(&frame, Operation::Changed { path: path.clone() });
+                            }
+                            Operation::Capabilities => bench.reply(
+                                &frame,
+                                Operation::CapabilitiesResult {
+                                    capabilities: made_remote::protocol::Capabilities::new(
+                                        made_remote::protocol::RemoteTarget::LinuxX64,
+                                        "test",
+                                    ),
+                                },
+                            ),
+                            Operation::SessionState => bench.reply(
+                                &frame,
+                                Operation::Error {
+                                    code: ErrorCode::Unavailable,
+                                },
+                            ),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            /// Runs frames on the deadline the app asked for.
+            struct Driver {
+                ctx: egui::Context,
+                next: Arc<Mutex<Option<Instant>>>,
+                start: Instant,
+            }
+
+            impl Driver {
+                fn new() -> Self {
+                    let ctx = egui::Context::default();
+                    let next: Arc<Mutex<Option<Instant>>> = Arc::default();
+                    let slot = Arc::clone(&next);
+                    ctx.set_request_repaint_callback(move |info| {
+                        if info.viewport_id != egui::ViewportId::ROOT {
+                            return;
+                        }
+                        let at = Instant::now() + info.delay.min(Duration::from_secs(3600));
+                        let mut next = slot.lock().unwrap();
+                        if next.is_none_or(|current| at < current) {
+                            *next = Some(at);
+                        }
+                    });
+                    Self {
+                        ctx,
+                        next,
+                        start: Instant::now(),
+                    }
+                }
+
+                /// One eframe frame: logic and UI in one pass, window unfocused.
+                fn frame(&self, workbench: &mut Workbench) {
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1200.0, 800.0),
+                        )),
+                        time: Some(self.start.elapsed().as_secs_f64()),
+                        ..Default::default()
+                    };
+                    raw.viewports
+                        .entry(egui::ViewportId::ROOT)
+                        .or_default()
+                        .focused = Some(false);
+                    let mut output = self.ctx.run_ui(raw, |ui| {
+                        workbench.tick(ui.ctx());
+                        workbench.ui(
+                            ui,
+                            &mut false,
+                            &mut false,
+                            &mut UpdatePanel::default(),
+                            false,
+                        );
+                    });
+                    output.textures_delta.clear();
+                }
+
+                /// Run for `duration`, the companion answering between frames.
+                /// Returns when each frame ran, from the start of the run.
+                fn run(
+                    &self,
+                    bench: &mut RemoteBench,
+                    companion: &mut Companion,
+                    duration: Duration,
+                ) -> Vec<Duration> {
+                    let start = Instant::now();
+                    let end = start + duration;
+                    let mut frames = Vec::new();
+                    loop {
+                        companion.answer(bench);
+                        let now = Instant::now();
+                        if now >= end {
+                            return frames;
+                        }
+                        let due = {
+                            let mut next = self.next.lock().unwrap();
+                            if next.is_some_and(|at| at <= now) {
+                                *next = None;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if due {
+                            self.frame(&mut bench.workbench);
+                            frames.push(now.duration_since(start));
+                        } else {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                }
+
+                /// Deliver with `send`, then report how long until the next frame.
+                fn wake_latency(
+                    &self,
+                    bench: &mut RemoteBench,
+                    companion: &mut Companion,
+                    send: impl FnOnce(&RemoteBench, &Companion),
+                ) -> Option<Duration> {
+                    send(bench, companion);
+                    self.run(bench, companion, Duration::from_millis(200))
+                        .first()
+                        .copied()
+                }
+            }
+
+            /// A visible SSH tab whose client arrives through the attach
+            /// thread's channel, as a real connection does.
+            fn connecting_bench(visible: bool) -> RemoteBench {
+                let mut bench = remote_bench();
+                bench.workbench.visible = visible;
+                let remote = bench.workbench.remote.as_mut().unwrap();
+                let client = remote.client.take().unwrap();
+                let (tx, rx) = mpsc::channel();
+                tx.send(Ok(CompanionSession {
+                    client,
+                    failures: SshFailureSlot::default(),
+                }))
+                .unwrap();
+                remote.client_rx = Some(rx);
+                remote.phase = RemotePhase::Connecting;
+                bench
+            }
+
+            fn attached(visible: bool) -> (Driver, RemoteBench, Companion) {
+                let driver = Driver::new();
+                let mut bench = connecting_bench(visible);
+                let mut companion = Companion::default();
+                driver.frame(&mut bench.workbench);
+                driver.run(&mut bench, &mut companion, SETTLE);
+                assert!(companion.attach.is_some(), "the tab never attached");
+                (driver, bench, companion)
+            }
+
+            #[test]
+            fn an_idle_visible_ssh_tab_runs_no_frames() {
+                if crate::isolated_home::isolated(
+                    "workbench::tests::unsolicited_remote_snapshots::idle::an_idle_visible_ssh_tab_runs_no_frames",
+                ) {
+                    return;
+                }
+                let (driver, mut bench, mut companion) = attached(true);
+                let frames = driver.run(&mut bench, &mut companion, IDLE);
+                assert!(frames.is_empty(), "{} frames: {frames:?}", frames.len());
+            }
+
+            type Send = fn(&RemoteBench, &Companion, &RemotePath);
+
+            /// Terminal output, then one message of every other kind, the
+            /// disconnect last.
+            fn message_kinds() -> [(&'static str, Send); 5] {
+                [
+                    ("terminal output", |bench, companion, _| {
+                        bench.send(WireEnvelope::new(
+                            bench.identity.clone(),
+                            companion.attach.unwrap(),
+                            Operation::TerminalOutput {
+                                data: Chunk::new(b"x".to_vec()).unwrap(),
+                                done: false,
+                            },
+                        ))
+                    }),
+                    ("file change", |bench, companion, root| {
+                        bench.send(WireEnvelope::new(
+                            bench.identity.clone(),
+                            companion.watch.unwrap_or(0),
+                            Operation::Changed { path: root.clone() },
+                        ))
+                    }),
+                    ("shell cwd", |bench, companion, root| {
+                        bench.send(WireEnvelope::new(
+                            bench.identity.clone(),
+                            companion.attach.unwrap(),
+                            Operation::ShellCwd { path: root.clone() },
+                        ))
+                    }),
+                    ("session snapshot", |bench, companion, _| {
+                        bench.send(WireEnvelope::new(
+                            bench.identity.clone(),
+                            companion.attach.unwrap(),
+                            Operation::SessionSnapshot {
+                                snapshot: active_snapshot(7, "/home/vscode"),
+                            },
+                        ))
+                    }),
+                    ("disconnect", |bench, _, _| {
+                        bench.stream.events.lock().unwrap().push_back(SshEvent::Eof)
+                    }),
+                ]
+            }
+
+            /// Deliver each kind several times, each after an idle gap so a
+            /// poll cannot pass for a wake by luck. Returns the kinds whose
+            /// frame came later than [`WAKE_LATENCY`].
+            fn slow_wakes(
+                driver: &Driver,
+                bench: &mut RemoteBench,
+                companion: &mut Companion,
+                kinds: &[(&'static str, Send)],
+            ) -> Vec<String> {
+                let root = bench.root.clone();
+                let mut slow = Vec::new();
+                for (name, send) in kinds {
+                    let rounds = if *name == "disconnect" { 1 } else { 5 };
+                    for _ in 0..rounds {
+                        driver.run(bench, companion, Duration::from_millis(300));
+                        let latency = driver.wake_latency(bench, companion, |bench, companion| {
+                            send(bench, companion, &root)
+                        });
+                        if latency.is_none_or(|latency| latency > WAKE_LATENCY) {
+                            slow.push(format!("{name}: {latency:?}"));
+                        }
+                    }
+                }
+                slow
+            }
+
+            #[test]
+            fn every_remote_message_kind_wakes_an_idle_visible_tab() {
+                if crate::isolated_home::isolated(
+                    "workbench::tests::unsolicited_remote_snapshots::idle::every_remote_message_kind_wakes_an_idle_visible_tab",
+                ) {
+                    return;
+                }
+                let (driver, mut bench, mut companion) = attached(true);
+                let slow = slow_wakes(&driver, &mut bench, &mut companion, &message_kinds());
+                assert!(slow.is_empty(), "no prompt wake: {slow:?}");
+            }
+
+            /// RE-02 and tasks 2.4: only a hidden tab's terminal output is
+            /// coalesced; its replies, changes and disconnect wake at once.
+            #[test]
+            fn a_hidden_ssh_tab_wakes_at_once_for_everything_but_output() {
+                if crate::isolated_home::isolated(
+                    "workbench::tests::unsolicited_remote_snapshots::idle::a_hidden_ssh_tab_wakes_at_once_for_everything_but_output",
+                ) {
+                    return;
+                }
+                let (driver, mut bench, mut companion) = attached(true);
+                bench.workbench.visible = false;
+                driver.run(&mut bench, &mut companion, Duration::from_millis(300));
+                let kinds = message_kinds();
+                let slow = slow_wakes(&driver, &mut bench, &mut companion, &kinds[1..]);
+                assert!(slow.is_empty(), "hidden tab coalesced: {slow:?}");
+            }
+
+            #[test]
+            fn a_busy_hidden_ssh_tab_runs_at_most_four_frames_a_second() {
+                if crate::isolated_home::isolated(
+                    "workbench::tests::unsolicited_remote_snapshots::idle::a_busy_hidden_ssh_tab_runs_at_most_four_frames_a_second",
+                ) {
+                    return;
+                }
+                let (driver, mut bench, mut companion) = attached(true);
+                bench.workbench.visible = false;
+                let attach = companion.attach.unwrap();
+                let identity = bench.identity.clone();
+                let events = Arc::clone(&bench.stream.events);
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let producer = {
+                    let stop = Arc::clone(&stop);
+                    thread::spawn(move || {
+                        let mut line = 0u64;
+                        while !stop.load(Ordering::Relaxed) {
+                            line += 1;
+                            let frame = WireEnvelope::new(
+                                identity.clone(),
+                                attach,
+                                Operation::TerminalOutput {
+                                    data: Chunk::new(format!("line {line}\r\n").into_bytes())
+                                        .unwrap(),
+                                    done: false,
+                                },
+                            );
+                            events
+                                .lock()
+                                .unwrap()
+                                .push_back(SshEvent::Data(encode(&frame).unwrap()));
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        line
+                    })
+                };
+                let frames = driver.run(&mut bench, &mut companion, IDLE);
+                stop.store(true, Ordering::Relaxed);
+                let produced = producer.join().unwrap();
+                assert!(
+                    frames.len() <= 40,
+                    "{} frames for {produced} hidden lines",
+                    frames.len()
+                );
+                // Output stays current: switching shows the last line on the first frame.
+                driver.run(&mut bench, &mut companion, Duration::from_millis(300));
+                bench.workbench.visible = true;
+                driver.frame(&mut bench.workbench);
+                let text = bench.workbench.terminal.as_ref().unwrap().screen_text();
+                assert!(
+                    text.contains(&format!("line {produced}")),
+                    "last hidden line missing after switching"
+                );
+            }
         }
     }
 

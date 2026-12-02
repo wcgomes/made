@@ -39,6 +39,8 @@ use std::time::Duration;
 
 use made_explorer::root_switch::RootGeneration;
 
+use crate::wake::{AppWake, WakingSender};
+
 pub use made_remote::git::{
     group_status, is_read_only_git_args, parse_porcelain_v1_z, parse_worktree_entries,
     ChangeCounts, ChangeKind, FolderMark, GitCommand, GitLimits, GitStatusGroup, GitStatusRead,
@@ -464,7 +466,7 @@ pub struct WorktreeReads {
     latest: Option<u64>,
     shared: Arc<WorkerSlot>,
     worker: Option<thread::JoinHandle<()>>,
-    sender: Sender<WorktreeReadUpdate>,
+    sender: WakingSender<WorktreeReadUpdate>,
     receiver: Receiver<WorktreeReadUpdate>,
 }
 
@@ -516,7 +518,12 @@ impl WorkerSlot {
 impl WorktreeReads {
     /// Reads with `runner`'s executable and the bounded limits.
     pub fn new(runner: GitRunner) -> Self {
-        let (sender, receiver) = mpsc::channel();
+        Self::with_wake(runner, AppWake::new())
+    }
+
+    /// [`Self::new`] whose replies wake the window through `wake`.
+    pub fn with_wake(runner: GitRunner, wake: AppWake) -> Self {
+        let (sender, receiver) = WakingSender::channel(wake);
         Self {
             runner,
             latest: None,
@@ -584,7 +591,7 @@ impl Drop for WorktreeReads {
 fn read_target(
     runner: &GitRunner,
     shared: &WorkerSlot,
-    sender: &Sender<WorktreeReadUpdate>,
+    sender: &WakingSender<WorktreeReadUpdate>,
     generation: u64,
     target: &Path,
 ) {
@@ -677,13 +684,18 @@ pub struct GitDiffReads {
     newest: Arc<AtomicU64>,
     jobs: Option<Sender<DiffJob>>,
     replies: Receiver<(u64, GitDiffReply)>,
-    reply_sender: Sender<(u64, GitDiffReply)>,
+    reply_sender: WakingSender<(u64, GitDiffReply)>,
 }
 
 impl GitDiffReads {
     /// Reads with `runner`'s executable and the bounded limits.
     pub fn new(runner: GitRunner) -> Self {
-        let (reply_sender, replies) = mpsc::channel();
+        Self::with_wake(runner, AppWake::new())
+    }
+
+    /// [`Self::new`] whose replies wake the window through `wake`.
+    pub fn with_wake(runner: GitRunner, wake: AppWake) -> Self {
+        let (reply_sender, replies) = WakingSender::channel(wake);
         Self {
             runner,
             worker_fails: false,
@@ -887,13 +899,18 @@ pub struct BranchOps {
     write_jobs: Option<Sender<BranchJob>>,
     write_worker: Option<thread::JoinHandle<()>>,
     replies: Receiver<BranchReply>,
-    reply_sender: Sender<BranchReply>,
+    reply_sender: WakingSender<BranchReply>,
 }
 
 impl BranchOps {
     /// Operations with `runner`'s executable.
     pub fn new(runner: GitRunner) -> Self {
-        let (reply_sender, replies) = mpsc::channel();
+        Self::with_wake(runner, AppWake::new())
+    }
+
+    /// [`Self::new`] whose replies wake the window through `wake`.
+    pub fn with_wake(runner: GitRunner, wake: AppWake) -> Self {
+        let (reply_sender, replies) = WakingSender::channel(wake);
         Self {
             runner,
             soft_deadline: None,
@@ -1231,13 +1248,18 @@ pub struct DiscardOps {
     next_question: u64,
     open_questions: Arc<Mutex<BTreeSet<DiscardQuestion>>>,
     replies: Receiver<DiscardReply>,
-    reply_sender: Sender<DiscardReply>,
+    reply_sender: WakingSender<DiscardReply>,
 }
 
 impl DiscardOps {
     /// Operations with `runner`'s executable.
     pub fn new(runner: GitRunner) -> Self {
-        let (reply_sender, replies) = mpsc::channel();
+        Self::with_wake(runner, AppWake::new())
+    }
+
+    /// [`Self::new`] whose replies wake the window through `wake`.
+    pub fn with_wake(runner: GitRunner, wake: AppWake) -> Self {
+        let (reply_sender, replies) = WakingSender::channel(wake);
         Self {
             runner,
             soft_deadline: None,

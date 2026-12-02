@@ -188,7 +188,7 @@ fn polling_reads_new_records_off_the_calling_thread_within_the_interval() {
     let temp = tempfile::tempdir().unwrap();
     let path = spool(&temp);
     fs::write(&path, "").unwrap();
-    let watcher = SpoolWatcher::spawn(path.clone(), Duration::from_millis(50));
+    let watcher = SpoolWatcher::spawn(path.clone(), Duration::from_millis(50), || {});
     let written = Instant::now();
     append(&path, &line("s", "/w", "SessionStart", "idle"));
     let mut seen = Vec::new();
@@ -202,6 +202,49 @@ fn polling_reads_new_records_off_the_calling_thread_within_the_interval() {
         "delivered within the polling interval, took {:?}",
         written.elapsed()
     );
+}
+
+#[test]
+fn a_tab_without_a_live_session_reads_its_spool_no_faster_than_once_a_second() {
+    // RE-08: the spool thread runs at the fast interval only while Claude
+    // Code is live in the tab or the user just submitted input.
+    let temp = tempfile::tempdir().unwrap();
+    let path = spool(&temp);
+    fs::write(&path, "").unwrap();
+    let watcher = SpoolWatcher::spawn(path.clone(), Duration::from_millis(20), || {});
+    watcher.watch(Vec::new(), false, false);
+    // The thread finishes the fast park it started with and goes quiet.
+    std::thread::sleep(Duration::from_millis(150));
+    append(&path, &line("s", "/w", "SessionStart", "idle"));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(watcher.drain().is_empty(), "read before the quiet interval");
+    // A tab that turns live is read at once.
+    let live = Instant::now();
+    watcher.watch(Vec::new(), false, true);
+    let mut seen = Vec::new();
+    while seen.is_empty() && live.elapsed() < Duration::from_secs(3) {
+        seen = watcher.drain();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(seen.len(), 1);
+    assert!(
+        live.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        live.elapsed()
+    );
+    // Input that may have started a session speeds the reading up too.
+    watcher.watch(Vec::new(), false, false);
+    std::thread::sleep(Duration::from_millis(150));
+    watcher.expect_session();
+    append(&path, &line("s", "/w", "UserPromptSubmit", "working"));
+    let expecting = Instant::now();
+    let mut seen = Vec::new();
+    while seen.is_empty() && expecting.elapsed() < Duration::from_secs(3) {
+        seen = watcher.drain();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(seen.len(), 1);
+    assert!(expecting.elapsed() < Duration::from_millis(300));
 }
 
 // ---- ownership ------------------------------------------------------------

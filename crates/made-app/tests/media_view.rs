@@ -1098,6 +1098,18 @@ fn a_drawing_that_lands_between_prepare_and_ui_is_taken_in_the_next_pass() {
     // `info_line`, then calls `ui`. The drawing finishes in between (the sleep):
     // `ui` must not take it, or the picture shows with no size in the info.
     let ctx = egui::Context::default();
+    // Every request for a frame made from another thread: the finished
+    // drawing must wake the window, no poll finds it.
+    let wakes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ui_thread = std::thread::current().id();
+    ctx.set_repaint_observer({
+        let wakes = std::sync::Arc::clone(&wakes);
+        move |info| {
+            if std::thread::current().id() != ui_thread {
+                wakes.lock().unwrap().push(info.delay);
+            }
+        }
+    });
     let (_dir, mut view) = view_of(&quick_svg("#cc2222"));
     let started = Instant::now();
     loop {
@@ -1137,12 +1149,19 @@ fn a_drawing_that_lands_between_prepare_and_ui_is_taken_in_the_next_pass() {
             break;
         }
         assert!(says(&texts, "Rendering"), "{texts:?}");
+        // A drawing lapses unless a frame renews it within 500 ms, so a
+        // pending one asks for a frame in half that; it is not polled faster.
         assert!(
-            delay <= Duration::from_millis(100),
-            "no repaint asked while pending: {delay:?}"
+            delay <= Duration::from_millis(250),
+            "no renewal asked while pending: {delay:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(30), "never drawn");
     }
+    assert!(
+        wakes.lock().unwrap().contains(&Duration::ZERO),
+        "the finished drawing did not wake the window: {:?}",
+        wakes.lock().unwrap()
+    );
     // At rest nothing asks for another frame.
     let mut delay = Duration::ZERO;
     for _ in 0..3 {

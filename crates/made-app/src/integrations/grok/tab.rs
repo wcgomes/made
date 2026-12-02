@@ -26,7 +26,6 @@ pub(crate) struct GrokLiveSession {
 
 /// Grok Build state of one tab.
 pub(crate) struct GrokTabState {
-    checked_at: Instant,
     log_offset: u64,
     sessions: Vec<GrokLiveSession>,
     /// Session ids removed by a session-end hook. Inventory must not put the
@@ -43,12 +42,19 @@ pub(crate) struct GrokTabState {
     file_newest_id: Option<String>,
     /// Grok Build pill and sentence attached to the diagnostics snapshot.
     diagnostics: GrokDiagnosticsRow,
+    /// Grok's files as the shared watcher sees them; subscribed by the first
+    /// poll.
+    files: Option<super::follow::GrokFiles>,
+    /// The rows of this terminal in the inventory, as of the last change.
+    open: Vec<super::follow::OpenSession>,
+    /// When a hook moved the explorer to a session the inventory did not list
+    /// yet: if it still does not list it a second later, the move is undone.
+    provisional_since: Option<Instant>,
 }
 
 impl GrokTabState {
     pub(crate) fn new() -> Self {
         Self {
-            checked_at: Instant::now(),
             log_offset: u64::MAX,
             sessions: Vec::new(),
             closed: HashSet::new(),
@@ -57,6 +63,9 @@ impl GrokTabState {
             restore_root: None,
             file_newest_id: None,
             diagnostics: GrokDiagnosticsRow::NOT_ON_PATH,
+            files: None,
+            open: Vec::new(),
+            provisional_since: None,
         }
     }
 
@@ -201,12 +210,14 @@ impl GrokTabState {
             self.restore_root = io.follow.root_held_by(GROK);
         }
         self.provisional_id = Some(session_id.to_owned());
+        self.provisional_since = Some(Instant::now());
         io.follow.follow_directory(GROK, Some(cwd));
         self.provisional_cwd = io.follow.explorer_root().map(Path::to_path_buf);
     }
 
     fn clear_provisional_slot(&mut self) {
         self.provisional_id = None;
+        self.provisional_since = None;
         self.provisional_cwd = None;
         self.restore_root = None;
     }
@@ -218,6 +229,7 @@ impl GrokTabState {
         let restore = self.restore_root.take();
         let provisional_cwd = self.provisional_cwd.take();
         self.provisional_id = None;
+        self.provisional_since = None;
         // An owned prompt after this move already left the provisional
         // directory. Restoring would undo that prompt.
         let still_there = provisional_cwd
@@ -232,16 +244,39 @@ impl GrokTabState {
         }
     }
 
-    /// Refresh the open-session inventory and follow a newly attached session.
+    /// Apply the open-session inventory and follow a newly attached session.
+    /// The shared watcher reads the inventory off the UI thread and wakes the
+    /// window when this terminal's rows change; the explorer follows at once.
     fn poll_directory(&mut self, now: Instant, io: &mut TabIo<'_>) {
-        if now.saturating_duration_since(self.checked_at) < Duration::from_secs(1) {
+        let files = self.files.get_or_insert_with(|| {
+            let wake = crate::wake::ambient();
+            super::follow::GrokFiles::subscribe(move || wake.wake())
+        });
+        let pid = io.terminal.as_deref().and_then(TerminalPane::pid);
+        files.set_terminal(pid);
+        files.set_running(
+            io.target == TerminalTarget::Tui(GROK)
+                && io.terminal.as_deref().is_some_and(TerminalPane::is_running),
+        );
+        if pid.is_none() {
             return;
         }
-        self.checked_at = now;
-        let Some(pid) = io.terminal.as_deref().and_then(TerminalPane::pid) else {
-            return;
-        };
-        let open = super::follow::open_sessions(pid);
+        let changed = files.take_open();
+        // A hook moved the explorer to a session the inventory did not list.
+        // Grok gets a second to list it; after that the move is undone.
+        let provisional_due = self.provisional_since.is_some_and(|since| {
+            let waited = now.saturating_duration_since(since);
+            if waited < Duration::from_secs(1) {
+                crate::wake::ambient().wake_after(Duration::from_secs(1) - waited);
+            }
+            waited >= Duration::from_secs(1)
+        });
+        match changed {
+            Some(open) => self.open = open,
+            None if provisional_due => {}
+            None => return,
+        }
+        let open = self.open.clone();
         let open_ids: Vec<&str> = open.iter().map(|row| row.session_id.as_str()).collect();
         self.closed.retain(|id| open_ids.contains(&id.as_str()));
         for row in &open {
@@ -337,6 +372,7 @@ impl TabState for GrokTabState {
     /// dots nor a provisional restore carry over to the next terminal.
     fn teardown(&mut self) {
         self.sessions.clear();
+        self.open.clear();
         self.file_newest_id = None;
         self.clear_provisional_slot();
     }

@@ -295,6 +295,11 @@ impl From<io::Error> for PtyError {
     }
 }
 
+/// Callback the worker threads call right after queueing an event, so the
+/// consumer can sleep until there is something to poll. It must be cheap and
+/// must not block.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
 /// A running shell in a PTY.
 pub struct PtyProcess {
     session: Arc<dyn PtySession>,
@@ -305,6 +310,8 @@ pub struct PtyProcess {
     /// When the reader last handed over output, for sessions whose reader
     /// never ends.
     output: Arc<OutputClock>,
+    wake: WakeSlot,
+    monitor: Arc<MonitorSignal>,
     reader_thread: Option<thread::JoinHandle<()>>,
     monitor_thread: Option<thread::JoinHandle<()>>,
     writer_thread: Option<thread::JoinHandle<()>>,
@@ -372,20 +379,29 @@ impl PtyProcess {
         let write_queue = Arc::new(WriteQueue::new(options.write_queue_capacity.max(1)));
 
         let output = Arc::new(OutputClock::new());
-        let reader_thread = match spawn_reader(reader, data_tx, output.clone()) {
+        let wake = WakeSlot::default();
+        let monitor = Arc::new(MonitorSignal::default());
+        let reader_thread = match spawn_reader(
+            reader,
+            data_tx,
+            output.clone(),
+            wake.clone(),
+            monitor.clone(),
+        ) {
             Ok(handle) => handle,
             Err(error) => {
                 let _ = session.kill();
                 return Err(error);
             }
         };
-        let monitor_thread = match spawn_monitor(session.clone(), exit.clone()) {
-            Ok(handle) => handle,
-            Err(error) => {
-                let _ = session.kill();
-                return Err(error);
-            }
-        };
+        let monitor_thread =
+            match spawn_monitor(session.clone(), exit.clone(), monitor.clone(), wake.clone()) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let _ = session.kill();
+                    return Err(error);
+                }
+            };
         let writer_thread = match spawn_writer(writer, write_queue.clone()) {
             Ok(handle) => handle,
             Err(error) => {
@@ -402,11 +418,21 @@ impl PtyProcess {
             data_rx,
             exit,
             output,
+            wake,
+            monitor,
             reader_thread: Some(reader_thread),
             monitor_thread: Some(monitor_thread),
             writer_thread: Some(writer_thread),
             launch_plan,
         })
+    }
+
+    /// Call `wake` from the reader and monitor threads right after each event
+    /// is queued (output, end of output, child exit), never while holding a
+    /// lock. Replaces any earlier callback. Events queued before this call do
+    /// not wake; poll once after setting it.
+    pub fn set_wake(&mut self, wake: Wake) {
+        self.wake.set(wake);
     }
 
     /// Options this process was launched with.
@@ -639,7 +665,9 @@ impl PtyProcess {
     /// Also closes the input queue, so later writes return
     /// [`PtyError::Closed`]. Pending queued input is discarded.
     pub fn kill(&mut self) -> Result<(), PtyError> {
+        self.monitor.expect_exit();
         let result = self.session.kill().map_err(Into::into);
+        self.monitor.kick();
         self.write_queue.close();
         result
     }
@@ -691,7 +719,10 @@ impl PtyProcess {
     /// The old child is terminated by the drop of the replaced process. This is
     /// the relaunch path after a shell exits.
     pub fn relaunch(&mut self, platform: &dyn Platform) -> Result<(), PtyError> {
-        let fresh = Self::spawn(platform, self.options.clone())?;
+        let mut fresh = Self::spawn(platform, self.options.clone())?;
+        if let Some(wake) = self.wake.get() {
+            fresh.set_wake(wake);
+        }
         let old = std::mem::replace(self, fresh);
         drop(old);
         Ok(())
@@ -702,7 +733,9 @@ impl Drop for PtyProcess {
     fn drop(&mut self) {
         // Run platform cleanup even when the direct shell already exited; its
         // process group may still contain descendants.
+        self.monitor.expect_exit();
         let _ = self.session.kill();
+        self.monitor.kick();
         if self.exit_status().is_none() {
             let _ = self.exit.wait(Some(Duration::from_secs(2)));
         }
@@ -724,6 +757,8 @@ fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
     sender: SyncSender<PtyEvent>,
     output: Arc<OutputClock>,
+    wake: WakeSlot,
+    monitor: Arc<MonitorSignal>,
 ) -> Result<thread::JoinHandle<()>, PtyError> {
     thread::Builder::new()
         .name("made-pty-reader".into())
@@ -733,6 +768,11 @@ fn spawn_reader(
                 match reader.read(&mut buffer) {
                     Ok(0) => {
                         let _ = sender.send(PtyEvent::Eof);
+                        wake.call();
+                        // The child has probably exited, but may not be
+                        // reapable yet: look right away and keep looking.
+                        monitor.expect_exit();
+                        monitor.kick();
                         break;
                     }
                     Ok(read) => {
@@ -743,10 +783,14 @@ fn spawn_reader(
                         {
                             break;
                         }
+                        wake.call();
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => {
                         let _ = sender.send(PtyEvent::ReadError(error.to_string()));
+                        wake.call();
+                        monitor.expect_exit();
+                        monitor.kick();
                         break;
                     }
                 }
@@ -758,6 +802,8 @@ fn spawn_reader(
 fn spawn_monitor(
     session: Arc<dyn PtySession>,
     exit: Arc<ExitState>,
+    signal: Arc<MonitorSignal>,
+    wake: WakeSlot,
 ) -> Result<thread::JoinHandle<()>, PtyError> {
     thread::Builder::new()
         .name("made-pty-monitor".into())
@@ -765,16 +811,98 @@ fn spawn_monitor(
             match session.try_wait() {
                 Ok(Some(status)) => {
                     exit.set_status(status);
+                    wake.call();
                     break;
                 }
-                Ok(None) => thread::sleep(Duration::from_millis(15)),
+                Ok(None) => signal.wait(),
                 Err(error) => {
                     exit.set_error(error.to_string());
+                    wake.call();
                     break;
                 }
             }
         })
         .map_err(|error| PtyError::io("spawn PTY monitor thread", error))
+}
+
+/// Wakes the monitor when the child is likely to have exited.
+///
+/// `PtySession` only offers a non-blocking `try_wait`, so the monitor sleeps
+/// until the reader hits the end of output (the usual sign of a Unix child
+/// exit) or a kill is requested. While nothing is expected it re-checks every
+/// [`MONITOR_IDLE_CHECK`], which only matters for sessions whose output never
+/// ends (Windows ConPTY). While a kill is pending it re-checks every
+/// [`MONITOR_KILL_CHECK`] until the child is reaped.
+#[derive(Default)]
+struct MonitorSignal {
+    state: Mutex<MonitorState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct MonitorState {
+    check: bool,
+    killing_until: Option<Instant>,
+}
+
+/// Idle re-check period of the monitor; never shorter than one second.
+const MONITOR_IDLE_CHECK: Duration = Duration::from_secs(1);
+/// Re-check period while a kill is in flight.
+const MONITOR_KILL_CHECK: Duration = Duration::from_millis(15);
+/// How long a kill request keeps the short re-check period.
+const MONITOR_KILL_WINDOW: Duration = Duration::from_secs(5);
+
+impl MonitorSignal {
+    fn kick(&self) {
+        self.lock().check = true;
+        self.changed.notify_all();
+    }
+
+    fn expect_exit(&self) {
+        self.lock().killing_until = Some(Instant::now() + MONITOR_KILL_WINDOW);
+    }
+
+    fn wait(&self) {
+        let mut state = self.lock();
+        if state.check {
+            state.check = false;
+            return;
+        }
+        let period = match state.killing_until {
+            Some(until) if Instant::now() < until => MONITOR_KILL_CHECK,
+            _ => MONITOR_IDLE_CHECK,
+        };
+        let (mut state, _) = self
+            .changed
+            .wait_timeout_while(state, period, |state| !state.check)
+            .unwrap_or_else(|err| err.into_inner());
+        state.check = false;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MonitorState> {
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+/// Wake callback shared by the reader and monitor threads.
+#[derive(Clone, Default)]
+struct WakeSlot(Arc<Mutex<Option<Wake>>>);
+
+impl WakeSlot {
+    fn set(&self, wake: Wake) {
+        *self.0.lock().unwrap_or_else(|err| err.into_inner()) = Some(wake);
+    }
+
+    fn get(&self) -> Option<Wake> {
+        self.0.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+
+    /// Call the callback with the slot's lock released.
+    fn call(&self) {
+        if let Some(wake) = self.get() {
+            wake();
+        }
+    }
 }
 
 fn spawn_writer(

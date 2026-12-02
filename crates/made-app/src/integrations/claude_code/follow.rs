@@ -169,35 +169,114 @@ fn regular_file_len(path: &Path) -> Option<u64> {
         .map(|meta| meta.len())
 }
 
+/// How often the watcher's thread looks for an exited session process.
+const LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often the watcher's thread reads the spool while no Claude Code
+/// session is live in the tab: nothing is expected, so it looks no faster
+/// than the idle bound of RE-08.
+const QUIET_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long after the user submits input in a tab that has no session yet the
+/// spool is still read at the fast interval: the input may have started one.
+const EXPECTING: Duration = Duration::from_secs(10);
+
+/// What the UI hands the watcher's thread to check, and what it hands back.
+#[derive(Debug, Default)]
+struct Liveness {
+    /// The processes the tab's sessions are anchored on.
+    anchors: Mutex<Vec<u32>>,
+    /// A rejected directory waits for a retry on the next check.
+    retry: AtomicBool,
+    /// The thread found something for the UI's check to act on.
+    due: AtomicBool,
+    /// No Claude Code is live in the tab, as the UI last reported.
+    quiet: AtomicBool,
+    /// Until when input the user submitted may have started a session.
+    expecting: Mutex<Option<Instant>>,
+}
+
+impl Liveness {
+    /// How long the thread parks between two reads of the spool.
+    fn interval(&self, fast: Duration) -> Duration {
+        let expecting = self
+            .expecting
+            .lock()
+            .ok()
+            .and_then(|until| *until)
+            .is_some_and(|until| Instant::now() < until);
+        if self.quiet.load(Ordering::Acquire) && !expecting {
+            fast.max(QUIET_INTERVAL)
+        } else {
+            fast
+        }
+    }
+
+    /// Whether the UI's check has work: a process exited, or a retry waits.
+    fn needs_check(&self) -> bool {
+        if self.retry.load(Ordering::Acquire) {
+            return true;
+        }
+        let anchors = self.anchors.lock().map(|a| a.clone()).unwrap_or_default();
+        if anchors.is_empty() {
+            return false;
+        }
+        let parents = made_platform::process_parent_map();
+        anchors.iter().any(|pid| !parents.contains_key(pid))
+    }
+}
+
 /// A [`SpoolReader`] polled on its own thread.
 ///
 /// The thread wakes every interval, reads new records and queues them; the UI
-/// thread only drains the queue. Dropping the watcher stops the thread.
+/// thread only drains the queue. While no Claude Code session is live in the
+/// tab (see [`Self::watch`]) the interval is at least a second. The same thread watches the processes the
+/// tab's sessions are anchored on. It wakes the window only when it has
+/// records, a process exited, or a rejected directory waits for its retry.
+/// Dropping the watcher stops the thread.
 #[derive(Debug)]
 pub struct SpoolWatcher {
     receiver: Receiver<Vec<Record>>,
     stop: Arc<AtomicBool>,
+    liveness: Arc<Liveness>,
     thread: Thread,
     handle: Option<JoinHandle<()>>,
 }
 
 impl SpoolWatcher {
-    /// Start polling `path` every `interval`. Records already in the file are
-    /// not applied.
-    pub fn spawn(path: impl Into<PathBuf>, interval: Duration) -> Self {
+    /// Start polling `path` every `interval`, calling `wake` when there is
+    /// something for the UI. Records already in the file are not applied.
+    pub fn spawn(
+        path: impl Into<PathBuf>,
+        interval: Duration,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
         let mut reader = SpoolReader::new(path);
         let (sender, receiver) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        let liveness = Arc::new(Liveness::default());
+        let worker_liveness = Arc::clone(&liveness);
         let handle = thread::Builder::new()
             .name("made-claude-spool".to_owned())
             .spawn(move || {
+                let mut next_check = Instant::now() + LIVENESS_INTERVAL;
                 while !worker_stop.load(Ordering::Acquire) {
                     let records = reader.poll();
-                    if !records.is_empty() && sender.send(records).is_err() {
-                        break;
+                    if !records.is_empty() {
+                        if sender.send(records).is_err() {
+                            break;
+                        }
+                        wake();
                     }
-                    thread::park_timeout(interval);
+                    if Instant::now() >= next_check {
+                        next_check = Instant::now() + LIVENESS_INTERVAL;
+                        if worker_liveness.needs_check() {
+                            worker_liveness.due.store(true, Ordering::Release);
+                            wake();
+                        }
+                    }
+                    thread::park_timeout(worker_liveness.interval(interval));
                 }
             })
             .ok();
@@ -207,6 +286,7 @@ impl SpoolWatcher {
         Self {
             receiver,
             stop,
+            liveness,
             thread,
             handle,
         }
@@ -219,6 +299,33 @@ impl SpoolWatcher {
             records.extend(batch);
         }
         records
+    }
+
+    /// Tell the thread what to watch: the session anchors, whether a
+    /// rejected directory waits for a retry, and whether Claude Code is live
+    /// in the tab, which is what makes it read the spool at the fast interval.
+    pub fn watch(&self, anchors: Vec<u32>, retry: bool, live: bool) {
+        if let Ok(mut slot) = self.liveness.anchors.lock() {
+            *slot = anchors;
+        }
+        self.liveness.retry.store(retry, Ordering::Release);
+        if self.liveness.quiet.swap(!live, Ordering::AcqRel) && live {
+            self.thread.unpark();
+        }
+    }
+
+    /// Read at the fast interval for a while: the user submitted input in a
+    /// tab with no session, and it may have started one.
+    pub fn expect_session(&self) {
+        if let Ok(mut until) = self.liveness.expecting.lock() {
+            *until = Some(Instant::now() + EXPECTING);
+        }
+        self.thread.unpark();
+    }
+
+    /// Whether the thread asked for a check since the last call.
+    pub fn take_check_due(&self) -> bool {
+        self.liveness.due.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -463,9 +570,13 @@ pub struct TabSpool {
 
 impl TabSpool {
     /// Create `tab_id`'s spool in `instance` and start polling it.
-    pub fn open(instance: Arc<SpoolInstance>, tab_id: &str) -> io::Result<Self> {
+    pub fn open(
+        instance: Arc<SpoolInstance>,
+        tab_id: &str,
+        wake: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
         let path = instance.create_spool(tab_id)?;
-        let watcher = SpoolWatcher::spawn(path.clone(), SPOOL_POLL_INTERVAL);
+        let watcher = SpoolWatcher::spawn(path.clone(), SPOOL_POLL_INTERVAL, wake);
         Ok(Self {
             instance,
             tab_id: tab_id.to_owned(),
@@ -482,6 +593,21 @@ impl TabSpool {
     /// Records read since the last call.
     pub fn drain(&self) -> Vec<Record> {
         self.watcher.drain()
+    }
+
+    /// See [`SpoolWatcher::watch`].
+    pub fn watch(&self, anchors: Vec<u32>, retry: bool, live: bool) {
+        self.watcher.watch(anchors, retry, live);
+    }
+
+    /// See [`SpoolWatcher::expect_session`].
+    pub fn expect_session(&self) {
+        self.watcher.expect_session();
+    }
+
+    /// See [`SpoolWatcher::take_check_due`].
+    pub fn take_check_due(&self) -> bool {
+        self.watcher.take_check_due()
     }
 }
 
@@ -931,6 +1057,11 @@ impl ClaudeTab {
         self.sessions
             .retain(|session| parent_of(session.anchor).is_some());
         self.sessions.len() != before
+    }
+
+    /// The processes this tab's sessions are anchored on.
+    pub fn anchors(&self) -> Vec<u32> {
+        self.sessions.iter().map(|session| session.anchor).collect()
     }
 
     /// Whether the tab's directly launched Claude Code child is running. A

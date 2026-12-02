@@ -28,6 +28,7 @@ use crate::{
     security::{EVENT_QUEUE_CAPACITY, EVENT_QUEUE_RESERVED_SLOTS, MAX_UNAUTH_EVENT_NOTICES},
     server::BridgeEvent,
     state::SessionSnapshot,
+    Wake,
 };
 
 /// Retention priority of a queued event.
@@ -134,6 +135,7 @@ pub(crate) struct EventQueue {
     droppable_budget: usize,
     state: Mutex<QueueState>,
     wake: Condvar,
+    waker: Mutex<Option<Wake>>,
 }
 
 impl EventQueue {
@@ -145,6 +147,21 @@ impl EventQueue {
             droppable_budget: capacity.saturating_sub(reserved),
             state: Mutex::new(QueueState::default()),
             wake: Condvar::new(),
+            waker: Mutex::new(None),
+        }
+    }
+
+    /// Sets the callback called after each queued event.
+    pub(crate) fn set_waker(&self, wake: Wake) {
+        *lock(&self.waker) = Some(wake);
+    }
+
+    /// Wakes a blocked consumer and calls the waker, with no lock held.
+    fn announce(&self) {
+        self.wake.notify_one();
+        let waker = lock(&self.waker).clone();
+        if let Some(waker) = waker {
+            waker();
         }
     }
 
@@ -188,7 +205,7 @@ impl EventQueue {
             event,
         });
         drop(state);
-        self.wake.notify_one();
+        self.announce();
     }
 
     /// Queue an authenticated protocol error.
@@ -211,7 +228,7 @@ impl EventQueue {
             event,
         });
         drop(state);
-        self.wake.notify_one();
+        self.announce();
     }
 
     /// Queue a state snapshot, replacing any pending snapshot for `epoch`.
@@ -234,7 +251,7 @@ impl EventQueue {
             entry.event = BridgeEvent::State(snapshot);
             state.coalesced += 1;
             drop(state);
-            self.wake.notify_one();
+            self.announce();
             return;
         }
 
@@ -260,7 +277,7 @@ impl EventQueue {
             event: BridgeEvent::State(snapshot),
         });
         drop(state);
-        self.wake.notify_one();
+        self.announce();
     }
 
     /// Queue a best-effort event such as a focus result.
@@ -276,7 +293,7 @@ impl EventQueue {
             event,
         });
         drop(state);
-        self.wake.notify_one();
+        self.announce();
     }
 
     /// Queue an unauthenticated notice. Unauthenticated traffic has a small
@@ -296,7 +313,7 @@ impl EventQueue {
             event,
         });
         drop(state);
-        self.wake.notify_one();
+        self.announce();
     }
 
     pub(crate) fn try_recv(&self) -> Result<BridgeEvent, std::sync::mpsc::TryRecvError> {

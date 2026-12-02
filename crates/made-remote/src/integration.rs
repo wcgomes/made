@@ -95,6 +95,10 @@ impl Integration {
     pub fn cancel(&mut self, request: u64) {
         self.focus.retain(|_, (id, _)| *id != request);
     }
+    /// Call `wake` after each bridge event is queued for [`Self::poll`].
+    pub fn set_wake(&self, wake: made_bridge::Wake) {
+        self.bridge.set_wake(wake);
+    }
     pub fn poll(&mut self) -> Vec<(Option<u64>, Operation)> {
         let mut result = Vec::new();
         for _ in 0..256 {

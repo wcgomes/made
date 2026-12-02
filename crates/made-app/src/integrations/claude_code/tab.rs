@@ -248,8 +248,9 @@ impl ClaudeTabState {
 
     fn open_spool(ctx: &mut LaunchCtx<'_>) -> Option<TabSpool> {
         let temp_dir = ctx.paths?.temp_dir.clone();
-        let opened =
-            shared_instance(&temp_dir).and_then(|instance| TabSpool::open(instance, ctx.pane_id));
+        let wake = ctx.wake.callback();
+        let opened = shared_instance(&temp_dir)
+            .and_then(|instance| TabSpool::open(instance, ctx.pane_id, move || wake()));
         match opened {
             Ok(spool) => Some(spool),
             Err(error) => {
@@ -391,8 +392,9 @@ impl TabState for ClaudeTabState {
         // queued until the terminal process is known. A remote tab's sessions
         // are owned and checked on its server, never against host processes.
         let tick_due = !io.remote
-            && now.saturating_duration_since(runtime.liveness_checked_at)
-                >= CLAUDE_LIVENESS_INTERVAL;
+            && (runtime.spool.as_ref().is_some_and(TabSpool::take_check_due)
+                || now.saturating_duration_since(runtime.liveness_checked_at)
+                    >= CLAUDE_LIVENESS_INTERVAL);
         let records = if runtime.tab.root_known() {
             runtime
                 .spool
@@ -463,6 +465,18 @@ impl TabState for ClaudeTabState {
             return TabReport::default();
         }
         let directory = runtime.tab.directory().map(PathBuf::from);
+        if let Some(spool) = runtime.spool.as_ref() {
+            // The spool's thread checks for exited processes and wakes the
+            // window; a rejected directory is retried at its next check.
+            spool.watch(
+                runtime.tab.anchors(),
+                directory.is_some() && directory == runtime.rejected_directory,
+                runtime.tab.present(),
+            );
+            if submitted {
+                spool.expect_session();
+            }
+        }
         if directory == runtime.applied_directory {
             return TabReport::default();
         }

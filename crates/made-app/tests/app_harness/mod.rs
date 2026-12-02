@@ -37,6 +37,8 @@ pub struct AppHarness {
     pub height: f32,
     pub time: f64,
     pub commands: Vec<egui::ViewportCommand>,
+    /// OS focus reported for the window; `None` reports nothing.
+    pub window_focused: Option<bool>,
 }
 
 impl AppHarness {
@@ -50,6 +52,7 @@ impl AppHarness {
             height,
             time: 0.0,
             commands: Vec::new(),
+            window_focused: None,
         }
     }
 
@@ -73,7 +76,7 @@ impl AppHarness {
     pub fn render_events(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
         self.model.logic(&self.ctx);
         self.time += 1.0 / 60.0;
-        let raw = egui::RawInput {
+        let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(self.width, self.height),
@@ -82,6 +85,12 @@ impl AppHarness {
             events,
             ..Default::default()
         };
+        if let Some(focused) = self.window_focused {
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .focused = Some(focused);
+        }
         let mut output = self.ctx.run_ui(raw, |ui| self.model.ui(ui));
         output.textures_delta.clear();
         self.commands.extend(viewport_commands(&output));

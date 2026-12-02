@@ -46,6 +46,7 @@ pub(crate) use made_remote::claude::{background_cwd_for_name, cwd_for_pid, norma
 pub use made_remote::claude::{parse_agents, AgentCwd};
 
 use crate::integrations::CLAUDE_CODE;
+use crate::wake::AppWake;
 
 /// When the runs of one burst are due, measured from its [`trigger`].
 const BURST: [Duration; 3] = [
@@ -97,6 +98,9 @@ struct Poller {
     /// waited for. No run starts before it has ended.
     reader: Option<ChildPipe>,
     snapshot: Option<Arc<AgentSnapshot>>,
+    /// The window to wake when a run changes the snapshot: the one that
+    /// triggered the burst. Tabs read the snapshot during a frame only.
+    wake: Option<AppWake>,
 }
 
 static POLLER: Mutex<Poller> = Mutex::new(Poller {
@@ -107,6 +111,7 @@ static POLLER: Mutex<Poller> = Mutex::new(Poller {
     worker: None,
     reader: None,
     snapshot: None,
+    wake: None,
 });
 
 /// Bumped by [`shutdown`]. A worker runs only while the generation it started
@@ -143,6 +148,10 @@ pub(crate) fn latest() -> Option<Arc<AgentSnapshot>> {
 /// the command.
 pub(crate) fn trigger() -> u64 {
     let mut poller = poller();
+    let wake = crate::wake::ambient();
+    if wake.is_bound() {
+        poller.wake = Some(wake);
+    }
     poller.burst += 1;
     let burst = poller.burst;
     schedule_burst(&mut poller.due, Instant::now());
@@ -242,7 +251,21 @@ fn work(generation: u64) {
             Ok(Some((started_at, burst))) => {
                 let mut reader = None;
                 let entries = run_agents(&mut reader, &stop);
-                if !publish(&mut poller(), &stop, reader, entries, started_at, burst) {
+                // The window is woken after the lock is released: a tab reads
+                // the snapshot only in a frame, and the run ended after the
+                // output that triggered it.
+                let (keep, wake) = {
+                    let mut poller = poller();
+                    let before = poller.snapshot.clone();
+                    let keep = publish(&mut poller, &stop, reader, entries, started_at, burst);
+                    let changed =
+                        keep && snapshot_changed(before.as_deref(), poller.snapshot.as_deref());
+                    (keep, changed.then(|| poller.wake.clone()).flatten())
+                };
+                if let Some(wake) = wake {
+                    wake.wake();
+                }
+                if !keep {
                     return;
                 }
             }
@@ -273,6 +296,17 @@ fn publish(
         }));
     }
     true
+}
+
+/// Whether a tab that applied `before` has something new in `after`: any
+/// later run, even with the same entries, since a listing counts only if its
+/// run started after the session's last hook-driven move.
+fn snapshot_changed(before: Option<&AgentSnapshot>, after: Option<&AgentSnapshot>) -> bool {
+    match (before, after) {
+        (_, None) => false,
+        (Some(before), Some(after)) => before.started_at != after.started_at,
+        (None, Some(_)) => true,
+    }
 }
 
 /// Sleep for `duration`, or until `stop` answers yes.
@@ -709,6 +743,7 @@ mod tests {
             worker: None,
             reader: None,
             snapshot: None,
+            wake: None,
         };
         // The output pipe of a child that printed a few bytes and exited.
         let pipe = || {

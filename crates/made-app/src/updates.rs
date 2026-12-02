@@ -15,6 +15,8 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::wake::AppWake;
+
 /// Interval between automatic checks while Made runs.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -167,6 +169,9 @@ pub struct UpdateScheduler {
     busy: bool,
     events: Vec<UpdateEvent>,
     disabled_reason: Option<UpdateStatus>,
+    /// Wakes the window when the worker has an outcome; the app binds it to
+    /// its window.
+    wake: AppWake,
 }
 
 impl UpdateScheduler {
@@ -189,6 +194,7 @@ impl UpdateScheduler {
             busy: false,
             events: Vec::new(),
             disabled_reason: Some(status),
+            wake: AppWake::new(),
         }
     }
 
@@ -199,9 +205,11 @@ impl UpdateScheduler {
         let restart_guard = capability.restart_guard();
         let (commands, inbox) = mpsc::channel::<Command>();
         let (outbox, outcomes) = mpsc::channel::<Outcome>();
+        let wake = AppWake::new();
+        let worker_wake = wake.clone();
         let spawned = thread::Builder::new()
             .name("made-updates".into())
-            .spawn(move || worker(capability, inbox, outbox));
+            .spawn(move || worker(capability, inbox, outbox, worker_wake));
         let worker = spawned.ok().map(|_| (commands, outcomes));
         let mut scheduler = Self {
             worker,
@@ -214,6 +222,7 @@ impl UpdateScheduler {
             busy: false,
             events: Vec::new(),
             disabled_reason: None,
+            wake,
         };
         scheduler.send(Job::Kept);
         scheduler
@@ -225,6 +234,21 @@ impl UpdateScheduler {
                 self.busy = true;
             }
         }
+    }
+
+    /// The handle the worker wakes the window with. Bind it to the window's
+    /// context; until then the worker's outcomes wait for the next frame.
+    pub fn wake(&self) -> &AppWake {
+        &self.wake
+    }
+
+    /// When the next automatic check is due, if one is scheduled and nothing
+    /// is running: the window needs a frame then. Work in progress wakes the
+    /// window itself when it ends.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        (self.available() && self.automatic && !self.busy)
+            .then_some(self.next_check)
+            .flatten()
     }
 
     /// Whether this build can update at all.
@@ -430,6 +454,7 @@ fn worker(
     mut capability: Box<dyn UpdateCapability>,
     inbox: Receiver<Command>,
     outbox: Sender<Outcome>,
+    wake: AppWake,
 ) {
     for command in inbox {
         let outcome = match command {
@@ -443,6 +468,7 @@ fn worker(
         if outbox.send(outcome).is_err() {
             return;
         }
+        wake.wake();
     }
 }
 

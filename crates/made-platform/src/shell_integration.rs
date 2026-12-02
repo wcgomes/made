@@ -398,7 +398,21 @@ pub struct CwdReportSink {
     socket: std::os::unix::net::UnixDatagram,
     directory: PathBuf,
     path: PathBuf,
+    /// Set by [`CwdReportSink::set_wake`]: a thread receives the reports.
+    reader: Option<CwdReader>,
 }
+
+/// The thread that receives reports for a sink with a wake callback.
+#[cfg(unix)]
+struct CwdReader {
+    /// The latest valid report not yet taken by `poll`.
+    latest: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Callback a sink's thread calls right after it queues something for the
+/// owner's `poll`. It must be cheap and must not block.
+pub type SinkWake = std::sync::Arc<dyn Fn() + Send + Sync>;
 /// AF_UNIX `sockaddr_un.sun_path` holds 104 bytes on macOS and 108 on Linux,
 /// terminator included. 103 is the strictest portable endpoint-path budget.
 #[cfg(unix)]
@@ -525,7 +539,51 @@ impl CwdReportSink {
             socket,
             directory,
             path,
+            reader: None,
         })
+    }
+    /// Receive reports on a thread of the sink's own, which calls `wake` after
+    /// each valid report, so the owner can sleep until there is one instead
+    /// of polling. [`Self::poll`] then returns the latest report since the
+    /// previous poll. Without it the sink starts no thread and `poll` reads
+    /// the socket. A second call does nothing.
+    pub fn set_wake(&mut self, wake: SinkWake) -> std::io::Result<()> {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        if self.reader.is_some() {
+            return Ok(());
+        }
+        let socket = self.socket.try_clone()?;
+        // The clone shares the socket: from now on only the thread receives.
+        socket.set_nonblocking(false)?;
+        let latest = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (thread_latest, thread_stop) = (Arc::clone(&latest), Arc::clone(&stop));
+        std::thread::Builder::new()
+            .name("made-cwd-sink".to_owned())
+            .spawn(move || {
+                let mut bytes = [0; 4097];
+                loop {
+                    let received = socket.recv(&mut bytes);
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match received {
+                        Ok(n) if n <= 4096 && valid_report(&bytes[..n]) => {
+                            *thread_latest
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) =
+                                Some(bytes[..n].to_vec());
+                            wake();
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            })?;
+        self.reader = Some(CwdReader { latest, stop });
+        Ok(())
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -533,6 +591,13 @@ impl CwdReportSink {
     /// Bounded work, returns latest report. The caller must validate the real
     /// directory on this authority before publishing it as shell cwd.
     pub fn poll(&self) -> std::io::Result<Option<Vec<u8>>> {
+        if let Some(reader) = &self.reader {
+            return Ok(reader
+                .latest
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take());
+        }
         let mut latest = None;
         let mut bytes = [0; 4097];
         for _ in 0..32 {
@@ -551,6 +616,16 @@ impl CwdReportSink {
 #[cfg(unix)]
 impl Drop for CwdReportSink {
     fn drop(&mut self) {
+        if let Some(reader) = &self.reader {
+            // Wake the thread out of its receive so it sees the stop: an
+            // empty datagram while the endpoint still exists, and a shutdown.
+            reader.stop.store(true, Ordering::Release);
+            if let Ok(sender) = std::os::unix::net::UnixDatagram::unbound() {
+                let _ = sender.set_nonblocking(true);
+                let _ = sender.send_to(&[], &self.path);
+            }
+            let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        }
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_dir(&self.directory);
     }
@@ -578,6 +653,11 @@ impl CwdReportSink {
 
     pub fn poll(&self) -> std::io::Result<Option<Vec<u8>>> {
         Ok(None)
+    }
+
+    /// No report ever arrives, so `wake` is never called.
+    pub fn set_wake(&mut self, _wake: SinkWake) -> std::io::Result<()> {
+        Ok(())
     }
 }
 fn write_bootstrap(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {

@@ -912,6 +912,7 @@ impl RenderedView {
         let text = self.source.clone();
         let key = self.key;
         let kind = self.kind;
+        let wake = crate::wake::ambient();
         let started = Pool::submit(&PARSER_POOL, self.serial, move || {
             let mut document = match kind {
                 MarkupKind::Markdown => parse_markdown(&text, key),
@@ -924,6 +925,7 @@ impl RenderedView {
             document.footnotes = Vec::new();
             // A result nobody waits for any more is dropped here.
             drop(sender.send(Arc::new(Content { document, flow })));
+            wake.wake();
         });
         if started {
             self.job = Some(ParseJob { key, receiver });
@@ -1145,8 +1147,11 @@ impl RenderedView {
     pub fn ui(&mut self, ui: &mut Ui, params: &RenderedParams) -> RenderedOutput {
         let mut output = RenderedOutput::default();
         self.poll();
-        if self.is_parsing() || self.is_highlighting() {
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        // A parse and the colors of the code wake the window when they are
+        // done; an edit's debounce ends at a deadline.
+        if let Some(due) = self.due {
+            ui.ctx()
+                .request_repaint_after(due.saturating_duration_since(Instant::now()));
         }
         let mut outer = ui.available_rect_before_wrap();
         ui.painter().rect_filled(outer, 0.0, theme::BG_CARD);
@@ -3708,6 +3713,7 @@ impl RenderedView {
         let alive = Arc::downgrade(&wanted_until);
         let left = HIGHLIGHT_TOTAL.saturating_sub(self.highlight_spent);
         let limit = HIGHLIGHT_TIME_LIMIT.min(left);
+        let wake = crate::wake::ambient();
         let spawned = std::thread::Builder::new()
             .name("made-markup-highlight".to_owned())
             .spawn(move || {
@@ -3717,6 +3723,7 @@ impl RenderedView {
                 let done = highlight_batch(&content.flow, &wanted, limit, &mut elapsed, &alive);
                 // The view may be gone already.
                 drop(sender.send((done, began.elapsed())));
+                wake.wake();
             });
         if spawned.is_ok() {
             self.highlight_job = Some(HighlightJob {

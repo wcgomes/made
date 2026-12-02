@@ -9,7 +9,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -900,6 +900,49 @@ impl fmt::Debug for SshEvent {
     }
 }
 
+/// Ends a [`SshProcess::wait`] early. The threads that serve ssh's pipes and
+/// watch its exit fire it; so may anyone with work for the waiting thread.
+#[derive(Clone, Default)]
+pub struct SshSignal(Arc<(Mutex<u64>, Condvar)>);
+impl fmt::Debug for SshSignal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SshSignal")
+    }
+}
+impl SshSignal {
+    pub fn notify(&self) {
+        let (count, ready) = &*self.0;
+        if let Ok(mut count) = count.lock() {
+            *count = count.wrapping_add(1);
+        }
+        ready.notify_all();
+    }
+    /// Blocks until the signal fires after the count in `seen`, or `timeout`
+    /// passes, and records the count it saw. A signal fired since the last
+    /// wait that shares `seen` ends this one at once.
+    pub fn wait(&self, seen: &mut u64, timeout: Duration) {
+        let (count, ready) = &*self.0;
+        let Ok(mut current) = count.lock() else {
+            return;
+        };
+        let deadline = Instant::now().checked_add(timeout);
+        while *current == *seen {
+            let left = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                None => timeout,
+            };
+            if left.is_zero() {
+                break;
+            }
+            current = match ready.wait_timeout(current, left) {
+                Ok((current, _)) => current,
+                Err(_) => return,
+            };
+        }
+        *seen = *current;
+    }
+}
+
 /// Bytes of ssh's own diagnostics kept for a failed live connection.
 const STDERR_TAIL_BYTES: usize = 512;
 
@@ -917,6 +960,11 @@ const EXIT_OUTPUT_QUIET: Duration = Duration::from_secs(2);
 
 /// The longest that such a process can put off the report of the exit.
 const EXIT_OUTPUT_CEILING: Duration = Duration::from_secs(10);
+
+/// How often [`SshProcess::wait`] looks for an askpass prompt before ssh's
+/// first output, and for its exit where that cannot be watched: neither
+/// fires the signal.
+const UNSIGNALLED_POLL: Duration = Duration::from_millis(50);
 
 /// When ssh was found to have exited, and when output last came.
 struct Exit {
@@ -945,6 +993,13 @@ pub struct SshProcess {
     pending: Option<SshEvent>,
     stderr: Arc<Mutex<StderrSlot>>,
     changed_prompt: bool,
+    signal: SshSignal,
+    /// The count of `signal` the last [`Self::wait`] saw.
+    seen: u64,
+    /// Whether ssh wrote anything yet. Askpass prompts come before.
+    output_seen: bool,
+    /// Whether a thread fires `signal` when ssh exits.
+    exit_watched: bool,
     #[cfg(windows)]
     job: Option<crate::windows::ProcessJob>,
 }
@@ -1011,6 +1066,10 @@ impl SshProcess {
             failure: None,
         }));
         let stderr_state = stderr_slot.clone();
+        let signal = SshSignal::default();
+        let exit_watched = watch_exit(&child, signal.clone());
+        let (write_signal, read_signal, stderr_signal) =
+            (signal.clone(), signal.clone(), signal.clone());
         thread::spawn(move || {
             while let Ok(bytes) = rx.recv() {
                 if stop.load(Ordering::Acquire) {
@@ -1018,35 +1077,38 @@ impl SshProcess {
                 }
                 if stdin.write_all(&bytes).and_then(|_| stdin.flush()).is_err() {
                     let _ = errors.try_send(Queued::WriteFailed);
+                    write_signal.notify();
                     break;
                 }
             }
         });
         thread::spawn(move || {
+            let send = |event| {
+                let sent = tx.send(Queued::Output(event)).is_ok();
+                read_signal.notify();
+                sent
+            };
             let mut buffer = vec![0; SSH_CHUNK_BYTES];
             loop {
                 match stdout.read(&mut buffer) {
                     Ok(0) => {
-                        let _ = tx.send(Queued::Output(SshEvent::Eof));
+                        send(SshEvent::Eof);
                         break;
                     }
                     Ok(n) => {
-                        if tx
-                            .send(Queued::Output(SshEvent::Data(buffer[..n].to_vec())))
-                            .is_err()
-                        {
+                        if !send(SshEvent::Data(buffer[..n].to_vec())) {
                             break;
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => {
-                        let _ = tx.send(Queued::Output(SshEvent::Failed(SshFailure::io())));
+                        send(SshEvent::Failed(SshFailure::io()));
                         break;
                     }
                 }
             }
         });
-        thread::spawn(move || drain_stderr(stderr, &stderr_state));
+        thread::spawn(move || drain_stderr(stderr, &stderr_state, &stderr_signal));
         Ok(Self {
             child: Some(child),
             input: Some(input),
@@ -1060,6 +1122,10 @@ impl SshProcess {
             pending: None,
             stderr: stderr_slot,
             changed_prompt: false,
+            signal,
+            seen: 0,
+            output_seen: false,
+            exit_watched,
             #[cfg(windows)]
             job: Some(job),
         })
@@ -1149,11 +1215,19 @@ impl SshProcess {
                 if let Some(exit) = &mut self.exit {
                     exit.output = Instant::now();
                 }
+                // Output is the remote command's: authentication is over and,
+                // with ControlMaster and UpdateHostKeys off, ssh asks nothing
+                // more. The askpass broker stops listening for prompts.
+                if !self.output_seen {
+                    self.output_seen = true;
+                    self.prompts.cancel();
+                }
                 return Some(event);
             }
             // What cannot be written to an ssh that ended says nothing: its exit
-            // does, after the output that may be queued behind this.
-            Ok(Queued::WriteFailed) if self.has_exited() => return None,
+            // does, after the output that may be queued behind this. That
+            // output is read now: [`Self::wait`] is not told of it again.
+            Ok(Queued::WriteFailed) if self.has_exited() => return self.poll(),
             Ok(Queued::WriteFailed) => return Some(SshEvent::Failed(SshFailure::io())),
             Err(_) => {}
         }
@@ -1184,6 +1258,36 @@ impl SshProcess {
             }
             Ok(None) => None,
         }
+    }
+    /// Blocks until [`Self::poll`] may have something new to report,
+    /// [`Self::signal`] fires, or `timeout` passes. What `poll` left queued is
+    /// not news: call `poll` until it returns `None` before waiting. Waits are
+    /// shortened to the connect deadline and the moment an exit may be
+    /// reported, and are bounded by [`UNSIGNALLED_POLL`] before ssh's first
+    /// output, when an askpass prompt can come without a signal.
+    pub fn wait(&mut self, timeout: Duration) {
+        if self.pending.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let mut timeout = timeout;
+        if !self.finished {
+            let mut bound = |at: Instant| timeout = timeout.min(at.saturating_duration_since(now));
+            if let Some(deadline) = self.deadline {
+                bound(deadline);
+            }
+            if let Some(exit) = &self.exit {
+                bound((exit.output + EXIT_OUTPUT_QUIET).min(exit.at + EXIT_OUTPUT_CEILING));
+            }
+            if !self.output_seen || !self.exit_watched {
+                bound(now + UNSIGNALLED_POLL);
+            }
+        }
+        self.signal.wait(&mut self.seen, timeout);
+    }
+    /// Fires to end a [`Self::wait`] early, from any thread.
+    pub fn signal(&self) -> SshSignal {
+        self.signal.clone()
     }
     /// The last lines ssh itself wrote to stderr, control characters removed
     /// and bounded. For the local diagnostics log only, and only for a
@@ -1399,7 +1503,7 @@ fn ensure_trust_file(options: &SshOptions) -> Result<(), SshFailure> {
     }
 }
 
-fn drain_stderr(mut stderr: impl Read, slot: &Mutex<StderrSlot>) {
+fn drain_stderr(mut stderr: impl Read, slot: &Mutex<StderrSlot>, signal: &SshSignal) {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -1420,6 +1524,7 @@ fn drain_stderr(mut stderr: impl Read, slot: &Mutex<StderrSlot>) {
                         guard.terminal = true;
                         guard.failure = Some(SshFailure::changed_host_key());
                     }
+                    signal.notify();
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -1440,6 +1545,53 @@ fn drain_stderr(mut stderr: impl Read, slot: &Mutex<StderrSlot>) {
         guard.terminal =
             guard.failure.as_ref().map(SshFailure::kind) == Some(SshFailureKind::ChangedHostKey);
     }
+    signal.notify();
+}
+
+/// Fires `signal` once `child` has exited, without reaping it: [`Child`]
+/// still does. False when no thread could be set to watch.
+#[cfg(unix)]
+fn watch_exit(child: &Child, signal: SshSignal) -> bool {
+    let pid: libc::id_t = child.id();
+    thread::Builder::new()
+        .spawn(move || {
+            loop {
+                // SAFETY: `info` is a valid out-pointer. WNOWAIT leaves the
+                // child waitable, so `Child` still reaps it and owns its status.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let result = unsafe {
+                    libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT)
+                };
+                if result == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    break;
+                }
+            }
+            signal.notify();
+        })
+        .is_ok()
+}
+
+/// Fires `signal` once `child` has exited. A duplicate of the process handle
+/// is waited on, so `Child` keeps its own.
+#[cfg(windows)]
+fn watch_exit(child: &Child, signal: SshSignal) -> bool {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    let Ok(process) = child.as_handle().try_clone_to_owned() else {
+        return false;
+    };
+    thread::Builder::new()
+        .spawn(move || {
+            // SAFETY: `process` is an owned, open process handle until dropped.
+            unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObject(
+                    process.as_raw_handle(),
+                    windows_sys::Win32::System::Threading::INFINITE,
+                );
+            }
+            drop(process);
+            signal.notify();
+        })
+        .is_ok()
 }
 
 fn signal_owned_process_group(pid: u32) {

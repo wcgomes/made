@@ -211,3 +211,42 @@ fn a_long_parent_falls_back_to_the_temp_root() {
     next_request(&mut sink).accept();
     assert!(finish(child).0);
 }
+
+/// With a wake callback, a helper's request wakes the owner and is waiting in
+/// the first poll after the wake; the answer still reaches the helper, and
+/// dropping the sink ends its threads.
+#[test]
+fn a_sink_with_a_wake_callback_wakes_its_owner_for_each_request() {
+    use std::sync::{mpsc, Arc, Mutex};
+    let temp = tempfile::tempdir().unwrap();
+    let mut sink = UrlRequestSink::new(temp.path()).unwrap();
+    let (woke, wakes) = mpsc::channel();
+    let woke = Mutex::new(woke);
+    sink.set_wake(Arc::new(move || {
+        let _ = woke.lock().unwrap().send(());
+    }))
+    .unwrap();
+    assert!(sink.poll().is_empty());
+    let token = UrlToken::generate().unwrap();
+    let child = helper(
+        Some(sink.socket_path()),
+        Some(token.as_str()),
+        &["https://example.com/wake"],
+    );
+    wakes.recv_timeout(Duration::from_secs(5)).expect("no wake");
+    let request = sink.poll().into_iter().next().expect("the request woke");
+    assert!(token.matches(request.token()));
+    assert_eq!(request.url().as_str(), "https://example.com/wake");
+    request.accept();
+    let (ok, _) = finish(child);
+    assert!(ok, "an acknowledged request exits 0");
+    // A connection that never sends its request wakes nobody.
+    let idle = UnixStream::connect(sink.socket_path()).unwrap();
+    assert!(wakes.recv_timeout(Duration::from_millis(700)).is_err());
+    drop(idle);
+    drop(sink);
+    assert!(matches!(
+        wakes.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+}

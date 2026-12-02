@@ -3,6 +3,7 @@ use crate::{
     git::{refs_directory, resolve_git_dirs, GitDirs, GitRunner},
     git_diff::{DiffRequest, DiffText},
     protocol::*,
+    supervisor::{Bell, RingOnDrop},
 };
 use made_explorer::{
     file_ops::{FileOpDone, FileOpError, FileOps, NameRules},
@@ -14,11 +15,14 @@ use made_explorer::{
     save::{DiskState, SaveError},
     tree::{DirListing, EntryKind as TreeKind},
     watch::{FsWatcher, WatchEvent, WatchEventKind},
+    Wake,
 };
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// These lossless native conversions are platform capabilities, not display conversions.
@@ -93,6 +97,9 @@ enum Command {
 /// asynchronously (`Filesystem::poll_watch_results`).
 struct DirWatches {
     commands: mpsc::Sender<Command>,
+    /// Rung after each command, and when `commands` closes (declared after
+    /// it, so the thread finds the channel closed).
+    queued: RingOnDrop,
     events: mpsc::Receiver<Vec<WatchEvent>>,
     done: mpsc::Receiver<(u64, Result<(), ErrorCode>)>,
     tickets: Vec<(u64, Ticket)>,
@@ -156,6 +163,9 @@ pub struct Filesystem {
     pinned: Option<(u64, PathGuard)>,
     watches: Option<DirWatches>,
     dir_watch_limit: usize,
+    /// Called after a watcher queues something for `poll_change`,
+    /// `poll_watch_results` or `poll_changes`.
+    wake: Option<Wake>,
 }
 impl Filesystem {
     pub fn new(root: &RemotePath, generation: u64) -> Result<Self, ErrorCode> {
@@ -170,7 +180,14 @@ impl Filesystem {
             pinned: None,
             watches: None,
             dir_watch_limit: MAX_DIR_WATCHES,
+            wake: None,
         })
+    }
+    /// Call `wake` after any watcher of this filesystem queues an event or a
+    /// registration outcome.
+    pub fn with_wake(mut self, wake: Wake) -> Self {
+        self.wake = Some(wake);
+        self
     }
     /// Lower the number of `WatchDir` subscriptions held (never above
     /// `MAX_DIR_WATCHES`).
@@ -192,6 +209,7 @@ impl Filesystem {
             pinned: None,
             watches: None,
             dir_watch_limit: self.dir_watch_limit,
+            wake: None,
         }
     }
     pub fn generation(&self) -> u64 {
@@ -786,8 +804,12 @@ impl Filesystem {
             .guard
             .resolve_existing(native(path)?)
             .map_err(|_| ErrorCode::Unauthorized)?;
-        let watcher = FsWatcher::new_non_recursive(canonical, RootGeneration::new(self.generation))
-            .map_err(|_| ErrorCode::Unavailable)?;
+        let mut watcher =
+            FsWatcher::new_non_recursive(canonical, RootGeneration::new(self.generation))
+                .map_err(|_| ErrorCode::Unavailable)?;
+        if let Some(wake) = &self.wake {
+            watcher.set_wake(Arc::clone(wake));
+        }
         self.watcher = Some((path.clone(), watcher));
         Ok(())
     }
@@ -819,9 +841,10 @@ impl Filesystem {
         let root = RootGeneration::new(self.generation);
         let guard_root = self.guard.root().to_path_buf();
         let limit = self.dir_watch_limit;
+        let wake = self.wake.clone();
         let watches = self
             .watches
-            .get_or_insert_with(|| DirWatches::start(guard_root, root));
+            .get_or_insert_with(|| DirWatches::start(guard_root, root, wake));
         if let Some(existing) = watches.dirs.iter_mut().find(|d| &d.requested == path) {
             existing.request = request;
             return Ok(if existing.live {
@@ -1060,6 +1083,15 @@ impl Filesystem {
         }
         out
     }
+    /// When replaced directories are next looked for again, while any is.
+    pub fn next_rearm(&self) -> Option<Instant> {
+        let watches = self.watches.as_ref()?;
+        watches
+            .dirs
+            .iter()
+            .any(|dir| dir.dead && !dir.rearming)
+            .then(|| watches.rearm_checked + REARM_INTERVAL)
+    }
     /// Watch again the directories that were replaced: once a directory is
     /// back at the path (through the guard, so a replacement that leaves the
     /// root is refused) it is registered again and reported once.
@@ -1127,51 +1159,75 @@ impl Filesystem {
 }
 impl DirWatches {
     /// Start the watcher thread. It owns the platform watcher, runs the
-    /// registrations it is sent in order, and forwards the debounced events.
-    fn start(root: PathBuf, generation: RootGeneration) -> Self {
+    /// registrations it is sent in order, and forwards the debounced events,
+    /// calling `wake` after each. It sleeps until a command or an event comes.
+    fn start(root: PathBuf, generation: RootGeneration, wake: Option<Wake>) -> Self {
         let (commands, command_rx) = mpsc::channel::<Command>();
         let (event_tx, events) = mpsc::channel();
         let (done_tx, done) = mpsc::channel();
+        let queued = Arc::new(Bell::default());
+        let bell = Arc::clone(&queued);
+        let wake = move || {
+            if let Some(wake) = &wake {
+                wake();
+            }
+        };
         std::thread::spawn(move || {
             let mut watcher = FsWatcher::new_detached(&root, generation).ok();
+            if let Some(watcher) = watcher.as_mut() {
+                watcher.set_wake(bell.waker());
+            }
             loop {
-                match command_rx.recv_timeout(Duration::from_millis(20)) {
-                    Ok(Command::Watch { ticket, paths }) => {
-                        let outcome = match watcher.as_mut() {
-                            Some(watcher) => watcher.watch_paths(&paths).map_err(|error| {
-                                if error.is_resource_limit() {
-                                    ErrorCode::Limit
-                                } else {
-                                    ErrorCode::Unavailable
-                                }
-                            }),
-                            None => Err(ErrorCode::Unavailable),
-                        };
-                        if done_tx.send((ticket, outcome)).is_err() {
-                            break;
+                let command = match command_rx.try_recv() {
+                    Ok(command) => Some(command),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                };
+                let more = command.is_some();
+                if let Some(command) = command {
+                    let done = match command {
+                        Command::Watch { ticket, paths } => {
+                            let outcome = match watcher.as_mut() {
+                                Some(watcher) => watcher.watch_paths(&paths).map_err(|error| {
+                                    if error.is_resource_limit() {
+                                        ErrorCode::Limit
+                                    } else {
+                                        ErrorCode::Unavailable
+                                    }
+                                }),
+                                None => Err(ErrorCode::Unavailable),
+                            };
+                            (ticket, outcome)
                         }
+                        Command::Unwatch { ticket, path } => {
+                            if let Some(watcher) = watcher.as_mut() {
+                                watcher.unwatch_path(&path);
+                            }
+                            (ticket, Ok(()))
+                        }
+                    };
+                    if done_tx.send(done).is_err() {
+                        return;
                     }
-                    Ok(Command::Unwatch { ticket, path }) => {
-                        if let Some(watcher) = watcher.as_mut() {
-                            watcher.unwatch_path(&path);
-                        }
-                        if done_tx.send((ticket, Ok(()))).is_err() {
-                            break;
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    wake();
                 }
                 if let Some(watcher) = watcher.as_mut() {
                     let batch = watcher.poll_all();
-                    if !batch.is_empty() && event_tx.send(batch).is_err() {
-                        break;
+                    if !batch.is_empty() {
+                        if event_tx.send(batch).is_err() {
+                            return;
+                        }
+                        wake();
                     }
+                }
+                if !more {
+                    bell.wait(None);
                 }
             }
         });
         Self {
             commands,
+            queued: RingOnDrop(queued),
             events,
             done,
             tickets: Vec::new(),
@@ -1185,17 +1241,24 @@ impl DirWatches {
         }
     }
 
+    /// Send `command` to the watcher thread.
+    fn send(&self, command: Command) -> Result<(), ErrorCode> {
+        self.commands
+            .send(command)
+            .map_err(|_| ErrorCode::Unavailable)?;
+        self.queued.0.ring();
+        Ok(())
+    }
+
     /// Send a registration for `paths` and remember what it was for. Every
     /// path gains a holder; the platform watch ends with its last.
     fn register(&mut self, kind: Ticket, paths: Vec<(PathBuf, bool)>) -> Result<(), ErrorCode> {
         let ticket = self.next_ticket;
         self.next_ticket += 1;
-        self.commands
-            .send(Command::Watch {
-                ticket,
-                paths: paths.clone(),
-            })
-            .map_err(|_| ErrorCode::Unavailable)?;
+        self.send(Command::Watch {
+            ticket,
+            paths: paths.clone(),
+        })?;
         for (path, _) in paths {
             *self.holders.entry(path).or_insert(0) += 1;
         }
@@ -1209,19 +1272,15 @@ impl DirWatches {
         let unwatch = self.next_ticket;
         let watch = unwatch + 1;
         self.next_ticket += 2;
-        self.commands
-            .send(Command::Unwatch {
-                ticket: unwatch,
-                path: path.to_path_buf(),
-            })
-            .map_err(|_| ErrorCode::Unavailable)?;
+        self.send(Command::Unwatch {
+            ticket: unwatch,
+            path: path.to_path_buf(),
+        })?;
         self.tickets.push((unwatch, Ticket::Unwatch));
-        self.commands
-            .send(Command::Watch {
-                ticket: watch,
-                paths: vec![(path.to_path_buf(), false)],
-            })
-            .map_err(|_| ErrorCode::Unavailable)?;
+        self.send(Command::Watch {
+            ticket: watch,
+            paths: vec![(path.to_path_buf(), false)],
+        })?;
         self.tickets.push((watch, kind));
         Ok(())
     }
@@ -1239,7 +1298,6 @@ impl DirWatches {
         let ticket = self.next_ticket;
         self.next_ticket += 1;
         if self
-            .commands
             .send(Command::Unwatch {
                 ticket,
                 path: path.to_path_buf(),
@@ -1323,6 +1381,91 @@ impl DirWatches {
                 }
             }
         }
+    }
+}
+
+/// A watch on one plain file that nothing else announces (a hook spool or
+/// log): it rings `wake` after the file's directory reports a change to it,
+/// so its reader runs when there is something to read instead of on a timer.
+/// The platform watch is established on its own thread (macOS FSEvents can
+/// take seconds); until it is [`live`](Self::is_live), or if it never is, the
+/// reader keeps its slow fallback timer. Dropping the watch ends the thread.
+pub(crate) struct FileWatch {
+    state: Arc<FileWatchState>,
+}
+
+#[derive(Default)]
+struct FileWatchState {
+    stop: AtomicBool,
+    live: AtomicBool,
+    changed: AtomicBool,
+    bell: Arc<Bell>,
+}
+
+impl FileWatch {
+    /// Watch `file` (its directory must exist). `wake` is called once the
+    /// watch is established, so anything written before it is read, and after
+    /// each change to the file.
+    pub(crate) fn start(file: &Path, wake: Wake) -> Option<Self> {
+        let directory = file.parent()?.to_path_buf();
+        let name = file.file_name()?.to_os_string();
+        let state = Arc::new(FileWatchState::default());
+        let thread_state = Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("made-file-watch".into())
+            .spawn(move || Self::run(&thread_state, &directory, &name, &wake))
+            .ok()?;
+        Some(Self { state })
+    }
+
+    fn run(state: &FileWatchState, directory: &Path, name: &OsString, wake: &Wake) {
+        let generation = RootGeneration::new(1);
+        let Ok(mut watcher) = FsWatcher::new_detached(directory, generation) else {
+            return;
+        };
+        watcher.set_wake(state.bell.waker());
+        if watcher
+            .watch_paths(&[(directory.to_path_buf(), false)])
+            .is_err()
+        {
+            return;
+        }
+        state.changed.store(true, Ordering::Release);
+        state.live.store(true, Ordering::Release);
+        wake();
+        loop {
+            state.bell.wait(None);
+            if state.stop.load(Ordering::Acquire) {
+                return;
+            }
+            let touched = watcher.poll_all().iter().any(|event| {
+                event.is_rescan()
+                    || std::iter::once(&event.path)
+                        .chain(event.old_path.as_ref())
+                        .any(|path| path.file_name() == Some(name.as_os_str()))
+            });
+            if touched {
+                state.changed.store(true, Ordering::Release);
+                wake();
+            }
+        }
+    }
+
+    /// Whether the platform watch is established, so changes ring `wake`.
+    pub(crate) fn is_live(&self) -> bool {
+        self.state.live.load(Ordering::Acquire)
+    }
+
+    /// Whether the file may have changed since the last call.
+    pub(crate) fn take_changed(&self) -> bool {
+        self.state.changed.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl Drop for FileWatch {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Ordering::Release);
+        self.state.bell.ring();
     }
 }
 
