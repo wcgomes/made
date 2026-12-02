@@ -146,8 +146,11 @@ fn idle_tab(claude_spool: bool) {
     stream.write_all(&identity.authority.0).unwrap();
     stream.write_all(&identity.epoch.to_be_bytes()).unwrap();
     write_envelope(&mut stream, &first).expect("write open");
-    // The resnapshot is complete and the shell is at its prompt (`$ `), which
-    // it may have printed before the attach (into the resnapshot) or after.
+    // The resnapshot is complete and the shell is at its prompt, which it may
+    // have printed before the attach (into the resnapshot) or after. `PS1`
+    // from the environment is not authoritative: Debian's bash reads
+    // `/etc/bash.bashrc`, which replaces it (`# ` for root, as in the glibc
+    // 2.31 container).
     let printed = std::cell::RefCell::new(Vec::new());
     let resnapshot_done = std::cell::Cell::new(false);
     read_until(&mut stream, deadline, |operation| {
@@ -155,7 +158,11 @@ fn idle_tab(claude_spool: bool) {
             printed.borrow_mut().extend_from_slice(data.as_bytes());
             resnapshot_done.set(resnapshot_done.get() || *done);
         }
-        resnapshot_done.get() && printed.borrow().contains(&b'$')
+        resnapshot_done.get()
+            && printed
+                .borrow()
+                .windows(2)
+                .any(|window| window == b"$ " || window == b"# ")
     });
     // Let whatever the attach started settle, then watch the quiet tab.
     thread::sleep(Duration::from_millis(300));

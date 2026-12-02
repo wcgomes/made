@@ -1,6 +1,9 @@
 //! RE-03: output of a hidden local tab keeps being consumed but does not
 //! drive the window, and switching to the tab shows its latest output on the
 //! first frame.
+//!
+//! The producer is a POSIX shell loop typed into the tab, so this is Unix-only.
+#![cfg(unix)]
 
 #[allow(dead_code)] // shared by every app-level test binary; each uses a part
 mod app_harness;
