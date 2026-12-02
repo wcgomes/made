@@ -3758,7 +3758,6 @@ impl Workbench {
                 focus: scope.with("preview-focus"),
                 close: scope.with(("preview-action", "Close")),
                 refresh: scope.with(("preview-action", "Refresh")),
-                copy: scope.with(("preview-action", "Copy path")),
             },
             save: scope.with(("preview-action", "Save")),
             unsaved: scope.with("unsaved"),

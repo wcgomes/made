@@ -1,10 +1,11 @@
 //! Read-only git metadata and worktree indicator.
 //!
-//! Made observes worktrees; it never creates, removes, merges, or prunes them.
+//! Made observes worktrees and can delete a linked one; it never creates, moves,
+//! merges or prunes them.
 //! Every read goes through the closed [`GitCommand`] enum so the process
 //! surface is a fixed read-only allowlist. The only writes are the three
 //! branch operations of [`BRANCH_WRITE_ARGUMENTS`] (switch, create, safe
-//! delete) and the discard operations of [`DISCARD_WRITE_ARGUMENTS`] (restore
+//! delete), the unforced [`WORKTREE_REMOVE_ARGUMENTS`] and the discard operations of [`DISCARD_WRITE_ARGUMENTS`] (restore
 //! working-tree files, unstage), each started by an explicit user action.
 //! There is no API for an arbitrary git argument vector. The implementation, allowlist, and status
 //! parsers are re-exported from `made_remote::git`.
@@ -61,6 +62,9 @@ pub use made_remote::git_discard::{
     DISCARD_WRITE_ARGUMENTS, EMPTY_TREE_SHA1, EMPTY_TREE_SHA256,
 };
 pub use made_remote::git_recoverable::Recoverability as GitRecoverability;
+pub use made_remote::git_worktree::{
+    WorktreeRemoval, WORKTREE_DIRTY_MESSAGE, WORKTREE_REMOVE_ARGUMENTS,
+};
 
 use crate::open_workspace::{CountsState, GitState, WorktreeItem};
 
@@ -233,6 +237,15 @@ impl GitRunner {
             };
         }
         self.inner.write_branch_with(directory, write, control)
+    }
+
+    /// Delete the linked worktree at `worktree` of the repository at
+    /// `directory`, never forcing. Synchronous: the Open workspace screen runs
+    /// it on a thread. See
+    /// [`made_remote::git::GitRunner::remove_linked_worktree`].
+    pub fn remove_linked_worktree(&self, directory: &Path, worktree: &Path) -> WorktreeRemoval {
+        self.bounded()
+            .remove_linked_worktree(directory, worktree, &WriteControl::default())
     }
 
     /// Run one discard (restore working-tree files or unstage) in the

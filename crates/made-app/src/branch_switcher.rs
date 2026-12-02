@@ -19,7 +19,9 @@ use eframe::egui::{
     self, Align, CornerRadius, FontId, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder,
 };
 
-use crate::git_discard_view::{armed_button, fresh_press, Arming, IconButton, Ring};
+use crate::git_discard_view::{
+    armed_row_button, fade_row_glyph, row_button, row_button_reveal, Arming, RowButton,
+};
 use crate::sanitize::sanitize_display;
 use crate::theme;
 use crate::worktree::{
@@ -949,6 +951,27 @@ impl BranchSwitcher {
 
         // The right side: busy state, the confirmation, or the trash.
         let mut right = rect.right() - 4.0;
+        let slot = Rect::from_center_size(
+            egui::pos2(rect.right() - 4.0 - 12.0, rect.center().y),
+            egui::vec2(24.0, 24.0),
+        );
+        let check = slot.translate(egui::vec2(-26.0, 0.0));
+        let show_trash = !own
+            && !confirming
+            && name.is_some()
+            && (pointer_in_row || keyboard_in_row)
+            && !row.current
+            && busy.is_none()
+            && !self.shared_busy;
+        let trash_reveal = row_button_reveal(ui, id.with("trash"), show_trash);
+        let confirm_reveal = row_button_reveal(ui, id.with("confirm"), confirming && !own);
+        if !show_trash {
+            fade_row_glyph(ui, slot, theme::IconGlyph::Trash, trash_reveal);
+        }
+        if !confirming || own {
+            fade_row_glyph(ui, check, theme::IconGlyph::Check, confirm_reveal);
+            fade_row_glyph(ui, slot, theme::IconGlyph::Close, confirm_reveal);
+        }
         if own {
             let pending = busy.is_some_and(|running| running.pending);
             let text = if pending {
@@ -979,38 +1002,33 @@ impl BranchSwitcher {
         } else if confirming {
             if let Some(name) = name {
                 // Left to right, so Tab goes from check to x.
-                let width = 2.0 * 24.0 + 2.0;
-                let mut buttons = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(Rect::from_min_max(
-                            egui::pos2(rect.right() - 4.0 - width, rect.top()),
-                            egui::pos2(rect.right() - 4.0, rect.bottom()),
-                        ))
-                        .layout(egui::Layout::left_to_right(Align::Center)),
-                );
-                buttons.spacing_mut().item_spacing.x = 2.0;
-                let (check, _) =
-                    buttons.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::hover());
-                let confirmed = armed_button(
-                    &mut buttons,
-                    IconButton {
+                let confirmed = armed_row_button(
+                    ui,
+                    RowButton {
                         id: ids.confirm(name),
                         rect: check,
                         glyph: theme::IconGlyph::Check,
                         name: "Confirm delete",
-                        tooltip: "Confirm delete",
+                        tooltip: None,
+                        tone: theme::ACCENT,
                         enabled: !self.shared_busy,
-                        ring: Ring::Inside,
+                        reveal: confirm_reveal,
                     },
                     &name,
                     &mut self.arming,
                 );
-                let cancel = theme::icon_action_inside(
-                    &mut buttons,
-                    ids.cancel(name),
-                    theme::IconGlyph::Close,
-                    "Cancel",
-                    24.0,
+                let cancelled = row_button(
+                    ui,
+                    RowButton {
+                        id: ids.cancel(name),
+                        rect: slot,
+                        glyph: theme::IconGlyph::Close,
+                        name: "Cancel",
+                        tooltip: None,
+                        tone: theme::ERROR,
+                        enabled: true,
+                        reveal: confirm_reveal,
+                    },
                 );
                 if self.confirm_focus_pending {
                     ui.memory_mut(|memory| memory.request_focus(ids.confirm(name)));
@@ -1019,34 +1037,29 @@ impl BranchSwitcher {
                 if confirmed {
                     actions.push(Action::ConfirmDelete(name.to_owned()));
                 }
-                if fresh_press(&cancel.response).is_some() {
+                if cancelled {
                     actions.push(Action::CancelDelete);
                 }
-                right = buttons.min_rect().left() - 4.0;
+                right = check.left() - 4.0;
             }
-        } else if let Some(name) = name {
-            if (pointer_in_row || keyboard_in_row)
-                && !row.current
-                && busy.is_none()
-                && !self.shared_busy
-            {
-                let mut buttons = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(rect.shrink2(egui::vec2(4.0, 0.0)))
-                        .layout(egui::Layout::right_to_left(Align::Center)),
-                );
-                let trash = theme::icon_action_inside(
-                    &mut buttons,
-                    ids.trash(name),
-                    theme::IconGlyph::Trash,
-                    &format!("Delete branch {}", shown(name, NAME_CHARS)),
-                    24.0,
-                );
-                if fresh_press(&trash.response).is_some() {
-                    actions.push(Action::AskDelete(name.to_owned()));
-                }
-                right = buttons.min_rect().left() - 4.0;
+        } else if let Some(name) = name.filter(|_| show_trash) {
+            let asked = row_button(
+                ui,
+                RowButton {
+                    id: ids.trash(name),
+                    rect: slot,
+                    glyph: theme::IconGlyph::Trash,
+                    name: &format!("Delete branch {}", shown(name, NAME_CHARS)),
+                    tooltip: None,
+                    tone: theme::ERROR,
+                    enabled: true,
+                    reveal: trash_reveal,
+                },
+            );
+            if asked {
+                actions.push(Action::AskDelete(name.to_owned()));
             }
+            right = slot.left() - 4.0;
         }
 
         let text = match name {

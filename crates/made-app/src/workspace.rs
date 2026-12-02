@@ -729,14 +729,15 @@ impl WorkspaceLaunch {
     }
 }
 
-/// Directory candidates for the folder picker.
+/// Directory candidates for the folder picker: the user's home, wherever the
+/// process was started.
 fn picker_start_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd);
-    }
     if let Ok(home) = made_platform::host_platform().home_dir() {
         candidates.push(home);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
     }
     candidates.push(std::env::temp_dir());
     candidates

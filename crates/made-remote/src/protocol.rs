@@ -2403,9 +2403,10 @@ pub enum DirectoryCheck {
     NotDirectory,
 }
 
-/// The closed browse surface: directory listing, directory check and the
-/// existing read-only Git reads. No content read, watch, write, terminal or
-/// upload verb exists here, and no tab verb is accepted.
+/// The closed browse surface: directory listing, directory check, the existing
+/// read-only Git reads, and the removal of a linked worktree the user confirmed.
+/// No content read, watch, other write, terminal or upload verb exists here, and
+/// no tab verb is accepted.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "data", deny_unknown_fields)]
 pub enum BrowseOperation {
@@ -2446,6 +2447,16 @@ pub enum BrowseOperation {
         data: Chunk,
         done: bool,
     },
+    /// Remove the linked worktree at `worktree` from the repository of the
+    /// working tree at `path`, without forcing.
+    BrowseWorktreeRemove {
+        path: RemotePath,
+        worktree: RemotePath,
+    },
+    BrowseWorktreeRemoved {
+        worktree: RemotePath,
+        outcome: crate::git_worktree::WorktreeRemoval,
+    },
     Error {
         code: ErrorCode,
     },
@@ -2476,6 +2487,9 @@ impl BrowseOperation {
             {
                 return Err(ProtocolError::Limit)
             }
+            Self::BrowseWorktreeRemoved { outcome, .. } if !outcome.is_bounded() => {
+                return Err(ProtocolError::Limit)
+            }
             _ => {}
         }
         Ok(())
@@ -2488,6 +2502,7 @@ impl BrowseOperation {
                 | Self::BrowseList { .. }
                 | Self::BrowseCheck { .. }
                 | Self::BrowseGitRead { .. }
+                | Self::BrowseWorktreeRemove { .. }
         )
     }
 }
@@ -2543,6 +2558,10 @@ impl BrowseEnvelope {
             (_, Error { .. }) | (BrowseOpen, BrowseOpened { .. }) | (BrowseClose, BrowseClosed) => {
                 true
             }
+            (
+                BrowseWorktreeRemove { worktree: a, .. },
+                BrowseWorktreeRemoved { worktree: b, .. },
+            ) => a == b,
             (BrowseList { path: a }, BrowseListed { path: b, .. })
             | (BrowseCheck { path: a }, BrowseChecked { requested: b, .. }) => a == b,
             (

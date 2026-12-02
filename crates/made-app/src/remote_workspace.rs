@@ -1626,6 +1626,39 @@ impl RemoteWorkspace {
         Ok(id)
     }
 
+    /// Delete one of several entries confirmed together. With `recheck` the
+    /// server repeats the determination first, and nothing is removed when the
+    /// entry is no longer recoverable.
+    pub fn delete_confirmed(
+        &mut self,
+        path: RemotePath,
+        recheck: bool,
+    ) -> Result<u64, ActionError> {
+        self.gate(|features| features.file_ops)?;
+        if self
+            .projection
+            .delete
+            .as_ref()
+            .is_some_and(|flow| flow.running)
+        {
+            return Err(ActionError::Busy);
+        }
+        let id = self.enqueue_action(Operation::DeletePermanent {
+            path: path.clone(),
+            recheck,
+        })?;
+        self.projection.delete = Some(DeleteFlow {
+            path,
+            stage: if recheck {
+                DeleteStage::Ordinary
+            } else {
+                DeleteStage::Permanent
+            },
+            running: true,
+        });
+        Ok(id)
+    }
+
     /// Dismiss the delete dialog. A deletion already sent is not recalled.
     pub fn cancel_delete(&mut self) {
         let running = self
@@ -5216,6 +5249,10 @@ use std::path::PathBuf;
 /// The open request's clock is paused while an SSH prompt awaits the user.
 pub const BROWSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long the removal of a worktree may stay unanswered: a large one takes a
+/// while to delete.
+pub const WORKTREE_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Most working trees one repository read shows. Later and duplicate entries
 /// of the server's list are dropped; [`RemoteBrowse::git_truncated`] reports
 /// the cut.
@@ -5332,6 +5369,11 @@ pub enum BrowseEvent {
         path: PathBuf,
         counts: CountsState,
     },
+    /// The removal of the linked worktree at `path` finished.
+    WorktreeRemoved {
+        path: RemotePath,
+        outcome: made_remote::git_worktree::WorktreeRemoval,
+    },
     /// The grant ended; no tab was affected.
     Ended,
 }
@@ -5356,6 +5398,7 @@ enum BrowsePurpose {
     Worktrees(u64),
     WorktreeCheck(u64, usize),
     Status(u64, PathBuf),
+    RemoveWorktree(RemotePath),
 }
 
 struct BrowsePending {
@@ -5520,6 +5563,22 @@ impl RemoteBrowse {
         Ok(())
     }
 
+    /// Remove the linked worktree at `worktree` of the repository at
+    /// `directory`, after the user confirmed it.
+    pub fn remove_linked_worktree(
+        &mut self,
+        directory: RemotePath,
+        worktree: RemotePath,
+    ) -> Result<u64, ProtocolError> {
+        self.send(
+            BrowseOperation::BrowseWorktreeRemove {
+                path: directory,
+                worktree: worktree.clone(),
+            },
+            BrowsePurpose::RemoveWorktree(worktree),
+        )
+    }
+
     /// End the grant with the server; pending results are dropped.
     pub fn close(&mut self) {
         if matches!(self.phase, BrowsePhase::Opening | BrowsePhase::Open) {
@@ -5549,15 +5608,28 @@ impl RemoteBrowse {
 
     /// Fail every request on the wire for [`BROWSE_TIMEOUT`] at `now`, except
     /// the open request while its timeout is paused. Waiting requests do not
-    /// age; freed slots send the next ones.
+    /// age; freed slots send the next ones. The server answers in order, so
+    /// while a worktree is being removed nothing else ages, and the removal
+    /// itself has [`WORKTREE_REMOVE_TIMEOUT`].
     pub fn expire(&mut self, now: Instant) -> Vec<BrowseEvent> {
         let mut events = Vec::new();
+        let is_removal =
+            |pending: &BrowsePending| matches!(pending.purpose, BrowsePurpose::RemoveWorktree(_));
+        if self.pending.iter().any(is_removal) {
+            for pending in self.pending.iter_mut().filter(|p| !is_removal(p)) {
+                pending.sent = now;
+            }
+        }
         let mut index = 0;
         while index < self.pending.len() {
             let paused =
                 self.open_paused && matches!(self.pending[index].purpose, BrowsePurpose::Open);
-            if !paused && now.saturating_duration_since(self.pending[index].sent) >= BROWSE_TIMEOUT
-            {
+            let limit = if is_removal(&self.pending[index]) {
+                WORKTREE_REMOVE_TIMEOUT
+            } else {
+                BROWSE_TIMEOUT
+            };
+            if !paused && now.saturating_duration_since(self.pending[index].sent) >= limit {
                 let pending = self.pending.remove(index);
                 self.fail(pending.purpose, &mut events);
             } else {
@@ -5706,6 +5778,15 @@ impl RemoteBrowse {
             BrowsePurpose::Close => {
                 self.end();
                 events.push(BrowseEvent::Ended);
+            }
+            BrowsePurpose::RemoveWorktree(path) => {
+                let BrowseOperation::BrowseWorktreeRemoved { outcome, .. } = operation else {
+                    return self.fail(BrowsePurpose::RemoveWorktree(path), events);
+                };
+                events.push(BrowseEvent::WorktreeRemoved {
+                    path,
+                    outcome: outcome.clone(),
+                });
             }
             BrowsePurpose::List(path) => {
                 if !self.root.as_ref().is_some_and(|root| path.is_within(root)) {
@@ -5897,6 +5978,12 @@ impl RemoteBrowse {
                     events.push(BrowseEvent::ListFailed { path });
                 }
             }
+            BrowsePurpose::RemoveWorktree(path) => events.push(BrowseEvent::WorktreeRemoved {
+                path,
+                outcome: made_remote::git_worktree::WorktreeRemoval::Unavailable {
+                    reason: "The server did not say whether it deleted the worktree.".to_owned(),
+                },
+            }),
             BrowsePurpose::Address(requested) => events.push(BrowseEvent::AddressChecked {
                 requested,
                 result: Err(AddressError::NotReadable),
@@ -6007,11 +6094,14 @@ impl RemoteBrowse {
     }
 }
 
-/// Whether a request is a git read rather than a directory check.
+/// Whether a request runs git rather than checks a directory.
 fn is_git_read(purpose: &BrowsePurpose) -> bool {
     matches!(
         purpose,
-        BrowsePurpose::Toplevel(_) | BrowsePurpose::Worktrees(_) | BrowsePurpose::Status(..)
+        BrowsePurpose::Toplevel(_)
+            | BrowsePurpose::Worktrees(_)
+            | BrowsePurpose::Status(..)
+            | BrowsePurpose::RemoveWorktree(_)
     )
 }
 

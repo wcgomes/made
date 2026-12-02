@@ -1878,9 +1878,9 @@ fn the_undo_button_is_24_square_before_the_dot_and_the_path_truncates_before_it(
     assert!(rows.text_right[0] > button.left());
 }
 
-/// `Tab reaches it with an unclipped focus ring`.
+/// `Tab reaches it`, shown by its color and unclipped.
 #[test]
-fn tab_from_the_row_reaches_undo_and_its_focus_ring_is_inside_and_unclipped() {
+fn tab_from_the_row_reaches_undo_and_shows_it_by_its_color_unclipped() {
     let mut rows = painted_rows(Place::Local);
     rows.focus(Rows::row_id(0));
     assert!(rows.has_focus(Rows::row_id(0)));
@@ -1890,31 +1890,18 @@ fn tab_from_the_row_reaches_undo_and_its_focus_ring_is_inside_and_unclipped() {
         "Tab from the row reached Undo"
     );
     let button = rows.response(rows.undo(0)).rect;
+    for _ in 0..12 {
+        rows.settle();
+    }
     let output = rows.settle();
     let row = rows.row_rect(0);
     assert_clipped_nowhere(&output, row);
-    // The ring is a stroke that stays inside the button.
-    let ring = output
-        .shapes
-        .iter()
-        .filter_map(|clipped| stroke_rects(&clipped.shape))
-        .flatten()
-        .find(|(rect, stroke)| stroke.color == theme::FOCUS && button.contains_rect(*rect));
-    assert!(ring.is_some(), "an inside focus ring on the button");
+    // Focus is told by the glyph's color, with no ring and no fill.
+    assert_toned_without_box(&output, button, theme::TEXT_PRIMARY);
     // Enter on it asks the question; the row itself did not activate.
     rows.key(Key::Enter, Modifiers::NONE);
     assert!(rows.model.inline().is_some());
     assert!(rows.activated.is_empty(), "the row did not open anything");
-}
-
-fn stroke_rects(shape: &egui::Shape) -> Option<Vec<(egui::Rect, egui::Stroke)>> {
-    match shape {
-        egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some(vec![(rect.rect, rect.stroke)]),
-        egui::Shape::Vec(shapes) => {
-            Some(shapes.iter().filter_map(stroke_rects).flatten().collect())
-        }
-        _ => None,
-    }
 }
 
 /// No painted fill, ring or text of the row reaches beyond what is visible.
@@ -2934,12 +2921,11 @@ fn the_git_view_names_each_undo_and_clicking_it_opens_no_diff() {
     }
 }
 
-/// `Tab reaches it with an unclipped focus ring`, `the path truncates before
-/// it`.
+/// `Tab reaches it`, shown by its color; `the path truncates before it`.
 #[test]
-fn tab_from_a_git_row_reaches_undo_with_an_inside_ring_and_the_path_stops_before_it() {
+fn tab_from_a_git_row_reaches_undo_shown_by_its_color_and_the_path_stops_before_it() {
     if app_harness::isolated(
-        "tab_from_a_git_row_reaches_undo_with_an_inside_ring_and_the_path_stops_before_it",
+        "tab_from_a_git_row_reaches_undo_shown_by_its_color_and_the_path_stops_before_it",
     ) {
         return;
     }
@@ -2955,14 +2941,11 @@ fn tab_from_a_git_row_reaches_undo_with_an_inside_ring_and_the_path_stops_before
     let undo = pane.undo_of(Section::Changes, long);
     assert!(pane.has_focus(undo), "Tab from the row reached Undo");
     let button = pane.h.response(undo).rect;
+    for _ in 0..12 {
+        pane.settle();
+    }
     let output = pane.settle();
-    let ring = output
-        .shapes
-        .iter()
-        .filter_map(|clipped| stroke_rects(&clipped.shape))
-        .flatten()
-        .any(|(rect, stroke)| stroke.color == theme::FOCUS && button.contains_rect(rect));
-    assert!(ring, "an inside focus ring on the button");
+    assert_toned_without_box(&output, button, theme::TEXT_PRIMARY);
     // The path stops before the button.
     let shown = git_pane::positions(&output)
         .into_iter()
@@ -6728,4 +6711,46 @@ fn undo_of_an_older_helper_is_shown_disabled_with_the_reason() {
     let listed = rows.rows.clone();
     assert!(!rows.model.open_undo_all(&listed));
     assert!(!rows.model.ask(&listed[0]));
+}
+
+/// The glyph in `button` is all `tone`, and nothing boxes it: no ring, no fill.
+fn assert_toned_without_box(output: &egui::FullOutput, button: egui::Rect, tone: egui::Color32) {
+    fn visit(
+        shape: &egui::Shape,
+        button: egui::Rect,
+        colors: &mut Vec<egui::Color32>,
+        boxes: &mut usize,
+    ) {
+        match shape {
+            egui::Shape::Path(path)
+                if button.contains_rect(egui::Rect::from_points(&path.points)) =>
+            {
+                // A stroke of no color paints nothing.
+                if let egui::epaint::ColorMode::Solid(color) = path.stroke.color {
+                    if color.a() > 0 {
+                        colors.push(color);
+                    }
+                }
+            }
+            egui::Shape::Rect(rect)
+                if button.expand(4.0).contains_rect(rect.rect)
+                    && (rect.fill.a() > 0 || rect.stroke.width > 0.0) =>
+            {
+                *boxes += 1;
+            }
+            egui::Shape::Vec(shapes) => shapes
+                .iter()
+                .for_each(|shape| visit(shape, button, colors, boxes)),
+            _ => {}
+        }
+    }
+    let (mut colors, mut boxes) = (Vec::new(), 0);
+    for clipped in &output.shapes {
+        visit(&clipped.shape, button, &mut colors, &mut boxes);
+    }
+    assert_eq!(boxes, 0, "no ring and no fill on the button");
+    assert!(
+        !colors.is_empty() && colors.iter().all(|color| *color == tone),
+        "{colors:?} is not {tone:?}"
+    );
 }

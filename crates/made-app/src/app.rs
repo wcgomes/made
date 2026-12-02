@@ -2912,9 +2912,45 @@ impl ScreenNotice {
     pub const ALL: [Self; 4] = [Self::Address, Self::Notice, Self::Tree, Self::Launch];
 }
 
+/// Deleting a worktree from the Open workspace screen.
+#[derive(Default)]
+pub(crate) struct WorktreeDelete {
+    /// The worktree whose row asks for confirmation.
+    pub(crate) confirming: Option<PathBuf>,
+    /// The confirmation takes the keyboard on the next frame.
+    pub(crate) focus_pending: bool,
+    /// The list gets the keyboard back on the next frame.
+    pub(crate) restore_focus: bool,
+    /// Whether the check has been seen for long enough to act.
+    pub(crate) arming: crate::git_discard_view::Arming,
+    /// The removal that runs: its host and worktree.
+    running: Option<(HostId, PathBuf)>,
+    /// The answer of a local removal.
+    receiver: Option<std::sync::mpsc::Receiver<crate::worktree::WorktreeRemoval>>,
+}
+
+impl WorktreeDelete {
+    /// Whether the worktree at `path` is being deleted on `host`.
+    pub(crate) fn is_running(&self, host: HostId, path: &Path) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|(at, running)| *at == host && running == path)
+    }
+
+    /// Whether any worktree is being deleted.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.running.is_some()
+    }
+}
+
+/// What a refused deletion of a worktree in use says.
+const WORKTREE_IN_USE: &str =
+    "This worktree is open in a tab. Close that tab before deleting the worktree.";
+
 /// Open workspace screen state, alive while the screen is shown.
 struct Screen {
     model: OpenWorkspace,
+    worktree_delete: WorktreeDelete,
     git: crate::worktree::WorktreeReads,
     address_error: Option<AddressError>,
     /// The address error is that the SSH host is not connected.
@@ -3051,6 +3087,7 @@ impl AppModel {
             let model = OpenWorkspace::new(self.integrations, hosts, active, start);
             self.screen = Some(Screen {
                 model,
+                worktree_delete: WorktreeDelete::default(),
                 git: crate::worktree::WorktreeReads::new(crate::worktree::GitRunner::from_env()),
                 address_error: None,
                 address_offline: false,
@@ -3080,6 +3117,7 @@ impl AppModel {
         self.mirror_local_picker();
         self.refresh_host_states();
         self.pump_remote();
+        self.poll_worktree_delete();
         let Some(screen) = self.screen.as_mut() else {
             return;
         };
@@ -3115,6 +3153,7 @@ impl AppModel {
             }
         }
         let busy = screen.remote.is_some()
+            || screen.worktree_delete.is_busy()
             || screen.model.git_state().is_none() && screen.model.launch_target().is_some();
         if busy {
             ctx.request_repaint_after(crate::metrics::ACTIVE_REPAINT_INTERVAL);
@@ -3635,6 +3674,7 @@ impl AppModel {
         let end_failure = connection.end_failure();
         let mut new_root: Option<RemotePath> = None;
         let mut launch: Option<(LaunchKind, RemotePath)> = None;
+        let mut removed = None;
         let mut authenticated = false;
         for event in events {
             use crate::remote_workspace::BrowseEvent;
@@ -3707,6 +3747,7 @@ impl AppModel {
                 } => {
                     screen.model.apply_counts(generation, &path, counts);
                 }
+                BrowseEvent::WorktreeRemoved { path, outcome } => removed = Some((path, outcome)),
                 BrowseEvent::Ended => {}
             }
         }
@@ -3741,6 +3782,11 @@ impl AppModel {
             {
                 connection.browse_mut().set_root(root.clone());
                 let _ = connection.browse_mut().list(root);
+            }
+        }
+        if let Some((path, outcome)) = removed {
+            if let Some(path) = crate::open_workspace::remote_key(&path) {
+                self.finish_worktree_delete(HostId::Ssh(id), &path, &outcome);
             }
         }
         if let Some((kind, path)) = launch {
@@ -4190,6 +4236,210 @@ impl AppModel {
         self.screen
             .as_mut()
             .is_some_and(|screen| screen.model.select_worktree(index))
+    }
+
+    /// How deleting a worktree stands, for the list that shows it.
+    pub(crate) fn worktree_delete(&mut self) -> Option<&mut WorktreeDelete> {
+        self.screen
+            .as_mut()
+            .map(|screen| &mut screen.worktree_delete)
+    }
+
+    /// Ask for confirmation, in its row, to delete the Worktrees item at
+    /// `index`. The main worktree is never deleted.
+    pub fn screen_ask_delete_worktree(&mut self, index: usize) -> bool {
+        let Some(screen) = self.screen.as_mut() else {
+            return false;
+        };
+        if screen.worktree_delete.is_busy() || !screen.model.worktree_deletable(index) {
+            return false;
+        }
+        let path = screen.model.worktrees()[index].path.clone();
+        screen.launch_error = None;
+        screen.worktree_delete.confirming = Some(path);
+        screen.worktree_delete.focus_pending = true;
+        true
+    }
+
+    /// The worktree whose row asks for confirmation.
+    pub fn screen_worktree_confirming(&self) -> Option<&Path> {
+        self.screen.as_ref()?.worktree_delete.confirming.as_deref()
+    }
+
+    /// Whether a worktree is being deleted.
+    pub fn screen_worktree_deleting(&self) -> bool {
+        self.screen
+            .as_ref()
+            .is_some_and(|screen| screen.worktree_delete.is_busy())
+    }
+
+    /// Answer the confirmation in a Worktrees row.
+    pub fn screen_answer_delete_worktree(&mut self, confirm: bool) {
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        let Some(path) = screen.worktree_delete.confirming.take() else {
+            return;
+        };
+        screen.worktree_delete.restore_focus = true;
+        if !confirm || screen.worktree_delete.is_busy() {
+            return;
+        }
+        let host = screen.model.selected_host();
+        let Some(keeper) = screen.model.worktree_keeper(&path).map(Path::to_path_buf) else {
+            return;
+        };
+        let error = if self.worktree_in_use(host, &path) {
+            Some(WORKTREE_IN_USE)
+        } else {
+            self.start_worktree_delete(host, &keeper, &path).err()
+        };
+        if let (Some(error), Some(screen)) = (error, self.screen.as_mut()) {
+            screen.launch_error = Some(error.to_owned());
+        }
+    }
+
+    /// Whether an open tab of `host` works in the worktree at `path`.
+    fn worktree_in_use(&self, host: HostId, path: &Path) -> bool {
+        let inside = |at: &Path| {
+            at.starts_with(path) || std::fs::canonicalize(at).is_ok_and(|at| at.starts_with(path))
+        };
+        self.workspaces.iter().any(
+            |(_, workbench)| match (host, workbench.remote_authority()) {
+                (HostId::Local, None) => workbench.explorer_root().is_some_and(inside),
+                (HostId::Ssh(id), Some(authority)) if id == authority => {
+                    // Server paths are compared as text, never resolved here.
+                    workbench.remote_workspace().is_some_and(|remote| {
+                        std::iter::once(remote.root())
+                            .chain(remote.shell_cwd())
+                            .filter_map(crate::open_workspace::remote_key)
+                            .any(|at| at.starts_with(path))
+                    })
+                }
+                _ => false,
+            },
+        )
+    }
+
+    fn start_worktree_delete(
+        &mut self,
+        host: HostId,
+        keeper: &Path,
+        path: &Path,
+    ) -> Result<(), &'static str> {
+        let Some(screen) = self.screen.as_mut() else {
+            return Ok(());
+        };
+        match host {
+            HostId::Local => {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let runner = crate::worktree::GitRunner::from_env();
+                let (keeper, worktree) = (keeper.to_path_buf(), path.to_path_buf());
+                thread::Builder::new()
+                    .name("made-worktree-delete".to_owned())
+                    .spawn(move || {
+                        let _ = sender.send(runner.remove_linked_worktree(&keeper, &worktree));
+                    })
+                    .map_err(|_| "The worktree could not be deleted. Nothing was changed.")?;
+                screen.worktree_delete.receiver = Some(receiver);
+            }
+            HostId::Ssh(_) => {
+                const OFFLINE: &str = "The server is not connected. Nothing was deleted.";
+                let Some(RemoteSession {
+                    link: RemoteLink::Browsing(connection),
+                    ..
+                }) = screen.remote.as_mut()
+                else {
+                    return Err(OFFLINE);
+                };
+                let (Some(keeper), Some(worktree)) = (remote_path(keeper), remote_path(path))
+                else {
+                    return Err(OFFLINE);
+                };
+                connection
+                    .browse_mut()
+                    .remove_linked_worktree(keeper, worktree)
+                    .map_err(|_| OFFLINE)?;
+            }
+        }
+        screen.worktree_delete.running = Some((host, path.to_path_buf()));
+        Ok(())
+    }
+
+    /// Apply the answer of a local removal, and drop what no longer applies: a
+    /// confirmation whose row is gone, and a removal whose server is gone.
+    fn poll_worktree_delete(&mut self) {
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        let state = &mut screen.worktree_delete;
+        if let Some(path) = &state.confirming {
+            let listed = screen
+                .model
+                .worktrees()
+                .iter()
+                .skip(1)
+                .any(|item| &item.path == path);
+            if !listed {
+                state.confirming = None;
+            }
+        }
+        if let Some((HostId::Ssh(id), _)) = state.running {
+            let connected = screen.remote.as_ref().is_some_and(|session| {
+                session.id == id && matches!(session.link, RemoteLink::Browsing(_))
+            });
+            if !connected {
+                state.running = None;
+            }
+        }
+        let outcome = match state.receiver.as_ref().map(|receiver| receiver.try_recv()) {
+            None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
+            Some(Ok(outcome)) => outcome,
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                crate::worktree::WorktreeRemoval::Unavailable {
+                    reason: "Git did not say whether it deleted the worktree.".to_owned(),
+                }
+            }
+        };
+        state.receiver = None;
+        if let Some((host, path)) = state.running.clone() {
+            self.finish_worktree_delete(host, &path, &outcome);
+        }
+    }
+
+    /// A removal ended: the list is read again, and a screen that was in the
+    /// deleted worktree goes to the repository it belonged to.
+    fn finish_worktree_delete(
+        &mut self,
+        host: HostId,
+        path: &Path,
+        outcome: &crate::worktree::WorktreeRemoval,
+    ) {
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        if screen.worktree_delete.is_running(host, path) {
+            screen.worktree_delete.running = None;
+        }
+        // Another host's folders say nothing about this one.
+        if screen.model.selected_host() != host {
+            return;
+        }
+        if let Some(message) = outcome.message() {
+            screen.launch_error = Some(format!("Worktree not deleted: {message}"));
+        }
+        let leaves = *outcome == crate::worktree::WorktreeRemoval::Removed
+            && screen
+                .model
+                .launch_target()
+                .is_some_and(|target| target.starts_with(path));
+        let keeper = screen.model.worktree_keeper(path).map(Path::to_path_buf);
+        match keeper.as_deref().and_then(Path::to_str) {
+            Some(keeper) if leaves => {
+                let _ = self.screen_navigate(keeper);
+            }
+            _ => self.screen_refresh(),
+        }
     }
 
     /// Activate a launch button. Local launches start at once; an SSH launch
@@ -6205,6 +6455,106 @@ mod tests {
                 .is_some(),
             "the git read dropped before the grant opened is sent once it is open"
         );
+    }
+
+    #[test]
+    fn a_remote_worktree_is_deleted_by_the_server_after_the_confirmation() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_remote_worktree_is_deleted_by_the_server_after_the_confirmation",
+        ) {
+            return;
+        }
+        let mut fixture = Fixture::opened(Some("/srv/app"), Some("/home/me"));
+        let screen = fixture.model.screen.as_mut().unwrap();
+        screen.model.invalidate_git();
+        let generation = screen.model.sync().expect("a git request").generation;
+        let item = |at: &str| crate::open_workspace::WorktreeItem {
+            path: at.into(),
+            label: None,
+            missing: false,
+            counts: crate::open_workspace::CountsState::Pending,
+        };
+        screen.model.apply_git(
+            generation,
+            crate::open_workspace::GitState::Repository {
+                toplevel: "/srv/app".into(),
+                worktrees: vec![item("/srv/app"), item("/srv/app-wt")],
+                counts: crate::open_workspace::CountsState::Pending,
+            },
+        );
+        assert!(
+            !fixture.model.screen_ask_delete_worktree(0),
+            "never the main one"
+        );
+        assert!(fixture.model.screen_ask_delete_worktree(1));
+        let wanted = BrowseOperation::BrowseWorktreeRemove {
+            path: path("/srv/app"),
+            worktree: path("/srv/app-wt"),
+        };
+        assert!(
+            fixture.request(|operation| *operation == wanted).is_none(),
+            "nothing is sent before the confirmation"
+        );
+        fixture.model.screen_answer_delete_worktree(true);
+        // The git read in flight is answered first: one git process at a time.
+        while let Some(read) =
+            fixture.request(|operation| matches!(operation, BrowseOperation::BrowseGitRead { .. }))
+        {
+            fixture.server().reply(
+                &read,
+                BrowseOperation::Error {
+                    code: made_remote::protocol::ErrorCode::Unavailable,
+                },
+            );
+            fixture.sync();
+        }
+        let request = fixture
+            .request(|operation| *operation == wanted)
+            .expect("the removal request");
+        assert!(fixture.model.screen_worktree_deleting());
+        fixture.server().reply(
+            &request,
+            BrowseOperation::BrowseWorktreeRemoved {
+                worktree: path("/srv/app-wt"),
+                outcome: crate::worktree::WorktreeRemoval::Refused {
+                    message: "locked".into(),
+                },
+            },
+        );
+        fixture.sync();
+        assert!(!fixture.model.screen_worktree_deleting());
+        assert_eq!(
+            fixture.model.screen_launch_error(),
+            Some("Worktree not deleted: locked")
+        );
+    }
+
+    /// A removal outlives the timeout of the other requests, which do not age
+    /// behind it.
+    #[test]
+    fn a_remote_removal_has_its_own_timeout_and_holds_the_others() {
+        use crate::remote_workspace::{RemoteBrowse, BROWSE_TIMEOUT, WORKTREE_REMOVE_TIMEOUT};
+        let mut browse = RemoteBrowse::open(AuthorityId([3; 16]), 1).unwrap();
+        let open = browse.next_frame().unwrap();
+        browse
+            .accept(BrowseEnvelope::new(
+                open.identity.clone(),
+                open.request_id,
+                BrowseOperation::BrowseOpened { home: None },
+            ))
+            .unwrap();
+        browse
+            .remove_linked_worktree(path("/srv/app"), path("/srv/app-wt"))
+            .unwrap();
+        browse.check_address(path("/srv")).unwrap();
+        let now = Instant::now();
+        assert!(browse.expire(now + BROWSE_TIMEOUT * 3).is_empty());
+        let events = browse.expire(now + WORKTREE_REMOVE_TIMEOUT * 2);
+        assert!(matches!(
+            events.as_slice(),
+            [crate::remote_workspace::BrowseEvent::WorktreeRemoved { outcome, .. }]
+                if outcome.message().is_some()
+        ));
     }
 
     #[test]

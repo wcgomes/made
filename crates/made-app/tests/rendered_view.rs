@@ -4948,7 +4948,14 @@ fn the_header_actions_work_in_the_rendered_mode() {
     pane.harness.open(&pane.root.join("notes.md"));
     settle_rendered(&mut pane);
     pane.harness.advance(1.0);
-    pane.harness.click_action(PreviewAction::CopyPath);
+    pane.harness.key(
+        egui::Key::C,
+        egui::Modifiers {
+            command: true,
+            shift: true,
+            ..egui::Modifiers::NONE
+        },
+    );
     pane.harness.settle();
     let copied = pane.harness.copied_text().expect("the path is copied");
     assert!(copied.ends_with("notes.md"), "{copied}");

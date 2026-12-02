@@ -3375,3 +3375,51 @@ mod links {
         );
     }
 }
+
+#[test]
+fn the_browse_grant_removes_a_clean_linked_worktree_and_nothing_else() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let repo = base.join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    fs::write(repo.join("tracked.txt"), "one").unwrap();
+    git(&repo, &["add", "tracked.txt"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    for name in ["clean", "dirty"] {
+        let linked = format!("../{name}");
+        git(&repo, &["worktree", "add", "-q", &linked, "-b", name]);
+    }
+    fs::write(base.join("dirty/new.txt"), "work").unwrap();
+    fs::create_dir(base.join("plain")).unwrap();
+    let identity = browse_grant();
+    let remove = |name: &str| BrowseOperation::BrowseWorktreeRemove {
+        path: native_remote(&repo),
+        worktree: native_remote(&base.join(name)),
+    };
+    let run = run_browse(&browse_frames(
+        &identity,
+        vec![
+            BrowseOperation::BrowseOpen,
+            remove("clean"),
+            remove("dirty"),
+            remove("repo"),
+            remove("plain"),
+            BrowseOperation::BrowseClose,
+        ],
+    ));
+    assert!(run.status.success());
+    let outcome = |id: u64| match run.replies_to(id).as_slice() {
+        [BrowseOperation::BrowseWorktreeRemoved { outcome, .. }] => outcome.clone(),
+        other => panic!("request {id}: {} replies", other.len()),
+    };
+    use made_remote::git_worktree::{WorktreeRemoval, WORKTREE_DIRTY_MESSAGE};
+    assert_eq!(outcome(2), WorktreeRemoval::Removed);
+    assert!(!base.join("clean").exists());
+    assert_eq!(outcome(3).message(), Some(WORKTREE_DIRTY_MESSAGE));
+    assert!(base.join("dirty/new.txt").is_file());
+    for id in [4, 5] {
+        assert!(matches!(outcome(id), WorktreeRemoval::Refused { .. }));
+    }
+    assert!(repo.join("tracked.txt").is_file() && base.join("plain").is_dir());
+}

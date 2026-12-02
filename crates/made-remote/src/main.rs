@@ -7,6 +7,7 @@ use made_remote::{
     claude,
     filesystem::{native, remote, Filesystem},
     git::GitRunner,
+    git_branch::WriteControl,
     grok::{self, GrokFiles},
     integration::{resolve_config, Integration},
     launch,
@@ -541,10 +542,11 @@ fn read_payload(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(payload))
 }
 
-/// The screen-scoped, read-only browse grant (SSH-12). It lives only as long
-/// as this stdio session and ends on `BrowseClose` or end of input. No
-/// runtime directory, supervisor, socket or file is created, no file content
-/// is read, and nothing a tab owns is reachable from here.
+/// The screen-scoped browse grant (SSH-12). It lives only as long as this stdio
+/// session and ends on `BrowseClose` or end of input. No runtime directory,
+/// supervisor, socket or file is created, no file content is read, and nothing a
+/// tab owns is reachable from here. Its only write is the removal of a linked
+/// worktree that the user confirmed.
 fn browse(
     open: &BrowseEnvelope,
     input: &mut impl Read,
@@ -578,6 +580,9 @@ fn browse(
                 result: check_directory(path),
             }],
             BrowseOperation::BrowseGitRead { path, command } => browse_git(path, *command),
+            BrowseOperation::BrowseWorktreeRemove { path, worktree } => {
+                browse_worktree_remove(path, worktree)
+            }
             // A second open under a live grant.
             _ => browse_error(ErrorCode::InvalidRequest),
         };
@@ -731,6 +736,25 @@ fn browse_git(path: &RemotePath, command: GitRead) -> Vec<BrowseOperation> {
         offset += piece.len() as u64;
     }
     replies
+}
+
+/// Remove a linked worktree of the repository at `path`. The runner accepts only
+/// a worktree that repository lists, and never forces.
+fn browse_worktree_remove(path: &RemotePath, worktree: &RemotePath) -> Vec<BrowseOperation> {
+    let DirectoryCheck::Directory { path: canonical } = check_directory(path) else {
+        return browse_error(ErrorCode::Unavailable);
+    };
+    match (native(&canonical), native(worktree)) {
+        (Ok(directory), Ok(target)) => vec![BrowseOperation::BrowseWorktreeRemoved {
+            worktree: worktree.clone(),
+            outcome: GitRunner::new().remove_linked_worktree(
+                &directory,
+                &target,
+                &WriteControl::default(),
+            ),
+        }],
+        _ => browse_error(ErrorCode::Unavailable),
+    }
 }
 
 fn daemon() -> io::Result<()> {

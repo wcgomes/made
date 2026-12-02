@@ -48,6 +48,9 @@ struct Remote {
     root: RemotePath,
     time: f64,
     pointer: Pos2,
+    /// The keys held while the pointer clicks.
+    held: Modifiers,
+    copied: Option<String>,
     results: Vec<RemoteResult>,
     effects: Vec<TreeEffect>,
     sent: Vec<Operation>,
@@ -118,6 +121,8 @@ impl Remote {
             root: root.clone(),
             time: 0.0,
             pointer: Pos2::ZERO,
+            held: Modifiers::NONE,
+            copied: None,
             results: Vec::new(),
             effects: Vec::new(),
             sent: Vec::new(),
@@ -186,7 +191,8 @@ impl Remote {
         }
     }
 
-    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+    fn frame(&mut self, mut events: Vec<egui::Event>) -> egui::FullOutput {
+        events.insert(0, egui::Event::ModifiersChanged(self.held));
         self.time += 1.0 / 60.0;
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(WIDTH, HEIGHT))),
@@ -230,6 +236,11 @@ impl Remote {
             );
         });
         output.textures_delta.clear();
+        for command in &output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                self.copied = Some(text.clone());
+            }
+        }
         for action in actions {
             match action {
                 RemoteExplorerAction::Select(path) => {
@@ -391,18 +402,18 @@ fn created(name: &str) -> Operation {
 }
 
 #[test]
-fn rows_offer_four_items_and_the_empty_area_only_the_two_creates() {
+fn rows_offer_five_items_and_the_empty_area_only_the_two_creates() {
     let mut remote = Remote::new(Remote::all_features());
     remote.right_click("README.md");
     let menu = remote.ops.menu().expect("a menu on a remote file row");
-    assert_eq!(menu.items().len(), 4);
+    assert_eq!(menu.items().len(), 5);
     for item in menu.items() {
         assert!(remote.last_text.contains(item.label()), "{item:?}");
     }
     remote.key(Key::Escape);
     assert!(remote.ops.menu().is_none());
     remote.right_click("src");
-    assert_eq!(remote.ops.menu().unwrap().items().len(), 4);
+    assert_eq!(remote.ops.menu().unwrap().items().len(), 5);
     remote.key(Key::Escape);
     remote.right_click_empty();
     assert_eq!(
@@ -756,7 +767,7 @@ fn a_deletion_that_fails_partway_says_part_of_the_entry_remains() {
 }
 
 #[test]
-fn an_older_helper_disables_every_item_with_the_neutral_reason_and_sends_nothing() {
+fn an_older_helper_disables_every_item_that_writes_with_the_neutral_reason_and_sends_nothing() {
     let mut remote = Remote::new(RemoteFeatures::default());
     remote.ops.set_unavailable(Some(NEEDS_UPDATED_HELPER));
     remote.right_click("README.md");
@@ -1084,4 +1095,176 @@ fn a_remote_environment_never_runs_a_local_operation() {
         "the placeholder environment reached the local filesystem"
     );
     assert!(local.notice().is_some());
+}
+
+// ── Several rows at once ────────────────────────────────────────────────────
+
+impl Remote {
+    /// Select `names` together: a click, then a click with Cmd or Ctrl on each.
+    fn select_several(&mut self, names: &[&str]) {
+        for (at, name) in names.iter().enumerate() {
+            if at > 0 {
+                self.held = Modifiers::COMMAND;
+            }
+            let pos = self.name_pos(name);
+            self.click_at(pos, egui::PointerButton::Primary);
+        }
+        self.held = Modifiers::NONE;
+        self.settle();
+    }
+
+    /// Serve until nothing more is asked, as the frames go by.
+    fn serve_all(&mut self, answer: impl Fn(&WireEnvelope) -> Option<Operation>) {
+        for _ in 0..8 {
+            self.serve(&answer);
+            self.settle();
+        }
+    }
+}
+
+#[test]
+fn several_remote_rows_are_checked_and_deleted_one_after_the_other() {
+    let mut remote = Remote::new(Remote::all_features());
+    remote.select_several(&["README.md", "notes.txt"]);
+    assert_eq!(remote.ops.marks().len(), 2);
+    remote.right_click("notes.txt");
+    assert_eq!(
+        remote.ops.menu().expect("a menu").items(),
+        [MenuItem::Delete]
+    );
+    remote.choose(MenuItem::Delete);
+    let answer = |request: &WireEnvelope| match &request.operation {
+        Operation::DeleteCheck { path } => Some(Operation::DeleteChecked {
+            path: path.clone(),
+            recoverable: true,
+        }),
+        Operation::DeletePermanent { path, recheck } => {
+            assert!(*recheck, "each entry is determined again");
+            Some(Operation::DeleteResult {
+                outcome: DeleteWire::Removed {
+                    path: path.clone(),
+                    removed: 1,
+                },
+            })
+        }
+        _ => None,
+    };
+    remote.serve_all(answer);
+    assert_eq!(remote.stage(), Some(DeleteStage::Ordinary));
+    assert!(remote.last_text.contains("2 items"), "{}", remote.last_text);
+    assert!(
+        remote
+            .sent_of(|operation| matches!(operation, Operation::DeletePermanent { .. }))
+            .is_empty(),
+        "nothing is removed before the confirmation"
+    );
+    remote.dialog_action("confirm");
+    remote.serve_all(answer);
+    assert!(remote.ops.dialog().is_none());
+    assert_eq!(remote.ops.notice(), None);
+    for name in ["/home/vscode/README.md", "/home/vscode/notes.txt"] {
+        assert!(
+            remote.effects.contains(&TreeEffect::Deleted {
+                path: PathBuf::from(name)
+            }),
+            "{name}: {:?}",
+            remote.effects
+        );
+    }
+}
+
+#[test]
+fn a_remote_batch_goes_on_after_its_dialog_is_closed_and_after_a_refusal() {
+    let mut remote = Remote::new(Remote::all_features());
+    remote.select_several(&["README.md", "notes.txt"]);
+    remote.right_click("notes.txt");
+    remote.choose(MenuItem::Delete);
+    // One that cannot be restored decides for all.
+    remote.serve_all(|request| match &request.operation {
+        Operation::DeleteCheck { path } => Some(Operation::DeleteChecked {
+            path: path.clone(),
+            recoverable: false,
+        }),
+        _ => None,
+    });
+    assert_eq!(remote.stage(), Some(DeleteStage::Permanent));
+    remote.dialog_action("confirm");
+    assert_eq!(remote.stage(), Some(DeleteStage::Working));
+    remote.dialog_action("cancel");
+    assert!(remote.ops.dialog().is_none());
+    remote.serve_all(|request| match &request.operation {
+        Operation::DeletePermanent {
+            path: entry,
+            recheck,
+        } => {
+            assert!(!*recheck);
+            Some(Operation::DeleteResult {
+                outcome: if entry == &path("/home/vscode/README.md") {
+                    DeleteWire::Refused {
+                        reason: FileFailure::PermissionDenied,
+                    }
+                } else {
+                    DeleteWire::Removed {
+                        path: entry.clone(),
+                        removed: 1,
+                    }
+                },
+            })
+        }
+        _ => None,
+    });
+    assert_eq!(
+        remote
+            .sent_of(|operation| matches!(operation, Operation::DeletePermanent { .. }))
+            .len(),
+        2
+    );
+    let notice = remote.ops.notice().expect("the refusal is told");
+    assert!(notice.contains("README.md"), "{notice}");
+    assert!(remote.effects.contains(&TreeEffect::Deleted {
+        path: PathBuf::from("/home/vscode/notes.txt")
+    }));
+}
+
+#[test]
+fn several_remote_rows_move_and_a_failure_is_told_once() {
+    let mut remote = Remote::new(Remote::all_features());
+    let env = made_app::explorer_file_ops::OpsEnv::for_remote().unwrap();
+    let sources = ["README.md", "notes.txt"].map(|name| Path::new("/home/vscode").join(name));
+    remote
+        .ops
+        .submit_moves(&env, &sources, Path::new("/home/vscode/src"));
+    remote.settle();
+    remote.serve_all(|request| match &request.operation {
+        Operation::FileMove { .. } => Some(Operation::FileOpResult {
+            reply: FileOpReply::Failed {
+                reason: FileFailure::PermissionDenied,
+            },
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        remote
+            .sent_of(|operation| matches!(operation, Operation::FileMove { .. }))
+            .len(),
+        2
+    );
+    let notice = remote.ops.notice().expect("the failures are told");
+    assert!(
+        notice.contains("README.md") && notice.contains("One more item failed"),
+        "{notice}"
+    );
+}
+
+#[test]
+fn copy_path_copies_the_servers_path_and_is_offered_on_an_older_helper() {
+    let mut remote = Remote::with_entries(
+        Remote::all_features(),
+        vec![(b"50%.txt".to_vec(), WireKind::File)],
+    );
+    remote.ops.set_unavailable(Some(NEEDS_UPDATED_HELPER));
+    remote.right_click("50%.txt");
+    remote.choose(MenuItem::CopyPath);
+    assert_eq!(remote.copied.as_deref(), Some("/home/vscode/50%.txt"));
+    assert!(remote.ops.menu().is_none());
 }

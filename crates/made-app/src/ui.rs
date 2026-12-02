@@ -21,6 +21,9 @@ use eframe::egui::{
 use crate::app::{AppModel, WorkspaceId};
 use crate::diagnostics::{DiagnosticsPill, DiagnosticsSnapshot};
 use crate::explorer_view::{ExplorerPane, PreviewUiAction, PromptView};
+use crate::git_discard_view::{
+    armed_row_button, fade_row_glyph, row_button, row_button_reveal, RowButton,
+};
 use crate::integration_status::IntegrationStatus;
 use crate::integrations::{rank_order, IntegrationList, IntegrationRef, Mark, Presentation};
 use crate::sanitize::{sanitize_copy_text, sanitize_display};
@@ -193,6 +196,17 @@ pub fn picker_current_target(model: &AppModel) -> Option<String> {
         .map(|path| path.display().to_string())
 }
 
+/// The trash button of the Worktrees row at `index`.
+pub fn worktree_trash_id(index: usize) -> egui::Id {
+    egui::Id::unique(("made-worktree-trash", index))
+}
+
+/// A control of the deletion confirmation in a Worktrees row: `confirm` or
+/// `cancel`.
+pub fn worktree_confirm_id(action: &str) -> egui::Id {
+    egui::Id::unique(("made-worktree-confirm", action))
+}
+
 /// Folder rows and Worktrees rows are this tall (the Explorer row height).
 pub const OPEN_WORKSPACE_ROW_HEIGHT: f32 = 24.0;
 /// Horizontal and vertical window margins of the Open workspace card: 48/32
@@ -215,6 +229,8 @@ enum ScreenCommand {
     TestHost(made_remote::protocol::AuthorityId),
     RemoveHost(made_remote::protocol::AuthorityId),
     SelectWorktree(usize),
+    AskDeleteWorktree(usize),
+    AnswerDeleteWorktree(bool),
     Launch(crate::open_workspace::LaunchKind),
     Navigate(String),
     Move(isize),
@@ -1750,6 +1766,11 @@ fn worktrees_ui(
     };
     let items = open.worktrees().to_vec();
     let selection = open.worktree_selection();
+    let host = open.selected_host();
+    let mut state = model
+        .worktree_delete()
+        .map(std::mem::take)
+        .unwrap_or_default();
     let compact = layout.compact;
     let (pad_top, pad_bottom, pad_x) = if compact {
         (2.0, 2.0, 6.0)
@@ -1815,7 +1836,13 @@ fn worktrees_ui(
             },
         );
     });
+    // Read before the list registers: Tab takes the focus off it there, and the
+    // selected row's trash must exist for Tab to reach it.
+    let keyboard_in_list = ui.memory(|memory| memory.has_focus(focus));
     let list_response = ui.interact(list_rect, focus, Sense::click());
+    if std::mem::take(&mut state.restore_focus) {
+        list_response.request_focus();
+    }
     list_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::List, true, "Worktrees"));
     let has_focus = list_response.has_focus();
     if has_focus {
@@ -1849,6 +1876,20 @@ fn worktrees_ui(
             if let Some(index) = selection {
                 *command = Some(ScreenCommand::SelectWorktree(index));
             }
+        } else if let Some(index) = selection {
+            let delete = ui.input(|input| {
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                            if (*key == egui::Key::Delete && modifiers.is_none())
+                                || (*key == egui::Key::Backspace && modifiers.mac_cmd)
+                    )
+                })
+            });
+            if delete {
+                *command = Some(ScreenCommand::AskDeleteWorktree(index));
+            }
         }
     }
     let mut list_ui = ui.new_child(UiBuilder::new().max_rect(list_rect));
@@ -1872,7 +1913,16 @@ fn worktrees_ui(
                 );
                 let fill_rect = row.shrink2(egui::vec2(4.0, 0.0));
                 let selected = selection == Some(index);
-                let hovered = response.hovered() && !item.missing;
+                let pointer_in_row = ui
+                    .input(|input| input.pointer.hover_pos())
+                    .is_some_and(|at| row.contains(at) && ui.clip_rect().contains(at));
+                // The main worktree, which is first, is never deleted.
+                let deletable = index > 0;
+                let confirming = deletable && state.confirming.as_ref() == Some(&item.path);
+                let running = state.is_running(host, &item.path);
+                let hovered = (response.hovered() && !item.missing)
+                    || confirming
+                    || (deletable && pointer_in_row);
                 if selected {
                     ui.painter()
                         .rect_filled(fill_rect, CornerRadius::same(6), theme::BG_SELECTED);
@@ -1914,11 +1964,23 @@ fn worktrees_ui(
                 } else {
                     pills_width(ui, &pills)
                 };
-                let right =
-                    fill_rect.right() - 8.0 - pills_w - if pills.is_empty() { 0.0 } else { 8.0 };
+                // The right end holds the trash, the confirmation or the busy
+                // mark; the pills keep their place beside it.
+                let slot = egui::Rect::from_min_max(
+                    egui::pos2(fill_rect.right() - 24.0, row.top()),
+                    fill_rect.right_bottom(),
+                );
+                let pills_right = slot.left() - 4.0;
+                let right = if confirming {
+                    slot.right() - 2.0 * 24.0 - 2.0 - 8.0
+                } else {
+                    pills_right - pills_w - if pills.is_empty() { 0.0 } else { 8.0 }
+                };
                 let path = sanitize_display(&item.path.display().to_string(), 900);
                 let text_left = icon.right() + 8.0;
-                let label = if item.missing {
+                let label = if confirming {
+                    None
+                } else if item.missing {
                     Some("missing".to_owned())
                 } else {
                     item.label.as_ref().map(|label| sanitize_display(label, 80))
@@ -1934,15 +1996,42 @@ fn worktrees_ui(
                         .x
                         + 8.0
                 });
-                let path_galley = theme::paint_ellipsized_centered(
-                    ui.painter(),
-                    text_left,
-                    row.center().y,
-                    &path,
-                    FontId::proportional(theme::BODY_SIZE),
-                    color,
-                    (right - text_left - label_width).max(40.0),
-                );
+                let text = if confirming {
+                    let name = item.path.file_name().unwrap_or(item.path.as_os_str());
+                    format!("Delete {}?", sanitize_display(&name.to_string_lossy(), 120))
+                } else {
+                    path.clone()
+                };
+                let width = (right - text_left - label_width).max(40.0);
+                let text_color = if confirming {
+                    theme::TEXT_PRIMARY
+                } else {
+                    color
+                };
+                let font = FontId::proportional(theme::BODY_SIZE);
+                // The question sits right beside its check and x.
+                let path_galley = if confirming {
+                    let galley = ui
+                        .painter()
+                        .layout_job(theme::ellipsized_job(text, font, text_color, width));
+                    let left = (right - galley.size().x).max(text_left);
+                    ui.painter().galley(
+                        egui::pos2(left, row.center().y - galley.size().y / 2.0),
+                        galley.clone(),
+                        text_color,
+                    );
+                    galley
+                } else {
+                    theme::paint_ellipsized_centered(
+                        ui.painter(),
+                        text_left,
+                        row.center().y,
+                        text,
+                        font,
+                        text_color,
+                        width,
+                    )
+                };
                 if let Some(label) = &label {
                     ui.painter().text(
                         egui::pos2(text_left + path_galley.size().x + 8.0, row.center().y),
@@ -1952,15 +2041,14 @@ fn worktrees_ui(
                         theme::TEXT_TERTIARY,
                     );
                 }
-                if !pills.is_empty() {
-                    paint_pills(
-                        ui,
-                        fill_rect.right() - 8.0 - pills_w,
-                        row.center().y,
-                        &pills,
-                    );
+                if !pills.is_empty() && !confirming {
+                    paint_pills(ui, pills_right - pills_w, row.center().y, &pills);
                 }
-                let mut tooltip = path.clone();
+                let mut tooltip = if confirming {
+                    format!("Delete the worktree {path}, with its ignored files. Its branch stays.")
+                } else {
+                    path.clone()
+                };
                 if let Some(label) = &label {
                     tooltip.push_str(&format!(" ({label})"));
                 }
@@ -1976,12 +2064,96 @@ fn worktrees_ui(
                     )
                 });
                 let response = response.on_hover_text(tooltip);
-                if response.clicked() && !item.missing {
+                let check = slot.translate(egui::vec2(-26.0, 0.0));
+                let show_trash = deletable
+                    && !running
+                    && !confirming
+                    && !state.is_busy()
+                    && (pointer_in_row
+                        || (keyboard_in_list && selected)
+                        || ui.memory(|memory| memory.has_focus(worktree_trash_id(index))));
+                let row_id = egui::Id::unique(("made-worktree-buttons", &item.path));
+                let trash_reveal = row_button_reveal(ui, row_id.with("trash"), show_trash);
+                let confirm_reveal = row_button_reveal(ui, row_id.with("confirm"), confirming);
+                if !show_trash {
+                    fade_row_glyph(ui, slot, theme::IconGlyph::Trash, trash_reveal);
+                }
+                if !confirming {
+                    fade_row_glyph(ui, check, theme::IconGlyph::Check, confirm_reveal);
+                    fade_row_glyph(ui, slot, theme::IconGlyph::Close, confirm_reveal);
+                }
+                if running {
+                    ui.put(
+                        egui::Rect::from_center_size(slot.center(), egui::vec2(14.0, 14.0)),
+                        egui::Spinner::new().size(12.0).color(theme::ACCENT),
+                    );
+                } else if confirming {
+                    // Left to right, so Tab goes from check to x.
+                    let confirmed = armed_row_button(
+                        ui,
+                        RowButton {
+                            id: worktree_confirm_id("confirm"),
+                            rect: check,
+                            glyph: theme::IconGlyph::Check,
+                            name: "Confirm delete",
+                            tooltip: None,
+                            tone: theme::ACCENT,
+                            enabled: true,
+                            reveal: confirm_reveal,
+                        },
+                        &item.path,
+                        &mut state.arming,
+                    );
+                    let cancelled = row_button(
+                        ui,
+                        RowButton {
+                            id: worktree_confirm_id("cancel"),
+                            rect: slot,
+                            glyph: theme::IconGlyph::Close,
+                            name: "Cancel",
+                            tooltip: None,
+                            tone: theme::ERROR,
+                            enabled: true,
+                            reveal: confirm_reveal,
+                        },
+                    );
+                    if std::mem::take(&mut state.focus_pending) {
+                        ui.memory_mut(|memory| {
+                            memory.request_focus(worktree_confirm_id("confirm"));
+                        });
+                        ui.scroll_to_rect(row, None);
+                    }
+                    if confirmed {
+                        *command = Some(ScreenCommand::AnswerDeleteWorktree(true));
+                    } else if cancelled {
+                        *command = Some(ScreenCommand::AnswerDeleteWorktree(false));
+                    }
+                } else if show_trash
+                    && row_button(
+                        ui,
+                        RowButton {
+                            id: worktree_trash_id(index),
+                            rect: slot,
+                            glyph: theme::IconGlyph::Trash,
+                            name: &format!("Delete worktree {path}"),
+                            tooltip: None,
+                            tone: theme::ERROR,
+                            enabled: true,
+                            reveal: trash_reveal,
+                        },
+                    )
+                {
+                    *command = Some(ScreenCommand::AskDeleteWorktree(index));
+                }
+                if response.clicked() && !item.missing && !confirming {
                     ui.memory_mut(|memory| memory.request_focus(focus));
                     *command = Some(ScreenCommand::SelectWorktree(index));
                 }
             }
         });
+    if let Some(slot) = model.worktree_delete() {
+        *slot = state;
+    }
 }
 
 fn launch_bar_ui(
@@ -2282,6 +2454,8 @@ fn screen_keyboard(model: &AppModel, ui: &mut Ui, command: &mut Option<ScreenCom
             {
                 // Escape on a dismiss control closes only its notice.
                 *command = Some(dismiss.command());
+            } else if model.screen_worktree_confirming().is_some() {
+                *command = Some(ScreenCommand::AnswerDeleteWorktree(false));
             } else if model.screen_form().is_some() {
                 *command = Some(ScreenCommand::CancelForm);
             } else {
@@ -2322,6 +2496,12 @@ fn apply_screen_command(model: &mut AppModel, ui: &Ui, command: Option<ScreenCom
         ScreenCommand::RemoveHost(id) => model.screen_request_remove(id),
         ScreenCommand::SelectWorktree(index) => {
             model.screen_select_worktree(index);
+        }
+        ScreenCommand::AskDeleteWorktree(index) => {
+            model.screen_ask_delete_worktree(index);
+        }
+        ScreenCommand::AnswerDeleteWorktree(confirm) => {
+            model.screen_answer_delete_worktree(confirm);
         }
         ScreenCommand::Launch(kind) => model.screen_launch(kind),
         ScreenCommand::Navigate(text) => {

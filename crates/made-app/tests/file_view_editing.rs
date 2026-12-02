@@ -440,16 +440,13 @@ fn a_writable_text_file_opens_editable_with_a_disabled_save_and_no_read_only_lab
     let (_temp, _file, mut harness) = open_note(b"hello\nworld\n");
 
     let text = output_text(&harness.render());
-    for expected in [
-        "EDITOR",
-        "note.txt",
-        "Save",
-        "Copy path",
-        "Refresh",
-        "Close",
-    ] {
+    for expected in ["EDITOR", "note.txt", "Save", "Refresh", "Close"] {
         assert!(text.contains(expected), "missing {expected:?} in {text:?}");
     }
+    assert!(
+        !text.contains("Copy path"),
+        "the path is copied from the explorer's context menu: {text:?}"
+    );
     assert!(text.contains("hello") && text.contains("world"), "{text:?}");
     assert!(
         !text.contains("read-only"),
@@ -830,7 +827,6 @@ fn tab_inserts_a_tab_and_escape_moves_focus_to_the_card_without_closing() {
     let header_actions = [
         PreviewAction::Save,
         PreviewAction::Refresh,
-        PreviewAction::CopyPath,
         PreviewAction::Close,
     ]
     .map(|action| harness.action_id(action));
@@ -889,17 +885,16 @@ fn the_compact_header_keeps_save_and_close_visible_with_unsaved_edits() {
     assert!(header.contains_rect(name), "the file name is clipped");
     assert!(name.right() <= save.left() + 0.5, "the name overlaps Save");
 
-    // Copy path and Refresh are reachable through the overflow menu.
+    let refresh = harness
+        .response(harness.action_id(PreviewAction::Refresh))
+        .rect;
     assert!(
-        !text.contains("Copy path"),
-        "compact moves Copy path and Refresh into the overflow menu: {text:?}"
+        header.contains_rect(refresh) && name.right() <= refresh.left() + 0.5,
+        "Refresh {refresh:?} is clipped or overlaps the name {name:?}"
     );
-    let menu = harness.action_id(PreviewAction::Refresh).with("menu");
-    harness.click(menu);
-    let opened = output_text(&harness.settle());
     assert!(
-        opened.contains("Copy path") && opened.contains("Refresh"),
-        "the overflow menu offers both: {opened:?}"
+        !harness.has_widget(harness.action_id(PreviewAction::Refresh).with("menu")),
+        "no overflow menu is left"
     );
 }
 
@@ -1119,7 +1114,7 @@ fn the_header_shows_no_age_counter_and_no_terminal_action() {
         for retired in ["updated", " ago", "Terminal"] {
             assert!(!text.contains(retired), "{retired:?} in {text:?}");
         }
-        for header in ["note.txt", "Save", "Copy path", "Refresh", "Close"] {
+        for header in ["note.txt", "Save", "Refresh", "Close"] {
             assert!(text.contains(header), "{header:?} in {text:?}");
         }
     }
