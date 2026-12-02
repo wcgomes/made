@@ -87,9 +87,10 @@ fn unavailable(error: &GitRunError) -> WorktreeRemoval {
 /// Whether two spellings of an absolute path name the same place without
 /// asking the filesystem, which cannot answer for a folder that is gone. On
 /// Windows git writes `C:/x/y` where the system writes `C:\x\y` or
-/// `\\?\C:\x\y`, and letter case does not matter there.
-fn spelled_alike(a: &Path, b: &Path) -> bool {
-    if !cfg!(windows) {
+/// `\\?\C:\x\y`, and letter case does not matter there. Elsewhere only
+/// the filesystem decides.
+fn spelled_alike(a: &Path, b: &Path, windows: bool) -> bool {
+    if !windows {
         return false;
     }
     let plain = |path: &Path| {
@@ -133,9 +134,11 @@ impl GitRunner {
         let Ok(listed) = std::str::from_utf8(&listed) else {
             return refused("This repository's worktree paths cannot be read exactly.");
         };
+        let windows =
+            made_platform::PlatformFamily::current() == made_platform::PlatformFamily::Windows;
         let same = |path: &Path| {
             path == worktree
-                || spelled_alike(path, worktree)
+                || spelled_alike(path, worktree, windows)
                 || matches!(
                     (std::fs::canonicalize(path), std::fs::canonicalize(worktree)),
                     (Ok(a), Ok(b)) if a == b
@@ -232,13 +235,15 @@ mod tests {
             r"\\?\C:\Users\Me\made-wt\fix",
             r"c:\users\me\made-wt\fix\",
         ] {
-            assert_eq!(
-                spelled_alike(git, Path::new(system)),
-                cfg!(windows),
-                "{system}"
-            );
+            assert!(spelled_alike(git, Path::new(system), true), "{system}");
+            assert!(!spelled_alike(git, Path::new(system), false), "{system}");
         }
-        assert!(!spelled_alike(git, Path::new(r"C:\Users\me\made-wt\fixed")));
-        assert!(!spelled_alike(Path::new("/srv/a"), Path::new("/srv/b")));
+        let other = Path::new(r"C:\Users\me\made-wt\fixed");
+        assert!(!spelled_alike(git, other, true));
+        assert!(!spelled_alike(
+            Path::new("/srv/a"),
+            Path::new("/srv/b"),
+            true
+        ));
     }
 }
