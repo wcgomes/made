@@ -128,6 +128,17 @@ fn spelled_alike(a: &Path, b: &Path, windows: bool) -> bool {
     plain(a) == plain(b)
 }
 
+/// Whether two worktree paths name the same place as spelled, on Windows
+/// also across git's `C:/x` and the system's `C:\x` or `\\?\C:\x`.
+pub fn same_worktree_path(a: &Path, b: &Path) -> bool {
+    a == b
+        || spelled_alike(
+            a,
+            b,
+            made_platform::PlatformFamily::current() == made_platform::PlatformFamily::Windows,
+        )
+}
+
 /// The branch a new worktree starts from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorktreeBase {

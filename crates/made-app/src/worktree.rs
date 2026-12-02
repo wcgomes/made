@@ -63,8 +63,8 @@ pub use made_remote::git_discard::{
 };
 pub use made_remote::git_recoverable::Recoverability as GitRecoverability;
 pub use made_remote::git_worktree::{
-    check_worktree_name, new_worktree_path, WorktreeAddition, WorktreeBase, WorktreeRemoval,
-    WORKTREE_ADD_ARGUMENTS, WORKTREE_DIRTY_MESSAGE, WORKTREE_FILTERS_MESSAGE,
+    check_worktree_name, new_worktree_path, same_worktree_path, WorktreeAddition, WorktreeBase,
+    WorktreeRemoval, WORKTREE_ADD_ARGUMENTS, WORKTREE_DIRTY_MESSAGE, WORKTREE_FILTERS_MESSAGE,
     WORKTREE_NO_MAIN_MESSAGE, WORKTREE_REMOVE_ARGUMENTS,
 };
 

@@ -3203,7 +3203,7 @@ fn a_worktree_is_added_beside_the_project_with_a_new_branch_at_its_base() {
     if isolated("a_worktree_is_added_beside_the_project_with_a_new_branch_at_its_base") {
         return;
     }
-    use made_app::worktree::{WorktreeAddition, WorktreeBase, WriteControl};
+    use made_app::worktree::{WorktreeBase, WriteControl};
     let temp = tempfile::tempdir().unwrap();
     let (main, feature, _fix) = repository_with_worktrees(&temp);
     fs::write(feature.join("f.txt"), "feature").unwrap();
@@ -3241,11 +3241,9 @@ fn a_worktree_is_added_beside_the_project_with_a_new_branch_at_its_base() {
         name: "feature-a".to_owned(),
     };
     let expected = parent.join("worktrees").join("made").join("feat-login");
-    assert_eq!(
+    assert_added(
         runner.add_worktree(&main, "feat/login", &local, &control),
-        WorktreeAddition::Added {
-            path: expected.clone()
-        }
+        &expected,
     );
     assert!(expected.join("f.txt").is_file());
     assert_eq!(
@@ -3263,15 +3261,27 @@ fn a_worktree_is_added_beside_the_project_with_a_new_branch_at_its_base() {
         name: "dev".to_owned(),
     };
     let next = parent.join("worktrees").join("made").join("next");
-    assert_eq!(
+    assert_added(
         runner.add_worktree(&feature, "next", &remote, &control),
-        WorktreeAddition::Added { path: next.clone() }
+        &next,
     );
     assert_eq!(head_commit(&next), head_commit(&feature));
     assert_eq!(branch_upstream(&main, "next"), "");
     assert!(worktree_paths(&runner.read_open_workspace_target(&main))
         .iter()
         .any(|path| fs::canonicalize(path).unwrap() == fs::canonicalize(&next).unwrap()));
+}
+
+/// The worktree was added where expected; git may spell the path its own
+/// way on Windows.
+fn assert_added(outcome: made_app::worktree::WorktreeAddition, expected: &Path) {
+    match outcome {
+        made_app::worktree::WorktreeAddition::Added { path } => assert_eq!(
+            fs::canonicalize(path).unwrap(),
+            fs::canonicalize(expected).unwrap()
+        ),
+        outcome => panic!("{outcome:?}"),
+    }
 }
 
 #[test]

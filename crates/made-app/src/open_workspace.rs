@@ -451,11 +451,9 @@ impl OpenWorkspace {
                 .position(|item| Some(&item.path) == target.as_ref() && !item.missing);
             if let Some((key, path)) = self.select_after_read.take() {
                 if key == self.navigation_key() {
-                    if let Some(index) = self
-                        .worktrees()
-                        .iter()
-                        .position(|item| item.path == path && !item.missing)
-                    {
+                    if let Some(index) = self.worktrees().iter().position(|item| {
+                        crate::worktree::same_worktree_path(&item.path, &path) && !item.missing
+                    }) {
                         self.worktree_selection = Some(index);
                     }
                 }
