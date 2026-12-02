@@ -25,3 +25,4 @@ Opening a workspace was split across three surfaces: a `+` menu whose rows depen
 - Remote browsing needs a connection, so selecting an SSH host connects and opens a screen-scoped browse grant ([Security](../security.md#remote-browse-grant)).
 - Hardened git reads change git-view results: dirty submodule content is hidden and repository-scoped filter drivers are neutralized ([Security](../security.md#hardened-git-reads)).
 - Real-server SSH and native-backdrop visuals were left `UNVERIFIED` at archive ([Platform matrix](../testing/platform-matrix.md#open-workspace-redesign-2026-11-27)).
+- The Worktrees list is shown at every working-tree root, also with only the main worktree, and its header carries `New worktree`: a new branch from a chosen base in `<parent>/worktrees/<repo>/<branch>`, locally and over SSH (2026-12-02, [Security](../security.md#hardened-git-writes)). With the earlier deletion, the screen is the only place Made creates or removes worktrees.

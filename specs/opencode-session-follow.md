@@ -824,7 +824,7 @@ Made MUST support OpenCode v2, the Grok Build session follow defined by `specs/g
 
 - Given a worktree
 - When the user inspects Made's controls
-- Then no create, remove, merge, or orchestration action is available, and worktree changes appear only after OpenCode reports them
+- Then no create, remove, merge, or orchestration action is available in the OpenCode session surfaces (the Open workspace screen's worktree deletion and creation in `specs/made-ui-ux.md` are the only exceptions), and worktree changes appear only after OpenCode reports them
 
 #### Scenario: Direct launch
 

@@ -225,7 +225,7 @@ impl GitRunner {
         self.read_branches_abortable(directory, None)
     }
 
-    fn read_branches_abortable(
+    pub(crate) fn read_branches_abortable(
         &self,
         directory: &Path,
         abort: Option<&AtomicBool>,
@@ -454,7 +454,7 @@ impl GitRunner {
 
     /// Whether a switch may run: no filter driver is controlled by the
     /// repository. See [`Self::write_branch`].
-    fn allow_switch(
+    pub(crate) fn allow_switch(
         &self,
         directory: &Path,
         deadline: Instant,
@@ -606,7 +606,7 @@ pub(crate) fn bounded(text: &str) -> String {
 /// A name Made will hand to git: non-empty, not an option, not revision
 /// syntax and without control characters. Git decides everything else (`bad..name`, an existing
 /// branch), and writes nothing when it refuses.
-fn check_name(name: &str) -> Result<(), String> {
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         Err("Enter a branch name.".to_owned())
     } else if name.starts_with('-') {

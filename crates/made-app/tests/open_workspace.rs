@@ -79,6 +79,7 @@ fn repository(work: &Path) -> GitState {
             item("made-wt/fix", "abcdef01", false),
         ],
         counts: CountsState::Pending,
+        bare_main: false,
     }
 }
 
@@ -86,11 +87,15 @@ fn repository(work: &Path) -> GitState {
 fn repository_from(work: &Path, toplevel: &str) -> GitState {
     match repository(work) {
         GitState::Repository {
-            worktrees, counts, ..
+            worktrees,
+            counts,
+            bare_main,
+            ..
         } => GitState::Repository {
             toplevel: work.join(toplevel),
             worktrees,
             counts,
+            bare_main,
         },
         other => other,
     }

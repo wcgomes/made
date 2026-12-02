@@ -2404,7 +2404,9 @@ pub enum DirectoryCheck {
 }
 
 /// The closed browse surface: directory listing, directory check, the existing
-/// read-only Git reads, and the removal of a linked worktree the user confirmed.
+/// read-only Git reads, the branch list of the New worktree form, the removal
+/// of a linked worktree the user confirmed and the addition of a worktree the
+/// user asked for.
 /// No content read, watch, other write, terminal or upload verb exists here, and
 /// no tab verb is accepted.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2457,6 +2459,28 @@ pub enum BrowseOperation {
         worktree: RemotePath,
         outcome: crate::git_worktree::WorktreeRemoval,
     },
+    /// Read the branch list of the repository of the working tree at `path`.
+    BrowseBranchList {
+        path: RemotePath,
+    },
+    /// The serialized [`crate::git_branch::BranchListRead`], chunked.
+    BrowseBranchListResult {
+        path: RemotePath,
+        offset: u64,
+        data: Chunk,
+        done: bool,
+    },
+    /// Add a worktree with the new branch `name` at `base` to the repository
+    /// of the working tree at `path`, at the path the server derives.
+    BrowseWorktreeAdd {
+        path: RemotePath,
+        name: String,
+        base: crate::git_worktree::WorktreeBase,
+    },
+    BrowseWorktreeAdded {
+        name: String,
+        outcome: crate::git_worktree::WorktreeAddition,
+    },
     Error {
         code: ErrorCode,
     },
@@ -2490,6 +2514,23 @@ impl BrowseOperation {
             Self::BrowseWorktreeRemoved { outcome, .. } if !outcome.is_bounded() => {
                 return Err(ProtocolError::Limit)
             }
+            Self::BrowseBranchListResult { offset, data, .. }
+                if offset
+                    .checked_add(data.0.len() as u64)
+                    .is_none_or(|n| n > MAX_BRANCH_WIRE_BYTES) =>
+            {
+                return Err(ProtocolError::Limit)
+            }
+            Self::BrowseWorktreeAdd { name, base, .. }
+                if name.len() > crate::git_branch::MAX_MESSAGE_CHARS || !base.is_bounded() =>
+            {
+                return Err(ProtocolError::Limit)
+            }
+            Self::BrowseWorktreeAdded { name, outcome }
+                if name.len() > crate::git_branch::MAX_MESSAGE_CHARS || !outcome.is_bounded() =>
+            {
+                return Err(ProtocolError::Limit)
+            }
             _ => {}
         }
         Ok(())
@@ -2503,6 +2544,8 @@ impl BrowseOperation {
                 | Self::BrowseCheck { .. }
                 | Self::BrowseGitRead { .. }
                 | Self::BrowseWorktreeRemove { .. }
+                | Self::BrowseBranchList { .. }
+                | Self::BrowseWorktreeAdd { .. }
         )
     }
 }
@@ -2562,6 +2605,8 @@ impl BrowseEnvelope {
                 BrowseWorktreeRemove { worktree: a, .. },
                 BrowseWorktreeRemoved { worktree: b, .. },
             ) => a == b,
+            (BrowseWorktreeAdd { name: a, .. }, BrowseWorktreeAdded { name: b, .. }) => a == b,
+            (BrowseBranchList { path: a }, BrowseBranchListResult { path: b, .. }) => a == b,
             (BrowseList { path: a }, BrowseListed { path: b, .. })
             | (BrowseCheck { path: a }, BrowseChecked { requested: b, .. }) => a == b,
             (
@@ -2628,8 +2673,9 @@ impl BrowseFrameDecoder {
 }
 
 /// Bounded validation for one browse reply stream: at most
-/// MAX_BROWSE_ENTRIES unique listing paths, or a contiguous Git byte stream
-/// under MAX_GIT_BYTES. Any accept error poisons this instance.
+/// MAX_BROWSE_ENTRIES unique listing paths, a contiguous Git byte stream
+/// under MAX_GIT_BYTES, or a contiguous branch-list stream under
+/// MAX_BRANCH_WIRE_BYTES. Any accept error poisons this instance.
 pub struct BrowseReplyProgress {
     request: BrowseEnvelope,
     entries: std::collections::HashSet<RemotePath>,
@@ -2708,6 +2754,19 @@ impl BrowseReplyProgress {
                     .bytes
                     .checked_add(data.as_bytes().len() as u64)
                     .filter(|n| *n <= MAX_GIT_BYTES)
+                    .ok_or(ProtocolError::Limit)?;
+                self.done = *done;
+            }
+            BrowseOperation::BrowseBranchListResult {
+                offset, data, done, ..
+            } => {
+                if *offset != self.bytes || (!done && data.as_bytes().is_empty()) {
+                    return Err(ProtocolError::Transfer);
+                }
+                self.bytes = self
+                    .bytes
+                    .checked_add(data.as_bytes().len() as u64)
+                    .filter(|n| *n <= MAX_BRANCH_WIRE_BYTES)
                     .ok_or(ProtocolError::Limit)?;
                 self.done = *done;
             }

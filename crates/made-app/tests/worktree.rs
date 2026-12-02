@@ -3185,3 +3185,222 @@ fn deleting_a_worktree_runs_nothing_the_repository_configures() {
     assert_eq!(outcome, made_app::worktree::WorktreeRemoval::Removed);
     assert!(!ran.exists(), "a program of the repository ran");
 }
+
+// Adding a worktree with a new branch.
+
+fn branch_upstream(directory: &Path, name: &str) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(["config", "--get", &format!("branch.{name}.merge")])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[test]
+fn a_worktree_is_added_beside_the_project_with_a_new_branch_at_its_base() {
+    if isolated("a_worktree_is_added_beside_the_project_with_a_new_branch_at_its_base") {
+        return;
+    }
+    use made_app::worktree::{WorktreeAddition, WorktreeBase, WriteControl};
+    let temp = tempfile::tempdir().unwrap();
+    let (main, feature, _fix) = repository_with_worktrees(&temp);
+    fs::write(feature.join("f.txt"), "feature").unwrap();
+    run_git(&feature, &["add", "f.txt"]);
+    run_git(&feature, &["commit", "-q", "-m", "feature"]);
+    // A remote-tracking branch, as a fetch would leave it.
+    run_git(
+        &main,
+        &["remote", "add", "origin", "https://example.invalid/r.git"],
+    );
+    run_git(
+        &main,
+        &[
+            "update-ref",
+            "refs/remotes/origin/dev",
+            &head_commit(&feature),
+        ],
+    );
+    // A hook that would leave a mark if it ran.
+    let hooks = main.join(".git").join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let marker = temp.path().join("hook-ran");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = hooks.join("post-checkout");
+        fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let runner = GitRunner::from_env();
+    let control = WriteControl::default();
+    let parent = main.parent().unwrap();
+
+    let local = WorktreeBase::Local {
+        name: "feature-a".to_owned(),
+    };
+    let expected = parent.join("worktrees").join("made").join("feat-login");
+    assert_eq!(
+        runner.add_worktree(&main, "feat/login", &local, &control),
+        WorktreeAddition::Added {
+            path: expected.clone()
+        }
+    );
+    assert!(expected.join("f.txt").is_file());
+    assert_eq!(
+        run_git(&expected, &["branch", "--show-current"]),
+        "feat/login"
+    );
+    assert_eq!(head_commit(&expected), head_commit(&feature));
+    assert_eq!(branch_upstream(&main, "feat/login"), "");
+    assert!(!marker.exists(), "post-checkout ran");
+
+    // From a linked worktree the path is still beside the main one, and a
+    // remote-tracking base gives no upstream either.
+    let remote = WorktreeBase::Remote {
+        remote: "origin".to_owned(),
+        name: "dev".to_owned(),
+    };
+    let next = parent.join("worktrees").join("made").join("next");
+    assert_eq!(
+        runner.add_worktree(&feature, "next", &remote, &control),
+        WorktreeAddition::Added { path: next.clone() }
+    );
+    assert_eq!(head_commit(&next), head_commit(&feature));
+    assert_eq!(branch_upstream(&main, "next"), "");
+    assert!(worktree_paths(&runner.read_open_workspace_target(&main))
+        .iter()
+        .any(|path| fs::canonicalize(path).unwrap() == fs::canonicalize(&next).unwrap()));
+}
+
+#[test]
+fn a_refused_worktree_addition_creates_nothing() {
+    if isolated("a_refused_worktree_addition_creates_nothing") {
+        return;
+    }
+    use made_app::worktree::{
+        WorktreeAddition, WorktreeBase, WriteControl, WORKTREE_FILTERS_MESSAGE,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let main = temp.path().join("made");
+    init_repo(&main);
+    let main = fs::canonicalize(main).unwrap();
+    run_git(&main, &["branch", "dev"]);
+    let runner = GitRunner::from_env();
+    let control = WriteControl::default();
+    let base = WorktreeBase::Local {
+        name: "main".to_owned(),
+    };
+    let branches = || run_git(&main, &["branch", "--list"]);
+    let before = branches();
+    let worktrees = temp.path().join("worktrees").join("made");
+
+    // An existing branch.
+    assert!(matches!(
+        runner.add_worktree(&main, "dev", &base, &control),
+        WorktreeAddition::Refused { .. }
+    ));
+    assert!(!worktrees.join("dev").exists());
+
+    // A folder that is not empty.
+    fs::create_dir_all(worktrees.join("taken")).unwrap();
+    fs::write(worktrees.join("taken").join("x"), "x").unwrap();
+    assert!(matches!(
+        runner.add_worktree(&main, "taken", &base, &control),
+        WorktreeAddition::Refused { .. }
+    ));
+    assert_eq!(branches(), before);
+
+    // Names refused before git runs, and a base the repository does not list.
+    for name in ["", " ", "-x", "a@{1}", "@", "..", ".", "a\u{7}"] {
+        assert!(
+            matches!(
+                runner.add_worktree(&main, name, &base, &control),
+                WorktreeAddition::Invalid { .. }
+            ),
+            "{name:?}"
+        );
+    }
+    let gone = WorktreeBase::Local {
+        name: "gone".to_owned(),
+    };
+    assert!(matches!(
+        runner.add_worktree(&main, "ok", &gone, &control),
+        WorktreeAddition::Invalid { .. }
+    ));
+
+    // A name git refuses leaves no folder behind.
+    assert!(matches!(
+        runner.add_worktree(&main, "a..b", &base, &control),
+        WorktreeAddition::Refused { .. }
+    ));
+    assert_eq!(branches(), before);
+    assert!(fs::read_dir(&worktrees)
+        .unwrap()
+        .all(|entry| entry.unwrap().file_name() == "taken"));
+    fs::remove_dir_all(temp.path().join("worktrees")).unwrap();
+    assert!(matches!(
+        runner.add_worktree(&main, "c..d", &base, &control),
+        WorktreeAddition::Refused { .. }
+    ));
+    assert!(!temp.path().join("worktrees").exists());
+
+    // A registered worktree whose folder is gone, reached by another name.
+    assert!(matches!(
+        runner.add_worktree(&main, "feat/x", &base, &control),
+        WorktreeAddition::Added { .. }
+    ));
+    fs::remove_dir_all(worktrees.join("feat-x")).unwrap();
+    let registered = branches();
+    assert!(matches!(
+        runner.add_worktree(&main, "feat-x", &base, &control),
+        WorktreeAddition::Refused { message } if message.starts_with("A worktree is already registered at")
+    ));
+    assert_eq!(branches(), registered);
+
+    // A parent folder that cannot be made.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = tempfile::tempdir().unwrap();
+        let other = locked.path().join("other");
+        init_repo(&other);
+        let other = fs::canonicalize(other).unwrap();
+        let before = run_git(&other, &["branch", "--list"]);
+        fs::set_permissions(locked.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let outcome = runner.add_worktree(&other, "feat/y", &base, &control);
+        fs::set_permissions(locked.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            matches!(&outcome, WorktreeAddition::Refused { message } if message.contains("cannot be created")),
+            "{outcome:?}"
+        );
+        assert_eq!(run_git(&other, &["branch", "--list"]), before);
+    }
+
+    // A filter driver the repository defines.
+    run_git(&main, &["config", "filter.x.smudge", "cat"]);
+    assert_eq!(
+        runner.add_worktree(&main, "ok", &base, &control),
+        WorktreeAddition::Refused {
+            message: WORKTREE_FILTERS_MESSAGE.to_owned()
+        }
+    );
+    assert_eq!(branches(), registered);
+    assert!(!worktrees.join("ok").exists());
+}
+
+#[test]
+fn the_new_worktree_path_sits_beside_the_main_worktree() {
+    use made_app::worktree::{check_worktree_name, new_worktree_path};
+    let main = Path::new("/u/Repos/made");
+    assert_eq!(
+        new_worktree_path(main, "feat/a/b"),
+        Some(PathBuf::from("/u/Repos/worktrees/made/feat-a-b"))
+    );
+    assert_eq!(new_worktree_path(main, ".."), None);
+    assert_eq!(new_worktree_path(Path::new("/"), "x"), None);
+    assert!(check_worktree_name("feat/x").is_ok());
+    assert!(check_worktree_name("..").is_err());
+    assert!(check_worktree_name("-x").is_err());
+}

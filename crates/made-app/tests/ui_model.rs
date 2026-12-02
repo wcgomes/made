@@ -12328,7 +12328,9 @@ fn launch_target_row_is_left_aligned_and_buttons_stay_centered() {
             .iter()
             .map(|button| reference.response(launch_id(button.kind)).rect)
             .collect();
-        // A 200-character path in a repository with all four change kinds.
+        // A 200-character path inside a repository with all four change
+        // kinds: a subfolder, as a repository root lists its worktrees and
+        // their pills in the Worktrees list instead.
         let mut long = temp.path().to_path_buf();
         while long.display().to_string().len() < 200 {
             long.push("a-rather-long-folder-name");
@@ -12336,7 +12338,8 @@ fn launch_target_row_is_left_aligned_and_buttons_stay_centered() {
         if !repo_with_four_kinds(&long) {
             return;
         }
-        let long = fs::canonicalize(&long).unwrap();
+        fs::create_dir_all(long.join("sub")).unwrap();
+        let long = fs::canonicalize(long.join("sub")).unwrap();
         let mut headless = screen_headless(&long, width, height, &[OPENCODE, GROK, CLAUDE_CODE]);
         until_git(&mut headless, counts_ready);
         headless.render();
@@ -19206,4 +19209,256 @@ fn the_worktree_check_and_x_take_their_color_from_the_pointer_only() {
         color_of(&mut headless, check),
         made_app::theme::inactive_icon_color()
     );
+}
+
+// Creating a worktree from the Worktrees header.
+
+fn repo_alone(temp: &Path) -> Option<PathBuf> {
+    let repo = temp.join("work").join("made");
+    fs::create_dir_all(repo.join("crates")).unwrap();
+    fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+    if !git(&repo, &["init", "-q"]) || !git(&repo, &["add", "."]) {
+        return None;
+    }
+    if !git(&repo, &["commit", "-q", "-m", "base"]) || !git(&repo, &["branch", "dev"]) {
+        return None;
+    }
+    Some(fs::canonicalize(&repo).unwrap())
+}
+
+/// Wait for the New worktree form's branches; the checked-out branch is the
+/// base.
+fn until_branches(headless: &mut Headless) {
+    use made_app::worktree::WorktreeBase;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while headless.model.screen_new_worktree_base().is_none() {
+        assert!(Instant::now() < deadline, "the branches did not arrive");
+        headless.render();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        headless.model.screen_new_worktree_base(),
+        Some(&WorktreeBase::Local {
+            name: "main".to_owned()
+        })
+    );
+    headless.render();
+}
+
+fn type_into(headless: &mut Headless, id: egui::Id, text: &str) {
+    headless.focus(id);
+    let events = text
+        .chars()
+        .map(|character| egui::Event::Text(character.to_string()))
+        .collect();
+    headless.render_events(events);
+    headless.render();
+}
+
+#[test]
+fn a_repository_root_always_lists_its_worktrees_with_the_new_worktree_action() {
+    if isolated("a_repository_root_always_lists_its_worktrees_with_the_new_worktree_action") {
+        return;
+    }
+    use made_app::ui::picker_control_id;
+    let temp = tempfile::tempdir().unwrap();
+    let Some(repo) = repo_alone(temp.path()) else {
+        return;
+    };
+    let mut headless = screen_headless(&repo, 1280.0, 800.0, &[]);
+    until_git(&mut headless, counts_ready);
+    let open = headless.model.open_workspace().unwrap();
+    assert!(open.worktrees_shown(), "a single worktree is listed");
+    assert_eq!(open.worktrees().len(), 1);
+    assert_eq!(open.worktree_selection(), Some(0));
+    let new = headless.response(picker_control_id("new-worktree"));
+    let row = worktree_row(&headless, 0);
+    assert!(
+        new.rect.bottom() <= row.top() + 1.0,
+        "in the header above the rows"
+    );
+    assert!(new.rect.width() >= 24.0 && new.rect.height() >= 24.0);
+
+    // A subdirectory shows neither the list nor the action.
+    assert!(headless
+        .model
+        .screen_navigate(repo.join("crates").to_str().unwrap())
+        .is_ok());
+    until_git(&mut headless, |open| open.git_state().is_some());
+    assert!(!headless.model.open_workspace().unwrap().worktrees_shown());
+    assert!(headless
+        .ctx
+        .read_response(picker_control_id("new-worktree"))
+        .is_none());
+}
+
+#[test]
+fn a_new_worktree_is_created_from_the_form_and_selected() {
+    if isolated("a_new_worktree_is_created_from_the_form_and_selected") {
+        return;
+    }
+    use made_app::ui::{new_worktree_control_id, picker_control_id};
+    let temp = tempfile::tempdir().unwrap();
+    let Some(repo) = repo_alone(temp.path()) else {
+        return;
+    };
+    let mut headless = screen_headless(&repo, 1280.0, 800.0, &[]);
+    until_git(&mut headless, counts_ready);
+    headless.click(picker_control_id("new-worktree"));
+    headless.render();
+    assert!(headless.model.screen_new_worktree_open());
+    // The branches arrive and the checked-out branch is the base.
+    until_branches(&mut headless);
+    type_into(&mut headless, new_worktree_control_id("name"), "feat/login");
+    let expected = repo
+        .parent()
+        .unwrap()
+        .join("worktrees")
+        .join("made")
+        .join("feat-login");
+    assert_eq!(
+        headless.model.screen_new_worktree_path(),
+        Some(expected.clone())
+    );
+    assert!(output_text(&headless.render()).contains(&expected.display().to_string()));
+    headless.click(new_worktree_control_id("create"));
+    until_git(&mut headless, |open| {
+        open.worktrees().len() == 2 && open.worktree_selection() == Some(1)
+    });
+    let open = headless.model.open_workspace().unwrap();
+    assert_eq!(
+        fs::canonicalize(open.effective_launch_path().unwrap()).unwrap(),
+        fs::canonicalize(&expected).unwrap()
+    );
+    assert!(!headless.model.screen_new_worktree_open());
+    assert_eq!(headless.model.screen_launch_error(), None);
+    assert!(expected.join("tracked.txt").is_file());
+}
+
+#[test]
+fn the_new_worktree_form_refuses_names_and_escape_closes_only_the_form() {
+    if isolated("the_new_worktree_form_refuses_names_and_escape_closes_only_the_form") {
+        return;
+    }
+    use made_app::ui::{new_worktree_control_id, picker_control_id};
+    let temp = tempfile::tempdir().unwrap();
+    let Some(repo) = repo_alone(temp.path()) else {
+        return;
+    };
+    let mut headless = screen_headless(&repo, 1280.0, 800.0, &[]);
+    until_git(&mut headless, counts_ready);
+    headless.click(picker_control_id("new-worktree"));
+    until_branches(&mut headless);
+    type_into(&mut headless, new_worktree_control_id("name"), "-x");
+    let output = headless.render();
+    assert!(output_text(&output).contains("cannot start with a dash"));
+    headless.click(new_worktree_control_id("create"));
+    headless.render();
+    assert!(!headless.model.screen_worktree_creating());
+    // An existing branch is refused before git runs, with the form kept.
+    headless.model.screen_set_new_worktree_name("dev");
+    headless.click(new_worktree_control_id("create"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while headless.model.screen_launch_error().is_none() {
+        assert!(Instant::now() < deadline, "no answer");
+        headless.render();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(headless
+        .model
+        .screen_launch_error()
+        .unwrap()
+        .contains("already exists"));
+    assert!(headless.model.screen_new_worktree_open());
+    // Escape closes the form, not the screen.
+    headless.focus(new_worktree_control_id("cancel"));
+    headless.escape_down();
+    headless.render();
+    assert!(!headless.model.screen_new_worktree_open());
+    assert!(headless.model.is_picker());
+    assert!(!repo.parent().unwrap().join("worktrees").exists());
+}
+
+#[test]
+fn a_linked_target_defaults_its_branch_and_a_detached_head_chooses_no_base() {
+    if isolated("a_linked_target_defaults_its_branch_and_a_detached_head_chooses_no_base") {
+        return;
+    }
+    use made_app::ui::{new_worktree_control_id, picker_control_id};
+    let temp = tempfile::tempdir().unwrap();
+    let Some(repo) = repo_alone(temp.path()) else {
+        return;
+    };
+    let linked = repo
+        .parent()
+        .unwrap()
+        .join("worktrees")
+        .join("made")
+        .join("fix");
+    if !git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "fix",
+            linked.to_str().unwrap(),
+        ],
+    ) {
+        return;
+    }
+    let linked = fs::canonicalize(linked).unwrap();
+    let mut headless = screen_headless(&linked, 1280.0, 800.0, &[]);
+    until_git(&mut headless, counts_ready);
+    let selected = headless
+        .model
+        .open_workspace()
+        .unwrap()
+        .worktree_selection();
+    assert_eq!(selected, Some(1), "the linked target is selected");
+    headless.click(picker_control_id("new-worktree"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while headless.model.screen_new_worktree_base().is_none() {
+        assert!(Instant::now() < deadline, "the branches did not arrive");
+        headless.render();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        headless.model.screen_new_worktree_base(),
+        Some(&made_app::worktree::WorktreeBase::Local {
+            name: "fix".to_owned()
+        })
+    );
+    type_into(&mut headless, new_worktree_control_id("name"), "next");
+    assert_eq!(
+        headless.model.screen_new_worktree_path(),
+        Some(
+            repo.parent()
+                .unwrap()
+                .join("worktrees")
+                .join("made")
+                .join("next")
+        )
+    );
+    drop(headless);
+
+    // A detached HEAD leaves no base chosen and Create disabled.
+    if !git(&repo, &["checkout", "-q", "--detach"]) {
+        return;
+    }
+    let mut headless = screen_headless(&repo, 1280.0, 800.0, &[]);
+    until_git(&mut headless, counts_ready);
+    headless.model.screen_select_worktree(0);
+    headless.click(picker_control_id("new-worktree"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        headless.render();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(headless.model.screen_new_worktree_base(), None);
+    type_into(&mut headless, new_worktree_control_id("name"), "ok");
+    headless.click(new_worktree_control_id("create"));
+    headless.render();
+    assert!(!headless.model.screen_worktree_creating());
 }

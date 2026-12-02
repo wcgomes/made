@@ -231,6 +231,11 @@ enum ScreenCommand {
     SelectWorktree(usize),
     AskDeleteWorktree(usize),
     AnswerDeleteWorktree(bool),
+    ToggleNewWorktree,
+    CloseNewWorktree,
+    CreateWorktree,
+    NewWorktreeName(String),
+    NewWorktreeBase(crate::worktree::WorktreeBase),
     Launch(crate::open_workspace::LaunchKind),
     Navigate(String),
     Move(isize),
@@ -515,6 +520,8 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
     let toolbar_height = if compact { 36.0 } else { 40.0 };
     let tree_pad = if compact { 2.0 } else { 4.0 };
     let min_tree = 4.0 * OPEN_WORKSPACE_ROW_HEIGHT + 2.0 * tree_pad;
+    let form_height = new_worktree_form_height(model);
+    let min_rows = if form_height > 0.0 { 1.0 } else { 2.0 };
 
     // Transient panels above the folder area: form, removal, prompt, report.
     let panels_budget = (body.height()
@@ -522,7 +529,7 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
         - toolbar_height
         - min_tree
         - if worktrees_shown {
-            1.0 + wt_head + wt_pad + 2.0 * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0)
+            1.0 + wt_head + wt_pad + form_height + min_rows * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0)
         } else {
             0.0
         })
@@ -547,8 +554,8 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
     let remaining = body_ui.available_height();
     let wt_rows_space = if worktrees_shown {
         let natural = worktree_count as f32 * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0);
-        let max = (remaining - launch_height - min_tree - 1.0 - wt_head - wt_pad)
-            .max(2.0 * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0));
+        let max = (remaining - launch_height - min_tree - 1.0 - wt_head - wt_pad - form_height)
+            .max(min_rows * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0));
         natural
             .min(max)
             .min(6.0 * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0))
@@ -556,7 +563,7 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
         0.0
     };
     let wt_height = if worktrees_shown {
-        1.0 + wt_head + wt_pad + wt_rows_space
+        1.0 + wt_head + wt_pad + form_height + wt_rows_space
     } else {
         0.0
     };
@@ -575,6 +582,7 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
             &mut body_ui,
             layout,
             wt_head,
+            form_height,
             wt_rows_space,
             &mut command,
         );
@@ -1757,6 +1765,7 @@ fn worktrees_ui(
     ui: &mut Ui,
     layout: &Layout,
     head: f32,
+    form_height: f32,
     rows_height: f32,
     command: &mut Option<ScreenCommand>,
 ) {
@@ -1764,9 +1773,11 @@ fn worktrees_ui(
     let Some(open) = model.open_workspace() else {
         return;
     };
+    let can_create = open.new_worktree_available();
     let items = open.worktrees().to_vec();
     let selection = open.worktree_selection();
     let host = open.selected_host();
+    let creating = model.screen_worktree_creating();
     let mut state = model
         .worktree_delete()
         .map(std::mem::take)
@@ -1777,7 +1788,7 @@ fn worktrees_ui(
     } else {
         (4.0, 6.0, 8.0)
     };
-    let total = 1.0 + pad_top + head + rows_height + pad_bottom;
+    let total = 1.0 + pad_top + head + form_height + rows_height + pad_bottom;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), total), Sense::hover());
     ui.painter().line_segment(
         [
@@ -1820,8 +1831,38 @@ fn worktrees_ui(
         count_galley,
         theme::TEXT_TERTIARY,
     );
+    if can_create {
+        // The header's right end, reached by Tab just before the list.
+        let mut bar = ui.new_child(
+            UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    egui::pos2(head_rect.right() - 60.0, head_rect.top()),
+                    egui::pos2(head_rect.right() + 4.0, head_rect.bottom()),
+                ))
+                .layout(egui::Layout::right_to_left(Align::Center)),
+        );
+        let new = theme::icon_action(
+            &mut bar,
+            picker_control_id("new-worktree"),
+            theme::IconGlyph::Plus,
+            "New worktree",
+            form_height > 0.0,
+            24.0,
+            theme::BG_CARD,
+        );
+        if new.activated {
+            *command = Some(ScreenCommand::ToggleNewWorktree);
+        }
+    }
+    if form_height > 0.0 {
+        let form_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + pad_x + 4.0, head_rect.bottom()),
+            egui::vec2(rect.width() - 2.0 * pad_x - 8.0, form_height - 6.0),
+        );
+        new_worktree_form_ui(model, ui, layout, form_rect, command);
+    }
     let list_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.left() + pad_x, head_rect.bottom()),
+        egui::pos2(rect.left() + pad_x, head_rect.bottom() + form_height),
         egui::vec2(rect.width() - 2.0 * pad_x, rows_height),
     );
     let focus = worktree_list_id();
@@ -2098,7 +2139,7 @@ fn worktrees_ui(
                             name: "Confirm delete",
                             tooltip: None,
                             tone: theme::ACCENT,
-                            enabled: true,
+                            enabled: !creating,
                             reveal: confirm_reveal,
                         },
                         &item.path,
@@ -2154,6 +2195,232 @@ fn worktrees_ui(
     if let Some(slot) = model.worktree_delete() {
         *slot = state;
     }
+}
+
+/// The New worktree form's height inside the Worktrees section, 0 when it is
+/// closed: three rows of fields, path and actions, and a reason line under
+/// the name when it is refused.
+fn new_worktree_form_height(model: &mut AppModel) -> f32 {
+    match model.worktree_create() {
+        Some(create) if create.is_open() => {
+            150.0
+                + if create.name_problem().is_some() {
+                    16.0
+                } else {
+                    0.0
+                }
+        }
+        _ => 0.0,
+    }
+}
+
+/// The ids of the New worktree form's controls.
+pub fn new_worktree_control_id(control: &str) -> egui::Id {
+    egui::Id::unique(("made-new-worktree", control))
+}
+
+fn new_worktree_form_ui(
+    model: &mut AppModel,
+    ui: &mut Ui,
+    layout: &Layout,
+    rect: egui::Rect,
+    command: &mut Option<ScreenCommand>,
+) {
+    let path = model.screen_new_worktree_path();
+    let Some(create) = model.worktree_create() else {
+        return;
+    };
+    let busy = create.is_busy();
+    let can_create = create.can_create();
+    let problem = create.name_problem();
+    let base = create.base.clone();
+    let branches = create.branches.clone();
+    let focus_pending = std::mem::take(&mut create.focus_pending);
+    let mut name = create.name.clone();
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), theme::BG_HEADER);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let mut form = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect.shrink2(egui::vec2(12.0, 10.0)))
+            .layout(egui::Layout::top_down(Align::Min)),
+    );
+    form.spacing_mut().item_spacing = egui::vec2(12.0, 4.0);
+    let gap = 12.0;
+    let width = ((form.available_width() - gap) / 2.0).max(80.0);
+    let base_label = |base: &crate::worktree::WorktreeBase| match base {
+        crate::worktree::WorktreeBase::Local { name } => sanitize_display(name, 120),
+        crate::worktree::WorktreeBase::Remote { remote, name } => {
+            sanitize_display(&format!("{remote}/{name}"), 120)
+        }
+    };
+    form.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 0.0),
+            egui::Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(theme::micro("Branch"));
+                let response = ui.add_enabled(
+                    !busy,
+                    egui::TextEdit::singleline(&mut name)
+                        .id(new_worktree_control_id("name"))
+                        .hint_text("new-branch")
+                        .desired_width(width)
+                        .margin(egui::Margin::symmetric(8, 6)),
+                );
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Branch")
+                });
+                if focus_pending {
+                    response.request_focus();
+                }
+                if response.changed() {
+                    *command = Some(ScreenCommand::NewWorktreeName(name.clone()));
+                }
+                if response.lost_focus() {
+                    let (enter, escape) = ui.input(|input| {
+                        (
+                            input.key_pressed(egui::Key::Enter),
+                            input.key_pressed(egui::Key::Escape),
+                        )
+                    });
+                    if enter && can_create {
+                        *command = Some(ScreenCommand::CreateWorktree);
+                    } else if escape && !busy {
+                        *command = Some(ScreenCommand::CloseNewWorktree);
+                    }
+                }
+                if let Some(problem) = &problem {
+                    ui.label(
+                        RichText::new(problem)
+                            .font(FontId::proportional(theme::SECTION_SIZE))
+                            .color(theme::ERROR),
+                    );
+                }
+            },
+        );
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 0.0),
+            egui::Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(theme::micro("From"));
+                    if branches == crate::app::WorktreeBranches::Loading {
+                        ui.add(egui::Spinner::new().size(10.0).color(theme::ACCENT));
+                    }
+                });
+                let selected = base
+                    .as_ref()
+                    .map_or_else(|| "Choose a branch".to_owned(), base_label);
+                ui.add_enabled_ui(
+                    !busy && matches!(branches, crate::app::WorktreeBranches::Ready(_)),
+                    |ui| {
+                        let combo = egui::ComboBox::from_id_salt(new_worktree_control_id("from"))
+                            .selected_text(selected)
+                            .width(width)
+                            .height(240.0)
+                            .show_ui(ui, |ui| {
+                                let crate::app::WorktreeBranches::Ready(list) = &branches else {
+                                    return;
+                                };
+                                let mut choices: Vec<crate::worktree::WorktreeBase> = list
+                                    .locals
+                                    .iter()
+                                    .map(|branch| crate::worktree::WorktreeBase::Local {
+                                        name: branch.name.clone(),
+                                    })
+                                    .collect();
+                                let locals = choices.len();
+                                let mut remotes: Vec<_> = list.remotes.iter().collect();
+                                remotes.sort_by(|a, b| {
+                                    (&a.remote, &a.name).cmp(&(&b.remote, &b.name))
+                                });
+                                choices.extend(remotes.into_iter().map(|branch| {
+                                    crate::worktree::WorktreeBase::Remote {
+                                        remote: branch.remote.clone(),
+                                        name: branch.name.clone(),
+                                    }
+                                }));
+                                for (index, choice) in choices.into_iter().enumerate() {
+                                    if index == 0 && locals > 0 {
+                                        ui.label(theme::micro("LOCAL"));
+                                    }
+                                    if index == locals {
+                                        if locals > 0 {
+                                            ui.separator();
+                                        }
+                                        ui.label(theme::micro("REMOTE"));
+                                    }
+                                    let chosen = base.as_ref() == Some(&choice);
+                                    if ui.selectable_label(chosen, base_label(&choice)).clicked() {
+                                        *command = Some(ScreenCommand::NewWorktreeBase(choice));
+                                    }
+                                }
+                            });
+                        combo.response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "From")
+                        });
+                    },
+                );
+            },
+        );
+    });
+    form.add_space(4.0);
+    form.label(theme::micro("Path"));
+    let shown = path.map_or_else(
+        || "—".to_owned(),
+        |path| sanitize_display(&path.display().to_string(), 900),
+    );
+    let path_font = FontId::monospace(11.0);
+    let path_width = form.available_width();
+    let text = middle_ellipsized(&form, &shown, &path_font, path_width);
+    form.label(
+        RichText::new(text)
+            .font(path_font)
+            .color(theme::TEXT_SECONDARY),
+    )
+    .on_hover_text(shown);
+    form.add_space(4.0);
+    form.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let create = theme::primary_action(
+            ui,
+            new_worktree_control_id("create"),
+            "Create",
+            layout.button_height,
+            can_create,
+            theme::BG_HEADER,
+        );
+        if create.activated && can_create {
+            *command = Some(ScreenCommand::CreateWorktree);
+        }
+        if busy {
+            ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));
+        }
+        let cancel = theme::ghost_action_with(
+            ui,
+            new_worktree_control_id("cancel"),
+            "Cancel",
+            false,
+            layout.button_height,
+            theme::BG_HEADER,
+            !busy,
+        );
+        if cancel.activated && !busy {
+            *command = Some(ScreenCommand::CloseNewWorktree);
+        }
+    });
 }
 
 fn launch_bar_ui(
@@ -2456,6 +2723,10 @@ fn screen_keyboard(model: &AppModel, ui: &mut Ui, command: &mut Option<ScreenCom
                 *command = Some(dismiss.command());
             } else if model.screen_worktree_confirming().is_some() {
                 *command = Some(ScreenCommand::AnswerDeleteWorktree(false));
+            } else if model.screen_worktree_creating() && model.screen_new_worktree_open() {
+                // The form stays while git creates the worktree.
+            } else if model.screen_new_worktree_open() {
+                *command = Some(ScreenCommand::CloseNewWorktree);
             } else if model.screen_form().is_some() {
                 *command = Some(ScreenCommand::CancelForm);
             } else {
@@ -2503,6 +2774,11 @@ fn apply_screen_command(model: &mut AppModel, ui: &Ui, command: Option<ScreenCom
         ScreenCommand::AnswerDeleteWorktree(confirm) => {
             model.screen_answer_delete_worktree(confirm);
         }
+        ScreenCommand::ToggleNewWorktree => model.screen_toggle_new_worktree(),
+        ScreenCommand::CloseNewWorktree => model.screen_close_new_worktree(),
+        ScreenCommand::CreateWorktree => model.screen_create_worktree(),
+        ScreenCommand::NewWorktreeName(name) => model.screen_set_new_worktree_name(&name),
+        ScreenCommand::NewWorktreeBase(base) => model.screen_set_new_worktree_base(base),
         ScreenCommand::Launch(kind) => model.screen_launch(kind),
         ScreenCommand::Navigate(text) => {
             if model.screen_navigate(&text).is_ok() {

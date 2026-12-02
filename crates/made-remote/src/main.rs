@@ -545,8 +545,9 @@ fn read_payload(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
 /// The screen-scoped browse grant (SSH-12). It lives only as long as this stdio
 /// session and ends on `BrowseClose` or end of input. No runtime directory,
 /// supervisor, socket or file is created, no file content is read, and nothing a
-/// tab owns is reachable from here. Its only write is the removal of a linked
-/// worktree that the user confirmed.
+/// tab owns is reachable from here. Its only writes are the removal of a linked
+/// worktree that the user confirmed and the addition of a worktree the user
+/// asked for.
 fn browse(
     open: &BrowseEnvelope,
     input: &mut impl Read,
@@ -582,6 +583,10 @@ fn browse(
             BrowseOperation::BrowseGitRead { path, command } => browse_git(path, *command),
             BrowseOperation::BrowseWorktreeRemove { path, worktree } => {
                 browse_worktree_remove(path, worktree)
+            }
+            BrowseOperation::BrowseBranchList { path } => browse_branch_list(path),
+            BrowseOperation::BrowseWorktreeAdd { path, name, base } => {
+                browse_worktree_add(path, name, base)
             }
             // A second open under a live grant.
             _ => browse_error(ErrorCode::InvalidRequest),
@@ -755,6 +760,62 @@ fn browse_worktree_remove(path: &RemotePath, worktree: &RemotePath) -> Vec<Brows
         }],
         _ => browse_error(ErrorCode::Unavailable),
     }
+}
+
+/// The branch list of the repository at `path`, serialized and chunked under
+/// the branch-list wire bound.
+fn browse_branch_list(path: &RemotePath) -> Vec<BrowseOperation> {
+    let DirectoryCheck::Directory { path: canonical } = check_directory(path) else {
+        return browse_error(ErrorCode::Unavailable);
+    };
+    let Ok(directory) = native(&canonical) else {
+        return browse_error(ErrorCode::Unavailable);
+    };
+    let Ok(bytes) = encode_structured(
+        &GitRunner::new().read_branches(&directory),
+        MAX_BRANCH_WIRE_BYTES,
+    ) else {
+        return browse_error(ErrorCode::Limit);
+    };
+    let pieces: Vec<&[u8]> = if bytes.is_empty() {
+        vec![&[]]
+    } else {
+        bytes.chunks(MAX_CHUNK_BYTES).collect()
+    };
+    let mut replies = Vec::with_capacity(pieces.len());
+    let mut offset = 0;
+    for (index, piece) in pieces.iter().enumerate() {
+        let Ok(data) = Chunk::new(piece.to_vec()) else {
+            return browse_error(ErrorCode::Limit);
+        };
+        replies.push(BrowseOperation::BrowseBranchListResult {
+            path: path.clone(),
+            offset,
+            data,
+            done: index + 1 == pieces.len(),
+        });
+        offset += piece.len() as u64;
+    }
+    replies
+}
+
+/// Add a worktree with a new branch to the repository at `path`. The runner
+/// derives the path itself and accepts only a base the repository lists.
+fn browse_worktree_add(
+    path: &RemotePath,
+    name: &str,
+    base: &made_remote::git_worktree::WorktreeBase,
+) -> Vec<BrowseOperation> {
+    let DirectoryCheck::Directory { path: canonical } = check_directory(path) else {
+        return browse_error(ErrorCode::Unavailable);
+    };
+    let Ok(directory) = native(&canonical) else {
+        return browse_error(ErrorCode::Unavailable);
+    };
+    vec![BrowseOperation::BrowseWorktreeAdded {
+        name: name.to_owned(),
+        outcome: GitRunner::new().add_worktree(&directory, name, base, &WriteControl::default()),
+    }]
 }
 
 fn daemon() -> io::Result<()> {
