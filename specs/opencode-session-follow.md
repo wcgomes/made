@@ -4,6 +4,12 @@
 
 This specification owns product, runtime, integration, security, and performance behavior. UI/UX/visual behavior — Calm Editor layout and chrome, home/picker presentation and selection, workspace-tab and session-map presentation, full-left preview presentation, explorer layout, diagnostics presentation, wordmark, glass/native backdrop, motion, responsive layout, keyboard focus, and accessibility presentation — is owned by the UI specification (`specs/made-ui-ux.md`). Requirements below cross-reference that contract instead of duplicating it.
 
+In this specification, the file view is the full-left preview surface showing one file: an editable text document, a read-only text document, or an image, SVG or font view. A document is the text of a file open in the file view. Unsaved edits are changes to a document that have not been saved.
+
+In this specification, a discard is one confirmed Undo of a git-view row or one confirmed Undo all. A rendered document is a Markdown or HTML file shown in its `Rendered` mode. A Markdown file is a file whose extension, matched case-insensitively, is `md`, `markdown`, `mdown`, `mkd` or `mkdn`; an HTML file is one whose extension is `html` or `htm`. The owning root of a document is the tab's current root, or for a retained document under `Unsaved Edits Protection` the root that owned it.
+
+In this specification, the current branch is the local branch HEAD points to; there is none while HEAD is detached. The upstream of the current branch is the remote-tracking reference its git configuration names (`branch.<name>.remote` and `branch.<name>.merge`); it is present when that reference exists in the repository. Ahead is the number of commits reachable from HEAD and not from the upstream; behind is the number reachable from the upstream and not from HEAD. A sync operation is a fetch, pull, push or publish of `Git sync operations`, started by the user or, for fetch only, by `Automatic fetch`. The sync remote is the remote of the upstream when there is one; otherwise it is `origin` when that remote exists, otherwise the only remote, otherwise there is none. A branch whose `branch.<name>.remote` is set to something other than the name of a configured remote (for example a URL) has a foreign upstream: it has no present upstream and no sync remote. A name read from git configuration and used as a git operand (remote name, branch name, upstream branch) is valid when it is non-empty, does not start with `-`, and contains no whitespace or control character; a remote name must also not contain `=`.
+
 ## Requirements
 
 ### Requirement: Workspace Launch
@@ -314,46 +320,6 @@ Made MUST provide optional session data for open OpenCode root-session tabs for 
 - When the focus request fails or times out
 - Then Made shows a non-blocking error, keeps the current workspace, and refreshes session state
 
-### Requirement: Read-Only File Preview
-
-Made MUST open a file from the explorer in a read-only preview state owned by the workspace tab. The terminal process MUST remain running and consume output while preview is selected; hidden terminal input MUST NOT receive preview keystrokes, and returning MUST restore the same live terminal without relaunch or lost output. A root change MUST clear the prior root's preview and reject stale preview results. The preview MUST NOT allow editing, saving, or any file modification. Binary files and files above the documented preview size limit MUST show a clear, safe message instead of raw content. Made SHOULD refresh an open preview when the file changes on disk. Full-left presentation, preview header/actions, return control, meta, gutter, syntax highlighting, and safe-state styling are owned by the UI spec.
-
-#### Scenario: Binary file
-
-- Given a binary file
-- When the user selects it
-- Then Made shows a clear binary-file message and does not render raw binary content
-
-#### Scenario: Large file
-
-- Given a file above the documented preview size limit
-- When the user selects it
-- Then Made shows a clear size-limit message with the file size and does not attempt to render the full file
-
-#### Scenario: External change refresh
-
-- Given a text file is open in the preview
-- When the file changes on disk
-- Then Made refreshes the preview within 1 second or shows that the preview is stale
-
-#### Scenario: File disappears
-
-- Given the previewed file is deleted or becomes unreadable
-- When Made refreshes
-- Then Made shows an unavailable-file message and keeps the rest of the app usable
-
-#### Scenario: Root change clears preview
-
-- Given a preview and an in-flight preview read under an old root
-- When shell or OpenCode follow changes the owning root
-- Then the old preview is cleared to the terminal surface, late reads cannot restore old content, and no other workspace's preview is affected
-
-#### Scenario: Preview keeps terminal process and input isolated
-
-- Given a running terminal command and a file open in preview
-- When the user types while preview is selected and the command continues producing output
-- Then the shell process stays alive, its output continues to be consumed, and no preview keystroke reaches the hidden terminal
-
 ### Requirement: Explorer Live Updates
 
 While the explorer is visible, Made MUST reflect filesystem changes in the active root without requiring a manual refresh. A created file MUST appear in the explorer within 1 second, a deleted file MUST disappear from the explorer within 1 second, and a renamed file MUST remove the old path and show the new path. When the active root changes, Made MUST discard stale loads and events from the previous root so they cannot populate the new tree. An unreadable directory MUST show an error row and MUST NOT crash the explorer. Made SHOULD preserve expansion and selection where possible across updates. Manual-refresh absence and explorer chrome are owned by the UI spec.
@@ -654,7 +620,7 @@ Made MUST build from one source tree for macOS arm64, macOS x64, Linux x64 on X1
 
 ### Requirement: Security and Local-Only Integration
 
-For local workspaces, Made MUST accept integration connections only over the loopback interface, on a randomly assigned port, authenticated by a per-workspace-instance secret. Credentials and routing MUST isolate workspace tabs: a valid client for one tab MUST NOT mutate, focus, replace the connection of, or disclose state from another tab. Made MUST reject unauthenticated or unauthorized clients before disclosing state. Made MUST NOT persistently modify user shell or OpenCode configuration files. Made MUST load integration code from an app-owned location. Made MUST restrict workspace-content reads to the owning tab's current root and paths the user explicitly selects, and MUST reject path traversal outside those roots. Explicit folder selection, the default home workspace, and validated local cwd, session, or view-directory reports authorize root changes only for their owning local tab; they MUST NOT authorize arbitrary file reads in other tabs. Read-only user configuration composition and app-owned resources remain separate from workspace-content reads. The integration bridge MUST NOT be reachable from non-loopback interfaces. SSH workspaces extend this local-only scope exclusively through the selected authenticated SSH authority as defined by SSH-02 and SSH-08; they MUST NOT require a publicly reachable bridge, accept remote reports as host paths or weaken local authentication/containment. Remote integration provisioning requires the consent and app-owned scope of SSH-06, with the trusted-helper and compromised-server limits of SSH-08.
+For local workspaces, Made MUST accept integration connections only over the loopback interface, on a randomly assigned port, authenticated by a per-workspace-instance secret. Credentials and routing MUST isolate workspace tabs: a valid client for one tab MUST NOT mutate, focus, replace the connection of, or disclose state from another tab. Made MUST reject unauthenticated or unauthorized clients before disclosing state. Made MUST NOT persistently modify user shell or OpenCode configuration files. Made MUST load integration code from an app-owned location. Made MUST restrict workspace-content reads to the owning tab's current root and paths the user explicitly selects, and MUST reject path traversal outside those roots; the local images a rendered document references under `Images in rendered documents` MUST be read only inside that document's owning root. Workspace-content writes are only the explicit saves of `File View and Editing`, the explorer operations of `Explorer File Operations` and the confirmed discards of `Git view discard actions`, including their untracked-file deletions; Made MUST restrict them to the owning tab's current root, except the save of a document kept open across an automatic root change under `Unsaved Edits Protection`, which MUST stay confined to the root that owned that document, MUST reject traversal and symlink escapes for them, and MUST perform them only on an explicit user action in that tab. No integration client, terminal output, agent or session report, or remote server message MAY cause a workspace write. Git writes are limited to `Source control writes limited to branches`. The fetch of `Automatic fetch` is the one git write that runs without a user action, and only for a repository on which the user turned automatic fetch on; it MUST write only what `Git sync operations` allows a fetch to write (objects, remote-tracking references, new tags and git's own fetch bookkeeping), never a local branch, the index or a workspace file. Explicit folder selection, the default home workspace, and validated local cwd, session, or view-directory reports authorize root changes only for their owning local tab; they MUST NOT authorize arbitrary file reads or any write in other tabs. Read-only user configuration composition and app-owned resources remain separate from workspace-content reads. The integration bridge MUST NOT be reachable from non-loopback interfaces. SSH workspaces extend this local-only scope exclusively through the selected authenticated SSH authority as defined by SSH-02 and SSH-08; they MUST NOT require a publicly reachable bridge, accept remote reports as host paths or weaken local authentication/containment. Remote integration provisioning requires the consent and app-owned scope of SSH-06, with the trusted-helper and compromised-server limits of SSH-08.
 
 #### Scenario: Unauthorized bridge client rejected
 
@@ -686,11 +652,23 @@ For local workspaces, Made MUST accept integration connections only over the loo
 - When the loaded location is inspected
 - Then it resolves inside the app-owned installation or resource area and not inside the user's configuration directory
 
-#### Scenario: Read-only preview enforced
+#### Scenario: Writes happen only on explicit user action
 
-- Given a file is open in the preview
-- When the user attempts an edit or save action
-- Then no file content is written and the preview remains read-only
+- Given a document with unsaved edits in one tab, a second tab, a connected integration client, and a terminal program printing control sequences
+- When the client sends messages, the terminal output and session reports arrive, and the user switches tabs without saving
+- Then no workspace file is written, created, renamed, moved or deleted, and no git write runs other than an automatic fetch, on a repository where the user turned automatic fetch on, that writes only what `Git sync operations` allows a fetch to write, until the user saves, starts an explorer operation, confirms a discard or starts a sync operation in the owning tab
+
+#### Scenario: Write path traversal blocked
+
+- Given a path outside the active root, a symlink inside the root pointing outside it, and a name containing `..` or a path separator
+- When a save, create, rename, move, delete or discard would reach outside the root through any of them
+- Then the owning filesystem guard refuses it, nothing outside the root is written or removed (other than a retained document's save in its owning root), and the tab stays usable
+
+#### Scenario: Rendered documents read only inside their root
+
+- Given a rendered Markdown document whose images and links point inside the root, outside it, and through a symlink inside the root to a file outside it
+- When the document renders and the user activates the links
+- Then only the targets inside the owning root are read or opened, nothing outside it is read, and no workspace file is written
 
 ### Requirement: Responsiveness and Lightness
 
@@ -831,3 +809,337 @@ Made MUST support OpenCode v2, the Grok Build session follow defined by `specs/g
 - Given a user wants to use OpenCode, Grok or Claude Code with Made
 - When they run that command directly in the Made terminal
 - Then follow works without Made starting a separate server or attach process, and the `+` menu does not replace that direct launch
+
+### Requirement: File View and Editing
+
+Made MUST open a file selected in the explorer in a file view owned by the workspace tab, shown in the full-left preview surface. A file whose content is valid UTF-8 (with or without a byte-order mark), is not detected as binary, and is within the documented 2 MiB size limit MUST open as an editable document; image, SVG and font files open as `Image, SVG and font view` defines. Binary files, invalid-UTF-8 files and files above the size limit that are not viewable media MUST show a clear, safe message instead of raw content and MUST NOT be editable. A file the user cannot write, including one on a read-only filesystem, MUST open read-only, with a visible read-only state and no save path.
+
+Edits MUST stay in memory until the user saves explicitly. Made MUST NOT write a file automatically, on a timer, on focus loss, on close, on workspace or tab switch, or on any trigger other than an explicit Save action of the user: the Save control, Cmd+S on macOS or Ctrl+S on other platforms while the file view is the visible left surface, or the Save choice of an unsaved-changes prompt. Saving MUST write the document's exact current text: bytes the user did not edit, including a byte-order mark, line endings (LF, CRLF or mixed), tabs, trailing whitespace and the presence or absence of a final newline, MUST be preserved, and opening then saving without edits MUST leave the file byte-identical. A line break the user types MUST use the file's predominant line ending, or LF in a file that has none. A save MUST preserve the file's permissions and MUST either complete fully or leave the previous on-disk content intact; a failed save MUST keep the edits and the unsaved state and show the reason. Saving a document opened through a symlink whose target is inside the root MUST write the target and keep the link; a target outside the root MUST be refused under the path guard. A save MUST be refused with a clear message when the document exceeds the 2 MiB size limit.
+
+The editor MUST support text selection, cut, copy and paste with the system clipboard while the editor has focus, and undo and redo of the document's edits since it was opened, reloaded or saved; the terminal's own clipboard and key semantics MUST stay unchanged. The terminal process MUST remain running and consume output while the file view is selected; hidden terminal input MUST NOT receive any file-view keystroke, including the save shortcut, and returning MUST restore the same live terminal without relaunch or lost output. Ctrl+S typed while the terminal has focus MUST still reach the terminal program as before. Reads and saves MUST run off the UI thread and carry the root generation; stale results MUST NOT be applied. While a document has no unsaved edits, Made MUST refresh it within 1 second when the file changes on disk, or show that it is stale, and MUST show an unavailable-file message when the file is deleted or becomes unreadable. A root change MUST clear a file view that has no unsaved edits, unless it is a retained document under `Unsaved Edits Protection`, and late reads MUST NOT restore old content; unsaved-edit, disk-conflict and root-change behavior with unsaved edits is defined by `Unsaved Edits Protection`. Full-left presentation, header controls, labels, media views and syntax highlighting are owned by the UI spec.
+
+#### Scenario: Edit and save with the shortcut and the control
+
+- Given a UTF-8 text file inside the active root is open in the file view
+- When the user types a change and presses Cmd+S on macOS (Ctrl+S elsewhere), then types another change and activates the Save control
+- Then each save writes the document's current text to the file, the unsaved state clears after each save, and the terminal received none of the keystrokes
+
+#### Scenario: No automatic write
+
+- Given a document with unsaved edits
+- When the user switches to another workspace tab and back, hides and restores the explorer, shows the git view, and waits several minutes
+- Then the file's bytes on disk are unchanged and the document still holds the edits
+
+#### Scenario: Byte-exact round trip
+
+- Given text files with a UTF-8 byte-order mark, CRLF line endings, mixed LF and CRLF line endings, tab indentation, trailing whitespace, and no final newline
+- When each is opened and saved without edits, and separately when one line in the middle of each is changed and saved
+- Then the unedited saves are byte-identical to the originals, and the edited saves differ only in the changed line, with a new line break typed in the CRLF file written as CRLF
+
+#### Scenario: Binary, oversized and invalid-UTF-8 files
+
+- Given a binary file, a text file above the 2 MiB size limit, and a file that is not valid UTF-8, none of them a viewable media type
+- When the user selects each
+- Then Made shows a clear binary, size-limit (with the file size) or encoding message, renders no raw content, offers no editing, and writes nothing
+
+#### Scenario: Read-only file
+
+- Given a text file the user has no permission to write, and a text file on a read-only filesystem
+- When the user opens each
+- Then the content shows read-only with the read-only state visible, no save path is offered, and the save shortcut writes nothing
+
+#### Scenario: Failed save keeps the edits
+
+- Given a document with unsaved edits whose file becomes unwritable, or whose filesystem runs out of space, before the user saves
+- When the user saves
+- Then the save fails with a clear reason, the on-disk file keeps its previous content intact, and the document keeps its edits and unsaved state
+
+#### Scenario: Symlinked documents
+
+- Given a symlink inside the root pointing to a text file inside the root, and a symlink inside the root pointing to a file outside the root
+- When the user opens the first, edits and saves it, and selects the second
+- Then the first save writes the target file and the symlink remains a symlink, and the second shows no content from outside the root and cannot be saved
+
+#### Scenario: Oversized save refused
+
+- Given a document whose edited text exceeds the 2 MiB size limit
+- When the user saves
+- Then the save is refused with a clear size message, nothing is written, and the edits are kept
+
+#### Scenario: Clean document refreshes and disappears
+
+- Given a document with no unsaved edits
+- When the file changes on disk, and later the file is deleted
+- Then the document shows the new content within 1 second or shows that it is stale, and after the deletion shows an unavailable-file message while the rest of the app stays usable
+
+#### Scenario: Root change clears a clean file view
+
+- Given a clean file view and an in-flight read under an old root
+- When shell or OpenCode follow changes the owning root
+- Then the file view is cleared to the terminal surface, the late read cannot restore old content, and no other workspace's file view is affected
+
+#### Scenario: File view keeps terminal process and input isolated
+
+- Given a running terminal command and a document open in the file view
+- When the user types, pastes, undoes, saves with the shortcut and uses Escape while the file view is selected, the command keeps producing output, and the user then returns to the terminal and presses Ctrl+S
+- Then the shell process stays alive, its output continues to be consumed, no file-view keystroke reached the hidden terminal, and the later Ctrl+S reaches the terminal program as before
+
+### Requirement: Unsaved Edits Protection
+
+While a document has unsaved edits, Made MUST show that state and MUST NOT discard the edits without the user's explicit choice. Closing the file view (its Close control or the close keyboard shortcut), selecting another file in the explorer or the git view, activating Refresh, closing the workspace tab and quitting the application MUST first ask the user to Save, Don't Save or Cancel. Cancel MUST leave everything unchanged; Don't Save MUST discard the edits and continue the action; Save MUST save and continue only when the save succeeds, and a failed or conflicting save MUST cancel the pending action and keep the edits. Quitting while documents in several workspaces have unsaved edits MUST ask once, naming every affected file, with Save All, Don't Save and Cancel. Switching workspace tabs, hiding or restoring the explorer, and showing the git view MUST NOT ask and MUST keep the edits.
+
+When the file changes on disk while its document has unsaved edits, Made MUST NOT replace the edits; it MUST show that the file changed on disk and offer Reload, which discards the edits and loads the disk version, and Keep my edits. A save MUST NOT silently overwrite a file that changed on disk since the document was opened, reloaded or last saved: Made MUST ask whether to overwrite the disk version or cancel. When the file is deleted or renamed away on disk while its document has unsaved edits, Made MUST keep the edits and show that the file no longer exists, and Save MUST recreate the file at its path when its folder still exists inside the root. When the user renames or moves the open file, or a folder that contains it, through the explorer, the file view MUST follow the new path and keep its edits. When the user deletes the open file, or a folder that contains it, through the explorer while it has unsaved edits, the delete confirmation MUST state that the unsaved edits will be lost.
+
+When the explorer root changes automatically (shell `cd`, agent session follow or view-directory follow) while the document has unsaved edits, the file view MUST stay open on that file and MUST remain saveable to its original path until the user saves or discards the edits, while the explorer shows the new root. Such a save MUST stay confined to the root that owned the file when it was opened, under that root's guard checks, and MUST keep the disk-change and save-conflict rules above. Such a document is the tab's retained document. Once its edits are saved or discarded, it MUST stay open as a clean view of that file until the user closes or replaces it. The clean retained view MUST keep the Copy path shortcut (copying the original path) and Refresh (reloading from the original path), and MUST allow further edits and saves to the same original path under the same confinement and the same rules of this requirement. Close MUST return to the terminal. Selecting a file in the explorer, which now shows the new root, or in the git view MUST replace the retained document as any file view is replaced, asking first only while it has unsaved edits. Closing the tab and quitting ask as above only while it has unsaved edits. Each tab has at most one retained document, and a later automatic root change leaves it open, clean or dirty.
+
+Unsaved edits are not preserved across an application crash or a forced termination.
+
+#### Scenario: Closing with unsaved edits
+
+- Given a document with unsaved edits
+- When the user activates Close and chooses Cancel, then activates Close and chooses Save, and, after a new edit, activates Close and chooses Don't Save
+- Then Cancel leaves the file view and the edits unchanged, Save writes the file and returns to the terminal, and Don't Save returns to the terminal without writing and the file keeps its saved content
+
+#### Scenario: Selecting another file with unsaved edits
+
+- Given a document with unsaved edits and another file in the explorer, and a changed file in the git view
+- When the user selects the other file in the explorer, and separately activates the changed file in the git view
+- Then each time Made asks to Save, Don't Save or Cancel before replacing the file view, and Cancel keeps the original document and its edits
+
+#### Scenario: A failed save in the prompt cancels the action
+
+- Given a document with unsaved edits whose file has become unwritable
+- When the user closes the file view and chooses Save
+- Then the save fails with its reason, the file view stays open, and the edits are kept
+
+#### Scenario: Closing the tab or quitting with unsaved edits
+
+- Given two workspace tabs, each with a document with unsaved edits
+- When the user closes one tab, and later quits the application
+- Then closing the tab asks for that tab's file, and quitting asks once naming both files with Save All, Don't Save and Cancel, and Cancel keeps the application and both documents open
+
+#### Scenario: Switching workspace keeps edits without asking
+
+- Given a document with unsaved edits in one workspace tab
+- When the user switches to another workspace tab and back, and hides and restores the explorer
+- Then no prompt appears and the document still holds its edits and unsaved state
+
+#### Scenario: Disk change while editing
+
+- Given a document with unsaved edits
+- When another process changes the file on disk
+- Then the edits stay in the document, Made shows that the file changed on disk with Reload and Keep my edits, Reload replaces the document with the disk version, and Keep my edits keeps the edits
+
+#### Scenario: Save after a disk change asks before overwriting
+
+- Given a document with unsaved edits whose file changed on disk after it was opened, and the user chose Keep my edits
+- When the user saves
+- Then Made asks whether to overwrite the disk version or cancel, overwrite writes the document, and cancel writes nothing and keeps the edits
+
+#### Scenario: File deleted on disk while editing
+
+- Given a document with unsaved edits
+- When another process deletes the file, and the user then saves
+- Then Made keeps the edits and shows that the file no longer exists, and the save recreates the file at its path with the document's text
+
+#### Scenario: Explorer rename follows the open file
+
+- Given a document with unsaved edits
+- When the user renames that file, and then moves its folder to another folder, through the explorer
+- Then the file view follows each new path, keeps its edits, and a later save writes the file at its current path
+
+#### Scenario: Explorer delete warns about unsaved edits
+
+- Given a document with unsaved edits
+- When the user starts deleting that file, and separately its parent folder, through the explorer
+- Then each delete confirmation states that the unsaved edits will be lost, and cancelling keeps the file and the edits
+
+#### Scenario: Automatic root change keeps unsaved edits
+
+- Given a document with unsaved edits under root `/w/a`
+- When the shell runs `cd /w/b`, the explorer shows `/w/b`, and the user then saves with the shortcut
+- Then the file view stays open on the original file with its edits during the root change, the save writes the file at its original path under `/w/a`, nothing under `/w/b` is written, and after the save the file view stays open as a clean view of the original file
+
+#### Scenario: Retained document stays open after save or discard
+
+- Given a document with unsaved edits kept open after an automatic root change from `/w/a` to `/w/b`
+- When the user activates Refresh and chooses Don't Save, copies the path, edits again and saves, the shell then runs `cd /w/c`, and the user activates Close
+- Then Don't Save discards the edits and reloads the file from its original path under `/w/a` with the view staying open, the copied path is that original path, the second save writes the original path and nothing under `/w/b` or `/w/c`, the later root change leaves the clean view open, and Close returns to the terminal with the explorer on `/w/c`
+
+#### Scenario: New-root selection replaces a retained document
+
+- Given a clean retained document of a file under `/w/a` while the explorer shows `/w/b`, and later the same retained document with unsaved edits
+- When the user selects a file under `/w/b` in the explorer in each case
+- Then the clean retained document is replaced by the selected file without a prompt, and with unsaved edits Made first asks to Save, Don't Save or Cancel, where Cancel keeps the retained document and its edits
+
+#### Scenario: Refresh with unsaved edits asks first
+
+- Given a document with unsaved edits
+- When the user activates Refresh
+- Then Made asks to Save, Don't Save or Cancel before reloading, and Cancel keeps the edits
+
+### Requirement: Explorer File Operations
+
+Made MUST let the user create a file, create a folder, rename an entry, delete an entry and move an entry by drag and drop in the explorer file tree of the owning workspace tab, for files, folders and symlink entries. Each operation MUST run only on an explicit user action, off the UI thread, and MUST apply only inside the owning tab's current root: the source, the target and the parent of every created or destination path MUST resolve inside the root under the canonical path guard, a path whose symlinked ancestor resolves outside the root MUST be refused, and the root itself MUST NOT be renamed, moved or deleted. Rename, move and delete of a symlink MUST act on the link itself and MUST NOT follow it.
+
+A new name MUST be one non-empty path component. A name that is `.` or `..`, contains a path separator or a NUL character, or cannot be represented on the filesystem that holds the root (on Windows: reserved device names, the characters `<>:"|?*`, control characters, and trailing dots or spaces) MUST be refused with its reason before anything is written. An operation MUST NOT overwrite or merge with an existing entry: when the destination name already exists, including a name that differs only by letter case on a case-insensitive filesystem, it MUST be refused with its reason. A rename that changes only the letter case of the same entry MUST succeed.
+
+On a local workspace whose location has a usable trash, Delete MUST move the entry, including a folder with all its contents, to the operating system's trash (the macOS Trash, the Windows Recycle Bin, or the freedesktop.org trash on Linux), from where the user can restore it, and MUST NOT delete permanently. On a local workspace whose location has no usable trash, and on every SSH workspace, Delete MUST delete permanently under the rules of the next paragraphs, as SSH-03 states for SSH. Delete MUST require confirmation. A move MUST be refused when the destination is the entry itself or one of its descendants; a move onto the entry's current folder MUST do nothing. A move whose destination is on another filesystem MUST be refused with its reason rather than copied.
+
+A permanent deletion MUST remove the entry, including a folder with all its contents, only inside the owning tab's current root, MUST treat every symlink, including one inside a deleted folder, as the link itself, judging and removing it as a link and never following it, so that nothing outside the root is removed, and, when it fails partway, MUST report that part of the entry remains, because a partial deletion cannot be rolled back. When the trash is found unavailable only after the user confirmed a move to the trash, nothing MUST have been removed, and Made MUST NOT delete until the user has given the confirmation that the rules below require for that entry.
+
+A permanent deletion is recoverable from git only when the entry is inside a git working tree and everything the deletion would remove is recoverable from it: every file and symlink under the entry is tracked, has no staged or unstaged modification, is not conflicted and is not flagged assume-unchanged or skip-worktree, nothing under the entry is untracked or ignored, and a folder is recoverable only if all of its contents are. A folder that is empty, or that contains an empty folder, is not recoverable, because git does not record empty folders. A deletion MUST be treated as not recoverable when the entry is outside every git working tree, when the entry is, contains or lies inside a submodule, and whenever recoverability cannot be determined: git is unavailable, the status read fails, is refused under `Hardened read-only git reads` or exceeds its bounds, or, on an SSH workspace, the connection is lost before the result arrives. A symlink MUST be judged as the link, never by its target. The determination MUST read those flags, because git status reports a flagged file as unmodified whatever its content, and MUST use only the hardened read-only git reads, locally or on the remote authority, MUST NOT perform any git write, MUST finish before the deletion can be confirmed, and MUST be repeated after the confirmation and before anything is removed; when the repetition is not recoverable and the first determination was, nothing MUST be removed and the confirmation for a deletion that is not recoverable MUST be shown instead.
+
+A permanent deletion that is recoverable from git MUST need only the ordinary delete confirmation of `Explorer file operation presentation`, without a statement that the deletion is permanent. Every other permanent deletion MUST first be confirmed with an explicit statement that the deletion is permanent and cannot be undone.
+
+A failed operation, such as permission denied, a read-only filesystem, a source that vanished or a name taken concurrently, MUST leave the disk unchanged by Made, keep the tree usable and show the reason without blocking other work. On a root with Windows name rules, a rename or a move that the operating system denies, or refuses because another program has the file open and shares it with nobody, MUST be tried again for a short bounded time of less than a second, because a listing, a preview or a virus scanner that holds an entry goes away in that time; each try is the whole operation with all of its checks, and one that stays denied fails like any other. On every platform, a local file that any tab's file view shows MUST NOT by itself keep a folder above it from being renamed, moved or deleted through Made: the operation MUST be possible while that file is shown, with unsaved edits or without, and the file MUST be watched again afterwards, at its new place in the tab that renamed or moved it and at its old place after a failure. A change on disk in that time MUST be noticed. A file that another tab shows MUST be reported as gone there when its folder was renamed, moved or deleted, with unsaved edits kept, and MUST be shown and watched again when the folder is back. The result MUST appear in the tree within the live-update budget of `Explorer Live Updates`: a created folder MUST be expanded and selected, a created file MUST be selected and opened in the file view (subject to `Unsaved Edits Protection` for the document it replaces), and a renamed or moved entry MUST stay selected at its new path, with a moved folder keeping its expansion. A result for a previous root generation MUST NOT be applied to the current tree. File operations and saves MUST NOT invoke git, except for the read-only determination of a permanent deletion above; a renamed tracked file appears in the git view as git reports it.
+
+#### Scenario: Create a file and a folder
+
+- Given a selected folder, then a selected file inside a subfolder, then no selection
+- When the user creates a file named `notes.md` in each case, and creates a folder named `assets`
+- Then the file is created in the selected folder, in the selected file's folder, and in the root respectively, each new file is selected and opened as an empty editable document, and the new folder is created, expanded and selected
+
+#### Scenario: Invalid names are refused
+
+- Given a folder in the tree
+- When the user tries to create or rename an entry to an empty name, `.`, `..`, `a/b`, `../escape`, a name with a NUL character, and on Windows `CON`, `a:b` and `name.`
+- Then each is refused with its reason before anything is written, and no file or folder appears inside or outside the root
+
+#### Scenario: Name collisions are refused
+
+- Given a folder containing `Readme.md` and `docs/`, on a case-sensitive and on a case-insensitive filesystem
+- When the user creates `Readme.md`, renames `docs` to `Readme.md`, moves another `Readme.md` into that folder, and on the case-insensitive filesystem creates `README.md`
+- Then each is refused with a name-taken reason and no entry is overwritten, merged or renamed
+
+#### Scenario: Case-only rename
+
+- Given `readme.md` on a case-insensitive filesystem
+- When the user renames it to `README.md`
+- Then the entry is renamed to `README.md` and its content is unchanged
+
+#### Scenario: Rename a folder keeps its state
+
+- Given an expanded folder with an expanded subfolder and a selected child
+- When the user renames the folder
+- Then the folder appears under its new name with its expansion kept, and the renamed entry is selected
+
+#### Scenario: Delete moves to the trash
+
+- Given a file and a non-empty folder inside the root of a local workspace
+- When the user deletes each and confirms
+- Then each disappears from the tree within the live-update budget, each can be restored from the operating system's trash with its contents, and nothing was deleted permanently
+
+#### Scenario: Git-recoverable delete without a trash
+
+- Given a local workspace on a location with no usable trash, inside a git working tree, with a tracked file that has no staged or unstaged modification and a folder whose files are all tracked and unmodified
+- When the user deletes each and confirms the delete confirmation
+- Then each is removed within the live-update budget without any statement that the deletion is permanent, git reports its files as deleted with the committed content intact, and git's index is unchanged by Made
+
+#### Scenario: Delete not recoverable from git without a trash
+
+- Given the same location and working tree with an untracked file, an ignored file, a tracked file with an unstaged modification, a tracked file with a staged modification, a conflicted file, and a tracked file flagged assume-unchanged or skip-worktree whose content differs from the commit
+- When the user deletes each
+- Then each requires the confirmation stating that the deletion is permanent and cannot be undone, nothing is removed before it is given, and cancelling leaves the entry and its contents unchanged
+
+#### Scenario: A folder is recoverable only if all its contents are
+
+- Given the same location and working tree with a folder of tracked unmodified files that also holds one untracked file, another that also holds one ignored file, and another that also holds an empty folder
+- When the user deletes each
+- Then each requires the confirmation stating that the deletion is permanent and cannot be undone, and after it is given the whole folder is removed
+
+#### Scenario: Outside a repository or recoverability undetermined
+
+- Given a location with no usable trash and a file outside every git working tree, a tracked unmodified file while git is not installed, a tracked unmodified file while the status read fails or exceeds its bounds, and a folder containing submodule content
+- When the user deletes each
+- Then each requires the confirmation stating that the deletion is permanent and cannot be undone, and no deletion proceeds on an assumption of recoverability
+
+#### Scenario: Symlinks are judged as the link
+
+- Given a location with no usable trash and, in a git working tree, a tracked unmodified symlink to an untracked file outside the root, an untracked symlink to a tracked file, and a tracked unmodified folder holding a tracked unmodified symlink to a folder outside the root
+- When the user deletes each and gives the confirmation that applies
+- Then the first and the third need only the ordinary delete confirmation, the second requires the permanent-deletion confirmation, only links and inside-root entries are removed, and the outside files and folders and their contents remain
+
+#### Scenario: Change between the check and the deletion
+
+- Given a location with no usable trash and a tracked unmodified file whose ordinary delete confirmation is open
+- When the file is modified outside Made and the user then confirms
+- Then nothing is removed and the confirmation stating that the deletion is permanent and cannot be undone is shown instead
+
+#### Scenario: Trash found unavailable after confirming
+
+- Given a local workspace whose trash move fails because the trash is unavailable, and a file in a git working tree
+- When the user confirms the move to the trash
+- Then nothing is removed, the confirmation that applies to a permanent deletion of that file is shown, and the file is removed only after the user gives it
+
+#### Scenario: Permanent deletion that fails partway
+
+- Given a location with no usable trash and a folder containing a child that cannot be removed
+- When the user gives the confirmation that applies
+- Then the entries that could be removed are gone, the rest remain, and the notice says that part of the entry remains
+
+#### Scenario: Move by drag and drop
+
+- Given a file and a folder in the tree and another folder `target`
+- When the user drags the file onto `target`, drags the folder onto a file row inside `target`, and drags an entry onto the empty tree area
+- Then the file moves into `target`, the folder moves into that file's folder, the last entry moves to the root, and each moved entry stays selected at its new path
+
+#### Scenario: Invalid drops do nothing
+
+- Given a folder `a` with a subfolder `a/b`
+- When the user drops `a` onto itself, onto `a/b`, and drops `a/b` onto `a`
+- Then the first two are refused with no change, the third changes nothing, and nothing is written
+
+#### Scenario: Move across filesystems is refused
+
+- Given the root contains a mount point of another filesystem
+- When the user drags a file onto a folder on that other filesystem
+- Then the move is refused with its reason, and the file stays where it was with nothing copied
+
+#### Scenario: Path guard rejects escapes
+
+- Given a symlink inside the root pointing to a folder outside the root, and a symlink inside the root pointing to a file outside the root
+- When the user creates a file inside the symlinked folder, drags an entry onto it, renames the file symlink, and deletes it
+- Then creating and moving into the outside folder are refused and nothing is written outside the root, and renaming and deleting the file symlink act on the link only, leaving the outside file unchanged
+
+#### Scenario: The root cannot be renamed, moved or deleted
+
+- Given the explorer showing the root
+- When the user looks for rename, delete or move actions for the root
+- Then none is offered, and no operation changes the root folder itself
+
+#### Scenario: Failures leave the disk unchanged
+
+- Given a folder without write permission and a file that another process deletes after the user selected it
+- When the user creates a file in the folder, and renames the vanished file
+- Then each fails with its reason, nothing else changes on disk, and the tree and terminal stay usable
+
+#### Scenario: Rename and move wait for a passing reader on a Windows root
+
+- Given a root with Windows name rules and an expanded folder whose rename is denied while something holds it, first for a moment and then for good, and the same denial on a root with POSIX name rules
+- When the user renames the folder, and in another case drags it to another folder
+- Then the first is renamed or moved once what held it is gone, with no notice; the rename that stays denied ends after a few tries with a notice that says why and changes nothing, and works later; on the POSIX root, and for any other failure, there is one try only
+
+#### Scenario: Folder above a shown file is renamed, moved or deleted
+
+- Given a shown file two levels below a folder, without and with unsaved edits, and scrolled in one case
+- When the user renames or moves a folder above it, moves the folder to the trash or deletes it permanently, and in other cases the operation is refused or fails while the file changes on disk
+- Then the operation works while the file is shown; after a rename or move the file stays shown at its new path, where it was scrolled, with its edits, and a later change on disk is noticed; after a deletion nothing is watched there; and after a failure the file is watched at its old path and the change is noticed
+
+#### Scenario: Shown file of another tab
+
+- Given two tabs on one root, of which the second shows a file, without and with unsaved edits
+- When the first renames a folder above it and later back, or moves it to the trash and another program puts it back
+- Then the second tab says that the file is gone, or keeps its unsaved edits with a notice, and once the folder is back shows the file again, with no notice, and notices a later change on disk, also when it did not look in between
+
+#### Scenario: Stale results are not applied
+
+- Given a file operation in flight
+- When shell follow changes the explorer root before it completes
+- Then its result does not change the new root's tree or selection, and the new tree shows only the new root's current files
+
+#### Scenario: File operations do not stage
+
+- Given a tracked file in a git worktree
+- When the user renames it through the explorer
+- Then git's index is unchanged by Made, and the git view shows the change as git reports it

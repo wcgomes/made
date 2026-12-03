@@ -180,7 +180,7 @@ Made is an early **0.1.x** release: installable and self-updating, but not produ
 
 Automated tests and smoke checks pass in CI across the supported targets, and release builds pass an installed-layout smoke on hosted runners. Interactive native desktop validation is still pending. That covers IME, clipboard and pointer behavior, hardware-GPU pacing, live OpenCode workflows, live SSH workspaces (including remote browsing and worktree views on the Open workspace screen), and fresh-machine installs of the packaged artifacts. Shell cwd follow is verified with real bash; zsh, fish and PowerShell have unit coverage only. Native macOS vibrancy was checked manually on arm64 only; macOS x64 and Windows 11 Acrylic (22H2+, build 22621) have not been validated interactively.
 
-The file editor is a plain text editor: no LSP. Made does not stage, commit, stash, push or pull, and it does not create worktrees; it can delete a linked one from the Open workspace screen. Releases are installable and update themselves, but they are not signed or notarized.
+The file editor is a plain text editor: no LSP. Made does not stage, commit, stash, merge or rebase; pull is fast-forward only, and push sends only the current branch, never forced. Worktrees are created and deleted only from the Open workspace screen. Releases are installable and update themselves, but they are not signed or notarized.
 
 ## Supported targets
 
@@ -197,9 +197,6 @@ The file editor is a plain text editor: no LSP. Made does not stage, commit, sta
 - [Agent integration architecture](specs/agent-integration-architecture.md)
 - [SSH remote workspaces spec](specs/ssh-remote-workspaces.md)
 - [Resource efficiency spec](specs/resource-efficiency.md)
-- [Explorer editing and git actions (active change)](specs/changes/explorer-editing-and-git-actions/spec.md)
-- [Git discard and rich preview (active change)](specs/changes/git-discard-and-rich-preview/spec.md)
-- [Explorer git sync (active change)](specs/changes/explorer-git-sync/spec.md)
 - [Release and auto-update spec](specs/release-distribution.md)
 - [UX validation checklist (v1)](tests/e2e/ux_validation.md)
 - [Release acceptance record](tests/e2e/release_validation.md)

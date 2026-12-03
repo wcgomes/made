@@ -1,6 +1,6 @@
 # 0015: Git Sync Consent and Repository Configuration
 
-**Status:** Accepted 2026-12-03 (change still active). Contract: the change [`explorer-git-sync`](../../specs/changes/explorer-git-sync/spec.md); alternatives in its [design](../../specs/changes/explorer-git-sync/design.md).
+**Status:** Accepted 2026-12-03 (change archived 2026-12-03). Contract: [`specs/made-ui-ux.md`](../../specs/made-ui-ux.md) and SSH-04/SSH-08 of [`specs/ssh-remote-workspaces.md`](../../specs/ssh-remote-workspaces.md), merged from the change [`explorer-git-sync`](../../specs/changes/archive/20261203-explorer-git-sync/spec.md); alternatives in its [design](../../specs/changes/archive/20261203-explorer-git-sync/design.md).
 
 ## Context
 

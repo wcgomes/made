@@ -1,5 +1,7 @@
 # Proposal: Git discard actions, rendered Markdown and HTML, and file view polish
 
+Archived 2026-12-03 at the user's request, second of three in order after `explorer-editing-and-git-actions` and before `explorer-git-sync`, with 9 tasks open in `tasks.md` (G9.12, G9.19, G11.6, G11.7, G11.8 and the verify or record lines of Checkpoints G6, G9, G10 and H). The delta is merged into `specs/made-ui-ux.md`, `specs/opencode-session-follow.md` and `specs/ssh-remote-workspaces.md`; `explorer-git-sync` replaced several of its requirements there.
+
 ## Intent
 
 After `explorer-editing-and-git-actions`, the git view still cannot undo a change, Markdown and HTML files open only as source, the file view header says `PREVIEW` even while the user is editing, and the focus ring of the current branch row is drawn clipped. The user asked for per-row and global Undo in the git view, GitHub-like rendering of Markdown and HTML with automatically loaded images, an `EDITOR`/`PREVIEW` header label, and a branch row without the clipped border. Undo needs git writes that the live contract forbids by name, and remote images need network requests that the SSH security requirement does not allow, so the contract must change first.

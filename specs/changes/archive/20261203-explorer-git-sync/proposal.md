@@ -1,5 +1,7 @@
 # Proposal: Git sync in the explorer (fetch, pull, push, publish)
 
+Archived 2026-12-03 at the user's request, last of three in order after `explorer-editing-and-git-actions` and `git-discard-and-rich-preview`, with 3 tasks open in `tasks.md` (the verify lines of the checkpoints after phases 1, 4 and 5). The delta is merged into `specs/made-ui-ux.md`, `specs/opencode-session-follow.md` and `specs/ssh-remote-workspaces.md`.
+
 ## Intent
 
 The explorer shows local changes but not whether the current branch is ahead of or behind its upstream, and the user must go to a terminal to fetch, pull, push or publish. The user asked for a quiet indicator of commits to send and to receive on the source-control icon, and for counters in the git view that are themselves the pull and push actions, plus a fetch action, an automatic fetch and a publish action for branches without an upstream, in local and SSH workspaces. These are network git operations and git writes that the live contract forbids by name, so the contract must change first.
