@@ -247,14 +247,33 @@ struct Https {
     _server: Server,
 }
 
+/// The configuration `openssl req` uses for the test CA, instead of the
+/// system's: OpenSSL 1.1 and LibreSSL add the `-addext` extensions next to the
+/// `v3_ca` ones of a system configuration such as Debian's, and GnuTLS refuses
+/// a certificate with a repeated extension while OpenSSL never takes it as an
+/// issuer.
+const OPENSSL_CONFIG: &str = "\
+[req]
+distinguished_name = name
+x509_extensions = ca
+[name]
+[ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+";
+
 impl Https {
     fn start(base: &Path, root: &Path) -> Self {
         let tls = base.join("tls");
         fs::create_dir_all(&tls).unwrap();
+        fs::write(tls.join("openssl.cnf"), OPENSSL_CONFIG).unwrap();
         let openssl = |args: &[&str]| {
             let output = Command::new("openssl")
                 .args(args)
                 .current_dir(&tls)
+                .env("HOME", &tls)
+                .env_remove("OPENSSL_CONF")
                 .stdin(Stdio::null())
                 .output()
                 .unwrap();
@@ -266,6 +285,8 @@ impl Https {
         };
         openssl(&[
             "req",
+            "-config",
+            "openssl.cnf",
             "-x509",
             "-newkey",
             "rsa:2048",
@@ -278,13 +299,11 @@ impl Https {
             "2",
             "-subj",
             "/CN=Made Test CA",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-            "-addext",
-            "keyUsage=critical,keyCertSign",
         ]);
         openssl(&[
             "req",
+            "-config",
+            "openssl.cnf",
             "-newkey",
             "rsa:2048",
             "-nodes",
@@ -297,7 +316,7 @@ impl Https {
         ]);
         fs::write(
             tls.join("ext"),
-            "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n",
+            "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n",
         )
         .unwrap();
         openssl(&[
@@ -420,7 +439,7 @@ impl Sshd {
         // refuse a source after a few); an older sshd does not know the option.
         let previous = fs::read_to_string(&config).unwrap();
         fs::write(&config, format!("{previous}PerSourcePenalties no\n")).unwrap();
-        if !Command::new("/usr/sbin/sshd")
+        if !Command::new(SSHD)
             .args(["-t", "-f"])
             .arg(&config)
             .stdin(Stdio::null())
@@ -432,7 +451,7 @@ impl Sshd {
         {
             fs::write(&config, previous).unwrap();
         }
-        let child = Command::new("/usr/sbin/sshd")
+        let child = Command::new(SSHD)
             .args(["-D", "-e", "-f"])
             .arg(&config)
             .stdin(Stdio::null())
@@ -1260,7 +1279,11 @@ fn agent_with_the_locked_key(sshd: &Sshd) -> Server {
 
 #[test]
 fn repository_and_user_settings_apply_over_ssh() {
-    if isolated("repository_and_user_settings_apply_over_ssh") {
+    if skipped(
+        "repository_and_user_settings_apply_over_ssh",
+        &[sshd_missing],
+    ) || isolated("repository_and_user_settings_apply_over_ssh")
+    {
         return;
     }
     let base = tempdir();
@@ -1298,7 +1321,11 @@ fn repository_and_user_settings_apply_over_ssh() {
 
 #[test]
 fn repository_and_user_settings_apply_over_https() {
-    if isolated("repository_and_user_settings_apply_over_https") {
+    if skipped(
+        "repository_and_user_settings_apply_over_https",
+        &[https_missing],
+    ) || isolated("repository_and_user_settings_apply_over_https")
+    {
         return;
     }
     let base = tempdir();
@@ -1402,8 +1429,17 @@ fn on_a_terminal(name: &str) -> bool {
         );
         return false;
     }
-    let output = terminal_output(name);
+    let (output, ended) = terminal_output(
+        under_script(
+            std::env::current_exe().unwrap().to_str().unwrap(),
+            &["--exact", name, "--nocapture", "--test-threads=1"],
+        )
+        .env(TERMINAL_ENV, "1"),
+        Duration::from_secs(120),
+    )
+    .unwrap();
     let shown = String::from_utf8_lossy(&output);
+    assert!(ended, "the test waited on its terminal: {shown}");
     assert!(shown.contains("1 passed"), "{shown}");
     for prompt in [
         "passphrase",
@@ -1421,20 +1457,42 @@ fn on_a_terminal(name: &str) -> bool {
     true
 }
 
-/// What the copy under `script` wrote to its terminal; that copy is killed
-/// after two minutes, as a prompt waiting for an answer would never end.
-fn terminal_output(name: &str) -> Vec<u8> {
-    let mut child = Command::new("script")
-        .args(["-q", "/dev/null"])
-        .arg(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(TERMINAL_ENV, "1")
+/// `program` with `args` under `script`, which gives it a pseudo-terminal as
+/// its controlling terminal and copies what it writes there to its output.
+/// BSD `script` takes the command after the transcript file, util-linux
+/// `script` takes it as one shell command after `-c`.
+fn under_script(program: &str, args: &[&str]) -> Command {
+    let util_linux = Command::new("script")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("util-linux"));
+    let mut command = Command::new("script");
+    command.arg("-q");
+    if util_linux {
+        let line = std::iter::once(program)
+            .chain(args.iter().copied())
+            .map(|word| format!("'{}'", word.replace('\'', r"'\''")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        command.args(["-c", &line, "/dev/null"]);
+    } else {
+        command.arg("/dev/null").arg(program).args(args);
+    }
+    command
+}
+
+/// What `command` (from [`under_script`]) wrote to its terminal, and whether
+/// it ended within `limit`; it is killed after that, as a prompt waiting for
+/// an answer would never end.
+fn terminal_output(command: &mut Command, limit: Duration) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut child = command
         // Kept open and never written: a prompt would wait for ever.
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .spawn()?;
     let mut stdout = child.stdout.take().unwrap();
     let reader = thread::spawn(move || {
         let mut output = Vec::new();
@@ -1442,24 +1500,115 @@ fn terminal_output(name: &str) -> Vec<u8> {
         output
     });
     let start = Instant::now();
+    let mut ended = true;
     while child.try_wait().unwrap().is_none() {
-        if start.elapsed() > Duration::from_secs(120) {
+        if start.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            panic!(
-                "the test waited on its terminal: {}",
-                String::from_utf8_lossy(&reader.join().unwrap())
-            );
+            ended = false;
+            break;
         }
         thread::sleep(Duration::from_millis(50));
     }
     drop(child.stdin.take());
-    reader.join().unwrap()
+    Ok((reader.join().unwrap(), ended))
+}
+
+// ------------------------------------------------------ what a test needs
+
+/// Where the tests find the sshd they start.
+const SSHD: &str = "/usr/sbin/sshd";
+
+/// Whether the test called `name` cannot run on this machine. Each probe says
+/// what is missing, if anything; the first answer is printed and the test
+/// returns early. Probes run once, in the parent process of the test, before
+/// [`isolated`]: never in its isolated child, whose output nobody sees.
+fn skipped(name: &str, probes: &[fn() -> Option<String>]) -> bool {
+    if std::env::var_os(isolated_home::CHILD_ENV).is_some() {
+        return false;
+    }
+    for probe in probes {
+        if let Some(missing) = probe() {
+            eprintln!("skipping {name}: {missing}");
+            return true;
+        }
+    }
+    false
+}
+
+fn sshd_missing() -> Option<String> {
+    (!Path::new(SSHD).exists()).then(|| format!("no sshd at {SSHD}"))
+}
+
+/// Whether `script` gives its command a controlling terminal here.
+fn terminal_missing() -> Option<String> {
+    let mut command = under_script("/bin/sh", &["-c", ": 3<>/dev/tty && echo made-terminal-ok"]);
+    command.env_remove("ENV").env_remove("BASH_ENV");
+    match terminal_output(&mut command, Duration::from_secs(20)) {
+        Err(error) => Some(format!("`script` does not run: {error}")),
+        Ok((output, _)) if String::from_utf8_lossy(&output).contains("made-terminal-ok") => None,
+        Ok((output, _)) => Some(format!(
+            "`script` gives no controlling terminal: {}",
+            String::from_utf8_lossy(&output).trim()
+        )),
+    }
+}
+
+/// Whether git trusts the test CA as the tests trust it: a one-off
+/// `git ls-remote` of an empty repository on the test server, in a home of its
+/// own, never the developer's.
+fn https_missing() -> Option<String> {
+    let base = tempfile::tempdir_in("/tmp").unwrap();
+    let base = base.path();
+    let served = base.join("served");
+    fs::create_dir_all(&served).unwrap();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .env("HOME", base)
+            .env("XDG_CONFIG_HOME", base.join("config"))
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let init = git(&[
+        "init",
+        "-q",
+        "--bare",
+        served.join("probe.git").to_str().unwrap(),
+    ]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let https = Https::start(base, &served);
+    let probe = git(&[
+        "-c",
+        &format!("http.sslCAInfo={}", https.ca.display()),
+        "-c",
+        "credential.helper=",
+        "ls-remote",
+        &https.url("probe.git"),
+    ]);
+    (!probe.status.success()).then(|| {
+        format!(
+            "git does not trust the test CA over HTTPS: {}",
+            String::from_utf8_lossy(&probe.stderr).trim()
+        )
+    })
 }
 
 #[test]
 fn nothing_prompts_over_https() {
-    if isolated("nothing_prompts_over_https") || on_a_terminal("nothing_prompts_over_https") {
+    if skipped(
+        "nothing_prompts_over_https",
+        &[https_missing, terminal_missing],
+    ) || isolated("nothing_prompts_over_https")
+        || on_a_terminal("nothing_prompts_over_https")
+    {
         return;
     }
     let base = tempdir();
@@ -1495,7 +1644,12 @@ fn nothing_prompts_over_https() {
 
 #[test]
 fn nothing_prompts_over_ssh() {
-    if isolated("nothing_prompts_over_ssh") || on_a_terminal("nothing_prompts_over_ssh") {
+    if skipped(
+        "nothing_prompts_over_ssh",
+        &[sshd_missing, terminal_missing],
+    ) || isolated("nothing_prompts_over_ssh")
+        || on_a_terminal("nothing_prompts_over_ssh")
+    {
         return;
     }
     let base = tempdir();
@@ -1614,7 +1768,9 @@ fn every_runner_process_hides_its_console() {
 
 #[test]
 fn credentials_stay_out_of_messages() {
-    if isolated("credentials_stay_out_of_messages") {
+    if skipped("credentials_stay_out_of_messages", &[https_missing])
+        || isolated("credentials_stay_out_of_messages")
+    {
         return;
     }
     let base = tempdir();
@@ -1646,7 +1802,11 @@ fn credentials_stay_out_of_messages() {
 
 #[test]
 fn the_child_environment_drops_askpass_and_tracing_only() {
-    if isolated("the_child_environment_drops_askpass_and_tracing_only") {
+    if skipped(
+        "the_child_environment_drops_askpass_and_tracing_only",
+        &[https_missing],
+    ) || isolated("the_child_environment_drops_askpass_and_tracing_only")
+    {
         return;
     }
     let base = tempdir();
