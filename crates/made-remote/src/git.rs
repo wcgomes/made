@@ -1,16 +1,18 @@
 //! Shared Git observer: the closed read-only command set and the hardened
 //! runner. The only writes are the fixed branch operations of
-//! [`crate::git_branch`] and the fixed discard operations of
-//! [`crate::git_discard`], run by the same runner; there is no arbitrary argv
-//! entry point.
-use made_platform::ChildPipe;
+//! [`crate::git_branch`], the fixed discard operations of
+//! [`crate::git_discard`], the worktree operations of [`crate::git_worktree`]
+//! and the sync operations of [`crate::git_sync`], the only processes allowed
+//! a transport, all run by the same runner; there is no arbitrary argv entry
+//! point.
+use made_platform::{ChildPipe, PipedChild};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt, fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{atomic::AtomicBool, Mutex, OnceLock, PoisonError},
     thread,
     time::{Duration, Instant},
@@ -92,6 +94,14 @@ const BRANCH_LIST_ARGS: &[&str] = &[
 // The checked-out branch, also on a branch with no commit yet. Exits 1 on a
 // detached HEAD.
 const BRANCH_CURRENT_ARGS: &[&str] = &["symbolic-ref", "--short", "-q", "HEAD"];
+// One local branch's upstream, as `refname NUL upstream NUL track`: the short
+// upstream name (empty without one) and `ahead N, behind M` or `gone` (empty
+// when level). The branch operand `refs/heads/<name>` follows. It compares
+// references already in the repository; nothing is fetched.
+const SYNC_COUNTS_ARGS: &[&str] = &[
+    "for-each-ref",
+    "--format=%(refname)%00%(upstream:short)%00%(upstream:track,nobracket)",
+];
 // The configured remote names, one per line. Lists configuration only; it
 // contacts no remote. Needed to split `refs/remotes/<remote>/<branch>` exactly,
 // because a remote name may contain `/`.
@@ -256,6 +266,28 @@ pub(crate) const WRITE_CONFIG: &[&str] = &["submodule.recurse=false"];
 /// working tree on any platform.
 const DISCARD_CONFIG: &[&str] = &["core.protectNTFS=true", "core.protectHFS=true"];
 
+/// Added after [`WRITE_CONFIG`] for every write of a sync operation: no
+/// askpass program from any scope (git asks `core.askPass` before it looks at
+/// `GIT_TERMINAL_PROMPT`), no interactive credential helper, and no
+/// maintenance or garbage collection, in the foreground or detached.
+const SYNC_CONFIG: &[&str] = &[
+    "core.askPass=",
+    "credential.interactive=false",
+    "maintenance.auto=false",
+    "gc.auto=0",
+    "gc.autoDetach=false",
+];
+
+/// Where a program that always fails is found, for `SSH_ASKPASS` of a sync
+/// operation; on a host with neither, `SSH_ASKPASS` stays unset.
+const FAILING_PROGRAMS: &[&str] = &["/usr/bin/false", "/bin/false"];
+
+/// Inherited variables a write of a sync operation must not honor, besides
+/// [`SCRUBBED_ENV`] (which removes every `GIT_TRACE*`): askpass programs, and
+/// curl's verbose output, which writes `Authorization` headers to stderr. The
+/// user's SSH, proxy and TLS variables apply as in a terminal.
+const SYNC_SCRUBBED_ENV: &[&str] = &["GIT_ASKPASS", "SSH_ASKPASS", "GIT_CURL_VERBOSE"];
+
 /// How long the pipes of git may stay open after git exited before what is
 /// left of its process group is killed.
 const PIPE_GRACE: Duration = Duration::from_millis(200);
@@ -317,6 +349,7 @@ pub const READ_ONLY_GIT_ARGUMENTS: &[&[&str]] = &[
     DIFF_UNTRACKED_ARGS,
     BRANCH_LIST_ARGS,
     BRANCH_CURRENT_ARGS,
+    SYNC_COUNTS_ARGS,
     REMOTE_LIST_ARGS,
     HOOK_CONFIG_ARGS,
     RECOVER_FILES_ARGS,
@@ -384,6 +417,10 @@ pub enum GitCommand {
     BranchList,
     /// `symbolic-ref --short -q HEAD`: the current branch name.
     BranchCurrent,
+    /// `for-each-ref --format=... refs/heads/<branch>`: the upstream of one
+    /// local branch and its ahead and behind counts. Run through
+    /// [`GitRunner::read_sync`], which appends the branch operand.
+    SyncCounts,
     /// `remote`: the configured remote names.
     RemoteList,
     /// `config --name-only --get-regexp '^hook\.'`: the names of hooks defined
@@ -416,7 +453,7 @@ pub enum GitCommand {
 
 impl GitCommand {
     /// Every command the module can run.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::ShowToplevel,
         Self::Branch,
         Self::GitDir,
@@ -432,6 +469,7 @@ impl GitCommand {
         Self::DiffUntracked,
         Self::BranchList,
         Self::BranchCurrent,
+        Self::SyncCounts,
         Self::RemoteList,
         Self::HookConfig,
         Self::RecoverFiles,
@@ -461,6 +499,7 @@ impl GitCommand {
             Self::DiffUntracked => DIFF_UNTRACKED_ARGS,
             Self::BranchList => BRANCH_LIST_ARGS,
             Self::BranchCurrent => BRANCH_CURRENT_ARGS,
+            Self::SyncCounts => SYNC_COUNTS_ARGS,
             Self::RemoteList => REMOTE_LIST_ARGS,
             Self::HookConfig => HOOK_CONFIG_ARGS,
             Self::RecoverFiles => RECOVER_FILES_ARGS,
@@ -513,6 +552,7 @@ impl GitCommand {
             Self::DiffUntracked => "diff-untracked",
             Self::BranchList => "branch-list",
             Self::BranchCurrent => "branch-current",
+            Self::SyncCounts => "sync-counts",
             Self::RemoteList => "remote-list",
             Self::HookConfig => "hook-config",
             Self::RecoverFiles => "recover-files",
@@ -1078,13 +1118,15 @@ impl GitRunner {
 
     /// Start one git process for a typed template plus operands and collect
     /// its bounded output. The template is a [`Template`], so only a command
-    /// of the closed read set, a branch write or a discard write can run.
+    /// of the closed read set, a branch write, a discard write or a process of
+    /// a sync operation can run.
     ///
     /// Git runs in its own process group so that a deadline or an abort
     /// reaches the programs it started (filters, transports) too. A read is
-    /// killed at its deadline. A write is not: at its deadline the run is
-    /// reported through [`Run::on_deadline`] and git is waited for, and only
-    /// [`Run::abort`] kills it.
+    /// killed at its deadline, and so is a process of a sync operation, whose
+    /// caller passes a deadline only for an automatic fetch. Any other write is not: at its deadline the run is reported through
+    /// [`Run::on_deadline`] and git is waited for, and only [`Run::abort`]
+    /// kills it.
     pub(crate) fn spawn(
         &self,
         run: &Run<'_>,
@@ -1093,7 +1135,24 @@ impl GitRunner {
         use_current_dir: bool,
         deadline: Option<Instant>,
     ) -> Result<GitOutput, GitRunError> {
+        self.spawn_with_env(run, overrides, &[], directory, use_current_dir, deadline)
+    }
+
+    /// [`Self::spawn`] with `env` set in git's environment last, after the
+    /// inherited variables are scrubbed: the `GIT_SSH_COMMAND` of a sync
+    /// operation on Windows.
+    pub(crate) fn spawn_with_env(
+        &self,
+        run: &Run<'_>,
+        overrides: &[String],
+        env: &[(&str, &OsStr)],
+        directory: &Path,
+        use_current_dir: bool,
+        deadline: Option<Instant>,
+    ) -> Result<GitOutput, GitRunError> {
         let write = run.template.is_write();
+        let sync_write = write && matches!(run.template, Template::Sync(_));
+        let killable = !write || run.template.is_killed_at_deadline();
         let mut deadline = deadline;
         if let Some(folder) = bare_repository_above(directory, &device) {
             // As git ends where it finds no repository it may use.
@@ -1105,9 +1164,13 @@ impl GitRunner {
                 )),
             });
         }
-        let protocol = allowed_protocol()?;
         let mut process = Command::new(&self.program);
-        for setting in HARDENED_CONFIG {
+        // A write of a sync operation follows git's own transport policy and
+        // the repository's (see [`crate::git_sync`]).
+        for setting in HARDENED_CONFIG
+            .iter()
+            .filter(|setting| !(sync_write && setting.starts_with("protocol.")))
+        {
             process.arg("-c").arg(setting);
         }
         if self.discard {
@@ -1123,16 +1186,26 @@ impl GitRunner {
                 process.arg("-c").arg(setting);
             }
         }
+        if sync_write {
+            for setting in SYNC_CONFIG {
+                process.arg("-c").arg(setting);
+            }
+        }
         for setting in overrides {
             process.arg("-c").arg(setting);
         }
         for name in SCRUBBED_ENV {
             process.env_remove(name);
         }
-        if write {
-            for name in WRITE_SCRUBBED_ENV {
-                process.env_remove(name);
-            }
+        let write_scrubbed = if sync_write {
+            SYNC_SCRUBBED_ENV
+        } else if write {
+            WRITE_SCRUBBED_ENV
+        } else {
+            &[]
+        };
+        for name in write_scrubbed {
+            process.env_remove(name);
         }
         for (name, _) in std::env::vars_os() {
             // Names of variables differ by letter case only on some hosts.
@@ -1153,8 +1226,6 @@ impl GitRunner {
             .arg(directory)
             .args(run.template.args())
             .args(run.operands)
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_ALLOW_PROTOCOL", protocol)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_PAGER", "cat")
             .env("LC_ALL", "C")
@@ -1164,9 +1235,24 @@ impl GitRunner {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if !sync_write {
+            // Every other process gets an unpredictable transport name that is
+            // none, and no lazy fetch.
+            let protocol = allowed_protocol()?;
+            process
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", protocol);
+        }
         // Git leads its own process group so a kill reaches the programs it
-        // started (filters, transports) too.
-        made_platform::own_process_group(&mut process);
+        // started (filters, transports) too. A write of a sync operation
+        // starts without a terminal to ask on (see `spawn_without_terminal`),
+        // which also makes it lead a new group.
+        if !sync_write {
+            made_platform::own_process_group(&mut process);
+        }
+        // Made has no console: no git process, nor any program it starts,
+        // opens a console window.
+        made_platform::hide_console_window(&mut process);
         if write {
             // Writes take git's normal locks and never open an editor.
             process
@@ -1176,15 +1262,39 @@ impl GitRunner {
         } else {
             process.env("GIT_OPTIONAL_LOCKS", "0");
         }
+        if sync_write {
+            // Neither ssh nor Git Credential Manager asks anything.
+            process
+                .env("SSH_ASKPASS_REQUIRE", "never")
+                .env("GCM_INTERACTIVE", "never");
+            // OpenSSH before 8.4 ignores `SSH_ASKPASS_REQUIRE` and, without a
+            // terminal and with a display, runs an askpass program: this one
+            // always fails.
+            if let Some(fails) = FAILING_PROGRAMS
+                .iter()
+                .map(Path::new)
+                .find(|program| program.is_file())
+            {
+                process.env("SSH_ASKPASS", fails);
+            }
+        }
         if run.literal_pathspecs {
             process.env("GIT_LITERAL_PATHSPECS", "1");
+        }
+        for (name, value) in env {
+            process.env(name, value);
         }
         if use_current_dir {
             process.current_dir(directory);
         }
         // Git runs on threads that nothing waits for when Made ends.
         let spawning = made_platform::spawning().ok_or(GitRunError::Aborted)?;
-        let child = process.spawn().map_err(GitRunError::Spawn);
+        let child = if sync_write {
+            PipedChild::spawn_without_terminal(&mut process)
+        } else {
+            PipedChild::spawn(&mut process)
+        }
+        .map_err(GitRunError::Spawn);
         drop(spawning);
         let mut started = StartedGit {
             child: child?,
@@ -1195,15 +1305,7 @@ impl GitRunner {
         let StartedGit {
             child, captures, ..
         } = &mut started;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| GitRunError::Io(io::Error::other("git stdout missing")))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| GitRunError::Io(io::Error::other("git stderr missing")))?;
-        let pipes = [ChildPipe::stdout(stdout), ChildPipe::stderr(stderr)];
+        let pipes = child.take_pipes().map_err(GitRunError::Io)?;
         for pipe in pipes {
             match pipe {
                 Ok(pipe) => captures.push(Capture::new(Some(pipe))),
@@ -1211,7 +1313,7 @@ impl GitRunner {
                 // stream is closed as empty and git is waited for.
                 Err(_) if write => captures.push(Capture::new(None)),
                 Err(error) => {
-                    made_platform::kill_child_and_group(child);
+                    child.kill_and_group();
                     return Err(GitRunError::Io(error));
                 }
             }
@@ -1308,7 +1410,7 @@ impl GitRunner {
                 }
             }
             if deadline.is_some_and(|limit| Instant::now() >= limit) {
-                if !write {
+                if killable {
                     break Err(GitRunError::Deadline);
                 }
                 // A started write is never killed for taking long: say so
@@ -1334,12 +1436,13 @@ impl GitRunner {
             // Git could not be waited for: reap it through the platform helper
             // rather than leave it behind.
             Err(GitRunError::Io(_)) if wait_failed => true,
-            Err(GitRunError::Deadline | GitRunError::OutputLimit | GitRunError::Io(_)) => !write,
+            Err(GitRunError::Deadline) => killable,
+            Err(GitRunError::OutputLimit | GitRunError::Io(_)) => !write,
             _ => false,
         };
         if stop {
             if status.is_none() {
-                made_platform::kill_child_and_group(child);
+                child.kill_and_group();
             } else if !captures.iter().all(Capture::ended) {
                 made_platform::kill_reaped_child_group(pid);
             }
@@ -1519,6 +1622,108 @@ impl GitRunner {
             },
         }
     }
+
+    /// Read the sync counts of the repository at `directory`: the current
+    /// branch, its upstream and ahead/behind counts, the remotes and the sync
+    /// remote. Local only: every process is a hardened read, so no transport
+    /// can start. `None` when any of the reads fails; the status it goes with
+    /// does not depend on it.
+    pub fn read_sync(&self, directory: &Path) -> Option<SyncInfo> {
+        let directory = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+        let deadline = self.limits.deadline.map(|limit| Instant::now() + limit);
+        let read = |command: GitCommand, operands: &[OsString]| {
+            let run = Run::read(command, operands, self.limits.max_output_bytes);
+            self.spawn(&run, &[], &directory, false, deadline)
+        };
+        let quiet_one = |result: Result<GitOutput, GitRunError>| match result {
+            Ok(output) => Some(output.stdout),
+            // `symbolic-ref -q` exits 1, quietly, on a detached HEAD, and
+            // `config --get-regexp` when nothing is set.
+            Err(GitRunError::Failed {
+                code: Some(1),
+                stderr,
+            }) if stderr.is_empty() => Some(Vec::new()),
+            Err(_) => None,
+        };
+        let sync_read = |template| {
+            let run = Run {
+                template: Template::Sync(template),
+                ..Run::read(GitCommand::RemoteList, &[], self.limits.max_output_bytes)
+            };
+            quiet_one(self.spawn(&run, &[], &directory, false, deadline))
+        };
+        // The full symbolic ref, as the planner reads it: the short name would
+        // be `heads/<name>` when a tag has the same name.
+        let branch = String::from_utf8_lossy(&sync_read(crate::git_sync::SyncTemplate::Head)?)
+            .trim()
+            .strip_prefix("refs/heads/")
+            .map(str::to_owned);
+        let settings =
+            crate::git_sync::Settings::parse(&sync_read(crate::git_sync::SyncTemplate::Settings)?)?;
+        let remotes = read(GitCommand::RemoteList, &[]).ok()?;
+        let remotes: Vec<String> = String::from_utf8_lossy(&remotes.stdout)
+            .lines()
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let counts = match &branch {
+            Some(name) if crate::git_sync::valid_name(name) => {
+                let pattern = OsString::from(format!("refs/heads/{name}"));
+                String::from_utf8_lossy(&read(GitCommand::SyncCounts, &[pattern]).ok()?.stdout)
+                    .into_owned()
+            }
+            Some(_) => return None,
+            None => String::new(),
+        };
+        let tracking = crate::git_sync::tracking(branch.as_deref(), &remotes, &settings);
+        Some(parse_sync(branch, &counts, tracking, remotes.len()))
+    }
+}
+
+/// Combine the current branch, the [`GitCommand::SyncCounts`] output for it
+/// (empty when it has no commit yet or `HEAD` is detached), what configuration
+/// says about its upstream and sync remote, and the number of remotes into a
+/// [`SyncInfo`].
+fn parse_sync(
+    branch: Option<String>,
+    counts: &str,
+    tracking: crate::git_sync::Tracking,
+    remotes: usize,
+) -> SyncInfo {
+    let wanted = branch.as_ref().map(|name| format!("refs/heads/{name}"));
+    let mut fields = counts
+        .lines()
+        .map(|line| line.split('\0').collect::<Vec<_>>())
+        .find(|fields| fields.len() == 3 && Some(fields[0]) == wanted.as_deref())
+        .unwrap_or_default()
+        .into_iter()
+        .skip(1);
+    let (short, track) = (
+        fields.next().unwrap_or_default(),
+        fields.next().unwrap_or_default(),
+    );
+    let upstream = (tracking.upstream.is_some() && !short.is_empty()).then(|| short.to_owned());
+    let present = upstream.is_some() && track != "gone";
+    let (mut ahead, mut behind) = (0, 0);
+    if present {
+        for part in track.split(", ") {
+            if let Some(number) = part.strip_prefix("ahead ") {
+                ahead = number.parse().unwrap_or(0);
+            } else if let Some(number) = part.strip_prefix("behind ") {
+                behind = number.parse().unwrap_or(0);
+            }
+        }
+    }
+    SyncInfo {
+        branch,
+        upstream,
+        upstream_present: present,
+        foreign_upstream: tracking.foreign,
+        ahead,
+        behind,
+        sync_remote: tracking.sync_remote,
+        remote_count: u32::try_from(remotes).unwrap_or(u32::MAX),
+    }
 }
 
 /// Whether `rev-parse --abbrev-ref HEAD` failed because the branch has no
@@ -1559,8 +1764,8 @@ fn rejects_show_scope(error: &GitRunError) -> bool {
 }
 
 /// The closed set of commands a runner starts: a read of the read allowlist,
-/// one of the branch writes, one of the discard writes or the removal of a
-/// linked worktree.
+/// one of the branch writes, one of the discard writes, the removal or
+/// addition of a linked worktree, or a process of a sync operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Template {
     /// A command of the read-only set.
@@ -1573,6 +1778,9 @@ pub(crate) enum Template {
     RemoveWorktree,
     /// The addition of a worktree with a new branch.
     AddWorktree,
+    /// One process of a sync operation: its configuration read, the fetch,
+    /// the fast-forward of a pull, a push or a publish.
+    Sync(crate::git_sync::SyncTemplate),
 }
 
 impl Template {
@@ -1584,16 +1792,24 @@ impl Template {
             Self::Discard(template) => template.args(),
             Self::RemoveWorktree => crate::git_worktree::WORKTREE_REMOVE_ARGUMENTS,
             Self::AddWorktree => crate::git_worktree::WORKTREE_ADD_ARGUMENTS,
+            Self::Sync(template) => template.args(),
         }
     }
 
     /// A write: hooks, submodule recursion and editors are disabled and git's
     /// normal locks are taken.
     pub(crate) const fn is_write(self) -> bool {
-        matches!(
-            self,
-            Self::Write(_) | Self::Discard(_) | Self::RemoveWorktree | Self::AddWorktree
-        )
+        match self {
+            Self::Write(_) | Self::Discard(_) | Self::RemoveWorktree | Self::AddWorktree => true,
+            Self::Sync(template) => template.is_write(),
+            Self::Read(_) => false,
+        }
+    }
+
+    /// A process stopped at its deadline although it writes: a sync operation,
+    /// whose caller passes a deadline only for an automatic fetch.
+    const fn is_killed_at_deadline(self) -> bool {
+        matches!(self, Self::Sync(_))
     }
 }
 
@@ -1657,7 +1873,7 @@ impl<'a> Run<'a> {
 /// output of a write is read until then: a closed pipe, or a full one, would
 /// stop it as well.
 struct StartedGit<'a> {
-    child: Child,
+    child: PipedChild,
     captures: Vec<Capture>,
     write: bool,
     abort: Option<&'a AtomicBool>,
@@ -1671,7 +1887,7 @@ impl Drop for StartedGit<'_> {
                 .abort
                 .is_some_and(|abort| abort.load(std::sync::atomic::Ordering::SeqCst));
             if quitting || !self.write {
-                made_platform::kill_child_and_group(&mut self.child);
+                self.child.kill_and_group();
                 return;
             }
             for capture in &mut self.captures {
@@ -2362,6 +2578,72 @@ pub struct GitStatusSnapshot {
     pub groups: Vec<GitStatusGroup>,
     /// Ancestor folders that contain a change, including collapsed ones.
     pub folders: BTreeMap<PathBuf, FolderMark>,
+    /// Branch, upstream and ahead/behind counts, read beside the status;
+    /// `None` when that read failed or was not made.
+    pub sync: Option<SyncInfo>,
+}
+
+/// What git configuration and the local references say about syncing the
+/// current branch: nothing here contacts a remote.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct SyncInfo {
+    /// The branch `HEAD` points to; `None` while it is detached.
+    pub branch: Option<String>,
+    /// The upstream's short name (`origin/main`) when one is configured.
+    pub upstream: Option<String>,
+    /// Whether the upstream reference exists in the repository.
+    pub upstream_present: bool,
+    /// `branch.<name>.remote` when it is not the name of a configured remote
+    /// (a URL, for example): the branch then has no usable upstream.
+    pub foreign_upstream: Option<String>,
+    /// Commits of `HEAD` that the upstream lacks; raw, never capped.
+    pub ahead: u32,
+    /// Commits of the upstream that `HEAD` lacks; raw, never capped.
+    pub behind: u32,
+    /// The remote a sync operation uses: the upstream's remote, else
+    /// `origin`, else the only remote, else none.
+    pub sync_remote: Option<String>,
+    /// How many remotes are configured.
+    pub remote_count: u32,
+}
+
+/// Opens the record that carries [`SyncInfo`] at the start of a status read's
+/// output. It is shaped as an ignored (`!!`) porcelain record, which the status
+/// command here never prints (`--ignored` is not asked for) and every reader
+/// of that output skips, so a client that does not know it sees no change.
+const STATUS_SYNC_RECORD: &[u8] = b"!! made-sync:";
+/// Most bytes of the JSON in that record; counts that do not fit are not sent.
+pub const MAX_STATUS_SYNC_BYTES: usize = 8 * 1024;
+
+/// `status` as the helper answers a status read: the sync counts first, when
+/// there are some and they fit, then git's own output, unchanged.
+pub fn status_with_sync(status: Vec<u8>, sync: Option<&SyncInfo>) -> Vec<u8> {
+    let Some(json) = sync.and_then(|info| serde_json::to_vec(info).ok()) else {
+        return status;
+    };
+    let length = STATUS_SYNC_RECORD.len() + json.len() + 1;
+    if json.len() > MAX_STATUS_SYNC_BYTES
+        || u64::try_from(length + status.len()).map_or(true, |n| n > crate::protocol::MAX_GIT_BYTES)
+    {
+        return status;
+    }
+    let mut bytes = Vec::with_capacity(length + status.len());
+    bytes.extend_from_slice(STATUS_SYNC_RECORD);
+    bytes.extend_from_slice(&json);
+    bytes.push(0);
+    bytes.extend_from_slice(&status);
+    bytes
+}
+
+/// The counts a status read carries, from its first record only: a path git
+/// printed can never start with `!!`, so nothing else is read as counts.
+pub fn sync_of_status(output: &[u8]) -> Option<SyncInfo> {
+    let record = output.split(|byte| *byte == 0).next()?;
+    let json = record.strip_prefix(STATUS_SYNC_RECORD)?;
+    if json.len() > MAX_STATUS_SYNC_BYTES {
+        return None;
+    }
+    serde_json::from_slice(json).ok()
 }
 
 /// Outcome of one read-only status command.
@@ -2541,6 +2823,7 @@ pub fn group_status(
                 )
             })
             .collect(),
+        sync: None,
     }
 }
 fn mark(

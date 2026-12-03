@@ -7,9 +7,11 @@
 
 mod detached_spawn;
 mod pty_spawn;
+mod session_spawn;
 mod spawn;
 pub(crate) use detached_spawn::spawn_detached_child;
 pub(crate) use pty_spawn::spawn_pty_child;
+pub(crate) use session_spawn::{spawn_piped_in_new_session, SessionChild};
 
 use std::env;
 use std::ffi::{OsStr, OsString};

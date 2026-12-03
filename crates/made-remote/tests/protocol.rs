@@ -3682,6 +3682,7 @@ mod rendered_documents {
             git_discard: false,
             document_image: false,
             link_resolve: false,
+            sync: false,
         };
         assert_eq!(built, literal);
         assert_eq!(
@@ -4375,4 +4376,310 @@ fn a_worktree_addition_and_its_branch_list_are_bounded_and_routed() {
     gap.accept(&chunk(0, b"ab", false)).unwrap();
     assert!(gap.accept(&chunk(5, b"c", true)).is_err());
     assert!(chunk(MAX_BRANCH_WIRE_BYTES, b"c", true).validate().is_err());
+}
+
+// ---------------------------------------------------------------- sync (SSH-04)
+
+#[test]
+fn sync_capability_defaults_to_false_for_an_older_companion() {
+    // A companion that predates sync omits the field: the client sends it no
+    // sync operation, shows the strip disabled and runs no automatic fetch.
+    let legacy: Capabilities = serde_json::from_str(
+        r#"{"target":"LinuxX64","tmux":false,"opencode":false,"shell_cwd":true,"helper_version":"0.2.0","editing":true,"git_branches":true,"git_discard":true}"#,
+    )
+    .unwrap();
+    assert!(!legacy.sync);
+    assert!(!Capabilities::new(RemoteTarget::LinuxX64, "1").sync);
+    let current: Capabilities = serde_json::from_str(
+        r#"{"target":"LinuxX64","tmux":false,"opencode":false,"shell_cwd":true,"helper_version":"0.2.0","sync":true}"#,
+    )
+    .unwrap();
+    assert!(current.sync);
+    assert_eq!(PROTOCOL_MAJOR, 1);
+}
+
+#[test]
+fn a_sync_is_a_start_request_acknowledged_at_once_and_polled_for_its_result() {
+    use made_remote::git_sync::{SyncFailureKind, SyncOp, SyncOutcome, SyncRefusal};
+    let root = path("/root");
+    for (op, bound) in [
+        (SyncOp::Fetch, None),
+        (SyncOp::Fetch, Some(120)),
+        (SyncOp::Fetch, Some(1)),
+        (SyncOp::Pull, None),
+        (SyncOp::Push, None),
+        (
+            SyncOp::Publish {
+                remote: "origin".into(),
+            },
+            None,
+        ),
+    ] {
+        let start = request(Operation::SyncStart {
+            op,
+            automatic_bound_secs: bound,
+        });
+        start.validate_request(&root, None).unwrap();
+        response(
+            &start,
+            Operation::SyncStarted {
+                sync_id: 3,
+                fresh: true,
+            },
+        )
+        .validate_reply(&start)
+        .unwrap();
+        // The start is never answered by a result: that is a later status read.
+        assert_eq!(
+            response(
+                &start,
+                Operation::SyncProgress {
+                    sync_id: 3,
+                    state: SyncState::Running,
+                },
+            )
+            .validate_reply(&start),
+            Err(ProtocolError::UnexpectedResponse)
+        );
+        assert_eq!(
+            response(
+                &start,
+                Operation::BranchWriteStarted {
+                    write_id: 3,
+                    fresh: true,
+                },
+            )
+            .validate_reply(&start),
+            Err(ProtocolError::UnexpectedResponse)
+        );
+    }
+    let start = request(Operation::SyncStart {
+        op: SyncOp::Fetch,
+        automatic_bound_secs: None,
+    });
+    assert_eq!(
+        response(
+            &start,
+            Operation::SyncStarted {
+                sync_id: 0,
+                fresh: true,
+            },
+        )
+        .validate(),
+        Err(ProtocolError::Identity)
+    );
+    let status = request(Operation::SyncStatus { sync_id: 3 });
+    status.validate_request(&root, None).unwrap();
+    assert_eq!(
+        request(Operation::SyncStatus { sync_id: 0 }).validate(),
+        Err(ProtocolError::Identity)
+    );
+    for state in [
+        SyncState::Running,
+        SyncState::Unknown,
+        SyncState::Finished {
+            outcome: SyncOutcome::Done,
+            quiet: true,
+        },
+        SyncState::Finished {
+            outcome: SyncOutcome::Refused(SyncRefusal::NoUpstream),
+            quiet: false,
+        },
+        SyncState::Finished {
+            outcome: SyncOutcome::Failed {
+                kind: SyncFailureKind::Credential,
+                message: "Permission denied (publickey).".into(),
+            },
+            quiet: false,
+        },
+    ] {
+        response(&status, Operation::SyncProgress { sync_id: 3, state })
+            .validate_reply(&status)
+            .unwrap();
+    }
+    // The answer for another sync is not this one's.
+    assert_eq!(
+        response(
+            &status,
+            Operation::SyncProgress {
+                sync_id: 4,
+                state: SyncState::Running,
+            },
+        )
+        .validate_reply(&status),
+        Err(ProtocolError::UnexpectedResponse)
+    );
+    assert_eq!(
+        response(
+            &status,
+            Operation::BranchWriteState {
+                write_id: 3,
+                state: WriteState::Running,
+            },
+        )
+        .validate_reply(&status),
+        Err(ProtocolError::UnexpectedResponse)
+    );
+    // A server never asks the client to sync.
+    for server_side in [
+        Operation::SyncStarted {
+            sync_id: 1,
+            fresh: true,
+        },
+        Operation::SyncProgress {
+            sync_id: 1,
+            state: SyncState::Unknown,
+        },
+    ] {
+        assert!(request(server_side).validate_request(&root, None).is_err());
+    }
+    // The one write slot of a tab names a running sync.
+    let query = request(Operation::WriteQuery);
+    response(
+        &query,
+        Operation::WriteRunning {
+            running: Some(made_remote::discard_protocol::RunningWrite {
+                write_id: 3,
+                kind: made_remote::discard_protocol::WriteKind::Sync,
+            }),
+        },
+    )
+    .validate_reply(&query)
+    .unwrap();
+}
+
+#[test]
+fn sync_frames_are_bounded_and_malformed_ones_are_refused() {
+    use made_remote::git_sync::{SyncFailureKind, SyncOp, SyncOutcome, AUTOMATIC_FETCH_BOUND};
+    assert_eq!(AUTOMATIC_FETCH_BOUND.as_secs(), 120);
+    let start = |op, automatic_bound_secs| {
+        request(Operation::SyncStart {
+            op,
+            automatic_bound_secs,
+        })
+        .validate()
+    };
+    // The bound is the automatic fetch's: at most 120 seconds, never zero.
+    assert_eq!(start(SyncOp::Fetch, Some(0)), Err(ProtocolError::Limit));
+    assert_eq!(start(SyncOp::Fetch, Some(121)), Err(ProtocolError::Limit));
+    assert_eq!(
+        start(SyncOp::Fetch, Some(u32::MAX)),
+        Err(ProtocolError::Limit)
+    );
+    // Only a fetch runs automatically: a bounded pull, push or publish is not
+    // an operation the client may ask for.
+    for op in [
+        SyncOp::Pull,
+        SyncOp::Push,
+        SyncOp::Publish {
+            remote: "origin".into(),
+        },
+    ] {
+        assert_eq!(start(op, Some(120)), Err(ProtocolError::Malformed));
+    }
+    // Names ride bounded.
+    assert_eq!(
+        start(
+            SyncOp::Publish {
+                remote: "r".repeat(MAX_WIRE_TEXT_BYTES + 1),
+            },
+            None,
+        ),
+        Err(ProtocolError::Limit)
+    );
+    start(
+        SyncOp::Publish {
+            remote: "r".repeat(MAX_WIRE_TEXT_BYTES),
+        },
+        None,
+    )
+    .unwrap();
+    let status = request(Operation::SyncStatus { sync_id: 2 });
+    let progress = |message: String| {
+        response(
+            &status,
+            Operation::SyncProgress {
+                sync_id: 2,
+                state: SyncState::Finished {
+                    outcome: SyncOutcome::Failed {
+                        kind: SyncFailureKind::Other,
+                        message,
+                    },
+                    quiet: false,
+                },
+            },
+        )
+        .validate()
+    };
+    progress("m".repeat(MAX_WIRE_TEXT_BYTES)).unwrap();
+    assert_eq!(
+        progress("m".repeat(MAX_WIRE_TEXT_BYTES + 1)),
+        Err(ProtocolError::Limit)
+    );
+    // Unknown fields, unknown operations and states are refused when decoded.
+    for wire in [
+        r#"{"op":"SyncStart","data":{"op":"Fetch","automatic_bound_secs":null,"argv":["--upload-pack=x"]}}"#,
+        r#"{"op":"SyncStart","data":{"op":"Prune","automatic_bound_secs":null}}"#,
+        r#"{"op":"SyncStart","data":{"op":{"Push":{"force":true}},"automatic_bound_secs":null}}"#,
+        r#"{"op":"SyncStart","data":{"op":"Fetch","automatic_bound_secs":-1}}"#,
+        r#"{"op":"SyncStart","data":{"op":{"Publish":{"remote":"origin","force":true}},"automatic_bound_secs":null}}"#,
+        r#"{"op":"SyncProgress","data":{"sync_id":1,"state":{"Finished":{"outcome":{"Failed":{"kind":"Other","message":"m","log":"x"}},"quiet":false}}}}"#,
+        r#"{"op":"SyncStarted","data":{"sync_id":1,"fresh":true,"extra":1}}"#,
+        r#"{"op":"SyncProgress","data":{"sync_id":1,"state":"Retried"}}"#,
+        r#"{"op":"SyncProgress","data":{"sync_id":1,"state":{"Finished":{"outcome":"Done"}}}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Operation>(wire).is_err(),
+            "decoded: {wire}"
+        );
+    }
+    // A request without the bound is a manual operation.
+    assert_eq!(
+        serde_json::from_str::<Operation>(r#"{"op":"SyncStart","data":{"op":"Push"}}"#).unwrap(),
+        Operation::SyncStart {
+            op: SyncOp::Push,
+            automatic_bound_secs: None,
+        }
+    );
+    // A hostile name stays data in a typed operation, never an argument.
+    let hostile = Operation::SyncStart {
+        op: SyncOp::Publish {
+            remote: "--receive-pack=touch /tmp/pwned; origin".into(),
+        },
+        automatic_bound_secs: None,
+    };
+    let wire = serde_json::to_string(&hostile).unwrap();
+    assert_eq!(serde_json::from_str::<Operation>(&wire).unwrap(), hostile);
+    // An oversized frame never decodes.
+    let mut oversized = Vec::new();
+    oversized.extend_from_slice(&((MAX_FRAME_BYTES as u32) + 1).to_be_bytes());
+    oversized.extend_from_slice(&[b'{'; 16]);
+    assert!(FrameDecoder::new().push(&oversized).is_err());
+}
+
+#[test]
+fn a_sync_start_is_scoped_to_the_root_generation_and_its_status_is_not() {
+    use made_remote::client::confirmed_write;
+    use made_remote::git_sync::SyncOp;
+    use made_remote::supervisor::generation_exempt;
+    let manual = Operation::SyncStart {
+        op: SyncOp::Push,
+        automatic_bound_secs: None,
+    };
+    let automatic = Operation::SyncStart {
+        op: SyncOp::Fetch,
+        automatic_bound_secs: Some(120),
+    };
+    // A start runs on the root the tab shows now: a request of an older root
+    // generation is stale on the server.
+    assert!(!generation_exempt(&manual));
+    assert!(!generation_exempt(&automatic));
+    // A sync belongs to the repository: a root change does not make a running
+    // one look unknown.
+    assert!(generation_exempt(&Operation::SyncStatus { sync_id: 1 }));
+    // A manual operation the user started goes out before a close; an
+    // automatic fetch is not the user's and is dropped with the tab.
+    assert!(confirmed_write(&manual));
+    assert!(!confirmed_write(&automatic));
+    assert!(!confirmed_write(&Operation::SyncStatus { sync_id: 1 }));
 }

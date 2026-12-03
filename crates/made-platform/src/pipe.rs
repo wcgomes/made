@@ -41,6 +41,12 @@ impl ChildPipe {
         Self::new(stream)
     }
 
+    /// Take over the read end of a pipe whose write end a child holds.
+    #[cfg(unix)]
+    pub fn from_fd(fd: std::os::fd::OwnedFd) -> io::Result<Self> {
+        Self::new(fd)
+    }
+
     #[cfg(unix)]
     fn new(stream: impl Into<std::os::fd::OwnedFd>) -> io::Result<Self> {
         use std::os::fd::AsRawFd;

@@ -11,6 +11,7 @@ use made_app::worktree::{
     READ_ONLY_GIT_ARGUMENTS, WORKTREE_ADD_ARGUMENTS, WORKTREE_MANAGEMENT_AVAILABLE,
     WORKTREE_REMOVE_ARGUMENTS,
 };
+use made_remote::git_sync::SYNC_ARGUMENTS;
 
 const WORKTREE_SOURCE: &str = include_str!("../src/worktree.rs");
 const CORE_SOURCES: &[&str] = &[
@@ -273,7 +274,20 @@ const GIT_SOURCES: &[(&str, &str)] = &[
         "git_discard.rs",
         include_str!("../../made-remote/src/git_discard.rs"),
     ),
+    (
+        "git_sync.rs",
+        include_str!("../../made-remote/src/git_sync.rs"),
+    ),
+    (
+        "sync_server.rs",
+        include_str!("../../made-remote/src/sync_server.rs"),
+    ),
 ];
+
+/// The verbs a sync operation runs, by the one source that spells them. Git
+/// writes only as `fetch`, `merge` (fast-forward only) and `push` (publish is a
+/// push with `--set-upstream`); every other source names none of them.
+const SYNC_VERBS: &[(&str, &[&str])] = &[("git_sync.rs", &["fetch", "merge", "push"])];
 
 /// The constants that may spell `"restore"`, by source: the discard write
 /// templates and the `restore -h` probe, which prints usage and changes
@@ -443,6 +457,10 @@ fn the_read_allowlist_stays_read_only() {
 #[test]
 fn the_git_sources_name_no_other_git_verb() {
     for (name, source) in GIT_SOURCES {
+        let sync = SYNC_VERBS
+            .iter()
+            .find(|(file, _)| file == name)
+            .map_or(&[][..], |(_, verbs)| *verbs);
         for verb in [
             "add",
             "commit",
@@ -467,6 +485,9 @@ fn the_git_sources_name_no_other_git_verb() {
             "clone",
             "update-ref",
         ] {
+            if sync.contains(&verb) {
+                continue;
+            }
             assert!(
                 !source.contains(&format!("\"{verb}\"")),
                 "{name} names the git verb {verb:?}"
@@ -481,6 +502,102 @@ fn the_git_sources_name_no_other_git_verb() {
         ] {
             assert!(!source.contains(flag), "{name} passes {flag}");
         }
+    }
+}
+
+/// Every git write is one of the branch, discard or sync vectors, and nothing
+/// else: the sync writes are exactly fetch, fast-forward-only merge, push and
+/// publish, never forced, pruned, tagged, rebased or auto-stashed.
+/// Scenario `No other git write is offered`.
+#[test]
+fn the_git_writes_are_branch_discard_and_sync_vectors_only() {
+    const WRITE_VERBS: [&str; 6] = ["switch", "branch", "restore", "fetch", "merge", "push"];
+    let sync_writes: Vec<&[&str]> = SYNC_ARGUMENTS
+        .iter()
+        .copied()
+        .filter(|args| !matches!(args[0], "config" | "symbolic-ref"))
+        .collect();
+    assert_eq!(sync_writes.len(), 4, "{sync_writes:?}");
+    assert!(sync_writes.contains(
+        &[
+            "merge",
+            "--ff-only",
+            "--no-autostash",
+            "--no-verify-signatures",
+            "--no-edit",
+            "--end-of-options",
+            "@{upstream}",
+        ]
+        .as_slice()
+    ));
+    let writes: Vec<&[&str]> = BRANCH_WRITE_ARGUMENTS
+        .iter()
+        .chain(DISCARD_WRITE_ARGUMENTS)
+        .copied()
+        .chain(sync_writes.iter().copied())
+        .collect();
+    for args in writes {
+        assert!(WRITE_VERBS.contains(&args[0]), "{args:?}");
+        assert!(!is_read_only_git_args(args), "{args:?} is in the read set");
+    }
+    // A sync write is never forced, pruned, tagged, rebased, stashed or a
+    // rename; the safe branch delete keeps its `-d`, which a sync never uses.
+    for args in &sync_writes {
+        for forbidden in [
+            "--force",
+            "-f",
+            "--force-with-lease",
+            "--prune",
+            "--prune-tags",
+            "--tags",
+            "--all",
+            "--mirror",
+            "--delete",
+            "-d",
+            "-u",
+            "--rebase",
+            "--autostash",
+            "--no-ff",
+            "--squash",
+            "--recurse-submodules=on-demand",
+            "--recurse-submodules=yes",
+            "--follow-tags",
+        ] {
+            assert!(!args.contains(&forbidden), "{args:?} has {forbidden}");
+        }
+    }
+}
+
+/// The sync verbs are spelled only by the fixed sync vectors of `git_sync.rs`:
+/// one `fetch`, one `merge` and two `push` (plain and publish). No pull verb
+/// exists; a pull is a fetch and a merge.
+#[test]
+fn the_sync_verbs_are_spelled_only_by_the_sync_vectors() {
+    let (name, source) = GIT_SOURCES
+        .iter()
+        .find(|(name, _)| *name == "git_sync.rs")
+        .expect("the sync source");
+    for (verb, count) in [("fetch", 1), ("merge", 1), ("push", 2), ("pull", 0)] {
+        assert_eq!(
+            source.matches(&format!("\"{verb}\"")).count(),
+            count,
+            "{name} spells {verb:?}"
+        );
+    }
+    // Each of them starts one of the `*_ARGS` vectors, never a free argument.
+    for (at, _) in source
+        .match_indices("\"push\"")
+        .chain(source.match_indices("\"fetch\""))
+        .chain(source.match_indices("\"merge\""))
+    {
+        let start = source[..at]
+            .rfind("const ")
+            .unwrap_or_else(|| panic!("{name}: a verb outside a const at byte {at}"));
+        let constant: String = source[start + "const ".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        assert!(constant.ends_with("_ARGS"), "{name}: {constant}");
     }
 }
 
@@ -758,6 +875,7 @@ fn no_write_form_of_a_read_verb_or_index_verb_exists() {
             "ls-files" => assert_eq!(args, ["ls-files", "-v", "-s", "-z", "--"]),
             "config" => {
                 assert!(args.contains(&"--get-regexp"), "{args:?}");
+                // Names only: no value of the configuration is read.
                 assert!(args.contains(&"--name-only"), "{args:?}");
                 for forbidden in [
                     "--add",

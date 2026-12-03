@@ -2,7 +2,13 @@
 
 ## Purpose
 
-This specification owns SSH remote workspace behavior: server registration, remote authority and workspace identity, explorer and preview parity, read-only Git, terminal and clipboard behavior, OpenCode and Grok Build session follow, remote Claude Code session follow and tab parity, isolation and reconnection, security and private state, local preservation, and truthful parity evidence. Remote behavior extends the realized local OpenCode, Grok Build, Claude Code and UI contracts under an explicitly selected SSH authority; it does not replace local guarantees.
+This specification owns SSH remote workspace behavior: server registration, remote authority and workspace identity, explorer, file view and file operation parity, Git parity with its closed set of branch, discard and sync writes, root changes, terminal and clipboard behavior, OpenCode and Grok Build session follow, remote Claude Code session follow and tab parity, isolation and reconnection, security and private state, local preservation, and truthful parity evidence. Remote behavior extends the realized local OpenCode, Grok Build, Claude Code and UI contracts under an explicitly selected SSH authority; it does not replace local guarantees.
+
+In this specification, the file view is the full-left preview surface showing one file: an editable text document, a read-only text document, or an image, SVG or font view. A document is the text of a file open in the file view. Unsaved edits are changes to a document that have not been saved.
+
+In this specification, a discard is one confirmed Undo of a git-view row or one confirmed Undo all. A rendered document is a Markdown or HTML file shown in its `Rendered` mode. A Markdown file is a file whose extension, matched case-insensitively, is `md`, `markdown`, `mdown`, `mkd` or `mkdn`; an HTML file is one whose extension is `html` or `htm`. The owning root of a document is the tab's current root, or for a retained document under `Unsaved Edits Protection` the root that owned it.
+
+In this specification, the current branch is the local branch HEAD points to; there is none while HEAD is detached. The upstream of the current branch is the remote-tracking reference its git configuration names (`branch.<name>.remote` and `branch.<name>.merge`); it is present when that reference exists in the repository. Ahead is the number of commits reachable from HEAD and not from the upstream; behind is the number reachable from the upstream and not from HEAD. A sync operation is a fetch, pull, push or publish of `Git sync operations`, started by the user or, for fetch only, by `Automatic fetch`. The sync remote is the remote of the upstream when there is one; otherwise it is `origin` when that remote exists, otherwise the only remote, otherwise there is none. A branch whose `branch.<name>.remote` is set to something other than the name of a configured remote (for example a URL) has a foreign upstream: it has no present upstream and no sync remote. A name read from git configuration and used as a git operand (remote name, branch name, upstream branch) is valid when it is non-empty, does not start with `-`, and contains no whitespace or control character; a remote name must also not contain `=`.
 
 ## Requirements
 
@@ -68,7 +74,7 @@ Each remote workspace MUST bind its server identity, remote launch directory, sh
 
 ### Requirement: Remote explorer and preview parity (SSH-03)
 
-A connected supported remote workspace MUST expose the existing lazy directory navigation, keyboard navigation, deterministic entry icons/special markers, expansion/selection, hide/restore/resize and full-left read-only preview experience against remote data. UI/icon behavior remains governed by `specs/made-ui-ux.md` and `specs/explorer-file-icons.md`. Preview MUST retain Copy path, explicit Refresh, Close/return to the same live terminal, syntax/plain-text fallback and input isolation. Copy path MUST copy the remote path, not an invented local mirror path; its owning server remains inspectable in the workspace. Remote preview MUST refuse editing/saving, non-regular entries, traversal/symlink escape, raw binary and invalid UTF-8; it MUST retain the current 2 MiB cap and safe missing/unreadable/oversized states. Listing/tree/depth caps MUST be no weaker than the current local caps (10,000 entries per directory, 50,000 visible model rows, depth 64) and truncation MUST be visible. Remote changes MUST automatically reconcile creates/deletes/renames and preview refresh or stale state without a routine manual explorer reload. Root changes MUST clear preview and reject stale results.
+A connected supported remote workspace MUST expose the existing lazy directory navigation, keyboard navigation, deterministic entry icons/special markers, expansion/selection, hide/restore/resize, the full-left file view with editing and explicit save (`File View and Editing` and `Unsaved Edits Protection`), the image, SVG and font views (`Image, SVG and font view`), the rendered Markdown and HTML view (`Rendered Markdown and HTML view` and `Images in rendered documents`) and the explorer file operations (`Explorer File Operations`) against remote data. UI/icon behavior remains governed by `specs/made-ui-ux.md` and `specs/explorer-file-icons.md`. Preview MUST retain the Copy path shortcut, explicit Refresh, Close/return to the same live terminal, syntax/plain-text fallback and input isolation. Copy path MUST copy the remote path, not an invented local mirror path; its owning server remains inspectable in the workspace. Remote reads MUST refuse non-regular entries and traversal/symlink escape, MUST NOT open invalid UTF-8 as a document, and MUST NOT show raw binary; binary bytes MAY travel only for the bounded media views and for the local images of a rendered document, read on the server through a bounded document-image read under the 16 MiB media cap, not limited to media extensions, under the same containment, regular-file and symlink rules. They MUST retain the current 2 MiB text cap, the 16 MiB media cap and safe missing/unreadable/oversized states. Remote saves and file operations MUST execute on the server, inside the tab's current remote root (or, for a document kept open across an automatic root change, the remote root that owned it), under the same name, collision, symlink, no-overwrite and explicit-action rules as locally. A remote save MUST succeed only if the server file is unchanged since the document was loaded, reloaded or last saved; a server-side change MUST be reported as the save conflict of `Unsaved Edits Protection` and never silently overwritten. On SSH workspaces, Delete MUST delete the entry permanently on the server, including a folder with all its contents, under the permanent-deletion rules of `Explorer File Operations`: the recoverability determination runs on the server with the hardened read-only git reads, a deletion recoverable from git needs only the ordinary delete confirmation, and every other deletion, including one whose recoverability cannot be determined, MUST first be confirmed with a statement that the deletion is permanent and cannot be undone; deleting a folder MUST NOT follow symlinks inside it, so nothing outside the root is removed, and a deletion that fails partway MUST say that part of the entry remains. When the SSH connection is lost or not attached, saves and file operations MUST fail with the SSH-09 transport reason, unsaved edits MUST be kept, and nothing MUST be replayed after reconnect; the user MAY save again once connected. When the server's companion helper does not support editing, media views or file operations because the user declined its approved update under SSH-06, those actions MUST be unavailable with a program-neutral reason and the read-only text preview MUST keep working; a Markdown or HTML document MUST still render from its text. When the companion helper does not support the document-image read, including one that supports media views but not that read, a rendered document's local images MUST show their alternative text with the same program-neutral reason. Listing/tree/depth caps MUST be no weaker than the current local caps (10,000 entries per directory, 50,000 visible model rows, depth 64) and truncation MUST be visible. Remote changes MUST automatically reconcile creates/deletes/renames and preview refresh or stale state without a routine manual explorer reload. A file kept open for its unsaved edits whose server file is deleted MUST show that state, MUST NOT be asked for again while nothing changes except by the periodic check, and MUST be read again when it comes back. A truncated listing MUST NOT be taken to say that a file it does not name is gone. An open image, SVG or font view of a remote file whose folder no change notification covers MUST be marked stale instead of being transferred again on its own, and MUST be read by Refresh or by a change that becomes known; the 1 second refresh of `Image, SVG and font view` does not apply to a remote view, which follows the budget of SSH-09 where a notification covers it. When a remote tab closes or the application quits, a remote write that the user confirmed, whose request is complete and that was not sent yet MUST go out before the close, once and in order, as far as the connection takes it within the time SSH-07 gives the close; what only reads, and the parts of a save that was not completed, MUST NOT delay it, and requests that wait for a server MUST NOT take the close its place. Quitting MUST ask for the close of every remote tab, a tab closed just before included, before the application ends, waiting for all of them together no longer than SSH-07 lets one take. Which root the server keeps for a document that outlives its root MUST reach the server once and in the order it was decided, ahead of the root change it belongs to, or behind it as SSH-13 says when that change was already sent, also when further root changes follow before it was sent. That a silent reconnection shows no notice for the loss itself (SSH-07) does not hide what it cut off: the outcome of a save or file operation that the loss left without an answer MUST be told once, as a failure with the SSH-09 transport reason, and that of a git write under SSH-04 as unknown, also when the connection is back unseen, and nothing of them MUST be sent again; an answer that arrived with the end of the connection counts as the answer. Root changes MUST clear a preview without unsaved edits and reject stale results; a preview with unsaved edits, or a retained document, follows `Unsaved Edits Protection`.
 
 Remote live-change/preview/follow budgets and degraded-link behavior are specified by SSH-09. Requests MUST carry authority, connection epoch and root generation; the client MUST reject stale replies before applying UI state, and remote filesystem operations MUST enforce SSH-08 on the owning server.
 
@@ -88,23 +94,109 @@ Remote live-change/preview/follow budgets and degraded-link behavior are specifi
 
 - Given remote binary, invalid UTF-8, greater-than-2-MiB, missing, unreadable and non-regular files, an unreadable child directory and a directory exceeding the listing cap
 - When the user browses/selects them
-- Then safe contextual states replace raw/unsafe content, unreadable directories show error rows, truncation is explicit, reads and UI memory remain bounded, and no preview write occurs
+- Then safe contextual states replace raw/unsafe content, unreadable directories show error rows, truncation is explicit, reads and UI memory remain bounded, and nothing is written
 
-### Requirement: Remote read-only Git parity (SSH-04)
+#### Scenario: Remote edit and save
 
-Git metadata/status MUST be observed on the remote authority, off the UI thread, for the selected remote root only. The existing Explorer/Source Control view switching, `REPOS` head, branch/detached-id/subject, linked-worktree name/icon, grouped Merge/Staged/Changes/Untracked sections, counts, status dots/ring colors and safe row-preview behavior MUST apply to remote workspaces. Root-relative filtering, ignored-path omission, partially staged/conflict handling and stale-generation rejection MUST remain. Only the current closed read-only Git operation surface is permitted; this change MUST NOT add commit, stage, reset, checkout, worktree creation/removal or arbitrary Git argument execution. This limit covers the tab's remote Git view; the Open workspace worktree deletion and creation under SSH-12 are the only remote worktree writes. Missing Git/non-repository roots MUST degrade as locally, without preventing file browsing or terminal use.
+- Given a connected remote workspace with a UTF-8 text file using CRLF line endings
+- When the user edits it, waits, switches tabs, and then saves with the shortcut
+- Then nothing is written on the server before the save, the save writes the document's text byte-exactly on the server with CRLF preserved, and no host file is written
 
-#### Scenario: Remote repository and worktree presentation
+#### Scenario: Remote save conflict
 
-- Given a remote repository fixture with staged/unstaged/untracked/conflicted/ignored paths, changes outside the selected subdirectory, a linked worktree and a detached HEAD variant
-- When the user switches between remote tree and Source Control, inspects the head/subject and opens eligible rows
-- Then existing local sections/counts/icons/status and preview semantics apply using remote metadata, outside-root and ignored paths are not exposed, and no host repository or remote write operation is used
+- Given a remote document with unsaved edits
+- When a server process changes the file and the user then saves
+- Then Made shows the disk-change notice and asks before overwriting, and the server file is not overwritten without that choice
 
-#### Scenario: Remote Git unavailable or stale
+#### Scenario: Remote save during disconnection
 
-- Given remote Git is missing, the folder is not a repository, or a Git response for an old root/connection arrives late
-- When Made refreshes Git state
-- Then missing/unknown metadata is honest, stale state cannot repopulate the current view, and remote file browsing/terminal plus unrelated local Git remain usable
+- Given a remote document with unsaved edits
+- When the SSH connection drops, the user saves, and the connection later returns
+- Then the save fails with the SSH-09 transport reason, the edits are kept, nothing is written automatically after reconnect, and a new save then succeeds or reports a conflict
+
+#### Scenario: Remote file operations
+
+- Given a connected remote workspace with a folder, a symlink to a server folder outside the root, and an existing name
+- When the user creates, renames and moves entries, drags into the symlinked folder, and creates a colliding name
+- Then valid operations execute on the server inside the root with the local outcomes, the escape and the collision are refused on the server, and nothing is written on the host
+
+#### Scenario: Remote media views
+
+- Given remote PNG, SVG and WOFF2 files and a 20 MiB remote image
+- When the user selects each
+- Then the first three show as image, rendered SVG and font sample using bytes read on the server, and the large image shows the size message without transferring more than the cap
+
+#### Scenario: Remote permanent delete
+
+- Given a remote folder outside any git working tree, containing files and a symlink to a server folder outside the root
+- When the user deletes the folder and confirms the permanent deletion
+- Then the folder and its contents are removed on the server, the symlink is removed without following it, the outside folder and its contents remain, and the tree updates within the remote budget
+
+#### Scenario: Remote delete recoverable from git
+
+- Given a remote git working tree with a tracked unmodified file and a tracked folder whose files are all unmodified
+- When the user deletes each and gives the ordinary delete confirmation
+- Then each is removed on the server without a statement that the deletion is permanent, the recoverability determination ran as hardened read-only git reads on the server with no git write, and the committed content is intact in git
+
+#### Scenario: Remote delete not recoverable from git
+
+- Given a remote git working tree with an untracked file, an ignored file, a tracked file with a staged or unstaged modification, a tracked file flagged assume-unchanged or skip-worktree, a tracked folder holding one untracked file, and a tracked unmodified file while the server's git is missing or its status read fails or exceeds its bounds
+- When the user deletes each
+- Then each requires the confirmation stating that the deletion is permanent and cannot be undone, and nothing is removed before it is given
+
+#### Scenario: Older companion without editing support
+
+- Given a server whose companion helper predates editing because the user declined its update
+- When the user opens a text file and the explorer context menu
+- Then the text shows read-only as before, and saving, media views and file operations say they need the updated server helper in program-neutral words
+
+#### Scenario: Remote rendered document
+
+- Given a connected remote workspace with a `README.md` that references a local image inside the remote root, a local image outside it, a relative link to another remote Markdown file and a remote `https://` image
+- When the user opens it rendered and activates the link
+- Then the inside image is read on the server through a bounded document-image read under the 16 MiB media cap, not limited to media extensions, the outside image is refused on the server and shows its alternative text, the remote image is requested by the client, the link opens the other remote file in the file view, and no host file is read
+
+#### Scenario: Deleted remote file with unsaved edits settles
+
+- Given a remote file with unsaved edits, in a folder that is shown, collapsed or beyond the expanded folders that can be watched
+- When the file is deleted on the server, nothing else happens for a while, and it is later put back
+- Then it stays open with its edits and the file-no-longer-exists state, after the deletion was read only the periodic check asks for it, and the file put back is noticed as a change on disk
+
+#### Scenario: Truncated listing says nothing about the open file
+
+- Given an open remote file, with and without unsaved edits, whose folder's listing is truncated before its name
+- When that folder is listed again
+- Then the file is neither closed nor read again, and its real deletion is still noticed
+
+#### Scenario: Remote image that no notification covers
+
+- Given in turn an open remote PNG, SVG and font whose folder no change notification covers, on a server whose helper supports media views
+- When time passes, the user activates Refresh, and a change to the file becomes known
+- Then what it shows stays with a notice that it is stale, for an image its picture, and none of its bytes are transferred on their own, and Refresh and the known change each read it once and clear the notice
+
+#### Scenario: Confirmed remote writes go before the close
+
+- Given a slow connection on which several creates and the last step of a save the user confirmed wait to be sent, among reads, with every request place taken in a second case
+- When the user closes the tab, and in another case quits the application
+- Then the confirmed writes are sent once and in order, then the close, the waiting reads are not sent, and on a connection that takes nothing the close is given up in its time
+
+#### Scenario: Outcome of an action cut off by a loss
+
+- Given in turn a save, a file operation, a branch write and an Undo on their way when the connection is lost, and a save whose answer arrives with the end of the connection
+- When the first silent attempt fails and the second attaches
+- Then the save and the file operation are each reported once as lost with the edits kept, the branch write and the Undo once as unknown after the server was asked what runs, none of them is sent again, and the save that was answered is not reported as lost
+
+#### Scenario: Quitting closes every remote tab
+
+- Given several attached remote tabs, one closed just before, on connections that answer slowly, and in other cases ones that never answer or take nothing
+- When the user quits by the window's close, by the quit prompt or by a restart to update
+- Then every server that takes it was sent its close before the application ends or hands over, the wait for all of them together is about two seconds at most, and the missing confirmations are reported
+
+#### Scenario: Unsaved remote edits after fast root changes
+
+- Given a remote document with unsaved edits, and two root changes before anything of the first was sent, on a connection that stalls in a second case
+- When the user then saves
+- Then the server was told once which root to keep, the save writes the file in the folder it came from, nothing is written in the other folders, and a refused declaration is not treated as kept
 
 ### Requirement: Remote terminal and clipboard parity (SSH-05)
 
@@ -314,7 +406,7 @@ After every `Attached`, and before any live PTY output, the resnapshot MUST trav
 
 ### Requirement: Remote security and private state (SSH-08)
 
-SSH workspaces MUST authenticate the server and MUST NOT disable host-key verification or silently accept a changed key. Made MUST NOT upload SSH private keys or host credential files, forward an agent, or deliver authentication secrets to a remote helper/plugin/workspace; any authentication secret exchange MUST be confined to the SSH authentication method explicitly agreed under Q2. Host-key trust changes and any remote helper/plugin staging into app-owned remote storage MUST require explicit authorization under the clarified workflow; the SSH-10 automatic Grok plugin install, which follows a staged or verified companion and needs no further authorization, is the single exception. Made MUST NOT install OpenCode or Claude Code, persistently modify user SSH/shell/OpenCode/Grok/Claude Code configuration, execute untrusted path/name/report text as commands, or probe, execute, or configure tmux. The single authorized exception is the SSH-10 automatic official Grok plugin install into the remote user's existing Grok home, which runs only after the SSH-06 companion is staged under its staging consent or an existing matching companion is verified and reused, and only when remote grok detection found grok: it is the only permitted write outside app-owned remote storage, every other Grok-home byte including `config.toml` MUST remain unchanged, `GROK_HOME` MUST NOT be redirected or set for the remote user, and remote Grok ingestion MUST be bounded reads of only the two Grok-native state files named by SSH-10, never a general remote file API or arbitrary read operation. Remote Claude Code ingestion under SSH-11 MUST be bounded reads of only the app-owned per-tab spools and the `pid`, `cwd`, `kind` and `name` fields of the remote `claude agents --json` listing; the `Claude Code SSH` launch and that listing are the only remote Claude Code commands Made runs, and Made MUST NOT read, create, edit or delete any file of the remote user's Claude Code configuration or state, including everything under `~/.claude/**`. Remote app-owned resources MUST have private ownership/access and be distinguished from user workspace/config files. Workspace content MUST travel only through the selected authenticated SSH transport; integration listeners MUST remain loopback-only, with per-workspace credentials/routing enforced before any state disclosure. Remote filesystem enforcement MUST happen on the remote authority and reject traversal, outside-root/symlink escapes, non-regular preview reads and cross-server/tab access. Requests/results/queues MUST be bounded; malformed or oversized remote responses MUST fail without crashing/blocking the UI. Local keys, tokens, passwords, clipboard payloads and file content MUST NOT appear in diagnostics, copied logs or notices. SSH server content remains untrusted even after authentication.
+SSH workspaces MUST authenticate the server and MUST NOT disable host-key verification or silently accept a changed key. Made MUST NOT upload SSH private keys or host credential files, forward an agent, or deliver authentication secrets to a remote helper/plugin/workspace; any authentication secret exchange MUST be confined to the SSH authentication method explicitly agreed under Q2. Host-key trust changes and any remote helper/plugin staging into app-owned remote storage MUST require explicit authorization under the clarified workflow; the SSH-10 automatic Grok plugin install, which follows a staged or verified companion and needs no further authorization, is the single exception. Made MUST NOT install OpenCode or Claude Code, persistently modify user SSH/shell/OpenCode/Grok/Claude Code configuration, execute untrusted path/name/report text as commands, or probe, execute, or configure tmux. The single authorized exception is the SSH-10 automatic official Grok plugin install into the remote user's existing Grok home, which runs only after the SSH-06 companion is staged under its staging consent or an existing matching companion is verified and reused, and only when remote grok detection found grok: apart from the user-initiated workspace writes that SSH-03 and SSH-04 permit (inside the tab's current remote root, or a retained document's owning root, including the untracked-file deletions of SSH-04) and the SSH-04 git writes, branch, discard and sync, that git performs for that root's repository (its working tree and git directory), it is the only permitted write outside app-owned remote storage, every other Grok-home byte including `config.toml` MUST remain unchanged, `GROK_HOME` MUST NOT be redirected or set for the remote user, and remote Grok ingestion MUST be bounded reads of only the two Grok-native state files named by SSH-10, never a general remote file API or arbitrary read operation. Remote Claude Code ingestion under SSH-11 MUST be bounded reads of only the app-owned per-tab spools and the `pid`, `cwd`, `kind` and `name` fields of the remote `claude agents --json` listing; the `Claude Code SSH` launch and that listing are the only remote Claude Code commands Made runs, and Made MUST NOT read, create, edit or delete any file of the remote user's Claude Code configuration or state, including everything under `~/.claude/**`. Remote app-owned resources MUST have private ownership/access and be distinguished from user workspace/config files. Workspace content MUST travel only through the selected authenticated SSH transport, with one exception: the client requests the remote images of a rendered document from the hosts their URLs name under `Images in rendered documents`; such a request carries only the image URL written in the document and no file content, and the server MUST NOT make it; and git on the server connects, for the SSH-04 sync operations, to the hosts its configuration and the repository's remote name, sending only what that git operation sends, with the server user's own credentials, for which Made MUST NOT forward an agent or deliver a key, password or token; integration listeners MUST remain loopback-only, with per-workspace credentials/routing enforced before any state disclosure. Remote filesystem enforcement MUST happen on the remote authority and reject traversal, outside-root/symlink escapes, non-regular preview reads, saves to non-regular files, writes outside the tab's current root (other than the save of a document kept open across an automatic root change, confined to the root that owned it, and the SSH-04 git writes) and cross-server/tab access. A remote workspace write MUST come only from an explicit user action in the owning tab, except the client-scheduled automatic fetch of SSH-04, which writes only what `Git sync operations` allows a fetch to write; no server message MAY cause one. Requests/results/queues MUST be bounded; malformed or oversized remote responses MUST fail without crashing/blocking the UI. Local keys, tokens, passwords, clipboard payloads and file content MUST NOT appear in diagnostics, copied logs or notices. SSH server content remains untrusted even after authentication.
 
 For Made-generated operations, the client MUST constrain requests to the authorized operation surface, owning authority/tab/current root or explicit grant and MUST validate response routing, paths and bounds before applying results. The remote helper on a trusted server MUST enforce root containment, canonical/symlink validation, file-kind checks and tab-scoped authorization where the filesystem operation executes; client checks MUST NOT replace these guards. Regardless of server honesty, hostile replies MUST NOT cause local command execution, reads on the host or another authority, cross-tab state application, or unbounded processing. A compromised server/helper can forge metadata, root-containment claims and file contents, including well-formed replies; Made MUST NOT promise to detect such lies or prove that this server did not read outside its root. This limitation does not authorize the client to generate out-of-scope requests or the trusted helper to skip any guard.
 
@@ -331,8 +423,8 @@ A remote child's request to open a URL in the host browser is untrusted server c
 #### Scenario: Remote injection and containment attacks
 
 - Given a trusted controlled server/helper and hostnames, users, paths, filenames, cwd/session reports or responses containing option-like prefixes, shell metacharacters, controls, traversal, symlink escapes, oversized frames or a foreign workspace identity
-- When test/launch/read/Git/focus processes them
-- Then the client generates only authorized authority/tab/root-scoped operations and validates replies, the helper rejects traversal/symlink escape and unauthorized reads at the remote filesystem boundary, data is not evaluated as commands/options, no host/other-authority read or cross-tab state application is induced, malformed operations fail safely within bounded work, and logs remain sanitized/redacted
+- When test/launch/read/save/file-operation/Git/branch/discard/sync/focus processes them
+- Then the client generates only authorized authority/tab/root-scoped operations and validates replies, the helper rejects traversal/symlink escape and unauthorized reads and writes at the remote filesystem boundary, data is not evaluated as commands/options, no host/other-authority read or cross-tab state application is induced, malformed operations fail safely within bounded work, and logs remain sanitized/redacted
 
 #### Scenario: Compromised server responses do not establish filesystem attestation
 
@@ -363,6 +455,18 @@ A remote child's request to open a URL in the host browser is untrusted server c
 - Given an attached remote tab whose child runs `$BROWSER` with a valid URL, with a `file:`, `javascript:` or custom-scheme URL, with a URL carrying user information or a bidirectional override, with a stale or foreign token, and after the client detached
 - When each request reaches the companion helper and the supervisor
 - Then only the valid request from the tab's own token is queued to the attached client as one bounded frame and its helper exits 0; every other helper exits non-zero without a frame; a request made while detached is dropped and is not delivered on reattach or resnapshot; malformed or non-normalized `OpenUrlRequest` frames are rejected; and the URL appears in no diagnostics
+
+#### Scenario: Remote images are fetched by the client only
+
+- Given an SSH workspace whose rendered README references `https://` images and a capture of the server's and the client's network activity
+- When the user opens the README rendered
+- Then the image requests leave the client directly to the image hosts carrying only each URL, the server makes no request to those hosts, and no workspace file content travels outside the SSH transport
+
+#### Scenario: Remote sync uses only the server's credentials
+
+- Given an SSH workspace whose repository remote needs credentials, a host with an SSH agent and a credential helper, and a server user without credentials for that remote
+- When the user fetches, pulls and pushes, and 30 minutes pass
+- Then each fails on the server as a credential failure without any prompt, no agent is forwarded and no host key, password or token reaches the server, the client makes no connection to the git remote, and automatic fetch stays off for that repository
 
 ### Requirement: Local preservation and truthful parity evidence (SSH-09)
 
@@ -671,3 +775,141 @@ Remote Open workspace work MUST be asynchronous and bounded under SSH-09: a slow
 - Given server A selected on its repository root `/srv/app` with local branch `main` and remote-tracking branch `origin/dev`
 - When the user opens New worktree, names `feat/x`, chooses `origin/dev` and activates Create
 - Then the branch list is read on the server, `/srv/worktrees/app/feat-x` is created on the server with branch `feat/x` at `origin/dev` and no upstream, nothing is written on the host, the Worktrees list is read again on the server with `feat-x` selected, and a stalled reply leaves Local and the other hosts usable
+
+### Requirement: Remote Git parity (SSH-04)
+
+Git metadata/status, change diffs and the branch list MUST be observed on the remote authority, off the UI thread, for the selected remote root only. The existing Explorer/Source Control view switching, `REPOS` head, branch/detached-id/subject, linked-worktree name/icon, grouped Merge/Staged/Changes/Untracked sections, counts, status dots/ring colors, the change diff view, the branch switcher, the discard actions of `Git view discard actions`, and the indicators, strip, operations and automatic fetch of `Git sync indicators`, `Git sync strip`, `Git sync operations` and `Automatic fetch` MUST apply to remote workspaces. Root-relative filtering, ignored-path omission, partially staged/conflict handling and stale-generation rejection MUST remain. Only a closed Git operation surface is permitted: the hardened reads of `Hardened read-only git reads`, including change diffs and the branch list, the branch switch, branch create and safe branch delete of `Source control writes limited to branches`, hardened as `Hardened git branch writes` requires, the working-tree restore and unstage of `Git view discard actions`, hardened as `Hardened git discard writes` requires, and the fetch, fast-forward-only pull, push and publish of `Git sync operations`, hardened as `Hardened git network operations` requires, each executed on the remote authority. A remote sync operation MUST use only the git, configuration and credentials of the server's user; Made MUST NOT make a network connection of its own for it, and git on the server connects to the hosts the server's configuration and the repository's remote name. Automatic fetch of a remote repository MUST be scheduled and asked for by the client under `Automatic fetch`; the server MUST NOT run a timer or start a fetch by itself, and an automatic fetch MUST carry its 120-second bound to the server, which MUST stop it there when the bound passes, whether or not the connection is still alive. The untracked-file deletions of `Git view discard actions` MUST be executed on the server as permanent deletions under SSH-03's deletion rules, inside the remote root. Commit, stage, any unstage or discard other than those of `Git view discard actions`, `git clean`, reset, merge, rebase, a merge or rebase pull, a forced push, a push of tags or of any branch other than the current one, pruning, submodule fetch or update, a forced switch, a forced branch deletion, worktree creation/removal and arbitrary Git argument execution MUST NOT be added. This limit covers the tab's remote Git view; the Open workspace worktree deletion and creation under SSH-12 are the only remote worktree writes. A remote branch operation, discard or manual sync operation whose connection is lost before its result arrives MUST be reported as having an unknown outcome until git state is read again after reconnect, and MUST NOT be retried automatically; for an Undo all this covers every step not yet reported. A remote branch write, discard or manual sync operation that outlasts the client's RPC bound while the connection is alive MUST be shown as still running, never as failed or of unknown outcome, and its result MUST be delivered when it finishes. When the server's companion helper does not support change diffs, branch operations, discards or sync operations because the user declined its approved update under SSH-06, those actions MUST be unavailable with a program-neutral reason while the existing remote git view keeps working; without sync support the strip MUST show its controls disabled with that reason on any branch, since the remote count cannot be read, no caret is shown, and no automatic fetch runs. An automatic fetch lost with its connection is a failure under `Automatic fetch` and is not retried before its next due time. An open remote diff MUST be read again when its own file changes, when the status changes, or when either may have changed unseen, and MUST NOT be read again or marked stale because a git refresh that says the same as before ran. A tab that is hidden MUST NOT ask for its diff; what came due meanwhile MUST be read once when the tab is shown. A diff read that is not answered in time MUST show `Diff unavailable` and rest for 30 seconds, doubling with each one in a row up to 300 seconds: after one, the periodic check and what came due during that read wait, while a known or possible change that comes up afterwards is read at once; after two in a row, every reason waits. A diff result or a new connection ends the rest, and a read lost with its connection is not one that timed out: it is read again after the reconnect. For a remote diff this is how `Git change diff view` keeps its promise to update or show that it is stale: a known change marks the diff stale until it is read, also in a hidden tab, and while it rests `Diff unavailable` stands in place of the content, so no outdated content is shown as current. Missing Git/non-repository roots MUST degrade as locally, without preventing file browsing or terminal use.
+
+#### Scenario: Remote repository and worktree presentation
+
+- Given a remote repository fixture with staged/unstaged/untracked/conflicted/ignored paths, changes outside the selected subdirectory, a linked worktree and a detached HEAD variant
+- When the user switches between remote tree and Source Control, inspects the head/subject and opens eligible rows
+- Then existing local sections/counts/icons/status and diff semantics apply using remote metadata, outside-root and ignored paths are not exposed, no host repository is used, and no remote git write happens unless the user starts one from the branch list, an Undo action or the git sync strip, or an automatic fetch runs under `Automatic fetch`
+
+#### Scenario: Remote Git unavailable or stale
+
+- Given remote Git is missing, the folder is not a repository, or a Git response for an old root/connection arrives late
+- When Made refreshes Git state
+- Then missing/unknown metadata is honest, stale state cannot repopulate the current view, and remote file browsing/terminal plus unrelated local Git remain usable
+
+#### Scenario: Remote diff
+
+- Given a remote repository with a modified, a partially staged, an untracked, a deleted and a binary file
+- When the user activates each row, toggles `Side by side`, and activates Open file
+- Then each diff matches the local semantics using content read on the server, and Open file opens the remote working-tree file
+
+#### Scenario: Remote branch operations
+
+- Given a remote repository with a dirty working tree that blocks one switch, a fully merged branch, an unmerged branch and hooks that write a marker file
+- When the user switches, creates, deletes the merged branch and tries to delete the unmerged branch from the branch list
+- Then each runs on the server with the local outcomes, git's refusals appear inline, nothing is forced, and no hook marker is written on the server
+
+#### Scenario: Connection lost during a branch operation
+
+- Given a remote branch switch in flight
+- When the SSH connection is lost and later reconnects
+- Then the list reports that the outcome is unknown, nothing is retried, and after reconnect the head line shows the branch read from the server
+
+#### Scenario: Older companion without branch support
+
+- Given a server whose companion helper predates change diffs, branch operations and discards because the user declined its update
+- When the user opens the git view, activates a row and the head line, and hovers a row
+- Then the existing git view works, and the diff, the branch list and the Undo actions say they need the updated server helper in program-neutral words
+
+#### Scenario: Remote discard
+
+- Given a remote repository with a modified file, a partially staged file, a staged rename, an untracked file, hooks that write a marker file and a local-scope filter driver on a second repository
+- When the user undoes each row and later runs Undo all, and on the second repository discards a modified file
+- Then each discard runs on the server with the local outcomes, the untracked file is deleted permanently on the server after the permanence confirmation, no hook marker is written, the second repository's restore is refused with the file-filters message, and no host file or repository changes
+
+#### Scenario: Connection lost during a discard
+
+- Given a remote Undo all in flight
+- When the SSH connection is lost and later reconnects
+- Then Made reports that the outcome of the unfinished steps is unknown, nothing is retried, and after reconnect the git view shows the status read from the server
+
+#### Scenario: Remote diff follows its own file
+
+- Given an open remote diff of a file in a folder the explorer does not show, over a repository that is otherwise quiet
+- When git refreshes say the same several times, the file is written so that its status stays the same, and the status then changes
+- Then the same answers neither mark the diff stale nor read it again, the write reaches the diff, the changed status marks it stale until it is read once, and a read that could not be sent or lost its answer is asked for again
+
+#### Scenario: Remote diff of a hidden tab
+
+- Given an open remote diff whose tab is hidden
+- When its file or status may have changed or did change, several times, and the tab is then shown
+- Then no diff is asked for while it is hidden, a known change marks it stale from the first moment it is shown, and one read follows
+
+#### Scenario: Remote diff that is not answered in time
+
+- Given an open remote diff on a server that does not answer its reads in time
+- When one read times out, then a second in a row, and others after each rest, and later the server answers or the connection is replaced
+- Then it shows `Diff unavailable`, the periodic check rests for 30 seconds while a known or possible change that comes up afterwards is still read at once, after the second every reason waits, the rest doubles to at most 300 seconds, a diff result is shown and ends the rest, and a new connection asks at once
+
+#### Scenario: Remote sync operations
+
+- Given a remote repository on a branch 1 ahead and 2 behind its upstream, then a clean branch 0 ahead and 2 behind, a server user with its own SSH key for the git host, and a `pre-push` hook that writes a marker
+- When the client shows the tab, the user fetches and turns automatic fetch on and it then comes due, and the user pulls the diverged branch, then pulls the clean branch, then pushes
+- Then the fetch, pull and push run on the server with the server user's key, the diverged pull is refused, the clean pull fast-forwards, the push succeeds without force, no marker is written, no host credential or agent reaches the server, and the server starts no fetch on its own
+
+#### Scenario: Connection lost during a push
+
+- Given a remote push in flight
+- When the SSH connection is lost and later reconnects
+- Then the strip reports that the outcome is unknown, nothing is retried, and after reconnect the counts read from the server show whether the push landed
+
+#### Scenario: Older companion without sync support
+
+- Given a server whose companion helper predates sync operations because the user declined its update
+- When the user opens the git view of a repository with an upstream
+- Then the existing git view works, the strip shows its controls disabled with a program-neutral reason that the updated server helper is needed, no caret is shown, and no automatic fetch runs
+
+### Requirement: Remote root changes (SSH-13)
+
+A change of the explorer root of an SSH tab MUST always end in a root the tab can be used at or in an unavailable root with no change under way, from which another root can be selected. At most one root change of a tab MUST be on its way: a further one MUST wait for it, only the one asked for last MUST be sent after it, and a root that was passed over MUST NOT be read. What is said about the kept root of a document while a change is on its way MUST wait for it and then go out once, in order, ahead of the change that waits, or, after a change that was given up, behind the answer that tells at which generation the server is; the time it waits MUST NOT count toward its own bound; a declaration of a root to keep MUST also wait until what the helper can do is known, and what the helper can do MUST be asked again by a root change that dropped the question. A change that another one waits for MUST be given up after the ten seconds of SSH-09; a late answer to a change that was given up MUST be ignored and MUST NOT end the connection, while a slow answer to one that nothing waits for is taken. A folder the shell reported while a root changes MUST be asked about when the change is over, the last one only, and what has no room behind the change MUST be asked for later instead of failing it.
+
+A server that refuses a root request because it is of an earlier root generation MUST name the generation the tab is at, only to the attached client of that tab. Under the generation so named, the client MUST send only the selection of a root and what it says about the kept root, and only until a root is set or the connection ends; every read and every write of the old root MUST stay refused by the server. The client MUST then select the root asked for last, at most three times in a row; a further stale refusal, or one by a helper that names no generation, MUST leave the root unavailable. An answer to a root change, or to the validation after a reattach, that names another path, an earlier generation or something else MUST leave the root unavailable and MUST change nothing else.
+
+A root change that the connection was lost with MUST NOT be sent again as it was. After the reattach the root MUST be validated; when the server took the change, the root asked for last MUST be selected, with the root of a kept document declared again ahead of it, and otherwise the tab MUST stay at the root that was confirmed. The client that reattaches MUST hold the root the tab shows. This holds for a silent reconnection and for Reconnect, for a hidden tab, and when the connection is lost again before the root is settled.
+
+#### Scenario: Root changes on top of one another
+
+- Given a remote document with unsaved edits and an attached tab
+- When the root is changed several times before the answer to the first is taken, back to the first folder and after one that fails included
+- Then at most two roots are selected, the first and the last, nothing is read of those between, the tab ends usable at the last, a further change works, and the edits are saved once in the folder they came from
+
+#### Scenario: Root change that is not answered
+
+- Given a root change that the server does not answer, with another waiting or not, taken by the server or not, and what is kept said meanwhile
+- When ten seconds pass and its answer comes late
+- Then the one that nothing waits for is still taken, the one another waits for is given up, the last root is selected, what is kept is declared once the server's generation is known and has not run out of time, the late answer does not end the connection, and where no change is ever answered the root is unavailable and another can be selected
+
+#### Scenario: Stale refusal names the generation
+
+- Given a client that missed the answer to a root change, a helper that names the generation and one that does not, and a server that names another each time
+- When it asks for the root, reads and writes under the old one, and other connections and tabs ask
+- Then every request of the old root stays refused and nothing is written, only a root selection and what is said about the kept root go out under the named generation, the root is selected again and the edits of the kept document are saved, the older helper and the server that never agrees leave the root unavailable with no change under way, and nobody else is told the generation
+
+#### Scenario: Root change lost with the connection
+
+- Given a root change, with another waiting in a second case, and unsaved edits of the old root
+- When the connection is lost at any moment of it, once or again before the root is settled, on a shown or a hidden tab, and is back
+- Then the tab is usable at the root asked for last when the server took the change and at the confirmed one otherwise, another change works, and the edits are saved once where they belong
+
+#### Scenario: What the helper can do after a root change
+
+- Given a tab that was just reattached and is not told yet what its helper can do
+- When the root changes, with a kept document
+- Then it is asked again ahead of the change and behind it until it is known and not after, the root to keep is declared once it is known and not refused meanwhile, and the edits are saved
+
+#### Scenario: Answer to a root change that cannot be used
+
+- Given answers to a root change, and to the validation after a reattach, that name another folder, an earlier generation or are no answer to it
+- When each arrives
+- Then the tab stays at its root, which is unavailable, no change is under way, and another root can be selected
+
+#### Scenario: Folder reported during a root change
+
+- Given several folders that the shell reports while a root changes, a change that fails or is given up, and no room for what follows the change
+- When the change is over
+- Then only the last folder is asked about and followed, the change is over with its root current, and what had no room is asked for once there is

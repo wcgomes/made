@@ -14,3 +14,4 @@
 - [0012: Open Workspace Screen](0012-open-workspace-screen.md) — Open workspace, picker, SSH hosts — One screen replaces picker, plus menu and SSH window.
 - [0013: Integrated Title Bar and Tab Groups](0013-integrated-title-bar-and-tab-groups.md) — title bar, tab groups, caption buttons — Per-OS integrated header band and presentation-only tab groups.
 - [0014: Editable Preview and Branch Writes](0014-editable-preview-and-branch-writes.md) — editing, save, branch writes, trash — First workspace and git writes, all user-initiated.
+- [0015: Git Sync Consent and Repository Config](0015-git-sync-consent-and-repository-config.md) — sync, automatic fetch, consent — Network git writes, per-repository consent, configuration used as is.

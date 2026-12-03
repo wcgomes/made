@@ -407,6 +407,13 @@ pub struct Capabilities {
     /// can be opened.
     #[serde(default)]
     pub start_shell: bool,
+    /// The fetch, fast-forward-only pull, push and publish of the git sync
+    /// strip (`SyncStart`, `SyncStatus`). Additive within major 1: a
+    /// companion that predates them omits the field, which reads as false; the
+    /// client then sends no sync operation, shows the strip disabled and runs
+    /// no automatic fetch.
+    #[serde(default)]
+    pub sync: bool,
 }
 impl Capabilities {
     /// A helper that claims nothing: a literal built on this names only what
@@ -430,6 +437,7 @@ impl Capabilities {
             git_discard: false,
             document_image: false,
             link_resolve: false,
+            sync: false,
         }
     }
 }
@@ -801,6 +809,24 @@ pub enum WriteState {
         outcome: crate::git_branch::BranchOutcome,
     },
     /// The server has no record of the write.
+    Unknown,
+}
+
+/// State of a sync operation the server started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum SyncState {
+    /// Git is still running: not a failure and not an unknown outcome.
+    Running,
+    Finished {
+        outcome: crate::git_sync::SyncOutcome,
+        /// An automatic fetch that changed nothing the strip shows (no count,
+        /// upstream or reference): the client need not wake for it. Always
+        /// false for a manual operation.
+        quiet: bool,
+    },
+    /// The server has no record of it: the client reports the outcome as
+    /// unknown until git state is read again, and retries nothing.
     Unknown,
 }
 
@@ -1180,6 +1206,32 @@ pub enum Operation {
         write_id: u64,
         state: WriteState,
     },
+    /// Start a sync operation on the current branch of the repository at the
+    /// tab's current root. Acknowledged at once; git runs to completion on the
+    /// server, with the server user's own git, configuration and credentials,
+    /// whatever the connection does, and the client asks for the result with
+    /// `SyncStatus`. `automatic_bound_secs` is set only by an automatic fetch:
+    /// the server stops git once it has run that long (at most
+    /// [`crate::git_sync::AUTOMATIC_FETCH_BOUND`]), connected or not. A manual
+    /// operation has none and is never stopped for its duration.
+    SyncStart {
+        op: crate::git_sync::SyncOp,
+        #[serde(default)]
+        automatic_bound_secs: Option<u32>,
+    },
+    SyncStarted {
+        sync_id: u64,
+        /// False when another write is still running, whose id this is:
+        /// nothing was started.
+        fresh: bool,
+    },
+    SyncStatus {
+        sync_id: u64,
+    },
+    SyncProgress {
+        sync_id: u64,
+        state: SyncState,
+    },
     /// Begin the one request transfer of a discard: `total` bytes in `parts`
     /// parts follow in `DiscardChunk` frames, and the work starts on
     /// `DiscardStart`. `root` is the tab's root and `toplevel` the top level of
@@ -1300,6 +1352,38 @@ fn branch_write_bounded(write: &crate::git_branch::BranchWrite) -> bool {
         SwitchRemote { remote, name } => {
             remote.len() <= MAX_WIRE_TEXT_BYTES && name.len() <= MAX_WIRE_TEXT_BYTES
         }
+    }
+}
+
+fn sync_start_valid(
+    op: &crate::git_sync::SyncOp,
+    automatic_bound_secs: Option<u32>,
+) -> Result<(), ProtocolError> {
+    use crate::git_sync::{SyncOp, AUTOMATIC_FETCH_BOUND};
+    if let SyncOp::Publish { remote } = op {
+        if remote.len() > MAX_WIRE_TEXT_BYTES {
+            return Err(ProtocolError::Limit);
+        }
+    }
+    match automatic_bound_secs {
+        None => Ok(()),
+        Some(secs) if secs == 0 || u64::from(secs) > AUTOMATIC_FETCH_BOUND.as_secs() => {
+            Err(ProtocolError::Limit)
+        }
+        // Only a fetch runs without the user.
+        Some(_) if *op != SyncOp::Fetch => Err(ProtocolError::Malformed),
+        Some(_) => Ok(()),
+    }
+}
+
+fn sync_state_bounded(state: &SyncState) -> bool {
+    use crate::git_sync::SyncOutcome;
+    match state {
+        SyncState::Finished {
+            outcome: SyncOutcome::Failed { message, .. },
+            ..
+        } => message.len() <= MAX_WIRE_TEXT_BYTES,
+        _ => true,
     }
 }
 
@@ -1476,7 +1560,17 @@ impl Operation {
             } if owner.generation == 0 => return Err(ProtocolError::Identity),
             Self::BranchWriteStarted { write_id: 0, .. }
             | Self::BranchWriteStatus { write_id: 0 }
-            | Self::BranchWriteState { write_id: 0, .. } => return Err(ProtocolError::Identity),
+            | Self::BranchWriteState { write_id: 0, .. }
+            | Self::SyncStarted { sync_id: 0, .. }
+            | Self::SyncStatus { sync_id: 0 }
+            | Self::SyncProgress { sync_id: 0, .. } => return Err(ProtocolError::Identity),
+            Self::SyncStart {
+                op,
+                automatic_bound_secs,
+            } => sync_start_valid(op, *automatic_bound_secs)?,
+            Self::SyncProgress { state, .. } if !sync_state_bounded(state) => {
+                return Err(ProtocolError::Limit)
+            }
             Self::BranchWriteState {
                 state: WriteState::Finished { outcome },
                 ..
@@ -1732,6 +1826,8 @@ impl WireEnvelope {
             | BranchRead
             | BranchWriteStart { .. }
             | BranchWriteStatus { .. }
+            | SyncStart { .. }
+            | SyncStatus { .. }
             | RetainRoot { .. }
             | ReleaseRoot
             | Capabilities
@@ -1857,6 +1953,8 @@ impl WireEnvelope {
             | (BranchRead, BranchListResult { .. })
             | (BranchWriteStart { .. }, BranchWriteStarted { .. }) => true,
             (BranchWriteStatus { write_id: a }, BranchWriteState { write_id: b, .. }) => a == b,
+            (SyncStart { .. }, SyncStarted { .. }) => true,
+            (SyncStatus { sync_id: a }, SyncProgress { sync_id: b, .. }) => a == b,
             (Focus { session_id: a }, FocusResult { session_id: b, .. }) => a == b,
             (UploadCommit { upload_id: a }, UploadResult { upload_id: b, .. }) => a == b,
             _ => false,
@@ -2053,6 +2151,8 @@ impl ReplyProgress {
                 | BranchRead
                 | BranchWriteStart { .. }
                 | BranchWriteStatus { .. }
+                | SyncStart { .. }
+                | SyncStatus { .. }
                 | DiscardBegin { .. }
                 | DiscardChunk { .. }
                 | DiscardStart { .. }

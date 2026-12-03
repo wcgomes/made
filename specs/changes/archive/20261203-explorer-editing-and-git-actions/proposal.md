@@ -1,5 +1,7 @@
 # Proposal: Explorer editing, media views and git branch actions
 
+Archived 2026-12-03 at the user's request, first of three in order with `git-discard-and-rich-preview` and `explorer-git-sync`, with 4 tasks open in `tasks.md` (the verify lines of Checkpoints C6, C7 and G, and G2). The delta is merged into `specs/made-ui-ux.md`, `specs/opencode-session-follow.md` and `specs/ssh-remote-workspaces.md`; the later changes replaced several of its requirements there.
+
 ## Intent
 
 The explorer today can only look: the preview is read-only, CSS/SCSS and several common languages are not colored, images and fonts show as binary, files cannot be created, renamed, deleted or moved, and the git view opens a file instead of its diff and cannot change branches. The user asked for a working editor with explicit save, broader highlighting, image and font views, explorer file operations, a change diff view and a branch switcher, for both local and SSH workspaces. Each of these contradicts a realized read-only guarantee, so the contract must change before implementation.

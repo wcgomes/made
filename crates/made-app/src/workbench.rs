@@ -35,6 +35,8 @@ use crate::explorer_view::{
     ExplorerGitChrome, ExplorerPane, GitHeader, PreviewDocument, PreviewUiAction,
 };
 use crate::git_discard_view::{Effect, Step, Ticket, BUSY_MESSAGE};
+use crate::git_sync::{RepoKey, SyncCoordinator, SyncEvent, SyncOrigin, TabFacts, TabSync};
+use crate::git_sync_view::SyncRequest;
 use crate::integration_status::{IntegrationState, IntegrationStatus};
 use crate::integrations::{
     apply_contributions, session_bridge, session_token, AppState, DiagnosticsDecl, EnvContribution,
@@ -1017,6 +1019,11 @@ pub struct Workbench {
     branch_ops: BranchOps,
     /// A branch write was running at the last tick.
     branch_writing: bool,
+    /// This tab's part in the window's git sync coordination: one write at a
+    /// time per repository, and the automatic fetch choice and schedule.
+    sync: TabSync,
+    /// The root generation the sync coordinator was told about.
+    sync_generation: Option<RootGeneration>,
     /// Off-thread discard writes and the recording of file states.
     discard_ops: DiscardOps,
     /// What else Undo runs off the UI thread: the removal of untracked files,
@@ -1111,6 +1118,16 @@ pub struct Workbench {
     remote_branch_started: Option<Instant>,
     /// The write the list was told is still running, so it is told once.
     remote_branch_pending: bool,
+    /// The hand-over between the coordinator's worker and this tab's sync
+    /// operations on the server.
+    remote_sync: crate::git_sync::RemoteSyncTab,
+    /// When the running remote sync operation was started, for the strip that
+    /// says it is still running once the RPC bound has passed.
+    remote_sync_started: Option<Instant>,
+    /// The Git refresh the coordinator was last told of.
+    remote_sync_reads: u64,
+    /// The root generation the coordinator was last told of.
+    remote_sync_generation: Option<u64>,
     /// The root generation the running branch write was started under.
     remote_branch_generation: u64,
     /// Undo in the remote git view.
@@ -1336,6 +1353,8 @@ impl Workbench {
         origin: Origin,
     ) -> Self {
         let Origin { remote, wake } = origin;
+        let is_remote = remote.is_some();
+        let remote_sync = crate::git_sync::RemoteSyncTab::new(wake.clone());
         let platform = host_platform();
         let mut app_paths = None;
         let mut path_error = None;
@@ -1425,6 +1444,17 @@ impl Workbench {
             git_diff: GitDiffReads::with_wake(GitRunner::from_env(), wake.clone()),
             branch_ops: BranchOps::with_wake(GitRunner::from_env(), wake.clone()),
             branch_writing: false,
+            sync: if is_remote {
+                // An SSH tab runs its operations on the server, through the
+                // connection this tab owns.
+                TabSync::join(
+                    &SyncCoordinator::standalone(wake.clone()),
+                    remote_sync.executor(),
+                )
+            } else {
+                TabSync::standalone(wake.clone())
+            },
+            sync_generation: None,
             discard_ops: DiscardOps::with_wake(GitRunner::from_env(), wake.clone()),
             support_ops: SupportOps::with_wake(GitRunner::from_env(), wake.clone()),
             discard_questions: std::collections::HashMap::new(),
@@ -1485,6 +1515,10 @@ impl Workbench {
             remote_branches: crate::branch_switcher::BranchSwitcher::new(),
             remote_branch_started: None,
             remote_branch_pending: false,
+            remote_sync,
+            remote_sync_started: None,
+            remote_sync_reads: 0,
+            remote_sync_generation: None,
             remote_branch_generation: 0,
             remote_discards: crate::discard_support::RemoteDiscards::default(),
             remote_explorer_cache: crate::explorer_view::RemoteExplorerCache::default(),
@@ -2436,6 +2470,7 @@ impl Workbench {
     /// Explicit workspace activation resets focus and IME, not PTY state.
     pub fn set_visible(&mut self, visible: bool) {
         let was_visible = self.visible;
+        self.sync.coordinator().set_visible(self.sync.id(), visible);
         if was_visible != visible {
             self.visible = visible;
             if !visible {
@@ -4261,7 +4296,10 @@ impl Workbench {
         self.remote_discards
             .sync(&mut remote.workspace, unsaved.as_ref(), now);
         self.remote_branches.set_shared_busy(
-            self.remote_discards.model().is_busy() || remote.workspace.writes_elsewhere(),
+            self.remote_discards.model().is_busy()
+                || remote.workspace.writes_elsewhere()
+                || remote.workspace.sync_writing()
+                || self.sync.shows_busy(),
         );
     }
 
@@ -4288,6 +4326,179 @@ impl Workbench {
             }
             Some(DialogChoice::Cancel) => model.cancel_undo_all(),
             None => {}
+        }
+    }
+
+    /// Tell the sync coordinator what this SSH tab shows and does, send the
+    /// sync operations it runs to the server and follow them until git ends,
+    /// and run the automatic fetch that is due. The coordinator runs every
+    /// operation of the tab through [`crate::git_sync::RemoteSyncExecutor`],
+    /// which hands it over here: the connection belongs to this tab.
+    fn pump_remote_sync(&mut self, ctx: &egui::Context, now: Instant) {
+        use crate::git_sync::{RepoKey, SyncAuthority, SyncEvent, SyncOrigin, SyncRun, TabFacts};
+        use crate::git_sync_view::SyncRequest;
+        use crate::remote_workspace::{Freshness, SyncPhase};
+        let Some(remote) = self.remote.as_mut() else {
+            self.remote_sync.set_client(None);
+            return;
+        };
+        // An automatic fetch is followed on the connection from its own
+        // worker, off the UI thread.
+        self.remote_sync
+            .set_client(remote.client.clone().filter(|client| client.is_connected()));
+        let coordinator = self.sync.coordinator().clone();
+        let tab = self.sync.id();
+        let server: String = remote
+            .snapshot
+            .server()
+            .id()
+            .0
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let workspace = &mut remote.workspace;
+        // A root change (also one that keeps the repository) starts over.
+        let generation = workspace.identity().generation;
+        if self
+            .remote_sync_generation
+            .is_some_and(|seen| seen != generation)
+        {
+            coordinator.root_changed(tab);
+        }
+        self.remote_sync_generation = Some(generation);
+        let view = workspace
+            .projection()
+            .git_view
+            .as_ref()
+            .filter(|view| view.has_status && view.toplevel.is_some());
+        let lossy = |path: &made_remote::protocol::RemotePath| {
+            PathBuf::from(String::from_utf8_lossy(path.as_bytes()).into_owned())
+        };
+        let place = view
+            .and_then(|view| view.common_dir.as_ref())
+            .map(|common| {
+                (
+                    RepoKey {
+                        authority: SyncAuthority::Server(server),
+                        common_dir: lossy(common),
+                    },
+                    lossy(workspace.root()),
+                )
+            });
+        coordinator.set_place(tab, place);
+        let writing = workspace.branch_writing()
+            || workspace.writes_elsewhere()
+            || self.remote_branches.is_running()
+            || self.remote_discards.model().is_busy();
+        coordinator.set_writing(tab, writing);
+        // A status read that finished: what the server says now. Nothing is
+        // said before the helper has told what it can do.
+        let reads = workspace.git_reads();
+        let features = workspace.features();
+        if reads != self.remote_sync_reads {
+            if let Some(features) = features {
+                self.remote_sync_reads = reads;
+                if let Some(view) = view.filter(|view| view.freshness == Freshness::Current) {
+                    coordinator.status_read(
+                        tab,
+                        TabFacts {
+                            known_worktree: true,
+                            supports_sync: features.sync,
+                            counts: view.sync.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        // What the user asked of the strip, then what the strip shows next.
+        let mut active = false;
+        for request in self.remote_explorer_cache.take_sync_requests() {
+            active = true;
+            match request {
+                SyncRequest::Op(op) => {
+                    let _ = self.sync.request(op, SyncOrigin::Manual);
+                }
+                SyncRequest::Choose(choice) => self.sync.choose(choice),
+                SyncRequest::DismissQuestion => self.sync.dismiss_question(),
+                SyncRequest::DismissResult => self.sync.dismiss_result(),
+            }
+        }
+        self.remote_explorer_cache
+            .set_sync_state(self.sync.state(), self.sync.strip_busy());
+        let mut reread = false;
+        for event in self.sync.take_events() {
+            match event {
+                SyncEvent::SyncEnded { quiet: true, .. }
+                | SyncEvent::SyncStarted { own: false, .. } => {}
+                SyncEvent::SyncEnded { .. } => {
+                    reread = true;
+                    active = true;
+                }
+                _ => active = true,
+            }
+        }
+        if reread {
+            // The counts, the branch and the files may all be different now.
+            let _ = workspace.note_written();
+        }
+        // A worker's request goes to the server.
+        if let Some(request) = self.remote_sync.take_request() {
+            let bound = request
+                .bound
+                .map(|bound| u32::try_from(bound.as_secs().clamp(1, 120)).unwrap_or(120));
+            match workspace.start_sync(request.op, bound) {
+                Ok(_) => self.remote_sync_started = Some(now),
+                Err(error) => self
+                    .remote_sync
+                    .deliver(SyncRun::not_started(error.reason())),
+            }
+        }
+        // How the one on the wire is going.
+        if let Some(view) = workspace.projection().sync_write.clone() {
+            match view.phase {
+                SyncPhase::Starting => {}
+                // Past the RPC bound with the connection alive the strip says
+                // the operation is still running: neither failed nor unknown.
+                SyncPhase::Running { .. } => {
+                    let bound = made_remote::protocol::RPC_BOUND;
+                    match self.remote_sync_started {
+                        Some(started) if started.elapsed() >= bound => {
+                            coordinator.set_still_running(tab, true);
+                        }
+                        Some(started) => ctx.request_repaint_after(bound - started.elapsed()),
+                        None => {}
+                    }
+                    ctx.request_repaint_after(made_remote::protocol::WRITE_POLL_INTERVAL);
+                }
+                SyncPhase::Finished { outcome, quiet } => {
+                    self.remote_sync.deliver(SyncRun { outcome, quiet });
+                    workspace.clear_sync();
+                    self.remote_sync_started = None;
+                }
+                SyncPhase::Busy => {
+                    self.remote_sync.deliver(SyncRun::not_started(
+                        "Another operation is still running on the server.",
+                    ));
+                    workspace.clear_sync();
+                    self.remote_sync_started = None;
+                }
+                // The connection was lost mid-operation: unknown until the
+                // counts are read again after the reconnect. Nothing is
+                // retried.
+                SyncPhase::Unknown => {
+                    self.remote_sync
+                        .deliver(SyncRun::connection_lost(&view.op, view.automatic));
+                    workspace.clear_sync();
+                    self.remote_sync_started = None;
+                }
+            }
+        }
+        if active {
+            ctx.request_repaint();
+        }
+        coordinator.tick();
+        if let Some(due) = coordinator.next_deadline() {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
         }
     }
 
@@ -4321,6 +4532,11 @@ impl Workbench {
                         },
                     }),
                 },
+                BranchRequest::Write(_) if self.sync.blocks_writes() => {
+                    // A sync operation of this repository runs: one write at a
+                    // time.
+                    self.remote_branches.write_busy();
+                }
                 BranchRequest::Write(write) => {
                     match remote.workspace.start_branch_write(write.clone()) {
                         Ok(_) => {
@@ -5000,6 +5216,7 @@ impl Workbench {
         self.process_remote_file();
         self.sync_remote_discards(Instant::now());
         self.sync_remote_branches();
+        self.pump_remote_sync(ctx, Instant::now());
         self.sync_remote_sessions();
         // BEGIN remote-path (AIA-02)
         self.sync_remote_claude();
@@ -5996,6 +6213,7 @@ impl Workbench {
             }
             let _ = remote.workspace.expire(Instant::now());
             remote.workspace.poll_branch_write(Instant::now());
+            remote.workspace.poll_sync(Instant::now());
             // Notifications are primary; the safety net only runs while the
             // tab is shown, and `reconcile` then reloads what it marked.
             // A hidden tab only marks what changed: it reloads on being
@@ -7232,6 +7450,9 @@ impl Workbench {
         if self.pump_branches(now) {
             active = true;
         }
+        if self.pump_sync(ctx, now) {
+            active = true;
+        }
 
         let bridge_counters = session_bridge(self.integrations, &self.tab_states)
             .map(|bridge| (bridge.dropped_events(), bridge.coalesced_states()));
@@ -7984,6 +8205,7 @@ impl Workbench {
                     self.git_status.snapshot = Some(snapshot);
                     self.git_status.submodules = result.submodules;
                     self.git_status.failed = false;
+                    self.git_status.fresh = true;
                     self.diag
                         .log_mut()
                         .record(LogLevel::Info, format!("git status: {count} change(s)"));
@@ -8087,6 +8309,7 @@ impl Workbench {
                             if explorer.discards().is_busy()
                                 || self.discard_ops.is_writing()
                                 || self.support_ops.is_removing()
+                                || self.sync.blocks_writes()
                                 || self.branch_ops.write(gate, root.clone(), write).is_err()
                             {
                                 explorer.branch_write_busy();
@@ -8119,6 +8342,138 @@ impl Workbench {
         active
     }
 
+    /// Tell the sync coordinator what this tab shows and does, run the
+    /// automatic fetch that is due, register its deadline as a real timer, and
+    /// read the repository again after every sync operation that changed
+    /// something. A fetch that changed nothing visible does none of it: it
+    /// neither wakes the window nor reads anything.
+    fn pump_sync(&mut self, ctx: &egui::Context, now: Instant) -> bool {
+        // An SSH tab's repository is on the server: `pump_remote_sync` does it.
+        if self.remote.is_some() {
+            return false;
+        }
+        let mut active = false;
+        let coordinator = self.sync.coordinator().clone();
+        let tab = self.sync.id();
+        // A root change (also one that keeps the repository) starts over.
+        let requested = self.worktree.metadata.is_some() || self.worktree.loading;
+        if requested && self.sync_generation != Some(self.worktree.generation) {
+            if self.sync_generation.is_some() {
+                coordinator.root_changed(tab);
+            }
+            self.sync_generation = Some(self.worktree.generation);
+        }
+        let root = self
+            .explorer
+            .as_ref()
+            .and_then(|explorer| explorer.root().map(Path::to_path_buf));
+        let place = self
+            .worktree
+            .metadata
+            .as_ref()
+            .filter(|metadata| metadata.is_known() && metadata.is_worktree)
+            .and_then(|metadata| metadata.common_dir.clone())
+            .zip(root.clone())
+            .map(|(common_dir, root)| (RepoKey::local(common_dir), root));
+        coordinator.set_place(tab, place);
+        let writing = self.branch_ops.is_writing()
+            || self.discard_ops.is_writing()
+            || self.support_ops.is_removing()
+            || self.explorer.as_ref().is_some_and(|explorer| {
+                explorer.discards().is_busy() || explorer.branch_switcher().is_running()
+            });
+        coordinator.set_writing(tab, writing);
+        if std::mem::take(&mut self.git_status.fresh) {
+            let facts = TabFacts {
+                known_worktree: self.is_git_repo(),
+                supports_sync: true,
+                counts: self
+                    .git_status
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.sync.clone()),
+            };
+            coordinator.status_read(tab, facts);
+        }
+        // What the user asked of the strip, then what the strip shows next.
+        if let Some(explorer) = self.explorer.as_mut() {
+            let requests = explorer.take_sync_requests();
+            if !requests.is_empty() {
+                active = true;
+            }
+            for request in requests {
+                match request {
+                    SyncRequest::Op(op) => {
+                        // A refusal needs no word: the controls are shown
+                        // disabled while any sync operation or git write of
+                        // the repository runs in any tab; only a race with
+                        // another tab's request reaches it.
+                        let _ = self.sync.request(op, SyncOrigin::Manual);
+                    }
+                    SyncRequest::Choose(choice) => self.sync.choose(choice),
+                    SyncRequest::DismissQuestion => self.sync.dismiss_question(),
+                    SyncRequest::DismissResult => self.sync.dismiss_result(),
+                }
+            }
+            explorer.set_sync_state(self.sync.state(), self.sync.strip_busy());
+        }
+        let mut reread = false;
+        for event in self.sync.take_events() {
+            match event {
+                // What nothing shown depends on needs no frame: an automatic
+                // fetch starting, or ending without a visible change.
+                SyncEvent::SyncEnded { quiet: true, .. }
+                | SyncEvent::SyncStarted { own: false, .. } => {}
+                SyncEvent::SyncEnded { .. } => {
+                    reread = true;
+                    active = true;
+                }
+                _ => active = true,
+            }
+        }
+        if reread {
+            // The branch, the counts and the files may all be different now.
+            if let Some(root) = root {
+                let generation = self.worktree.generation;
+                self.request_worktree(root.clone(), generation);
+                if let Some(explorer) = self.explorer.as_ref() {
+                    let gate = GitGate {
+                        generation: explorer.generation(),
+                        epoch: 0,
+                    };
+                    self.branch_ops.request_list(gate, root);
+                }
+            }
+            self.note_git_fs_activity(now);
+        }
+        coordinator.tick();
+        if let Some(due) = coordinator.next_deadline() {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
+        }
+        active
+    }
+
+    /// This tab's part in git sync coordination.
+    pub fn sync(&self) -> &TabSync {
+        &self.sync
+    }
+
+    /// This tab's part in git sync coordination, to change its executor.
+    #[doc(hidden)]
+    pub fn sync_mut(&mut self) -> &mut TabSync {
+        &mut self.sync
+    }
+
+    /// Join the window's sync coordinator, replacing the one of its own this
+    /// workbench was built with.
+    pub fn attach_sync(&mut self, coordinator: &SyncCoordinator) {
+        self.sync.move_to(coordinator);
+        self.sync
+            .coordinator()
+            .set_visible(self.sync.id(), self.visible);
+        self.sync_generation = None;
+    }
+
     /// Run what the git view's Undo asked for, off the UI thread, and hand it
     /// the answers of the current root: record the state of the files a
     /// question is about, probe the trash, check that a restore is allowed,
@@ -8142,7 +8497,10 @@ impl Workbench {
             .and_then(|metadata| metadata.toplevel.clone());
         let relative = discard_root(&mut self.discard_root, &root, toplevel.as_deref());
         explorer.set_discard_root(toplevel.as_deref().zip(relative));
-        let writing = self.discard_ops.is_writing() || self.support_ops.is_removing();
+        // A manual sync operation of the repository holds the write gate too.
+        let writing = self.discard_ops.is_writing()
+            || self.support_ops.is_removing()
+            || self.sync.shows_busy();
         let branch = self.branch_ops.is_writing();
         explorer.set_write_busy(branch || explorer.branch_switcher().is_running(), writing);
         let gate = GitGate {
@@ -8241,7 +8599,7 @@ impl Workbench {
             let moved = asking.is_some() && asking != confirmed_at;
             let started = match confirmed_at.filter(|_| !moved) {
                 None => Err("This folder now belongs to another working tree."),
-                Some(_) if branch => Err(BUSY_MESSAGE),
+                Some(_) if branch || self.sync.blocks_writes() => Err(BUSY_MESSAGE),
                 Some(toplevel) => match step {
                     Step::Restore(request) | Step::Unstage(request) => self
                         .discard_ops
@@ -8760,6 +9118,8 @@ struct GitStatusRuntime {
     loading: bool,
     /// Status reads that finished since the root was installed.
     serial: u64,
+    /// A status read succeeded and the sync coordinator has not heard of it.
+    fresh: bool,
     attempted: bool,
     dirty_at: Option<Instant>,
     request_started_at: Option<Instant>,
@@ -8774,6 +9134,7 @@ impl Default for GitStatusRuntime {
             failed: false,
             loading: false,
             serial: 0,
+            fresh: false,
             attempted: false,
             dirty_at: None,
             request_started_at: None,
@@ -10188,6 +10549,8 @@ mod tests {
             git_diff: GitDiffReads::new(GitRunner::from_env()),
             branch_ops: BranchOps::new(GitRunner::from_env()),
             branch_writing: false,
+            sync: TabSync::standalone(AppWake::new()),
+            sync_generation: None,
             discard_ops: DiscardOps::new(GitRunner::from_env()),
             support_ops: SupportOps::new(GitRunner::from_env()),
             discard_questions: std::collections::HashMap::new(),
@@ -10252,6 +10615,10 @@ mod tests {
             remote_branches: crate::branch_switcher::BranchSwitcher::new(),
             remote_branch_started: None,
             remote_branch_pending: false,
+            remote_sync: crate::git_sync::RemoteSyncTab::new(AppWake::new()),
+            remote_sync_started: None,
+            remote_sync_reads: 0,
+            remote_sync_generation: None,
             remote_branch_generation: 0,
             remote_discards: crate::discard_support::RemoteDiscards::default(),
             remote_explorer_cache: crate::explorer_view::RemoteExplorerCache::default(),
@@ -11712,6 +12079,10 @@ mod tests {
             remote.workspace = workspace;
             remote.phase = RemotePhase::Ready;
             workbench.remote = Some(remote);
+            // As `start_with` builds an SSH tab: its sync operations run on the
+            // server, through this tab.
+            let executor = workbench.remote_sync.executor();
+            workbench.sync.set_executor(executor);
             // A shown tab: a hidden one only marks changes (see
             // `a_hidden_remote_tab_reloads_what_changed_when_shown`).
             workbench.visible = true;
@@ -17121,6 +17492,771 @@ mod tests {
                 )),
                 "an operation the helper cannot decode was sent: {seen:?}"
             );
+        }
+
+        // ── Git sync over SSH (explorer-git-sync 4.2) ──────────────────────────
+
+        /// A clock the test moves, for the schedule of the automatic fetch.
+        struct ManualClock(Mutex<Instant>);
+
+        impl crate::git_sync::Clock for ManualClock {
+            fn now(&self) -> Instant {
+                *self.0.lock().unwrap()
+            }
+        }
+
+        fn sync_counts(ahead: u32, behind: u32) -> made_remote::git::SyncInfo {
+            made_remote::git::SyncInfo {
+                branch: Some("main".to_owned()),
+                upstream: Some("origin/main".to_owned()),
+                upstream_present: true,
+                foreign_upstream: None,
+                ahead,
+                behind,
+                sync_remote: Some("origin".to_owned()),
+                remote_count: 1,
+            }
+        }
+
+        /// The server of the sync tests: what it says of the counts, how it
+        /// answers a running operation, and everything it was asked.
+        struct SyncServer {
+            /// Whether its helper can sync, as its capabilities say.
+            sync: bool,
+            counts: Option<made_remote::git::SyncInfo>,
+            /// What a status read is answered while an operation runs.
+            answer: made_remote::protocol::SyncState,
+            starts: Vec<(made_remote::git_sync::SyncOp, Option<u32>)>,
+            statuses: usize,
+            count_reads: usize,
+            operations: Vec<Operation>,
+            next_id: u64,
+        }
+
+        impl SyncServer {
+            fn new(sync: bool, counts: Option<made_remote::git::SyncInfo>) -> Self {
+                Self {
+                    sync,
+                    counts,
+                    answer: made_remote::protocol::SyncState::Running,
+                    starts: Vec::new(),
+                    statuses: 0,
+                    count_reads: 0,
+                    operations: Vec::new(),
+                    next_id: 40,
+                }
+            }
+        }
+
+        /// One pass of an SSH tab against `server`.
+        fn sync_tick(bench: &mut RemoteBench, ctx: &egui::Context, server: &mut SyncServer) {
+            use made_remote::protocol::GitRead;
+            bench.workbench.tick_remote(ctx);
+            for frame in bench.take_written() {
+                server.operations.push(frame.operation.clone());
+                let reply = match &frame.operation {
+                    Operation::GitRead { command } => {
+                        // The counts ride in front of the status, as the
+                        // helper sends them.
+                        let counts = server
+                            .counts
+                            .as_ref()
+                            .filter(|_| *command == GitRead::Status);
+                        server.count_reads += usize::from(counts.is_some());
+                        let data = match command {
+                            GitRead::ShowToplevel => b"/home/vscode\n".to_vec(),
+                            GitRead::Branch => b"main\n".to_vec(),
+                            GitRead::GitDir | GitRead::CommonDir => b"/home/vscode/.git\n".to_vec(),
+                            GitRead::Status => {
+                                made_remote::git::status_with_sync(b" M a.txt\0".to_vec(), counts)
+                            }
+                            _ => b"x\n".to_vec(),
+                        };
+                        Operation::GitResult {
+                            command: *command,
+                            offset: 0,
+                            data: Chunk::new(data).unwrap(),
+                            done: true,
+                        }
+                    }
+                    Operation::RootValidate { path } => {
+                        bench.reply(&frame, root_result(&frame, path));
+                        continue;
+                    }
+                    Operation::List { path } => {
+                        bench.reply(&frame, listed(path));
+                        continue;
+                    }
+                    Operation::Watch { path } => Operation::Changed { path: path.clone() },
+                    Operation::SessionState | Operation::GrokState => Operation::Error {
+                        code: ErrorCode::Unavailable,
+                    },
+                    Operation::Capabilities => Operation::CapabilitiesResult {
+                        capabilities: serde_json::from_value(serde_json::json!({
+                            "target": "LinuxX64",
+                            "tmux": false,
+                            "opencode": false,
+                            "shell_cwd": false,
+                            "helper_version": "0.1.0",
+                            "git_branches": true,
+                            "git_discard": true,
+                            "sync": server.sync,
+                        }))
+                        .unwrap(),
+                    },
+                    Operation::SyncStart {
+                        op,
+                        automatic_bound_secs,
+                    } => {
+                        server.starts.push((op.clone(), *automatic_bound_secs));
+                        server.next_id += 1;
+                        Operation::SyncStarted {
+                            sync_id: server.next_id,
+                            fresh: true,
+                        }
+                    }
+                    Operation::SyncStatus { sync_id } => {
+                        server.statuses += 1;
+                        Operation::SyncProgress {
+                            sync_id: *sync_id,
+                            state: server.answer.clone(),
+                        }
+                    }
+                    _ => continue,
+                };
+                bench.reply(&frame, reply);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        /// An attached SSH tab on the git view of its repository, whose
+        /// strip is shown by the explorer.
+        fn sync_bench(
+            server: &mut SyncServer,
+            coordinator: Option<&crate::git_sync::SyncCoordinator>,
+        ) -> (RemoteBench, egui::Context) {
+            let mut bench = remote_bench();
+            if let Some(coordinator) = coordinator {
+                bench.workbench.attach_sync(coordinator);
+            }
+            let attach = bench.attach();
+            bench.send(WireEnvelope::new(
+                bench.identity.clone(),
+                attach,
+                Operation::Attached,
+            ));
+            bench.send(WireEnvelope::new(
+                bench.identity.clone(),
+                attach,
+                Operation::TerminalOutput {
+                    data: Chunk::new(b"live".to_vec()).unwrap(),
+                    done: true,
+                },
+            ));
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            for _ in 0..600 {
+                sync_tick(&mut bench, &ctx, server);
+                let workbench = &bench.workbench;
+                let workspace = &workbench.remote.as_ref().unwrap().workspace;
+                let counted = !server.sync || workbench.sync().state().counts.is_some();
+                let known = workbench.sync().state().known;
+                if workspace.features().is_some()
+                    && workspace
+                        .projection()
+                        .git_view
+                        .as_ref()
+                        .is_some_and(|view| view.has_status)
+                    && known
+                    && (counted || server.counts.is_none())
+                {
+                    break;
+                }
+            }
+            bench
+                .workbench
+                .remote
+                .as_mut()
+                .unwrap()
+                .workspace
+                .set_mode(crate::remote_workspace::ExplorerMode::Git);
+            (bench, ctx)
+        }
+
+        /// Paint the explorer of the tab and read the text it shows.
+        fn sync_paint(
+            bench: &mut RemoteBench,
+            ctx: &egui::Context,
+            events: Vec<egui::Event>,
+        ) -> (String, egui::FullOutput) {
+            let root = bench.root.clone();
+            let layout = crate::theme::Layout::for_window(900.0, 600.0);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420.0, 600.0),
+                )),
+                time: Some(ctx.input(|input| input.time) + 0.1),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                bench
+                    .workbench
+                    .remote_explorer_ui(ui, &root, &layout, sync_scope(), false);
+            });
+            output.textures_delta.clear();
+            (rendered_text(&output), output)
+        }
+
+        fn sync_until(
+            bench: &mut RemoteBench,
+            ctx: &egui::Context,
+            server: &mut SyncServer,
+            what: &str,
+            mut done: impl FnMut(&mut RemoteBench, &SyncServer) -> bool,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done(bench, server) {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {what}: {:?} starts {:?} statuses {}",
+                    bench.workbench.sync().state(),
+                    server.starts,
+                    server.statuses
+                );
+                sync_tick(bench, ctx, server);
+            }
+        }
+
+        /// The scope of the explorer the sync tests paint, the same in every call.
+        fn sync_scope() -> egui::Id {
+            static SCOPE: std::sync::OnceLock<egui::Id> = std::sync::OnceLock::new();
+            *SCOPE.get_or_init(|| egui::Id::unique("sync-explorer"))
+        }
+
+        /// Move to `at`, press and release, one frame each.
+        fn click(bench: &mut RemoteBench, ctx: &egui::Context, at: egui::Pos2) {
+            sync_paint(bench, ctx, vec![egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                sync_paint(
+                    bench,
+                    ctx,
+                    vec![egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        }
+
+        /// `Remote sync operations`: the strip of an SSH tab shows the
+        /// counts the server read, and its controls start the operations on
+        /// the server, whose answers the strip shows. The client makes no
+        /// network connection of its own for any of it.
+        #[test]
+        fn the_strip_of_an_ssh_tab_shows_the_servers_counts_and_drives_its_operations() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::the_strip_of_an_ssh_tab_shows_the_servers_counts_and_drives_its_operations") {
+                return;
+            }
+            use crate::git_sync::{SyncOp, SyncOrigin, SyncOutcome};
+            use made_remote::protocol::SyncState;
+            // Nothing may connect to the address a git remote could name.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut server = SyncServer::new(true, Some(sync_counts(1, 2)));
+            let (mut bench, ctx) = sync_bench(&mut server, None);
+            assert!(server.count_reads > 0, "the counts come from the server");
+            let (text, _) = sync_paint(&mut bench, &ctx, vec![]);
+            assert!(text.contains("2 to pull"), "{text}");
+            assert!(text.contains("1 to push"), "{text}");
+            assert!(text.contains("origin/main"), "{text}");
+            let state = bench.workbench.sync().state();
+            assert!(state.supported && state.can_automatic);
+            // The pull control is pressed.
+            let ids = crate::git_sync_view::SyncIds::new(sync_scope());
+            let pull = ctx.read_response(ids.pull()).expect("the pull control");
+            server.answer = SyncState::Finished {
+                outcome: SyncOutcome::Done,
+                quiet: false,
+            };
+            click(&mut bench, &ctx, pull.rect.center());
+            let before = server.count_reads;
+            sync_until(
+                &mut bench,
+                &ctx,
+                &mut server,
+                "the pull to end",
+                |bench, _| {
+                    bench.workbench.sync().state().last_result
+                        == Some((SyncOp::Pull, SyncOutcome::Done))
+                },
+            );
+            assert_eq!(
+                server.starts,
+                vec![(SyncOp::Pull, None)],
+                "a manual operation carries no bound"
+            );
+            assert!(server.statuses >= 1, "its end is asked for");
+            sync_until(
+                &mut bench,
+                &ctx,
+                &mut server,
+                "the counts to be read",
+                |_, server| server.count_reads > before,
+            );
+            // A push from the model, which the strip's push control does too.
+            assert_eq!(
+                bench
+                    .workbench
+                    .sync()
+                    .request(SyncOp::Push, SyncOrigin::Manual),
+                crate::git_sync::RequestResult::Started
+            );
+            sync_until(
+                &mut bench,
+                &ctx,
+                &mut server,
+                "the push to end",
+                |bench, _| {
+                    bench.workbench.sync().state().last_result
+                        == Some((SyncOp::Push, SyncOutcome::Done))
+                },
+            );
+            assert_eq!(server.starts.last(), Some(&(SyncOp::Push, None)));
+            assert!(
+                listener.accept().is_err(),
+                "nothing connected to the git remote's address"
+            );
+        }
+
+        /// The same coordinator and scheduler: turning automatic fetch on
+        /// fetches at once with the bound of 120 seconds, the choice is kept
+        /// under the saved server's identifier and the repository's common
+        /// directory on the server.
+        #[test]
+        fn an_ssh_tab_schedules_an_automatic_fetch_with_its_bound_and_keeps_the_choice_per_server()
+        {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::an_ssh_tab_schedules_an_automatic_fetch_with_its_bound_and_keeps_the_choice_per_server") {
+                return;
+            }
+            use crate::git_sync::{
+                AutoFetch, RepoKey, SyncAuthority, SyncCoordinator, SyncOp, SyncStore, SyncTiming,
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let clock = Arc::new(ManualClock(Mutex::new(Instant::now())));
+            let coordinator = SyncCoordinator::new(
+                clock.clone(),
+                AppWake::new(),
+                SyncStore::in_directory(directory.path().join("data")),
+                SyncTiming::default(),
+            );
+            let mut server = SyncServer::new(true, Some(sync_counts(0, 0)));
+            let (mut bench, ctx) = sync_bench(&mut server, Some(&coordinator));
+            // Off until the user turns it on.
+            for _ in 0..20 {
+                *clock.0.lock().unwrap() += Duration::from_secs(600);
+                sync_tick(&mut bench, &ctx, &mut server);
+            }
+            assert!(server.starts.is_empty(), "off until turned on");
+            bench.workbench.sync().choose(AutoFetch::On);
+            sync_until(&mut bench, &ctx, &mut server, "the fetch", |_, server| {
+                !server.starts.is_empty()
+            });
+            assert_eq!(server.starts, vec![(SyncOp::Fetch, Some(120))]);
+            // The choice belongs to this server's identifier and the common
+            // directory on it.
+            let id: String = bench
+                .identity
+                .authority
+                .0
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let store = SyncStore::in_directory(directory.path().join("data"));
+            assert_eq!(
+                store.get(&RepoKey {
+                    authority: SyncAuthority::Server(id),
+                    common_dir: PathBuf::from("/home/vscode/.git"),
+                }),
+                AutoFetch::On
+            );
+            assert_eq!(
+                store.get(&RepoKey::local("/home/vscode/.git")),
+                AutoFetch::Unchosen
+            );
+        }
+
+        /// `Connection lost during a push`: the strip says the outcome is
+        /// unknown, nothing is retried, and the counts are read from the
+        /// server again once it is back.
+        #[test]
+        fn a_push_lost_with_the_connection_is_unknown_and_nothing_is_retried() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_push_lost_with_the_connection_is_unknown_and_nothing_is_retried") {
+                return;
+            }
+            use crate::git_sync::{SyncOp, SyncOrigin, SyncOutcome};
+            let mut server = SyncServer::new(true, Some(sync_counts(1, 0)));
+            let (mut bench, ctx) = sync_bench(&mut server, None);
+            bench
+                .workbench
+                .sync()
+                .request(SyncOp::Push, SyncOrigin::Manual);
+            sync_until(
+                &mut bench,
+                &ctx,
+                &mut server,
+                "the push to run",
+                |bench, server| {
+                    server.statuses >= 1 && bench.workbench.sync().state().running.is_some()
+                },
+            );
+            // The connection drops under it.
+            bench
+                .workbench
+                .remote
+                .as_mut()
+                .unwrap()
+                .workspace
+                .disconnect();
+            sync_until(&mut bench, &ctx, &mut server, "the outcome", |bench, _| {
+                bench.workbench.sync().state().last_result.is_some()
+            });
+            let state = bench.workbench.sync().state();
+            let Some((SyncOp::Push, SyncOutcome::Failed { message, .. })) = state.last_result
+            else {
+                panic!("the push ends with a failure notice")
+            };
+            assert!(
+                message.contains("unknown whether the push finished"),
+                "{message}"
+            );
+            assert_eq!(state.running, None);
+            // A lost push is not a success: no automatic fetch question is
+            // raised, as it is after one that worked.
+            assert!(!bench.workbench.sync().state().question);
+            // Nothing was started again on the lost connection.
+            assert!(
+                bench
+                    .workbench
+                    .remote
+                    .as_ref()
+                    .unwrap()
+                    .workspace
+                    .projection()
+                    .sync_write
+                    .is_none(),
+                "the lost operation is not restarted"
+            );
+            assert!(bench.workbench.remote_sync.in_flight().is_none());
+            // The strip shows what the coordinator said at the next pass.
+            sync_tick(&mut bench, &ctx, &mut server);
+            let (text, _) = sync_paint(&mut bench, &ctx, vec![]);
+            assert!(text.contains("unknown whether the push finished"), "{text}");
+            assert!(!text.contains("Up to date"), "{text}");
+            assert!(!bench.workbench.sync().state().question);
+            let sent = server.starts.len();
+            for _ in 0..40 {
+                sync_tick(&mut bench, &ctx, &mut server);
+            }
+            assert_eq!(server.starts.len(), sent, "nothing is retried");
+            assert_eq!(sent, 1);
+        }
+
+        /// An automatic fetch lost with its connection is a failure of the
+        /// schedule and is not retried before its next due time.
+        #[test]
+        fn an_ssh_automatic_fetch_lost_with_its_connection_is_not_retried_before_it_is_due() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::an_ssh_automatic_fetch_lost_with_its_connection_is_not_retried_before_it_is_due") {
+                return;
+            }
+            use crate::git_sync::{AutoFetch, SyncCoordinator, SyncStore, SyncTiming};
+            let clock = Arc::new(ManualClock(Mutex::new(Instant::now())));
+            let coordinator = SyncCoordinator::new(
+                clock.clone(),
+                AppWake::new(),
+                SyncStore::in_memory(),
+                SyncTiming::default(),
+            );
+            let mut server = SyncServer::new(true, Some(sync_counts(0, 0)));
+            let (mut bench, ctx) = sync_bench(&mut server, Some(&coordinator));
+            bench.workbench.sync().choose(AutoFetch::On);
+            sync_until(
+                &mut bench,
+                &ctx,
+                &mut server,
+                "the fetch to run",
+                |bench, server| {
+                    server.statuses >= 1 && bench.workbench.sync().state().automatic_running
+                },
+            );
+            // The transport drops: what the fetch is followed on goes with it.
+            bench
+                .workbench
+                .remote
+                .as_ref()
+                .unwrap()
+                .client
+                .as_ref()
+                .unwrap()
+                .disconnect();
+            bench
+                .workbench
+                .remote
+                .as_mut()
+                .unwrap()
+                .workspace
+                .disconnect();
+            sync_until(&mut bench, &ctx, &mut server, "the failure", |bench, _| {
+                bench.workbench.sync().state().automatic_failure.is_some()
+            });
+            let state = bench.workbench.sync().state();
+            assert_eq!(state.stopped, None, "a lost connection does not stop it");
+            assert_eq!(
+                state.last_result, None,
+                "an automatic fetch shows no notice"
+            );
+            assert!(
+                bench
+                    .workbench
+                    .remote
+                    .as_ref()
+                    .unwrap()
+                    .workspace
+                    .projection()
+                    .sync_write
+                    .is_none(),
+                "the lost fetch is not restarted"
+            );
+            assert!(bench.workbench.remote_sync.in_flight().is_none());
+            // Up to just before the first backoff of ten minutes ends.
+            for seconds in [300, 289] {
+                *clock.0.lock().unwrap() += Duration::from_secs(seconds);
+                for _ in 0..10 {
+                    sync_tick(&mut bench, &ctx, &mut server);
+                }
+            }
+            assert_eq!(server.starts.len(), 1, "not retried before its due time");
+        }
+
+        /// A root change ends the automatic fetch that was followed, on a
+        /// connection that stays up: it is cancelled, not failed. No failure,
+        /// no backoff and no message; the schedule starts the next one.
+        #[test]
+        fn an_ssh_automatic_fetch_ended_by_a_root_change_is_cancelled_not_failed() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::an_ssh_automatic_fetch_ended_by_a_root_change_is_cancelled_not_failed") {
+                return;
+            }
+            use crate::git_sync::{AutoFetch, SyncCoordinator, SyncStore, SyncTiming};
+            let clock = Arc::new(ManualClock(Mutex::new(Instant::now())));
+            let coordinator = SyncCoordinator::new(
+                clock.clone(),
+                AppWake::new(),
+                SyncStore::in_memory(),
+                SyncTiming::default(),
+            );
+            let mut server = SyncServer::new(true, Some(sync_counts(0, 0)));
+            let (mut bench, ctx) = sync_bench(&mut server, Some(&coordinator));
+            bench.workbench.sync().choose(AutoFetch::On);
+            sync_until(
+                &mut bench,
+                &ctx,
+                &mut server,
+                "the fetch to run",
+                |bench, server| {
+                    server.statuses >= 1 && bench.workbench.sync().state().automatic_running
+                },
+            );
+            let client = bench
+                .workbench
+                .remote
+                .as_ref()
+                .unwrap()
+                .client
+                .clone()
+                .unwrap();
+            client.reset_pending().unwrap();
+            // No backoff: the next fetch starts without waiting ten minutes.
+            sync_until(
+                &mut bench,
+                &ctx,
+                &mut server,
+                "the next fetch",
+                |_, server| server.starts.len() >= 2,
+            );
+            assert!(client.is_connected(), "the connection is alive");
+            let state = bench.workbench.sync().state();
+            assert_eq!(state.automatic_failure, None, "no failure is recorded");
+            assert_eq!(state.stopped, None);
+            assert_eq!(state.last_result, None, "no message");
+        }
+
+        /// A server that no longer knows the operation (it lost the record
+        /// after a reattach) leaves the outcome unknown while the connection
+        /// lives: the operation is not started again, a manual push or an
+        /// automatic fetch, before the schedule says so.
+        #[test]
+        fn an_operation_the_server_lost_is_unknown_and_is_not_started_again() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::an_operation_the_server_lost_is_unknown_and_is_not_started_again") {
+                return;
+            }
+            use crate::git_sync::{
+                AutoFetch, SyncCoordinator, SyncOp, SyncOrigin, SyncOutcome, SyncStore, SyncTiming,
+            };
+            use made_remote::protocol::SyncState;
+            // A manual push.
+            let mut server = SyncServer::new(true, Some(sync_counts(1, 0)));
+            server.answer = SyncState::Unknown;
+            let (mut bench, ctx) = sync_bench(&mut server, None);
+            bench
+                .workbench
+                .sync()
+                .request(SyncOp::Push, SyncOrigin::Manual);
+            sync_until(&mut bench, &ctx, &mut server, "the outcome", |bench, _| {
+                bench.workbench.sync().state().last_result.is_some()
+            });
+            let state = bench.workbench.sync().state();
+            let Some((SyncOp::Push, SyncOutcome::Failed { message, .. })) = state.last_result
+            else {
+                panic!("the push ends with a notice that it is unknown")
+            };
+            assert!(message.contains("unknown whether the push finished"));
+            assert!(!bench.workbench.sync().state().question);
+            for _ in 0..40 {
+                sync_tick(&mut bench, &ctx, &mut server);
+            }
+            assert_eq!(server.starts.len(), 1, "a manual push is never repeated");
+            let workspace = &bench.workbench.remote.as_ref().unwrap().workspace;
+            assert!(workspace.projection().sync_write.is_none());
+            // An automatic fetch, up to just before its next due time.
+            let clock = Arc::new(ManualClock(Mutex::new(Instant::now())));
+            let coordinator = SyncCoordinator::new(
+                clock.clone(),
+                AppWake::new(),
+                SyncStore::in_memory(),
+                SyncTiming::default(),
+            );
+            let mut server = SyncServer::new(true, Some(sync_counts(0, 0)));
+            server.answer = SyncState::Unknown;
+            let (mut bench, ctx) = sync_bench(&mut server, Some(&coordinator));
+            bench.workbench.sync().choose(AutoFetch::On);
+            sync_until(&mut bench, &ctx, &mut server, "the failure", |bench, _| {
+                bench.workbench.sync().state().automatic_failure.is_some()
+            });
+            assert_eq!(server.starts.len(), 1);
+            for seconds in [300, 289] {
+                *clock.0.lock().unwrap() += Duration::from_secs(seconds);
+                for _ in 0..10 {
+                    sync_tick(&mut bench, &ctx, &mut server);
+                }
+            }
+            assert_eq!(server.starts.len(), 1, "not started again before it is due");
+            assert!(bench
+                .workbench
+                .remote
+                .as_ref()
+                .unwrap()
+                .workspace
+                .projection()
+                .sync_write
+                .is_none());
+        }
+
+        /// An operation that outlasts the bound of a request is still
+        /// running, and its result is shown when it ends.
+        #[test]
+        fn an_ssh_sync_past_the_rpc_bound_is_still_running_and_its_result_comes_later() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::an_ssh_sync_past_the_rpc_bound_is_still_running_and_its_result_comes_later") {
+                return;
+            }
+            use crate::git_sync::{SyncOp, SyncOrigin, SyncOutcome};
+            use made_remote::protocol::SyncState;
+            let mut server = SyncServer::new(true, Some(sync_counts(0, 3)));
+            let (mut bench, ctx) = sync_bench(&mut server, None);
+            bench
+                .workbench
+                .sync()
+                .request(SyncOp::Pull, SyncOrigin::Manual);
+            sync_until(
+                &mut bench,
+                &ctx,
+                &mut server,
+                "the pull to run",
+                |_, server| server.statuses >= 1,
+            );
+            assert!(!bench.workbench.sync().state().still_running);
+            // Past the bound with the connection alive.
+            bench.workbench.remote_sync_started =
+                Some(Instant::now() - made_remote::protocol::RPC_BOUND - Duration::from_secs(1));
+            sync_tick(&mut bench, &ctx, &mut server);
+            let state = bench.workbench.sync().state();
+            assert!(state.still_running && state.running.is_some());
+            assert_eq!(state.last_result, None, "neither failed nor unknown");
+            // It ends later: the result is delivered.
+            server.answer = SyncState::Finished {
+                outcome: SyncOutcome::Done,
+                quiet: false,
+            };
+            sync_until(&mut bench, &ctx, &mut server, "the result", |bench, _| {
+                bench.workbench.sync().state().last_result.is_some()
+            });
+            let state = bench.workbench.sync().state();
+            assert_eq!(state.last_result, Some((SyncOp::Pull, SyncOutcome::Done)));
+            assert!(!state.still_running);
+        }
+
+        /// `Older companion without sync support`: the git view works, the
+        /// strip's controls are disabled, no counts are asked, nothing of sync
+        /// is sent, and automatic fetch cannot run.
+        #[test]
+        fn an_older_companion_shows_a_disabled_strip_and_is_sent_no_sync_operation() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::an_older_companion_shows_a_disabled_strip_and_is_sent_no_sync_operation") {
+                return;
+            }
+            use crate::git_sync::{AutoFetch, SyncOp, SyncOrigin};
+            // A stale helper that still sends counts: the client shows none.
+            let mut server = SyncServer::new(false, Some(sync_counts(1, 2)));
+            let (mut bench, ctx) = sync_bench(&mut server, None);
+            bench.workbench.sync().choose(AutoFetch::On);
+            let (text, _) = sync_paint(&mut bench, &ctx, vec![]);
+            assert!(text.contains("a.txt"), "the git view works: {text}");
+            assert!(text.contains("Pull") && text.contains("Push"), "{text}");
+            assert!(
+                !text.contains("to pull") && !text.contains("to push"),
+                "{text}"
+            );
+            let state = bench.workbench.sync().state();
+            assert!(!state.supported);
+            assert!(!state.can_automatic, "the menu item is disabled");
+            assert_eq!(state.counts, None, "no caret");
+            // The controls do nothing when pressed.
+            let ids = crate::git_sync_view::SyncIds::new(sync_scope());
+            for control in [ids.pull(), ids.push(), ids.fetch()] {
+                let at = ctx.read_response(control).expect("a control").rect.center();
+                click(&mut bench, &ctx, at);
+            }
+            assert_eq!(
+                bench
+                    .workbench
+                    .sync()
+                    .request(SyncOp::Fetch, SyncOrigin::Manual),
+                crate::git_sync::RequestResult::Unavailable
+            );
+            for _ in 0..40 {
+                sync_tick(&mut bench, &ctx, &mut server);
+            }
+            assert!(
+                !server.operations.iter().any(|operation| matches!(
+                    operation,
+                    Operation::SyncStart { .. } | Operation::SyncStatus { .. }
+                )),
+                "nothing the helper cannot decode was sent: {:?}",
+                server.operations
+            );
+            assert!(server.starts.is_empty());
+            assert!(server.count_reads > 0, "the counts were sent and ignored");
         }
 
         /// Undo in the remote git view, through the real pump and client: it is
@@ -24089,6 +25225,22 @@ mod tests {
             struct Companion {
                 attach: Option<u64>,
                 watch: Option<u64>,
+                /// A helper that syncs, for the tests of the automatic fetch.
+                fetch: Option<FetchHelper>,
+            }
+
+            /// What a helper that syncs has been asked, and what it answers:
+            /// every operation ends at once with nothing changed.
+            struct FetchHelper {
+                counts: made_remote::git::SyncInfo,
+                starts: Vec<(made_remote::git_sync::SyncOp, Option<u32>)>,
+                statuses: usize,
+                /// When the last start or status read of the running fetch
+                /// came, and how many status reads it has had.
+                last_ask: Option<Instant>,
+                polls: usize,
+                /// The time between each ask of one fetch and the one before.
+                gaps: Vec<Duration>,
             }
 
             impl Companion {
@@ -24115,15 +25267,80 @@ mod tests {
                                 self.watch = Some(frame.request_id);
                                 bench.reply(&frame, Operation::Changed { path: path.clone() });
                             }
-                            Operation::Capabilities => bench.reply(
-                                &frame,
-                                Operation::CapabilitiesResult {
-                                    capabilities: made_remote::protocol::Capabilities::new(
-                                        made_remote::protocol::RemoteTarget::LinuxX64,
-                                        "test",
-                                    ),
-                                },
-                            ),
+                            Operation::Capabilities => {
+                                let mut capabilities = made_remote::protocol::Capabilities::new(
+                                    made_remote::protocol::RemoteTarget::LinuxX64,
+                                    "test",
+                                );
+                                capabilities.sync = self.fetch.is_some();
+                                bench.reply(&frame, Operation::CapabilitiesResult { capabilities })
+                            }
+                            Operation::GitRead { command } if self.fetch.is_some() => {
+                                use made_remote::protocol::GitRead;
+                                let counts = self.fetch.as_ref().map(|helper| &helper.counts);
+                                let data = match command {
+                                    GitRead::ShowToplevel => b"/home/vscode\n".to_vec(),
+                                    GitRead::Branch => b"main\n".to_vec(),
+                                    GitRead::GitDir | GitRead::CommonDir => {
+                                        b"/home/vscode/.git\n".to_vec()
+                                    }
+                                    GitRead::Status => {
+                                        made_remote::git::status_with_sync(Vec::new(), counts)
+                                    }
+                                    _ => b"x\n".to_vec(),
+                                };
+                                bench.reply(
+                                    &frame,
+                                    Operation::GitResult {
+                                        command: *command,
+                                        offset: 0,
+                                        data: Chunk::new(data).unwrap(),
+                                        done: true,
+                                    },
+                                );
+                            }
+                            Operation::SyncStart {
+                                op,
+                                automatic_bound_secs,
+                            } => {
+                                let helper = self.fetch.as_mut().expect("a helper that syncs");
+                                helper.starts.push((op.clone(), *automatic_bound_secs));
+                                helper.last_ask = Some(Instant::now());
+                                helper.polls = 0;
+                                bench.reply(
+                                    &frame,
+                                    Operation::SyncStarted {
+                                        sync_id: 70 + helper.starts.len() as u64,
+                                        fresh: true,
+                                    },
+                                );
+                            }
+                            Operation::SyncStatus { sync_id } => {
+                                let helper = self.fetch.as_mut().expect("a helper that syncs");
+                                helper.statuses += 1;
+                                let now = Instant::now();
+                                if let Some(last) = helper.last_ask.replace(now) {
+                                    helper.gaps.push(now.duration_since(last));
+                                }
+                                // Git runs for the first read, so the fetch
+                                // takes more than one poll to follow.
+                                helper.polls += 1;
+                                let state = if helper.polls < 2 {
+                                    made_remote::protocol::SyncState::Running
+                                } else {
+                                    made_remote::protocol::SyncState::Finished {
+                                        outcome: made_remote::git_sync::SyncOutcome::Done,
+                                        quiet: true,
+                                    }
+                                };
+                                bench.reply(
+                                    &frame,
+                                    Operation::SyncProgress {
+                                        sync_id: *sync_id,
+                                        state,
+                                    },
+                                );
+                            }
                             Operation::SessionState => bench.reply(
                                 &frame,
                                 Operation::Error {
@@ -24141,6 +25358,9 @@ mod tests {
                 ctx: egui::Context,
                 next: Arc<Mutex<Option<Instant>>>,
                 start: Instant,
+                /// When something outside a frame asked for one: a wake.
+                wakes: Arc<Mutex<Vec<(Instant, Duration)>>>,
+                in_frame: Arc<std::sync::atomic::AtomicBool>,
             }
 
             impl Driver {
@@ -24148,9 +25368,15 @@ mod tests {
                     let ctx = egui::Context::default();
                     let next: Arc<Mutex<Option<Instant>>> = Arc::default();
                     let slot = Arc::clone(&next);
+                    let wakes: Arc<Mutex<Vec<(Instant, Duration)>>> = Arc::default();
+                    let in_frame = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let (seen, inside) = (Arc::clone(&wakes), Arc::clone(&in_frame));
                     ctx.set_request_repaint_callback(move |info| {
                         if info.viewport_id != egui::ViewportId::ROOT {
                             return;
+                        }
+                        if !inside.load(Ordering::SeqCst) {
+                            seen.lock().unwrap().push((Instant::now(), info.delay));
                         }
                         let at = Instant::now() + info.delay.min(Duration::from_secs(3600));
                         let mut next = slot.lock().unwrap();
@@ -24162,6 +25388,8 @@ mod tests {
                         ctx,
                         next,
                         start: Instant::now(),
+                        wakes,
+                        in_frame,
                     }
                 }
 
@@ -24179,6 +25407,7 @@ mod tests {
                         .entry(egui::ViewportId::ROOT)
                         .or_default()
                         .focused = Some(false);
+                    self.in_frame.store(true, Ordering::SeqCst);
                     let mut output = self.ctx.run_ui(raw, |ui| {
                         workbench.tick(ui.ctx());
                         workbench.ui(
@@ -24189,6 +25418,7 @@ mod tests {
                             false,
                         );
                     });
+                    self.in_frame.store(false, Ordering::SeqCst);
                     output.textures_delta.clear();
                 }
 
@@ -24279,6 +25509,106 @@ mod tests {
                 let (driver, mut bench, mut companion) = attached(true);
                 let frames = driver.run(&mut bench, &mut companion, IDLE);
                 assert!(frames.is_empty(), "{} frames: {frames:?}", frames.len());
+            }
+
+            /// `Idle window stays idle` for an SSH tab (RE-01, RE-02, RE-08): an
+            /// automatic fetch that changes nothing runs no frame between its
+            /// start and its end, whatever it takes to follow it on the server,
+            /// and nothing wakes the window faster than once a second.
+            #[test]
+            fn a_quiet_automatic_fetch_of_an_ssh_tab_runs_no_frame_and_no_fast_wake() {
+                if crate::isolated_home::isolated(
+                    "workbench::tests::unsolicited_remote_snapshots::idle::a_quiet_automatic_fetch_of_an_ssh_tab_runs_no_frame_and_no_fast_wake",
+                ) {
+                    return;
+                }
+                use crate::git_sync::{
+                    AutoFetch, SyncCoordinator, SyncStore, SyncTiming, SystemClock,
+                };
+                let driver = Driver::new();
+                let mut bench = connecting_bench(true);
+                let timing = SyncTiming {
+                    interval: Duration::from_secs(2),
+                    ..SyncTiming::default()
+                };
+                let coordinator = SyncCoordinator::new(
+                    Arc::new(SystemClock),
+                    bench.workbench.wake.clone(),
+                    SyncStore::in_memory(),
+                    timing,
+                );
+                bench.workbench.attach_sync(&coordinator);
+                let mut companion = Companion {
+                    fetch: Some(FetchHelper {
+                        counts: sync_counts(0, 0),
+                        starts: Vec::new(),
+                        statuses: 0,
+                        last_ask: None,
+                        polls: 0,
+                        gaps: Vec::new(),
+                    }),
+                    ..Companion::default()
+                };
+                driver.frame(&mut bench.workbench);
+                driver.run(&mut bench, &mut companion, SETTLE);
+                assert!(companion.attach.is_some(), "the tab never attached");
+                {
+                    // This helper answers no directory subscription, so the
+                    // safety-net re-reads of the git view are not under test.
+                    let workspace = &mut bench.workbench.remote.as_mut().unwrap().workspace;
+                    workspace.set_safety_net(Duration::from_secs(3600), Duration::from_secs(3600));
+                    workspace.set_mode(crate::remote_workspace::ExplorerMode::Git);
+                }
+                driver.run(&mut bench, &mut companion, SETTLE * 2);
+                let state = bench.workbench.sync().state();
+                assert!(state.known && state.supported, "{state:?}");
+                // Turning it on starts the first fetch; let it end.
+                bench.workbench.sync().choose(AutoFetch::On);
+                driver.frame(&mut bench.workbench);
+                driver.run(&mut bench, &mut companion, Duration::from_secs(3));
+                let fetches =
+                    |companion: &Companion| companion.fetch.as_ref().unwrap().starts.len();
+                assert!(fetches(&companion) >= 1, "the first fetch ran");
+                let before = fetches(&companion);
+                driver.wakes.lock().unwrap().clear();
+                let frames = driver.run(&mut bench, &mut companion, Duration::from_secs(7));
+                let ran = fetches(&companion) - before;
+                assert!(ran >= 1, "a fetch every few seconds ran {ran} times");
+                for (_, bound) in &companion.fetch.as_ref().unwrap().starts {
+                    assert_eq!(*bound, Some(120), "an automatic fetch carries its bound");
+                }
+                // One frame per deadline, which starts the fetch; none because
+                // it was followed or ended.
+                assert!(
+                    frames.len() <= ran,
+                    "{ran} fetches ran {} frames at {frames:?}; wakes {:?}",
+                    frames.len(),
+                    driver.wakes.lock().unwrap()
+                );
+                // The worker that follows the fetch asks the server about it at
+                // most once a second.
+                let gaps = companion.fetch.as_ref().unwrap().gaps.clone();
+                assert!(!gaps.is_empty(), "the fetch was followed");
+                assert!(
+                    gaps.iter().all(|gap| *gap >= Duration::from_millis(900)),
+                    "no worker wakes faster than once a second: {gaps:?}"
+                );
+                let wakes = driver.wakes.lock().unwrap().clone();
+                assert!(
+                    wakes
+                        .iter()
+                        .all(|(_, delay)| *delay >= Duration::from_millis(100)),
+                    "nothing woke the window at once: {wakes:?}"
+                );
+                for pair in wakes.windows(2) {
+                    assert!(
+                        pair[1].0.duration_since(pair[0].0) >= Duration::from_millis(900),
+                        "no wake faster than once a second: {wakes:?}"
+                    );
+                }
+                let state = bench.workbench.sync().state();
+                assert_eq!(state.last_result, None);
+                assert!(!state.question);
             }
 
             type Send = fn(&RemoteBench, &Companion, &RemotePath);

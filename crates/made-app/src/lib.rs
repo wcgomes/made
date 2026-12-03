@@ -23,6 +23,8 @@ pub mod explorer_icons;
 pub mod explorer_view;
 pub mod file_view_label;
 pub mod git_discard_view;
+pub mod git_sync;
+pub mod git_sync_view;
 pub mod integration_status;
 pub mod integrations;
 #[cfg(test)]

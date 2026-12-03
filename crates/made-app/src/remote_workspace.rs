@@ -8,17 +8,19 @@ use std::{
 };
 
 use made_remote::{
+    git::SyncInfo,
     git_branch::{BranchListRead, BranchOutcome, BranchWrite},
     git_diff::{parse_diff, DiffSide, GitDiffRead},
+    git_sync::{SyncOp, SyncOutcome},
     protocol::{
         decode_structured, Capabilities, Chunk, ClaudeListingResult, ClaudeSessionSnapshot,
         DeleteWire, DiffState, DirectoryEntry, DiscardItems, DiscardVerb, ErrorCode, FileFailure,
         FileOpReply, FileOpWire, FileVersionWire, GitRead, GrokEventKind, GrokSessionEvent,
         GrokSessionInfo, GrokSessionSnapshot, Identity, LinkAnswer, LinkBytes, MediaState,
         Operation, OwningRoot, PreviewKind, ProtocolError, RemotePath, ReplyProgress, SaveFailure,
-        SaveWire, WireEnvelope, WriteState, CLOSE_TIMEOUT, MAX_BRANCH_WIRE_BYTES, MAX_CHUNK_BYTES,
-        MAX_DIR_WATCHES, MAX_IN_FLIGHT, MAX_QUEUED_CHUNKS, MAX_TREE_DEPTH, MAX_TREE_ROWS,
-        MAX_WIRE_TEXT_BYTES, RPC_BOUND, RPC_TIMEOUT, WRITE_POLL_INTERVAL,
+        SaveWire, SyncState, WireEnvelope, WriteState, CLOSE_TIMEOUT, MAX_BRANCH_WIRE_BYTES,
+        MAX_CHUNK_BYTES, MAX_DIR_WATCHES, MAX_IN_FLIGHT, MAX_QUEUED_CHUNKS, MAX_TREE_DEPTH,
+        MAX_TREE_ROWS, MAX_WIRE_TEXT_BYTES, RPC_BOUND, RPC_TIMEOUT, WRITE_POLL_INTERVAL,
     },
     sanitize::sanitize_display,
 };
@@ -99,6 +101,12 @@ pub struct RemoteGitView {
     pub worktree_name: Option<String>,
     /// The top level of the working tree the rows were listed for.
     pub toplevel: Option<RemotePath>,
+    /// The repository's git common directory, absolute, as the server names
+    /// it: what every worktree of one repository shares.
+    pub common_dir: Option<RemotePath>,
+    /// The sync counts the server read beside the status; `None` when the
+    /// helper cannot, or the read failed.
+    pub sync: Option<SyncInfo>,
     pub groups: Vec<RemoteGitGroup>,
     pub freshness: Freshness,
     pub folder_marks: HashMap<RemotePath, Vec<made_remote::git::ChangeKind>>,
@@ -139,6 +147,8 @@ pub struct WorkspaceProjection {
     pub delete: Option<DeleteFlow>,
     /// The branch write the server is running or just finished.
     pub branch_write: Option<BranchWriteView>,
+    /// The sync operation the server is running or just finished.
+    pub sync_write: Option<SyncWriteView>,
 }
 /// Why a shown change diff should be read again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -179,6 +189,8 @@ pub struct RemoteFeatures {
     pub document_image: bool,
     /// Resolving a relative link of a rendered document.
     pub link_resolve: bool,
+    /// The sync operations of the git sync strip and the counts they show.
+    pub sync: bool,
 }
 
 impl RemoteFeatures {
@@ -192,6 +204,7 @@ impl RemoteFeatures {
             git_discard: capabilities.git_discard,
             document_image: capabilities.document_image,
             link_resolve: capabilities.link_resolve,
+            sync: capabilities.sync,
         }
     }
 }
@@ -255,6 +268,7 @@ pub enum ActionKind {
     Diff,
     BranchList,
     BranchWrite,
+    SyncWrite,
     /// Keeping the root of a document that stays open.
     Retain,
     /// Releasing the root that was kept.
@@ -335,6 +349,31 @@ pub enum BranchWritePhase {
 pub struct BranchWriteView {
     pub write: BranchWrite,
     pub phase: BranchWritePhase,
+}
+
+/// How a sync operation the server runs is going.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncPhase {
+    /// The start request is not acknowledged yet.
+    Starting,
+    /// Git is running on the server. Past the RPC bound with the connection
+    /// alive this is still the phase: neither failed nor unknown.
+    Running { sync_id: u64 },
+    /// Git ended; `quiet` is an automatic fetch that changed nothing shown.
+    Finished { outcome: SyncOutcome, quiet: bool },
+    /// The server is running another write: nothing was started.
+    Busy,
+    /// The connection was lost mid-operation (or the server lost the record):
+    /// the counts, read again, show what happened.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncWriteView {
+    pub op: SyncOp,
+    /// Started by the scheduler: only a fetch is.
+    pub automatic: bool,
+    pub phase: SyncPhase,
 }
 
 /// A change diff as the server printed it.
@@ -485,6 +524,7 @@ pub fn is_action_result(result: &RemoteResult) -> bool {
             | RemoteResult::Diff(_)
             | RemoteResult::Branches(_)
             | RemoteResult::BranchWrite(_)
+            | RemoteResult::SyncWrite(_)
             | RemoteResult::Failed(_)
     )
 }
@@ -510,6 +550,7 @@ fn action_kind(operation: &Operation) -> Option<ActionKind> {
         Operation::BranchWriteStart { .. } | Operation::BranchWriteStatus { .. } => {
             ActionKind::BranchWrite
         }
+        Operation::SyncStart { .. } | Operation::SyncStatus { .. } => ActionKind::SyncWrite,
         Operation::RetainRoot { .. } => ActionKind::Retain,
         Operation::ReleaseRoot => ActionKind::Release,
         _ => return None,
@@ -696,6 +737,8 @@ pub enum RemoteResult {
     Branches(BranchListRead),
     /// The phase of the branch write the server runs.
     BranchWrite(BranchWritePhase),
+    /// The phase of the sync operation the server runs.
+    SyncWrite(SyncPhase),
     /// An action of the editing surface the server refused or could not finish.
     Failed(ActionFailure),
 }
@@ -866,6 +909,8 @@ pub struct RemoteWorkspace {
     /// The status read of the branch write in flight.
     branch_poll: Option<u64>,
     branch_polled: Option<Instant>,
+    sync_poll: Option<u64>,
+    sync_polled: Option<Instant>,
     /// The file the full-left file view shows, whose content (document or
     /// media bytes) is read again whenever its preview is.
     open_file: Option<RemotePath>,
@@ -985,6 +1030,7 @@ impl RemoteWorkspace {
                 cleanup_unconfirmed: false,
                 delete: None,
                 branch_write: None,
+                sync_write: None,
             },
             features: None,
             saves: HashMap::new(),
@@ -994,6 +1040,8 @@ impl RemoteWorkspace {
             declared_root: None,
             branch_poll: None,
             branch_polled: None,
+            sync_poll: None,
+            sync_polled: None,
             open_file: None,
             link: None,
             link_on_wire: None,
@@ -1147,6 +1195,8 @@ impl RemoteWorkspace {
                 | Operation::BranchRead
                 | Operation::BranchWriteStart { .. }
                 | Operation::BranchWriteStatus { .. }
+                | Operation::SyncStart { .. }
+                | Operation::SyncStatus { .. }
                 | Operation::RetainRoot { .. }
                 | Operation::ReleaseRoot
         ) && !is_discard(&operation)
@@ -1200,7 +1250,15 @@ impl RemoteWorkspace {
 
     /// Record what the server's helper can do, from its `Capabilities` reply.
     pub fn set_features(&mut self, features: RemoteFeatures) {
+        let counts_missing = features.sync
+            && !self.features.is_some_and(|known| known.sync)
+            && (self.projection.git_view.is_some() || !self.projection.git.is_empty());
         self.features = Some(features);
+        if counts_missing {
+            // The git view was read, or is being read, before the helper said it
+            // can count.
+            let _ = self.note_written();
+        }
         if let Some(owner) = self.retain_due.take() {
             if self.retain_root(owner).is_err() {
                 self.lost.push(ActionFailure {
@@ -1698,7 +1756,11 @@ impl RemoteWorkspace {
     /// git runs to completion there and the result comes back by status reads.
     pub fn start_branch_write(&mut self, write: BranchWrite) -> Result<u64, ActionError> {
         self.gate(|features| features.git_branches)?;
-        if self.branch_writing() || self.discards.writing() || self.discards.runs_elsewhere() {
+        if self.branch_writing()
+            || self.sync_writing()
+            || self.discards.writing()
+            || self.discards.runs_elsewhere()
+        {
             return Err(ActionError::Busy);
         }
         let id = self.enqueue_action(Operation::BranchWriteStart {
@@ -1753,6 +1815,83 @@ impl RemoteWorkspace {
         }
     }
 
+    /// Start a sync operation on the server. The start is acknowledged at
+    /// once; git runs to completion there and the result comes back by status
+    /// reads. `automatic_bound_secs` is carried to the server by an automatic
+    /// fetch alone.
+    ///
+    /// # Errors
+    ///
+    /// Not connected, a helper without sync, another write of this tab or
+    /// server, or a request beyond a bound: nothing is sent.
+    pub fn start_sync(
+        &mut self,
+        op: SyncOp,
+        automatic_bound_secs: Option<u32>,
+    ) -> Result<u64, ActionError> {
+        self.gate(|features| features.sync)?;
+        if self.branch_writing()
+            || self.sync_writing()
+            || self.discards.writing()
+            || self.discards.runs_elsewhere()
+        {
+            return Err(ActionError::Busy);
+        }
+        let id = self.enqueue_action(Operation::SyncStart {
+            op: op.clone(),
+            automatic_bound_secs,
+        })?;
+        self.projection.sync_write = Some(SyncWriteView {
+            op,
+            automatic: automatic_bound_secs.is_some(),
+            phase: SyncPhase::Starting,
+        });
+        Ok(id)
+    }
+
+    /// Ask for the result of the running sync operation, at most once per
+    /// interval and never while a status read is unanswered.
+    pub fn poll_sync(&mut self, now: Instant) {
+        let Some(SyncPhase::Running { sync_id }) = self
+            .projection
+            .sync_write
+            .as_ref()
+            .map(|view| view.phase.clone())
+        else {
+            return;
+        };
+        if self.sync_poll.is_some()
+            || self.connection != ConnectionState::Connected
+            || self
+                .sync_polled
+                .is_some_and(|at| now.saturating_duration_since(at) < WRITE_POLL_INTERVAL)
+        {
+            return;
+        }
+        if let Ok(id) = self.enqueue(Operation::SyncStatus { sync_id }, None, Purpose::User) {
+            self.sync_poll = Some(id);
+            self.sync_polled = Some(now);
+        }
+    }
+
+    /// Forget a finished sync operation once its result has been shown.
+    pub fn clear_sync(&mut self) {
+        if !matches!(
+            self.projection.sync_write.as_ref().map(|view| &view.phase),
+            Some(SyncPhase::Starting | SyncPhase::Running { .. })
+        ) {
+            self.projection.sync_write = None;
+        }
+    }
+
+    /// Whether a sync operation of this tab is on its way or running.
+    pub fn sync_writing(&self) -> bool {
+        matches!(
+            self.projection.sync_write.as_ref().map(|view| &view.phase),
+            Some(SyncPhase::Starting | SyncPhase::Running { .. })
+        )
+    }
+
     /// Where a discard of this tab would act now, once its changes are known.
     pub fn discard_place(&self) -> Option<DiscardPlace> {
         let toplevel = self.projection.git_view.as_ref()?.toplevel.clone()?;
@@ -1785,7 +1924,10 @@ impl RemoteWorkspace {
             return Err(ActionError::Rejected(ProtocolError::Path));
         }
         if verb.write().is_some()
-            && (self.discards.writing() || self.branch_writing() || self.writes_elsewhere())
+            && (self.discards.writing()
+                || self.branch_writing()
+                || self.sync_writing()
+                || self.writes_elsewhere())
         {
             return Err(ActionError::Busy);
         }
@@ -1846,7 +1988,7 @@ impl RemoteWorkspace {
         }
         // The running-write query follows the resnapshot; a branch write of
         // this tab is followed by its own status.
-        let query = !self.resnapshot && !self.branch_writing();
+        let query = !self.resnapshot && !self.branch_writing() && !self.sync_writing();
         let mut discards = std::mem::take(&mut self.discards);
         discards.pump(now, query, |operation| {
             self.enqueue(operation, None, Purpose::User).ok()
@@ -1930,6 +2072,33 @@ impl RemoteWorkspace {
                     }
                 }
             }
+            ActionKind::SyncWrite => {
+                self.sync_poll = None;
+                let starting = matches!(
+                    self.projection.sync_write.as_ref().map(|view| &view.phase),
+                    Some(SyncPhase::Starting)
+                );
+                if starting {
+                    // What was not acknowledged may have started: the counts
+                    // are read again to show what happened, and nothing is
+                    // sent twice.
+                    self.discards.ask_what_writes();
+                    if let Some(view) = &mut self.projection.sync_write {
+                        view.phase = if failure.code == ErrorCode::Timeout {
+                            SyncPhase::Unknown
+                        } else {
+                            SyncPhase::Finished {
+                                outcome: SyncOutcome::Failed {
+                                    kind: made_remote::git_sync::SyncFailureKind::Other,
+                                    message: "The sync operation could not be started.".to_owned(),
+                                },
+                                quiet: false,
+                            }
+                        };
+                    }
+                    let _ = self.note_written();
+                }
+            }
             _ => {}
         }
     }
@@ -1952,7 +2121,10 @@ impl RemoteWorkspace {
         let mut lost = Vec::new();
         for pending in self.pending.values() {
             if let Some(failure) = action_failure(&pending.request.operation, code) {
-                if matches!(failure.kind, ActionKind::BranchWrite | ActionKind::Link) {
+                if matches!(
+                    failure.kind,
+                    ActionKind::BranchWrite | ActionKind::SyncWrite | ActionKind::Link
+                ) {
                     continue;
                 }
                 if failure.save_id.is_some_and(|id| !seen_saves.insert(id)) {
@@ -1988,6 +2160,21 @@ impl RemoteWorkspace {
                 self.discards.ask_what_writes();
                 lost.push(ActionFailure {
                     kind: ActionKind::BranchWrite,
+                    code,
+                    path: None,
+                    save_id: None,
+                });
+            }
+        }
+        self.sync_poll = None;
+        // The same for a sync operation: the connection is gone, whatever git
+        // did on the server, and it is never sent again.
+        if let Some(view) = &mut self.projection.sync_write {
+            if matches!(view.phase, SyncPhase::Starting | SyncPhase::Running { .. }) {
+                view.phase = SyncPhase::Unknown;
+                self.discards.ask_what_writes();
+                lost.push(ActionFailure {
+                    kind: ActionKind::SyncWrite,
                     code,
                     path: None,
                     save_id: None,
@@ -2396,6 +2583,36 @@ impl RemoteWorkspace {
                         BranchWritePhase::Finished(sound_outcome(outcome))
                     }
                     WriteState::Unknown => BranchWritePhase::Unknown,
+                }))
+            }
+            Operation::SyncStarted { sync_id, fresh } => {
+                Some(RemoteResult::SyncWrite(if fresh {
+                    SyncPhase::Running { sync_id }
+                } else {
+                    // Another write holds the server's one write slot: this
+                    // one was not started, and the strip says so.
+                    self.discards.ask_what_writes();
+                    SyncPhase::Busy
+                }))
+            }
+            Operation::SyncProgress { sync_id, state } => {
+                let running = matches!(
+                    self.projection.sync_write.as_ref().map(|view| &view.phase),
+                    Some(SyncPhase::Running { sync_id: current }) if *current == sync_id
+                );
+                if !running {
+                    // A status for an operation this client no longer follows.
+                    self.pending.remove(&reply.request_id);
+                    self.sync_poll = None;
+                    return Err(ProtocolError::Identity);
+                }
+                Some(RemoteResult::SyncWrite(match state {
+                    SyncState::Running => SyncPhase::Running { sync_id },
+                    SyncState::Finished { outcome, quiet } => SyncPhase::Finished {
+                        outcome: sound_sync_outcome(outcome),
+                        quiet,
+                    },
+                    SyncState::Unknown => SyncPhase::Unknown,
                 }))
             }
             _ => return Err(ProtocolError::UnexpectedResponse),
@@ -3028,7 +3245,16 @@ impl RemoteWorkspace {
         self.link = None;
         self.link_on_wire = None;
         self.branch_poll = None;
+        self.sync_poll = None;
         self.discards.abandon(false);
+        // A sync start whose acknowledgement was just dropped may be running
+        // on the server: its outcome is unknown, not failed.
+        if let Some(view) = &mut self.projection.sync_write {
+            if view.phase == SyncPhase::Starting {
+                self.discards.ask_what_writes();
+                view.phase = SyncPhase::Unknown;
+            }
+        }
         // A start whose acknowledgement was just dropped is not left
         // starting; a write the server runs stays followed.
         if let Some(view) = &mut self.projection.branch_write {
@@ -4702,6 +4928,21 @@ impl RemoteWorkspace {
                     let _ = self.read_branches();
                 }
             }
+            RemoteResult::SyncWrite(phase) => {
+                self.sync_poll = None;
+                if let Some(view) = &mut self.projection.sync_write {
+                    view.phase = phase.clone();
+                }
+                // Whatever git said, the counts shown are the server's now,
+                // unless it said nothing changed: then there is nothing to
+                // read again, and no frame to run for it.
+                if matches!(
+                    phase,
+                    SyncPhase::Finished { quiet: false, .. } | SyncPhase::Busy
+                ) {
+                    let _ = self.note_written();
+                }
+            }
             RemoteResult::Failed(failure) => self.end_action(failure),
             // Only ever a push, handled where it arrives.
             RemoteResult::GitChanged | RemoteResult::Released => {}
@@ -4973,7 +5214,19 @@ impl RemoteWorkspace {
             _ => false,
         };
         let has_status = top.is_some() && status_current;
+        let common_dir =
+            text(GitRead::CommonDir).and_then(|text| absolute_remote_dir(&self.root, &text));
+        // The counts ride in front of the status; none is what a helper that
+        // does not send them, or a failed read, gives: nothing is shown that
+        // the server did not say.
+        let sync = status
+            .filter(|read| read.freshness == Freshness::Current)
+            .filter(|_| self.features.is_some_and(|features| features.sync))
+            .and_then(|read| made_remote::git::sync_of_status(&read.data))
+            .filter(sync_info_is_sound);
         self.projection.git_view = Some(RemoteGitView {
+            common_dir,
+            sync,
             branch: branch.filter(|s| s != "HEAD"),
             detached,
             commit: text(GitRead::CommitId),
@@ -5012,6 +5265,62 @@ fn branch_read_is_sound(read: &BranchListRead) -> bool {
                     .all(|branch| sound(&branch.remote) && sound(&branch.name))
         }
         BranchListRead::Unavailable { reason } => reason.len() <= MAX_WIRE_TEXT_BYTES,
+    }
+}
+
+/// A repository's directory as git printed it, which may be relative to the
+/// directory it ran in, as an absolute path without `.` and `..`.
+fn absolute_remote_dir(root: &RemotePath, text: &str) -> Option<RemotePath> {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    let base = if text.starts_with('/') {
+        &b""[..]
+    } else {
+        root.as_bytes()
+    };
+    for part in base
+        .split(|byte| *byte == b'/')
+        .chain(text.as_bytes().split(|byte| *byte == b'/'))
+    {
+        match part {
+            b"" | b"." => {}
+            b".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut bytes = Vec::new();
+    for part in &parts {
+        bytes.push(b'/');
+        bytes.extend_from_slice(part);
+    }
+    if bytes.is_empty() {
+        bytes.push(b'/');
+    }
+    RemotePath::new(bytes).ok()
+}
+
+/// Counts a hostile server could send must not carry names that are empty,
+/// oversized or hold control characters: a name shown is the name acted on.
+fn sync_info_is_sound(info: &SyncInfo) -> bool {
+    let sound = |text: &String| {
+        !text.is_empty() && text.len() <= MAX_WIRE_TEXT_BYTES && !text.chars().any(char::is_control)
+    };
+    info.branch.as_ref().is_none_or(sound)
+        && info.upstream.as_ref().is_none_or(sound)
+        && info.foreign_upstream.as_ref().is_none_or(sound)
+        && info.sync_remote.as_ref().is_none_or(sound)
+}
+
+/// Git's message of a sync operation as shown: bounded and free of control
+/// characters, whatever the server sent.
+pub(crate) fn sound_sync_outcome(outcome: SyncOutcome) -> SyncOutcome {
+    match outcome {
+        SyncOutcome::Failed { kind, message } => SyncOutcome::Failed {
+            kind,
+            message: sanitize_display(&message, made_remote::git_branch::MAX_MESSAGE_CHARS),
+        },
+        other => other,
     }
 }
 

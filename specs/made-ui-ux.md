@@ -4,6 +4,12 @@
 
 This specification owns the UI/UX/visual/presentation contract for v1. Product/runtime/integration/security/performance behavior is owned by the core specification (`specs/opencode-session-follow.md`). The UI is implemented on Linux with 654 passing tests and Xvfb/headless evidence; macOS arm64 HudWindow vibrancy and UI rendering were manually verified natively on 2026-10-28 (windowed, resized, and fullscreen). Native UX and native contrast certification are not current requirements; Windows, macOS x64, native Linux desktop, native pointer/keyboard, and hardware-GPU evidence remain unverified.
 
+In this specification, the file view is the full-left preview surface showing one file: an editable text document, a read-only text document, or an image, SVG or font view. A document is the text of a file open in the file view. Unsaved edits are changes to a document that have not been saved.
+
+In this specification, a discard is one confirmed Undo of a git-view row or one confirmed Undo all. A rendered document is a Markdown or HTML file shown in its `Rendered` mode. A Markdown file is a file whose extension, matched case-insensitively, is `md`, `markdown`, `mdown`, `mkd` or `mkdn`; an HTML file is one whose extension is `html` or `htm`. The owning root of a document is the tab's current root, or for a retained document under `Unsaved Edits Protection` the root that owned it.
+
+In this specification, the current branch is the local branch HEAD points to; there is none while HEAD is detached. The upstream of the current branch is the remote-tracking reference its git configuration names (`branch.<name>.remote` and `branch.<name>.merge`); it is present when that reference exists in the repository. Ahead is the number of commits reachable from HEAD and not from the upstream; behind is the number reachable from the upstream and not from HEAD. A sync operation is a fetch, pull, push or publish of `Git sync operations`, started by the user or, for fetch only, by `Automatic fetch`. The sync remote is the remote of the upstream when there is one; otherwise it is `origin` when that remote exists, otherwise the only remote, otherwise there is none. A branch whose `branch.<name>.remote` is set to something other than the name of a configured remote (for example a URL) has a foreign upstream: it has no present upstream and no sync remote. A name read from git configuration and used as a git operand (remote name, branch name, upstream branch) is valid when it is non-empty, does not start with `-`, and contains no whitespace or control character; a remote name must also not contain `=`.
+
 ## Requirements
 
 ### Requirement: Calm Editor Visual System
@@ -72,7 +78,7 @@ Made MUST use the implemented Calm Editor visual system for the native shell: da
 
 ### Requirement: Minimal Workspace Layout
 
-Made MUST present a terminal-first workspace in one native window: workspace tabs above the content area, a selected left surface that is either the terminal or the full-left read-only preview, and a full-height explorer in the right column. Persistent header icon actions MUST be icon-only buttons with tooltips and accessible labels: Open workspace (`+`), Explorer toggle, and the optional Sessions action when shown, joined on Windows and Linux by the three caption buttons of `Windows and Linux Window Controls`, which are icon-only with tooltips and accessible names as well; Made MUST NOT show a `Servidores SSH` header action, because SSH host management lives in the Open workspace screen under SSH-01. The Open workspace action MUST live in the workspace tab strip immediately after the last visible tab and before the overflow trigger, use an app-drawn `+` glyph, reserve its width in the tab-fitting budget, and remain reachable with the overflow trigger when tabs overflow. The app-drawn `+` MUST retain its tab-strip placement, MUST use the tooltip and accessible name `Open workspace`, and activating it MUST open the Open workspace screen directly with no menu, whether or not any integrated TUI is detected or any SSH server is saved; local and remote choices are offered by that screen (`Open Workspace Screen`). Existing confirmation semantics remain unchanged for local launches. The remaining right icon group MUST order Sessions (when shown), Explorer left-to-right, keeping Explorer rightmost among the header icon actions; on Windows and Linux the three caption buttons follow it after a 12px (8px compact) gap. The top header MUST NOT show text labels for those icon actions; the Made identity and workspace-tab labels remain text, and workspace tabs MUST retain a close affordance. The header controls MUST float directly over the window clear/native backdrop and, except the Windows and Linux caption buttons of `Windows and Linux Window Controls`, which span the whole band height, MUST share one vertical center and square hit targets, with vertically centered glyphs and the last icon’s glyph centered in its target. Workspace tabs MUST start at the window gutter/card left edge, except on macOS outside native fullscreen, where they start after the traffic-light clearance of `macOS Traffic Lights`. The header control row MUST span the window gutter to `width - gutter` with no extra horizontal padding (the Windows and Linux caption buttons excepted), so on macOS the last right-side icon’s 26/24 target, selected/hover fill, and focus ring end at the explorer/terminal card right edge with no gutter overhang; on Windows and Linux that icon ends 12px (8px compact) before Minimize and the caption buttons end the row flush to the window's top-right corner. The 14px glyph MUST remain centered inside its target with normal optical padding on both sides, so its visible edge is inset from the card border. The wordmark MUST sit to the right of the tab strip immediately before the right icon group. The tab-fitting budget MUST reserve a 24px wide / 18px compact gap from the tab strip's right boundary to the wordmark; with few tabs the visible flexible space between the last visible control and the wordmark is larger because the boundary is reserved, not measured from the last control. The wordmark-to-first-right-icon gap MUST be exactly 24px wide / 18px compact. The whole right cluster (including the caption buttons on Windows and Linux) MUST be reserved so tabs, `+`, and overflow never overlap it, and the wordmark MUST NOT paint a tab fill, hover fill, or selection treatment. The MADE wordmark MUST be the persistent About trigger. While a workspace is active, activating the wordmark by pointer or keyboard MUST open and close the About card; when no workspace is active, activation MUST NOT open or toggle the About card. The wordmark MUST keep its two-tone MADE brand identity, MUST show a pointer cursor over its target, MUST expose the tooltip and accessibility name `About`, or `About, update ready` while the update indicator is shown, MUST provide a target of at least 24×24, MUST show a visible keyboard focus ring, and MUST activate on Enter or Space. While an installed build has a verified update ready to install (REL-07), the wordmark MUST show one discreet app-drawn accent dot as its update indicator; the indicator MUST NOT add a text label, banner, pill, tab fill, hover fill or selection treatment, MUST NOT change the wordmark target, the documented gaps or the reserved right-cluster width, and MUST be absent in every other state. The indicator appears only on the header wordmark while a workspace is active; the picker wordmark (the brand-only MADE wordmark on the folder picker shown when no workspace is active) never shows it, and a ready update is indicated again once a workspace becomes active. The top workspace strip and workspace tabs MUST both be 26/24 high while session-map metrics remain unchanged. Header icon actions, optional session tabs, explorer rows and picker rows share one interaction system: hover uses a `BG_HOVER` filled rounded rect with radius 6 and no border; selection uses a `BG_SELECTED` filled rounded rect with no border or accent bar; inactive icons use reduced opacity that returns to full on hover or selection; the member icons of a group tab are the exception: their hover paints a rounded fill clear of every tab fill and never changes the icon's color or opacity (`Workspace Tab Groups`). The wordmark trigger is the deliberate exception: it paints no hover or selection fill and conveys focus with its focus ring. Workspace tabs use the dedicated selected/hover/idle-fill treatment and the OpenCode icon and session status dots defined by the Brand and Workspace Tabs requirement. Expanded explorer folders MUST be marked by a small app-drawn disclosure triangle and a brighter label only, with no border, accent side bar or extra expansion fill. Explorer rows MUST use 24px height, a 4px horizontal inset, 6px radius, a 16px icon slot inset 4px within the painted row fill (slot starts 8px from the row's left edge) and text starting 28px from the row's left edge, with depth adding 14px; files keep a quiet app-drawn bullet. Text and disclosure/bullet markers MUST be vertically centered on one optical center in the row. Selection and focus in the tree MUST be conveyed by the inset `BG_SELECTED` fill and `TEXT_PRIMARY` label only, with no focus outline around the row or the tree container. When the tree container receives keyboard focus with no row selected, the first visible row MUST become selected with that same fill and primary text, without opening a preview or changing pointer row activation. Every scroll area (explorer tree, picker list, preview, About) and the terminal scrollback bar MUST use hover-only floating overlay bars: no track or thumb at rest, a thumb-only fade over about 120–160 ms when the area is hovered, expansion on bar hover/drag with a faint track only then, fade-out on leave, zero allocated width and no layout shift, and no always-on track. Routine integration, shell-running, watcher, version, branch, revision and performance statuses MUST NOT consume persistent banners, pills, path/status rows or empty session strips; technical details belong in the About card's on-demand diagnostics detail. Update checking, downloading and check failures are routine statuses under this rule; the only persistent update cue is the wordmark update indicator, and update detail belongs in the About Updates section. Real shell/input, file/root and explicitly requested action errors MUST remain contextual and non-blocking. The explorer MUST occupy the full right content column with no preview below it, MUST be hideable/restorable through the header Explorer toggle, and MUST have a resizable width constrained to leave a usable left pane. Explorer width MUST be adjusted only by pointer-dragging its divider; the explorer header MUST NOT contain Wider, Narrower, Reload or Hide text actions and MUST NOT offer a routine manual refresh control. The left surface and the explorer card MUST be separated by a 4px pane gap in both layouts. At rest the divider MUST NOT paint a persistent line or grip; hover or drag MAY fade in only a small filled, fully rounded 2×32 capsule centered in that gap, using muted `BORDER_CONTROL` (and `ACCENT` at restrained opacity while dragging), with no full-height line and no boxed grip, while retaining a comfortable pointer hit area, with a fade-out on leave. Hiding it MUST give the left surface the reclaimed width without killing the shell, resetting the root or losing tree/preview state; restoring MUST reconcile changes that occurred while hidden. Width and visibility need only be retained for that live workspace, not across app restart. Keyboard reachability, accessible names, visible focus, target sizing and the pointer-only divider exception are owned by the Keyboard Focus and Accessibility requirement; the wordmark trigger behavior is owned here; essential controls MUST NOT clip or introduce noisy default technical chrome.
+Made MUST present a terminal-first workspace in one native window: workspace tabs above the content area, a selected left surface that is either the terminal or the full-left preview (a file view with editing, or a change diff), and a full-height explorer in the right column. Persistent header icon actions MUST be icon-only buttons with tooltips and accessible labels: Open workspace (`+`), Explorer toggle, and the optional Sessions action when shown, joined on Windows and Linux by the three caption buttons of `Windows and Linux Window Controls`, which are icon-only with tooltips and accessible names as well; Made MUST NOT show a `Servidores SSH` header action, because SSH host management lives in the Open workspace screen under SSH-01. The Open workspace action MUST live in the workspace tab strip immediately after the last visible tab and before the overflow trigger, use an app-drawn `+` glyph, reserve its width in the tab-fitting budget, and remain reachable with the overflow trigger when tabs overflow. The app-drawn `+` MUST retain its tab-strip placement, MUST use the tooltip and accessible name `Open workspace`, and activating it MUST open the Open workspace screen directly with no menu, whether or not any integrated TUI is detected or any SSH server is saved; local and remote choices are offered by that screen (`Open Workspace Screen`). Existing confirmation semantics remain unchanged for local launches. The remaining right icon group MUST order Sessions (when shown), Explorer left-to-right, keeping Explorer rightmost among the header icon actions; on Windows and Linux the three caption buttons follow it after a 12px (8px compact) gap. The top header MUST NOT show text labels for those icon actions; the Made identity and workspace-tab labels remain text, and workspace tabs MUST retain a close affordance. The header controls MUST float directly over the window clear/native backdrop and, except the Windows and Linux caption buttons of `Windows and Linux Window Controls`, which span the whole band height, MUST share one vertical center and square hit targets, with vertically centered glyphs and the last icon’s glyph centered in its target. Workspace tabs MUST start at the window gutter/card left edge, except on macOS outside native fullscreen, where they start after the traffic-light clearance of `macOS Traffic Lights`. The header control row MUST span the window gutter to `width - gutter` with no extra horizontal padding (the Windows and Linux caption buttons excepted), so on macOS the last right-side icon’s 26/24 target, selected/hover fill, and focus ring end at the explorer/terminal card right edge with no gutter overhang; on Windows and Linux that icon ends 12px (8px compact) before Minimize and the caption buttons end the row flush to the window's top-right corner. The 14px glyph MUST remain centered inside its target with normal optical padding on both sides, so its visible edge is inset from the card border. The wordmark MUST sit to the right of the tab strip immediately before the right icon group. The tab-fitting budget MUST reserve a 24px wide / 18px compact gap from the tab strip's right boundary to the wordmark; with few tabs the visible flexible space between the last visible control and the wordmark is larger because the boundary is reserved, not measured from the last control. The wordmark-to-first-right-icon gap MUST be exactly 24px wide / 18px compact. The whole right cluster (including the caption buttons on Windows and Linux) MUST be reserved so tabs, `+`, and overflow never overlap it, and the wordmark MUST NOT paint a tab fill, hover fill, or selection treatment. The MADE wordmark MUST be the persistent About trigger. While a workspace is active, activating the wordmark by pointer or keyboard MUST open and close the About card; when no workspace is active, activation MUST NOT open or toggle the About card. The wordmark MUST keep its two-tone MADE brand identity, MUST show a pointer cursor over its target, MUST expose the tooltip and accessibility name `About`, or `About, update ready` while the update indicator is shown, MUST provide a target of at least 24×24, MUST show a visible keyboard focus ring, and MUST activate on Enter or Space. While an installed build has a verified update ready to install (REL-07), the wordmark MUST show one discreet app-drawn accent dot as its update indicator; the indicator MUST NOT add a text label, banner, pill, tab fill, hover fill or selection treatment, MUST NOT change the wordmark target, the documented gaps or the reserved right-cluster width, and MUST be absent in every other state. The indicator appears only on the header wordmark while a workspace is active; the picker wordmark (the brand-only MADE wordmark on the folder picker shown when no workspace is active) never shows it, and a ready update is indicated again once a workspace becomes active. The top workspace strip and workspace tabs MUST both be 26/24 high while session-map metrics remain unchanged. Header icon actions, optional session tabs, explorer rows and picker rows share one interaction system: hover uses a `BG_HOVER` filled rounded rect with radius 6 and no border; selection uses a `BG_SELECTED` filled rounded rect with no border or accent bar; inactive icons use reduced opacity that returns to full on hover or selection; the member icons of a group tab are the exception: their hover paints a rounded fill clear of every tab fill and never changes the icon's color or opacity (`Workspace Tab Groups`). The wordmark trigger is the deliberate exception: it paints no hover or selection fill and conveys focus with its focus ring. Workspace tabs use the dedicated selected/hover/idle-fill treatment and the OpenCode icon and session status dots defined by the Brand and Workspace Tabs requirement. Expanded explorer folders MUST be marked by a small app-drawn disclosure triangle and a brighter label only, with no border, accent side bar or extra expansion fill. Explorer rows MUST use 24px height, a 4px horizontal inset, 6px radius, a 16px icon slot inset 4px within the painted row fill (slot starts 8px from the row's left edge) and text starting 28px from the row's left edge, with depth adding 14px; files keep a quiet app-drawn bullet. Text and disclosure/bullet markers MUST be vertically centered on one optical center in the row. Selection and focus in the tree MUST be conveyed by the inset `BG_SELECTED` fill and `TEXT_PRIMARY` label only, with no focus outline around the row or the tree container. When the tree container receives keyboard focus with no row selected, the first visible row MUST become selected with that same fill and primary text, without opening a preview or changing pointer row activation. Every scroll area (explorer tree, picker list, preview, About) and the terminal scrollback bar MUST use hover-only floating overlay bars: no track or thumb at rest, a thumb-only fade over about 120–160 ms when the area is hovered, expansion on bar hover/drag with a faint track only then, fade-out on leave, zero allocated width and no layout shift, and no always-on track. Routine integration, shell-running, watcher, version, branch, revision and performance statuses MUST NOT consume persistent banners, pills, path/status rows or empty session strips; the strip of `Git sync strip`, shown only in the git view, is an action row and not such a status row, including while it shows `Up to date`; technical details belong in the About card's on-demand diagnostics detail. Update checking, downloading and check failures are routine statuses under this rule; the only persistent update cue is the wordmark update indicator, and update detail belongs in the About Updates section. Real shell/input, file/root and explicitly requested action errors MUST remain contextual and non-blocking. The explorer MUST occupy the full right content column with no preview below it, MUST be hideable/restorable through the header Explorer toggle, and MUST have a resizable width constrained to leave a usable left pane. Explorer width MUST be adjusted only by pointer-dragging its divider; the explorer header MUST NOT contain Wider, Narrower, Reload or Hide text actions and MUST NOT offer a routine manual refresh control. The left surface and the explorer card MUST be separated by a 4px pane gap in both layouts. At rest the divider MUST NOT paint a persistent line or grip; hover or drag MAY fade in only a small filled, fully rounded 2×32 capsule centered in that gap, using muted `BORDER_CONTROL` (and `ACCENT` at restrained opacity while dragging), with no full-height line and no boxed grip, while retaining a comfortable pointer hit area, with a fade-out on leave. Hiding it MUST give the left surface the reclaimed width without killing the shell, resetting the root or losing tree/preview state; restoring MUST reconcile changes that occurred while hidden. Width and visibility need only be retained for that live workspace, not across app restart. Keyboard reachability, accessible names, visible focus, target sizing and the pointer-only divider exception are owned by the Keyboard Focus and Accessibility requirement; the wordmark trigger behavior is owned here; essential controls MUST NOT clip or introduce noisy default technical chrome.
 
 #### Scenario: Quiet shell workspace
 
@@ -286,13 +292,27 @@ Made MUST present the OpenCode session map as an optional, initially hidden surf
 
 ### Requirement: Full-Left Preview Presentation
 
-Made MUST present an opened file as a read-only preview occupying the entire left content pane in place of the terminal visually, never underneath the explorer or in a split with the terminal. No preview pane or placeholder MUST occupy space before a file is opened. The preview MUST include a compact header with filename, full-path tooltip, an understated read-only label, Copy path, Refresh and Close. The header MUST NOT show an age or freshness counter (such as `updated 5s ago`) and MUST NOT offer a separate Terminal or return-to-terminal action; closing the preview, by its Close control or the existing close keyboard shortcut, MUST return to and restore the same live terminal and its focus, and MUST clear the preview. The terminal surface MUST NOT offer a `File` control or any other control that re-shows a previously loaded preview; reopening a preview is done by selecting the file in the Explorer again. Preview content MUST use the documented gutter, code typography, horizontal scrolling, and safe loading/binary/size/encoding/unavailable states. Syntax highlighting SHOULD be applied where available and MUST fall back to plain text. Read-only safety, process continuity, input isolation, refresh, and root clearing are owned by the core spec.
+Made MUST present an opened file as a file view, and an activated git change as a diff, occupying the entire left content pane in place of the terminal visually, never underneath the explorer or in a split with the terminal. No preview pane or placeholder MUST occupy space before a file is opened. The file view MUST include a compact header with filename, full-path tooltip, Refresh and Close; the path is copied from the explorer's context menu (`Explorer file operation presentation`). For an editable document the header MUST also show a Save control, enabled only while the document has unsaved edits, and an unsaved-changes indicator next to the filename: a dot shape whose tooltip and accessible name are `Unsaved changes`, so the state never relies on color alone; the indicator MUST disappear when the document is saved or its edits are discarded. A document that opens read-only MUST show the understated read-only label and no Save control. An SVG, Markdown or HTML file MUST also show the `Rendered`/`Source` toggle. Raster image and font views MUST NOT show a Save control. At 720×480, Save, Refresh and Close MUST stay visible in the header. The header MUST NOT show an age or freshness counter (such as `updated 5s ago`) and MUST NOT offer a separate Terminal or return-to-terminal action; closing the preview, by its Close control or the existing close keyboard shortcut, MUST return to and restore the same live terminal and its focus, and MUST clear the preview, subject to `Unsaved Edits Protection`. The terminal surface MUST NOT offer a `File` control or any other control that re-shows a previously loaded preview; reopening a preview is done by selecting the file in the Explorer again. Document content MUST use the documented gutter, code typography and horizontal scrolling, with a visible text cursor and selection while the editor has focus, and the documented safe loading/binary/size/encoding/unavailable states. Tab in the editor MUST insert a tab character. Escape in the editor MUST NOT close the preview; it MUST move keyboard focus from the text to the file view card, from which Tab reaches the header actions. The disk-change, save-conflict and file-no-longer-exists states of `Unsaved Edits Protection` MUST appear as a notice band inside the file view card below the header, with their actions, and MUST NOT cover other workspaces. The unsaved-changes prompt MUST be a dialog owned by the workspace with Save, Don't Save and Cancel, keyboard operable, with Escape choosing Cancel. Syntax highlighting is defined by `Syntax highlighting coverage`, media views by `Image, SVG and font view`, rendered Markdown and HTML by `Rendered Markdown and HTML view`, and the diff by `Git change diff view`. Editing safety, process continuity, input isolation, refresh, and root clearing are owned by the core spec.
 
-#### Scenario: Text file preview
+The header MUST begin with one mode label that says whether the visible content can be edited. It MUST be `EDITOR` while the visible content is a document the user can edit and save: a text document, or the `Source` mode of an SVG, Markdown or HTML file, including while it has unsaved edits, while its file no longer exists on disk and Save would recreate it, for a retained document under `Unsaved Edits Protection`, and for a conflicted file opened from "Merge Changes". It MUST be `PREVIEW` for every other file view: a raster image, a font, the `Rendered` mode of an SVG, Markdown or HTML file (also while its source has unsaved edits, when the indicator and Save still show), a read-only document (with the read-only label beside it), a binary, invalid-UTF-8 or oversized file, the loading, unavailable and error states, and a remote document whose server helper does not support editing. The change diff view MUST show `DIFF`. The label MUST change with the mode toggle and with the document's state, and MUST be text, so the mode never relies on color or icon alone.
 
-- Given a text file inside the active root
+#### Scenario: Text file opens editable
+
+- Given a writable text file inside the active root
 - When the user selects it in the explorer
-- Then Made shows its content read-only across the entire left content pane, the full-height right explorer remains intact, and no editing or saving controls exist
+- Then Made shows its content as an editable document across the entire left content pane, the full-height right explorer remains intact, the header shows the `EDITOR` label, a disabled Save control and no read-only label, and no unsaved-changes indicator is shown
+
+#### Scenario: Unsaved-changes indicator
+
+- Given an editable document
+- When the user types a character, then saves, then types again and chooses Don't Save on Close
+- Then the dot indicator with the name `Unsaved changes` and an enabled Save control appear after the first edit, both clear after the save, and the indicator is gone after the discard
+
+#### Scenario: Read-only document presentation
+
+- Given a text file the user cannot write
+- When it opens
+- Then the header shows the `PREVIEW` label, the read-only label and no Save control
 
 #### Scenario: Preview terminal roundtrip
 
@@ -310,7 +330,31 @@ Made MUST present an opened file as a read-only preview occupying the entire lef
 
 - Given a text file open in the preview, left open while the file changes on disk and is refreshed
 - When the preview header is inspected by pointer and keyboard over time
-- Then the header shows the filename with its full-path tooltip, the read-only label, Copy path, Refresh and Close only; no `updated … ago` or other age counter appears at any time; no Terminal or return-to-terminal action exists; Close returns to the same live terminal with terminal focus and clears the preview; the terminal shows no `File` control to re-show it; and selecting the file in the Explorer again reopens the preview
+- Then the header shows the `EDITOR` label, the filename with its full-path tooltip, Save (disabled while clean), Refresh and Close only; no `updated … ago` or other age counter appears at any time; no Terminal or return-to-terminal action exists; Close returns to the same live terminal with terminal focus and clears the preview; the terminal shows no `File` control to re-show it; and selecting the file in the Explorer again reopens the preview
+
+#### Scenario: Keyboard use in the editor
+
+- Given an editable document with keyboard focus in the text
+- When the user presses Tab, then Escape, then Tab
+- Then the first Tab inserts a tab character, Escape keeps the preview open and moves focus to the file view card, and the next Tab focuses a header action with a visible focus ring
+
+#### Scenario: Compact header
+
+- Given an editable document with unsaved edits at 720×480
+- When the header is inspected
+- Then the filename, unsaved-changes indicator, Save, Refresh and Close are visible without clipping
+
+#### Scenario: Disk-change notice band
+
+- Given a document with unsaved edits whose file changes on disk
+- When the file view updates
+- Then a notice band inside the file view card below the header says the file changed on disk and offers Reload and Keep my edits, and other workspaces are not covered or blocked
+
+#### Scenario: Header label per mode
+
+- Given in turn a writable text file, the same file after an edit, a writable SVG, Markdown file and HTML file in `Rendered` and then `Source` mode, a Markdown file with unsaved edits switched back to `Rendered`, a read-only text file, a PNG, a font, a binary file, a 3 MiB text file, a file still loading, a document whose file was deleted on disk while it had unsaved edits, a conflicted file opened from "Merge Changes", a remote text file on a server whose helper predates editing, and a change diff
+- When each is shown in the file view
+- Then the label is `EDITOR` for the text file before and after the edit, every `Source` mode, the deleted-on-disk document and the conflicted file; `PREVIEW` for every `Rendered` mode (with the unsaved indicator and Save shown for the dirty Markdown file), the read-only file beside its read-only label, the PNG, the font, the binary and oversized files, the loading state and the older-helper remote file; and `DIFF` for the diff
 
 ### Requirement: Diagnostics Presentation
 
@@ -418,6 +462,8 @@ Made MUST keep the UI usable at 1280×800 and 720×480 with the documented gutte
 
 When a terminal child of a pane asks to open a URL in the browser (by running `$BROWSER <url>`), Made MUST show the request as a confirmation card: a dialog centered over that pane's terminal body (not the whole window), with a subtle scrim dimming that pane body, and MUST NOT open anything until the user acts on it. The dialog uses the floating-card treatment (`BG_CARD`, 1px `BORDER`, radius 10, `SHADOW_FLOAT`), is about `min(560 px, pane width − 32 px)` wide, and is only as tall as its content, up to the pane body. Showing or hiding it MUST NOT change the terminal grid size, so the child receives no resize. It MUST show the title `Open link in browser?` (followed by ` — from <server>` with the saved server's display name for a remote tab), then the host sanitized for display on its own emphasized line, then the full sanitized URL in a monospace block that wraps and, when it is taller than about 180 px or the room the pane leaves, scrolls vertically, then the actions right-aligned as Dismiss, Copy and the primary Open. No part of the host or the URL is ever elided or truncated: the host wraps onto as many rows as it needs, and every character of a URL up to 2048 bytes is reachable by scrolling. Open hands the URL to the host's default browser with the URL as a single argument (macOS `/usr/bin/open`, Linux `xdg-open`, Windows `ShellExecuteW`, never through a shell); Copy places the URL on the clipboard; Dismiss removes the card. Each action removes the card. While it is shown, the dialog and the scrim together cover the whole pane body, and pointer input anywhere over them (presses, releases, drags, scrolls and moves) MUST reach the dialog only, never the terminal: no mouse report, selection or scroll. If the whole host cannot be shown in the dialog (a short or very narrow pane), Open MUST stay disabled with the short reason `Widen the pane to review this link`, while Copy and Dismiss keep working. The dialog is pointer-driven and never takes keyboard input: typing, including Enter and Escape, keeps going to the terminal, and a click on the dialog or scrim MUST NOT take keyboard focus away from the terminal if it had it. This is an accepted exception to the Keyboard Focus and Accessibility requirement: the dialog never takes keyboard focus or keys while the terminal has them, has no keyboard shortcut, and is operated by pointer, because a key typed for the TUI must never act on the dialog (an Enter must not open a link), and Escape is a common TUI key that must keep reaching the program. Its actions are ordinary buttons: after the user moves focus out of the terminal (F6), Tab can still reach them, with the standard focus ring. Open and Copy MUST be disabled for about 400 ms after a card is first painted, or after it is replaced and painted again, so a click aimed at one URL cannot land on another (a replacement can change the dialog's height and move its buttons); Dismiss works at once. Open's delay MUST restart when the dialog goes from unable to show the whole host to able, so the host has been on screen for it; a card that arrived in a hidden tab or window MUST NOT be armed before it is seen. A pane MUST show at most one card; a repeat of the shown URL MUST be coalesced into it, and a different URL MUST be refused within about one second of the last card (half a second for a remote tab, whose companion already limits it), so its child prints the URL instead. Only absolute `http`/`https` URLs of at most 2048 bytes with a host and without user information, control, whitespace or bidirectional-formatting characters MUST reach the card. A request from an earlier launch of the pane or from another pane MUST be refused. A failure to start the browser MUST show a short notice. The host opener MUST run without the URL routing variables and with an inherited Made helper `BROWSER` replaced by `MADE_ORIGINAL_BROWSER` or removed, so it cannot route the URL back into a card. Known limitation: a `BROWSER` that the user's shell startup files (for example `~/.bashrc` or `~/.zshrc`) assign overrides Made's value, locally and on SSH servers; children of that shell then use the user's browser command directly and no card appears. Diagnostics MUST record only counts of shown and refused requests, never a URL. The dialog's actions MUST have accessible names, and the dialog MUST remain usable at 720×480.
 
+A request can also come from a link the user activates in a rendered document of that pane (`Rendered Markdown and HTML view`); such a card has the document origin, and the terminal-child request above has the terminal origin. A document-origin card MUST be centered over the pane's file view card instead of the terminal body, with the scrim dimming the file view, and MUST keep every other rule of this requirement: the title (with ` — from <server>` for a remote tab), the whole sanitized host and full URL, the URL acceptance rules, the arming delays, the disabled Open while the host cannot be shown whole, the actions and the host opener, failure notice, pointer isolation of the covered surface, accessible names, usability at 720×480 and count-only diagnostics. Because no terminal program reads keys over the file view, a document-origin card MUST be keyboard operable: it takes keyboard focus with `Dismiss` focused first, Tab and Shift+Tab move between its actions with the standard focus ring, Enter or Space activates the focused action (Open only once armed), and Escape dismisses it; when it is removed, focus returns to the file view card. A pane MUST show at most one visible card. A terminal-origin card MUST be shown only while the pane's terminal surface is visible: while the file view covers the terminal, a terminal-origin request stays pending under the rules above (not armed before it is seen) and appears when the terminal is shown again. A document-origin request MUST NOT replace or remove a pending terminal-origin card; it replaces only a pending document-origin card, and a replacement is armed again as for any replaced card. A terminal-origin card and a document-origin card MAY both be pending, and only the one for the visible surface is shown; between terminal-origin requests the coalescing and refusal rules above are unchanged. Closing the file view removes a pending document-origin card without opening anything. Every terminal-origin rule, including that the card never takes keyboard input while the terminal has it, is unchanged.
+
 #### Scenario: A TUI login URL waits for the user
 
 - Given a local or remote pane whose TUI runs `$BROWSER https://example.com/login`
@@ -454,15 +500,33 @@ When a terminal child of a pane asks to open a URL in the browser (by running `$
 - When the same URL arrives again, a different URL arrives within the window, a request carries a stale or foreign token, or a `file:`, `javascript:` or custom-scheme URL is requested
 - Then the repeat is coalesced into the visible card, every other request is refused so its child prints the URL, no second card appears, and diagnostics record counts only
 
+#### Scenario: A document link card is keyboard operable
+
+- Given a rendered document whose link points to `https://example.com/docs`, in a local tab and in a remote tab
+- When the user activates the link, presses Tab and Shift+Tab, presses Enter on Open before and after it is armed, and in a second request presses Escape
+- Then the card is centered over the file view with `example.com` emphasized (titled `from <server>` in the remote tab), `Dismiss` is focused first, Tab moves between the actions with a focus ring, Enter on Open does nothing before arming and opens the browser after it, Escape dismisses with nothing opened, and focus returns to the file view card
+
+#### Scenario: One visible card per pane
+
+- Given a pane whose file view shows a rendered document with a document-origin card open
+- When the pane's terminal child requests a URL, the user activates a second document link, closes the file view, and later a second terminal request arrives within the refusal window
+- Then the terminal request stays pending and unseen while the file view covers the terminal, the second link replaces only the document card and waits for its arming delay again, closing the file view removes the document card without opening anything and shows the pending terminal card over the terminal with its own arming delay, the pane never shows two cards, and the second terminal request follows the terminal coalescing and refusal rules
+
+#### Scenario: Document link while a terminal card is pending
+
+- Given a pane showing a terminal-origin card over the terminal
+- When the user opens a rendered document in that pane and activates a web link, then closes the file view
+- Then the document card is shown over the file view while the terminal card stays pending, and after the file view closes the terminal card is shown again, unchanged and armed only after it is seen
+
 ### Requirement: Keyboard Focus and Accessibility
 
-Made MUST make every persistent interactive control keyboard reachable with a visible focus state, never relying on fill change alone. Icon-only actions MUST expose matching tooltip and accessibility-name metadata; the MADE wordmark About trigger MUST expose the matching tooltip and accessibility name `About`, or `About, update ready` while the update indicator is shown, show a visible focus ring, and open or close the About card on Enter or Space while a workspace is active. Workspace and optional session tabs MUST support keyboard entry, Left/Right movement, and Enter/Space activation; each group member icon of a group tab, and on Windows and Linux each caption button after the Explorer toggle, MUST be a keyboard focus stop with a visible focus ring, a minimum 24×24 target (a member icon is 24px high and may narrow to 18px wide under space pressure) and an accessible name, and the Menu key or Shift+F10 on a focused grouped tab or member icon MUST open its context menu with `Remove from group` and `Ungroup`; reordering and grouping tabs by drag are pointer-only like the explorer divider, and the keyboard path to every workspace, to removing a member and to ungrouping is the tab strip with its icons, the overflow list and that context menu; the terminal MUST remain one focus stop; the explorer tree, preview actions/return, picker, and the About card's diagnostics detail MUST remain keyboard operable. Focusing the tree before any row is selected MUST select the first visible row (fill plus primary text only, no preview). The explorer tree row/container and picker rows are a deliberate focus-outline exception: while focus moves there, it MUST be conveyed by the inset `BG_SELECTED` fill plus `TEXT_PRIMARY` text (luminance and text, not hue alone) with no outline; every other persistent control, including the wordmark trigger, the About diagnostics toggle, the picker card, and picker buttons, MUST keep its visible focus ring. The wordmark's focus cue MUST be its visible focus ring, not a fill change. The pointer-only explorer divider MUST NOT be a keyboard stop; hide/restore remains the keyboard path. Interactive targets MUST be at least 24×24 (the member icon width exception above aside), text MUST not fall below 10px, and status MUST use shape plus text plus color. Platform screen-reader exposure MUST NOT be claimed while the accesskit integration is absent.
+Made MUST make every persistent interactive control keyboard reachable with a visible focus state, never relying on fill change alone. Icon-only actions MUST expose matching tooltip and accessibility-name metadata; the MADE wordmark About trigger MUST expose the matching tooltip and accessibility name `About`, or `About, update ready` while the update indicator is shown, show a visible focus ring, and open or close the About card on Enter or Space while a workspace is active. Workspace and optional session tabs MUST support keyboard entry, Left/Right movement, and Enter/Space activation; each group member icon of a group tab, and on Windows and Linux each caption button after the Explorer toggle, MUST be a keyboard focus stop with a visible focus ring, a minimum 24×24 target (a member icon is 24px high and may narrow to 18px wide under space pressure) and an accessible name, and the Menu key or Shift+F10 on a focused grouped tab or member icon MUST open its context menu with `Remove from group` and `Ungroup`; reordering and grouping tabs by drag are pointer-only like the explorer divider, and the keyboard path to every workspace, to removing a member and to ungrouping is the tab strip with its icons, the overflow list and that context menu; the terminal MUST remain one focus stop; the explorer tree, preview actions/return, picker, and the About card's diagnostics detail MUST remain keyboard operable. Focusing the tree before any row is selected MUST select the first visible row (fill plus primary text only, no preview). The explorer tree row/container, picker rows and branch-list rows (`Branch list row states`) are a deliberate focus-outline exception: while focus moves there, it MUST be conveyed by the inset `BG_SELECTED` fill plus `TEXT_PRIMARY` text (luminance and text, not hue alone) with no outline; every other persistent control, including the wordmark trigger, the About diagnostics toggle, the picker card, picker buttons, MUST keep its visible focus ring; the icon buttons inside branch-list, git-view and Worktrees rows are told by their glyph's color instead (`Branch list row states`). The wordmark's focus cue MUST be its visible focus ring, not a fill change. The pointer-only explorer divider MUST NOT be a keyboard stop; hide/restore remains the keyboard path. Interactive targets MUST be at least 24×24 (the member icon width exception above aside), text MUST not fall below 10px, and status MUST use shape plus text plus color. Platform screen-reader exposure MUST NOT be claimed while the accesskit integration is absent.
 
 #### Scenario: Visible focus on persistent controls
 
 - Given a keyboard-only walkthrough at 1280×800 and 720×480
-- When focus moves through the MADE wordmark About trigger, header actions, caption buttons, workspace/session tabs with their group member icons, tree, preview actions, picker, and the About card's diagnostics detail
-- Then every persistent keyboard-reachable control shows a visible focus ring except tree rows/container and picker rows, which show only the inset `BG_SELECTED` fill and `TEXT_PRIMARY` text; the wordmark shows its focus ring while painting no fill and opens or closes About on Enter or Space while a workspace is active; a tree container focused before any selection selects its first visible row without opening a preview; the pointer-only divider is skipped, and focus never lands on a clipped or hidden control
+- When focus moves through the MADE wordmark About trigger, header actions, caption buttons, workspace/session tabs with their group member icons, tree, preview actions, picker, the About card's diagnostics detail, the branch list with its row icon buttons, and the git-view rows with their Undo buttons
+- Then every persistent keyboard-reachable control shows a visible focus ring except tree rows/container, picker rows and branch-list rows, and the icon buttons inside branch-list, git-view and Worktrees rows, whose glyph takes its color instead; the rows show only the inset `BG_SELECTED` fill and `TEXT_PRIMARY` text; the wordmark shows its focus ring while painting no fill and opens or closes About on Enter or Space while a workspace is active; a tree container focused before any selection selects its first visible row without opening a preview; the pointer-only divider is skipped, and focus never lands on a clipped or hidden control
 
 #### Scenario: Icon actions expose accessible names
 
@@ -490,7 +554,7 @@ Made MUST make every persistent interactive control keyboard reachable with a vi
 
 ### Requirement: Explorer and source-control icons
 
-When the explorer root is a known git worktree, the explorer header MUST show two icon-only controls: a files mark of two offset rounded sheets, the back sheet up-left and the front sheet down-right, whose tooltip and accessible name are "Explorer", and the existing source-control icon whose accessible name is "Source Control". That mark MUST NOT be a folder and MUST NOT be a tree. That accessible name MUST remain "Source Control". Its tooltip MUST always include the text "Source Control". When no changes are open, the tooltip MUST be exactly "Source Control". When changes are open, the tooltip MUST be "Source Control - " followed by each visible section as "{title} ({count})", joined by " · ", in section order. Empty sections MUST be omitted from the tooltip. The accessible name MUST stay exactly "Source Control". The files mark's tooltip and accessible name MUST stay "Explorer". Those names MUST NOT swap. The source-control icon MUST stay the rightmost, and the files mark MUST sit immediately to its left with a 4px gap. The head line and the root name MUST clip before both icons. The active view's icon MUST use the existing selected fill, and the other icon MUST NOT. Activating the active icon MUST NOT switch away. Activating the other icon MUST switch only the explorer body. While the file tree is showing, the header title MUST be `EXPLORER` and the header MUST show the root name. While the git view is showing, the header title MUST be `REPOS` in the same section-label treatment as `EXPLORER`, the header MUST show the head line in place of the root name, and the root name MUST NOT be shown. Each icon MUST NOT hide the explorer, change the left surface, or replace the window Explorer toggle, which remains the hide and restore control. Both icons MUST remain icon-only actions with a visible focus state and MUST NOT be text buttons. When the folder is not a known git worktree, the header MUST show neither icon. Ring colors MUST still apply to the source-control icon in both views. The files mark MUST NOT be recolored by those rings.
+When the explorer root is a known git worktree, the explorer header MUST show two icon-only controls: a files mark of two offset rounded sheets, the back sheet up-left and the front sheet down-right, whose tooltip and accessible name are "Explorer", and the existing source-control icon whose accessible name is "Source Control". That mark MUST NOT be a folder and MUST NOT be a tree. That accessible name MUST remain "Source Control". Its tooltip MUST always include the text "Source Control". When no changes are open and no sync text applies under `Git sync indicators`, the tooltip MUST be exactly "Source Control". When changes are open, the tooltip MUST be "Source Control - " followed by each visible section as "{title} ({count})", joined by " · ", in section order. Empty sections MUST be omitted from the tooltip. When the current branch is ahead or behind its present upstream under `Git sync indicators`, the tooltip MUST add, after the sections (or directly after "Source Control - " when no changes are open), `{ahead} to push` and `{behind} to pull`, omitting a zero count and joined by " · " to the sections and to each other. The accessible name MUST stay exactly "Source Control". The files mark's tooltip and accessible name MUST stay "Explorer". Those names MUST NOT swap. The source-control icon MUST stay the rightmost, and the files mark MUST sit immediately to its left with a 4px gap. The head line and the root name MUST clip before both icons. The active view's icon MUST use the existing selected fill, and the other icon MUST NOT. Activating the active icon MUST NOT switch away. Activating the other icon MUST switch only the explorer body. While the file tree is showing, the header title MUST be `EXPLORER` and the header MUST show the root name. While the git view is showing, the header title MUST be `REPOS` in the same section-label treatment as `EXPLORER`, the header MUST show the head line in place of the root name, and the root name MUST NOT be shown. Each icon MUST NOT hide the explorer, change the left surface, or replace the window Explorer toggle, which remains the hide and restore control. Both icons MUST remain icon-only actions with a visible focus state and MUST NOT be text buttons. When the folder is not a known git worktree, the header MUST show neither icon. Ring colors MUST still apply to the source-control icon in both views. The files mark MUST NOT be recolored by those rings. The source-control icon MAY carry the sync carets of `Git sync indicators` inside its target, which MUST NOT change its size, position or names; the files mark MUST NOT carry them.
 
 #### Scenario: Known worktree shows both icons
 
@@ -521,6 +585,12 @@ When the explorer root is a known git worktree, the explorer header MUST show tw
 - Given a known git worktree with a new change, first while the file tree is showing and then while the git view is showing
 - When the header icons are shown
 - Then only the source-control icon uses the ring colors in both views, and the files mark is not recolored
+
+#### Scenario: Sync carets stay on the source-control icon
+
+- Given a known git worktree with one modified change whose branch is 2 ahead and 3 behind its upstream
+- When the explorer header is shown with the file tree and the source-control icon is hovered
+- Then the source-control icon shows both carets, the files mark shows none, both icons keep their size, position and names, and the tooltip is "Source Control - Changes (1) · 2 to push · 3 to pull"
 
 ### Requirement: Source-control ring colors
 
@@ -698,13 +768,13 @@ The git view MUST present changes in the sections "Merge Changes", "Staged Chang
 
 ### Requirement: Git-view row icon and status dot
 
-Each git-view row MUST show the same file or folder icon used in the file tree, immediately before the path. It MUST NOT show a status letter. It MUST show one right-side status dot. A staged add and an untracked path MUST use New in `SUCCESS`. A modified path, including a type change, MUST use Modified in `WARNING`. A deleted path MUST use Deleted in `ERROR`. A conflicted path MUST use Conflict in `ERROR`. A renamed path, including a copied path, MUST use Renamed in `INFO`. A copied path MUST NOT use Conflict. The section title already separates a staged add from an untracked path. The dot tooltip MUST name that kind with "New", "Modified", "Deleted", "Renamed", or "Conflict", and that tooltip MUST be the non-color cue. The tooltip MUST be anchored at the dot, not at the far side of the row. Activating a file row MUST still open the existing preview. Activating a directory row MUST still not open a preview.
+Each git-view row MUST show the same file or folder icon used in the file tree, immediately before the path. It MUST NOT show a status letter. It MUST show one right-side status dot. A staged add and an untracked path MUST use New in `SUCCESS`. A modified path, including a type change, MUST use Modified in `WARNING`. A deleted path MUST use Deleted in `ERROR`. A conflicted path MUST use Conflict in `ERROR`. A renamed path, including a copied path, MUST use Renamed in `INFO`. A copied path MUST NOT use Conflict. The section title already separates a staged add from an untracked path. The dot tooltip MUST name that kind with "New", "Modified", "Deleted", "Renamed", or "Conflict", and that tooltip MUST be the non-color cue. The tooltip MUST be anchored at the dot, not at the far side of the row. Activating a file row MUST open that change's diff, or for a row in "Merge Changes" the working-tree file in the file view, as `Git change diff view` defines. Activating a directory row MUST NOT open a diff or a file view.
 
 #### Scenario: Git-view row shows an icon and a status dot
 
 - Given a git-view file whose kind is Modified, and a git-view directory
 - When the rows are shown and the file's status dot is hovered
-- Then each row shows the same file or folder icon used in the file tree immediately before the path, shows no status letter, and shows one right-side dot; the file dot is `WARNING` and its tooltip, anchored at the dot, says "Modified"; activating the file opens the existing preview and activating the directory does not
+- Then each row shows the same file or folder icon used in the file tree immediately before the path, shows no status letter, and shows one right-side dot; the file dot is `WARNING` and its tooltip, anchored at the dot, says "Modified"; activating the file opens its diff and activating the directory opens nothing
 
 #### Scenario: Kind tooltip replaces the painted letter
 
@@ -752,22 +822,6 @@ A folder row in the file tree MUST show one right-side dot when that folder cont
 - When the file tree is shown
 - Then no fabricated row is added for that path
 
-### Requirement: Git view uses the existing preview
-
-Activating a file row in the git view MUST open that file in the existing full-left read-only preview. The explorer body MUST remain the git view. Activating a directory row MUST NOT open a preview and MUST NOT replace the left surface. The git view MUST NOT add an editor, a diff view, or a save control.
-
-#### Scenario: File activation opens the existing preview
-
-- Given the git view lists a file
-- When the user activates that file
-- Then the existing full-left read-only preview shows that file, the explorer remains visible on the git view, and no editing, saving, or git-write control is added
-
-#### Scenario: Directory activation does not open a preview
-
-- Given the git view lists a directory
-- When the user activates that directory
-- Then no preview opens and the left surface is unchanged
-
 ### Requirement: Status failure does not block the file tree
 
 A failed, missing, or unfinished status read MUST NOT block, replace, or disable the file tree. The file tree MUST remain usable, and the user MUST be able to return to it. When the git view is showing and no status snapshot is available yet, the view MUST show "Reading changes…". When the git view is showing and no status snapshot is available because the read failed, the view MUST show "Git status unavailable". Those messages MUST appear in the git view, not as a blocker over the file tree. When the folder is not a known git worktree, the header MUST show neither icon and the file tree MUST be shown.
@@ -789,22 +843,6 @@ A failed, missing, or unfinished status read MUST NOT block, replace, or disable
 - Given the status cannot be read because the folder is not a known git worktree
 - When the explorer is shown
 - Then neither icon is present, the file tree is shown, and no status failure blocks the tree
-
-### Requirement: Read-only source control
-
-The git view MUST be read-only. It MUST NOT offer or perform stage, unstage, discard, commit, or checkout, and it MUST NOT otherwise write to git. It MUST NOT show a commit box. It MUST NOT add Wider, Narrower, Reload, Hide, or any other text action. It MUST NOT add a routine manual refresh control. The existing bans on those controls remain in force.
-
-#### Scenario: No git write is offered
-
-- Given the git view is showing a changed file
-- When the user inspects the explorer header and the git view
-- Then no stage, unstage, discard, commit, or checkout action is available, no commit box is shown, and no git write is offered
-
-#### Scenario: Banned explorer actions stay absent
-
-- Given the git view is showing
-- When the user inspects or navigates the explorer header
-- Then Wider, Narrower, Reload, and Hide are absent, and no routine manual refresh control is offered
 
 ### Requirement: Per-workspace view choice
 
@@ -1064,9 +1102,9 @@ For every working tree the screen shows (each Worktrees item, or the single work
 
 ### Requirement: Hardened read-only git reads
 
-Every read-only git invocation Made runs, locally or through the remote helper, for the explorer git view, file-tree change dots, the git-view head label, worktree metadata and the Open workspace screen, MUST be hardened as follows. It MUST pass `-c core.fsmonitor=false`, `-c log.showSignature=false`, `-c protocol.allow=never` and `-c protocol.<name>.allow=never` for each of `file`, `git`, `ssh`, `http`, `https`, `ftp`, `ftps`, `ext` and `fd`. Its child environment MUST set `GIT_NO_LAZY_FETCH=1` and `GIT_OPTIONAL_LOCKS=0`, and MUST NOT inherit `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`, any `GIT_CONFIG*` variable (so a user-set `GIT_CONFIG_GLOBAL` is not honored by these reads), `GIT_EXTERNAL_DIFF`, `GIT_DIFF_OPTS`, `GIT_EXEC_PATH` or `GIT_ATTR_SOURCE`. Status MUST be read with `--ignore-submodules=dirty`.
+Every read-only git invocation Made runs, locally or through the remote helper, for the explorer git view, file-tree change dots, the git-view head label, the change diff view, the branch list, worktree metadata, the Open workspace screen, the recoverability determination of a permanent delete under `Explorer File Operations` and the checks of a discard under `Hardened git discard writes`, MUST be hardened as follows. It MUST pass `-c core.fsmonitor=false`, `-c log.showSignature=false`, `-c protocol.allow=never` and `-c protocol.<name>.allow=never` for each of `file`, `git`, `ssh`, `http`, `https`, `ftp`, `ftps`, `ext` and `fd`. Its child environment MUST set `GIT_NO_LAZY_FETCH=1`, `GIT_OPTIONAL_LOCKS=0` and a `GIT_ALLOW_PROTOCOL` that allows no transport, and MUST NOT inherit `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`, any `GIT_CONFIG*` variable (so a user-set `GIT_CONFIG_GLOBAL` is not honored by these reads), `GIT_EXTERNAL_DIFF`, `GIT_DIFF_OPTS`, `GIT_EXEC_PATH`, `GIT_ATTR_SOURCE` or any `GIT_REDIRECT_*` variable. The `GIT_REDIRECT_*` rule MUST hold for every git process Made runs through the same hardened runner, writes included, because such a variable replaces a process's standard input and output on Windows. That `GIT_ALLOW_PROTOCOL` MUST be a value that names no transport and that a repository cannot predict (at least 128 bits from the operating system's random source, letters and digits only, new at each start), not an empty one, because git runs the helper of a transport the repository names like the allowed value, and an empty value allows a transport with an empty name. It MUST reach git on every platform and MUST be set for every git process Made runs through the same hardened runner, writes included (except the sync operations of `Hardened git network operations`, which follow git's own transport policy), because repository configuration can otherwise allow a custom transport whose helper program git would run, and git older than 2.45 ignores `GIT_NO_LAZY_FETCH`. Status MUST be read with `--ignore-submodules=dirty`. A diff read MUST NOT run an external diff program or a textconv conversion, whether configured by the repository, the user or the environment, and its output MUST be bounded to 2 MiB.
 
-Filter drivers: before a status read, Made MUST read the scope of every `filter.<driver>.*` configuration key. A driver whose keys come only from the global or system scope MUST run normally (for example git-lfs). A driver with any key from a repository-controlled scope (local, worktree, or any other non-global, non-system scope) MUST be neutralized for that read: its `clean` and `process` set to empty and `required` set to false. This includes repository-local LFS setups (`git lfs install --local`, the older `git lfs init`, or any repository-local `filter.lfs.*` key), so files those drivers track whose stat information is dirty MAY appear as modified; this fails safe rather than running repository-defined code. When the installed git does not support `--show-scope` (git older than 2.26, detected by git rejecting that option), Made MUST instead neutralize every configured filter driver for that read, whatever its scope (`clean` and `process` empty, `required` false), and MUST still run status; on such git, files that a trusted global filter (for example git-lfs) would normally clean MAY show as modified. Any other failure to read driver scopes or names, malformed scope output, or a driver name that cannot be expressed as a `-c` override MUST fail closed: the status read MUST NOT run, and the read MUST be reported as failed, so the git view shows "Git status unavailable" and the Open workspace screen shows no pills for that working tree. These guarantees add to, and do not relax, `Read-only source control`, SSH-04 and SSH-08: the driver-scope read is a read-only configuration query run by the git runner only inside its status operation; it is not a wire operation and the remote `GitRead` set is unchanged, so SSH-04 and SSH-08 need no change, so the reads stay within the closed read-only operation set, and no git write, fetch or repository-defined command is performed.
+Filter drivers: before a status read, Made MUST read the scope of every `filter.<driver>.*` configuration key. A driver whose keys come only from the global or system scope MUST run normally (for example git-lfs). A driver with any key from a repository-controlled scope (local, worktree, or any other non-global, non-system scope) MUST be neutralized for that read: its `clean` and `process` set to empty and `required` set to false. This includes repository-local LFS setups (`git lfs install --local`, the older `git lfs init`, or any repository-local `filter.lfs.*` key), so files those drivers track whose stat information is dirty MAY appear as modified; this fails safe rather than running repository-defined code. When the installed git does not support `--show-scope` (git older than 2.26, detected by git rejecting that option), Made MUST instead neutralize every configured filter driver for that read, whatever its scope (`clean` and `process` empty, `required` false), and MUST still run status; on such git, files that a trusted global filter (for example git-lfs) would normally clean MAY show as modified. Any other failure to read driver scopes or names, malformed scope output, or a driver name that cannot be expressed as a `-c` override MUST fail closed: the status read MUST NOT run, and the read MUST be reported as failed, so the git view shows "Git status unavailable" and the Open workspace screen shows no pills for that working tree. A diff read that compares working-tree files MUST follow the same driver rules as a status read: scope-based neutralization, neutralization of every configured driver on git without scope support, and the fail-closed rule, under which the diff does not run and the diff view shows `Diff unavailable`. These guarantees add to, and do not relax, `Source control writes limited to branches`, SSH-04 and SSH-08: the driver-scope read is a read-only configuration query run only inside a status or diff read; the sync count reads of `Git sync operations` are hardened reads under this requirement; it is not a separate user-visible operation, every read stays within the closed operation surface of SSH-04, and no read performs a git write, a fetch or a repository-defined command.
 
 #### Scenario: Repository-controlled hooks never execute on selection
 
@@ -1091,6 +1129,24 @@ Filter drivers: before a status read, Made MUST read the scope of every `filter.
 - Given a git that supports `--show-scope`, and in turn: the driver-scope read fails for another reason, its output is malformed, or a driver name cannot be expressed as a `-c` override
 - When a status read is due
 - Then status is not run, the git view shows "Git status unavailable", the Open workspace screen shows no pills for that working tree, and the file tree and every launch button stay usable
+
+#### Scenario: Diff reads never run repository conversions
+
+- Given a repository whose local config defines an external diff program and a textconv driver for `*.txt` that each write a marker file, a local-scope filter driver whose `clean` command writes a marker file, and Made started with `GIT_EXTERNAL_DIFF` set
+- When the user opens the diff of a modified `*.txt` file, locally and on an SSH host
+- Then no marker is written, the diff shows the raw text difference or `Diff unavailable`, and no fetch or network transport is attempted
+
+#### Scenario: Branch list read is hardened
+
+- Given a repository whose local config sets `core.fsmonitor` to a script that writes a marker file
+- When the user opens the branch list
+- Then the branches are listed and no marker is written
+
+#### Scenario: Repository-allowed transports never run
+
+- Given a partial clone with missing objects whose local configuration sets `protocol.<name>.allow=always` for a custom transport used by its remote, in a second case a remote whose transport name is empty, helper programs for both on the search path that write a marker, and a git that ignores `GIT_NO_LAZY_FETCH`
+- When the git view, a diff, the branch list, the recoverability determination and the checks of a discard read that repository, locally and on an SSH host
+- Then the helper never runs, no marker is written, and each read completes or is reported as failed
 
 ### Requirement: Program-neutral wording
 
@@ -1461,3 +1517,1625 @@ While it runs, `Create` MUST show a busy mark, the form's fields and `Cancel` MU
 - Given the open form with typed input, then a slow creation in progress
 - When the user presses Escape before Create, then during the creation presses Escape and selects another folder
 - Then the first Escape closes only the form and writes nothing; during the creation Escape does not close the form and no second creation or deletion can start; selecting another folder closes the form, the creation still finishes, and returning to the repository shows the new worktree in the list
+
+### Requirement: Syntax highlighting coverage
+
+Syntax highlighting SHOULD be applied to every document in the file view and MAY be applied to the diff view, and MUST fall back to plain text when no grammar applies. The language MUST be chosen by the exact file name first, case-insensitively, then by the longest matching extension, so extension-less names such as `Dockerfile` and `Makefile` are recognized. In addition to the languages highlighted today, documents of these languages MUST be highlighted with their own grammar: CSS (`.css`), SCSS (`.scss`), Sass (`.sass`, highlighted as Sass and not as another language), LESS (`.less`), TOML (`.toml`, `Cargo.lock`), Dockerfile (`Dockerfile`, `Containerfile`, `Dockerfile.<suffix>`, `<name>.dockerfile`), TypeScript (`.ts`, `.mts`, `.cts`), TSX (`.tsx`), JSX (`.jsx`), JavaScript modules (`.mjs`, `.cjs`), Makefile by name (`Makefile`, `makefile`, `GNUmakefile`), INI-style configuration (`.ini`, `.cfg`, `.editorconfig`, `.gitconfig`), and shell startup files by name (`.bashrc`, `.bash_profile`, `.zshrc`, `.zprofile`, `.profile`). Kotlin, Swift, Dart, Vue, Svelte, PowerShell, HCL/Terraform, Nix, Zig, GraphQL, Protocol Buffers, CMake and Elixir SHOULD also be highlighted. Grammars MUST ship with the application and work offline. Highlighting MUST NOT block typing or scrolling; after an edit, colors MUST update without blocking input and MAY lag briefly. A document above the highlighting size limit (256 KiB today) MAY be shown as plain text and MUST stay editable. Highlight colors MUST keep at least 4.5:1 contrast against the file view card, as the realized reading-surface contrast requires.
+
+The highlighting size limit stays unchanged. CSS and SCSS documents below that limit MUST be colored, including real-world stylesheets such as framework stylesheets, minified single-line stylesheets, stylesheets with `@media`, `@import`, custom properties and nesting, and files with a byte-order mark or CRLF line endings; whatever currently leaves such documents uncolored is a defect this change fixes.
+
+#### Scenario: CSS and SCSS are colored
+
+- Given a CSS file and an SCSS file with selectors, properties, values, variables, nesting and comments, each below the highlighting size limit
+- When each opens in the file view
+- Then selectors, properties, values and comments use distinct highlight colors in both files, and the meta line names CSS and SCSS respectively
+
+#### Scenario: Real-world stylesheets are colored
+
+- Given a framework CSS file, a minified single-line CSS file, a CSS file with `@media`, `@import` and custom properties, an SCSS file with mixins and nesting, and a CSS file with a byte-order mark and CRLF line endings, each below the highlighting size limit
+- When each opens in the file view
+- Then each shows distinct highlight colors for its selectors, properties and values, none falls back to plain text, and the meta line names CSS or SCSS
+
+#### Scenario: Sass is not highlighted as another language
+
+- Given a `.sass` file
+- When it opens in the file view
+- Then it is highlighted with a Sass grammar and the meta line names Sass, not Haml
+
+#### Scenario: Names without an extension
+
+- Given files named `Dockerfile`, `Dockerfile.dev`, `Containerfile`, `Makefile`, `.zshrc` and `Cargo.lock`
+- When each opens in the file view
+- Then they are highlighted as Dockerfile, Dockerfile, Dockerfile, Makefile, shell and TOML respectively
+
+#### Scenario: Required languages are highlighted
+
+- Given files with the extensions `.less`, `.toml`, `.ts`, `.mts`, `.tsx`, `.jsx`, `.mjs`, `.cjs`, `.ini` and `.editorconfig`
+- When each opens in the file view
+- Then each is highlighted with its own grammar and the meta line names that language
+
+#### Scenario: Unknown and oversized documents
+
+- Given a file with an unknown extension and a 1 MiB JavaScript file
+- When each opens in the file view
+- Then the first shows plain text, the second MAY show plain text, and both are editable
+
+#### Scenario: Highlighting follows edits without blocking
+
+- Given a highlighted TypeScript document
+- When the user types quickly, including opening a block comment
+- Then every keystroke is shown without waiting for highlighting, and the colors update to reflect the edit shortly after
+
+### Requirement: Image, SVG and font view
+
+Made MUST show files with the extensions `png`, `jpg`, `jpeg`, `gif`, `ico`, `webp`, `bmp` and `svg`, matched case-insensitively, as images in the file view, and files with the extensions `ttf`, `otf`, `woff` and `woff2` as a font sample. An image MUST be shown at its natural size when it fits the pane and scaled down to fit otherwise, preserving its aspect ratio, centered on the opaque file view card. The meta line MUST show the format, the pixel dimensions and the file size. An animated GIF or WebP MUST show at least its first frame and MAY animate. An ICO that holds several images MUST show its largest. A font view MUST show the family and style names read from the font, sanitized and bounded, with the file name as fallback, and a sample rendered in that font at several sizes: the uppercase and lowercase Latin alphabet, the digits with common punctuation, and a pangram; characters the font lacks MAY show as missing-glyph marks. The font MUST be used only for that sample and MUST NOT be installed or registered with the operating system.
+
+An SVG MUST open in the rendered view by default. The `Rendered`/`Source` toggle MUST switch to its source as a document under `File View and Editing`, editable and saved like any text file within the text size limit, and back; the rendered view MUST reflect the current source, including unsaved edits, and MUST show a render-error state, with the source still available, when that source does not parse. An SVG's unsaved state belongs to the document, not the view mode: while its source has unsaved edits, the unsaved indicator and Save, both the control and Cmd/Ctrl+S, MUST be available in both `Rendered` and `Source` modes, and every prompt of `Unsaved Edits Protection` MUST apply. A source that does not render MUST show a clear message in the rendered view while the source stays available. Rendering an SVG MUST NOT run scripts, follow links, fetch network resources or read any file other than the SVG itself; data embedded in the SVG MAY be used.
+
+Image and font files MUST be accepted up to 16 MiB. A decoded image MUST be bounded to at most 16384 pixels per side and 128 MiB of decoded pixel data. A file or image beyond those bounds, or one that fails to decode because it is corrupt, truncated, an unsupported variant or not of the type its extension claims, MUST show a clear safe message with the file size, MUST NOT show raw bytes and MUST NOT crash or stall the app. Decoding MUST run off the UI thread. Raster image and font views are read-only, show no Save control, and refresh within 1 second when the file changes on disk.
+
+#### Scenario: Each image format is shown
+
+- Given valid `png`, `jpg`, `jpeg`, `gif`, `ico`, `webp`, `bmp` and `svg` files, including one with an uppercase extension
+- When the user selects each
+- Then each shows as an image with its format, pixel dimensions and file size in the meta line
+
+#### Scenario: Large and small images
+
+- Given a 6000×4000 photo and a 16×16 icon
+- When the user selects each at 1280×800 and at 720×480
+- Then the photo is scaled down to fit with its aspect ratio kept, and the icon is shown at its natural size, centered
+
+#### Scenario: Animated and multi-image files
+
+- Given an animated GIF, an animated WebP and an ICO holding 16×16, 32×32 and 256×256 images
+- When the user selects each
+- Then each animated file shows at least its first frame, and the ICO shows its 256×256 image
+
+#### Scenario: Unsafe or broken images
+
+- Given a truncated PNG, a file named `.jpg` containing text, a 20 MiB image file, and a small file whose header declares 100000×100000 pixels
+- When the user selects each
+- Then each shows a clear safe message with the file size, no raw bytes are shown, and the app stays responsive
+
+#### Scenario: Font sample
+
+- Given valid `ttf`, `otf`, `woff` and `woff2` fonts
+- When the user selects each
+- Then the view shows the font's family and style names and the alphabet, digit and pangram samples rendered in that font at several sizes, and the font is not installed or used elsewhere in the app
+
+#### Scenario: Broken font
+
+- Given a corrupt `ttf` file and a font whose family name holds control and bidirectional-formatting characters
+- When the user selects each
+- Then the corrupt font shows a clear safe message, and the other shows a sanitized name, with the app staying responsive
+
+#### Scenario: SVG rendered and source views
+
+- Given an SVG file
+- When the user selects it, switches to `Source`, edits the fill color without saving, and switches to `Rendered`
+- Then it first shows rendered, the source is editable with the unsaved-changes indicator, the rendered view shows the edited color, and the file on disk is unchanged until the user saves
+
+#### Scenario: SVG unsaved edits in rendered mode
+
+- Given an SVG whose source has unsaved edits and the user has switched to `Rendered`
+- When the user looks at the file view, presses Cmd/Ctrl+S, or tries to close the file view before saving
+- Then the unsaved indicator and the Save control are shown in `Rendered` mode, the rendered view shows the edited source, Cmd/Ctrl+S saves it, and closing first shows the unsaved-edits prompt
+
+#### Scenario: SVG cannot reach outside itself
+
+- Given an SVG containing a script, an external image link, an external stylesheet reference and a reference to another file in the root
+- When the user views it rendered
+- Then no script runs, no network request is made, no other file is read, and the rest of the image renders or a clear message is shown
+
+#### Scenario: Invalid SVG
+
+- Given a file named `.svg` whose markup is malformed
+- When the user selects it
+- Then the rendered view shows a clear message and the `Source` view shows its text
+
+### Requirement: Explorer file operation presentation
+
+The explorer file tree MUST offer New File, New Folder, Copy Path, Rename and Delete through a context menu opened by secondary click on a row or on the empty tree area, and by the keyboard context-menu key or Shift+F10 on the focused row. New File and New Folder MUST target the folder of the row: a folder row's own folder, a file or symlink row's folder, or the root from the empty tree area. Rename and Delete MUST NOT be offered for the root. Copy Path MUST copy the row's full path (the server's own path on an SSH workspace) and MUST stay available where the other items are unavailable. The menu MUST show one selected item, with the `BG_HOVER` fill and primary text and no outline; the pointer selects an item by moving over it and the arrow keys by stepping to it, whichever was used last, and Enter or Space MUST run the selected item. F2 on the focused row MUST start rename; Delete, and Cmd+Backspace on macOS, on the focused row MUST start delete. Creating and renaming MUST use an inline name field at the row's position that keeps the realized row geometry of `Explorer folder and row presentation` and the icon slot of `specs/explorer-file-icons.md`, and shows the icon resolved for the typed name. Rename MUST preselect the name without its last extension. Enter MUST confirm; Escape, or moving focus away without Enter, MUST cancel without writing. An invalid or taken name MUST show its reason inline next to the field and keep the field open.
+
+Several rows MUST be selectable together: a click with Cmd (Ctrl on Windows and Linux) adds a row or takes it out, a click with Shift selects every row from where the range started, and Shift with Up, Down, Home, End, PageUp or PageDown extends the range; none of these opens or toggles a row. A plain click, a plain movement key, or another row becoming the tree's own selection MUST leave one row selected. Every selected row MUST show the `BG_SELECTED` fill. The context menu on one of several selected rows MUST offer only Delete, and Delete and a drag MUST act on all of them; on any other row they MUST act on that row alone. A folder stands for what it holds, so entries inside a selected folder are not acted on separately. Several deletes MUST be confirmed once, stating how many items and naming them up to a limit, and entries are then removed one after the other: the dialog MUST state permanence when any entry is not recoverable, MUST ask again about entries the trash turned out not to take, and a failure of one MUST NOT stop the others. Several moves MUST run one after the other, a drop refused for one entry MUST be refused for all, entries already in the destination MUST stay, and failures MUST be told in one notice.
+
+Delete MUST ask for confirmation in a dialog naming the entry, stating the number of items in a folder when known, and stating when unsaved edits will be lost. The dialog MUST describe what will actually happen to the entry. Where the entry moves to the trash, on a local workspace with a usable trash, it MUST state that the entry moves to the Trash (the Recycle Bin on Windows) and offer Move to Trash and Cancel. Where the deletion is permanent and recoverable from git (`Explorer File Operations`), it MUST offer Delete and Cancel and MUST NOT mention the Trash or state that the deletion is permanent. Where the deletion is permanent and not recoverable from git, including when recoverability cannot be determined, it MUST state that the entry will be deleted permanently, on the server on an SSH workspace, and cannot be undone, MUST NOT mention the Trash, and offer Delete Permanently and Cancel. While the recoverability determination runs, the dialog MUST NOT offer a delete action. Escape MUST cancel in every variant.
+
+Drag and drop MUST start when a file, folder or symlink row is dragged by the pointer beyond a small threshold. While dragging, Made MUST show the dragged entry's name near the pointer, MUST mark the valid drop target folder row, or the whole tree for the root, with the existing row fill treatment and without tinting icons, MUST show no target and a not-allowed cue over an invalid target, MUST auto-scroll when the pointer is held near the top or bottom edge, and MAY expand a collapsed folder the pointer rests on. Dropping on a file row MUST target that file's folder. Escape, or releasing outside the tree, MUST cancel with no change. Moving is pointer-only, like the explorer divider. An operation failure MUST appear as a non-blocking, dismissible notice inside the explorer card naming the entry and the reason in plain words. The git view and the Open workspace screen's folder tree MUST NOT offer these actions.
+
+#### Scenario: Context menu by pointer and keyboard
+
+- Given a focused file row, a folder row, and the empty tree area
+- When the user opens the context menu by secondary click on each, and by Shift+F10 on the focused row
+- Then New File, New Folder, Copy Path, Rename and Delete are offered for the rows, only New File and New Folder are offered for the empty area, and every item is keyboard operable with the selected item shown by its fill
+
+#### Scenario: The last input selects the menu item
+
+- Given the context menu open on a row
+- When the user moves the pointer over Copy Path, then presses Down, then Enter with the pointer at rest
+- Then exactly one item has the hover fill at each step, no item has an outline, and Rename starts
+
+#### Scenario: Several rows are deleted and moved together
+
+- Given three files selected together, and a folder that is not selected
+- When the user drags one of the three onto the folder, and then presses Delete and confirms
+- Then the three move into the folder and stay selected, one confirmation states 3 items and names them, and the three are removed
+
+#### Scenario: Inline name field keeps row geometry
+
+- Given an expanded folder at depth 2
+- When the user starts New File in it and types `main.rs`
+- Then a 24px inline row appears inside that folder with the text starting at that depth's offset, its icon slot shows the Rust file icon, Enter creates the file, and Escape instead removes the row with nothing written
+
+#### Scenario: Rename preselects the base name
+
+- Given a file `report.final.pdf`
+- When the user presses F2 on its row
+- Then the field shows `report.final.pdf` with `report.final` selected
+
+#### Scenario: Inline validation
+
+- Given the inline field for a new file in a folder containing `a.txt`
+- When the user types `a.txt` and presses Enter, then types `x/y` and presses Enter
+- Then each shows its reason inline, the field stays open, and nothing is written
+
+#### Scenario: Delete confirmation
+
+- Given a folder containing 12 items, one of them the open document with unsaved edits
+- When the user presses Delete on the folder row
+- Then a confirmation names the folder, says it moves to the Trash, states 12 items and that unsaved edits will be lost, offers Move to Trash and Cancel, and Escape cancels with nothing changed
+
+#### Scenario: Permanent delete confirmation states permanence
+
+- Given an untracked file on an SSH workspace, and the same file on a local workspace whose location has no usable trash
+- When the user presses Delete on its row
+- Then the confirmation names the file, says it will be deleted permanently, on the server on the SSH workspace, and cannot be undone, offers Delete Permanently and Cancel, and does not mention the Trash
+
+#### Scenario: Recoverable delete confirmation is ordinary
+
+- Given a tracked folder of 12 unmodified items, one of them the open document with unsaved edits, on an SSH workspace and on a local workspace whose location has no usable trash
+- When the user presses Delete on the folder row
+- Then no delete action is offered until the determination finishes, then the confirmation names the folder, states 12 items and that unsaved edits will be lost, offers Delete and Cancel, mentions neither the Trash nor that the deletion is permanent, and Escape cancels with nothing changed
+
+#### Scenario: Drag feedback
+
+- Given a file row being dragged
+- When the pointer passes over a folder row, over the dragged entry's own row, and holds near the bottom edge of a long tree
+- Then the folder row shows the row fill target with icons untinted, the own row shows no target and a not-allowed cue, and the tree scrolls
+
+#### Scenario: Cancelled drag
+
+- Given a folder row being dragged
+- When the user presses Escape, and in a second drag releases outside the tree
+- Then nothing moves and nothing is written
+
+#### Scenario: Operation failure notice
+
+- Given a folder without write permission
+- When the user creates a file in it
+- Then a dismissible notice inside the explorer card names the folder and says permission was denied, and the tree stays usable
+
+#### Scenario: Actions absent from other surfaces
+
+- Given the git view showing changes and the Open workspace screen's folder tree
+- When the user opens a context menu or presses F2 or Delete on their rows
+- Then no create, rename, delete or move action is offered
+
+### Requirement: Git change diff view
+
+Activating a file row in the git view, other than a row in "Merge Changes", MUST open that change's diff in the full-left surface in place of the terminal, with the explorer remaining visible on the git view, subject to `Unsaved Edits Protection` for an open document. Activating a directory row MUST NOT open a diff or a file view and MUST NOT replace the left surface. The diff MUST compare: for a row in "Staged Changes", the staged version against the last commit; for a row in "Changes", the working-tree file against the staged version; for a row in "Untracked", the whole file as added; for a deleted path, the whole previous file as removed; and for a renamed or copied path, the previous path's content against the new one, with both paths shown.
+
+Activating a row in "Merge Changes" (a conflicted path) MUST open the working-tree file, with its conflict markers, in the editable file view of `File View and Editing` instead of a diff, with the explorer remaining on the git view, so the user can resolve the conflict and save; saving MUST NOT stage the file or mark the conflict resolved. A conflicted path whose working-tree file is missing, binary or above the size limit MUST show the file view's safe state.
+
+The diff MUST default to a unified, line-by-line view and offer a two-state toggle labeled `Unified` and `Side by side`; the choice MUST be kept for every diff while the application runs and MUST NOT be restored after a restart. The unified view MUST show each hunk with its context lines, old and new line numbers, and a `+` or `-` marker on each added or removed line in addition to the `SUCCESS` and `ERROR` semantic colors, so a change never relies on color alone. The side-by-side view MUST show the previous version on the left and the new version on the right in aligned rows, with blank filler where one side has no line, each side's line numbers, and the same markers. Both views MUST scroll vertically and horizontally for long lines, and the two side-by-side columns MUST scroll vertically together. The header MUST show the file name with the full-path tooltip, the compared side (`Staged` or `Working tree`), the view toggle, Open file, Copy path and Close. Open file MUST open the current working-tree file in the file view and MUST be absent for a deleted file. Close MUST return to the same live terminal with its focus. The header MUST NOT show an age counter or a Terminal action.
+
+The diff view MUST be read-only and MUST NOT offer stage, unstage, discard or revert of a file, hunk or line. A binary change MUST show `Binary file changed` without raw bytes; a diff larger than 2 MiB MUST show a clear size message; a change of the file mode only MUST state the old and new mode; a submodule change MUST show the previous and new commit ids; a failed diff read, including the fail-closed case of `Hardened read-only git reads`, MUST show `Diff unavailable` and MUST NOT block the file tree or the git view. When the status snapshot shows the file changed again, the diff MUST update or show that it is stale; when the change no longer exists, the diff MUST show `No changes`. A root change MUST clear the diff and reject stale results. Diff reads MUST run off the UI thread.
+
+#### Scenario: Unified by default
+
+- Given a modified unstaged file in "Changes"
+- When the user activates its row
+- Then the full-left surface shows a unified diff with hunks, context lines, old and new line numbers, `+` and `-` markers with semantic colors, the header shows the file name, `Working tree`, the toggle set to `Unified`, Open file, Copy path and Close, and the explorer still shows the git view
+
+#### Scenario: Side-by-side toggle is kept
+
+- Given an open unified diff
+- When the user selects `Side by side`, scrolls, opens another changed file, and later restarts the application and opens a diff
+- Then the previous and new versions show in aligned columns that scroll together, the second file also opens side by side, and after the restart the diff opens unified
+
+#### Scenario: Partially staged file shows each side
+
+- Given a file with one staged and one unstaged change, listed in "Staged Changes" and "Changes"
+- When the user activates each row
+- Then the staged row shows only the staged change against the last commit with the side `Staged`, and the other row shows only the unstaged change with the side `Working tree`
+
+#### Scenario: Untracked, deleted and renamed files
+
+- Given an untracked file, a deleted file and a staged rename
+- When the user activates each row
+- Then the untracked file shows every line added, the deleted file shows every line removed with no Open file action, and the rename shows both paths with the content difference between them
+
+#### Scenario: Special changes
+
+- Given a changed binary file, a change producing a diff over 2 MiB, a mode-only change, and a submodule whose recorded commit changed
+- When the user activates each row
+- Then they show `Binary file changed` with no raw bytes, a clear size message, the old and new mode, and the previous and new commit ids respectively
+
+#### Scenario: Diff failure does not block
+
+- Given a diff read that fails
+- When the user activates the row
+- Then the diff shows `Diff unavailable`, and the git view and the file tree stay usable
+
+#### Scenario: Diff follows the change
+
+- Given an open diff for an unstaged change
+- When the file is edited again on disk, and later the change is reverted in the terminal
+- Then the diff updates or shows that it is stale, and after the revert shows `No changes`
+
+#### Scenario: Open file from the diff
+
+- Given an open diff for a modified file
+- When the user activates Open file
+- Then the file opens in the editable file view and the explorer remains on the git view
+
+#### Scenario: No staging from the diff
+
+- Given an open diff in either view
+- When the user inspects the diff view by pointer and keyboard
+- Then no stage, unstage, discard or revert action exists for the file, a hunk or a line
+
+#### Scenario: Conflicted file opens for resolution
+
+- Given a conflicted text file listed in "Merge Changes"
+- When the user activates its row, removes the conflict markers and saves
+- Then the working-tree file opens in the editable file view showing its conflict markers, the save writes the edited text, the file is not staged by Made, and the explorer stays on the git view
+
+#### Scenario: Directory rows open nothing
+
+- Given the git view lists a directory
+- When the user activates that directory
+- Then no diff or file view opens and the left surface is unchanged
+
+### Requirement: Branch switcher
+
+While the git view is showing, the head line in the explorer header MUST be an activatable control whose accessible name is `Switch branch` and whose tooltip includes `Switch branch` alongside the existing commit-subject or linked-worktree hover text; it MUST be keyboard reachable with a visible focus ring and activated by click, Enter or Space. Activating it MUST open a branch list as a popup card anchored below the head line over the explorer, without replacing the left surface.
+
+The list MUST show the repository's local branches, sorted by name, with the current branch first and marked by a check glyph and the tooltip `Current branch`, so it never relies on color alone; a detached HEAD marks no row as current. Below them, under the text label `Remote branches`, the list MUST show the remote-tracking branches the repository already knows, sorted by name and shown with their remote (for example `origin/feature`), excluding each remote's symbolic HEAD; opening the list MUST NOT fetch. The last row MUST be `Create new branch…` and MUST stay reachable when the list scrolls. Branch names MUST be shown sanitized, truncated with the full name in a tooltip, and never interpreted as commands or options. Up and Down MUST move between rows, Enter MUST activate the focused row, and Delete on a focused non-current local branch row MUST start its delete confirmation. The list MUST close on Escape, on a click outside it, when the git view is left, when another workspace is selected, and when the root stops being a git worktree.
+
+Activating a non-current branch row MUST switch the working tree to that branch without force. On success the list MUST close, and the head line, git view, file tree, change dots and open views MUST update through their existing live updates. When git refuses, for example because local changes would be overwritten, the branch is checked out in another worktree, or a needed object is missing, the list MUST stay open and show git's refusal message inline, sanitized and bounded, and Made MUST NOT force, stash, discard, retry or otherwise work around the refusal. Activating the current branch row MUST close the list with no change.
+
+Activating a remote-tracking row `{remote}/{name}` MUST act on the local branch `{name}`. When no local branch `{name}` exists, Made MUST create the local branch `{name}` at that remote-tracking branch's commit, set it to track `{remote}/{name}`, and switch to it, without force; if the switch is refused, the new local branch MUST NOT remain. When a local branch `{name}` exists and tracks `{remote}/{name}`, Made MUST switch to that local branch without moving it, or close the list with no change when it is already current. When a local branch `{name}` exists and does not track `{remote}/{name}`, Made MUST refuse with `A local branch named {name} already exists and does not track {remote}/{name}.` and change nothing. Remote-tracking rows MUST NOT show a trash button and MUST NOT be deleted.
+
+Hovering a non-current local branch row, or focusing it by keyboard, MUST show a trash icon button at the row's right with the tooltip and accessible name `Delete branch {name}`; the current branch row MUST NOT show it. Activating the trash MUST replace it in that row with a check icon button (`Confirm delete`) and an x icon button (`Cancel`), and the row text with `Delete {name}?`. Cancel, Escape, or moving focus out of the row MUST restore the row with no change. Confirm MUST delete the branch only when git considers it fully merged, never forcing; on success the row MUST disappear, and when git refuses, for example because the branch is not fully merged or is checked out in another worktree, the row MUST show git's message and the branch MUST remain.
+
+Activating `Create new branch…` MUST turn that row into an inline name field. Enter MUST create the branch at the current commit, including a detached HEAD, and switch to it, keeping uncommitted changes; Escape MUST cancel. An empty name, a name git rejects as a branch name, or the name of an existing branch MUST be refused inline before anything is written.
+
+While a branch operation runs, the affected row MUST show a busy state, no other branch operation MUST start, the UI MUST stay responsive, and Escape MUST close the list without cancelling the running operation, whose result still updates the head line. A running operation MUST NOT be cancelled or killed by a time limit; after a reasonable time its row MUST show that it is still running, and when git finishes its result MUST be shown and the branch list re-read. When the list was closed while the operation ran, the head line MUST show the branch git reports after the re-read, and a refusal MUST appear as a dismissible notice inside the explorer card carrying git's sanitized message; the message is not repeated when the list is next opened. A failed branch-list read MUST show `Branches unavailable` in the list and keep the git view usable. In a repository with no commits, the list MUST show the unborn current branch as current and surface git's refusal for operations git refuses. When a switch changes a file open in the file view, `Unsaved Edits Protection` and the clean refresh of `File View and Editing` apply. When the explorer root folder does not exist on the new branch, the explorer MUST say that the folder no longer exists rather than show another folder, and the terminal MUST keep running.
+
+#### Scenario: Open the list by pointer and keyboard
+
+- Given the git view showing for a repository with branches `main`, `feature/a` and `fix-b`, `main` current
+- When the user clicks the head line, closes the list with Escape, focuses the head line by keyboard and presses Enter
+- Then each time the list opens below the head line with `main` first and marked current, then `feature/a` and `fix-b`, then `Create new branch…`, and the left surface is unchanged
+
+#### Scenario: Switch branch
+
+- Given the branch list is open with a clean working tree
+- When the user activates `feature/a`
+- Then the working tree switches to `feature/a`, the list closes, the head line shows `feature/a`, and the file tree and git view reflect that branch
+
+#### Scenario: Dirty working tree is never forced
+
+- Given uncommitted changes that would be overwritten by switching to `fix-b`, and separately uncommitted changes git can carry to `feature/a`
+- When the user activates `fix-b`, then `feature/a`
+- Then switching to `fix-b` is refused with git's message shown inline, the list stays open, the changes and branch are unchanged, and nothing is stashed or discarded; switching to `feature/a` succeeds and keeps the changes
+
+#### Scenario: Branch checked out in another worktree
+
+- Given `feature/a` is checked out in a linked worktree
+- When the user switches to it, and separately confirms deleting it
+- Then each is refused with git's message inline and nothing changes
+
+#### Scenario: Delete with inline confirmation
+
+- Given the list is open and `fix-b` is fully merged
+- When the user hovers `fix-b`, activates its trash, activates Cancel, activates the trash again, and activates Confirm
+- Then the trash appears only on hover or focus, the row then shows `Delete fix-b?` with check and x buttons, Cancel restores the row, and Confirm deletes the branch and removes its row
+
+#### Scenario: Unmerged branch is not deleted
+
+- Given `feature/a` has commits not merged
+- When the user confirms deleting it
+- Then git's not-fully-merged message shows in the row, the branch remains, and no forced deletion is offered
+
+#### Scenario: Current branch cannot be deleted
+
+- Given the list with `main` current
+- When the user hovers and focuses the `main` row and presses Delete
+- Then no trash button appears and no delete confirmation starts
+
+#### Scenario: Create a branch
+
+- Given uncommitted changes and the list open, first with `main` current and then on a detached HEAD
+- When the user activates `Create new branch…`, types `topic`, presses Enter, and on the detached HEAD creates `topic-2`
+- Then each branch is created at the current commit and checked out, the uncommitted changes remain, and the head line shows the new branch
+
+#### Scenario: Invalid branch names
+
+- Given the create field
+- When the user enters an empty name, `bad..name`, `-x`, and `main`
+- Then each is refused inline with its reason and nothing is written
+
+#### Scenario: Remote-tracking branches are listed
+
+- Given local branches `main` (current) and `fix-b`, and remote-tracking branches `origin/HEAD`, `origin/main`, `origin/feature` and `upstream/feature`
+- When the user opens the list
+- Then local rows `main` and `fix-b` come first, the `Remote branches` label is followed by `origin/feature`, `origin/main` and `upstream/feature` with no `origin/HEAD` row, no remote row shows a trash button, and no fetch happens
+
+#### Scenario: Choosing a remote-tracking branch
+
+- Given remote-tracking branches `origin/feature`, `origin/main` and `upstream/fix-b`, a local `main` tracking `origin/main`, a local `fix-b` tracking nothing, and no local `feature`
+- When the user activates `origin/feature`, later `origin/main` while `feature` is current, and later `upstream/fix-b`
+- Then the first creates local `feature` at `origin/feature`'s commit tracking it and switches to it; the second switches to the existing local `main` without moving it; the third is refused with `A local branch named fix-b already exists and does not track upstream/fix-b.` and nothing changes
+
+#### Scenario: Refused switch leaves no new branch
+
+- Given remote-tracking branch `origin/feature`, no local `feature`, and uncommitted changes that switching to it would overwrite
+- When the user activates `origin/feature`
+- Then git's refusal is shown inline, no local `feature` branch exists afterwards, and the working tree is unchanged
+
+#### Scenario: Busy and closed list
+
+- Given a branch switch is running
+- When the user tries to activate another branch and then presses Escape
+- Then no second operation starts, Escape closes the list, the UI stays responsive, and the head line updates when the switch finishes
+
+#### Scenario: Slow branch switch completes
+
+- Given a branch switch on a large working tree that runs far longer than usual, locally and on an SSH host
+- When the user waits, tries to start another branch write, and the switch then finishes with success or with git's refusal
+- Then git is never killed at a time limit, after a reasonable time the row shows the switch as still running, no second write starts, the result or git's message is shown when git finishes, and the branch list is re-read afterward; on an SSH host the switch is still shown as running, not failed or unknown, past the client's RPC bound while the connection is alive, and if the connection drops first the outcome is reported as unknown under SSH-04; a local switch still running when the app quits is abandoned only by stopping git and all its child processes, after which Made reports nothing further, and an SSH switch keeps running on the server under the SSH-07 lease with its outcome reflected by the branch list at the next attach
+
+#### Scenario: Root folder missing on the new branch
+
+- Given the explorer root is a subfolder that does not exist on `feature/a`
+- When the user switches to `feature/a`
+- Then the explorer says that the folder no longer exists, no other folder's content is shown, and the terminal keeps running
+
+#### Scenario: Hostile branch names
+
+- Given branches whose names contain shell metacharacters, Unicode, a bidirectional-formatting character and a 200-character name
+- When the list shows them and the user switches to and deletes them
+- Then names are shown sanitized and truncated with the full name in a tooltip, nothing is executed, and each operation acts on exactly that branch
+
+### Requirement: Source control writes limited to branches
+
+The only git writes Made MUST offer or perform are the branch switch, branch create (including setting the upstream of a local branch created from a remote-tracking branch) and safe branch delete of `Branch switcher`, each started by an explicit user action in the branch list and hardened as `Hardened git branch writes` requires, and the restore of a "Changes" row's working-tree file to its staged content and the unstage of a "Staged Changes" row of `Git view discard actions`, each started by an explicit, confirmed Undo or Undo all in the git view and hardened as `Hardened git discard writes` requires, and the fetch, fast-forward-only pull, push and publish of `Git sync operations`, each started by an explicit user action in the git sync strip (fetch also by `Automatic fetch`) and hardened as `Hardened git network operations` requires. Deleting an untracked file through Undo is a filesystem deletion, not a git write. Made MUST NOT offer or perform stage, any other unstage, discard or revert, a discard or unstage of a conflicted path, a hunk or a line, `git clean`, commit, amend, stash, reset (in any form; the unstage of `Git view discard actions` restores index entries and is not a reset), merge, rebase, cherry-pick, the tag command (creating, moving or deleting a tag; a fetch's auto-follow of new tags under `Git sync operations` is not one), a merge or rebase pull, a forced push, a push of tags or of any branch other than the current one, pruning remote-tracking branches, fetching or updating submodules, a forced switch, a forced branch deletion, a branch rename, or any worktree change, and MUST NOT show a commit box. The diff view is read-only, and saves and explorer file operations MUST NOT invoke git, except the read-only recoverability determination of a permanent deletion under `Explorer File Operations`. The explorer header MUST NOT add Wider, Narrower, Reload, Hide, or any other text action button, and the git view MUST NOT add a routine manual refresh control. The fetch control of `Git sync strip` is a network sync action, not a routine refresh: local git state keeps being refreshed automatically and MUST NOT depend on it. The existing bans on those controls remain in force.
+
+#### Scenario: No other git write is offered
+
+- Given the git view showing changed files, an open diff and an open branch list
+- When the user inspects the explorer header, the git view, the diff view and the branch list
+- Then only switch, create (including from a remote-tracking branch) and safe delete of local branches, the per-row Undo of "Changes", "Staged Changes" and "Untracked" rows, `Undo all changes`, and the pull, push, publish and fetch controls of the git sync strip are offered, and no stage, commit, stash, reset, merge, rebase, forced push, tag push, prune, forced or worktree action, no Undo in the diff view and no commit box exists
+
+#### Scenario: Discard actions stay closed
+
+- Given a conflicted path, a partially staged file whose diff is open, and an untracked file
+- When the user inspects the git view rows, the diff view and the explorer header by pointer and keyboard
+- Then the conflicted row offers no Undo, no hunk or line action exists, the only header addition is the `Undo all changes` icon button, and Undo on the untracked file runs no git write
+
+#### Scenario: Banned explorer actions stay absent
+
+- Given the git view is showing
+- When the user inspects or navigates the explorer header
+- Then Wider, Narrower, Reload, and Hide are absent, and no routine manual refresh control is offered
+
+### Requirement: Hardened git branch writes
+
+Every git write Made runs for the branch switcher, locally or through the remote helper, MUST use the configuration overrides and the child-environment rules of `Hardened read-only git reads`, with fsmonitor disabled, signature display disabled, every transport protocol disallowed, lazy fetching disabled and none of the listed `GIT_*` variables inherited, except that it MUST take git's normal locks. It MUST NOT run repository hooks: hooks MUST be disabled for the invocation, so `post-checkout`, `reference-transaction` and every other hook in the repository's hooks directory or a configured hooks path never runs. Hooks the user relies on, such as a git-lfs or husky `post-checkout` hook, therefore do not run for branch operations started from Made; the user runs such operations in the terminal when those hooks are needed. Hooks defined in git configuration (`hook.<name>.command`, git 2.54 and later) MUST be disabled for every write exactly like hooks in the hooks directory; when Made cannot determine the configured hooks or cannot disable them, the write MUST be refused with a reason and nothing MUST be written. It MUST disable submodule recursion, so no submodule is fetched, updated or checked out, and it MUST NOT prompt for credentials or open an editor. Before a branch switch, Made MUST read the scope of every `filter.<driver>.*` key as it does before a status read. A driver whose keys come only from the global or system scope MUST run normally (for example git-lfs). When any driver has a key from a repository-controlled scope, when the installed git cannot report scopes and any filter driver is configured, or when the scope read fails or is malformed, the switch MUST NOT run and MUST be refused with a message saying that the repository defines its own file filters and that the switch can be made in the terminal; neutralizing such a driver during a switch is not allowed, because it would write unfiltered content into the working tree. Creating a branch at the current commit and switching to it changes no files, and deleting a branch checks out nothing, so neither MUST be refused for filter drivers; creating a local branch from a remote-tracking branch includes a switch and MUST be refused by the same rule, before any branch is created. A switch that needs missing objects of a partial clone MUST fail without network access and surface git's message. Branch names MUST be passed so that git cannot read them as options and MUST NOT be evaluated by a shell. Writes MUST run off the UI thread, MUST keep their output bounded, and MUST carry the root generation and, for SSH, the connection epoch; a result for a previous root or connection MUST NOT be applied, and a write that already started is not rolled back. A started write MUST NOT be killed at a time limit, because that could leave a stale `.git/index.lock` or a half-checked-out working tree: after a reasonable time Made MUST show the operation as still running, no other branch write MUST start meanwhile, and when git finishes its result, success or git's message, MUST be shown and the branch list re-read. A local write still running when the app quits MAY be abandoned only by stopping git and all of its child processes, and Made then reports nothing further. For an SSH workspace, quitting or detaching the client MUST leave the server-side write running under the SSH-07 lease, and its outcome MUST be reflected by the branch list at the next attach. A remote write whose connection drops keeps the unknown-outcome rule of SSH-04.
+
+The hardened git runner MUST NOT use a bare repository for any read or write, locally or through the remote helper, whatever the version of git. Before git starts Made MUST look for the repository where git does: from the folder upwards, within one filesystem where git tells them apart, at each folder a `.git` first and then the folder itself. When that finds a folder that is or looks like a git directory itself, and that is neither the `.git` of a working tree nor what git keeps in one for a linked worktree or a submodule, a read MUST be unavailable and a write MUST be refused with a reason that names the folder, with git not started. A folder that does not name a branch or commit the way a git directory does stays part of the working tree around it.
+
+#### Scenario: Repository hooks never run
+
+- Given a repository whose hooks directory and a locally configured hooks path both contain `post-checkout`, `reference-transaction` and `pre-commit` hooks that write a marker file, and Made started with `GIT_DIR` and `GIT_CONFIG_GLOBAL` set in its environment
+- When the user switches, creates and deletes branches from the branch list, locally and on an SSH host
+- Then no hook runs and no marker is written, no inherited `GIT_*` variable reaches git, and each operation still completes or is refused by git
+
+#### Scenario: Config-defined hooks never run
+
+- Given a repository whose configuration defines `hook.post-checkout.command` and `hook.reference-transaction.command` that write a marker file, with a git that supports configured hooks, and a second case where Made cannot determine or disable the configured hooks
+- When the user switches, creates and deletes branches from the branch list, locally and on an SSH host
+- Then in the first case no configured hook runs and no marker is written and each operation completes or is refused by git, and in the second case each write is refused with a reason and nothing is written
+
+#### Scenario: Repository-defined filters refuse the switch
+
+- Given a repository with a local-scope filter driver whose `smudge` command writes a marker file
+- When the user switches branch, chooses a remote-tracking branch with no local counterpart, then creates a branch with `Create new branch…` and deletes a merged branch
+- Then the switch and the remote-tracking choice are refused with the file-filters message, no local branch is created for the remote-tracking choice, no marker is written and the working tree is unchanged, and create and delete succeed
+
+#### Scenario: Global LFS switch works
+
+- Given git-lfs configured only in the global scope and a branch with LFS-tracked files
+- When the user switches to that branch
+- Then the switch succeeds and LFS-tracked files hold their real content
+
+#### Scenario: Old git and unreadable scopes
+
+- Given git older than 2.26 with a global git-lfs filter configured, then the same git with no filter configured, then a git whose scope read fails
+- When the user switches branch in each
+- Then the first and third are refused with the file-filters message and nothing changes, and the second switches normally
+
+#### Scenario: Partial clone and submodules
+
+- Given a partial clone whose target branch needs missing objects, and a repository with `submodule.recurse` enabled and a submodule whose recorded commit differs between branches
+- When the user switches branch in each
+- Then the first fails with git's message and no network transport is attempted, and the second switches without fetching, updating or checking out the submodule
+
+#### Scenario: Embedded bare repository is not used
+
+- Given a working tree that holds a bare repository, one whose `.git` is empty or is no repository, one whose objects are elsewhere and one in a worktree inside another `.git`, a folder inside a bare repository, a folder that only looks like one, a linked worktree inside a bare repository, and a git that knows `safe.bareRepository` and one that does not
+- When Made reads the branches of each and the user creates and switches branches there
+- Then the bare repositories and what lies in them show no branches and take no write with either git, the folder that only looks like one shows the branches of the working tree around it, and the linked worktree works
+
+#### Scenario: Stale write results
+
+- Given a branch switch in flight
+- When the explorer root changes, or the SSH connection is lost and reconnects, before it completes
+- Then its result is not applied to the new root or connection, and the head line shows the state read afterwards
+
+### Requirement: Git view discard actions
+
+While the git view is showing, each file row in "Changes", "Staged Changes" and "Untracked" MUST offer an Undo action, except the rows this requirement excludes; rows in "Merge Changes" and directory rows MUST NOT offer it. The Undo action MUST be an icon button at the row's right, immediately before the status dot, shown only while the pointer is over the row or keyboard focus is on the row or on the button. It MUST be reachable by Tab from its row, have a target of at least 24×24, and show keyboard focus unclipped with the look and motion `Branch list row states` gives the trash, check and x buttons (its glyph in `TEXT_PRIMARY`, the x's in `ERROR`, the check's in `ACCENT`). Its tooltip and accessible name MUST say what it does: `Discard changes to {name}` in "Changes", `Unstage {name}` in "Staged Changes" and `Delete {name}` in "Untracked", with `{name}` sanitized. While it is shown, the path text MUST truncate before it rather than be covered. Activating it MUST NOT activate the row: no diff or file view opens and the left surface is unchanged.
+
+Undo MUST mean, per section:
+
+- "Changes": the working-tree file is restored to its staged content (the index version, which equals the last commit's version when nothing is staged for it); a path deleted in the working tree is recreated. The index and every other path are unchanged. The discarded working-tree edits cannot be recovered by Made.
+- "Staged Changes": the path is unstaged: its index entry returns to the last commit's version, for a staged rename both the new and the previous path are unstaged, and for a staged copy only the new path is, so a change staged for the copied file keeps its own row; a rename or copy with one side outside the explorer root is skipped, as this requirement states below. The working tree MUST NOT change: a staged addition becomes untracked, a staged deletion becomes an unstaged deletion, and staged content stays in the working-tree file. In a repository with no commits, unstaging removes the path from the index and keeps the working-tree file.
+- "Untracked": the file is deleted from the working tree. On a local workspace whose location has a usable trash it MUST move to the trash under the trash rules of `Explorer File Operations`; otherwise, and on every SSH workspace, it MUST be deleted permanently under the permanent-deletion rules there, a symlink being removed as the link. An untracked file is never recoverable from git, so a permanent deletion always needs the confirmation that states permanence. Folders that the deletion leaves empty MUST be kept.
+
+A file listed in both "Staged Changes" and "Changes" MUST keep both meanings independently: Undo on its "Changes" row discards only its unstaged edits and leaves its staged change and its "Staged Changes" row; Undo on its "Staged Changes" row unstages the staged change and leaves the working-tree file, with both changes, as one "Changes" row. A "Changes" row of a submodule, or of a path recorded only as intended to add, MUST NOT offer Undo, because restoring it would need to enter the submodule or the index holds no content for it; a "Staged Changes" row of a submodule MAY be unstaged. When the working-tree file of a "Staged Changes" row is missing, its staged content exists only in the index, and its confirmation MUST say that the staged content will be lost.
+
+Activating Undo MUST replace it in that row with a check icon button (`Confirm`) and an x icon button (`Cancel`), keeping the row geometry, and MUST replace the row text with a question whose action words stay visible because the name truncates first: `Discard changes to {name}?`, `Unstage {name}?`, `Move {name} to Trash?` (`Recycle Bin` on Windows) or `Delete {name} permanently?`. While the trash usability is being determined the question MUST be neutral, `Delete {name}?`, naming neither the Trash nor permanence. The `Confirm` tooltip MUST add `This cannot be undone.` for a discard of "Changes" and for a permanent deletion, and `The staged content will be lost.` for a staged row whose working-tree file is missing. When the row's file is open in the tab's file view with unsaved edits and the action changes or removes the working-tree file ("Changes" and "Untracked"), the row MUST also show `unsaved edits` after the question, and the `Confirm` tooltip MUST say that the open document keeps its unsaved edits. Cancel, Escape, or moving focus out of the row MUST restore the row with nothing changed. While the trash usability of an untracked row is being determined, or the state of the file is being recorded as this requirement states below, `Confirm` MUST be disabled; when the trash is found unavailable only after `Move {name} to Trash?` was confirmed, nothing MUST have been removed and the row MUST ask `Delete {name} permanently?` instead.
+
+While the git view shows at least one row that offers Undo, the explorer header MUST show an `Undo all changes` icon button, with that tooltip and accessible name, immediately before the Explorer and Source Control view icons; it MUST be absent otherwise and MUST NOT be a text action. While it is shown, the head line of `Git view head label` MUST truncate before it, as it does before the view icons, keeping its full text available on hover, so the button never covers or clips the head line. Activating it MUST open a confirmation dialog owned by the workspace, titled `Undo all changes?`, that lists per section the number of rows and what will happen: "Changes" restored to their staged content, "Staged Changes" unstaged with their content kept in the working tree, "Untracked" moved to the Trash or deleted permanently (with both counts when both apply), and the number of rows left unchanged ("Merge Changes", directory rows and rows without Undo). It MUST state that discarded changes cannot be recovered whenever it includes "Changes" rows or permanent deletions, MUST name each affected file that is open with unsaved edits and say that the editor keeps them, and MUST offer `Undo All` and `Cancel`, with Escape choosing Cancel. While the trash usability, the checks of `Hardened git discard writes` or the recording of the files' states are pending, it MUST show `Undo All` disabled in its place and its text MUST be neutral about the Trash and permanence. When those checks refuse a working-tree restore and the dialog includes "Changes" rows, it MUST show the refusal reason and offer only `Cancel`.
+
+`Undo All` MUST act only on the rows listed when it was confirmed, in this order: restore the "Changes" rows, then unstage the "Staged Changes" rows, then delete the "Untracked" rows. Staged content therefore survives as unstaged changes in the working tree, and a file that becomes untracked because it was unstaged MUST NOT be deleted. A step that fails MUST stop the later steps; a path that is skipped under this requirement or `Hardened git discard writes` is not a failed step, and the other paths and later steps continue, except that a path whose restore was skipped, or which git reported as written but is still listed as changed, MUST NOT be unstaged by the same Undo all (with it the other path when it belongs to a staged rename), and the result MUST say that its unstage was skipped for that reason. Whatever was already written stays done, including the part of a step that completed before it failed. An untracked file whose move to the trash fails as unavailable MUST be kept and reported, because nothing is deleted permanently without a confirmation that states permanence.
+
+The result of every discard, whether it succeeded, was refused, failed, or stopped partway, MUST say what was done, what was skipped and what was not attempted, with a plain reason for each skip and git's sanitized, bounded message for a failure or as a warning of a write that completed, for a single row as well as for an Undo all; an Undo all MUST say so per section. What was done MUST be decided by reading status again once after each step that wrote (the restores, or the unstages, of one discard), also when git reported success, and never from git's success or failure alone; a path git reported as written that is still listed as changed MUST be reported as such, and a path whose outcome Made cannot establish MUST be reported as unknown, never as done or unchanged. The paths Made names in results and reasons MUST lie inside the explorer root; git's own message is exempt. A long list MAY be shown as counts with the first names.
+
+Before writing, Made MUST re-read status with the hardened reads and act only on paths still in their confirmed section state; a path whose state changed MUST be skipped and reported. An untracked file MUST still be untracked and not ignored when its group is checked, as `Hardened git discard writes` states, and a directory that git lists MUST NOT count as the file of a row. When a confirmation for a "Changes" or "Untracked" row opens, per row or for Undo all, Made MUST record the state of each working file it would replace or delete: its identity, size, modification time and permission bits (file attributes on Windows), its status-change time where the platform has one, its content when it is at most 2 MiB, or that it does not exist. Immediately before the write or deletion, a path whose state differs, or cannot be read, MUST be skipped with the reason `changed since you asked` (or that it could not be read), so a program writing files while the question is open loses nothing. Over SSH the server MUST record the state and check it. Asking again records the state anew. A discard acts only on the ordinary case: whatever `Hardened git discard writes` or this requirement does not plainly allow MUST be skipped, unchanged on disk and in the index, with a reason that says it can be done in the terminal. Only paths under the explorer root are acted on. A staged rename or copy with one side outside the explorer root, in either direction, MUST be skipped with that reason, although the git view lists its inside half as an ordinary addition or deletion. A path that is both staged and untracked, such as a file removed from the index but kept on disk, MUST keep both rows and both meanings: the untracked record MUST NOT hide the staged one, its "Staged Changes" row MUST be undoable, and in an Undo all its "Untracked" row MUST be skipped and reported, because the unstage made the file tracked again. Undo MUST act on the file whose exact name git reported, byte for byte, even when that name is not valid text and is shown sanitized; when the exact name cannot be carried to where the discard runs, the row MUST NOT offer Undo. A discard MUST run only on that explicit, confirmed user action in the owning tab and off the UI thread.
+
+While a discard runs, its row, or the `Undo all changes` button, MUST show a busy state; Made MUST NOT start another discard or a branch operation in that tab, and MUST NOT start a discard while a branch operation of that tab runs; every other Undo button, the `Undo all changes` button and the branch-list actions MUST be disabled meanwhile, and the UI MUST stay responsive. This MUST hold for whatever write is really running for the tab, also one that started under a root the tab has since left, and one that still runs on the server after a reconnect, until that write ends. A confirmed step that waits for another write to end MUST run only for the repository and root it was confirmed for; when the tab shows another by then, it MUST be dropped and nothing written. A running discard MUST NOT be cancelled or killed by a time limit: after a reasonable time it MUST show that it is still running, and its result MUST be shown when it finishes. On success the rows update through the existing live updates. An internal failure of a discard MUST NOT leave it shown as running or keep later writes blocked: once no git process of it is running, the controls MUST be enabled again, its outcome MUST be reported as unknown and status MUST be read again. A refusal, skip or failure MUST appear in its row while that row is visible, and otherwise as one dismissible notice in the explorer card carrying the sanitized reason.
+
+A discard MUST NOT save, reload or discard a document's unsaved edits. After a discard, a clean file view of an affected file MUST refresh, or show the unavailable-file message for a deleted file, under `File View and Editing`; a document with unsaved edits MUST keep them and show the disk-change notice, or the file-no-longer-exists notice, under `Unsaved Edits Protection`; and an open diff of an affected change MUST update or show `No changes` under `Git change diff view`. The Open workspace screen and the diff view MUST NOT offer Undo.
+
+#### Scenario: Undo actions appear on hover and focus
+
+- Given the git view lists a modified file in "Changes", a staged file in "Staged Changes", an untracked file in "Untracked", a conflicted file in "Merge Changes" and an untracked directory row
+- When the user hovers each row, and then moves keyboard focus to each row and presses Tab
+- Then the Changes, Staged and Untracked rows show an Undo button before their status dot named `Discard changes to {name}`, `Unstage {name}` and `Delete {name}`, Tab reaches it with its glyph colored and unclipped, and the conflicted and directory rows show none
+
+#### Scenario: Undo button does not open the diff
+
+- Given a modified file row in "Changes" with no diff open
+- When the user activates its Undo button and then Cancel
+- Then no diff or file view opens, the left surface is unchanged, and the file is unchanged
+
+#### Scenario: Discard a modified file
+
+- Given a tracked file with unstaged edits and no staged change
+- When the user activates its Undo, sees `Discard changes to {name}?` with a `Confirm` tooltip ending `This cannot be undone.`, and confirms
+- Then the working-tree file equals its last committed version, its "Changes" row disappears, and no other file or the index changed
+
+#### Scenario: Discard recreates a deleted file
+
+- Given a tracked file deleted in the working tree and listed in "Changes" as deleted
+- When the user confirms its Undo
+- Then the file is recreated with its staged content and the row disappears
+
+#### Scenario: Unstage keeps the working tree
+
+- Given a staged modification, a staged addition, a staged deletion and a staged rename `old.txt` to `new.txt`
+- When the user confirms Undo on each "Staged Changes" row
+- Then the modification's working-tree file is unchanged and listed in "Changes", the addition is listed in "Untracked" with its content intact, the deletion is listed in "Changes" as deleted, the rename leaves `new.txt` untracked and `old.txt` listed as deleted in "Changes", and no working-tree byte changed
+
+#### Scenario: Partially staged file
+
+- Given a file with one staged change and one unstaged change, listed in "Staged Changes" and "Changes"
+- When the user confirms Undo on its "Changes" row, and in a second identical case confirms Undo on its "Staged Changes" row
+- Then in the first case the working-tree file holds only the staged change, its "Changes" row disappears and its "Staged Changes" row remains; in the second the index matches the last commit, the working-tree file still holds both changes, and the file is listed only in "Changes"
+
+#### Scenario: Staged content that exists only in the index
+
+- Given a staged addition whose working-tree file was then deleted
+- When the user activates Undo on its "Staged Changes" row
+- Then the `Confirm` tooltip says that the staged content will be lost, and confirming removes the path from the index
+
+#### Scenario: Excluded rows
+
+- Given a submodule whose checked-out commit differs from the index in "Changes", the same submodule change staged in "Staged Changes", a path added with intent to add, and a conflicted path
+- When the user inspects each row
+- Then the submodule and intent-to-add "Changes" rows and the conflicted row offer no Undo, and the staged submodule row offers Undo that unstages it without entering the submodule
+
+#### Scenario: Delete an untracked file to the trash
+
+- Given a local workspace whose location has a usable trash and an untracked file `scratch.log`
+- When the user activates its Undo, sees `Move scratch.log to Trash?`, and confirms
+- Then the file is in the operating system's trash, its row disappears, and git was not used to delete it
+
+#### Scenario: Permanent deletion of an untracked file
+
+- Given an untracked file on an SSH workspace, and the same file on a local workspace whose location has no usable trash
+- When the user activates its Undo
+- Then the row asks `Delete {name} permanently?` with a `Confirm` tooltip ending `This cannot be undone.`, nothing is removed before Confirm, and Confirm deletes it permanently (on the server for SSH)
+
+#### Scenario: Trash found unavailable after confirming
+
+- Given a local untracked file whose trash usability is unknown and whose move to the trash fails as unavailable
+- When the user confirms `Move {name} to Trash?`
+- Then nothing is removed, the row asks `Delete {name} permanently?`, and the file is deleted only after that confirmation
+
+#### Scenario: Untracked folder of files
+
+- Given an untracked folder `gen/` holding `a.txt` and `b/c.txt`, each listed as its own "Untracked" row, and an untracked folder holding its own git repository listed as a directory row
+- When the user undoes `gen/a.txt` and `gen/b/c.txt`, and inspects the directory row
+- Then both files are removed, the folders `gen/` and `gen/b/` are kept, and the directory row offers no Undo and is not deleted
+
+#### Scenario: Inline confirmation cancels
+
+- Given a row showing its inline confirmation
+- When the user activates Cancel, then starts again and presses Escape, then starts again and moves focus to another row
+- Then each time the row returns to its normal state and nothing changes
+
+#### Scenario: Discard of a file open without unsaved edits
+
+- Given a modified file open in the file view with no unsaved edits
+- When the user confirms Undo on its "Changes" row
+- Then the row shows no `unsaved edits` text, and the file view shows the restored content within 1 second
+
+#### Scenario: Discard of a file open with unsaved edits
+
+- Given a modified file open in the file view with unsaved edits, and an untracked file open with unsaved edits
+- When the user activates Undo on each row, reads the confirmation and confirms
+- Then each question shows `unsaved edits` and its `Confirm` tooltip says the document keeps them, the first document keeps its edits and shows the disk-change notice with Reload and Keep my edits, the second keeps its edits and shows that the file no longer exists, and neither document is saved
+
+#### Scenario: Open diff after a discard
+
+- Given the diff of a modified file's "Changes" row is open
+- When the user confirms Undo on that row
+- Then the diff shows `No changes`
+
+#### Scenario: Undo all with mixed sections
+
+- Given two modified files in "Changes", one of them open with unsaved edits, one staged addition, one partially staged file, three untracked files on a local workspace with a usable trash, and one conflicted file
+- When the user activates `Undo all changes`, reads the dialog, and chooses `Undo All`
+- Then the dialog lists "Changes" 3 restored to their staged content, "Staged Changes" 2 unstaged with content kept, "Untracked" 3 moved to the Trash, and 1 row left unchanged, states that discarded changes cannot be recovered, and names the open file with unsaved edits; afterwards the modified files match their staged content, the partially staged file holds its staged change as an unstaged change, the staged addition is untracked and was not deleted, the three untracked files are in the trash, and the conflicted file is unchanged
+
+#### Scenario: Skipped restore keeps its staged change
+
+- Given a partially staged file and a staged rename whose new file has unstaged edits, the restore of each being skipped because its staged content is not available locally, and another partially staged file that can be restored
+- When the user confirms `Undo All`, locally and on an SSH host
+- Then the two skipped files keep their working-tree content and their staged changes, both paths of the rename included, the result says that their restore was skipped and their unstage was skipped because of it, and the other file is restored and unstaged
+
+#### Scenario: Undo all on an SSH workspace states permanence
+
+- Given an SSH workspace with one modified file and two untracked files
+- When the user activates `Undo all changes`
+- Then the dialog says the two untracked files will be deleted permanently on the server and that discarded changes cannot be recovered, and Cancel and Escape leave everything unchanged
+
+#### Scenario: Undo all stops at a failed step
+
+- Given "Changes", "Staged Changes" and "Untracked" rows, and a stale `index.lock` that makes the restore fail
+- When the user confirms `Undo All`
+- Then git's message is shown, nothing is unstaged or deleted, and the result says that no section was undone
+
+#### Scenario: State changes between confirmation and write
+
+- Given an untracked file listed in "Untracked" and a modified file listed in "Changes"
+- When the user opens the inline confirmation of each, then stages both files in the terminal, then confirms each
+- Then the untracked file is not deleted, the modified file's index and working tree are unchanged by Made, and Made reports for each, in its row or in the explorer-card notice, that the change is no longer as confirmed
+
+#### Scenario: One write at a time
+
+- Given a discard is running
+- When the user tries another Undo, `Undo all changes` and a branch switch, and later starts a branch switch and then tries an Undo while it runs
+- Then no second write starts, the controls are disabled while a write runs, and the UI stays responsive
+
+#### Scenario: Write gate after a root change
+
+- Given a discard of one root still running while the explorer moves to another root of the same tab
+- When the user tries an Undo, `Undo all changes` and a branch switch in the new root
+- Then none of them starts until the running write has ended, the controls are disabled meanwhile, and the old root's result is not applied to the new one
+
+#### Scenario: Held confirmed step of another repository
+
+- Given a confirmed Undo all step that waits for a branch switch to end, and a root change to another repository meanwhile
+- When the branch switch ends
+- Then the step is dropped, nothing is written in either repository, and the controls are enabled again
+
+#### Scenario: Warning of a single row
+
+- Given a "Changes" row whose restore succeeds while git prints a warning, such as from a global filter
+- When the user confirms its Undo
+- Then the row is reported as done with git's sanitized warning, in the row while visible and otherwise in the explorer-card notice
+
+#### Scenario: Neutral wording while the trash is probed
+
+- Given an untracked row and an Undo all whose trash usability is not known yet
+- When the user opens the question and the dialog
+- Then the row asks `Delete {name}?` and the dialog names neither the Trash nor permanence, `Confirm` and `Undo All` are shown disabled in their place, and once the usability is known the wording states what will happen and the control becomes active after the arming delay
+
+#### Scenario: Server write still running after a reconnect
+
+- Given a discard running on an SSH host when the connection is lost
+- When the client reconnects while it still runs, and the user tries an Undo and a branch switch, and later it ends
+- Then the controls stay disabled with the still-running state, no second write starts, and when it ends the git view shows its effect and the controls are enabled again
+
+#### Scenario: Closing a tab or quitting during a remote discard
+
+- Given, on an SSH host, a running restore of an Undo all, and separately an untracked deletion of many files
+- When the user closes the tab or quits the app while each runs, and attaches again before the lease ends
+- Then the git write finishes and the later steps were not started, the deletion stopped between two files with the deleted ones gone and every other file untouched, the close reports that a write continues only for the git write, and the git view shows the state read from the server
+
+#### Scenario: Lease ends during a remote discard
+
+- Given a restore still running on the server when the SSH-07 lease ends
+- When the lease ends
+- Then git and all its child processes are stopped, no later step starts, and the next attach shows the state read from the server
+
+#### Scenario: A large remote Undo all does not delay the terminal
+
+- Given an SSH workspace with an Undo all over tens of thousands of paths and a terminal in which the user types
+- When the Undo all is asked, recorded, sent and answered
+- Then typed keys reach the remote terminal and its output shows as without the transfer, and the dialog stays responsive
+
+#### Scenario: Remote transfer limits
+
+- Given an SSH workspace and an Undo all larger than the transfer bound, and one whose transfer is cut off before its last part
+- When the user opens the dialog and confirms each
+- Then the first shows a reason and only `Cancel` with nothing written, and the second is dropped with nothing written and reported as not done
+
+#### Scenario: Slow discard completes
+
+- Given an Undo all on a large working tree that runs far longer than usual
+- When the user waits
+- Then git is never killed at a time limit, after a reasonable time the button shows the discard as still running, and its result is shown when git finishes
+
+#### Scenario: No discard outside the git view rows
+
+- Given an open diff, the Open workspace screen and the file tree
+- When the user inspects them by pointer and keyboard
+- Then no Undo, discard, unstage or revert action exists there
+
+### Requirement: Hardened git discard writes
+
+Every git write of `Git view discard actions`, restoring the working-tree files of "Changes" rows and unstaging "Staged Changes" rows, locally or through the remote helper, MUST be hardened exactly as `Hardened git branch writes` requires of branch writes, except where this requirement says otherwise: the configuration overrides and child-environment rules of `Hardened read-only git reads`, with git's normal locks; repository hooks, including hooks defined in git configuration, never run, and the write is refused with a reason and nothing is written when the configured hooks cannot be determined or disabled; submodule recursion disabled; no credential prompt and no editor; no `GIT_REDIRECT_*` variable inherited and every transport disallowed, for every process of the hardened runner, as `Hardened read-only git reads` requires, including transports the repository's configuration allows; an unstage that needs missing objects of a partial clone fails without network access and surfaces git's message, while a restore follows the missing-content rule below; off the UI thread with bounded output, carrying the root generation and, for SSH, the connection epoch, a result for a previous root or connection not being applied; never killed at a time limit, shown as still running after a reasonable time; a local write still running at quit MAY be abandoned only by stopping git and all its child processes, after which Made reports nothing further; an SSH restore or unstage that git has started finishes on the server under the SSH-07 lease when the tab is closed, the app quits or the connection drops, is never killed before the lease ends, and its outcome is reflected by the git view at the next attach, while steps of an Undo all not yet started stay unstarted; a server-side deletion of untracked files stops between two files when the tab is closed or the app quits, what was deleted staying deleted and the rest untouched, and continues under the lease when only the connection drops; when the lease ends a git write still running is stopped with all its child processes; and the unknown-outcome rule of SSH-04 when the connection is lost.
+
+Restoring working-tree files writes file content through git's checkout conversions, so it MUST apply the filter rule of a branch switch: before the write Made MUST read the scope of every `filter.<driver>.*` key; a driver whose keys come only from the global or system scope MUST run normally (for example git-lfs); when any driver has a key from a repository-controlled scope, when the installed git cannot report scopes and any filter driver is configured, or when the scope read fails or is malformed, the restore MUST NOT run and MUST be refused with `This repository defines its own file filters, so Made will not discard changes here. You can discard them in the terminal.`, writing nothing. Unstaging changes only the index and writes no working-tree file, so it MUST NOT be refused for filter drivers; it MUST neutralize repository-scoped drivers, or every driver on git without scope support, as a status read does, so that no repository-defined filter runs, and it MUST fail closed when the driver scopes cannot be read, as a status read does.
+
+Paths MUST be passed to git as literal paths after an end-of-options separator, never interpreted as pathspec patterns, options or shell text, so each write acts on exactly the listed paths. Git MUST NOT compose, decompose or otherwise change a name a discard gives it, whatever the repository or platform defaults, so the bytes git reported are the bytes it acts on, including names with `*`, `?`, `[`, `:`, a leading `-`, spaces, newlines or non-UTF-8 bytes; an Undo all MUST act on any number of paths without being limited by the command-line length; over SSH its request is limited only by a documented transfer bound, of at least 100,000 paths, beyond which it MUST be refused with a clear message and nothing written. A list of paths or objects given to git MUST be complete before that git process starts, so an interruption can never make git act on a shortened list or a shortened name. Every read a discard needs, including the status re-read, the staged-entry and object-presence reads, the driver-scope read and the configured-hook read, MUST be hardened as `Hardened read-only git reads` requires, with lazy fetching off. The status re-read MUST be read whole; when it exceeds its bound, is malformed or fails, the discard MUST be refused with a clear message and nothing written, never run on a partial list.
+
+A discard MUST NOT change or remove anything that was not confirmed, in particular anything git itself would remove or include for a listed path. Each of the following MUST be skipped and reported with its reason, unchanged on disk and in the index, whichever way the paths are given to git:
+
+- Restore or untracked deletion, name not exact: some component of the path does not exist on disk under exactly the listed name, byte for byte, while the filesystem finds an entry for it (a name that differs by letter case, Unicode normalization or a short name). A component is acceptable when its exact entry exists, or, for a restore, when the filesystem finds no entry for it at all.
+- Restore or untracked deletion, same file under another name: another tracked path, or another path git lists, names or could name the same file through the filesystem's rules. Two paths that have the same file identity while the file has a single link are such a case even when each has its own exact entry. A hard link, with several links and each name its own exact entry, is not. Two paths of one request that do so MUST both be skipped.
+- Any write, names that collide when folded: a path to be written, one of its parents, or something beneath it equals a different tracked path, path of the request, or parent of one after full Unicode case folding and normalization (so `ß` equals `ss` and the `fi` ligature equals `fi`), although their exact names differ, for example the symlink `a` beside `A/x`. Both MUST be skipped, confirmed or not, except where both exist on disk as different files or different folders, each under its own exact entry, and neither is a parent of the other when folded. The two paths of a staged rename that differ only this way, such as a rename that changes only letter case, collide and MUST be skipped as a pair.
+- Not a plain file: for a restore, what exists at the path is anything other than a regular file or a symlink; for an untracked deletion, anything other than a regular file or a symlink, or nothing. A directory (whatever it holds), FIFO, socket, device, junction or other reparse point is neither.
+- Restore or untracked deletion, blocked parent: a parent folder of the path inside the working tree exists and is not a real directory, such as a file, symlink, junction or other reparse point, or lies on another device than the top level of the working tree, such as a mounted folder. For a restore an absent parent is allowed and is recreated.
+- Restore or unstage, other entries above or beneath: at a parent path of a path to be written, or beneath it, there is an index entry of any kind (staged, unmerged, intent-to-add or unchanged) or, for an unstage, also a staged deletion or the previous path of a rename or copy, that is not itself confirmed and acted on in the same step. When all of them are confirmed and acted on in that step, all are undone, each once. Skipping a path makes it unconfirmed for the paths above and beneath it. A restore writes only what the index holds, so a staged deletion above or beneath it does not stop it.
+- Restore or untracked deletion, changed since asked: the file is not as recorded when the confirmation opened, under `Git view discard actions`.
+- Restore or unstage, git's own folder: some component of the path is `.git`, or a name that a filesystem could read as `.git` (letter case, trailing dots or spaces, a short name, an alternate stream, ignored characters), which an ordinary index never holds. This holds also when the folder does not exist yet.
+- Any write or untracked deletion on a Windows host, name read differently: some component of the path ends with a dot or a space, contains a colon or a backslash, or is a reserved device name (such as `CON`, `NUL`, `COM1` or `LPT1`, with or without an extension). On every host, git's own protections against NTFS and HFS+ name tricks MUST be forced on for every git process of a discard, whatever the repository configures.
+- Unstage, previous path or deleted path in the index again: the previous path of a staged rename still has an index entry of any kind. The rename MUST be skipped as a pair. A staged deletion whose path is in the index again, staged or intent-to-add, MUST be skipped too.
+- Restore, missing content: the staged content of the path is not present in the local repository as file content (for example in a partial clone), or that cannot be determined, including when git answers for only some of the paths asked. The working-tree file MUST stay exactly as it was, and no network access is attempted.
+- Restore or unstage, special entries: the index entry is flagged assume-unchanged or skip-worktree or is unmerged; for a restore also when it is a submodule, is recorded only as intended to add (including when its file is missing on disk), or is absent. This holds even when the git view could not tell and offered Undo.
+
+The checks on disk, including the comparison with the recorded state, MUST be made on the machine that writes and repeated immediately before each git process that writes, and restores MUST be given to git in small groups, so that little time passes between a check and its write; the remaining window, until git reaches the path, is not closed. Untracked deletions MUST be made in groups of at most 64 files: for each group, before its first deletion, Made MUST read status again (with its filter-scope read) and repeat the alias and folded-name checks; these reads expire after a few seconds, after which the rest of the group MUST be read and checked again before its next file. Immediately before each file Made MUST repeat the checks of its exact name, its parents, its kind and its recorded state; when the reads of a group fail, every file of that group not yet deleted MUST be skipped with that reason, without reading again for each of them, and the other groups continue; a file that becomes tracked or ignored, or gets an alias, after the reads that apply to it is a remaining window like the one above. A discard request MUST be limited to the explorer root where it executes, and one that names a path outside it MUST be refused whole. When git completes but reports an error from a trusted global or system filter, its message MUST be shown as a warning beside what actually happened. When a restore did not complete and its file is missing, empty or otherwise changed, for example because a trusted `required` global filter failed, the result MUST say plainly which of these happened to the working-tree file, and MUST say that its staged content is intact only after reading that content succeeded; otherwise it MUST also say that its staged content could not be read. Deleting an untracked file is a filesystem deletion under `Explorer File Operations`, not a git write, and MUST NOT run `git clean` or any git write.
+
+#### Scenario: Repository hooks never run for a discard
+
+- Given a repository whose hooks directory and a locally configured hooks path contain `post-checkout`, `post-index-change` and `reference-transaction` hooks that write a marker file, configuration-defined hooks that do the same, and Made started with `GIT_DIR` and `GIT_INDEX_FILE` set
+- When the user restores a "Changes" row, unstages a "Staged Changes" row and runs Undo all, locally and on an SSH host
+- Then no hook runs and no marker is written, no inherited `GIT_*` variable reaches git, and each discard completes or is refused by git
+
+#### Scenario: Configured hooks that cannot be determined refuse the discard
+
+- Given a git with configuration-defined hooks where Made cannot determine or disable them
+- When the user confirms a restore and an unstage
+- Then each is refused with a reason and nothing is written
+
+#### Scenario: Repository-defined filters refuse a restore but not an unstage
+
+- Given a repository with a local-scope filter driver whose `smudge` and `clean` commands write a marker file, one modified file in "Changes" and one staged file
+- When the user confirms Undo on the "Changes" row, confirms Undo on the staged row, and opens `Undo all changes`
+- Then the restore is refused with the file-filters message and the file is unchanged, the unstage succeeds, no marker is written, and the Undo all dialog shows the file-filters reason with only Cancel
+
+#### Scenario: Global LFS restore works
+
+- Given git-lfs configured only in the global scope and a modified LFS-tracked file
+- When the user discards its changes
+- Then the file holds its real staged content, not pointer text
+
+#### Scenario: Old git and unreadable scopes
+
+- Given git older than 2.26 with a global git-lfs filter configured, then a git whose scope read fails
+- When the user confirms a restore and an unstage in each
+- Then each restore is refused with the file-filters message, the unstage on old git runs with every driver neutralized, and the unstage with a failed scope read is refused and writes nothing
+
+#### Scenario: Pattern-like and option-like file names
+
+- Given modified tracked files named `*.txt`, `a[1].txt`, `:x.md` and `-rf.txt`, and another modified file `b.txt`
+- When the user discards `*.txt`, then each of the others in turn
+- Then each discard restores exactly the named file, `b.txt` keeps its edits until its own discard, and no name is read as an option or pattern
+
+#### Scenario: Partial clone and submodules
+
+- Given a partial clone whose staged content for a restore needs missing objects, and a repository with `submodule.recurse` enabled and a staged submodule change
+- When the user restores the file and unstages the submodule
+- Then the restore is skipped with its file unchanged and the result says that its content is not available locally, no network transport is attempted, and the unstage changes only the index without entering the submodule
+
+#### Scenario: Something not replaceable in the place of a restored file
+
+- Given a tracked file `foo` deleted on disk with a directory in its place holding an untracked file, an ignored file and, in a second case, another git repository, and in further cases a FIFO, a socket and, on Windows, a junction in its place
+- When the user confirms Undo on the `foo` row, alone and in an Undo all with another modified file, with the path list read from git's input and with operands
+- Then `foo` is skipped with a reason that says it can be done in the terminal, whatever was in its place is unchanged, every file and the nested repository are byte-identical afterwards, and the other modified file is restored
+
+#### Scenario: Names that differ only for the filesystem
+
+- Given a case-insensitive or normalizing filesystem and, in turn, a tracked `foo` whose only entry on disk is `Foo`, a tracked name whose entry on disk has another Unicode normalization, an index with both `Foo` and `foo` where only `foo` exists on disk, tracked `A/f` and `a/f` of which one folder exists, and an untracked file that a tracked path also names
+- When the user confirms Undo on each listed row and an Undo all, with the path list read from git's input and with operands
+- Then every one of them is skipped with its reason, all files keep their content and their entry names, the untracked file is not deleted, and a modified file with an exact, unshared name is restored
+
+#### Scenario: Hard links with their own names
+
+- Given a modified tracked file that is a hard link of another file inside the root, each with its own exact entry, and separately two entries that show the same file identity with a link count of one
+- When the user confirms Undo on the row of one of each
+- Then the hard link is restored and the other name keeps its content, and the second is skipped with its reason; on a platform with a status-change time, when both names of a hard link are confirmed untracked files, the second is skipped as changed since asked after the first was deleted, because its link count and status-change time changed, and there, when both names of a hard link are confirmed "Changes" rows restored in different groups of one discard, the second is skipped the same way after the first was restored, while both are restored when they are in the same group
+
+#### Scenario: Folded names that collide with a parent
+
+- Given a tracked symlink `a` and a tracked `A/x`, tracked `straße/f` and `STRASSE` and tracked names that differ by a ligature, each changed and partly absent on disk, on any filesystem
+- When the user confirms Undo on each row and Undo all, with the path list read from git's input and with operands
+- Then every colliding path is skipped with its reason, unchanged on disk and in the index, and nothing is written through the symlink
+
+#### Scenario: Folders and files that differ only by case on a case-sensitive filesystem
+
+- Given a case-sensitive filesystem with the existing folders `Docs` and `docs` and the existing files `Makefile` and `makefile`, each holding or being a modified tracked file
+- When the user confirms Undo on each row and Undo all
+- Then every one of them is restored
+
+#### Scenario: Case-only rename
+
+- Given a staged rename of `readme.md` to `README.md`
+- When the user confirms Undo on its row and Undo all, with the path list read from git's input and with operands
+- Then it is skipped with a reason that says it can be done in the terminal, and the index and the working tree are unchanged
+
+#### Scenario: Parent on another device
+
+- Given a folder inside the working tree on which another filesystem is mounted, holding a modified tracked file and an untracked file, and an overlay filesystem where files but not folders report another device
+- When the user confirms Undo on each row
+- Then both files in the mounted folder are skipped with the reason and unchanged, and a modified file on the overlay filesystem is restored
+
+#### Scenario: Untracked deletion acts only on a plain file
+
+- Given untracked file rows that, after their confirmation opened, were replaced by a directory, another repository that git lists as a directory, a FIFO and a symlink
+- When the user confirms each, and an Undo all with another untracked file
+- Then none of the replacements is deleted, each is reported as changed or not a plain file, and the other untracked file is deleted
+
+#### Scenario: File changed while the question is open
+
+- Given open inline confirmations and an open Undo all for a modified file, an untracked file, a file missing on disk and a file larger than 2 MiB, locally and on an SSH host
+- When a program rewrites the modified and the large file, rewrites the untracked file with the same size and modification time, and creates the missing file, and the user then confirms
+- Then each is skipped with `changed since you asked`, except that a file that git no longer lists as confirmed is reported as such, every file keeps the program's content, untouched files of the same Undo all are done, and asking again acts on the new content
+
+#### Scenario: Restore beside a staged deletion
+
+- Given a staged deletion of `foo` with `foo/a` added and then edited, and in a second repository a staged addition of `foo`, then edited, over a staged deletion of `foo/a`
+- When the user confirms Undo on the "Changes" row in each
+- Then the file holds its staged content and the index is unchanged
+
+#### Scenario: Parent of a restored file is not a folder
+
+- Given tracked files `d/f` and `e/g` deleted on disk, with an untracked file in the place of folder `d` and, in the place of `e`, a symlink to a folder or, on Windows, a junction, and a tracked file `h/i/j` whose folders `h` and `h/i` were deleted
+- When the user confirms Undo on each row, with the path list read from git's input and with operands
+- Then `d/f` and `e/g` are skipped with the reason, the file `d`, the entry `e` and the folder it points to are unchanged, and `h/i/j` is recreated with its folders
+
+#### Scenario: Unconfirmed entries beneath an unstaged path
+
+- Given, in separate repositories, a staged deletion of `foo` with staged additions `foo/a` and `foo/b`, a staged deletion of `foo` with `foo/a` added with intent to add, a staged rename `foo` to `bar` with a staged addition `foo/x`, and an unconfirmed copy whose previous path lies beneath a confirmed path
+- When the user confirms Undo only on `foo`, only on `foo`, only on the rename, and only on that path, with the path list read from git's input and with operands
+- Then each is skipped with the reason that other entries are beneath it, and the index is unchanged
+
+#### Scenario: Unconfirmed entry above an unstaged path
+
+- Given a staged addition of the file `foo` over staged deletions of `foo/a` and `foo/b`
+- When the user confirms Undo only on `foo/a`, and later Undo all, with the path list read from git's input and with operands
+- Then the first is skipped with its reason and the staged addition of `foo` is unchanged, and the second unstages all three once with no working-tree byte changed
+
+#### Scenario: Everything beneath is confirmed
+
+- Given a staged deletion of `foo` with staged additions `foo/a` and `foo/b`
+- When the user confirms Undo all, with the path list read from git's input and with operands
+- Then all three are unstaged once with no error, `foo/a` and `foo/b` keep their content as untracked files and are not deleted, and the result reports all three as done
+
+#### Scenario: Staged removal of a file kept on disk
+
+- Given a tracked file removed from the index and kept on disk, listed in "Staged Changes" as deleted and in "Untracked"
+- When the user confirms Undo on its "Staged Changes" row, and in a second identical case confirms Undo all
+- Then in both cases the file is tracked again with its content on disk unchanged, and in the second its "Untracked" row is skipped and reported and the file is not deleted
+
+#### Scenario: Rename or copy across the explorer root
+
+- Given the explorer root is the subfolder `in` and, in separate cases, a staged rename `out/f` to `in/f` listed as an addition, a staged rename `in/g` to `out/g` listed as a deletion, and a staged copy of `out/o` to `in/c` listed as an addition
+- When the user confirms Undo on each row and in an Undo all, with the path list read from git's input and with operands
+- Then each is skipped with a reason that says it can be done in the terminal and names no path outside `in`, and the index and the working tree are unchanged for both sides
+
+#### Scenario: Staged copy
+
+- Given a repository where git reports a staged copy of `o` to `c`, both inside the explorer root, while `o` also has a staged modification
+- When the user confirms Undo on the `c` row, with the path list read from git's input and with operands
+- Then only `c` is unstaged and becomes untracked with its content intact, and the staged modification of `o` is unchanged
+
+#### Scenario: Request outside the explorer root
+
+- Given a discard request that names a path outside the explorer root
+- When the discard executes, locally and on an SSH host
+- Then it is refused whole and nothing is written
+
+#### Scenario: Missing content is never written
+
+- Given a modified file whose staged content is missing from a partial clone and another whose content is present, then a staged entry whose id names something that is not file content or is not a valid object id, then a git that stops answering after the first of several objects
+- When the user confirms Undo all in each, with the path list read from git's input and with operands
+- Then files with missing, wrong or unanswered content are byte-identical and reported as skipped with the reason, files git answered for as present are restored, and no network transport is attempted
+
+#### Scenario: Transports never run for a discard
+
+- Given a partial clone whose configuration allows a custom transport and whose remote uses it, a helper program for that transport on the search path that writes a marker, and a git that ignores `GIT_NO_LAZY_FETCH`
+- When the user restores a file whose content is missing, unstages a path and reads the git view
+- Then the helper never runs, no marker is written, the file is unchanged, and each operation completes, is skipped or is reported as failed
+
+#### Scenario: Flagged entries are skipped
+
+- Given files flagged assume-unchanged and skip-worktree, one with a staged change and one that status lists
+- When the user confirms Undo on each row
+- Then each is skipped with its reason, and its content, index entry and flag are unchanged
+
+#### Scenario: Submodule and intent-to-add refused when writing
+
+- Given a restore confirmed for a submodule path, for a path added with intent to add and then deleted on disk, and for a committed empty file deleted on disk
+- When the discard executes
+- Then the submodule and the intent-to-add path are skipped with their reasons, the submodule is not entered and no empty file is created, and the committed empty file is recreated
+
+#### Scenario: Path list is complete before git starts
+
+- Given a tracked file `abc` and a tracked folder `ab`, both with modified files, and Made interrupted while it prepares a discard of `abc` and other files, or ended while a path list exists
+- When preparation stops before the path list is complete, or the list cannot be written, and Made later starts again
+- Then no writing git process starts, nothing under `ab` changes, the discard is reported as not done where Made still runs, and no path list remains after the next start
+
+#### Scenario: Partly completed discard is reported truthfully
+
+- Given 2,000 confirmed unstages given to git as operands in several batches, where a lock appears after the first batch, and separately a restore where git fails after writing some files
+- When the discard ends
+- Then the result says which paths were done, which were skipped and why, which failed with git's message and which were not attempted, agreeing with the status read afterwards, and an Undo all starts no later step
+
+#### Scenario: Git's success or failure does not decide the result
+
+- Given a global non-required filter that prints an `error:` line while git writes the staged content and succeeds, a filter whose output still differs from the staged content so that the file stays listed, and a status read that fails after a write that succeeded
+- When the user confirms Undo on a file in each
+- Then the first is reported as restored with git's message as a warning, the second as written but still changed, and the third as unknown
+
+#### Scenario: Required filter fails during a restore
+
+- Given a global `required` filter that fails while git restores a modified file, first with the staged content readable and then, in a second case, with a staged object that can no longer be read, in an Undo all that also has "Staged Changes" rows
+- When the user confirms the Undo all in each
+- Then the result says plainly that the working-tree file was removed, in the first case that its staged content is intact and in the second that its staged content could not be read, the unstage and deletion steps are reported as not attempted, a restore that leaves the file empty or partly written is reported as that, and in the first case, once the filter works, Undo on its deleted row recreates the file
+
+#### Scenario: Very large or malformed status
+
+- Given a repository whose status exceeds the bound of the re-read, and one whose status output is malformed or cut short
+- When the user confirms any discard
+- Then it is refused with a clear message and nothing is written
+
+#### Scenario: Names that are not valid text
+
+- Given two modified files whose names differ only in bytes that are not valid text and are shown alike
+- When the user confirms Undo on the first, locally and on an SSH host
+- Then only the first is restored, and the second keeps its edits
+
+#### Scenario: Entries inside git's own folder are never written
+
+- Given a crafted index with entries `.git/hooks/post-checkout`, `sub/.GIT/config`, `.git./x` and, where the filesystem reads such a name as `.git`, a short-name or ignored-character variant, each listed as deleted or with a staged change, with `sub/` holding no such folder
+- When the user confirms Undo on each "Changes" and "Staged Changes" row and Undo all, with the path list read from git's input and with operands
+- Then each is skipped with its reason, no file, folder or index entry is created or changed there, no hook is added, and another modified file of the Undo all is restored
+
+#### Scenario: Names that Windows reads differently
+
+- Given, on Windows, changed entries and untracked files whose listed names end with a dot or a space, contain a colon or a backslash, or are `NUL`, `con.txt` or `COM1`, in the file name or in a folder
+- When the user confirms Undo on each row and Undo all, with the path list read from git's input and with operands
+- Then each is skipped with a reason that says it can be done in the terminal, and no other file, stream or device is opened, written or deleted
+
+#### Scenario: Name protections cannot be turned off
+
+- Given a repository whose configuration sets `core.protectNTFS` and `core.protectHFS` to false
+- When the user restores, unstages and runs Undo all
+- Then every git process of the discard runs with both protections on
+
+#### Scenario: Rename whose previous path is still tracked
+
+- Given a staged rename of `a` to `b` where `a` again has an index entry, staged or intent-to-add, and separately a staged deletion of `c` with a new intent-to-add entry for `c`
+- When the user confirms Undo on the rename and Undo all, with the path list read from git's input and with operands
+- Then the rename is skipped as a pair with its reason, a staged deletion of `c` that is in the index again as intent-to-add is skipped too, and the index entries of `a` and `b` and the working tree are unchanged
+
+#### Scenario: Untracked deletions in groups
+
+- Given 150 confirmed untracked files, where after the first group was deleted a program stages one of the second group, ignores another and gives a third an alias, and replaces a fourth with a folder just before it is reached
+- When the user confirms Undo all
+- Then the four are skipped and reported, every other file is deleted, in a second run where the reads of one group fail every file of that group is skipped with that reason and the other groups are deleted, and status and filter scopes are read once for each group of at most 64, and again when a group takes longer than the reads' lifetime, where a file staged meanwhile is skipped
+
+#### Scenario: Names are not composed for git
+
+- Given two modified tracked files whose names are the composed and decomposed forms of the same text, on a filesystem that keeps both, and a git set by default to compose names
+- When the user confirms Undo on the decomposed one, with the path list read from git's input and with operands
+- Then only the decomposed one is restored and the composed one keeps its edits
+
+#### Scenario: Permission change while the question is open
+
+- Given an open question for a modified file, then for an untracked file, whose permission bits a program changes before the user confirms
+- When the user confirms each
+- Then each is skipped with `changed since you asked` and its content and permissions are unchanged
+
+#### Scenario: Written but still changed file keeps its staged change
+
+- Given a partially staged file whose restore git reports as written but that stays listed as changed
+- When the user confirms `Undo All`
+- Then the result says so, the file is not unstaged, and its unstage is reported as skipped for that reason
+
+#### Scenario: Redirection variables are not inherited
+
+- Given Made started with `GIT_REDIRECT_STDIN`, `GIT_REDIRECT_STDOUT` and `GIT_REDIRECT_STDERR` set
+- When the user runs a restore, an unstage and an Undo all
+- Then no git process of the discard inherits any of them, and each acts on exactly the confirmed paths, and the git view, a diff, the branch list and a branch switch read and write with none of them either
+
+#### Scenario: Internal failure releases the write gate
+
+- Given a discard whose worker fails unexpectedly before, during and after its git process
+- When the failure happens
+- Then no other write starts while that git process still runs, the outcome is reported as unknown, status is read again, and afterwards a branch switch and another discard can start
+
+#### Scenario: Stale discard results
+
+- Given a discard in flight
+- When the explorer root changes, or the SSH connection is lost and reconnects, before it completes
+- Then its result is not applied to the new root or connection, and the git view shows the state read afterwards
+
+#### Scenario: Untracked deletion runs no git write
+
+- Given an untracked file and a repository whose hooks write a marker file
+- When the user deletes it through Undo
+- Then no git write and no `git clean` runs, no marker is written, and the file is removed under the explorer's trash or permanent-deletion rules
+
+### Requirement: Branch list row states
+
+Rows of the branch list of `Branch switcher`, including the current branch row and `Create new branch…`, MUST NOT paint a border, outline or focus ring in any state. At rest a row MUST paint no fill; the current branch MUST be marked only by its check glyph, its `Current branch` tooltip and its primary text color. Pointer hover MUST use the `BG_HOVER` fill. Keyboard focus on a row MUST use the inset `BG_SELECTED` fill with `TEXT_PRIMARY` text, the treatment of explorer tree rows, and a row that is both hovered and focused MUST show the focus treatment, so keyboard focus is always visible and distinct from hover without relying on hue alone. The row's inline delete confirmation MUST keep the row's fill while it shows. Every fill MUST lie fully inside the list's visible area, so no edge of it is clipped when the list scrolls or the row is first or last. The trash, check and x icon buttons inside a row MUST paint no fill and no outline: their glyph takes a color while the pointer is on them, or once the keyboard is moved onto them (Tab or an arrow), `ERROR` for the trash and the x, `ACCENT` for the check once it acts; the focus a confirmation gives its check by itself does not color it. They slide in from the right over about 0.16 s and fade out in place; only the glyph moves, and a button that fades out takes no input.
+
+#### Scenario: Current branch row has no border
+
+- Given the branch list opened with `main` current and keyboard focus not on any row
+- When the list is painted, scrolled and the pointer rests outside it
+- Then no row, including `main`, shows a border, outline or ring, `main` shows only its check glyph and primary text, and no row has a fill
+
+#### Scenario: Keyboard focus is visible without a ring
+
+- Given the branch list opened by keyboard
+- When the user moves focus with Up and Down to the current row, the first row, the last row while the list scrolls, and `Create new branch…`
+- Then the focused row shows the inset `BG_SELECTED` fill with primary text and no ring, the fill is never clipped, and a hovered unfocused row shows the `BG_HOVER` fill instead
+
+#### Scenario: Icon buttons in a row are told by color
+
+- Given a non-current branch row focused by keyboard
+- When the user tabs to its trash button, activates it, and tabs between check and x
+- Then each icon button the keyboard moved onto shows its glyph in its color with no ring and no fill, the check the confirmation focused by itself stays uncolored until the pointer is on it, and the row keeps its fill
+
+### Requirement: Confirming controls
+
+A control that confirms an Undo of `Git view discard actions` (the row's check and the dialog's `Undo All`), the check of a branch-list row's delete confirmation in `Branch switcher`, and the delete action of the explorer's delete dialog in `Explorer file operation presentation` MUST NOT act on an action meant for what was shown before. It MUST keep a fixed place while its question changes, and it MUST become active only about 500 milliseconds after the question text, whether the action is offered, or its place last changed, which includes when the question first appears and each time it reappears; until then it MUST stay inactive and be shown as such. Changes that come from the waiting itself, or from hovering, focusing or pressing the control, MUST NOT restart the delay. In the explorer's delete dialog the delete action is absent, not disabled, while the recoverability determination runs, as `Explorer file operation presentation` requires; when it appears it takes its fixed place, counts as newly offered and waits out the delay. An activation that began before it became active MUST NOT confirm, a key or click that opened the question or dialog MUST NOT also answer it, and a repeat of a held key MUST NOT confirm. `Cancel` and Escape act at once. These rules add to those requirements and to `Git view discard actions` without changing what their actions do. The arming delay of `URL Open Confirmation Card` is its own and is unchanged.
+
+#### Scenario: A double click does not confirm
+
+- Given an untracked row and a branch row, each with its Undo or trash button where its check appears
+- When the user double-clicks the button, and separately presses Enter on it and holds the key
+- Then the question is shown, nothing is deleted or undone, and the check acts only after about half a second, on a new click or key press
+
+#### Scenario: A changed question must be read again
+
+- Given an open question or dialog whose text changes, such as from the neutral wording to `Move {name} to Trash?`, from the Trash question to `Delete {name} permanently?`, or in the explorer's delete dialog from the probe to a permanent deletion, and a dialog whose `Undo All` becomes offered
+- When the user activates the control at the moment of the change, hovers and focuses it while it waits, and activates it again about half a second after the change
+- Then the first activation confirms nothing, the control has stayed in its place, and the second confirms the question that is shown
+
+#### Scenario: The key that opened a dialog does not answer it
+
+- Given the `Undo all changes` button and the explorer's Delete key, each opening a dialog
+- When the user presses Enter or Delete to open it and keeps the key pressed, or presses it again at once
+- Then nothing is confirmed, and Escape or Cancel closes the dialog at once
+
+### Requirement: Rendered Markdown and HTML view
+
+A Markdown or HTML file that opens as an editable or read-only document under `File View and Editing` MUST open in the `Rendered` mode of a `Rendered`/`Source` toggle, like an SVG. This default presentation takes precedence over showing the document as text, exactly as an SVG's rendered view does; it does not change the document's editability, saving, size limit or unsaved-edit rules under `File View and Editing` and `Unsaved Edits Protection`, which apply unchanged in both modes: `Source` shows the document as text under `File View and Editing`, and `Rendered` shows it laid out natively. The rendered view MUST reflect the current source, including unsaved edits, and refresh with the document when it changes on disk. While the same file is read again, locally or over SSH, the document that is shown, its header, its info row and its scroll place MUST stay as they are; what is selected MUST stay selected while it and everything above it is the same, and MUST be deselected otherwise; a document that can no longer be shown MUST go with the read that says so. A read of it that takes longer than 1 second MUST show a small mark in the info row, with a tooltip and an accessible name, that moves nothing and goes with that read or with the connection; the `Source` mode shows no such mark. The document's unsaved state belongs to the document, not the mode: while it has unsaved edits, the unsaved indicator and Save, both the control and Cmd/Ctrl+S, MUST be available in both modes, and every prompt of `Unsaved Edits Protection` MUST apply. The mode MUST reset to `Rendered` for each newly opened file, except that a conflicted file opened from "Merge Changes" MUST open in `Source`. Binary, invalid-UTF-8 and oversized Markdown or HTML files keep the safe states of `File View and Editing`. Rendering MUST NOT use a webview runtime, MUST NOT run scripts and MUST NOT apply style sheets or `style` attributes; it MUST be drawn by the app's native interface.
+
+A Markdown, HTML or SVG file MUST show its info text at the left and the `Rendered`/`Source` toggle, as one segmented control, at the right end of one thin row below the header and any notice band, in the same place in both modes, with the info text elided before it reaches the toggle, each half of the toggle a target of at least 24×24, and the size of an SVG shown in the same frame as its picture.
+
+Markdown MUST render CommonMark with the GitHub Flavored Markdown extensions, as close to its github.com rendering as the native interface allows: headings `#` to `######` and setext headings at GitHub's relative sizes, with a bottom rule under level 1 and 2 headings and a muted level 6; paragraphs, hard and soft line breaks, emphasis, strong emphasis, strikethrough and inline code with a subtle code background that keeps its padding at both ends of a line, inside the text column or table cell; block quotes with a left bar, nested; ordered lists honoring their start number and unordered lists whose markers vary by depth, nested and mixed, loose or tight; block quotes and lists nested to a bounded depth of at least 32 levels, with deeper content degrading to text; task list items with a checked or unchecked box glyph that cannot be toggled; thematic breaks; tables with a bordered grid, a header row centered unless the column says otherwise, column alignment and inline content, as wide as their content up to the text column, whose cells wrap at word boundaries and which scroll horizontally when that cannot fit, except that a word longer than the widest column is broken, and that in a table inside a table cell, and beyond a bounded amount of a table's text, another word MAY be broken too; fenced and indented code blocks in monospace with horizontal scrolling and no wrapping; links, autolinks in angle brackets and GFM extended autolinks (`www.`, `http://`, `https://` and e-mail addresses); images; footnote references as superscript links to footnote definitions shown at the end with links back; entity and numeric character references decoded. A fenced code block whose info string names a language that `Syntax highlighting coverage` highlights MUST be highlighted with the same grammars and colors as the file view; any other code block MUST be plain monospace. Strong emphasis, emphasis and headings MUST be visually distinct from body text through weight and slant, not color alone.
+
+Raw HTML in Markdown, and every HTML file, MUST be rendered through one safe element subset, the HTML GitHub allows in a README: `p`, `div`, `span`, `h1`–`h6`, `br`, `hr`, `b`, `strong`, `i`, `em`, `code`, `kbd`, `sub`, `sup`, `s`, `del`, `ins`, `pre`, `blockquote`, `ul`, `ol`, `li`, `a` with `href`, `img` with `src`, `alt`, `width`, `height` and `align`, `picture` with `source`, `details` with `summary`, and `table`, `thead`, `tbody`, `tr`, `th` and `td`; an HTML file also uses the document structure `html`, `head` (not shown) and `body`. The `align` attribute with `left`, `center` or `right` MUST align the content of `p`, `div`, `h1`–`h6`, `td` and `th`; `align` on `img` MAY be approximated by aligning the image in its line. `img` `width` and `height` in pixels or as a percentage of the content width MUST size the image, keeping its aspect ratio when only one is given. `details` MUST start collapsed unless it has the `open` attribute and toggle by pointer, Enter or Space on its `summary`. `kbd` MUST look like a key cap, and `sub` and `sup` MUST be lowered or raised and smaller. For `picture`, the first `source` whose `media` is `(prefers-color-scheme: dark)` MUST be chosen, because Made's theme is dark, and otherwise its `img`; a `source` with any other `media` MUST NOT be chosen; the first candidate of a `srcset` MUST be used. Comments, `script`, `style`, `template`, `iframe`, `object`, `embed`, `noscript`, form controls, media elements and `head` content MUST NOT be shown or executed. Every other element MUST degrade to its text content in the flow, every other attribute, including `style`, `class` and event handlers, MUST be ignored, and malformed markup (unclosed, misnested or unknown tags, stray `<` or `&`) MUST render as browsers would recover it or as text, never crash, stall or show a blank view. Nesting deeper than 64 levels MUST be flattened to text, and an element MUST NOT be able to cover content outside its own block or the file view.
+
+Activating a link, by pointer or by Enter while it has keyboard focus, MUST NOT navigate by itself. A pointer press MUST act only on the link or `summary` it was on as it was shown then: when the document changed before the release and another target, or none, is in that place, or when something over the view owned the press, nothing MUST happen. An absolute `http` or `https` URL MUST be offered only through the document-origin card of `URL Open Confirmation Card`, which owns its placement over the file view, its keyboard operation and its single-card rule. A relative link that resolves under the path guard to a file inside the document's owning root MUST open that file in the file view, subject to `Unsaved Edits Protection` for the document it replaces, and a link fragment SHOULD then scroll to the matching heading; one that resolves to a folder inside that root MUST select and reveal that folder in the explorer file tree. For a retained document under `Unsaved Edits Protection`, locally and on an SSH workspace, a target inside its owning root but outside the current root MUST NOT be opened or revealed and MUST show a short notice saying so. A link that is only a fragment MUST scroll to the heading whose GitHub-style anchor matches, or to an element with that `id` or `name`, and do nothing when none matches. A relative link that resolves outside the owning root, through a symlink escape, or to nothing, and a link with any other scheme (`file:`, `javascript:`, `mailto:`, `data:` or another), MUST NOT be opened and MUST show a short notice saying why. Every link MUST show its target, sanitized, in a tooltip and MUST be shown in the link color and underlined, so it never relies on color alone.
+
+The rendered view MUST scroll vertically, MUST use the app's hover-only scroll bars, MUST keep body text at least 10 px, and SHOULD allow selecting and copying text. Links and `summary` elements MUST be reachable by Tab with a visible focus ring, and Up, Down, Page Up, Page Down, Home and End MUST scroll it while it has focus; Escape MUST move focus to the file view card as in the editor. Parsing and layout MUST run off the UI thread or be bounded per frame so that a document up to the 2 MiB text limit never blocks input, and a stale result for a previous document or root MUST NOT be applied. On an SSH workspace the document text and its local images are read on the server under SSH-03, the targets of its relative links are resolved on the server inside the document's owning root, off the UI thread, and the rendered view with its toggle, mode label, unsaved-edit rules, links, document-origin card and remote images behaves as locally; a late answer for a previous document, root or connection MUST NOT be applied. When several relative links are activated before an answer arrives, only the latest MUST be followed. An answer that does not belong to the pending request, or that names a path outside the document's owning root, MUST be rejected with a notice and open or reveal nothing. While the connection is lost or not attached, or when no answer arrives within the RPC bound, activating a relative link MUST show the SSH-09 transport reason and MUST NOT be replayed after reconnect. When the companion helper cannot resolve links, activating a relative link MUST show a program-neutral reason while web links and fragments keep working.
+
+#### Scenario: Markdown opens rendered with a source toggle
+
+- Given a writable `notes.md` file
+- When the user selects it, switches to `Source`, adds a heading without saving, and switches to `Rendered`
+- Then it first shows rendered, the source is editable with the unsaved-changes indicator, the rendered view shows the new heading, Save and Cmd/Ctrl+S are available in both modes, and the file on disk is unchanged until the user saves
+
+#### Scenario: Unsaved Markdown edits are protected in rendered mode
+
+- Given a Markdown document with unsaved edits shown in `Rendered`
+- When the user tries to close the file view, and separately selects another file
+- Then the unsaved-edits prompt appears each time before anything is discarded
+
+#### Scenario: Repository README renders like GitHub
+
+- Given the repository's `README.md`
+- When the user opens it rendered at 1280×800
+- Then the app icon image shows centered at 128×128, `MADE` shows as a centered level 1 heading with its bottom rule, the bold subtitle paragraph is centered, `## Why Made` and the other section headings show at level 2 size with bottom rules, the bulleted lists show their bold lead-ins and inline code, the Install table shows its header and rows, code blocks show in monospace, and the block order matches the github.com rendering of the same file
+
+#### Scenario: GitHub Flavored Markdown elements
+
+- Given a Markdown file with a table with left, center and right aligned columns, a task list with checked and unchecked items, `~~struck~~` text, a bare `https://example.com` and a `www.example.com` autolink, a footnote reference with its definition, a setext heading and `&copy;` and `&#8212;` references
+- When it is rendered
+- Then the table shows aligned columns, the task items show checked and unchecked boxes that cannot be toggled, the struck text shows struck, both autolinks are links, the footnote reference is a superscript link to the definition shown at the end with a link back, the setext heading shows as a heading, and the references show as their characters
+
+#### Scenario: Tables wrap before they scroll
+
+- Given a table that fits the text column, one with sentences and inline code that does not, one whose longest words do not fit the pane, and one with words of 300 characters, at pane widths from 280 to 1400 points
+- When each is rendered
+- Then each shows a full grid of padded cells, with cells centered vertically, the header centered where its column names no alignment and every second body row tinted; the first is as wide as its content; the second fills the text column with its cells wrapped, no word broken, and scrolls only where its columns would be narrower than they need; the third scrolls horizontally with its words whole; and only the 300-character words are broken
+
+#### Scenario: Inline code at the ends of a line
+
+- Given paragraphs, list items, block quotes and left, centered and right aligned table cells with inline code that starts, ends or is broken over lines, some of it inside links, at many pane widths
+- When they are rendered and the user activates such a link or selects and copies across it
+- Then each piece of inline code keeps its padding at both ends inside the text column or cell, with no space of a line break on it, and the link area, the selection and the copied text follow the visible text
+
+#### Scenario: Nested lists and block quotes
+
+- Given a Markdown file with an ordered list starting at 3 that contains an unordered list three levels deep, a task list inside a list item, a block quote containing a list and a nested block quote, and block quotes and lists nested 32 and 200 levels deep
+- When it is rendered
+- Then numbering starts at 3, each nesting level is indented with depth-specific bullet markers, the task items render inside the item, and each quote level shows its own left bar; block quotes and lists nested 32 levels deep keep their structure, and in ones nested 200 levels deep the content beyond the bound shows as text with the app responsive
+
+#### Scenario: Code blocks are highlighted
+
+- Given fenced code blocks tagged `rust`, `ts`, `css`, `sh` and `unknownlang`, an untagged fence, an indented code block, and a code line wider than the pane
+- When the document is rendered
+- Then the `rust`, `ts`, `css` and `sh` blocks show the same syntax colors as the file view, the others show plain monospace, and the wide line scrolls horizontally without wrapping
+
+#### Scenario: README HTML subset
+
+- Given Markdown containing `<p align="center">`, `<div align="right">`, `<h2 align="center">`, `<img src="logo.png" width="50%">`, `<br>`, `<kbd>Ctrl</kbd>`, `H<sub>2</sub>O`, `x<sup>2</sup>`, `<details><summary>More</summary>hidden text</details>`, `<details open>` and a `<picture>` with a dark-scheme `source`, a light-scheme `source` and an `img`
+- When it is rendered and the user activates `More` by pointer and then by Enter
+- Then the paragraphs and heading are aligned as given, the image is half the content width with its aspect ratio kept, the line break, key cap, subscript and superscript show as on GitHub, the first details section starts collapsed and toggles each time while the open one starts expanded, and the picture shows the dark-scheme source
+
+#### Scenario: HTML file renders a safe subset
+
+- Given an HTML file with a `head` holding a `title`, `style` and `script`, a `body` with headings, lists, a table, an `onclick` attribute, a `style` attribute, an `iframe`, a `form` with inputs, a `video` and an unknown `<x-widget>Label</x-widget>` element
+- When the user selects it
+- Then it opens rendered with the headings, lists and table laid out, no script or event handler runs, no style sheet or `style` attribute changes the layout, the title, style, script, iframe, form controls and video are not shown, `Label` shows as text, and `Source` shows the HTML text
+
+#### Scenario: Malformed HTML
+
+- Given an HTML file with unclosed `<p>` and `<li>` tags, misnested `<b><i>x</b></i>`, a stray `<` and `&` in text, an unterminated comment and 200 nested `<div>` elements
+- When it is rendered
+- Then the content shows as browsers would recover it or as text, nesting beyond 64 levels is flattened to text, and the app stays responsive
+
+#### Scenario: Link to the web asks first
+
+- Given a rendered document with a link to `https://example.com/docs`
+- When the user activates it by pointer, and later focuses it by Tab and presses Enter
+- Then no browser opens until the user chooses Open on the confirmation card centered over the file view, the card shows `example.com` emphasized with the full URL, Open waits for the arming delay, Escape dismisses it, and Dismiss opens nothing
+
+#### Scenario: Relative and fragment links
+
+- Given a rendered `docs/guide.md` with links to `../README.md`, `api.md#errors`, `images/`, `#install`, `../../outside.md` that resolves outside the root, `missing.md`, `file:///etc/passwd` and `mailto:a@example.com`
+- When the user activates each in turn
+- Then `../README.md` and `api.md` open in the file view, the latter scrolled to its `Errors` heading when present, `images/` is revealed in the explorer, `#install` scrolls to the `Install` heading, and the outside, missing, `file:` and `mailto:` links open nothing and each show a short notice
+
+#### Scenario: Remote links that cannot be followed
+
+- Given a rendered document on an SSH workspace and, in turn, a lost connection, a server that does not answer within the RPC bound, an answer for another request, and an answer that names a path outside the document's owning root
+- When the user activates a relative link in each, and the connection later returns
+- Then the first two show the SSH-09 transport reason and nothing is opened after reconnect, the last two show a notice and open and reveal nothing, and the UI stays responsive
+
+#### Scenario: Latest remote link wins
+
+- Given a rendered document on an SSH workspace whose server answers slowly
+- When the user activates one relative link and then another before the first answer arrives
+- Then only the second target is opened, and the first answer is dropped
+
+#### Scenario: Server helper without link resolution
+
+- Given a server whose companion helper predates link resolution, first one without editing and then one that supports editing, because the user declined its update
+- When the user opens a Markdown file and activates a relative link, a web link and a fragment
+- Then the document renders from its text, read-only in the first and editable in `Source` in the second, the relative link shows a program-neutral reason, the web link shows the confirmation card, and the fragment scrolls
+
+#### Scenario: Link from a document with unsaved edits
+
+- Given a rendered Markdown document with unsaved edits and a relative link to another file
+- When the user activates the link
+- Then Made asks to Save, Don't Save or Cancel before replacing the document, and Cancel keeps the document and its edits
+
+#### Scenario: Link of a retained document outside the current root
+
+- Given a rendered document with unsaved edits kept open after the explorer root changed on its own to a folder inside its owning root, locally and on an SSH workspace
+- When the user activates a relative link to a file of its owning root outside the current root, one to a folder there, and one to a file inside the current root
+- Then the first two open and reveal nothing and each show a short notice, and the third asks to Save, Don't Save or Cancel before it replaces the document
+
+#### Scenario: Conflicted Markdown opens as source
+
+- Given a conflicted `README.md` listed in "Merge Changes"
+- When the user activates its row
+- Then the file opens in `Source` showing its conflict markers, and the toggle can switch it to `Rendered`
+
+#### Scenario: Large document stays responsive
+
+- Given a 1.9 MiB Markdown file with thousands of headings, lists, tables and code blocks
+- When the user opens it rendered, scrolls through it, and types in the terminal of another tab meanwhile
+- Then input is never blocked, the view becomes usable without freezing the app, and scrolling stays responsive
+
+#### Scenario: Reading a shown document again
+
+- Given an open Markdown document in `Rendered`, locally and on an SSH workspace, with a selection and scrolled in the local case, whose file a program keeps writing
+- When it is read again with the same text, with a change below the selection, with a change in it, for longer than 1 second, and as a binary, oversized, unreadable or missing file
+- Then nothing that is shown moves or disappears meanwhile and the selection and place stay, except that the change in it ends the selection; only the long read shows the mark, at the left of the info text, which goes with it; and what can no longer be shown goes in the frame that knows and comes back with the file
+
+#### Scenario: A press acts only on what it was on
+
+- Given a rendered document with links, a table and a `summary`, and a press on one of them
+- When the file is read again with the same content, or is replaced before the release by one with another target, another text in front, or nothing there
+- Then a click that a reload with the same content falls into still acts, a link or summary that is still the same acts, anything else does nothing, and the next whole click acts on what is shown
+
+#### Scenario: Info row and toggle
+
+- Given a Markdown, an HTML and an SVG file at several widths down to 260 points, with a notice band and with a long info text in other cases
+- When it is shown in `Rendered` and in `Source`, switched by keyboard in one case
+- Then the info text and the toggle share one thin row with one vertical center, nothing overlaps, the toggle does not move, the SVG's info follows the mode, and a file without a toggle keeps its info line
+
+#### Scenario: Rendered view is keyboard operable
+
+- Given a rendered document with links and a `details` section
+- When the user focuses the view, presses Tab repeatedly, presses Page Down and End, and then Escape
+- Then each link and summary receives a visible focus ring, the view scrolls, and Escape moves focus to the file view card while the view stays open
+
+### Requirement: Images in rendered documents
+
+An image in a rendered document MUST be loaded off the UI thread, decoded with the bounded decoders of `Image, SVG and font view` (the same formats, 16 MiB per file, 16384 pixels per side and 128 MiB of decoded pixels), recognized by its content and not by its name or a declared type, and shown at the size `Rendered Markdown and HTML view` gives it, scaled down to fit the content width with its aspect ratio kept. An animated image MUST show at least its first frame. An SVG image MUST be rendered as `Isolated SVG and font drawing` requires, so that it resolves no external, network or other-file reference, as `Image, SVG and font view` requires, and its text MUST be drawn with fonts bundled with Made only; that bundled-font text rule also applies to the SVG file view. While an image loads, its place MUST show its alternative text or a quiet placeholder; when it cannot be shown for any reason under this requirement, its place MUST show its alternative text, sanitized, with a broken-image mark, and the rest of the document MUST render normally. A decoded image MUST be retained only at its displayed size: it MUST be downscaled when decoded to at most the size at which the document shows it and at most 2048 pixels per side, and decoded again from its bytes only if it must be shown larger. When the bytes of a shown remote image are no longer kept and it must be shown larger, it MUST stay shown from the picture it has, scaled, and MUST NOT be requested again until the file view's Refresh, which requests it at most once within the same budgets and keeps the picture it has when that fails. Each document MUST stay within these budgets: at most 256 images, at most 256 MiB of decoded image memory, and at most 64 MiB of downloaded image bytes, counted as everything received on the connections (handshakes, headers and redirects included, also of fetches that fail), which each fetch in flight MAY exceed by up to 128 KiB, with only a small fixed number of fetches in flight, and at most 120 seconds of drawing under `Isolated SVG and font drawing`, of which at most 30 seconds that ended without a picture, the drawings ended because their image is asked for at another size included; an SVG that has not started when that much is spent is not drawn. The places that show one image MUST NOT end each other's drawing. Once a budget is reached, the remaining images MUST show their alternative text, and the document MUST show one quiet note that some images were not loaded.
+
+A local image source, a relative path or a path beginning with `/`, MUST resolve against the document's folder, or for a leading `/` against the owning root, after percent-decoding and with any query or fragment removed, and MUST be read only when it resolves under the canonical path guard to a regular file inside the owning root; a path outside the root, a symlink whose target is outside the root, an absolute host path such as `C:\…`, and a `file:` URL MUST NOT be read. After the explorer renames or moves the open document, or a folder above it, its relative images MUST resolve against its new folder: the local ones are read again there, those that cannot be read show their alternative text, and loaded remote images stay shown without a new request. A `data:` URL MUST be accepted only when its media type is an image type and its decoded bytes are within the 16 MiB limit. Every other scheme, including `javascript:`, MUST NOT be loaded.
+
+A remote image, an absolute `http` or `https` URL, MUST be loaded automatically, with no prompt, when the row that holds it is first laid out, which is when it is on screen or close to it; an image whose row was never laid out MUST NOT be requested. These rules apply: a URL with user information, control, whitespace or bidirectional-formatting characters, or longer than 2048 bytes, MUST NOT be requested; the host name MUST be resolved by Made, every resolved address MUST be checked, and the connection MUST be made only to an address that passed the check; an address that the IANA IPv4 or IPv6 Special-Purpose Address Registry marks as not globally reachable, which includes loopback, link-local, private-network (RFC 1918 and unique-local), the deprecated IPv6 site-local range `fec0::/10`, carrier-grade NAT, unspecified, benchmarking, reserved and documentation ranges, together with multicast and broadcast addresses and the IPv4-mapped and IPv4-embedded IPv6 forms of any refused IPv4 address, MUST NOT be contacted, and an image whose host resolves only to such addresses MUST fail; a URL whose port is on the bad-port list of the WHATWG Fetch standard MUST NOT be requested; Made MUST NOT use a system or environment proxy for these requests, so the address check cannot be bypassed; at most 5 redirects MUST be followed, each target passing the same URL, scheme, port and address checks before it is requested; a redirect to any other scheme, and a redirect from `https` to `http`, MUST fail; `https` MUST validate certificates; a request MUST carry no cookie, credential, authorization header or referrer, MUST NOT store cookies, and MUST identify itself only as Made, without user, machine, workspace or project details; a response body MUST be bounded to 16 MiB counted after any content decoding (such as gzip), and nothing beyond that bound MUST be read or decoded; a request MUST be abandoned when 15 seconds have passed since it started, covering name resolution, connection, every redirect hop and the body, and its bytes MUST count against the document's download budget, while an image reused from the session cache MUST NOT count against it; a non-success status or a body that is not a supported image MUST fail. The URL is sent only to the host it names; no file content travels with it. Loaded remote images MUST be kept only in memory for the running application, bounded in total, shared between documents by URL, and never written to disk; the file view's Refresh MUST retry images that failed, requesting a remote one again only when its bytes are not kept or were found to be no image that can be shown. For an SSH workspace, remote images MUST be requested by the client, never by the server, and local images MUST be read on the server through a bounded document-image read under the 16 MiB media cap, not limited to media extensions under SSH-03.
+
+#### Scenario: Local relative image
+
+- Given `docs/guide.md` containing `![Logo](img/logo.png)`, `![Root](/assets/a.png)` and `<img src="img/logo%20dark.png">`, with those files inside the root
+- When it is rendered
+- Then each image shows, resolved against `docs/` for the relative paths and against the root for `/assets/a.png`, with the percent-encoded name decoded
+
+#### Scenario: Image outside the root is refused
+
+- Given a rendered document referencing `../../outside.png` that resolves outside the root, a symlink inside the root to an image outside it, `file:///etc/hosts`, `C:\Windows\x.png` and `javascript:alert(1)`
+- When it is rendered
+- Then none of them is read or loaded, each place shows its alternative text with a broken-image mark, and the rest of the document renders
+
+#### Scenario: Remote badge images load automatically
+
+- Given a README with three `https://img.shields.io/...` SVG badges and an `https://` PNG screenshot
+- When the user opens it rendered with network access
+- Then the images load without a prompt and show in place, the badge text is drawn, and opening the same README again in another tab reuses the loaded images without new requests
+
+#### Scenario: Remote image to a private address is refused
+
+- Given images whose URLs are `http://127.0.0.1/a.png`, `http://localhost/a.png`, `http://169.254.169.254/latest`, `http://10.0.0.5/a.png`, `http://100.64.0.1/a.png`, `http://198.18.0.1/a.png`, `http://[::1]/a.png`, `http://[::ffff:192.168.1.1]/a.png`, `http://[64:ff9b::a00:1]/a.png`, `http://[2002:c0a8:101::1]/a.png`, `http://[fc00::1]/a.png`, a public host name that resolves to `192.168.1.10`, a public host on port 25, and a public URL that redirects to `http://127.0.0.1/a.png`
+- When the document renders
+- Then no connection is made to any of those addresses, each image shows its alternative text, and the rest of the document renders
+
+#### Scenario: Redirects are bounded and re-checked
+
+- Given a remote image that redirects six times, one that redirects to `file:///etc/passwd`, an `https` image that redirects to an `http` URL, and one that redirects twice to a valid public image
+- When the document renders
+- Then the first three fail and show their alternative text, and the fourth loads
+
+#### Scenario: Huge and invalid images
+
+- Given a remote image whose body is 20 MiB, a gzip-encoded response of 100 KiB that decodes to 1 GiB, a remote PNG whose header declares 100000×100000 pixels, a remote URL that returns HTML with status 200, a remote image that never finishes sending, a chain of four redirects that each wait 5 seconds, and a `data:text/html` image source
+- When the document renders
+- Then no more than 16 MiB of the first is read, no more than 16 MiB of the gzip response is decoded, the never-finishing request and the slow redirect chain are each abandoned 15 seconds after they started, each shows its alternative text, and the app stays responsive
+
+#### Scenario: Requests carry nothing identifying
+
+- Given a capturing test server treated as a public address, and `HTTP_PROXY` and `HTTPS_PROXY` set in Made's environment
+- When a document with an image from that server renders
+- Then the request goes directly to the server, carries no cookie, authorization or referrer header, and its user agent names only Made
+
+#### Scenario: Offline rendering
+
+- Given no network access and a README with remote images
+- When the user opens it rendered, then restores network access and activates Refresh
+- Then the document renders at once with alternative text in place of the remote images, and after Refresh the images load
+
+#### Scenario: Image limits per document
+
+- Given a Markdown file with 300 distinct small remote images, a second file with 40 remote images of 2 MiB each, a third file with 20 local 4000×4000 images shown at 400 px wide, a fourth file with 40 local SVGs that each would draw for a minute, followed by a PNG, and a fifth file that shows each of several such SVGs at two sizes and in a list
+- When each is rendered
+- Then the first loads at most 256 images, the second stops downloading at the 64 MiB budget, the remaining images of both show their alternative text with one quiet note that some images were not loaded, the third keeps each image at no more than its displayed size and within 256 MiB of decoded image memory, and the fourth draws no further SVG once 30 seconds of drawing ended without a picture, shows its PNG, and shows the same note, and the fifth ends with every SVG failed or not drawn, within the same 30 seconds, with one drawing process per SVG and not one per frame
+
+#### Scenario: Remote workspace images
+
+- Given an SSH workspace whose README references a local `assets/icon.png` and a remote `https://` badge, and a capture of the server's network activity
+- When the user opens the README rendered
+- Then the local image is read on the server through a bounded document-image read under the 16 MiB media cap, not limited to media extensions, the badge is requested by the client, and the server makes no request to the badge host
+
+#### Scenario: Images load as their rows are laid out
+
+- Given a long Markdown file with a remote image at its top and another 500 rows below, and a capture of Made's requests
+- When the user opens it rendered, waits, and then scrolls to the end
+- Then only the first image is requested before the scroll, and the second one is requested without a prompt when its row is laid out
+
+#### Scenario: Open document is renamed or moved
+
+- Given `docs/guide.md` open and rendered with `img/logo.png` shown from `docs/img/logo.png`, a remote image shown, and a different `guides/img/logo.png`
+- When the user moves `docs/guide.md` to `guides/` in the explorer
+- Then the logo of `guides/img/logo.png` is shown, the remote image stays shown without a new request, and after a move to a folder without that image its place shows the alternative text
+
+#### Scenario: Larger picture of an image that is no longer kept
+
+- Given a shown remote image whose bytes were dropped from the in-memory cache by other images
+- When the pane grows so the image is shown larger, and the user then activates Refresh
+- Then the image stays shown, scaled, with no request before Refresh, and Refresh requests it once and shows it at the larger size
+
+### Requirement: Isolated SVG and font drawing
+
+An SVG shown in a file view, an SVG image of a rendered document and a font shown in a file view MUST be parsed, measured and drawn only in a separate process of Made, the drawing process, on the machine Made runs on, whether the bytes are local, downloaded, from a `data:` URL or read over SSH. Made's own process MUST NOT parse or draw them, with no exception or fallback: when the drawing process cannot be started, ends without an answer or answers with anything invalid, Made MUST show the reason in the file view, in plain words and for a font with the file size, with an SVG's source still available, or the alternative text with the broken-image mark in a rendered document. Recognizing that bytes are an SVG, and the icons and fonts that ship inside Made, are not affected.
+
+The drawing process MUST be Made's own installed program, needing no further file in a package, and MUST show no window. It MUST NOT read or write app data, workspace files or preferences, register as a running instance of Made, run update, install or agent steps, start another process, or use the network. It MUST receive only the bytes of the one SVG or font and the size to draw at, and MUST NOT be given Made's environment beyond what the operating system needs to start a program, Made's working folder or Made's open files; on Windows a handle that Made itself marked inheritable at that moment is the one exception. No path, URL or name of the user, machine, workspace or project is given to it. Its limits MUST be in force before it receives any of those bytes. Each drawing process draws one SVG or font and ends.
+
+A drawing MUST be ended when 5 seconds have passed since its process received the request, or when it asks for more than 512 MiB of memory, or when it needs more stack than it has; none of these may end or stall Made or show an error dialog, and on macOS and Linux none may leave a crash report or core file; an entry in the Windows error-reporting log is allowed. At most three drawing processes MUST exist at once in the whole app, at most one of them for file views. The file view that is shown MUST go first: the drawing of a file view that is no longer shown MUST be ended and done again when that view is shown, so that a shown SVG or font is refreshed within the time `Image, SVG and font view` requires whatever other file views asked for. A drawing that has to wait for its turn MUST NOT fail for it, and the wait MUST NOT count toward its 5 seconds. However many drawings failed before, a later one MUST be drawn. A drawing process MUST be ended, without waiting for its 5 seconds, when the file view or document that asked for it closes, when its image is no longer named, or when a newer source or size replaces its request, which a size does once no place shown asks for the old one and the image is not shown yet; when Made exits, crashes or is killed, its drawing processes MUST end too, at once where the operating system reports it and in every case within 20 seconds.
+
+What the drawing process answers is untrusted: Made MUST accept only a picture within the size it asked for and with exactly the length that size has, within 2048 pixels per side for an SVG and 4096 pixels per side and 32 MiB for a font, a finite natural size within 16384 per side, and names bounded, sanitized and shown as plain text; every reason shown is a text of Made's own. A build is the same when its version and the number of its drawing protocol are the same. When Made's program was replaced, as by an update, and no longer is the same build, Made MUST NOT send it the bytes and MUST say that Made has to be restarted to show the file. A failure that is not the content's, such as a drawing process that cannot be started, MUST NOT drop a downloaded image from the in-memory cache.
+
+A font sample MUST be shown as the picture the drawing process drew, with the texts and sizes `Image, SVG and font view` requires, wrapped to the width of the view at its display scale, and drawn again when either changes, with the earlier picture kept meanwhile; in a view wider than the picture bound the sample is drawn at the bound and scaled. Made's own process MUST NOT lay out text with a font file the user opened. A font that could not be drawn MUST NOT be tried again for another width or scale, only after the file changed or Refresh.
+
+#### Scenario: Hostile SVG ends only its own drawing
+
+- Given in turn, as a file view and as an image of a rendered document, SVGs with: 200,000 nested groups, also inside an entity hidden from a simple scan by a comment in the document type; 12,000 patterns, markers and `feImage` filters that each refer to the next; nested markers and nested patterns 12 levels deep with 10 uses each; `use` elements and entities that multiply; and filters and layers that need gigabytes
+- When each is shown
+- Then Made keeps running and answering input, each shows its reason or its alternative text within the limits, Made's memory does not grow by what the drawing asked for, no error dialog appears and, on macOS and Linux, no crash report, and the next ordinary SVG is shown
+
+#### Scenario: Hostile SVGs do not disable later ones
+
+- Given a rendered document with four SVGs of nested patterns that each hold the processor, followed by two ordinary SVG badges and a PNG, and a second document with an ordinary SVG
+- When the first is opened and then, while it loads, the second
+- Then at most three drawing processes exist at any moment, the badges and the PNG are shown after the four have shown their alternative text, the SVG of the second document is shown without waiting for all of the first, and no drawing process is left
+
+#### Scenario: Hostile font
+
+- Given a 1.1 KB font whose composite glyphs refer to each other so that the work doubles per level, a CFF font whose outlines call subroutines the same way, a font with 65,535 long `name` records, and a small WOFF2 that expands to gigabytes, each opened locally and over SSH
+- When the user opens each, resizes the pane and zooms
+- Then the UI thread stays responsive, each shows a message with the file size or its sample within the limits, a failed one is not drawn again by the resize or the zoom, and an ordinary font opened next shows its sample
+
+#### Scenario: Drawing process reaches nothing
+
+- Given Made started with a secret in its environment, an open workspace and a private home, and a probe of a drawing process that records its environment, working folder, open files, and the files and connections it makes
+- When an SVG and a font are shown
+- Then the drawing process has no variable of Made's environment but those needed to start a program, its working folder is not the workspace, it holds only its own input, output and error output besides what the operating system maps to load a program and, on Windows, a handle that Made itself marked inheritable at that moment, it creates no file and connection, and no window or second running instance appears
+
+#### Scenario: Closing ends the drawing
+
+- Given an SVG file view and a rendered document that each draw an SVG that takes 5 seconds
+- When the user closes the first, edits the second so the image is no longer named, and in a third case types in the SVG's source while it draws
+- Then each drawing process ends at once and the newest source is the one drawn
+
+#### Scenario: Shown file view goes first
+
+- Given one tab whose file view draws an SVG that takes 5 seconds, and another tab whose file view shows a font
+- When the user switches to the font's tab and the font file changes on disk
+- Then the new font shows within 1 second, the SVG's drawing is ended, and it is drawn again when its tab is shown
+
+#### Scenario: Made is killed while it draws
+
+- Given a drawing that takes 5 seconds
+- When Made is killed
+- Then the drawing process ends at once, and in every case within 20 seconds
+
+#### Scenario: Drawing process cannot be used
+
+- Given in turn that Made's program was removed, that it was replaced by another build, and that the operating system refuses to start a process
+- When the user opens an SVG, a font and a rendered document with a local and a remote SVG
+- Then each file view says why, after a replacement that Made has to be restarted, the SVG's source stays available, the images show their alternative text, nothing is drawn in Made's own process, and once a process can be started again Refresh shows the remote image without a new request
+
+#### Scenario: Invalid answer
+
+- Given a drawing process that answers with a size larger than asked, zero, a length that does not fit its size, a natural size that is no number, a name with control and bidirectional-formatting characters, part of an answer, and nothing at all
+- When Made reads each
+- Then none is shown as a picture, Made allocates no more than the asked size needs, the name is shown sanitized, and Made keeps running
+
+#### Scenario: Ordinary SVGs and fonts look as before
+
+- Given shields.io-style badges, the repository icon, an SVG with text, an SVG with 24 full-canvas layers, and `ttf`, `otf`, `woff` and `woff2` fonts
+- When each is shown, at display scales 1 and 2
+- Then each SVG shows its drawing with bundled-font text at its displayed size, the font view shows its names and samples at several sizes wrapped to the pane, and a document with ten badges shows them all
+
+### Requirement: Git sync indicators
+
+When the explorer root is a known git worktree whose current branch has a present upstream, the source-control icon MUST show an up caret while ahead is greater than zero and a down caret while behind is greater than zero, both at once when both are. Each caret MUST be a filled triangle about 4 points wide and 2.8 points high, drawn in `INFO`, inside the icon's 24-point target and about 2 points in from its right edge: the up caret pointing up at the top right, the down caret pointing down at the bottom right. The carets MUST NOT touch the glyph's rings, stem or curve, MUST NOT change the target size or the icon's position, and MUST NOT be recolored by `Source-control ring colors`, hover or the selected fill. They MUST be shown while the file tree is showing and while the git view is showing, at rest, hovered and selected. With no current branch, no present upstream, or both counts at zero, no caret MUST be shown. A caret MUST appear or disappear only when a count read under `Git sync operations` changes it, and MUST NOT wait for the git view to be opened. The files mark MUST NOT show carets.
+
+#### Scenario: Carets follow ahead and behind
+
+- Given a known worktree whose branch is 2 ahead and 0 behind, then 0 ahead and 3 behind, then 2 ahead and 3 behind, then up to date
+- When the explorer header is shown with the file tree and then with the git view
+- Then the first state shows only the up caret at the top right, the second only the down caret at the bottom right, the third both, the last none, in both views, at rest, hovered and selected, in `INFO`, without moving or resizing the icon
+
+#### Scenario: No carets without a comparison
+
+- Given a detached HEAD, then a branch without upstream that has local commits, then a branch whose upstream reference was deleted
+- When the source-control icon is shown
+- Then no caret is shown in any of them
+
+#### Scenario: Carets do not take ring colors
+
+- Given a worktree with a new and a deleted change whose branch is 1 ahead and 1 behind
+- When the icon is shown at rest, hovered and selected
+- Then the rings follow `Source-control ring colors` and both carets stay `INFO`
+
+### Requirement: Git sync strip
+
+While the git view is showing for a known git worktree whose current branch exists and whose repository has at least one remote, a strip MUST be shown directly under the explorer card header and above the change sections, one 24-point row high (compact layout included), using the card's horizontal padding, with no fill of its own and a 1-point separator in `BORDER` at partial opacity below it. With a detached HEAD or no remote the strip MUST NOT be shown and the git view MUST look as it does without this change. The strip MUST NOT be shown while the file tree is showing.
+
+Contents, left to right, when the current branch has a present upstream: the pull control `{behind} to pull` with a down arrow, the push control `{ahead} to push` with an up arrow, the upstream name in monospace `TEXT_TERTIARY` (for example `origin/main`), and the fetch control at the right end. When both counts are zero, the two controls MUST be replaced by the text `Up to date` in `TEXT_TERTIARY`. When the current branch has no upstream, or its upstream is configured but not present, the pull and push controls MUST be replaced by the publish control `Publish` with an up arrow, followed by the sync remote's name, then the fetch control. When there is no sync remote (several remotes and none named `origin`), `Publish` and the fetch control MUST be disabled, no remote name is shown, and their tooltips MUST be `Several remotes and none is origin. Publish from the terminal.` and `Several remotes and none is origin. Fetch from the terminal.`. When the current branch has a foreign upstream, every control of the strip MUST be disabled, the configured value MUST be shown in place of the upstream name, and the tooltips MUST be `Upstream is not a named remote. Sync from the terminal.`. A count above 999 MUST show as `999+`. The upstream name and remote name MUST clip with an ellipsis before the fetch control and MUST never push it out of the card.
+
+Pull, push and publish controls MUST look like labels at rest: no border and no fill, an 8-point arrow, the number in `TEXT_SECONDARY` and the words in `TEXT_TERTIARY` at 10.5 points. Each MUST be one button whose hit target is the full 24-point height of the strip and at least 24 points wide, with its painted fill 18 points high, a pointer cursor, a tooltip (`Pull {n} commits from {upstream}`, `Push {n} commits to {upstream}`, `Publish {branch} to {remote}`, with `commit` for a count of 1) and the accessible names `Pull`, `Push` and `Publish`. On hover, and while it has keyboard focus, a control MUST fade in a `BG_HOVER` fill with a 5-point radius over about 0.14 s, turn its text `TEXT_PRIMARY`, and move its arrow about 1.5 points in the arrow's direction (down for pull, up for push and publish), reversing the same way when the hover ends. Keyboard focus MUST also show the focus ring of `Keyboard Focus and Accessibility`. A control whose count is zero MUST be disabled: 0.45 opacity, no hover change, no pointer cursor, not activatable. This motion is standard control animation under `Responsive and Motion` and carries no information that is not also in the text.
+
+The fetch control MUST be an icon-only control with the existing refresh glyph drawn in a 20-point box centered in a 24 × 24-point target, the icon color of header icons at rest, `BG_HOVER` fill and `TEXT_PRIMARY` on hover, a 45-degree glyph rotation over about 0.3 s while hovered, accessible name `Fetch`, and a tooltip `Fetch · last fetched {relative time}`, the time of the last successful fetch, or `Fetch · never fetched`, followed by a second line `Automatic fetch off` while automatic fetch is off or not yet chosen for the repository, or with the reason when the last automatic fetch failed. While a manual fetch or a pull runs, the glyph MUST spin continuously, except while that pull waits for an automatic fetch to end. While an automatic fetch runs, the glyph MUST stay still and the tooltip MUST read `Fetching…`, so an automatic fetch runs no frame unless its result changes what is shown; activating the control then joins that fetch under `Git sync operations`, and the glyph spins from then on.
+
+Running state: while a pull, push or publish runs, its control MUST show a spinner in `ACCENT` and `Pulling…`, `Pushing…` or `Publishing…` in place of its text and arrow, and every other sync control of the strip MUST be disabled until the operation ends. While a branch write or a discard of the same tab runs, every sync control MUST be disabled. The strip MUST keep its height and its controls' positions stable while a state changes, except that the width of a control's text may change.
+
+Errors: when a manual sync operation fails or is refused, a dismissible notice MUST appear directly under the strip, inside the card, with git's message or Made's reason sanitized and bounded to three lines, and, for a credential, passphrase or host-key failure, the line `Made cannot ask for credentials. Run the command in the terminal.`. The notice MUST be removed by its dismiss control, by the next sync operation that starts, and by a root change. A failed automatic fetch MUST NOT show a notice.
+
+#### Scenario: Strip with counts
+
+- Given a known worktree on `main` tracking `origin/main`, 2 ahead and 3 behind, with the git view showing
+- When the strip is inspected
+- Then it is one 24-point row under the header with `3 to pull`, `2 to push`, `origin/main` and the fetch icon, in that order, the counts look like text, and the change sections start below it
+
+#### Scenario: Hover shows a button
+
+- Given the strip with both counts non-zero
+- When the pointer enters `2 to push`, leaves it, and keyboard focus moves to `3 to pull`
+- Then the push control fades in its fill over about 0.14 s, its text turns primary and its arrow moves up about 1.5 points, all reverse on leave, and the focused pull control shows its fill, primary text, downward arrow move and focus ring
+
+#### Scenario: Zero count is disabled
+
+- Given 0 behind and 2 ahead
+- When the user hovers and clicks `0 to pull` and tabs through the strip
+- Then it does not change on hover, does nothing on click, is not activated by keyboard, and shows 0.45 opacity
+
+#### Scenario: Up to date
+
+- Given both counts at zero with an upstream
+- When the strip is shown
+- Then it shows `Up to date`, the upstream name and the fetch control, and no pull or push control
+
+#### Scenario: Branch without upstream shows Publish
+
+- Given a branch with no upstream in a repository with remotes `origin` and `fork`, then the same branch whose upstream was deleted on the remote and pruned locally
+- When the strip is shown
+- Then both show `Publish` followed by `origin` and the fetch control, and no counts
+
+#### Scenario: No sync remote or a foreign upstream
+
+- Given a branch without upstream in a repository with remotes `a` and `b`, then a branch whose `branch.<name>.remote` is a URL
+- When the strip is shown and the user hovers and activates its controls
+- Then the first shows `Publish` and the fetch control disabled with the several-remotes tooltips and no remote name, the second shows every control disabled with the configured URL and the not-a-named-remote tooltip, and no git process starts in either
+
+#### Scenario: Strip hidden without a branch or remote
+
+- Given a detached HEAD, then a repository with no remote
+- When the git view is shown
+- Then no strip is shown and the change sections start directly under the header
+
+#### Scenario: Running and failed operations
+
+- Given the strip with `2 to push`
+- When the user activates push and the push is rejected because the remote has new commits
+- Then while it runs the control shows a spinner and `Pushing…` and the other sync controls are disabled, then the notice under the strip shows git's rejection message, and starting the next sync operation removes it
+
+#### Scenario: Long names do not push out the fetch control
+
+- Given an upstream named with 80 characters in a 288-point explorer
+- When the strip is shown
+- Then the name ends in an ellipsis before the fetch control and every control stays inside the card
+
+### Requirement: Git sync operations
+
+Made MUST offer exactly four sync operations, each on the current branch of the tab's repository, each started from the git sync strip (fetch also by `Automatic fetch`), each running off the UI thread and hardened as `Hardened git network operations` requires:
+
+- Fetch: fetch the sync remote with those of its configured fetch refspecs whose destination lies under `refs/remotes/<sync remote>/` (the default refspec when none does), without pruning (whatever the configuration says) and without fetching submodules. It MUST write only objects, references under `refs/remotes/<sync remote>/`, tags that do not exist locally yet (git's tag auto-follow; a remote configured to fetch all tags is fetched with no tags at all) and git's own fetch bookkeeping; it MUST NOT update or delete an existing tag, a local branch, the index or the working tree.
+- Pull: fetch the upstream's remote as fetch does, then fast-forward the current branch and working tree to the upstream. When the branch has diverged (both ahead and behind after the fetch), Made MUST NOT merge, rebase, stash (including git's automatic stash) or reset, and MUST refuse with the message that the branch has diverged and must be integrated in the terminal; the fetch part stays done. When git refuses the fast-forward because local changes would be overwritten, git's message MUST be shown and nothing MUST be changed.
+- Push: push the current branch to its upstream branch on the upstream's remote, never forced (no `--force`, `--force-with-lease`, `+` refspec or mirror), without tags (whatever the configuration says), without other branches and without pushing submodules. A remote configured as a mirror MUST be refused. A rejection MUST show git's message and change nothing locally except the remote-tracking reference git updates on success.
+- Publish: push the current branch to a branch of the same name on the sync remote, under the same rules as push, and on success set that branch as the upstream of the current branch. With several remotes and none named `origin`, publish MUST be disabled with the tooltip `Several remotes and none is origin. Publish from the terminal.`.
+
+Counts: ahead and behind MUST be read locally, without any network transport, as hardened reads under the rules of `Hardened read-only git reads`, after every git status read of the repository, after every sync operation ends (successfully or not), and after a branch write or discard ends. A count read MUST NOT start a sync operation. A failed count read MUST hide the carets and the pull, push, publish and `Up to date` texts, so the strip shows only the upstream name and the fetch control, until the next successful read.
+
+Concurrency: at most one git write MUST run per tab at a time, sync operations, branch writes and discards together, and on one repository, across all tabs of the same authority, a sync operation MUST NOT start while any git write runs, and a branch write or discard MUST NOT start while a sync operation runs; the waiting control is disabled until the running write ends, except during an automatic fetch, when a branch write or discard control keeps its look and an activation is refused with the busy message, so an automatic fetch alone changes nothing shown. A manual fetch requested while an automatic fetch of the same repository runs MUST join it and show its result. A manual pull, push or publish MUST NOT start while any fetch of the same repository runs: during a manual fetch its control is disabled until the fetch ends; during an automatic fetch its control keeps its look, and an activation waits for that fetch to end and then starts, showing its running state from the moment of the activation, so an automatic fetch alone changes nothing shown.
+
+Lifetime: a fetch started by `Automatic fetch` MUST be stopped if it runs for more than 120 seconds, and its failure is an automatic failure. A manual sync operation MUST have no deadline and MUST NOT be killed except by app quit, or over SSH by the rules of SSH-04. After any sync operation ends, the git status, counts, branch list data and head line MUST be read again, so a pull's working-tree updates show in the file tree, the git view and any open clean file view under the existing refresh rules, and an open file view with unsaved edits keeps them and shows the disk-change band as it does for any disk change.
+
+#### Scenario: Fetch updates counts only
+
+- Given a branch 0 behind, and a commit pushed to its upstream by someone else
+- When the user activates fetch
+- Then the fetch control spins, the remote-tracking reference moves, `1 to pull` appears and the down caret is shown, and no local branch, index entry or working-tree file changes
+
+#### Scenario: Fast-forward pull
+
+- Given a clean working tree 0 ahead and 3 behind
+- When the user activates `3 to pull`
+- Then the branch and working tree fast-forward to the upstream, the counts become `Up to date`, the down caret disappears, and the file tree and git view show the updated files
+
+#### Scenario: Diverged pull is refused
+
+- Given a branch 1 ahead and 2 behind
+- When the user activates `2 to pull`
+- Then nothing is merged, rebased, stashed or reset, the notice says the branch has diverged and must be integrated in the terminal, and the counts still show 1 ahead and 2 behind
+
+#### Scenario: Pull blocked by local changes
+
+- Given a modified file that the incoming commits also change
+- When the user activates pull
+- Then git's refusal is shown in the notice and no file, index entry or branch changes
+
+#### Scenario: Push and rejected push
+
+- Given a branch 2 ahead and 0 behind, then a second case where the remote received another commit after the last fetch
+- When the user activates `2 to push` in each case
+- Then the first pushes only the current branch to its upstream, without force or tags, and shows `Up to date`; the second is rejected with git's message, nothing is forced, and the next fetch shows the commit to pull
+
+#### Scenario: Publish sets the upstream
+
+- Given a branch `feature` with no upstream and remotes `origin` and `fork`, then a repository whose only remote is `upstream`, then a repository with remotes `a` and `b`
+- When the user activates `Publish` in each
+- Then the first pushes `feature` to `origin/feature` and sets it as upstream, after which the strip shows counts; the second publishes to `upstream`; the third offers `Publish` disabled with the terminal tooltip
+
+#### Scenario: Count read failure hides counts
+
+- Given a strip showing `2 to push` and a count read that then fails
+- When the strip and the icon are shown
+- Then no caret, count, `Publish` or `Up to date` is shown, the upstream name and the fetch control remain, and the next successful read restores them
+
+#### Scenario: Fetch writes only what it may
+
+- Given a repository whose configuration sets `fetch.prune`, `remote.origin.prune`, `fetch.pruneTags`, `remote.origin.tagOpt=--tags`, an extra fetch refspec into `refs/heads/*`, `merge.autoStash`, a global `push.followTags`, `gc.auto=1` and `gc.autoDetach`, and a remote that moved an existing tag
+- When fetch, pull and push run
+- Then no remote-tracking branch or tag is pruned, no local branch is written by the fetch, no tag is fetched from the remote configured with `tagOpt=--tags`, the existing tag is not moved, no stash is created, no tag is pushed, and no maintenance or garbage collection runs, in the foreground or detached
+
+#### Scenario: Automatic fetch bound
+
+- Given a remote that accepts the connection and never answers, locally and on an SSH server, with automatic fetch on, and a manual fetch to the same remote
+- When an automatic fetch runs for 120 seconds, on SSH also with the connection dropped after 10 seconds, and then the manual fetch runs for 10 minutes
+- Then the automatic fetch is stopped at about 120 seconds (on the server even after the connection dropped) and counts as an automatic failure, and the manual fetch keeps running until the user quits Made or the remote answers
+
+#### Scenario: One write at a time
+
+- Given an automatic fetch running and a branch switch possible from the branch list
+- When the user activates fetch, then push, then tries a branch switch while the push runs
+- Then fetch joins the running fetch, push waits until the fetch ends, and the branch switch is unavailable until the push ends, also from a second tab on the same repository
+
+### Requirement: Automatic fetch
+
+Automatic fetch MUST be off for a repository until the user turns it on for that repository (same git common directory on the same authority; for an SSH tab, on the same server), and Made MUST remember the user's choice across restarts. Made MUST NOT contact a remote on its own for a repository where automatic fetch is off. A manual sync operation succeeds when it ends without failure or refusal; a pull refused because the branch diverged does not succeed, even though its fetch part is done. After a manual sync operation succeeds on a repository for which the user has not chosen yet, Made MUST ask in the tab that ran it, through a question notice in the place of the error notice of `Git sync strip`, with the same layout, the text `Fetch automatically every 5 minutes?`, the buttons `Turn on` and `Not now` (label-style text buttons with 24-point targets, in that keyboard order, followed by the close control) and the same dismiss control as the error notice. `Turn on` turns automatic fetch on and `Not now` keeps it off; either choice is remembered and the question is never shown again for that repository. The question MUST be removed without a choice, leaving the repository unchosen so that it is asked again after its next successful manual sync, by its close control, by the next sync operation that starts (whose error notice, if it fails, takes the place), and by a root change. A choice is per repository: when it is made in any tab, every question shown for that repository in any tab MUST be removed, and every tab's menu item and tooltip MUST follow it. Whenever the fetch control is shown, including while it is disabled by a running operation, it MUST open, by secondary click and by Shift+F10 or the context-menu key while it has keyboard focus, a context menu like the explorer's with one checkable item `Fetch automatically`, checked while automatic fetch is on, which turns it on or off for the repository and counts as the user's choice; the item MUST be disabled, with its current check state, while automatic fetch cannot run for the strip (no sync remote, a foreign upstream, or an SSH companion without sync support). Turning it off does not stop an automatic fetch already running, which ends normally; no other starts. Turning it on starts the 5-minute interval from the end of the last fetch of that repository, at once if none has run in the session.
+
+For each repository open in a tab whose current branch exists, whose repository has a sync remote and on which automatic fetch is on, Made MUST fetch automatically: once after the first successful git status read of that repository in the session (including after a root change to it), and afterwards every 5 minutes, measured from the end of the last fetch of that repository, manual or automatic. An automatic fetch MUST run only while the window has OS focus and the tab is the shown tab of its window; when it comes due otherwise it MUST wait, and MUST run at once when the window regains focus or the tab is shown if it came due meanwhile. Tabs on the same repository (same git common directory, on the same authority) MUST share one schedule and one fetch.
+
+Failures: after an automatic fetch fails, the next one MUST wait 10, then 20, then 30 minutes for consecutive failures, and 30 minutes afterwards, until one succeeds, which restores 5 minutes. A failure caused by missing or rejected credentials, a passphrase that would be needed, or an unknown or changed host key MUST stop automatic fetch for that repository until a manual sync operation on it succeeds, its tab's root changes, or Made restarts. A refusal by `Hardened git network operations` (configuration-defined hooks that cannot be listed, or an invalid name) MUST stop it the same way. Turning automatic fetch on again from the question or the context menu also ends a stop. While automatic fetch is stopped the fetch tooltip MUST say so and why.
+
+Automatic fetch MUST NOT start while any git write of a tab on that repository runs; it MUST then run when that write ends if it is due. It MUST NOT run for a repository with no sync remote, for a detached HEAD, while the explorer root is not a known git worktree, or for an SSH tab whose companion does not support sync. Its schedule is a real deadline under RE-01 and RE-08 of `specs/resource-efficiency.md`: it MUST NOT run frames or wake threads before it is due, and a fetch that changes no count, reference shown or tooltip text MUST NOT run a frame.
+
+#### Scenario: Fetch on open, then every 5 minutes
+
+- Given a repository with an upstream on which the user turned automatic fetch on, opened after a restart in a focused, shown tab
+- When the first status read completes and then 5 and 10 minutes pass
+- Then a fetch runs right after the first status read and again about 5 and 10 minutes after the end of the previous fetch
+
+#### Scenario: Off until the user turns it on
+
+- Given a freshly cloned repository with an upstream, never synced from Made, opened in a focused, shown tab
+- When 30 minutes pass, then the user's manual fetch fails, then a manual pull succeeds and the user closes the question without choosing, then a later manual fetch succeeds and the user chooses `Turn on`, then Made restarts and opens it again
+- Then no git process contacts the remote except the manual operations, the question first appears after the successful pull and again after the later fetch, automatic fetch runs every 5 minutes after `Turn on`, and it runs after the restart without being asked again
+
+#### Scenario: Not now and the fetch menu
+
+- Given a repository whose question appears after a successful manual push
+- When the user chooses `Not now`, later syncs manually again, then opens the fetch control's context menu by secondary click and by Shift+F10 and checks `Fetch automatically`, then unchecks it
+- Then the question does not return, the item is unchecked until the user checks it, automatic fetch runs while it is checked and stops when it is unchecked, and the choice survives a restart
+
+#### Scenario: No fetch while unfocused or hidden
+
+- Given the same tab, then the window losing focus for 20 minutes, then a second tab on another repository shown for 7 minutes
+- When focus returns and the first tab is shown again
+- Then no automatic fetch runs while the window is unfocused or the tab hidden, and one runs at once when focus returns or the tab is shown
+
+#### Scenario: Backoff and stop on credentials
+
+- Given a remote that is unreachable, then one whose server asks for credentials Made cannot give
+- When automatic fetches come due
+- Then for the unreachable remote they come 10, 20, 30 and 30 minutes apart after consecutive failures without any notice, and for the credential case automatic fetch stops, the fetch tooltip says why, and a later successful manual fetch restores the 5-minute schedule
+
+#### Scenario: Shared schedule across tabs
+
+- Given two tabs whose roots are folders of the same repository
+- When automatic fetch comes due
+- Then one fetch runs for both and both strips and icons update from it
+
+#### Scenario: Idle window stays idle
+
+- Given an idle focused window showing the git view with `2 to push`, for a repository whose fetches bring nothing new
+- When an automatic fetch runs
+- Then no frame runs because of it, the strip and icon look the same before, during and after it, and no thread wakes before its deadline
+
+### Requirement: Hardened git network operations
+
+Every sync operation, locally and on an SSH server, MUST run through the same hardened runner as `Hardened git branch writes`, but, unlike branch writes and reads, it MUST use the repository's git configuration as git in a terminal would (the repository's own SSH command, credential helpers, proxies, transport settings and filter drivers included), because the user starts a sync operation or turns automatic fetch on for that repository. It keeps the following guarantees, which replace for sync operations the rules of `Hardened git branch writes`, `Hardened git discard writes` and `Hardened read-only git reads` about repository configuration, filter drivers, lazy fetching and transports, and the rule that a started write is never killed at a time limit (only the automatic fetch is stopped, at 120 seconds; manual operations keep that rule).
+
+Kept guards: sync processes, like every process of the runner, MUST NOT inherit variables that redirect git to another repository or inject configuration (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_CONFIG*` and the like), and MUST run with `core.fsmonitor` off and signature display off; lazy fetching of a partial clone follows the configuration.
+
+Hooks and maintenance: no hook MUST run, whether from the hooks directory or defined in configuration, including `pre-push`, `post-merge`, `post-checkout` and `reference-transaction`, exactly as `Hardened git branch writes` requires. No sync operation MUST start repository maintenance or garbage collection, in the foreground or detached. Submodules MUST NOT be fetched, updated or pushed.
+
+Transports: sync operations follow git's own transport policy, including what the configuration allows; the no-transport value that reads and other writes carry MUST NOT be applied to them.
+
+Operands: a remote or branch name read from configuration MUST be valid as defined above and MUST be passed where git cannot read it as an option; an invalid one MUST refuse the operation before git runs.
+
+Prompts: neither Made, git nor SSH MUST ask for a username, password, token, passphrase or host-key approval during a sync operation, on a terminal or through an askpass program; an operation that would need such a prompt MUST fail, and that failure MUST be classified as a credential or host-key failure for `Git sync strip` and `Automatic fetch`. No askpass program MUST run, whether named by configuration or by the environment; git and SSH MUST run without a controlling terminal, and no console or terminal window MUST appear on any platform: progress shows only in the strip. Made MUST NOT supply a credential of its own and MUST NOT disable or relax host-key verification; an unknown host key is handled as the user's SSH configuration says, without a prompt. A credential helper or SSH agent the user or the repository configured MAY show its own window (for example a keychain access dialog, a pinentry or a password manager approval), as it would for git in a terminal; Made does not suppress it. The child environment MUST NOT inherit askpass programs or tracing that could write secrets (at least `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_TRACE*` and `GIT_CURL_VERBOSE`).
+
+Output: git's standard output and error MUST be bounded, sanitized before display, and MUST NOT be written to diagnostics or logs beyond a sanitized, credential-free summary; a URL in a message MUST have any user information removed before display.
+
+#### Scenario: Hooks never run
+
+- Given a repository with `pre-push`, `post-merge`, `post-checkout` and `reference-transaction` hooks in its hooks directory and a configuration-defined `reference-transaction` hook, each writing a marker, a local `core.fsmonitor` program writing a marker, and Made started with `GIT_DIR` and `GIT_CONFIG_PARAMETERS` set in its environment
+- When fetch, pull and push run, locally and on an SSH server
+- Then no marker is written, no `core.fsmonitor` program runs, inherited `GIT_DIR` and `GIT_CONFIG_PARAMETERS` do not reach git, and each operation completes
+
+#### Scenario: Repository and user settings apply
+
+- Given a repository whose local configuration sets `core.sshCommand` and a credential helper, a user with a global credential helper and an SSH agent holding the key, and a remote reached through the local `file` transport
+- When the user fetches and pushes a repository with an `ssh` remote, one with an `https` remote and the `file` remote
+- Then each succeeds using the repository's and the user's settings, as git in a terminal would
+
+#### Scenario: Option-like names are refused
+
+- Given a repository whose current branch has `branch.<name>.remote` set to `--receive-pack=<program that writes a marker>`, then a remote named `-x`
+- When the strip is shown and the user activates its controls
+- Then no git process receives the name as an option, no marker is written, and the operation is refused with a reason
+
+#### Scenario: Nothing prompts
+
+- Given an `https` remote that requires a password with no credential helper, a global `core.askPass` program that writes a marker, an `ssh` remote whose key needs a passphrase with no agent, and an `ssh` remote whose host key is unknown while the user's SSH configuration asks before accepting new keys
+- When fetch and push run for each, with Made started from a terminal
+- Then no prompt appears anywhere, no marker is written, each fails, the manual failure shows the credentials line, and the host key is not added to any known-hosts file
+
+#### Scenario: Credentials stay out of messages and logs
+
+- Given a remote URL with user information and a server error that echoes it
+- When the operation fails and diagnostics are copied
+- Then the notice shows the URL without user information and the diagnostics contain no URL user information, token or password

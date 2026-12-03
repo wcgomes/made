@@ -57,6 +57,8 @@ use crate::explorer_file_ops::{ExplorerFileOps, OpsEnv, OpsFrame, TreeEffect};
 use crate::explorer_icons;
 use crate::file_view_label::{mode_label, FileViewState};
 use crate::git_discard_view::{self, DiscardIds, Discards, Place, RowView, Slot};
+use crate::git_sync::SyncTabState;
+use crate::git_sync_view::{self, SyncCardView, SyncIds, SyncRequest, SyncUi};
 use crate::media_view::{MediaView, SvgMode};
 use crate::offload::Offloaded;
 use crate::rendered_images::{root_reader, DocumentImages, ImageService};
@@ -1107,6 +1109,10 @@ struct ExplorerCardResult {
     head: Option<HeadControl>,
     branch_notice_dismissed: bool,
     discard_notice_dismissed: bool,
+    /// What the user asked of the sync coordinator.
+    sync: Vec<SyncRequest>,
+    /// The fetch control's menu was asked for.
+    sync_menu: Option<git_sync_view::MenuOpen>,
 }
 
 /// A tooltip source for a tree row. Local rows keep their path borrowed; remote
@@ -1222,6 +1228,10 @@ struct ExplorerCardView<'a> {
     git_header: Option<&'a GitHeader>,
     source_control_tooltip: String,
     source_control_rings: theme::SourceControlRings,
+    /// The sync carets of the source-control icon.
+    sync_carets: theme::SyncCarets,
+    /// The strip under the header of the git view and its notice.
+    sync: Option<SyncCardView>,
     root_unavailable: Option<String>,
     tree: ExplorerTreeBody<'a>,
     git: Option<GitBodyView>,
@@ -1384,6 +1394,8 @@ pub struct ExplorerPane {
     /// Another write of the tab runs, so no Undo starts and no branch action
     /// acts.
     write_busy: bool,
+    /// What the sync coordinator says of this tab, and what the user asked of it.
+    sync: SyncUi,
 }
 
 impl std::fmt::Debug for ExplorerPane {
@@ -1481,6 +1493,7 @@ impl ExplorerPane {
             submodules: std::collections::BTreeSet::new(),
             discard_ready: false,
             write_busy: false,
+            sync: SyncUi::default(),
         };
         pane.install_root(root.as_ref());
         pane
@@ -3605,6 +3618,22 @@ impl ExplorerPane {
         self.source_control_open && self.git_header.show_icon
     }
 
+    /// What the sync coordinator says of this tab, with whether another tab's
+    /// sync operation, branch write or discard of the repository runs. Set by the workbench each frame.
+    pub fn set_sync_state(&mut self, state: SyncTabState, busy_elsewhere: bool) {
+        self.sync.set_state(state, busy_elsewhere);
+    }
+
+    /// What the user asked of the sync coordinator since the last call.
+    pub fn take_sync_requests(&mut self) -> Vec<SyncRequest> {
+        self.sync.take_requests()
+    }
+
+    /// The ids of the sync controls.
+    pub fn sync_ids(&self) -> SyncIds {
+        SyncIds::new(self.ui_scope)
+    }
+
     /// Take the "user just opened source control" edge so the workbench can refresh.
     pub fn take_source_control_opened(&mut self) -> bool {
         std::mem::take(&mut self.source_control_opened)
@@ -3655,9 +3684,22 @@ impl ExplorerPane {
         };
         let tooltip = source_control_tooltip(self.git_status.as_ref());
         let rings = source_control_rings(self.git_status.as_ref());
+        let carets = crate::git_sync_view::carets(self.git_status.as_ref());
+        let writes_running =
+            self.write_busy || self.discards.is_busy() || self.branches.is_running();
+        let sync_view = git_open
+            .then(|| {
+                self.sync.card_view(
+                    self.root.as_deref(),
+                    self.git_status.as_ref(),
+                    self.git_header.branch.as_deref(),
+                    writes_running,
+                )
+            })
+            .flatten();
         let scroll_to_selection = std::mem::take(&mut self.scroll_to_selection);
         let files = self.git_status.as_ref().map(file_status_marks);
-        let result = {
+        let mut result = {
             let tree = if let Some(error) = self.root_error.as_ref() {
                 ExplorerTreeBody::Error(error.clone())
             } else if self.rows.is_empty() && !self.file_ops.is_creating() {
@@ -3711,6 +3753,8 @@ impl ExplorerPane {
                 git_header: git_open.then_some(&self.git_header),
                 source_control_tooltip: tooltip,
                 source_control_rings: rings,
+                sync_carets: carets,
+                sync: sync_view.clone(),
                 root_unavailable: self.root_unavailable.clone(),
                 tree,
                 git,
@@ -3761,6 +3805,23 @@ impl ExplorerPane {
         }
         if result.discard_notice_dismissed {
             self.discards.dismiss_result();
+        }
+        let asked = std::mem::take(&mut result.sync);
+        if !asked.is_empty() {
+            // The workbench takes the requests on its next pass.
+            ui.ctx().request_repaint();
+        }
+        for request in asked {
+            self.sync.push(request);
+        }
+        if let Some(open) = result.sync_menu.take() {
+            self.sync.open_menu(open);
+        }
+        match sync_view.as_ref() {
+            Some(card) => self
+                .sync
+                .menu_ui(ui.ctx(), &SyncIds::new(self.ui_scope), card),
+            None => self.sync.close_menu(),
         }
         match result.head.filter(|_| git_open) {
             Some(head) => {
@@ -4313,7 +4374,10 @@ fn explorer_card_ui(
             scope,
             native_backdrop,
             &view.source_control_tooltip,
-            view.source_control_rings,
+            theme::SourceControlMarks {
+                rings: view.source_control_rings,
+                carets: view.sync_carets,
+            },
         ) {
             result.switch = Some(switch);
         }
@@ -4344,12 +4408,40 @@ fn explorer_card_ui(
     }
     theme::paint_card_border(ui, card_rect, layout);
 
+    // The sync strip is one 24-point row directly under the header.
+    let sync_ids = SyncIds::new(scope);
+    let strip_height = if view.sync.is_some() {
+        git_sync_view::STRIP_HEIGHT
+    } else {
+        0.0
+    };
+    if let Some(sync) = &view.sync {
+        let row = egui::Rect::from_min_size(
+            egui::pos2(
+                card_rect.left() + git_sync_view::STRIP_PADDING,
+                header_rect.bottom(),
+            ),
+            egui::vec2(
+                card_rect.width() - 2.0 * git_sync_view::STRIP_PADDING,
+                strip_height,
+            ),
+        );
+        let gap = theme::explorer_header_glass(native_backdrop);
+        let strip = git_sync_view::strip_ui(ui, row, sync, &sync_ids, gap);
+        result.sync.extend(strip.requests);
+        result.sync_menu = strip.menu;
+    }
     let body_rect = egui::Rect::from_min_max(
-        egui::pos2(card_rect.left(), header_rect.bottom()),
+        egui::pos2(card_rect.left(), header_rect.bottom() + strip_height),
         card_rect.max,
     );
     let content_rect = body_rect.shrink2(egui::vec2(8.0, 4.0));
     let mut body = ui.new_child(UiBuilder::new().max_rect(content_rect));
+    if let Some(notice) = view.sync.as_ref().and_then(SyncCardView::notice) {
+        let gap = theme::explorer_header_glass(native_backdrop);
+        let shown = git_sync_view::notice_ui(&mut body, notice, &sync_ids, gap);
+        result.sync.extend(shown.requests);
+    }
     if let Some(unavailable) = &view.root_unavailable {
         tone_strip(
             &mut body,
@@ -5030,7 +5122,7 @@ fn explorer_header_icons_ui(
     scope: egui::Id,
     native_backdrop: bool,
     source_control_tooltip: &str,
-    rings: theme::SourceControlRings,
+    marks: theme::SourceControlMarks,
 ) -> Option<ExplorerViewKind> {
     let extent = 24.0;
     let gap = theme::explorer_header_glass(native_backdrop);
@@ -5071,7 +5163,7 @@ fn explorer_header_icons_ui(
         git_open,
         extent,
         gap,
-        rings,
+        marks,
     );
     // The tooltip may include a count. The accessible name does not.
     git.response
@@ -6261,6 +6353,7 @@ fn source_control_tooltip(status: Option<&GitStatusSnapshot>) -> String {
             parts.push(format!("{title} ({count})"));
         }
     }
+    parts.extend(git_sync_view::tooltip_parts(status));
     if parts.is_empty() {
         "Source Control".to_owned()
     } else {
@@ -6733,9 +6826,24 @@ pub struct RemoteExplorerCache {
     /// The environment a remote file operation passes where a local one
     /// passes its guard; never used to reach a file.
     env: Option<OpsEnv>,
+    /// The git sync strip of the tab: what the coordinator says, what the
+    /// user asked.
+    sync: SyncUi,
 }
 
 impl RemoteExplorerCache {
+    /// What the sync coordinator says of this tab, with whether another tab's
+    /// sync operation, branch write or discard of the repository runs. Set by the owning tab each
+    /// frame.
+    pub fn set_sync_state(&mut self, state: SyncTabState, busy_elsewhere: bool) {
+        self.sync.set_state(state, busy_elsewhere);
+    }
+
+    /// What the user asked of the sync coordinator since the last call.
+    pub fn take_sync_requests(&mut self) -> Vec<SyncRequest> {
+        self.sync.take_requests()
+    }
+
     /// The exact remote path behind the display path of a listed row or the
     /// root.
     #[must_use]
@@ -6855,6 +6963,26 @@ pub fn remote_explorer_ui_with(
         root
     };
     let git_header = git_view.map(remote_git_header);
+    let sync = &mut cache.sync;
+    let remote_sync = git_view.and_then(|git| git.sync.as_ref());
+    // The strip needs a status read to have succeeded, and a branch.
+    let sync_view = match git_view {
+        Some(git) if git_open && git.has_status => {
+            let key = remote_path_text(root);
+            sync.card_view_of(
+                Some(Path::new(&key)),
+                remote_sync,
+                git.branch.as_deref(),
+                branches
+                    .as_ref()
+                    .is_some_and(|branches| branches.is_running())
+                    || discards
+                        .as_ref()
+                        .is_some_and(|discards| discards.model().is_busy()),
+            )
+        }
+        _ => None,
+    };
     let root_full = sanitize_display(&remote_path_text(header_root), 900);
     let root_name = sanitize_display(&remote_root_name(header_root), 160);
     let mut root_unavailable = None;
@@ -6967,6 +7095,8 @@ pub fn remote_explorer_ui_with(
         git_header: git_header.as_ref(),
         source_control_tooltip: remote_source_control_tooltip(git_view),
         source_control_rings: remote_source_control_rings(git_view),
+        sync_carets: git_sync_view::carets_of(remote_sync),
+        sync: sync_view.clone(),
         root_unavailable,
         tree,
         git,
@@ -6996,7 +7126,7 @@ pub fn remote_explorer_ui_with(
             context.ops.close_transient();
         }
     }
-    let result = {
+    let mut result = {
         let mut frame = file_ops
             .as_mut()
             .filter(|_| !git_open && !root_failed)
@@ -7036,6 +7166,23 @@ pub fn remote_explorer_ui_with(
     if result.discard_notice_dismissed {
         if let Some((state, _)) = discards.as_mut() {
             state.dismiss_result();
+        }
+    }
+    {
+        let asked = std::mem::take(&mut result.sync);
+        if !asked.is_empty() {
+            // The owning tab takes the requests on its next pass.
+            ui.ctx().request_repaint();
+        }
+        for request in asked {
+            sync.push(request);
+        }
+        if let Some(open) = result.sync_menu.take() {
+            sync.open_menu(open);
+        }
+        match sync_view.as_ref() {
+            Some(card) => sync.menu_ui(ui.ctx(), &SyncIds::new(scope), card),
+            None => sync.close_menu(),
         }
     }
     if let Some(branches) = branches {
@@ -7420,6 +7567,7 @@ fn remote_source_control_tooltip(git: Option<&crate::remote_workspace::RemoteGit
             parts.push(format!("{title} ({count})"));
         }
     }
+    parts.extend(git_sync_view::tooltip_parts_of(git.sync.as_ref()));
     if parts.is_empty() {
         "Source Control".to_owned()
     } else {
@@ -10850,6 +10998,7 @@ mod tests {
             cleanup_unconfirmed: false,
             delete: None,
             branch_write: None,
+            sync_write: None,
         }
     }
 
@@ -11002,6 +11151,8 @@ mod tests {
             linked_worktree: false,
             worktree_name: Some("PlantSuite".to_owned()),
             toplevel: None,
+            common_dir: None,
+            sync: None,
             groups: vec![crate::remote_workspace::RemoteGitGroup {
                 title: crate::worktree::GROUP_CHANGES,
                 rows: vec![crate::remote_workspace::RemoteGitRow {
@@ -11248,6 +11399,8 @@ mod tests {
             linked_worktree: false,
             worktree_name: Some("PlantSuite".to_owned()),
             toplevel: None,
+            common_dir: None,
+            sync: None,
             groups: Vec::new(),
             freshness: Freshness::Unavailable(made_remote::protocol::ErrorCode::Unavailable),
             folder_marks: std::collections::HashMap::new(),
@@ -11268,6 +11421,8 @@ mod tests {
             linked_worktree: false,
             worktree_name: Some("PlantSuite".to_owned()),
             toplevel: None,
+            common_dir: None,
+            sync: None,
             groups: vec![RemoteGitGroup {
                 title: crate::worktree::GROUP_CHANGES,
                 rows: vec![RemoteGitRow {
@@ -11299,6 +11454,8 @@ mod tests {
             linked_worktree: false,
             worktree_name: Some("PlantSuite".to_owned()),
             toplevel: None,
+            common_dir: None,
+            sync: None,
             groups: Vec::new(),
             freshness: Freshness::Unavailable(made_remote::protocol::ErrorCode::Unavailable),
             folder_marks: std::collections::HashMap::new(),
@@ -11410,6 +11567,7 @@ mod tests {
             cleanup_unconfirmed: false,
             delete: None,
             branch_write: None,
+            sync_write: None,
         };
         let mut rows = Vec::new();
         collect_remote_rows(

@@ -29,6 +29,7 @@ use crate::{
     grok::{self, GrokTracker},
     integration::Integration,
     protocol::*,
+    sync_server::Syncs,
 };
 use made_bridge::remote_rpc::{RpcConnection, RpcListener};
 use made_platform::open_url::{RateDecision, UrlRateGate, UrlRequestSink, UrlToken};
@@ -996,6 +997,7 @@ pub fn generation_exempt(operation: &Operation) -> bool {
             // The write belongs to the repository, not to a root generation: a
             // root change must not make a running write look unknown.
             | Operation::BranchWriteStatus { .. }
+            | Operation::SyncStatus { .. }
             | Operation::DiscardStatus { .. }
             | Operation::DiscardRead { .. }
             | Operation::DiscardAbort { .. }
@@ -1024,6 +1026,8 @@ pub struct Supervisor {
     /// by id.
     writes: WriteGate,
     discards: Discards,
+    /// The sync operations of this tab, under `writes`.
+    syncs: Syncs,
     /// Set when the supervisor ends: git's process group is then stopped, the
     /// only way a started write ends early.
     write_abort: Arc<AtomicBool>,
@@ -1153,6 +1157,16 @@ impl GitReads {
                 }
                 let outcome = runner
                     .read_bytes(job.command.into(), &job.directory)
+                    .map(|bytes| {
+                        // The counts ride in the status read, so the client
+                        // needs no read of its own for them.
+                        if job.command == crate::protocol::GitRead::Status {
+                            let sync = runner.read_sync(&job.directory);
+                            crate::git::status_with_sync(bytes, sync.as_ref())
+                        } else {
+                            bytes
+                        }
+                    })
                     .map_err(|_| ErrorCode::Unavailable);
                 let done = GitDone {
                     identity: job.identity,
@@ -1343,6 +1357,7 @@ impl Supervisor {
             )),
         );
         claude_tracker.set_wake(bell.waker());
+        let writes = WriteGate::default();
         Ok(Self {
             identity: first.identity.clone(),
             runtime,
@@ -1351,7 +1366,8 @@ impl Supervisor {
             uploads,
             saves: Saves::default(),
             git: GitRunner::new(),
-            writes: WriteGate::default(),
+            syncs: Syncs::new(&writes),
+            writes,
             discards: Discards::new()?,
             write_abort: Arc::default(),
             probe: WorkProbe::default(),
@@ -1920,6 +1936,7 @@ impl Supervisor {
                     git_diff: true,
                     git_branches: true,
                     git_discard: true,
+                    sync: true,
                     document_image: true,
                     link_resolve: true,
                     ..crate::protocol::Capabilities::new(
@@ -2061,6 +2078,21 @@ impl Supervisor {
                 Ack
             }
             BranchWriteStart { write } => self.start_branch_write(write),
+            SyncStart {
+                op,
+                automatic_bound_secs,
+            } => self.syncs.start(
+                &self.git,
+                self.filesystem.root().to_path_buf(),
+                op,
+                *automatic_bound_secs,
+                &self.write_abort,
+                &self.probe,
+            ),
+            SyncStatus { sync_id } => SyncProgress {
+                sync_id: *sync_id,
+                state: self.syncs.state(*sync_id),
+            },
             BranchWriteStatus { write_id } => BranchWriteState {
                 write_id: *write_id,
                 state: self.writes.branch_state(*write_id),

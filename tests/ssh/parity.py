@@ -32,16 +32,18 @@ import select
 import selectors
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 from harness import (
     ContainerSession, GROK_CONFIG_SENTINEL, Harness, PrerequisiteError,
     cargo_lock_busy, confirm_authorized_host, cross_build_blockage,
-    fixtures, grok_fixture_scripts, grok_home, linux_arm64_elf,
+    fixtures, grok_fixture_scripts, grok_home, linux_arm64_elf, local_user,
     matching_host_keys, seed_grok_inventory, seed_grok_status,
     seed_installed_grok_made, seed_staged_grok_made, stage_shipped_opencode_made,
     tools,
@@ -4126,9 +4128,11 @@ def discard_repo(work, files, marker=None):
 
 
 def listed(tab):
-    """The rows of the git view as the companion reads them."""
+    """The rows of the git view as the companion reads them, without the
+    leading sync counts record."""
     out = tab.stream_bytes(tab.answer('GitRead', {'command': 'Status'}))
-    return sorted(line for line in out.split(b'\0') if line)
+    return sorted(line for line in out.split(b'\0')
+                  if line and not line.startswith(b'!! made-sync:'))
 
 
 def shows_the_disk(tab, work, what):
@@ -4908,6 +4912,549 @@ def document_links(h, fx, workspace):
         close_quietly(tab)
 
 
+# ── Sync over SSH (explorer-git-sync 4.1) ─────────────────────────────────────
+#
+# The client's sequence, frame by frame: start a sync, which is acknowledged at
+# once, then ask for its state until it ends. Git runs on the server with the
+# server user's own git, configuration and credentials; the git host here is
+# the harness's own loopback sshd, reached with a key that only the server
+# side holds. The server user's git reads the harness home, whose
+# configuration clears every credential helper, so Apple git's bundled
+# keychain helper never runs.
+
+SYNC_BOUNDARY = ('real loopback SSH plus the real companion frontend and supervisor; the '
+                 'git host is the same loopback sshd; the client scheduler, strip and '
+                 'automatic-fetch choice are model-level (crates/made-app tests)')
+
+
+def sync_git(work, *args, check=True):
+    """Fixture git that runs no hook, from a directory or from configuration."""
+    return run_git(work, '-c', 'core.hooksPath=/dev/null', '-c', 'hook.mark.command=true',
+                   *args, check=check)
+
+
+def sync_commit(work, name, text):
+    (work / name).write_text(text)
+    sync_git(work, 'add', name)
+    sync_git(work, 'commit', '-q', '-m', text)
+    return sync_git(work, 'rev-parse', 'HEAD').stdout.decode().strip()
+
+
+def sync_rev(work, name):
+    return sync_git(work, 'rev-parse', '--verify', '-q', name).stdout.decode().strip()
+
+
+def isolate_server_git(fx):
+    home = pathlib.Path(fx.root) / 'home'
+    (home / '.gitconfig').write_text('[credential]\n\thelper =\n')
+
+
+def sync_key(h, name, authorized):
+    """A key pair under the harness root; its public half authorized on the
+    loopback sshd when `authorized`."""
+    key = pathlib.Path(h.root) / name
+    if not key.exists():
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
+                       check=True, stdin=subprocess.DEVNULL, capture_output=True)
+        if authorized:
+            with open(pathlib.Path(h.root) / 'authorized_keys', 'a') as keys:
+                keys.write((key.parent / (name + '.pub')).read_text())
+    return key
+
+
+def sync_ssh_wrapper(h, directory, key, log, identities_only=True):
+    """The repository's `core.sshCommand`: records whether an agent socket is
+    in its environment, then runs ssh with nothing of the real ~/.ssh."""
+    script = directory / 'git-ssh'
+    options = [
+        '-F', '/dev/null', '-o', f'IdentityFile={key}',
+        '-o', f'UserKnownHostsFile={pathlib.Path(h.root) / "known_hosts"}',
+        '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'StrictHostKeyChecking=yes',
+        '-o', 'ConnectTimeout=5',
+    ]
+    if identities_only:
+        options += ['-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none']
+    # Git first runs `ssh -G` to learn which ssh it is: that run is not logged.
+    script.write_text('#!/bin/sh\n'
+                      '[ "$1" = -G ] || '
+                      f'echo "ssh agent=${{SSH_AUTH_SOCK:+set}} askpass=${{SSH_ASKPASS}}" >> {shlex.quote(str(log))}\n'
+                      f'exec /usr/bin/ssh {" ".join(shlex.quote(o) for o in options)} "$@"\n')
+    script.chmod(0o755)
+    return script
+
+
+# The environment ssh may see on the server: no agent, and no askpass or one
+# that only answers no (old OpenSSH ignores SSH_ASKPASS_REQUIRE=never).
+QUIET_SSH = {'ssh agent= askpass=', 'ssh agent= askpass=/usr/bin/false', 'ssh agent= askpass=/bin/false'}
+
+
+def sync_repo(h, fx, name, key=None, identities_only=True):
+    """`<dir>/origin.git` reached over ssh as the server user, `<dir>/work`
+    cloned from it on `main` with hooks that would leave `<dir>/marker`, and
+    `<dir>/peer`, another clone that moves the remote."""
+    isolate_server_git(fx)
+    directory = edit_dir(fx, name)
+    origin = directory / 'origin.git'
+    work = directory / 'work'
+    work.mkdir()
+    marker = directory / 'marker'
+    log = directory / 'ssh-log'
+    sync_git(directory, 'init', '-q', '--bare', '-b', 'main', str(origin))
+    sync_git(work, 'init', '-q', '-b', 'main')
+    sync_commit(work, 'a.txt', 'one\n')
+    sync_git(work, 'remote', 'add', 'origin', f'file://{origin}')
+    sync_git(work, 'push', '-q', '-u', 'origin', 'main')
+    sync_git(directory, 'clone', '-q', f'file://{origin}', 'peer')
+    url = f'ssh://{local_user()}@127.0.0.1:{h.port}{origin}'
+    sync_git(work, 'remote', 'set-url', 'origin', url)
+    if key is not None:
+        wrapper = sync_ssh_wrapper(h, directory, key, log, identities_only)
+        sync_git(work, 'config', 'core.sshCommand', str(wrapper))
+    elsewhere = work / '.git' / 'elsewhere'
+    elsewhere.mkdir()
+    for hooks in (work / '.git' / 'hooks', elsewhere):
+        for hook in ('pre-push', 'post-merge', 'post-checkout', 'reference-transaction',
+                     'pre-auto-gc'):
+            path = hooks / hook
+            path.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+            path.chmod(0o755)
+    sync_git(work, 'config', 'core.hooksPath', str(elsewhere))
+    sync_git(work, 'config', 'hook.mark.command', f"touch '{marker}'")
+    for event in ('pre-push', 'post-merge', 'reference-transaction'):
+        sync_git(work, 'config', '--add', 'hook.mark.event', event)
+    return directory, work, origin, marker, log
+
+
+def move_remote(directory):
+    peer = directory / 'peer'
+    sync_commit(peer, 'b.txt', 'two\n')
+    head = sync_commit(peer, 'c.txt', 'three\n')
+    sync_git(peer, 'push', '-q', 'origin', 'main')
+    return head
+
+
+class SyncTab(EditTab):
+    """An editing tab that also runs the sync operations."""
+
+    def sync_start(self, op, bound=None):
+        began = time.monotonic()
+        started = self.answer('SyncStart', {'op': op, 'automatic_bound_secs': bound})[0]
+        if started['op'] != 'SyncStarted':
+            raise AssertionError(f'not started: {started}')
+        if time.monotonic() - began > 10:
+            raise AssertionError('a start was not acknowledged within the RPC bound')
+        return started['data']['sync_id'], started['data']['fresh']
+
+    def sync_state(self, sync_id):
+        progress = self.answer('SyncStatus', {'sync_id': sync_id})[0]
+        if progress['op'] != 'SyncProgress' or progress['data']['sync_id'] != sync_id:
+            raise AssertionError(f'not this sync: {progress}')
+        return progress['data']['state']
+
+    def wait_sync(self, sync_id, timeout=60):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self.sync_state(sync_id)
+            if state == 'Unknown':
+                raise AssertionError('a running sync became unknown')
+            if state != 'Running':
+                return state['Finished']['outcome'], state['Finished']['quiet']
+            time.sleep(0.2)
+        raise TimeoutError('the sync never finished')
+
+    def sync(self, op, bound=None, timeout=60):
+        sync_id, fresh = self.sync_start(op, bound)
+        if not fresh:
+            raise AssertionError('another write was running')
+        return self.wait_sync(sync_id, timeout)
+
+    def running(self):
+        return self.answer('WriteQuery')[0]['data']['running']
+
+
+def sync_tab(h, fx, workspace, **kwargs):
+    reason = supervisor_unavailable(h, fx, workspace)
+    if reason is not None:
+        raise SupervisorPreflightError(reason)
+    return SyncTab(h, fx, workspace, **kwargs)
+
+
+def failed(outcome, kind):
+    return isinstance(outcome, dict) and outcome.get('Failed', {}).get('kind') == kind
+
+
+def sync_remote_operations(h, fx, workspace):
+    key = sync_key(h, 'server-git-key', authorized=True)
+    directory, work, origin, marker, log = sync_repo(h, fx, 'sync-operations', key)
+    ahead = sync_commit(work, 'local.txt', 'local\n')
+    remote = move_remote(directory)
+    tab = sync_tab(h, fx, work, git=True)
+    try:
+        caps = tab.answer('Capabilities')[0]['data']['capabilities']
+        if caps.get('sync') is not True:
+            raise AssertionError(f'the companion does not advertise sync: {caps}')
+        outcome, quiet = tab.sync('Fetch', 120)
+        expect((outcome, quiet), ('Done', False), 'the automatic fetch')
+        expect(sync_rev(work, 'refs/remotes/origin/main'), remote, 'the remote-tracking branch')
+        expect(sync_rev(work, 'HEAD'), ahead, 'a fetch moves no local branch')
+        outcome, _ = tab.sync('Pull')
+        if not failed(outcome, 'Diverged') or sync_rev(work, 'HEAD') != ahead:
+            raise AssertionError(f'the diverged pull must be refused: {outcome}')
+        sync_git(work, 'switch', '-q', '-c', 'clean', '--track', 'origin/main')
+        sync_git(work, 'reset', '-q', '--hard', 'HEAD~2')
+        expect(tab.sync('Pull'), ('Done', False), 'the clean pull')
+        expect(sync_rev(work, 'HEAD'), remote, 'the fast-forward')
+        pushed = sync_commit(work, 'd.txt', 'four\n')
+        expect(tab.sync('Push'), ('Done', False), 'the push')
+        expect(sync_rev(origin, 'refs/heads/main'), pushed, 'what the remote holds')
+        if marker.exists():
+            raise AssertionError('a repository hook ran on the server')
+        # One ssh run each: the fetch, both pulls' fetches and the push.
+        runs = log.read_text().splitlines()
+        if len(runs) != 4 or any(line not in QUIET_SSH for line in runs):
+            raise AssertionError(f'ssh on the server: {runs}')
+        # The server starts nothing on its own.
+        time.sleep(5)
+        expect(len(log.read_text().splitlines()), 4, 'ssh runs after a quiet period')
+        expect(tab.running(), None, 'the write slot')
+        tab.close()
+        return ('fetch (with the automatic bound), a refused diverged pull, a fast-forward pull '
+                'and a push ran on the server through the repository\'s own ssh command with '
+                'the server-side key; no hook marker, no agent or askpass in ssh\'s '
+                'environment, four ssh runs and none after a 5 s quiet period; ' + SYNC_BOUNDARY)
+    finally:
+        close_quietly(tab)
+
+
+def slow_push_dir(fx, seconds, log):
+    directory = pathlib.Path(os.path.realpath(fx.root)) / 'editing' / f'slow-push-{seconds}'
+    directory.mkdir(parents=True, exist_ok=True)
+    script = directory / 'git'
+    script.write_text('#!/bin/sh\ncase "$*" in *\' push \'*) echo push >> %s; sleep %d ;; esac\n'
+                      'exec /usr/bin/git "$@"\n' % (shlex.quote(str(log)), seconds))
+    script.chmod(0o755)
+    return directory
+
+
+def sync_connection_loss(h, fx, workspace):
+    key = sync_key(h, 'server-git-key', authorized=True)
+    directory, work, origin, marker, log = sync_repo(h, fx, 'sync-loss', key)
+    pushes = directory / 'pushes'
+    slow = slow_push_dir(fx, 4, pushes)
+    extra = {'PATH': f'{slow}:{GIT_PATH}'}
+    before = sync_rev(origin, 'refs/heads/main')
+    pushed = sync_commit(work, 'b.txt', 'two\n')
+    tab = sync_tab(h, fx, work, extra=extra)
+    resumed = None
+    try:
+        sync_id, fresh = tab.sync_start('Push')
+        if not fresh:
+            raise AssertionError('another write was running')
+        wait_for(pushes)
+        tab.kill_transport()
+        expect(sync_rev(origin, 'refs/heads/main'), before, 'the push had not landed yet')
+        resumed = SyncTab(h, fx, work, extra=extra, identity=tab.identity,
+                          epoch=tab.identity['epoch'] + 1, mode='Attach')
+        if resumed.error is not None:
+            raise AssertionError(f'reattach failed: {resumed.error}')
+        expect(resumed.wait_sync(sync_id, 30), ('Done', False), 'the push left running')
+        expect(sync_rev(origin, 'refs/heads/main'), pushed, 'the push landed once')
+        expect(pushes.read_text(), 'push\n', 'pushes run')
+        if marker.exists():
+            raise AssertionError('a repository hook ran on the server')
+        resumed.close()
+        return ('a push left running when the SSH connection dropped finished on the server, '
+                'its outcome was readable after reattach, it ran once and nothing was retried; '
+                'the client\'s "outcome unknown" strip state is model-level (task 4.2); '
+                + SYNC_BOUNDARY)
+    finally:
+        close_quietly(resumed)
+        close_quietly(tab)
+
+
+def start_agent(h, key):
+    """An ssh-agent on the host holding `key`, which the git host accepts."""
+    socket_path = pathlib.Path(h.root) / 'host-agent.sock'
+    started = subprocess.run(['ssh-agent', '-s', '-a', str(socket_path)], check=True,
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    pid = int(re.search(r'SSH_AGENT_PID=(\d+)', started.stdout).group(1))
+    env = dict(os.environ, SSH_AUTH_SOCK=str(socket_path))
+    subprocess.run(['ssh-add', '-q', str(key)], check=True, env=env,
+                   stdin=subprocess.DEVNULL, capture_output=True)
+    return pid, socket_path
+
+
+def sync_server_credentials_only(h, fx, workspace):
+    agent_key = sync_key(h, 'host-agent-key', authorized=True)
+    missing = pathlib.Path(h.root) / 'no-such-key'
+    # No IdentitiesOnly: an agent socket that reached the server would be used.
+    directory, work, origin, marker, log = sync_repo(h, fx, 'sync-credentials', missing,
+                                                     identities_only=False)
+    move_remote(directory)
+    sync_commit(work, 'local.txt', 'local\n')
+    pid, socket_path = start_agent(h, agent_key)
+    saved = os.environ.get('SSH_AUTH_SOCK')
+    os.environ['SSH_AUTH_SOCK'] = str(socket_path)
+    tab = None
+    try:
+        # Control: the server's own ssh command logs in with this agent, so an
+        # agent that reached the server would make the operations succeed.
+        control = subprocess.run(
+            [str(directory / 'git-ssh'), '-p', str(h.port), f'{local_user()}@127.0.0.1', 'true'],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+        if control.returncode != 0:
+            raise AssertionError('the host agent key does not open the git host: '
+                                 + control.stderr.decode(errors='replace')[:300])
+        log.unlink()
+        tab = sync_tab(h, fx, work, git=True)
+        before = sync_rev(work, 'refs/remotes/origin/main')
+        for op in ('Fetch', 'Pull', 'Push'):
+            started = time.monotonic()
+            outcome, _ = tab.sync(op, timeout=60)
+            if not failed(outcome, 'Credential'):
+                raise AssertionError(f'{op} must fail as a credential failure: {outcome}')
+            if time.monotonic() - started > 30:
+                raise AssertionError(f'{op} waited on a prompt')
+        expect(sync_rev(work, 'refs/remotes/origin/main'), before, 'nothing fetched')
+        runs = log.read_text().splitlines()
+        if len(runs) != 3 or any(line not in QUIET_SSH for line in runs):
+            raise AssertionError(f'ssh on the server saw a host credential: {runs}')
+        if marker.exists():
+            raise AssertionError('a repository hook ran on the server')
+        tab.close()
+        return ('with an ssh-agent on the host holding a key the git host accepts, fetch, pull '
+                'and push each failed on the server as a credential failure without a prompt '
+                '(control: that agent opens the git host), '
+                'ssh on the server had no agent socket or askpass, and nothing was fetched; '
+                'the client\'s own network silence and the automatic-fetch choice are '
+                'model-level (task 4.2); ' + SYNC_BOUNDARY)
+    finally:
+        if saved is None:
+            os.environ.pop('SSH_AUTH_SOCK', None)
+        else:
+            os.environ['SSH_AUTH_SOCK'] = saved
+        close_quietly(tab)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+class SilentRemote:
+    """A git remote on loopback that accepts connections and never answers."""
+
+    def __init__(self):
+        self.listener = socket.socket()
+        self.listener.bind(('127.0.0.1', 0))
+        self.listener.listen(8)
+        self.port = self.listener.getsockname()[1]
+        self.accepted = []
+        self.ended = []
+        self.held = []
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while True:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return
+            self.accepted.append(time.monotonic())
+            self.held.append(connection)
+            threading.Thread(target=self._hold, args=(connection,), daemon=True).start()
+
+    def _hold(self, connection):
+        try:
+            while connection.recv(4096):
+                pass
+        except OSError:
+            pass
+        self.ended.append(time.monotonic())
+
+    def url(self):
+        return f'git://127.0.0.1:{self.port}/silent.git'
+
+    def hang_up(self):
+        for connection in self.held:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def close(self):
+        self.hang_up()
+        self.listener.close()
+
+
+def sync_automatic_fetch_bound(h, fx, workspace):
+    directory, work, origin, marker, log = sync_repo(h, fx, 'sync-bound')
+    silent = SilentRemote()
+    sync_git(work, 'remote', 'set-url', 'origin', silent.url())
+    tab = sync_tab(h, fx, work, git=True)
+    resumed = again = None
+    try:
+        began = time.monotonic()
+        sync_id, fresh = tab.sync_start('Fetch', 120)
+        if not fresh:
+            raise AssertionError('another write was running')
+        time.sleep(10)
+        if not silent.accepted:
+            raise AssertionError('git never reached the remote')
+        tab.kill_transport()
+        deadline = began + 180
+        while not silent.ended and time.monotonic() < deadline:
+            time.sleep(0.5)
+        if not silent.ended:
+            raise AssertionError('the automatic fetch was not stopped on the server')
+        stopped = silent.ended[0] - began
+        if not 115 <= stopped <= 140:
+            raise AssertionError(f'the automatic fetch was stopped after {stopped:.0f} s')
+        resumed = SyncTab(h, fx, work, git=True, identity=tab.identity,
+                          epoch=tab.identity['epoch'] + 1, mode='Attach')
+        outcome, quiet = resumed.wait_sync(sync_id, 30)
+        if not failed(outcome, 'Network') or quiet:
+            raise AssertionError(f'a stopped automatic fetch is a failure: {outcome}')
+        # A manual fetch to the same remote is never stopped.
+        accepted = len(silent.accepted)
+        manual_began = time.monotonic()
+        manual, fresh = resumed.sync_start('Fetch')
+        if not fresh:
+            raise AssertionError('another write was running')
+        resumed.kill_transport()
+        time.sleep(150)
+        if len(silent.accepted) <= accepted or len(silent.ended) > 1:
+            raise AssertionError('the manual fetch was stopped or never connected')
+        again = SyncTab(h, fx, work, git=True, identity=tab.identity,
+                        epoch=tab.identity['epoch'] + 2, mode='Attach')
+        expect(again.sync_state(manual), 'Running', 'the manual fetch past 150 s')
+        silent.hang_up()
+        outcome, _ = again.wait_sync(manual, 60)
+        if 'Failed' not in outcome:
+            raise AssertionError(f'the remote hung up: {outcome}')
+        again.close()
+        return (f'an automatic fetch to a remote that never answers was stopped on the server '
+                f'{stopped:.0f} s after its start although its connection dropped after 10 s, '
+                f'and reported a network failure after reattach; a manual fetch to it was still '
+                f'running {time.monotonic() - manual_began:.0f} s later without a client and '
+                f'ended only when the remote hung up; ' + SYNC_BOUNDARY)
+    finally:
+        silent.close()
+        close_quietly(again)
+        close_quietly(resumed)
+        close_quietly(tab)
+
+
+def send_raw(tab, payload):
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    tab.process.stdin.write(struct.pack('>I', len(body)) + body)
+    tab.process.stdin.flush()
+
+
+def dropped(tab, timeout=10):
+    """Whether the companion ended the connection."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            tab.receive_frame(0.25)
+        except TimeoutError:
+            continue
+        except (EOFError, ValueError, OSError):
+            return True
+    return False
+
+
+def sync_injection_attacks(h, fx, workspace):
+    directory, work, origin, marker, log = sync_repo(h, fx, 'sync-injection')
+    sync_git(work, 'remote', 'set-url', 'origin', f'file://{origin}')
+    move_remote(directory)
+    pwned = directory / 'pwned'
+    before = sync_rev(work, 'refs/remotes/origin/main')
+    tab = sync_tab(h, fx, work, git=True)
+    tabs = [tab]
+    try:
+        # Names from the request are data, refused before git runs.
+        for remote in ('--receive-pack=touch ' + str(pwned), 'origin; touch ' + str(pwned),
+                       '$(touch ' + str(pwned) + ')', 'origin\x1b[31m', '../origin'):
+            outcome, _ = tab.sync({'Publish': {'remote': remote}})
+            if not isinstance(outcome, dict) or 'Refused' not in outcome:
+                raise AssertionError(f'publish to {remote!r}: {outcome}')
+        # Names from the repository's configuration are validated too.
+        sync_git(work, 'config', 'branch.main.merge', '--upload-pack=touch ' + str(pwned))
+        outcome, _ = tab.sync('Pull')
+        expect(outcome, {'Refused': 'InvalidName'}, 'an option-like upstream')
+        sync_git(work, 'config', 'branch.main.merge', 'refs/heads/main')
+        # A transport git's own policy refuses stays refused.
+        sync_git(work, 'remote', 'set-url', 'origin', f'ext::sh -c touch% {pwned}')
+        outcome, _ = tab.sync('Fetch')
+        if not failed(outcome, 'Other') and not failed(outcome, 'Network'):
+            raise AssertionError(f'the ext transport: {outcome}')
+        sync_git(work, 'remote', 'set-url', 'origin', f'file://{origin}')
+        # Another tab, epoch, authority or root generation runs nothing.
+        for change in ({'epoch': tab.identity['epoch'] + 1}, {'tab': list(os.urandom(32))},
+                       {'authority': list(os.urandom(16))},
+                       {'generation': tab.identity['generation'] + 1}):
+            identity = dict(tab.identity, **change)
+            tab.process.stdin.write(encode(envelope(identity, 900, 'SyncStart',
+                                                    {'op': 'Fetch',
+                                                     'automatic_bound_secs': None})))
+            tab.process.stdin.flush()
+            if tab.running() is not None:
+                raise AssertionError(f'a foreign request started a sync: {change}')
+        expect(sync_rev(work, 'refs/remotes/origin/main'), before, 'nothing fetched')
+        # Malformed and oversized frames end their connection and start nothing.
+        hostile = [
+            envelope(tab.identity, 901, 'SyncStart', {'op': 'Fetch',
+                                                      'automatic_bound_secs': 100000}),
+            envelope(tab.identity, 902, 'SyncStart', {'op': 'Push',
+                                                      'automatic_bound_secs': 60}),
+            envelope(tab.identity, 903, 'SyncStart', {'op': {'Publish': {'remote': 'o' * 5000}},
+                                                      'automatic_bound_secs': None}),
+            envelope(tab.identity, 904, 'SyncStart', {'op': 'Fetch', 'automatic_bound_secs': None,
+                                                      'argv': ['--upload-pack=touch ' + str(pwned)]}),
+            envelope(tab.identity, 905, 'SyncStart', {'op': 'Prune'}),
+            struct.pack('>I', LIMIT + 1) + b'{',
+        ]
+        epoch = tab.identity['epoch']
+        current = tab
+        for frame in hostile:
+            if isinstance(frame, bytes):
+                current.process.stdin.write(frame)
+                current.process.stdin.flush()
+            else:
+                send_raw(current, frame)
+            if not dropped(current):
+                raise AssertionError(f'the companion kept a connection after {str(frame)[:80]}')
+            current.opened = False
+            epoch += 1
+            current = SyncTab(h, fx, work, git=True, identity=tab.identity, epoch=epoch,
+                              mode='Attach')
+            tabs.append(current)
+            if current.error is not None:
+                raise AssertionError(f'the tab did not survive: {current.error}')
+            expect(current.running(), None, 'the write slot after a hostile frame')
+        expect(sync_rev(work, 'refs/remotes/origin/main'), before, 'nothing fetched')
+        if pwned.exists() or marker.exists():
+            raise AssertionError('a payload ran on the server')
+        current.close()
+        return ('hostile publish remotes (option-like, shell metacharacters, controls, '
+                'traversal) were refused before git ran, an option-like configured upstream '
+                'was refused, the ext transport stayed refused, foreign tab/epoch/authority and '
+                'stale-generation starts ran nothing, and malformed or oversized sync frames '
+                'ended only their connection with the tab reattachable and nothing started; no '
+                'payload marker; ' + SYNC_BOUNDARY)
+    finally:
+        for each in reversed(tabs):
+            close_quietly(each)
+
+
+SYNC_UNVERIFIED = (
+    'sync: the client scheduler, strip, outcome-unknown state and automatic-fetch choice '
+    '(task 4.2, model-level); an https remote with a host credential helper; a git host other '
+    'than this loopback sshd',
+)
+
+
 # Combinations this mode does not execute. They are recorded, not passed: SSH-09
 # keeps full release acceptance blocked until each one runs.
 EDITING_UNVERIFIED = (
@@ -4953,6 +5500,11 @@ EDITING_SCENARIOS = (
     ('discard-typing-during-a-large-undo-all', discard_typing),
     ('document-images', document_images),
     ('document-links', document_links),
+    ('sync-remote-operations', sync_remote_operations),
+    ('sync-connection-lost-during-a-push', sync_connection_loss),
+    ('sync-server-credentials-only', sync_server_credentials_only),
+    ('sync-automatic-fetch-bound', sync_automatic_fetch_bound),
+    ('sync-injection-and-containment', sync_injection_attacks),
 )
 
 
@@ -4978,7 +5530,7 @@ def run_editing_scenarios(harness, fixture, workspace, only):
         counts[status] = counts.get(status, 0) + 1
     tally = ', '.join(f'{key}={value}' for key, value in sorted(counts.items())) or 'none ran'
     print(f'SUMMARY editing/editing-parity: {tally}')
-    for line in EDITING_UNVERIFIED + DISCARD_UNVERIFIED:
+    for line in EDITING_UNVERIFIED + DISCARD_UNVERIFIED + SYNC_UNVERIFIED:
         print(f'UNVERIFIED {line}')
     return 0 if counts.get('pass') and not counts.get('fail') else 2
 

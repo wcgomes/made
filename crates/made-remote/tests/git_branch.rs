@@ -237,7 +237,7 @@ fn filter_script(base: &Path, name: &str) -> (PathBuf, PathBuf) {
 
 #[test]
 fn the_branch_reads_join_the_closed_read_set_and_stay_read_only() {
-    assert_eq!(GitCommand::ALL.len(), 24);
+    assert_eq!(GitCommand::ALL.len(), 25);
     assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
     for command in [
         GitCommand::BranchList,

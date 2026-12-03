@@ -3062,8 +3062,21 @@ mod discard {
             }
         }
 
-        /// The changes as the server reads them for the git view.
+        /// The changes as the server reads them for the git view, without
+        /// the sync counts that ride in front of them.
         fn listed(&mut self) -> String {
+            let bytes = self.status_read();
+            let start = bytes.iter().position(|b| *b == 0).map_or(0, |at| at + 1);
+            let bytes = if bytes.starts_with(b"!! made-sync:") {
+                bytes[start..].to_vec()
+            } else {
+                bytes
+            };
+            String::from_utf8(bytes).unwrap().replace('\0', "\n")
+        }
+
+        /// What the server answers a status read with, as sent.
+        fn status_read(&mut self) -> Vec<u8> {
             let identity = self.identity();
             let id = self.send_as(
                 identity,
@@ -3078,7 +3091,7 @@ mod discard {
                 };
                 bytes.extend_from_slice(data.as_bytes());
             }
-            String::from_utf8(bytes).unwrap().replace('\0', "\n")
+            bytes
         }
 
         fn base(&self) -> PathBuf {
@@ -4958,6 +4971,28 @@ mod discard {
             assert!(!root.join(name).exists());
         }
         assert_eq!(read(&root, "a.txt"), "a.txt\n");
+        peer.close();
+    }
+
+    #[test]
+    fn a_status_read_carries_the_sync_counts_and_git_s_own_output_follows_unchanged() {
+        if crate::isolated_home::isolated(
+            "discard::a_status_read_carries_the_sync_counts_and_git_s_own_output_follows_unchanged",
+        ) {
+            return;
+        }
+        let mut peer = Peer::plain(|workspace| {
+            repository(workspace, &["a.txt"]);
+            write(workspace, "a.txt", "edited\n");
+        });
+        let bytes = peer.status_read();
+        let info = made_remote::git::sync_of_status(&bytes).expect("the counts are in the read");
+        assert!(info.branch.is_some(), "{info:?}");
+        assert_eq!((info.ahead, info.behind), (0, 0));
+        // Git's own records follow the counts, and only they do.
+        let after = &bytes[bytes.iter().position(|b| *b == 0).unwrap() + 1..];
+        assert_eq!(after, b" M a.txt\0");
+        assert!(bytes.len() <= made_remote::protocol::MAX_GIT_BYTES as usize);
         peer.close();
     }
 
@@ -6993,5 +7028,772 @@ mod frontend_exit {
             .any(|frame| matches!(frame.operation, Operation::Attached)));
         let keeper = raw_attach(&setup, 3);
         setup.close(keeper);
+    }
+}
+
+#[cfg(unix)]
+mod sync {
+    //! Sync operations on the server, end to end over a real socket: the start
+    //! is acknowledged at once, git runs on its own thread under the tab's one
+    //! write slot, and the client asks for the end.
+    use super::*;
+    use made_remote::{
+        discard_protocol::{RunningWrite, WriteKind},
+        git::{GitLimits, GitRunner},
+        git_branch::BranchWrite,
+        git_sync::{SyncFailureKind, SyncOp, SyncOutcome, SyncRefusal},
+        supervisor::{read_envelope, write_envelope},
+    };
+    use std::{
+        fs,
+        io::Write,
+        net::TcpStream,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        process::Stdio,
+        sync::Mutex,
+    };
+
+    /// Plain git for the fixtures, never through the runner or the server.
+    fn git(directory: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args([
+                "-c",
+                "user.name=Made Test",
+                "-c",
+                "user.email=made@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                // The fixture's own commands run no hook defined in
+                // configuration either: the last command given wins.
+                "-c",
+                "hook.mark.command=true",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn rev(directory: &Path, name: &str) -> String {
+        git(directory, &["rev-parse", "--verify", "-q", name])
+    }
+
+    fn commit(directory: &Path, file: &str, content: &str) -> String {
+        fs::write(directory.join(file), content).unwrap();
+        git(directory, &["add", file]);
+        git(directory, &["commit", "-q", "-m", content]);
+        rev(directory, "HEAD")
+    }
+
+    /// The isolated home's git configuration: no credential helper at all, so
+    /// Apple git's bundled keychain helper never runs (it would show the
+    /// user a dialog).
+    fn isolate_git_home() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        fs::write(home.join(".gitconfig"), "[credential]\n\thelper =\n").unwrap();
+    }
+
+    /// `base/origin.git`, a bare remote, and the workspace cloned from it on
+    /// `main` with hooks that would leave `base/marker` behind; `base/peer`
+    /// is another clone that moves the remote.
+    fn repositories(base: &Path, workspace: &Path) {
+        isolate_git_home();
+        let origin = base.join("origin.git");
+        git(base, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        git(workspace, &["init", "-q", "-b", "main"]);
+        commit(workspace, "a.txt", "one\n");
+        git(
+            workspace,
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("file://{}", origin.display()),
+            ],
+        );
+        git(workspace, &["push", "-q", "-u", "origin", "main"]);
+        git(
+            base,
+            &[
+                "clone",
+                "-q",
+                &format!("file://{}", origin.display()),
+                "peer",
+            ],
+        );
+        let marker = base.join("marker");
+        let hooks = workspace.join(".git/hooks");
+        let elsewhere = workspace.join(".git/elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        for directory in [&hooks, &elsewhere] {
+            for hook in [
+                "pre-push",
+                "post-merge",
+                "post-checkout",
+                "reference-transaction",
+                "pre-auto-gc",
+            ] {
+                let path = directory.join(hook);
+                fs::write(&path, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        git(
+            workspace,
+            &["config", "core.hooksPath", elsewhere.to_str().unwrap()],
+        );
+        let command = format!("touch '{}'", marker.display());
+        git(workspace, &["config", "hook.mark.command", &command]);
+        for event in ["pre-push", "post-merge", "reference-transaction"] {
+            git(workspace, &["config", "--add", "hook.mark.event", event]);
+        }
+    }
+
+    /// Two commits on the remote the workspace has not fetched.
+    fn move_the_remote(base: &Path) -> String {
+        let peer = base.join("peer");
+        commit(&peer, "b.txt", "two\n");
+        let head = commit(&peer, "c.txt", "three\n");
+        git(&peer, &["push", "-q", "origin", "main"]);
+        head
+    }
+
+    /// `git` behind a shell wrapper that logs every push to `base/pushes` and
+    /// waits at the gate of `base` before the commands matching `pattern`.
+    fn gated_git(base: &Path, pattern: &str) -> GitRunner {
+        let script = base.join("gated-git.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *' push '*) echo push >> '{}' ;; esac\ncase \"$*\" in {pattern}) {} ;; esac\nexec git \"$@\"\n",
+                base.join("pushes").display(),
+                Gate::wait(base)
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        GitRunner::with_limits(script, GitLimits::BOUNDED)
+    }
+
+    /// A git remote that accepts every connection and never answers. Records
+    /// when each connection ended from the other side.
+    struct Silent {
+        port: u16,
+        accepted: Arc<Mutex<Vec<Instant>>>,
+        ended: Arc<Mutex<Vec<Instant>>>,
+        held: Arc<Mutex<Vec<TcpStream>>>,
+    }
+
+    impl Silent {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accepted = Arc::new(Mutex::new(Vec::new()));
+            let ended = Arc::new(Mutex::new(Vec::new()));
+            let held = Arc::new(Mutex::new(Vec::new()));
+            let (a, e, h) = (accepted.clone(), ended.clone(), held.clone());
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    a.lock().unwrap().push(Instant::now());
+                    h.lock().unwrap().push(stream.try_clone().unwrap());
+                    let e = e.clone();
+                    thread::spawn(move || {
+                        let mut buffer = [0; 4096];
+                        while matches!(stream.read(&mut buffer), Ok(n) if n > 0) {}
+                        e.lock().unwrap().push(Instant::now());
+                    });
+                }
+            });
+            Self {
+                port,
+                accepted,
+                ended,
+                held,
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("git://127.0.0.1:{}/silent.git", self.port)
+        }
+
+        fn accepted(&self) -> Option<Instant> {
+            self.accepted.lock().unwrap().first().copied()
+        }
+
+        fn ended(&self) -> Option<Instant> {
+            self.ended.lock().unwrap().first().copied()
+        }
+
+        /// Hang up on every connection: git sees the remote end.
+        fn hang_up(&self) {
+            for stream in self.held.lock().unwrap().iter() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    fn until(what: &str, within: Duration, mut condition: impl FnMut() -> bool) {
+        let limit = Instant::now() + within;
+        while !condition() {
+            assert!(Instant::now() < limit, "{what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// One tab of a client on a real supervisor.
+    struct Peer {
+        session: live::Session,
+        stream: TcpStream,
+        next: u64,
+        generation: u64,
+        epoch: u64,
+        base: tempfile::TempDir,
+    }
+
+    impl Peer {
+        fn start(git: impl FnOnce(&Path) -> Option<GitRunner>) -> Self {
+            let base = tempfile::tempdir().unwrap();
+            let path = fs::canonicalize(base.path()).unwrap();
+            let runner = git(&path);
+            let (session, stream) = live::Session::start_custom(
+                &["--noprofile", "--norc"],
+                false,
+                |_| {},
+                &[],
+                |workspace| repositories(&path, workspace),
+                runner,
+            );
+            Self {
+                generation: session.identity().generation,
+                epoch: 1,
+                session,
+                stream,
+                next: 10,
+                base,
+            }
+        }
+
+        fn base(&self) -> PathBuf {
+            fs::canonicalize(self.base.path()).unwrap()
+        }
+
+        fn work(&self) -> PathBuf {
+            self.session.workspace.clone()
+        }
+
+        fn marker(&self) -> PathBuf {
+            self.base().join("marker")
+        }
+
+        fn identity(&self) -> Identity {
+            Identity {
+                generation: self.generation,
+                epoch: self.epoch,
+                ..self.session.identity()
+            }
+        }
+
+        fn send_as(&mut self, identity: Identity, operation: Operation) -> u64 {
+            self.next += 1;
+            write_envelope(
+                &mut self.stream,
+                &WireEnvelope::new(identity, self.next, operation),
+            )
+            .unwrap();
+            self.next
+        }
+
+        fn ask(&mut self, operation: Operation) -> Operation {
+            let identity = self.identity();
+            let id = self.send_as(identity, operation);
+            live::reply_to(&mut self.stream, id).pop().unwrap()
+        }
+
+        fn start_sync(&mut self, op: SyncOp, bound: Option<u32>) -> (u64, bool) {
+            let began = Instant::now();
+            let reply = self.ask(Operation::SyncStart {
+                op,
+                automatic_bound_secs: bound,
+            });
+            assert!(
+                began.elapsed() < RPC_BOUND,
+                "a start is acknowledged within the RPC bound"
+            );
+            match reply {
+                Operation::SyncStarted { sync_id, fresh } => (sync_id, fresh),
+                other => panic!("not started: {other:?}"),
+            }
+        }
+
+        fn progress(&mut self, sync_id: u64) -> SyncState {
+            match self.ask(Operation::SyncStatus { sync_id }) {
+                Operation::SyncProgress { sync_id: id, state } if id == sync_id => state,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn wait(&mut self, sync_id: u64) -> (SyncOutcome, bool) {
+            let limit = Instant::now() + Duration::from_secs(60);
+            loop {
+                match self.progress(sync_id) {
+                    SyncState::Finished { outcome, quiet } => return (outcome, quiet),
+                    SyncState::Running => {}
+                    SyncState::Unknown => panic!("a running sync became unknown"),
+                }
+                assert!(Instant::now() < limit, "the sync never finished");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn run(&mut self, op: SyncOp, bound: Option<u32>) -> (SyncOutcome, bool) {
+            let (id, fresh) = self.start_sync(op, bound);
+            assert!(fresh, "another write was running");
+            self.wait(id)
+        }
+
+        fn running(&mut self) -> Option<RunningWrite> {
+            match self.ask(Operation::WriteQuery) {
+                Operation::WriteRunning { running } => running,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn drop_connection(&mut self) {
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        }
+
+        fn reattach(&mut self) {
+            self.epoch += 1;
+            self.stream = self.session.reattach(self.epoch, 24, 80);
+            live::frames_until(&mut self.stream, |operation| {
+                matches!(operation, Operation::Attached).then_some(())
+            });
+        }
+
+        fn close(self) {
+            self.session.close(self.stream);
+        }
+    }
+
+    #[test]
+    fn remote_sync_operations_run_on_the_server_with_its_git_and_no_hook() {
+        if isolated("sync::remote_sync_operations_run_on_the_server_with_its_git_and_no_hook") {
+            return;
+        }
+        let mut peer = Peer::start(|_| None);
+        let work = peer.work();
+        let base = peer.base();
+        match peer.ask(Operation::Capabilities) {
+            Operation::CapabilitiesResult { capabilities } => assert!(capabilities.sync),
+            other => panic!("{other:?}"),
+        }
+        // 1 ahead and 2 behind once fetched.
+        let ahead = commit(&work, "local.txt", "local\n");
+        let remote = move_the_remote(&base);
+        // An automatic fetch carries its bound and says whether anything the
+        // strip shows changed.
+        assert_eq!(
+            peer.run(SyncOp::Fetch, Some(120)),
+            (SyncOutcome::Done, false)
+        );
+        assert_eq!(rev(&work, "refs/remotes/origin/main"), remote);
+        assert_eq!(rev(&work, "HEAD"), ahead, "a fetch moves no local branch");
+        assert_eq!(
+            peer.run(SyncOp::Fetch, Some(120)),
+            (SyncOutcome::Done, true)
+        );
+        // The diverged pull is refused and changes nothing.
+        let (outcome, _) = peer.run(SyncOp::Pull, None);
+        assert!(
+            matches!(
+                outcome,
+                SyncOutcome::Failed {
+                    kind: SyncFailureKind::Diverged,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(rev(&work, "HEAD"), ahead);
+        // A clean branch 0 ahead and 2 behind fast-forwards.
+        git(
+            &work,
+            &["switch", "-q", "-c", "clean", "--track", "origin/main"],
+        );
+        git(&work, &["reset", "-q", "--hard", "HEAD~2"]);
+        assert_eq!(peer.run(SyncOp::Pull, None), (SyncOutcome::Done, false));
+        assert_eq!(rev(&work, "HEAD"), remote);
+        assert!(work.join("c.txt").exists());
+        // A push lands without force.
+        let pushed = commit(&work, "d.txt", "four\n");
+        assert_eq!(peer.run(SyncOp::Push, None), (SyncOutcome::Done, false));
+        assert_eq!(rev(&base.join("origin.git"), "refs/heads/main"), pushed);
+        // Publish sets the upstream; a hostile remote name is data and refused.
+        git(&work, &["switch", "-q", "-c", "topic"]);
+        let (outcome, _) = peer.run(
+            SyncOp::Publish {
+                remote: "--receive-pack=touch pwned".into(),
+            },
+            None,
+        );
+        assert!(
+            matches!(
+                outcome,
+                SyncOutcome::Refused(SyncRefusal::NotSyncRemote | SyncRefusal::InvalidName)
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            peer.run(
+                SyncOp::Publish {
+                    remote: "origin".into()
+                },
+                None
+            ),
+            (SyncOutcome::Done, false)
+        );
+        assert_eq!(git(&work, &["config", "branch.topic.remote"]), "origin");
+        assert_eq!(rev(&base.join("origin.git"), "refs/heads/topic"), pushed);
+        assert!(!work.join("pwned").exists());
+        assert!(
+            !peer.marker().exists(),
+            "a repository hook ran on the server"
+        );
+        // An id the server never issued is unknown, never running.
+        assert_eq!(peer.progress(9_000), SyncState::Unknown);
+        assert_eq!(peer.running(), None);
+        peer.close();
+    }
+
+    #[test]
+    fn a_sync_holds_the_tab_s_one_write_and_outlasts_the_rpc_bound() {
+        if isolated("sync::a_sync_holds_the_tab_s_one_write_and_outlasts_the_rpc_bound") {
+            return;
+        }
+        let mut peer = Peer::start(|base| Some(gated_git(base, "*' push '*")));
+        let work = peer.work();
+        let gate = Gate::of(&peer.base());
+        let pushed = commit(&work, "b.txt", "two\n");
+        let began = Instant::now();
+        let (sync_id, fresh) = peer.start_sync(SyncOp::Push, None);
+        assert!(fresh);
+        // Nothing else writes while it runs, a sync, a branch write or a
+        // discard, and what runs is named.
+        assert_eq!(peer.start_sync(SyncOp::Fetch, None), (sync_id, false));
+        assert_eq!(peer.start_sync(SyncOp::Fetch, Some(120)), (sync_id, false));
+        match peer.ask(Operation::BranchWriteStart {
+            write: BranchWrite::Create {
+                name: "other".into(),
+            },
+        }) {
+            Operation::BranchWriteStarted { write_id, fresh } => {
+                assert_eq!((write_id, fresh), (sync_id, false));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            peer.running(),
+            Some(RunningWrite {
+                write_id: sync_id,
+                kind: WriteKind::Sync,
+            })
+        );
+        // Past the companion's git deadline and the RPC bound it still runs:
+        // neither killed nor failed nor unknown.
+        thread::sleep(Duration::from_millis(10_300).saturating_sub(began.elapsed()));
+        assert_eq!(peer.progress(sync_id), SyncState::Running);
+        gate.open();
+        assert_eq!(peer.wait(sync_id), (SyncOutcome::Done, false));
+        assert!(began.elapsed() > RPC_BOUND);
+        assert_eq!(
+            rev(&peer.base().join("origin.git"), "refs/heads/main"),
+            pushed
+        );
+        // A finished sync's state is not a branch write's.
+        match peer.ask(Operation::BranchWriteStatus { write_id: sync_id }) {
+            Operation::BranchWriteState { state, .. } => assert_eq!(state, WriteState::Unknown),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(peer.running(), None);
+        peer.close();
+    }
+
+    #[test]
+    fn a_push_whose_connection_is_lost_finishes_on_the_server_once() {
+        if isolated("sync::a_push_whose_connection_is_lost_finishes_on_the_server_once") {
+            return;
+        }
+        let mut peer = Peer::start(|base| Some(gated_git(base, "*' push '*")));
+        let work = peer.work();
+        let base = peer.base();
+        let origin = base.join("origin.git");
+        let before = rev(&origin, "refs/heads/main");
+        let pushed = commit(&work, "b.txt", "two\n");
+        let (sync_id, fresh) = peer.start_sync(SyncOp::Push, None);
+        assert!(fresh);
+        until("git reached the gate", Duration::from_secs(20), || {
+            base.join("pushes").exists()
+        });
+        peer.drop_connection();
+        assert_eq!(rev(&origin, "refs/heads/main"), before);
+        Gate::of(&base).open();
+        until("the push landed", Duration::from_secs(30), || {
+            rev(&origin, "refs/heads/main") == pushed
+        });
+        // The next connection reads the result; nothing ran twice.
+        peer.reattach();
+        assert_eq!(peer.wait(sync_id), (SyncOutcome::Done, false));
+        assert_eq!(fs::read_to_string(base.join("pushes")).unwrap(), "push\n");
+        assert!(!peer.marker().exists());
+        peer.close();
+    }
+
+    #[test]
+    fn an_automatic_fetch_is_stopped_at_its_bound_on_the_server_after_the_connection_drops() {
+        if isolated("sync::an_automatic_fetch_is_stopped_at_its_bound_on_the_server_after_the_connection_drops") {
+            return;
+        }
+        let silent = Silent::start();
+        let mut peer = Peer::start(|_| None);
+        let work = peer.work();
+        git(&work, &["remote", "set-url", "origin", &silent.url()]);
+        let began = Instant::now();
+        let (sync_id, fresh) = peer.start_sync(SyncOp::Fetch, Some(3));
+        assert!(fresh);
+        until("git connected", Duration::from_secs(10), || {
+            silent.accepted().is_some()
+        });
+        // The client goes away: the server alone stops git at the bound.
+        peer.drop_connection();
+        until("git was stopped", Duration::from_secs(20), || {
+            silent.ended().is_some()
+        });
+        let stopped = silent.ended().unwrap().duration_since(began);
+        assert!(
+            stopped >= Duration::from_millis(2_500) && stopped < Duration::from_secs(8),
+            "stopped after {stopped:?}"
+        );
+        peer.reattach();
+        let (outcome, quiet) = peer.wait(sync_id);
+        assert!(!quiet);
+        assert!(
+            matches!(
+                outcome,
+                SyncOutcome::Failed {
+                    kind: SyncFailureKind::Network,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(peer.running(), None);
+        peer.close();
+    }
+
+    #[test]
+    fn a_manual_fetch_is_never_stopped_on_the_server() {
+        if isolated("sync::a_manual_fetch_is_never_stopped_on_the_server") {
+            return;
+        }
+        let silent = Silent::start();
+        let mut peer = Peer::start(|_| None);
+        let work = peer.work();
+        git(&work, &["remote", "set-url", "origin", &silent.url()]);
+        let began = Instant::now();
+        let (sync_id, fresh) = peer.start_sync(SyncOp::Fetch, None);
+        assert!(fresh);
+        until("git connected", Duration::from_secs(10), || {
+            silent.accepted().is_some()
+        });
+        peer.drop_connection();
+        // Past the companion's git deadline, the RPC bound and any automatic
+        // bound a test would use, git still waits for the remote.
+        thread::sleep(Duration::from_millis(10_500).saturating_sub(began.elapsed()));
+        assert!(silent.ended().is_none(), "a manual fetch was stopped");
+        peer.reattach();
+        assert_eq!(peer.progress(sync_id), SyncState::Running);
+        assert_eq!(
+            peer.running(),
+            Some(RunningWrite {
+                write_id: sync_id,
+                kind: WriteKind::Sync,
+            })
+        );
+        // The remote ends it.
+        silent.hang_up();
+        let (outcome, _) = peer.wait(sync_id);
+        assert!(matches!(outcome, SyncOutcome::Failed { .. }), "{outcome:?}");
+        peer.close();
+    }
+
+    #[test]
+    fn sync_requests_are_routed_to_their_own_tab_and_root() {
+        if isolated("sync::sync_requests_are_routed_to_their_own_tab_and_root") {
+            return;
+        }
+        let mut peer = Peer::start(|_| None);
+        let work = peer.work();
+        let remote = move_the_remote(&peer.base());
+        let before = rev(&work, "refs/remotes/origin/main");
+        let own = peer.identity();
+        let stale = vec![Operation::Error {
+            code: ErrorCode::Stale,
+        }];
+        let start = Operation::SyncStart {
+            op: SyncOp::Fetch,
+            automatic_bound_secs: None,
+        };
+        for identity in [
+            Identity {
+                epoch: own.epoch + 1,
+                ..own.clone()
+            },
+            Identity {
+                tab: TabCapability::random().unwrap(),
+                ..own.clone()
+            },
+            Identity {
+                authority: AuthorityId([9; 16]),
+                ..own.clone()
+            },
+        ] {
+            for operation in [start.clone(), Operation::SyncStatus { sync_id: 1 }] {
+                let id = peer.send_as(identity.clone(), operation);
+                assert_eq!(live::reply_to(&mut peer.stream, id), stale);
+            }
+        }
+        // A start of another root generation runs nowhere.
+        let later = Identity {
+            generation: own.generation + 1,
+            ..own.clone()
+        };
+        let id = peer.send_as(later.clone(), start);
+        assert_eq!(live::reply_to(&mut peer.stream, id), stale);
+        // A sync's state is known under any root of the tab.
+        let id = peer.send_as(later, Operation::SyncStatus { sync_id: 1 });
+        assert_eq!(
+            live::reply_to(&mut peer.stream, id),
+            vec![Operation::SyncProgress {
+                sync_id: 1,
+                state: SyncState::Unknown,
+            }]
+        );
+        assert_eq!(peer.running(), None);
+        assert_eq!(rev(&work, "refs/remotes/origin/main"), before);
+        // The tab's own request runs, on its root.
+        assert_eq!(peer.run(SyncOp::Fetch, None), (SyncOutcome::Done, false));
+        assert_eq!(rev(&work, "refs/remotes/origin/main"), remote);
+        peer.close();
+    }
+
+    #[test]
+    fn a_malformed_or_oversized_sync_frame_drops_its_connection_and_starts_nothing() {
+        if isolated(
+            "sync::a_malformed_or_oversized_sync_frame_drops_its_connection_and_starts_nothing",
+        ) {
+            return;
+        }
+        let mut peer = Peer::start(|_| None);
+        let work = peer.work();
+        move_the_remote(&peer.base());
+        let before = rev(&work, "refs/remotes/origin/main");
+        let identity = peer.identity();
+        let hostile = [
+            // A bound past the automatic fetch's.
+            serde_json::to_vec(&WireEnvelope::new(
+                identity.clone(),
+                50,
+                Operation::SyncStart {
+                    op: SyncOp::Fetch,
+                    automatic_bound_secs: Some(100_000),
+                },
+            ))
+            .unwrap(),
+            // A bounded push.
+            serde_json::to_vec(&WireEnvelope::new(
+                identity.clone(),
+                51,
+                Operation::SyncStart {
+                    op: SyncOp::Push,
+                    automatic_bound_secs: Some(10),
+                },
+            ))
+            .unwrap(),
+            // A name past the wire bound.
+            serde_json::to_vec(&WireEnvelope::new(
+                identity.clone(),
+                52,
+                Operation::SyncStart {
+                    op: SyncOp::Publish {
+                        remote: "o".repeat(MAX_WIRE_TEXT_BYTES + 1),
+                    },
+                    automatic_bound_secs: None,
+                },
+            ))
+            .unwrap(),
+            // A field no client sends.
+            format!(
+                r#"{{"major":1,"identity":{},"request_id":53,"operation":{{"op":"SyncStart","data":{{"op":"Fetch","automatic_bound_secs":null,"argv":["--upload-pack=touch pwned"]}}}}}}"#,
+                serde_json::to_string(&identity).unwrap()
+            )
+            .into_bytes(),
+        ];
+        for payload in hostile {
+            let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+            frame.extend_from_slice(&payload);
+            peer.stream.write_all(&frame).unwrap();
+            // The connection ends; the supervisor and its tab do not.
+            let limit = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < limit, "the connection stayed open");
+                match read_envelope(&mut peer.stream) {
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+            assert!(peer.session.is_running());
+            peer.reattach();
+            assert_eq!(peer.running(), None);
+        }
+        // An oversized frame is refused by its length alone.
+        let mut oversized = ((MAX_FRAME_BYTES as u32) + 1).to_be_bytes().to_vec();
+        oversized.extend_from_slice(b"{\"major\":1");
+        peer.stream.write_all(&oversized).unwrap();
+        let limit = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < limit, "the connection stayed open");
+            match read_envelope(&mut peer.stream) {
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+        peer.reattach();
+        assert_eq!(peer.running(), None);
+        assert_eq!(rev(&work, "refs/remotes/origin/main"), before);
+        assert!(!work.join("pwned").exists());
+        peer.close();
     }
 }

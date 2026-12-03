@@ -1,6 +1,6 @@
 # 0014: Editable Preview and the First Workspace and Git Writes
 
-**Status:** Accepted 2026-11-28 (change still active). Contract: the change [`explorer-editing-and-git-actions`](../../specs/changes/explorer-editing-and-git-actions/spec.md); alternatives and reasoning are in its [design](../../specs/changes/explorer-editing-and-git-actions/design.md) and [proposal](../../specs/changes/explorer-editing-and-git-actions/proposal.md).
+**Status:** Accepted 2026-11-28 (change archived 2026-12-03). Contract: [`specs/made-ui-ux.md`](../../specs/made-ui-ux.md), [`specs/opencode-session-follow.md`](../../specs/opencode-session-follow.md) and [`specs/ssh-remote-workspaces.md`](../../specs/ssh-remote-workspaces.md), merged from the change [`explorer-editing-and-git-actions`](../../specs/changes/archive/20261203-explorer-editing-and-git-actions/spec.md); alternatives and reasoning are in its [design](../../specs/changes/archive/20261203-explorer-editing-and-git-actions/design.md) and [proposal](../../specs/changes/archive/20261203-explorer-editing-and-git-actions/proposal.md).
 
 ## Context
 
@@ -22,4 +22,4 @@ V1 was deliberately closed: the preview had no write path, source control was re
 
 ## Amendment 2026-11-29
 
-The decision above is kept as accepted. Since then the git write set has grown by the discard writes (restore working-tree files, unstage index entries) of the change `git-discard-and-rich-preview`; the "three git writes" and "branch writes disable hooks" statements describe the decision at the time. The current set, what each write does and never does, and the unchanged rule that hooks never run are in [Security](../security.md#hardened-git-writes).
+The decision above is kept as accepted. Since then the git write set has grown by the discard writes (restore working-tree files, unstage index entries) of the change `git-discard-and-rich-preview`; the "three git writes" and "branch writes disable hooks" statements describe the decision at the time. The current set, what each write does and never does, and the unchanged rule that hooks never run are in [Security](../security.md#hardened-git-writes). The change `explorer-git-sync` (2026-12-03) adds sync writes, which use repository configuration as is; see [ADR 0015](0015-git-sync-consent-and-repository-config.md).

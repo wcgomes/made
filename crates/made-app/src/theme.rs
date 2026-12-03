@@ -1283,6 +1283,26 @@ pub struct SourceControlRings {
     pub lowest: Option<Color32>,
 }
 
+/// The sync carets of the source-control icon: an up caret while commits wait
+/// to be pushed, a down caret while commits wait to be pulled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncCarets {
+    /// The current branch is ahead of its upstream.
+    pub up: bool,
+    /// The current branch is behind its upstream.
+    pub down: bool,
+}
+
+/// What the source-control icon carries besides its glyph: the ring colors of
+/// the open changes and the sync carets.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SourceControlMarks {
+    /// Ring colors by change type.
+    pub rings: SourceControlRings,
+    /// Commits to push or pull.
+    pub carets: SyncCarets,
+}
+
 /// Icon-only ghost action with a caller-supplied stable id.
 ///
 /// The square target is at least 24 points, uses the same selected/hover/focus
@@ -1307,12 +1327,14 @@ pub fn icon_action(
             height,
             gap,
             rings: None,
+            carets: SyncCarets::default(),
         },
     )
 }
 
 /// Source-control toggle. Ring overrides do not replace the stem, the curve,
-/// or a ring whose change type is absent.
+/// or a ring whose change type is absent; the carets are drawn over the glyph
+/// and take no ring color.
 pub fn source_control_action(
     ui: &mut Ui,
     id: egui::Id,
@@ -1320,7 +1342,7 @@ pub fn source_control_action(
     selected: bool,
     height: f32,
     gap: Color32,
-    rings: SourceControlRings,
+    marks: SourceControlMarks,
 ) -> ActionResponse {
     icon_action_with(
         ui,
@@ -1331,7 +1353,8 @@ pub fn source_control_action(
             selected,
             height,
             gap,
-            rings: Some(rings),
+            rings: Some(marks.rings),
+            carets: marks.carets,
         },
     )
 }
@@ -1343,6 +1366,7 @@ struct IconActionOptions<'a> {
     height: f32,
     gap: Color32,
     rings: Option<SourceControlRings>,
+    carets: SyncCarets,
 }
 
 fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -> ActionResponse {
@@ -1353,6 +1377,7 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         height,
         gap,
         rings,
+        carets,
     } = options;
     let extent = icon_action_extent(height);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(extent, extent), egui::Sense::hover());
@@ -1372,6 +1397,7 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         inactive_icon_color()
     };
     paint_icon_with(ui.painter(), rect, glyph, color, rings, hovered, selected);
+    paint_sync_carets(ui.painter(), rect, carets);
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1441,6 +1467,62 @@ pub fn caption_button(ui: &mut Ui, spec: CaptionButtonSpec<'_>) -> ActionRespons
         response,
         activated,
     }
+}
+
+/// Width of a sync caret.
+pub const SYNC_CARET_WIDTH: f32 = 4.0;
+/// Height of a sync caret.
+pub const SYNC_CARET_HEIGHT: f32 = 2.8;
+
+/// The sync carets inside the 24-point `target` of the source-control icon:
+/// filled [`INFO`] triangles 4 by 2.8 points, the up caret's apex at y 2.6 and
+/// the down caret's at y 21.4, their right edge 2.2 points from the target's
+/// right edge. They are never recolored by rings, hover or selection.
+fn paint_sync_carets(painter: &egui::Painter, target: egui::Rect, carets: SyncCarets) {
+    let at = |x: f32, y: f32| target.min + egui::vec2(x, y);
+    if carets.up {
+        painter.add(egui::Shape::convex_polygon(
+            vec![at(19.8, 2.6), at(21.8, 5.4), at(17.8, 5.4)],
+            INFO,
+            Stroke::NONE,
+        ));
+    }
+    if carets.down {
+        painter.add(egui::Shape::convex_polygon(
+            vec![at(19.8, 21.4), at(21.8, 18.6), at(17.8, 18.6)],
+            INFO,
+            Stroke::NONE,
+        ));
+    }
+}
+
+/// The refresh glyph in a square box of `side` points centered on `center`,
+/// turned by `angle` radians. At the 24-point icon box and no turn it is the
+/// `Refresh` icon.
+pub(crate) fn paint_refresh_glyph(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    side: f32,
+    angle: f32,
+    color: Color32,
+) {
+    let scale = side / 24.0;
+    let (sin, cos) = angle.sin_cos();
+    let place = |x: f32, y: f32| center + egui::vec2(x * cos - y * sin, x * sin + y * cos) * scale;
+    // Open arc from about -22° clockwise round to -68°, then a head.
+    let radius = 5.0;
+    let points: Vec<egui::Pos2> = (0..=24)
+        .map(|step| {
+            let arc = (-22.5_f32 + step as f32 * (315.0 / 24.0)).to_radians();
+            place(arc.cos() * radius, arc.sin() * radius)
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, Stroke::new(1.5 * scale, color)));
+    painter.add(egui::Shape::convex_polygon(
+        vec![place(4.13, -3.70), place(1.07, -2.59), place(2.76, -6.65)],
+        color,
+        Stroke::NONE,
+    ));
 }
 
 pub(crate) fn paint_icon(
@@ -1602,22 +1684,7 @@ fn paint_icon_with(
             line(vec![point(0.0, 5.5), point(0.0, -5.0)]);
             line(vec![point(-4.0, -1.0), point(0.0, -5.0), point(4.0, -1.0)]);
         }
-        IconGlyph::Refresh => {
-            // Open arc from about -22° clockwise round to -68°, then a head.
-            let radius = 5.0;
-            let points: Vec<egui::Pos2> = (0..=24)
-                .map(|step| {
-                    let angle = (-22.5_f32 + step as f32 * (315.0 / 24.0)).to_radians();
-                    center + egui::vec2(angle.cos(), angle.sin()) * radius
-                })
-                .collect();
-            line(points);
-            painter.add(egui::Shape::convex_polygon(
-                vec![point(4.13, -3.70), point(1.07, -2.59), point(2.76, -6.65)],
-                color,
-                Stroke::NONE,
-            ));
-        }
+        IconGlyph::Refresh => paint_refresh_glyph(painter, center, 24.0, 0.0, color),
         IconGlyph::More => {
             for x in [-4.0, 0.0, 4.0] {
                 painter.circle_filled(point(x, 0.0), 1.2, color);

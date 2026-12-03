@@ -4,6 +4,8 @@
 
 #[allow(dead_code)] // shared by every app-level test binary; each uses a part
 mod app_harness;
+mod git_paths;
+mod git_repo;
 mod idle_harness;
 mod private_home;
 mod support;
@@ -422,4 +424,148 @@ mod agents {
         let report = app.run_idle(IDLE);
         assert_eq!(report.frames, 0, "{}", report.summary());
     }
+}
+
+// ---- explorer-git-sync: Idle window stays idle -------------------------------
+
+/// A repository whose `origin` is a bare repository on disk; the private home's
+/// git configuration resets the credential helper, so no keychain dialog can
+/// appear.
+fn repository_with_remote(temp: &std::path::Path) -> std::path::PathBuf {
+    let home = std::env::var_os("HOME").expect("the private home");
+    std::fs::write(
+        std::path::Path::new(&home).join(".gitconfig"),
+        "[credential]\n\thelper =\n[user]\n\tname = Made Test\n\temail = made@example.invalid\n",
+    )
+    .unwrap();
+    let seed = git_repo::repo(temp, &[("a.txt", b"one\n"), ("sub/b.txt", b"two\n")]);
+    let origin = temp.join("origin.git");
+    git_repo::git(
+        temp,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &git_paths::git_path(&seed),
+            &git_paths::git_path(&origin),
+        ],
+    );
+    git_repo::git(
+        temp,
+        &["clone", "-q", &git_paths::file_url(&origin), "work"],
+    );
+    temp.join("work").canonicalize().unwrap()
+}
+
+/// Counts the operations a tab runs and runs them for real.
+struct Counting {
+    inner: made_app::git_sync::LocalSyncExecutor,
+    count: std::sync::atomic::AtomicUsize,
+}
+
+impl made_app::git_sync::SyncExecutor for Counting {
+    fn run(
+        &self,
+        job: &made_app::git_sync::SyncJob,
+        abort: &std::sync::atomic::AtomicBool,
+    ) -> made_app::git_sync::SyncRun {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.run(job, abort)
+    }
+}
+
+/// A shown tab on a repository with automatic fetch on every two seconds.
+fn fetching_tab(
+    root: &std::path::Path,
+    window_focused: bool,
+) -> (IdleApp, made_app::WorkspaceId, std::sync::Arc<Counting>) {
+    use made_app::git_sync::{AutoFetch, SyncStore, SyncTiming, SystemClock};
+    let mut app = AppHarness::empty(1200.0, 800.0);
+    app.window_focused = Some(window_focused);
+    let timing = SyncTiming {
+        interval: Duration::from_secs(2),
+        ..SyncTiming::default()
+    };
+    app.model.set_sync_backend(
+        std::sync::Arc::new(SystemClock),
+        SyncStore::in_memory(),
+        timing,
+    );
+    let id = app.open_workspace(root);
+    app.wait_ready(id);
+    app.pump_until(|app| app.workbench(id).sync().state().counts.is_some());
+    let counting = std::sync::Arc::new(Counting {
+        inner: made_app::git_sync::LocalSyncExecutor::from_env(),
+        count: std::sync::atomic::AtomicUsize::new(0),
+    });
+    app.model
+        .workspace_mut(id)
+        .unwrap()
+        .sync_mut()
+        .set_executor(counting.clone());
+    app.workbench(id).sync().choose(AutoFetch::On);
+    (IdleApp::new(app), id, counting)
+}
+
+#[test]
+fn an_automatic_fetch_that_changes_nothing_runs_no_frame() {
+    if isolated("an_automatic_fetch_that_changes_nothing_runs_no_frame") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let work = repository_with_remote(temp.path());
+    // The tab's root is the repository top level, as in real use: the
+    // explorer's watcher sees `.git`, and a fetch must write nothing it reports.
+    let (mut app, id, counting) = fetching_tab(&work, true);
+    // The first fetch runs right after turning it on; then the window idles
+    // between deadlines.
+    assert!(app.settle(SETTLE, SETTLE_MAX), "the app never became idle");
+    let fetches = || counting.count.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(fetches() >= 1, "automatic fetch is on and runs");
+    let before = fetches();
+    let coordinator = app.app.model.sync_coordinator().clone();
+    let due = coordinator
+        .next_deadline()
+        .expect("the next fetch has a deadline");
+    let started = Instant::now();
+    let report = app.run_idle(Duration::from_secs(7));
+    let ran = fetches() - before;
+
+    assert!(ran >= 2, "a fetch every two seconds ran {ran} times");
+    // One frame per deadline, which starts the fetch; none because a fetch
+    // ended, none before the first deadline.
+    assert!(
+        report.frames <= ran as u64,
+        "{ran} fetches ran {} frames: {}",
+        report.frames,
+        report.summary()
+    );
+    let first = report.frame_times.first().copied().unwrap_or_default();
+    assert!(
+        first + Duration::from_millis(150) >= due.saturating_duration_since(started),
+        "no frame before the deadline: {}",
+        report.summary()
+    );
+    // Nothing visible changed: the question is not asked, no notice shows.
+    let state = app.app.workbench(id).sync().state();
+    assert_eq!(state.last_result, None);
+    assert!(!state.question);
+}
+
+#[test]
+fn an_unfocused_window_runs_no_automatic_fetch_and_no_frame() {
+    if isolated("an_unfocused_window_runs_no_automatic_fetch_and_no_frame") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let work = repository_with_remote(temp.path());
+    let (mut app, _id, counting) = fetching_tab(&work, false);
+    assert!(app.settle(SETTLE, SETTLE_MAX), "the app never became idle");
+    let report = app.run_idle(Duration::from_secs(6));
+    assert_eq!(report.frames, 0, "{}", report.summary());
+    assert_eq!(
+        counting.count.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no fetch while the window has no focus"
+    );
 }

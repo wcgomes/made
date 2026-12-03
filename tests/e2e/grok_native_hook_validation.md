@@ -1,6 +1,6 @@
 # Native Grok hook acceptance (grok-native-hook, task 7.3)
 
-Contract: `specs/changes/grok-native-hook/`. This file records, per platform, what was executed and what was
+Contract: `specs/changes/archive/20261123-grok-native-hook/`. This file records, per platform, what was executed and what was
 not. A combination that was not executed is labelled `UNVERIFIED` with its reason (SSH-09 evidence rules);
 nothing here certifies parity for an unexecuted combination.
 

@@ -44,9 +44,9 @@ use crate::wake::{AppWake, WakingSender};
 pub use made_remote::git::{
     group_status, is_read_only_git_args, parse_porcelain_v1_z, parse_worktree_entries,
     ChangeCounts, ChangeKind, FolderMark, GitCommand, GitLimits, GitStatusGroup, GitStatusRead,
-    GitStatusRow, GitStatusSnapshot, MetadataStatus, PillKind, PorcelainRecord, WorktreeEntry,
-    WorktreeMetadata, GIT_PROGRAM_ENV, GROUP_CHANGES, GROUP_MERGE, GROUP_STAGED, GROUP_UNTRACKED,
-    READ_ONLY_GIT_ARGUMENTS, WORKTREE_MANAGEMENT_AVAILABLE,
+    GitStatusRow, GitStatusSnapshot, MetadataStatus, PillKind, PorcelainRecord, SyncInfo,
+    WorktreeEntry, WorktreeMetadata, GIT_PROGRAM_ENV, GROUP_CHANGES, GROUP_MERGE, GROUP_STAGED,
+    GROUP_UNTRACKED, READ_ONLY_GIT_ARGUMENTS, WORKTREE_MANAGEMENT_AVAILABLE,
 };
 
 pub use made_remote::git_branch::{
@@ -164,14 +164,23 @@ impl GitRunner {
     /// of the repository. `toplevel`, when known, interprets porcelain paths,
     /// which are relative to the repository root. A missing git executable is
     /// [`GitStatusRead::Unavailable`]; a failed read is [`GitStatusRead::Failed`].
-    /// Neither panics.
+    /// Neither panics. A ready snapshot carries the sync counts of the
+    /// repository in `sync`, `None` when their read failed.
     pub fn read_status(&self, directory: &Path, toplevel: Option<&Path>) -> GitStatusRead {
         if directory.as_os_str().is_empty() {
             return GitStatusRead::Failed {
                 reason: "the directory path is empty".to_owned(),
             };
         }
-        self.inner.read_status(directory, toplevel)
+        match self.inner.read_status(directory, toplevel) {
+            // The counts are read beside the status, bounded and local only; a
+            // failed read leaves them out and the status is delivered.
+            GitStatusRead::Ready(mut snapshot) => {
+                snapshot.sync = self.bounded().read_sync(directory);
+                GitStatusRead::Ready(snapshot)
+            }
+            other => other,
+        }
     }
 }
 
