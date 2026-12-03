@@ -2901,16 +2901,21 @@ mod tests {
             Duration::ZERO,
             "first drain is due"
         );
+        let drain_began = Instant::now();
         assert!(pane.pump(&mut log));
+        // The window runs from the start of the drain, and draining a flood
+        // can itself take a good part of it on a loaded runner.
         let due_in = pane.hidden_drain_due_in();
+        let drained_for = drain_began.elapsed();
         assert!(
-            due_in > Duration::from_millis(200),
-            "the next coalesced drain waits for the window: {due_in:?}"
+            due_in > Duration::ZERO
+                && due_in + drained_for >= crate::wake::HIDDEN_COALESCE - HIDDEN_DUE_SLACK,
+            "the next coalesced drain waits for the window: due in {due_in:?} after a {drained_for:?} drain"
         );
         // Within the window the queue fills again; a frame for another
         // reason drains at most the visible byte cap (plus the chunk that
-        // crossed it).
-        std::thread::sleep(Duration::from_millis(100));
+        // crossed it). Half the rest of the window keeps that frame in it.
+        std::thread::sleep(due_in / 2);
         let before = pane.output_bytes();
         let _ = pane.pump(&mut log);
         let drained = usize::try_from(pane.output_bytes() - before).unwrap();

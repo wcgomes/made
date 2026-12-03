@@ -13876,6 +13876,9 @@ mod tests {
                 bench.pump();
                 bench.workbench.poll_integrations(Instant::now());
                 bench.pump();
+                // A frame polls the integrations after it pumps the client, so
+                // what the last pump took is seen by them before `done` looks.
+                bench.workbench.poll_integrations(Instant::now());
                 for frame in bench.take_written() {
                     triggers += usize::from(matches!(frame.operation, Operation::ClaudeTrigger));
                     serve(bench, &frame, APP_VERSION);
@@ -14425,10 +14428,12 @@ mod tests {
                     done: true,
                 },
             ));
-            wait_for_attach(&mut bench);
 
             // Completing the resnapshot's RootValidate is what asks the
-            // companion for a fresh Grok snapshot on the attached root.
+            // companion for a fresh Grok snapshot on the attached root. The
+            // attach and that RootValidate can come out in one pump, so one
+            // loop answers it whenever it shows up rather than waiting for
+            // the attach first and losing the rest of that batch.
             let mut grok_request = None;
             pump_until(&mut bench, |bench, frame| {
                 if let Some(frame) = frame {
