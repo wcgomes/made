@@ -64,6 +64,9 @@ impl Tracking {
             git(temp.path(), &["clone", "-q", &url, name]);
             let path = temp.path().join(name).canonicalize().unwrap();
             git(&path, &["config", "commit.gpgsign", "false"]);
+            // The runner reads the system configuration, which turns CRLF
+            // conversion on in Git for Windows.
+            git(&path, &["config", "core.autocrlf", "false"]);
             path
         };
         let work = clone("work");

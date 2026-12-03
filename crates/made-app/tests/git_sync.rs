@@ -1593,7 +1593,11 @@ impl Fixture {
         );
         let clone = |name: &str| {
             git_repo::git(temp.path(), &["clone", "-q", &url, name]);
-            temp.path().join(name).canonicalize().unwrap()
+            let path = temp.path().join(name).canonicalize().unwrap();
+            // The runner reads the system configuration, which turns CRLF
+            // conversion on in Git for Windows.
+            git_repo::git(&path, &["config", "core.autocrlf", "false"]);
+            path
         };
         let work = clone("work");
         let other = clone("other");
@@ -1820,7 +1824,12 @@ fn the_automatic_bound_stops_an_automatic_fetch_and_never_a_manual_one() {
     );
     git_repo::git(
         &fixture.work,
-        &["config", "core.sshCommand", hang.to_str().unwrap()],
+        // Git runs the command through its shell, which takes `/` on Windows.
+        &[
+            "config",
+            "core.sshCommand",
+            &git_paths::git_path(&hang).replace('\\', "/"),
+        ],
     );
     let timing = SyncTiming {
         bound: Duration::from_secs(2),
