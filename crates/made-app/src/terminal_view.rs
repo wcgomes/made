@@ -24,9 +24,8 @@ use made_terminal::{
 use crate::diagnostics::{DiagnosticLog, LogLevel};
 use crate::metrics::Metrics;
 use crate::render::{
-    cursor_blink_on, cursor_blink_repaint_after, paint_grid, terminal_content_layout, CellMetrics,
-    CellPoint, GridPalette, GridRenderer, PaintOptions, SelectionRange, SCROLLBAR_WIDTH,
-    TERMINAL_PADDING,
+    cursor_blink_on, cursor_blink_repaint_after, terminal_content_layout, CellMetrics, CellPoint,
+    GridPalette, GridRenderer, PaintOptions, SelectionRange, SCROLLBAR_WIDTH, TERMINAL_PADDING,
 };
 use crate::tui::TerminalTarget;
 
@@ -36,6 +35,20 @@ const MAX_PTY_EVENTS_PER_FRAME: usize = 128;
 /// Maximum PTY bytes parsed per frame. Input and rendering always take priority
 /// over a burst of background output.
 const MAX_PTY_BYTES_PER_FRAME: usize = 128 * 1024;
+
+/// What the coalesced drain of a terminal nobody sees may take: it is not
+/// painted, and it runs once per [`crate::wake::HIDDEN_COALESCE`], so it takes
+/// more than a frame's share. A time budget keeps that frame short for the
+/// tab that is shown. Other frames drain a hidden terminal at the visible
+/// caps.
+const MAX_HIDDEN_PTY_EVENTS_PER_DRAIN: usize = 8192;
+const MAX_HIDDEN_PTY_BYTES_PER_DRAIN: usize = 1024 * 1024;
+const HIDDEN_PUMP_BUDGET: std::time::Duration = std::time::Duration::from_millis(12);
+
+/// A coalesced drain counts as due this much before its window ends, so the
+/// frame asked for at the window's end (or a wake that was coalesced with it
+/// just before the last drain) finds it due instead of running another.
+const HIDDEN_DUE_SLACK: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Maximum scrollback lines retained by the terminal core.
 const SCROLLBACK_LINES: usize = 10_000;
@@ -216,6 +229,16 @@ pub struct TerminalPane {
     grid_paint_count: u64,
     last_grid_paint_visible: bool,
     output_bytes: u64,
+    /// The last pump stopped at its per-frame cap with output left.
+    backlog: bool,
+    /// Nobody sees this terminal: its pump drains more once per coalescing
+    /// window.
+    hidden: bool,
+    /// When the last coalesced drain of the hidden terminal began.
+    last_hidden_drain: Option<Instant>,
+    /// Called by the child's reader and monitor threads after queueing
+    /// output or an exit; kept to install on a replacement child.
+    wake: Option<made_terminal::Wake>,
     /// Area drawn over the terminal (the URL dialog) whose pointer input the
     /// terminal must not take.
     pointer_exclusion: Option<Rect>,
@@ -292,6 +315,10 @@ impl TerminalPane {
             grid_paint_count: 0,
             last_grid_paint_visible: false,
             output_bytes: 0,
+            backlog: false,
+            hidden: false,
+            last_hidden_drain: None,
+            wake: None,
             pointer_exclusion: None,
         };
         pane.encoder.set_modes(pane.core.input_modes());
@@ -360,6 +387,10 @@ impl TerminalPane {
             grid_paint_count: 0,
             last_grid_paint_visible: false,
             output_bytes: 0,
+            backlog: false,
+            hidden: false,
+            last_hidden_drain: None,
+            wake: None,
             pointer_exclusion: None,
         };
         pane.encoder.set_modes(pane.core.input_modes());
@@ -662,9 +693,47 @@ impl TerminalPane {
         }
     }
 
+    /// Have the child's output and exit wake the window: `wake` runs on the
+    /// child's own threads right after each event is queued. Kept for a
+    /// child that replaces this one.
+    pub fn set_wake(&mut self, wake: made_terminal::Wake) {
+        if let Some(pty) = self.pty.as_mut() {
+            pty.set_wake(wake.clone());
+        }
+        self.wake = Some(wake);
+    }
+
+    /// Whether [`Self::set_wake`] was called.
+    pub fn has_wake(&self) -> bool {
+        self.wake.is_some()
+    }
+
+    /// Say whether nobody sees this terminal, which lets one pump per
+    /// [`crate::wake::HIDDEN_COALESCE`] drain more.
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
+    }
+
+    /// How long until the hidden terminal's next coalesced drain is due:
+    /// when a frame should come for a backlog the last pump left.
+    pub fn hidden_drain_due_in(&self) -> Duration {
+        self.last_hidden_drain.map_or(Duration::ZERO, |at| {
+            (at + crate::wake::HIDDEN_COALESCE)
+                .saturating_duration_since(Instant::now())
+                .saturating_sub(HIDDEN_DUE_SLACK)
+        })
+    }
+
+    /// Whether the last [`Self::pump`] stopped at its per-frame cap, so more
+    /// output may be queued and nothing will announce it.
+    pub fn has_backlog(&self) -> bool {
+        self.backlog
+    }
+
     /// Drain PTY output into the terminal core. Returns whether anything that
     /// affects rendering changed.
     pub fn pump(&mut self, log: &mut DiagnosticLog) -> bool {
+        self.backlog = false;
         if self.exit.is_some() || self.monitor_error.is_some() || self.read_error.is_some() {
             if !self.pending_input.is_empty() {
                 self.pending_input.clear();
@@ -685,7 +754,25 @@ impl TerminalPane {
         let mut bytes = 0_usize;
         let mut events = 0_usize;
 
-        while events < MAX_PTY_EVENTS_PER_FRAME && bytes < MAX_PTY_BYTES_PER_FRAME {
+        // A hidden terminal takes its larger drain once per coalescing
+        // window, not on every frame the window runs for other reasons.
+        let started = Instant::now();
+        let coalesced = self.hidden && self.hidden_drain_due_in() == Duration::ZERO;
+        let (max_events, max_bytes) = if coalesced {
+            self.last_hidden_drain = Some(started);
+            (
+                MAX_HIDDEN_PTY_EVENTS_PER_DRAIN,
+                MAX_HIDDEN_PTY_BYTES_PER_DRAIN,
+            )
+        } else {
+            (MAX_PTY_EVENTS_PER_FRAME, MAX_PTY_BYTES_PER_FRAME)
+        };
+        let mut out_of_time = false;
+        while events < max_events && bytes < max_bytes {
+            if coalesced && events % 64 == 63 && started.elapsed() >= HIDDEN_PUMP_BUDGET {
+                out_of_time = true;
+                break;
+            }
             let Some(event) = self.poll_io() else {
                 break;
             };
@@ -722,6 +809,8 @@ impl TerminalPane {
                 }
             }
         }
+
+        self.backlog = out_of_time || events >= max_events || bytes >= max_bytes;
 
         let palette = self.palette;
         let replies = self.core.take_replies(|query| palette.reply_rgb(query));
@@ -1362,7 +1451,12 @@ impl TerminalPane {
     }
 
     /// Attach a freshly spawned child and clear what belonged to the old one.
-    fn reset_for_new_child(&mut self, pty: PtyProcess) {
+    fn reset_for_new_child(&mut self, mut pty: PtyProcess) {
+        if let Some(wake) = self.wake.clone() {
+            pty.set_wake(wake.clone());
+            // The child may have spoken before the callback was installed.
+            wake();
+        }
         self.pty = Some(pty);
         self.reset_child_state();
     }
@@ -1515,8 +1609,7 @@ impl TerminalPane {
         let snapshot = self.core.snapshot();
         let damage = self.core.take_damage();
         let selection = self.selection;
-        let rows = self
-            .renderer
+        self.renderer
             .frame(&snapshot, &damage, selection, &self.palette);
         // The card already paints opaque BG_TERMINAL with the radius in
         // alternate-screen mode. A square body fill would cover the corner
@@ -1526,11 +1619,9 @@ impl TerminalPane {
         self.last_grid_paint_visible = self.visible;
         let blink_elapsed = self.blink_epoch.elapsed();
         let cursor_blink_on = cursor_blink_on(snapshot.cursor.blinking, focused, blink_elapsed);
-        paint_grid(
+        self.renderer.paint(
             &painter,
-            content.origin,
-            content.grid_rect,
-            rows,
+            &content,
             snapshot.cursor,
             PaintOptions {
                 font_size: self.font_size,
@@ -2774,6 +2865,67 @@ mod tests {
         assert!(pending.is_empty());
         assert!(paste_allowed(MAX_PASTE_BYTES));
         assert!(!paste_allowed(MAX_PASTE_BYTES + 1));
+    }
+
+    /// RE-03 and RE-06: a hidden terminal takes its larger drain once per
+    /// coalescing window. Frames the window runs in between for other
+    /// reasons (typing, the shown tab's output) drain it at the visible caps,
+    /// so a busy hidden tab does not lengthen every frame.
+    #[cfg(unix)]
+    #[test]
+    fn a_hidden_terminal_drains_more_only_once_per_coalescing_window() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::a_hidden_terminal_drains_more_only_once_per_coalescing_window",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let platform = made_platform::host_platform();
+        let mut pane = TerminalPane::spawn(
+            &platform,
+            PtyOptions::new(temp.path())
+                .with_shell("/bin/sh")
+                .with_args([
+                    "-c",
+                    "stty -echo; while :; do printf 'hidden flood output line\\n'; done",
+                ])
+                .with_size(made_platform::PtySize { rows: 24, cols: 80 }),
+        )
+        .expect("spawn flood child");
+        let mut log = DiagnosticLog::new();
+        pane.set_hidden(true);
+        // Let the reader fill its queue, then take the coalesced drain.
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            pane.hidden_drain_due_in(),
+            Duration::ZERO,
+            "first drain is due"
+        );
+        let drain_began = Instant::now();
+        assert!(pane.pump(&mut log));
+        // The window runs from the start of the drain, and draining a flood
+        // can itself take a good part of it on a loaded runner.
+        let due_in = pane.hidden_drain_due_in();
+        let drained_for = drain_began.elapsed();
+        assert!(
+            due_in > Duration::ZERO
+                && due_in + drained_for >= crate::wake::HIDDEN_COALESCE - HIDDEN_DUE_SLACK,
+            "the next coalesced drain waits for the window: due in {due_in:?} after a {drained_for:?} drain"
+        );
+        // Within the window the queue fills again; a frame for another
+        // reason drains at most the visible byte cap (plus the chunk that
+        // crossed it). Half the rest of the window keeps that frame in it.
+        std::thread::sleep(due_in / 2);
+        let before = pane.output_bytes();
+        let _ = pane.pump(&mut log);
+        let drained = usize::try_from(pane.output_bytes() - before).unwrap();
+        assert!(
+            // The reader's chunks are at most 16 KiB.
+            drained <= MAX_PTY_BYTES_PER_FRAME + 16 * 1024,
+            "a frame within the window drained {drained} bytes"
+        );
+        assert!(pane.has_backlog(), "the flood is left for the next drain");
+        assert!(pane.hidden_drain_due_in() > Duration::ZERO);
     }
 
     #[cfg(unix)]

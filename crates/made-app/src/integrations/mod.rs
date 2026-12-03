@@ -497,6 +497,8 @@ pub struct LaunchCtx<'a> {
     pub pane_id: &'a str,
     /// The tab's diagnostics log.
     pub log: &'a mut DiagnosticLog,
+    /// The window's wake, for workers the launch starts.
+    pub wake: &'a crate::wake::AppWake,
 }
 
 /// One effect of a poll that follows directories itself, in the order it

@@ -606,7 +606,12 @@ impl FontContent {
             }
         }
         match &self.drawing {
-            Some((_, drawing)) => drawing.renew(Some(ctx)),
+            Some((_, drawing)) => {
+                drawing.renew(Some(ctx));
+                // A drawing lapses unless a frame renews it: keep frames
+                // coming while it is under way (pending work, not idle).
+                ctx.request_repaint_after(crate::isolated_render::RENEWED / 2);
+            }
             None => {
                 let since = self.asked.and_then(|(_, since)| since);
                 let waited = since.map_or(FONT_REDRAW_DELAY, |since| since.elapsed());
@@ -625,7 +630,6 @@ impl FontContent {
                 self.draws += 1;
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(16));
     }
 
     fn accept(&mut self, drawn: SampleSize, result: Result<Picture, DrawError>) {
@@ -718,7 +722,11 @@ impl MediaView {
     #[must_use]
     pub fn open(loader: MediaLoader, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let task = MediaTask::spawn(loader.clone(), path.clone());
+        let task = MediaTask::spawn_with_wake(
+            loader.clone(),
+            path.clone(),
+            crate::wake::ambient().callback(),
+        );
         Self {
             loader: Some(loader),
             path,
@@ -744,12 +752,15 @@ impl MediaView {
         let path = path.into();
         let (failure, message) = match state {
             MediaState::Loaded => {
-                let task = MediaTask::spawn_decode(MediaFile {
-                    path: path.clone(),
-                    kind,
-                    size,
-                    bytes,
-                });
+                let task = MediaTask::spawn_decode_with_wake(
+                    MediaFile {
+                        path: path.clone(),
+                        kind,
+                        size,
+                        bytes,
+                    },
+                    crate::wake::ambient().callback(),
+                );
                 return Self {
                     loader: None,
                     path,
@@ -844,7 +855,11 @@ impl MediaView {
         }
         // A view of remote bytes is refreshed by reading the server again.
         if let Some(loader) = self.loader.as_ref() {
-            self.task = Some(MediaTask::spawn(loader.clone(), self.path.clone()));
+            self.task = Some(MediaTask::spawn_with_wake(
+                loader.clone(),
+                self.path.clone(),
+                crate::wake::ambient().callback(),
+            ));
         }
     }
 
@@ -963,9 +978,6 @@ impl MediaView {
     pub fn prepare(&mut self, ctx: &egui::Context) {
         self.prepared = Some(ctx.cumulative_pass_nr());
         self.poll();
-        if self.task.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
-        }
         if let Content::Svg(svg) = &mut self.content {
             if svg.mode == SvgMode::Rendered {
                 svg.draw(Some(ctx));
@@ -1109,7 +1121,8 @@ impl MediaView {
         if !svg.is_current() {
             // Switched to just now, or still being drawn.
             ui.label(theme::micro("Rendering\u{2026}"));
-            ctx.request_repaint_after(Duration::from_millis(16));
+            // The drawing lapses unless a frame renews it.
+            ctx.request_repaint_after(crate::isolated_render::RENEWED / 2);
             return false;
         }
         let natural = match &svg.rendered {

@@ -588,12 +588,14 @@ impl DiffView {
         let (sender, receiver) = mpsc::channel();
         let generation = Arc::clone(&self.generation);
         let wanted = generation.load(Ordering::SeqCst);
+        let wake = crate::wake::ambient();
         let started = thread::Builder::new()
             .name("made-diff-rows".to_owned())
             .spawn(move || {
                 let stale = || generation.load(Ordering::SeqCst) != wanted;
                 if let Some(table) = DiffTable::build_unless(&hunks, layout, &stale) {
                     let _ = sender.send(table);
+                    wake.wake();
                 }
             });
         match started {
@@ -1191,8 +1193,6 @@ pub(crate) fn diff_card_ui(
                 ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));
                 ui.label(theme::body("Preparing the diff…"));
             });
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(16));
         }
         return result;
     };

@@ -44,8 +44,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Galley, Painter, Pos2,
-    Rect, Stroke, Vec2,
+    self, Color32, FontData, FontDefinitions, FontFamily, FontId, Galley, Painter, Pos2, Rect,
+    Stroke, Vec2,
 };
 
 use crate::cell_glyphs::{self, Span};
@@ -677,6 +677,7 @@ pub struct GridRenderer {
     rebuilds: u64,
     last_rebuild_rows: usize,
     last_rebuild_full: bool,
+    layouts: RowLayoutCache,
 }
 
 impl GridRenderer {
@@ -692,6 +693,7 @@ impl GridRenderer {
             rebuilds: 0,
             last_rebuild_rows: 0,
             last_rebuild_full: true,
+            layouts: RowLayoutCache::new(),
         }
     }
 
@@ -726,6 +728,32 @@ impl GridRenderer {
     /// Whether the most recent frame rebuilt the whole viewport.
     pub fn last_rebuild_was_full(&self) -> bool {
         self.last_rebuild_full
+    }
+
+    /// Laid-out text cache behind [`Self::paint`] (tests and diagnostics).
+    pub fn layouts(&self) -> &RowLayoutCache {
+        &self.layouts
+    }
+
+    /// Paint the rows of the most recent [`Self::frame`] and the cursor,
+    /// laying out only rows whose text changed.
+    pub fn paint(
+        &mut self,
+        painter: &Painter,
+        content: &TerminalContentLayout,
+        cursor: CursorSnapshot,
+        options: PaintOptions,
+        palette: &GridPalette,
+    ) {
+        paint_grid(
+            painter,
+            content,
+            &self.rows,
+            &mut self.layouts,
+            cursor,
+            options,
+            palette,
+        );
     }
 
     /// Cached rows.
@@ -990,26 +1018,269 @@ pub fn cursor_painted(cursor: CursorSnapshot, options: PaintOptions) -> bool {
     cursor.visible && (!cursor.blinking || options.cursor_blink_on)
 }
 
+/// One drawing step of a laid-out row, replayed in order each frame.
+#[derive(Debug, Clone)]
+enum RowOp {
+    /// A laid-out glyph at its pixel-snapped position.
+    Text {
+        pos: Pos2,
+        galley: Arc<Galley>,
+        color: Color32,
+    },
+    /// A geometric glyph drawn by `cell_glyphs`. It needs no text layout.
+    Graphic {
+        rect: Rect,
+        grid: cell_glyphs::GlyphGrid,
+        graphic: cell_glyphs::Graphic,
+        color: Color32,
+        background: Color32,
+    },
+}
+
+/// What a row's laid-out text depends on besides its runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RowLayoutParams {
+    origin: Pos2,
+    font_size: f32,
+    pixels_per_point: f32,
+    metrics: CellMetrics,
+}
+
+/// One row's runs and the text laid out from them.
+#[derive(Debug, Clone)]
+struct CachedRow {
+    row: usize,
+    runs: Vec<GlyphRun>,
+    params: RowLayoutParams,
+    ops: Vec<RowOp>,
+}
+
+/// Laid-out text per visible row, so a frame redoes layout only for rows whose
+/// runs, font, scale, metrics or origin changed.
+///
+/// Cursor, selection, backgrounds and underlines are not cached: the cursor
+/// and a selection change the runs they touch or are drawn outside the row,
+/// and the rest is plain geometry. Rows outside the clip are dropped, and the
+/// cache never holds more rows than the grid.
+#[derive(Debug, Clone, Default)]
+pub struct RowLayoutCache {
+    rows: Vec<Option<CachedRow>>,
+    laid_out: u64,
+    last_frame_laid_out: usize,
+    /// The [`font_atlas_generation`] the cached galleys were laid out under.
+    /// Galleys point into the atlas, so a new generation makes every cached
+    /// galley stale.
+    atlas: Option<u64>,
+}
+
+/// What [`font_atlas_generation`] last saw, kept in the context for every
+/// renderer of the window.
+#[derive(Clone, Copy, Debug, Default)]
+struct AtlasRecord {
+    seen: Option<(f32, [usize; 2], egui::epaint::TextOptions)>,
+    generation: u64,
+}
+
+/// Note the font atlas's state and return its generation, which changes each
+/// time egui replaced the atlas (it filled up, or the text options changed)
+/// or resized it. egui replaces the atlas only when a pass begins, so a
+/// caller in every frame sees each replacement: the app calls this before
+/// anything paints, which keeps a renderer that skipped frames (a hidden
+/// tab's) from mistaking a refilled atlas for the one its galleys point into.
+/// Only valid inside a pass.
+pub fn font_atlas_generation(ctx: &egui::Context) -> u64 {
+    let (fill, size, options) = ctx.fonts(|fonts| {
+        (
+            fonts.font_atlas_fill_ratio(),
+            fonts.font_image_size(),
+            *fonts.options(),
+        )
+    });
+    let id = egui::Id::unique("made-font-atlas-generation");
+    ctx.data_mut(|data| {
+        let record = data.get_temp_mut_or_default::<AtlasRecord>(id);
+        if record
+            .seen
+            .is_some_and(|(last_fill, last_size, last_options)| {
+                fill < last_fill || size != last_size || options != last_options
+            })
+        {
+            record.generation += 1;
+        }
+        record.seen = Some((fill, size, options));
+        record.generation
+    })
+}
+
+impl RowLayoutCache {
+    /// Empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Rows laid out across all frames (tests and diagnostics).
+    pub fn rows_laid_out(&self) -> u64 {
+        self.laid_out
+    }
+
+    /// Rows laid out by the most recent frame.
+    pub fn last_frame_rows_laid_out(&self) -> usize {
+        self.last_frame_laid_out
+    }
+
+    /// Drop every cached row.
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.atlas = None;
+    }
+
+    /// Forget rows whose galleys the font atlas no longer backs, and fit the
+    /// cache to the grid.
+    fn begin_frame(&mut self, painter: &Painter, row_count: usize) {
+        let generation = font_atlas_generation(painter.ctx());
+        if self.atlas.is_some_and(|last| last != generation) {
+            self.rows.clear();
+        }
+        self.rows.resize_with(row_count, || None);
+        self.last_frame_laid_out = 0;
+    }
+
+    /// Note the generation the rows laid out this frame belong to: laying
+    /// them out may have grown the atlas.
+    fn end_frame(&mut self, painter: &Painter) {
+        self.atlas = Some(font_atlas_generation(painter.ctx()));
+    }
+}
+
+/// Lay out the glyphs of one row, in drawing order.
+fn layout_row(
+    painter: &Painter,
+    row: &RowRuns,
+    params: RowLayoutParams,
+    reference_baseline: &mut Option<f32>,
+) -> Vec<RowOp> {
+    let RowLayoutParams {
+        origin,
+        font_size,
+        pixels_per_point: ppp,
+        metrics,
+    } = params;
+    let font = terminal_font(font_size);
+    let y = row_top(origin.y, row.row, metrics.height, ppp);
+    let mut ops = Vec::new();
+    for run in &row.runs {
+        if run.style.is_invisible(&run.text) {
+            continue;
+        }
+        let color = rgb(run.style.foreground);
+        let spans = cell_glyphs::layout_spans(run.start_col, run.cells, &run.text, run.wide);
+        for span in &spans {
+            match span {
+                Span::Graphic { graphic, .. } => {
+                    ops.push(RowOp::Graphic {
+                        rect: Rect::from_min_size(
+                            Pos2::new(origin.x + span.col() as f32 * metrics.width, y),
+                            Vec2::new(span.cols() as f32 * metrics.width, metrics.height),
+                        ),
+                        grid: cell_glyphs::GlyphGrid {
+                            origin,
+                            col: span.col(),
+                            row: row.row,
+                            cols: span.cols(),
+                            width: metrics.width,
+                            height: metrics.height,
+                        },
+                        graphic: *graphic,
+                        color,
+                        background: rgb(run.style.background),
+                    });
+                }
+                Span::Text {
+                    start, end, col, ..
+                } => {
+                    // No per-run clip. Backgrounds for this row are already
+                    // filled, so a later highlight cannot cover this edge.
+                    let text = &run.text[*start..*end];
+                    let bold = synthetic_bold_offset(span, run.style.bold);
+                    let span_width = if run.wide { run.cells } else { 1 } as f32 * metrics.width;
+                    for (range, x) in
+                        text_glyph_places(origin.x, *col, text, run.wide, metrics.width, ppp)
+                    {
+                        let pos = Pos2::new(x, y);
+                        let glyph = &text[range];
+                        let (galley, pos) = if glyph.is_ascii() {
+                            (
+                                painter.layout_no_wrap(glyph.to_owned(), font.clone(), color),
+                                pos,
+                            )
+                        } else {
+                            let reference = *reference_baseline.get_or_insert_with(|| {
+                                galley_baseline(&painter.layout_no_wrap(
+                                    "M".to_owned(),
+                                    font.clone(),
+                                    color,
+                                ))
+                            });
+                            let (galley, offset) =
+                                fit_glyph(painter, glyph, &font, color, span_width, reference);
+                            (galley, pos + offset)
+                        };
+                        if let Some(offset) = bold {
+                            ops.push(RowOp::Text {
+                                pos,
+                                galley: Arc::clone(&galley),
+                                color,
+                            });
+                            ops.push(RowOp::Text {
+                                pos: pos + offset,
+                                galley,
+                                color,
+                            });
+                        } else {
+                            ops.push(RowOp::Text { pos, galley, color });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ops
+}
+
 /// Draw cached runs and the cursor.
 pub fn paint_grid(
     painter: &Painter,
-    origin: Pos2,
-    grid_rect: Rect,
+    content: &TerminalContentLayout,
     rows: &[RowRuns],
+    layouts: &mut RowLayoutCache,
     cursor: CursorSnapshot,
     options: PaintOptions,
     palette: &GridPalette,
 ) {
+    let TerminalContentLayout {
+        origin, grid_rect, ..
+    } = *content;
     let painter = painter.with_clip_rect(grid_rect);
-    let font = terminal_font(options.font_size);
     let metrics = options.metrics;
     let ppp = painter.pixels_per_point();
+    let params = RowLayoutParams {
+        origin,
+        font_size: options.font_size,
+        pixels_per_point: ppp,
+        metrics,
+    };
     let mut reference_baseline = None;
+    layouts.begin_frame(&painter, rows.len());
 
     for row in rows {
         let y = row_top(origin.y, row.row, metrics.height, ppp);
         let next_y = row_top(origin.y, row.row + 1, metrics.height, ppp);
-        if next_y < grid_rect.top() || y > grid_rect.bottom() {
+        let visible = !(next_y < grid_rect.top() || y > grid_rect.bottom());
+        let Some(slot) = layouts.rows.get_mut(row.row) else {
+            continue;
+        };
+        if !visible {
+            *slot = None;
             continue;
         }
         let row_origin = Pos2::new(origin.x, y);
@@ -1020,78 +1291,39 @@ pub fn paint_grid(
                 painter.rect_filled(rect, 0.0, rgb(run.style.background));
             }
         }
-        for run in &row.runs {
-            if run.style.is_invisible(&run.text) {
-                continue;
-            }
-            let color = rgb(run.style.foreground);
-            let spans = cell_glyphs::layout_spans(run.start_col, run.cells, &run.text, run.wide);
-            for span in &spans {
-                match span {
-                    Span::Graphic { graphic, .. } => {
-                        let span_rect = Rect::from_min_size(
-                            Pos2::new(origin.x + span.col() as f32 * metrics.width, y),
-                            Vec2::new(span.cols() as f32 * metrics.width, metrics.height),
-                        );
-                        cell_glyphs::paint_graphic(
-                            &painter,
-                            span_rect,
-                            cell_glyphs::GlyphGrid {
-                                origin,
-                                col: span.col(),
-                                row: row.row,
-                                cols: span.cols(),
-                                width: metrics.width,
-                                height: metrics.height,
-                            },
-                            *graphic,
-                            color,
-                            rgb(run.style.background),
-                        );
+        let fresh = slot.as_ref().is_some_and(|cached| {
+            cached.row == row.row && cached.params == params && cached.runs == row.runs
+        });
+        if !fresh {
+            *slot = Some(CachedRow {
+                row: row.row,
+                runs: row.runs.clone(),
+                params,
+                ops: layout_row(&painter, row, params, &mut reference_baseline),
+            });
+            layouts.laid_out = layouts.laid_out.saturating_add(1);
+            layouts.last_frame_laid_out += 1;
+        }
+        if let Some(cached) = slot {
+            for op in &cached.ops {
+                match op {
+                    RowOp::Text { pos, galley, color } => {
+                        painter.galley(*pos, Arc::clone(galley), *color);
                     }
-                    Span::Text {
-                        start, end, col, ..
-                    } => {
-                        // No per-run clip. Backgrounds for this row are already
-                        // filled, so a later highlight cannot cover this edge.
-                        let text = &run.text[*start..*end];
-                        let bold = synthetic_bold_offset(span, run.style.bold);
-                        let span_width =
-                            if run.wide { run.cells } else { 1 } as f32 * metrics.width;
-                        for (range, x) in
-                            text_glyph_places(origin.x, *col, text, run.wide, metrics.width, ppp)
-                        {
-                            let pos = Pos2::new(x, y);
-                            let glyph = &text[range];
-                            if glyph.is_ascii() {
-                                painter.text(pos, Align2::LEFT_TOP, glyph, font.clone(), color);
-                                if let Some(offset) = bold {
-                                    painter.text(
-                                        pos + offset,
-                                        Align2::LEFT_TOP,
-                                        glyph,
-                                        font.clone(),
-                                        color,
-                                    );
-                                }
-                                continue;
-                            }
-                            let reference = *reference_baseline.get_or_insert_with(|| {
-                                galley_baseline(&painter.layout_no_wrap(
-                                    "M".to_owned(),
-                                    font.clone(),
-                                    color,
-                                ))
-                            });
-                            let (galley, offset) =
-                                fit_glyph(&painter, glyph, &font, color, span_width, reference);
-                            let pos = pos + offset;
-                            painter.galley(pos, Arc::clone(&galley), color);
-                            if let Some(offset) = bold {
-                                painter.galley(pos + offset, galley, color);
-                            }
-                        }
-                    }
+                    RowOp::Graphic {
+                        rect,
+                        grid,
+                        graphic,
+                        color,
+                        background,
+                    } => cell_glyphs::paint_graphic(
+                        &painter,
+                        *rect,
+                        *grid,
+                        *graphic,
+                        *color,
+                        *background,
+                    ),
                 }
             }
         }
@@ -1126,6 +1358,7 @@ pub fn paint_grid(
             }
         }
     }
+    layouts.end_frame(&painter);
 
     if cursor_painted(cursor, options) {
         let cursor_pos = Pos2::new(

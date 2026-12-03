@@ -823,3 +823,36 @@ fn a_pause_knows_its_entry_through_a_link_above_it() {
         Some(root.join("outer/old/inner"))
     );
 }
+
+#[test]
+fn preview_watch_wakes_after_an_external_change() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let file = root.join("note.txt");
+    fs::write(&file, "text").unwrap();
+
+    let mut refresher = PreviewRefresher::new(&root, GENERATION).unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    refresher.set_wake(Arc::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    }));
+    let selection = refresher.select(&file).unwrap();
+    settle_events(&mut refresher);
+    let before = count.load(Ordering::SeqCst);
+
+    fs::write(&file, "changed").unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while count.load(Ordering::SeqCst) == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no wake after a change"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let event = refresher.poll_event().expect("the wake announced a change");
+    assert!(event.is_current(selection));
+}

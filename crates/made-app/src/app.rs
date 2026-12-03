@@ -29,6 +29,7 @@ use crate::theme;
 use crate::tui::TerminalTarget;
 use crate::ui;
 use crate::updates::{UpdateAction, UpdatePanel, UpdateScheduler};
+use crate::wake::AppWake;
 use crate::window_chrome::{self, ChromeLayout, ViewportFacts, WindowRequest};
 use crate::workbench::{platform_family_label, RunningWrites, Workbench};
 use crate::workspace::{
@@ -322,12 +323,16 @@ fn detect_integrations(list: IntegrationList) -> Vec<IntegrationRef> {
 ///
 /// The receiver is polled by [`AppModel::logic`]; a failure to spawn a thread
 /// leaves the menu in its no-TUI state rather than blocking startup.
-fn spawn_compatible_tui_detection(list: IntegrationList) -> Option<Receiver<Vec<IntegrationRef>>> {
+fn spawn_compatible_tui_detection(
+    list: IntegrationList,
+    wake: AppWake,
+) -> Option<Receiver<Vec<IntegrationRef>>> {
     let (sender, receiver) = mpsc::channel();
     match thread::Builder::new()
         .name("made-tui-detection".to_owned())
         .spawn(move || {
             let _ = sender.send(detect_integrations(list));
+            wake.wake();
         }) {
         Ok(_) => Some(receiver),
         Err(error) => {
@@ -354,6 +359,8 @@ fn load_ssh_registry() -> Result<ServerRegistry<PrivateMetadataStorage>, String>
 
 /// The app model for one process.
 pub struct AppModel {
+    /// Wakes the window from the app's workers; bound by the first pass.
+    wake: AppWake,
     launch: WorkspaceLaunch,
     workspaces: Vec<(WorkspaceId, Workbench)>,
     /// Strip order and groups of the open workspaces; `workspaces` keeps
@@ -531,8 +538,9 @@ impl AppModel {
             reported: false,
         });
         let start_pending = launch.surfaces().has_terminal();
+        let wake = AppWake::new();
         let compatible_tui_receiver = if options.detect_compatible_tuis {
-            spawn_compatible_tui_detection(PRODUCT)
+            spawn_compatible_tui_detection(PRODUCT, wake.clone())
         } else {
             None
         };
@@ -544,6 +552,7 @@ impl AppModel {
             })
         });
         Self {
+            wake,
             launch,
             workspaces: Vec::new(),
             tab_strip: TabStrip::default(),
@@ -618,7 +627,7 @@ impl AppModel {
         let detecting = self.compatible_tui_receiver.is_some();
         // The lookup is over the list's programs, so a pending one restarts.
         if detecting {
-            self.compatible_tui_receiver = spawn_compatible_tui_detection(list);
+            self.compatible_tui_receiver = spawn_compatible_tui_detection(list, self.wake.clone());
         }
         let detecting = self.compatible_tui_receiver.is_some();
         self.app_states = Slots::from_list(list, |entry| {
@@ -2036,6 +2045,7 @@ impl AppModel {
         let integrations = self.integrations;
         let prepared_at = Instant::now();
         let (sender, receiver) = mpsc::sync_channel(1);
+        let wake = self.wake.clone();
         let spawn = thread::Builder::new()
             .name("made-workspace-prepare".to_owned())
             .spawn(move || {
@@ -2056,6 +2066,8 @@ impl AppModel {
                 }
                 if let Err(mut error) = sender.send(workbench) {
                     error.0.shutdown();
+                } else {
+                    wake.wake();
                 }
             });
         match spawn {
@@ -2123,12 +2135,12 @@ impl AppModel {
 
     /// Adopt the background TUI detection result once it is ready.
     ///
-    /// While the worker is pending, schedule another frame so an otherwise idle
-    /// window still updates its `+` menu. OpenCode stays on the inactive
+    /// The worker wakes the window when it ends, so an otherwise idle window
+    /// still updates its `+` menu. OpenCode stays on the inactive
     /// not-running sentence until that result arrives. A disconnected worker
     /// leaves the current (empty) list in place and records both TUIs as not
     /// on PATH.
-    fn poll_compatible_tui_detection(&mut self, ctx: &egui::Context) {
+    fn poll_compatible_tui_detection(&mut self) {
         if self.app_states.iter().any(|state| state.holds_detection()) {
             return;
         }
@@ -2143,9 +2155,8 @@ impl AppModel {
                 self.announce_notices();
                 self.push_integration_diagnostics();
             }
-            Err(TryRecvError::Empty) => {
-                ctx.request_repaint_after(crate::metrics::ACTIVE_REPAINT_INTERVAL);
-            }
+            // The worker wakes the window when it has an answer.
+            Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.compatible_tui_receiver = None;
                 if self.notify_detection_failed().diagnostics_changed() {
@@ -2200,7 +2211,10 @@ impl AppModel {
 
     /// Poll runtime work and drive the smoke run.
     pub fn logic(&mut self, ctx: &egui::Context) {
-        self.poll_compatible_tui_detection(ctx);
+        self.wake.bind(ctx);
+        self.wake.frame_started();
+        let _ambient = self.wake.enter();
+        self.poll_compatible_tui_detection();
         let polled = self.poll_app_states();
         if let Some(delay) = polled.repaint_after() {
             ctx.request_repaint_after(delay);
@@ -2422,6 +2436,11 @@ impl AppModel {
         if self.shutdown_done {
             return;
         }
+        let _ambient = self.wake.enter();
+        // Every frame notes the font atlas before anything paints, so the
+        // terminal renderers of tabs that do not paint still learn when egui
+        // replaced it (only a pass's start does).
+        crate::render::font_atlas_generation(ui.ctx());
         self.apply_focus_reset(ui.ctx());
         self.ui_frames = self.ui_frames.saturating_add(1);
         if !self.theme_ready {
@@ -2437,6 +2456,23 @@ impl AppModel {
         // Registered last, so the ring beats whatever card, tab or terminal
         // reaches into its 6px; popups and tooltips sit in higher layers.
         window_chrome::resize_ring(ui, &chrome);
+        // A browse request this frame queued (an action on the screen, or
+        // its sync) goes out with the next pump, which nothing else asks for.
+        if self.browse_has_unsent() {
+            self.wake.wake();
+        }
+    }
+
+    /// Whether the Open workspace screen's browse connection holds a request
+    /// its next pump writes.
+    fn browse_has_unsent(&self) -> bool {
+        self.screen
+            .as_ref()
+            .and_then(|screen| screen.remote.as_ref())
+            .is_some_and(|session| match &session.link {
+                RemoteLink::Browsing(connection) => connection.has_unsent(),
+                _ => false,
+            })
     }
 
     /// The current screen under the title bar.
@@ -2636,7 +2672,9 @@ impl AppModel {
     }
 
     fn poll_updates(&mut self, ctx: &egui::Context) {
-        self.updates.tick(Instant::now());
+        self.updates.wake().bind(ctx);
+        let now = Instant::now();
+        self.updates.tick(now);
         let events = self.updates.take_events();
         if !events.is_empty() {
             for event in &events {
@@ -2645,8 +2683,10 @@ impl AppModel {
             }
             ctx.request_repaint();
         }
-        if self.updates.busy() {
-            ctx.request_repaint_after(Duration::from_millis(500));
+        // The worker wakes the window when it ends; a scheduled check needs
+        // a frame at its own deadline.
+        if let Some(due) = self.updates.next_deadline() {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
         }
     }
 
@@ -3124,9 +3164,10 @@ fn remote_target_triple(target: &made_remote::protocol::RemoteTarget) -> &'stati
 pub fn local_host_name() -> Option<String> {
     static NAME: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
     let cell = NAME.get_or_init(|| {
+        let wake = crate::wake::ambient();
         let _ = thread::Builder::new()
             .name("made-host-name".to_owned())
-            .spawn(|| {
+            .spawn(move || {
                 let name = std::env::var("COMPUTERNAME")
                     .ok()
                     .or_else(|| {
@@ -3145,6 +3186,7 @@ pub fn local_host_name() -> Option<String> {
                         *slot = name;
                     }
                 }
+                wake.wake();
             });
         Mutex::new(None)
     });
@@ -3161,6 +3203,7 @@ impl AppModel {
     /// browse grant) when it closes, and bring its model up to date. Never
     /// blocks: git and SSH work runs elsewhere and is only polled here.
     pub(crate) fn sync_screen(&mut self, ctx: &egui::Context) {
+        self.wake.bind(ctx);
         self.sync_draft();
         if !self.is_picker() {
             if let Some(mut screen) = self.screen.take() {
@@ -3189,7 +3232,10 @@ impl AppModel {
                 model,
                 worktree_delete: WorktreeDelete::default(),
                 worktree_create: WorktreeCreate::default(),
-                git: crate::worktree::WorktreeReads::new(crate::worktree::GitRunner::from_env()),
+                git: crate::worktree::WorktreeReads::with_wake(
+                    crate::worktree::GitRunner::from_env(),
+                    self.wake.clone(),
+                ),
                 address_error: None,
                 address_offline: false,
                 address_check: None,
@@ -3253,14 +3299,6 @@ impl AppModel {
                     screen.model.apply_counts(generation, &path, counts);
                 }
             }
-        }
-        let busy = screen.remote.is_some()
-            || screen.worktree_delete.is_busy()
-            || screen.worktree_create.is_busy()
-            || screen.worktree_create.branch_receiver.is_some()
-            || screen.model.git_state().is_none() && screen.model.launch_target().is_some();
-        if busy {
-            ctx.request_repaint_after(crate::metrics::ACTIVE_REPAINT_INTERVAL);
         }
         // A prompt that arrived while pumping gets its own draft.
         self.sync_draft();
@@ -3773,9 +3811,23 @@ impl AppModel {
                 }
             }
         }
-        let events = connection.pump(Instant::now());
+        let now = Instant::now();
+        let events = connection.pump(now);
         let ended = connection.browse().phase() == crate::remote_workspace::BrowsePhase::Ended;
         let end_failure = connection.end_failure();
+        // The stream wakes the window when data arrives. What it cannot
+        // announce: data the pump's budget left queued, a frame it could not
+        // write yet, and a request's timeout.
+        if !ended {
+            if connection.wants_pump() {
+                self.wake
+                    .wake_after(crate::metrics::ACTIVE_REPAINT_INTERVAL);
+            }
+            if let Some(deadline) = connection.next_deadline() {
+                self.wake
+                    .wake_after(deadline.saturating_duration_since(now));
+            }
+        }
         let mut new_root: Option<RemotePath> = None;
         let mut launch: Option<(LaunchKind, RemotePath)> = None;
         let mut removed = None;
@@ -4459,10 +4511,12 @@ impl AppModel {
                 let (sender, receiver) = std::sync::mpsc::channel();
                 let runner = crate::worktree::GitRunner::from_env();
                 let (keeper, worktree) = (keeper.to_path_buf(), path.to_path_buf());
+                let wake = self.wake.clone();
                 thread::Builder::new()
                     .name("made-worktree-delete".to_owned())
                     .spawn(move || {
                         let _ = sender.send(runner.remove_linked_worktree(&keeper, &worktree));
+                        wake.wake();
                     })
                     .map_err(|_| "The worktree could not be deleted. Nothing was changed.")?;
                 screen.worktree_delete.receiver = Some(receiver);
@@ -4615,10 +4669,12 @@ impl AppModel {
             HostId::Local => {
                 let (sender, receiver) = std::sync::mpsc::channel();
                 let runner = crate::worktree::GitRunner::from_env();
+                let wake = self.wake.clone();
                 let spawned = thread::Builder::new()
                     .name("made-worktree-branches".to_owned())
                     .spawn(move || {
                         let _ = sender.send(runner.read_branches(&directory));
+                        wake.wake();
                     });
                 if spawned.is_ok() {
                     create.branch_receiver = Some(receiver);
@@ -4711,11 +4767,13 @@ impl AppModel {
                 let (sender, receiver) = std::sync::mpsc::channel();
                 let runner = crate::worktree::GitRunner::from_env();
                 let (at, branch, from) = (directory.clone(), name.clone(), base);
+                let wake = self.wake.clone();
                 thread::Builder::new()
                     .name("made-worktree-create".to_owned())
                     .spawn(move || {
                         let control = crate::worktree::WriteControl::default();
                         let _ = sender.send(runner.add_worktree(&at, &branch, &from, &control));
+                        wake.wake();
                     })
                     .map(|_| create.receiver = Some(receiver))
                     .map_err(|_| "The worktree could not be created. Nothing was changed.")
@@ -5291,7 +5349,7 @@ impl AppModel {
             attempt
         }
         #[cfg(not(test))]
-        crate::ssh_servers::spawn_probe(request)
+        crate::ssh_servers::spawn_probe(request, self.wake.clone())
     }
 
     fn spawn_stage(
@@ -5307,7 +5365,12 @@ impl AppModel {
             attempt
         }
         #[cfg(not(test))]
-        crate::ssh_servers::spawn_consented_stage(metadata, APP_VERSION.to_owned(), target)
+        crate::ssh_servers::spawn_consented_stage(
+            metadata,
+            APP_VERSION.to_owned(),
+            target,
+            self.wake.clone(),
+        )
     }
 
     fn connect_browse(
@@ -5330,7 +5393,7 @@ impl AppModel {
             ))
         }
         #[cfg(not(test))]
-        crate::ssh_servers::connect_browse(metadata, APP_VERSION, target, browse)
+        crate::ssh_servers::connect_browse(metadata, APP_VERSION, target, browse, &self.wake)
     }
 }
 

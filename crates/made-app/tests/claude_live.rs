@@ -537,7 +537,7 @@ fn live_claude_outside_made_does_not_load_the_plugin() {
     let temp_dir = PathBuf::from(std::env::var_os("TMPDIR").unwrap());
     let instance = shared_instance(&temp_dir).expect("spool instance");
     let run = |tab: &str, load_plugin: bool, wait: Duration, stop_on_record: bool| {
-        let spool = TabSpool::open(instance.clone(), tab).expect("spool");
+        let spool = TabSpool::open(instance.clone(), tab, || {}).expect("spool");
         let mut options = PtyOptions::new(&live.cwd)
             .with_shell(find_on_path("claude").unwrap().into_os_string())
             .with_size(made_platform::PtySize {

@@ -52,6 +52,7 @@ pub mod preview_refresh;
 pub mod root_switch;
 pub mod save;
 pub mod tree;
+mod wake;
 pub mod watch;
 
 pub use document::{Document, LineEnding, LineEndingStyle, PreparedSave};
@@ -76,6 +77,7 @@ pub use tree::{
     DirListing, DirRequest, EntryKind, TreeEntry, TreeError, TreeModel, TreeRow, TreeUpdate,
     MAX_DIR_ENTRIES, MAX_TREE_DEPTH, MAX_TREE_ROWS,
 };
+pub use wake::Wake;
 pub use watch::{FsWatcher, WatchError, WatchEvent, WatchEventKind, MAX_PENDING_EVENTS};
 
 #[cfg(test)]

@@ -2386,9 +2386,7 @@ fn tick_until_root(
 }
 
 /// Like [`tick_until_root`], but also returns the instant the returning tick
-/// began. `Workbench::tick` captures `now` as its first statement and passes
-/// it to the Grok inventory pass, so for an adoption this is the instant the
-/// poll's one-second debounce is measured from.
+/// began.
 #[cfg(unix)]
 fn tick_until_root_from(
     workbench: &mut made_app::Workbench,
@@ -2480,6 +2478,7 @@ fn grok_follow_moves_on_attach_and_prompt_without_inventory_stealing_back() {
         "the newest attachment moves the explorer"
     );
 
+    let attach_written = Instant::now();
     write_grok_inventory(&[
         row("older", &older, "2024-01-01T00:00:01Z"),
         row("newer", &newer, "2024-01-01T00:00:02Z"),
@@ -2491,16 +2490,16 @@ fn grok_follow_moves_on_attach_and_prompt_without_inventory_stealing_back() {
         attached_root, attached,
         "a newly attached session moves the explorer on the next refresh"
     );
-    // The inventory poll is debounced to once a second, measured from the
-    // adopting tick's own start instant (`tick` captures `now` first and both
-    // passes run inside their tick). Comparing the two adoption instants
-    // asserts the debounce exactly, with no assumption about how long a tick
-    // or the host may stall; counting ticks was not safe — five of them
-    // straddled the one-second boundary under load.
+    // The inventory is read off the UI thread when Grok's files change and
+    // about once a second meanwhile: a new attachment is adopted at once, not
+    // only at the next once-a-second poll.
     assert!(
-        attached_adopted_tick.saturating_duration_since(newer_adopted_tick)
-            >= Duration::from_secs(1),
-        "inventory refresh is about once a second and must not run again immediately"
+        attached_adopted_tick.saturating_duration_since(attach_written) < Duration::from_secs(2),
+        "a new attachment is adopted within the refresh interval"
+    );
+    assert!(
+        attached_adopted_tick > newer_adopted_tick,
+        "the attachment came after the first"
     );
 
     append_grok_hook(&json!({
@@ -2612,6 +2611,103 @@ fn grok_session_start_moves_the_explorer_immediately() {
     assert!(
         started_immediately,
         "session start moves the explorer immediately and shows idle"
+    );
+    workbench.shutdown();
+}
+
+/// A Grok that is killed leaves its row in `active_sessions.json`: no file
+/// changes, and the tab is still given back to the shell, because the row's
+/// process is checked about once a second off the UI thread.
+#[cfg(unix)]
+#[test]
+fn a_grok_that_exits_without_a_file_change_gives_the_explorer_back() {
+    if isolated("a_grok_that_exits_without_a_file_change_gives_the_explorer_back") {
+        return;
+    }
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().join("root");
+    let session = workspace.path().join("session");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&session).unwrap();
+    let root = root.canonicalize().unwrap();
+    let session = session.canonicalize().unwrap();
+    let plan = LaunchPlan::open(&root, WorkspaceSource::Picker).unwrap();
+    let mut workbench = made_app::Workbench::start(
+        Some(plan),
+        None,
+        root.clone(),
+        TerminalTarget::Shell,
+        Instant::now(),
+    );
+    let pid = workbench
+        .terminal()
+        .and_then(made_app::TerminalPane::pid)
+        .expect("shell pid");
+    let ctx = egui::Context::default();
+    // A process below the shell, typed into it as a user would start `grok`.
+    let mut log = made_app::DiagnosticLog::new();
+    for ch in "sleep 60 &".chars() {
+        workbench.terminal_mut().unwrap().send_key(
+            made_terminal::Key::Char(ch),
+            made_terminal::Modifiers::default(),
+            &mut log,
+        );
+    }
+    workbench.terminal_mut().unwrap().send_key(
+        made_terminal::Key::Enter,
+        made_terminal::Modifiers::default(),
+        &mut log,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let child = loop {
+        workbench.tick(&ctx);
+        let found = std::process::Command::new("pgrep")
+            .args(["-P", &pid.to_string(), "sleep"])
+            .output()
+            .ok()
+            .and_then(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+            });
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "the shell never ran the sleep");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    write_grok_inventory(&[json!({
+        "pid": child,
+        "session_id": "gone",
+        "cwd": session,
+        "opened_at": "2024-01-01T00:00:01Z"
+    })]);
+    assert_eq!(
+        tick_until_root(&mut workbench, &ctx, &session, Duration::from_secs(3)),
+        session,
+        "the session of a process below the shell is followed"
+    );
+    // Killed: its row stays, the file does not change.
+    let before = std::fs::metadata(grok_state_dir().join("active_sessions.json"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let _ = std::process::Command::new("kill")
+        .arg(child.to_string())
+        .status();
+    assert_eq!(
+        tick_until_root(&mut workbench, &ctx, &root, Duration::from_secs(4)),
+        root,
+        "the explorer goes back to the shell once the process is gone"
+    );
+    assert_eq!(
+        std::fs::metadata(grok_state_dir().join("active_sessions.json"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        before,
+        "the inventory file was not touched"
     );
     workbench.shutdown();
 }
@@ -2827,9 +2923,15 @@ fn a_foreign_hook_does_not_keep_or_yank_this_tabs_explorer() {
         "event": "SessionStart",
         "status": "idle"
     }));
-    std::thread::sleep(Duration::from_millis(1100));
-    for _ in 0..8 {
+    // The move stays provisional for a second, which is how long Grok has to
+    // list the session; then it is undone.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while workbench.explorer_root() != Some(foreign.as_path()) && Instant::now() < deadline {
         workbench.tick(&ctx);
+    }
+    while workbench.explorer_root() == Some(foreign.as_path()) && Instant::now() < deadline {
+        workbench.tick(&ctx);
+        std::thread::sleep(Duration::from_millis(20));
     }
     assert_ne!(
         workbench.explorer_root(),
@@ -4772,6 +4874,29 @@ mod tab_presentation_characterization {
                 .and_then(made_app::Workbench::terminal)
                 .is_some_and(|terminal| terminal.pid().is_some())
         });
+        // The tooltip is read as what hovering adds to the screen, so the
+        // shell's startup output (its prompt) must be on screen before then;
+        // painted while the tooltip settles, it read as tooltip text.
+        let output_bytes = |model: &AppModel| {
+            model
+                .workspace(id)
+                .and_then(made_app::Workbench::terminal)
+                .map_or(0, |terminal| terminal.output_bytes())
+        };
+        lite.pump_until("shell output", |model| output_bytes(model) > 0);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen = output_bytes(&lite.model);
+        let mut quiet_since = Instant::now();
+        while quiet_since.elapsed() < Duration::from_millis(500) {
+            assert!(Instant::now() < deadline, "the shell never went quiet");
+            lite.render();
+            std::thread::sleep(Duration::from_millis(10));
+            let now = output_bytes(&lite.model);
+            if now != seen {
+                seen = now;
+                quiet_since = Instant::now();
+            }
+        }
         let folder = root.file_name().unwrap().to_string_lossy().into_owned();
         // Grok first so its label is observable, then Claude Code, then
         // OpenCode; or Claude Code first and Grok second.

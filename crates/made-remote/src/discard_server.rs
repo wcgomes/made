@@ -538,6 +538,33 @@ impl Discards {
     }
 
     /// Drop what went without a part, or without being read, for too long.
+    /// When [`Self::expire`] next has something to do: the end of the idle
+    /// time of the transfer, the read and each answered job it may forget,
+    /// or `now + refresh` while such a job still runs (its idle time counts
+    /// from its end, which nothing announces).
+    pub(crate) fn next_expiry(&self, now: Instant, refresh: Duration) -> Option<Instant> {
+        let jobs = self
+            .jobs
+            .values()
+            .filter(|job| job.verb.write().is_none())
+            .map(|job| match job.answer() {
+                Some(_) => job.touched.checked_add(self.idle),
+                None => Some(now + refresh),
+            });
+        self.transfer
+            .as_ref()
+            .map(|transfer| transfer.touched.checked_add(self.idle))
+            .into_iter()
+            .chain(
+                self.reading
+                    .as_ref()
+                    .map(|reading| reading.touched.checked_add(self.idle)),
+            )
+            .chain(jobs)
+            .flatten()
+            .min()
+    }
+
     pub(crate) fn expire(&mut self, now: Instant) {
         let idle = self.idle;
         let old = |touched: Instant| now.saturating_duration_since(touched) >= idle;

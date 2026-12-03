@@ -3308,8 +3308,8 @@ mod info_row {
     }
 
     /// In every painted frame, the size of the SVG is in the info text exactly
-    /// when its picture is shown; while the drawing is pending a repaint is
-    /// asked for soon, and at rest none is. The card takes the drawing once per
+    /// when its picture is shown; while the drawing is pending a frame is
+    /// asked for in time to renew it, and at rest none is. The card takes the drawing once per
     /// frame, before it builds the info text, so this holds whenever the drawing
     /// lands. Without that first take the frame that takes the drawing in
     /// `MediaView::ui` has no size in its info text yet.
@@ -3342,9 +3342,12 @@ mod info_row {
                     "a frame showed the picture without its size or the size without the picture"
                 );
                 if pending {
+                    // A drawing lapses unless a frame renews it within 500 ms,
+                    // so a pending one asks for a frame in half that; the
+                    // finished drawing wakes the window itself.
                     assert!(
-                        delay <= Duration::from_millis(100),
-                        "no repaint asked: {delay:?}"
+                        delay <= Duration::from_millis(250),
+                        "no renewal asked while pending: {delay:?}"
                     );
                 } else {
                     break;

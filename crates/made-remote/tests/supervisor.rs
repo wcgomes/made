@@ -16,7 +16,7 @@ use made_remote::{
     protocol::*,
     supervisor::{
         generation_exempt, live_terminal_output, next_snapshot_frame, reply_frame,
-        transport_matches, writer_loop, Lease, VtState, SCROLLBACK_LINES,
+        transport_matches, writer_loop, Bell, Lease, VtState, WriterSignals, SCROLLBACK_LINES,
     },
 };
 #[cfg(unix)]
@@ -121,8 +121,10 @@ fn a_frame_the_wire_refuses_is_skipped_and_the_attachment_keeps_writing() {
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let (control_tx, control_rx) = mpsc::sync_channel(8);
     let (data_tx, data_rx) = mpsc::sync_channel(8);
-    let writer =
-        thread::spawn(move || writer_loop(server, control_rx, data_rx, &AtomicUsize::new(0)));
+    let (queued, signals) = writer_signals();
+    let writer = thread::spawn(move || {
+        writer_loop(server, control_rx, data_rx, &AtomicUsize::new(0), &signals)
+    });
     let identity = test_identity();
     for (id, operation) in [
         (1, Operation::Ack),
@@ -132,6 +134,7 @@ fn a_frame_the_wire_refuses_is_skipped_and_the_attachment_keeps_writing() {
         control_tx
             .send(WireEnvelope::new(identity.clone(), id, operation))
             .unwrap();
+        queued.ring();
     }
     let mut decoder = FrameDecoder::new();
     let mut seen = Vec::new();
@@ -151,7 +154,19 @@ fn a_frame_the_wire_refuses_is_skipped_and_the_attachment_keeps_writing() {
     assert_eq!(seen, [1, 3]);
     assert!(!writer.is_finished());
     drop((control_tx, data_tx));
+    queued.ring();
     writer.join().unwrap();
+}
+
+/// The writer's bell, and the signals of a writer that tells no loop.
+fn writer_signals() -> (Arc<Bell>, WriterSignals) {
+    let queued = Arc::new(Bell::default());
+    let signals = WriterSignals {
+        queued: Arc::clone(&queued),
+        drained: None,
+        passes: None,
+    };
+    (queued, signals)
 }
 
 /// A refused frame of a reply in parts gives its place back like a written
@@ -166,7 +181,8 @@ fn a_refused_frame_of_a_reply_in_parts_gives_its_place_back() {
     let (data_tx, data_rx) = mpsc::sync_channel(8);
     let places = Arc::new(AtomicUsize::new(1));
     let taken = Arc::clone(&places);
-    let writer = thread::spawn(move || writer_loop(server, control_rx, data_rx, &taken));
+    let (queued, signals) = writer_signals();
+    let writer = thread::spawn(move || writer_loop(server, control_rx, data_rx, &taken, &signals));
     let refused = Operation::DocumentImageResult {
         document: RemotePath::new(b"/project/a.md".to_vec()).unwrap(),
         target: LinkBytes::new("a.png").unwrap(),
@@ -181,12 +197,14 @@ fn a_refused_frame_of_a_reply_in_parts_gives_its_place_back() {
         let frame = WireEnvelope::new(identity.clone(), id, operation);
         assert_eq!(encode(&frame).is_err(), id == 1);
         control_tx.send(frame).unwrap();
+        queued.ring();
     }
     // The frame behind it is there: the refused one is done with.
     let mut byte = [0; 1];
     peer.read_exact(&mut byte).unwrap();
     assert_eq!(places.load(Ordering::Relaxed), 0);
     drop((control_tx, data_tx));
+    queued.ring();
     writer.join().unwrap();
 }
 
@@ -1002,6 +1020,12 @@ mod live {
             self.runner
                 .as_ref()
                 .is_some_and(|runner| !runner.is_finished())
+        }
+
+        /// Connect to the supervisor's listener and leave: the listener has
+        /// something to accept, so the loop looks at it.
+        pub fn knock(&self) {
+            drop(TcpStream::connect(self.endpoint.addr).expect("knock"));
         }
 
         /// Wait for the supervisor to end by itself.
@@ -5674,10 +5698,12 @@ mod discard {
         use std::io::ErrorKind;
         for kind in [ErrorKind::Interrupted, ErrorKind::ConnectionAborted] {
             *fails.lock().unwrap() = Some(kind);
+            peer.session.knock();
             thread::sleep(Duration::from_millis(100));
             assert!(peer.session.is_running(), "{kind:?} ended the tab");
         }
         *fails.lock().unwrap() = Some(ErrorKind::Other);
+        peer.session.knock();
         assert_eq!(peer.session.result(), Some(Err(ErrorCode::Io)));
         let pid = fs::read_to_string(&file).unwrap().trim().parse().unwrap();
         assert!(!super::process_alive(pid), "git outlived the supervisor");

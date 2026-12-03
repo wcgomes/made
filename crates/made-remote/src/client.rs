@@ -1,7 +1,7 @@
 //! Bounded asynchronous client. A transport break invalidates queues, not the
 //! remote session. Reconnection always constructs a fresh client/epoch.
 use crate::protocol::*;
-use made_platform::ssh::{SshEvent, SshProcess};
+use made_platform::ssh::{SshEvent, SshProcess, SshSignal};
 use made_platform::ssh_askpass::{PromptAnswer, PromptRequest};
 use made_terminal::{PtyError, PtyEvent, TerminalTransport, TransportStatus};
 use std::{
@@ -23,6 +23,19 @@ pub trait ClientStream: Send + 'static {
     fn answer_prompt(&mut self, _: u64, _: Option<PromptAnswer>) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
+    /// Block until `poll` or `poll_prompt` may have something new, the
+    /// [`Self::signal`] fires, or `timeout` passes. The client calls it only
+    /// after `poll` returned `None`. The default, for test streams, sleeps at
+    /// most 1 ms.
+    fn wait(&mut self, timeout: Duration) {
+        std::thread::sleep(timeout.min(Duration::from_millis(1)));
+    }
+    /// Ends a [`Self::wait`] early. The client fires it when it has work for
+    /// the transport: a request, input, a cancel, a prompt answer, room in a
+    /// full queue, or a disconnect. `None` when `wait` returns on its own.
+    fn signal(&self) -> Option<SshSignal> {
+        None
+    }
 }
 impl ClientStream for SshProcess {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -39,6 +52,12 @@ impl ClientStream for SshProcess {
     }
     fn answer_prompt(&mut self, id: u64, answer: Option<PromptAnswer>) -> io::Result<()> {
         SshProcess::answer_prompt(self, id, answer)
+    }
+    fn wait(&mut self, timeout: Duration) {
+        SshProcess::wait(self, timeout)
+    }
+    fn signal(&self) -> Option<SshSignal> {
+        Some(SshProcess::signal(self))
     }
 }
 
@@ -98,14 +117,58 @@ struct State {
     status: TransportStatus,
     prompt: Option<PromptRequest>,
     answer: Option<(u64, Option<PromptAnswer>)>,
-    /// Called after terminal output arrives or the transport drops, so the UI
-    /// can paint without waiting for its next idle poll.
-    wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    wake_pending: bool,
+    /// Called after anything the UI takes arrives or the transport drops, so
+    /// the UI can paint without waiting for its next idle poll.
+    wake: Option<Arc<dyn Fn(Delivery) + Send + Sync>>,
+    /// What the next wake announces, once something arrived.
+    wake_pending: Option<Delivery>,
+    /// How long a request other than a close waits for its answer.
+    rpc_timeout: Duration,
+    /// Ends the transport loop's wait. Fired outside the lock.
+    signal: Option<SshSignal>,
+    /// The transport loop waits for room in a queue the UI drains.
+    drain_wanted: bool,
 }
+/// Fire what [`State::kick`] or [`State::drained`] returned, outside the lock.
+fn fire(signal: Option<SshSignal>) {
+    if let Some(signal) = signal {
+        signal.notify();
+    }
+}
+/// What a wake from the transport thread announces, so the UI can coalesce
+/// the output of a tab nobody sees and still answer everything else at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// Terminal output, and nothing else since the last wake.
+    TerminalOutput,
+    /// Anything else the UI takes (a reply, root, session, plugin or URL
+    /// message, a prompt, a terminal exit), possibly with output, or the
+    /// transport dropped.
+    Other,
+}
+
 impl State {
+    /// Something the UI takes arrived: wake it after this pass.
+    fn note_wake(&mut self, delivery: Delivery) {
+        self.wake_pending = Some(match (self.wake_pending, delivery) {
+            (None | Some(Delivery::TerminalOutput), Delivery::TerminalOutput) => {
+                Delivery::TerminalOutput
+            }
+            _ => Delivery::Other,
+        });
+    }
+    /// The transport loop has new work: wake it once the lock is released.
+    fn kick(&self) -> Option<SshSignal> {
+        self.signal.clone()
+    }
+    /// The UI took something: wake the transport loop if it waits for room.
+    fn drained(&mut self) -> Option<SshSignal> {
+        std::mem::take(&mut self.drain_wanted)
+            .then(|| self.signal.clone())
+            .flatten()
+    }
     fn disconnect(&mut self) {
-        self.wake_pending = true;
+        self.note_wake(Delivery::Other);
         self.connected = false;
         self.status = TransportStatus::Disconnected;
         self.control.clear();
@@ -212,7 +275,7 @@ impl State {
                     + if matches!(frame.operation, Operation::Close) {
                         CLOSE_TIMEOUT
                     } else {
-                        RPC_TIMEOUT
+                        self.rpc_timeout
                     },
                 progress: ReplyProgress::new(frame.clone())?,
             },
@@ -236,6 +299,15 @@ impl State {
         {
             return Err(ProtocolError::Limit);
         }
+        let queued = self.replies.len() + self.roots.len() + self.sessions.len();
+        self.route(frame);
+        if self.replies.len() + self.roots.len() + self.sessions.len() != queued {
+            self.note_wake(Delivery::Other);
+        }
+        Ok(())
+    }
+    /// Put a delivered frame on the queues of the ports that take it.
+    fn route(&mut self, frame: WireEnvelope) {
         // A GrokSnapshot/GrokEvent is a reply only when it completes a pending
         // GrokState request; every other Grok frame is an unsolicited
         // session-sink event for the owning tab.
@@ -320,7 +392,6 @@ impl State {
         {
             self.replies.push_back(frame);
         }
-        Ok(())
     }
     fn receive(&mut self, frame: WireEnvelope) -> Result<(), ProtocolError> {
         frame.validate()?;
@@ -343,7 +414,7 @@ impl State {
                 if *done {
                     self.resnapshot_done = true;
                 }
-                self.wake_pending = true;
+                self.note_wake(Delivery::TerminalOutput);
                 self.terminal
                     .push_back(QueuedTerminal::Output(TerminalFrame {
                         bytes: data.as_bytes().to_vec(),
@@ -360,6 +431,7 @@ impl State {
                     signal: None,
                 };
                 self.status = TransportStatus::Exited(status.clone());
+                self.note_wake(Delivery::Other);
                 self.terminal
                     .push_back(QueuedTerminal::Other(PtyEvent::Exited(status)));
                 return Ok(());
@@ -520,6 +592,7 @@ impl State {
             }
         }
         if closed {
+            self.note_wake(Delivery::Other);
             self.connected = false;
             self.status = TransportStatus::Disconnected;
             self.pending.clear();
@@ -602,6 +675,15 @@ pub const fn confirmed_write(operation: &Operation) -> bool {
 #[derive(Clone)]
 pub struct RemoteClient {
     state: Arc<Mutex<State>>,
+    /// Dropped with the last handle, after `state`: ends the transport loop's
+    /// wait so that it sees the client is gone and lets the stream go.
+    _owner: Arc<Owner>,
+}
+struct Owner(Option<SshSignal>);
+impl Drop for Owner {
+    fn drop(&mut self) {
+        fire(self.0.take());
+    }
 }
 impl std::fmt::Debug for RemoteClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -614,7 +696,19 @@ impl RemoteClient {
         identity: Identity,
         root: RemotePath,
     ) -> Result<Self, ProtocolError> {
+        Self::with_timing(stream, identity, root, HEARTBEAT_INTERVAL, RPC_TIMEOUT)
+    }
+    /// [`Self::new`] with the heartbeat interval and request timeout given, so
+    /// that tests can see them fire.
+    fn with_timing(
+        stream: impl ClientStream,
+        identity: Identity,
+        root: RemotePath,
+        heartbeat: Duration,
+        rpc_timeout: Duration,
+    ) -> Result<Self, ProtocolError> {
         identity.validate()?;
+        let signal = stream.signal();
         let state = Arc::new(Mutex::new(State {
             identity,
             root,
@@ -640,16 +734,28 @@ impl RemoteClient {
             prompt: None,
             answer: None,
             wake: None,
-            wake_pending: false,
+            wake_pending: None,
+            rpc_timeout,
+            signal: signal.clone(),
+            drain_wanted: false,
         }));
         let weak = Arc::downgrade(&state);
-        std::thread::spawn(move || run(stream, weak));
-        Ok(Self { state })
+        std::thread::spawn(move || run(stream, weak, heartbeat));
+        Ok(Self {
+            state,
+            _owner: Arc::new(Owner(signal)),
+        })
     }
     /// Register a callback run on the transport thread, outside the state lock,
-    /// after terminal output arrives or the transport drops. It must be cheap
-    /// and must not call back into this client.
+    /// after a reply, root, session, plugin or URL message, a prompt, terminal
+    /// output or exit arrives, or the transport drops. It must be cheap and
+    /// must not call back into this client.
     pub fn set_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.set_delivery_wake(move |_| wake());
+    }
+    /// [`Self::set_wake`], told whether the wake announces terminal output
+    /// only ([`Delivery::TerminalOutput`]) or anything else.
+    pub fn set_delivery_wake(&self, wake: impl Fn(Delivery) + Send + Sync + 'static) {
         if let Ok(mut state) = self.state.lock() {
             state.wake = Some(Arc::new(wake));
         }
@@ -673,6 +779,9 @@ impl RemoteClient {
             .ok_or(ProtocolError::Limit)?;
         let frame = WireEnvelope::new(state.request_identity(&operation), id, operation);
         state.submit(frame, grant, Instant::now())?;
+        let kick = state.kick();
+        drop(state);
+        fire(kick);
         Ok(id)
     }
     /// Discard every queued and pending old-root request without sending
@@ -729,7 +838,12 @@ impl RemoteClient {
         Ok(())
     }
     pub fn poll_reply(&self) -> Option<WireEnvelope> {
-        self.state.lock().ok()?.replies.pop_front()
+        let mut state = self.state.lock().ok()?;
+        let reply = state.replies.pop_front()?;
+        let kick = state.drained();
+        drop(state);
+        fire(kick);
+        Some(reply)
     }
     pub fn poll_prompt(&self) -> Option<PromptRequest> {
         self.state.lock().ok()?.prompt.take()
@@ -743,20 +857,27 @@ impl RemoteClient {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         state.answer = Some((id, answer));
+        let kick = state.kick();
+        drop(state);
+        fire(kick);
         Ok(())
     }
     pub fn cancel_request(&self, id: u64) {
-        if let Ok(mut s) = self.state.lock() {
+        let kick = self.state.lock().ok().and_then(|mut s| {
             s.cancel(id);
             s.replies.retain(|f| f.request_id != id);
             s.roots.retain(|f| f.request_id != id);
             s.sessions.retain(|f| f.request_id != id);
-        }
+            s.kick()
+        });
+        fire(kick);
     }
     pub fn disconnect(&self) {
-        if let Ok(mut s) = self.state.lock() {
+        let kick = self.state.lock().ok().and_then(|mut s| {
             s.disconnect();
-        }
+            s.kick()
+        });
+        fire(kick);
     }
     pub fn is_connected(&self) -> bool {
         self.state.lock().is_ok_and(|s| s.connected)
@@ -793,11 +914,20 @@ fn transport_current(frame: &Identity, current: &Identity) -> bool {
         && frame.epoch == current.epoch
 }
 
-fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>) {
+/// How long the transport loop waits for the stream to take a write it
+/// refused for lack of room. Only while it holds such a write.
+const WRITE_RETRY: Duration = Duration::from_millis(1);
+
+/// One transport thread per client. It does not wake on a period: after a pass
+/// that did nothing it waits on the stream until data or its end may have
+/// come, until the next deadline (heartbeat or request expiry), or until the
+/// client's signal says there is work: a request, input, a cancel, a prompt
+/// answer, room in a full queue, a disconnect or the last handle dropped.
+fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>, heartbeat_interval: Duration) {
     let mut decoder = FrameDecoder::new();
     let mut inbound = Vec::new();
     let mut sending: Option<(Vec<u8>, usize)> = None;
-    let mut heartbeat = Instant::now() + HEARTBEAT_INTERVAL;
+    let mut heartbeat = Instant::now() + heartbeat_interval;
     let mut held: Option<WireEnvelope> = None;
     loop {
         let Some(shared) = weak.upgrade() else { break };
@@ -806,7 +936,14 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>) {
             break;
         }
         let now = Instant::now();
+        // This pass changed something: the next one runs without waiting.
+        let mut busy = false;
+        // A write waits for room in the stream.
+        let mut blocked = false;
+        // Something waits for the UI to take from a full queue.
+        let mut full = false;
         if let Some((id, answer)) = state.answer.take() {
+            busy = true;
             if stream.answer_prompt(id, answer).is_err() {
                 state.disconnect();
                 break;
@@ -814,6 +951,9 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>) {
         }
         if state.prompt.is_none() {
             state.prompt = stream.poll_prompt();
+            if state.prompt.is_some() {
+                state.note_wake(Delivery::Other);
+            }
         }
         let expired: Vec<_> = state
             .pending
@@ -838,8 +978,10 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>) {
                 if error != ProtocolError::Limit {
                     state.disconnect();
                 }
+                full = true;
                 break;
             }
+            busy = true;
             state.cancel(id);
             if stop {
                 state.connected = false;
@@ -861,6 +1003,7 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>) {
             state.control.len(),
             state.pending.len(),
         ) {
+            busy = true;
             if let Ok(id) = state.internal_id() {
                 let frame = WireEnvelope::new(state.identity.clone(), id, Operation::Heartbeat);
                 let progress = match ReplyProgress::new(frame.clone()) {
@@ -870,17 +1013,18 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>) {
                         break;
                     }
                 };
+                let deadline = now + state.rpc_timeout;
                 state.pending.insert(
                     id,
                     Pending {
                         request: frame.clone(),
-                        deadline: now + RPC_TIMEOUT,
+                        deadline,
                         progress,
                     },
                 );
                 state.control.push_back(frame);
             }
-            heartbeat = now + HEARTBEAT_INTERVAL;
+            heartbeat = now + heartbeat_interval;
         }
         // Finish the current frame before priority changes; never interleave
         // frame bytes or terminal chunks midway through an escape sequence.
@@ -896,18 +1040,19 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>) {
             let end = (*offset + made_platform::ssh::SSH_CHUNK_BYTES).min(bytes.len());
             match stream.write(&bytes[*offset..end]) {
                 Ok(()) => {
+                    busy = true;
                     *offset = end;
                     if end == bytes.len() {
                         sending = None;
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => blocked = true,
                 Err(_) => state.disconnect(),
             }
         }
         if let Some(frame) = held.take() {
             match state.receive(frame.clone()) {
-                Ok(()) => {}
+                Ok(()) => busy = true,
                 Err(ProtocolError::Limit) => held = Some(frame),
                 Err(_) => state.disconnect(),
             }
@@ -925,6 +1070,7 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>) {
                         break;
                     }
                 }
+                busy = true;
             }
         }
         if held.is_none() && state.connected && !inbound.is_empty() {
@@ -953,17 +1099,43 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>) {
         if ended && state.connected {
             state.disconnect();
         }
-        let wake = if std::mem::take(&mut state.wake_pending) {
-            state.wake.clone()
-        } else {
+        if held.is_some() {
+            full = true;
+        }
+        if full {
+            state.drain_wanted = true;
+        }
+        // The next deadline. A heartbeat that is due but cannot go yet waits
+        // for what holds it back; an expiry that could not be delivered waits
+        // for the UI to make room.
+        let wait = if busy || !state.connected {
             None
+        } else if blocked {
+            Some(WRITE_RETRY)
+        } else {
+            let next = state
+                .pending
+                .values()
+                .map(|pending| pending.deadline)
+                .filter(|deadline| *deadline > now)
+                .chain((heartbeat > now).then_some(heartbeat))
+                .min();
+            Some(next.map_or(heartbeat_interval, |next| {
+                next.saturating_duration_since(Instant::now())
+            }))
         };
+        let wake = state
+            .wake_pending
+            .take()
+            .and_then(|delivery| Some((state.wake.clone()?, delivery)));
         drop(state);
         drop(shared);
-        if let Some(wake) = wake {
-            wake();
+        if let Some((wake, delivery)) = wake {
+            wake(delivery);
         }
-        std::thread::sleep(Duration::from_millis(1));
+        if let Some(timeout) = wait {
+            stream.wait(timeout);
+        }
     }
     // Discard partially sent frames and all uncertain input. There is no retry
     // or replay path; a new epoch requires a new transport/client instance.
@@ -972,7 +1144,7 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>) {
         .upgrade()
         .and_then(|shared| shared.lock().ok().and_then(|state| state.wake.clone()));
     if let Some(wake) = wake {
-        wake();
+        wake(Delivery::Other);
     }
 }
 
@@ -980,14 +1152,20 @@ pub struct RemoteRootResolver(RemoteClient);
 impl RootResolver for RemoteRootResolver {
     fn resolve(&mut self, request: RootRequest) -> Result<(), ProtocolError> {
         let grant = request.path.clone();
-        self.0
-            .state
-            .lock()
-            .map_err(|_| ProtocolError::Identity)?
-            .submit(request.into_envelope(), Some(&grant), Instant::now())
+        let mut state = self.0.state.lock().map_err(|_| ProtocolError::Identity)?;
+        state.submit(request.into_envelope(), Some(&grant), Instant::now())?;
+        let kick = state.kick();
+        drop(state);
+        fire(kick);
+        Ok(())
     }
     fn poll(&mut self) -> Option<RootResolution> {
-        self.0.state.lock().ok()?.roots.pop_front()
+        let mut state = self.0.state.lock().ok()?;
+        let root = state.roots.pop_front()?;
+        let kick = state.drained();
+        drop(state);
+        fire(kick);
+        Some(root)
     }
     fn cancel(&mut self, id: u64) {
         self.0.cancel_request(id);
@@ -996,14 +1174,20 @@ impl RootResolver for RemoteRootResolver {
 pub struct RemoteSessionSink(RemoteClient);
 impl SessionCommandSink for RemoteSessionSink {
     fn submit(&mut self, request: SessionCommandRequest) -> Result<(), ProtocolError> {
-        self.0
-            .state
-            .lock()
-            .map_err(|_| ProtocolError::Identity)?
-            .submit(request.into_envelope(), None, Instant::now())
+        let mut state = self.0.state.lock().map_err(|_| ProtocolError::Identity)?;
+        state.submit(request.into_envelope(), None, Instant::now())?;
+        let kick = state.kick();
+        drop(state);
+        fire(kick);
+        Ok(())
     }
     fn poll(&mut self) -> Option<WireEnvelope> {
-        self.0.state.lock().ok()?.sessions.pop_front()
+        let mut state = self.0.state.lock().ok()?;
+        let session = state.sessions.pop_front()?;
+        let kick = state.drained();
+        drop(state);
+        fire(kick);
+        Some(session)
     }
     fn cancel(&mut self, id: u64) {
         self.0.cancel_request(id);
@@ -1015,13 +1199,16 @@ impl RemoteTerminalTransport {
     /// end of a resnapshot.
     pub fn poll_output(&mut self) -> Option<TerminalFrame> {
         let mut state = self.0.state.lock().ok()?;
-        match state.terminal.front() {
-            Some(QueuedTerminal::Output(_)) => match state.terminal.pop_front() {
-                Some(QueuedTerminal::Output(frame)) => Some(frame),
-                _ => None,
-            },
-            _ => None,
-        }
+        let Some(QueuedTerminal::Output(_)) = state.terminal.front() else {
+            return None;
+        };
+        let Some(QueuedTerminal::Output(frame)) = state.terminal.pop_front() else {
+            return None;
+        };
+        let kick = state.drained();
+        drop(state);
+        fire(kick);
+        Some(frame)
     }
 
     /// True only after a completing frame was accepted. An empty poll does not
@@ -1045,6 +1232,9 @@ impl RemoteTerminalTransport {
         let frame = WireEnvelope::new(state.identity.clone(), id, operation);
         state.terminal_pending.insert(id);
         state.data.push_back(frame);
+        let kick = state.kick();
+        drop(state);
+        fire(kick);
         Ok(())
     }
 }
@@ -1052,7 +1242,12 @@ impl TerminalTransport for RemoteTerminalTransport {
     fn poll(&mut self) -> Option<PtyEvent> {
         // Byte view only. `done` stays on [`Self::poll_output`]; an empty poll
         // is not completion.
-        match self.0.state.lock().ok()?.terminal.pop_front()? {
+        let mut state = self.0.state.lock().ok()?;
+        let queued = state.terminal.pop_front()?;
+        let kick = state.drained();
+        drop(state);
+        fire(kick);
+        match queued {
             QueuedTerminal::Output(frame) => Some(PtyEvent::Data(frame.bytes)),
             QueuedTerminal::Other(event) => Some(event),
         }
@@ -1083,6 +1278,9 @@ impl TerminalTransport for RemoteTerminalTransport {
             state.terminal_pending.insert(id);
             state.data.push_back(frame);
         }
+        let kick = state.kick();
+        drop(state);
+        fire(kick);
         Ok(())
     }
     fn resize(&mut self, rows: u16, cols: u16) -> Result<(), PtyError> {
@@ -1117,6 +1315,250 @@ mod tests {
             None
         }
         fn detach(&mut self) {}
+    }
+
+    /// Counts the transport loop's passes and waits on a signal, as
+    /// `SshProcess` does. What is queued in `inbound` is read after a notify.
+    #[derive(Clone, Default)]
+    struct Counting {
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+        sent: Arc<Mutex<Vec<u8>>>,
+        inbound: Arc<Mutex<VecDeque<SshEvent>>>,
+        signal: SshSignal,
+    }
+    struct CountingStream(Counting, u64);
+    impl ClientStream for CountingStream {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.0.sent.lock().unwrap().extend_from_slice(bytes);
+            Ok(())
+        }
+        fn poll(&mut self) -> Option<SshEvent> {
+            self.0
+                .polls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.inbound.lock().unwrap().pop_front()
+        }
+        fn detach(&mut self) {}
+        fn wait(&mut self, timeout: Duration) {
+            self.0.signal.wait(&mut self.1, timeout);
+        }
+        fn signal(&self) -> Option<SshSignal> {
+            Some(self.0.signal.clone())
+        }
+    }
+    impl Counting {
+        fn polls(&self) -> usize {
+            self.polls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn feed(&self, frame: &WireEnvelope) {
+            let bytes = encode(frame).unwrap();
+            self.inbound
+                .lock()
+                .unwrap()
+                .push_back(SshEvent::Data(bytes));
+            self.signal.notify();
+        }
+        fn sent(&self) -> Vec<WireEnvelope> {
+            let bytes = self.sent.lock().unwrap().clone();
+            let mut decoder = FrameDecoder::new();
+            let mut frames = Vec::new();
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let (n, frame) = decoder.push(&bytes[offset..]).unwrap();
+                offset += n;
+                frames.extend(frame);
+            }
+            frames
+        }
+    }
+
+    fn until(what: &str, mut ready: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !ready() {
+            assert!(started.elapsed() < Duration::from_secs(3), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// RE-05: an idle client does not wake on a fixed short period.
+    #[test]
+    fn an_idle_client_waits_for_its_next_deadline() {
+        let stream = Counting::default();
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let hour = Duration::from_secs(3600);
+        let _client = RemoteClient::with_timing(
+            CountingStream(stream.clone(), 0),
+            identity(),
+            root,
+            hour,
+            hour,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let before = stream.polls();
+        std::thread::sleep(Duration::from_secs(1));
+        let passes = stream.polls() - before;
+        assert!(passes <= 3, "{passes} loop passes in an idle second");
+    }
+
+    /// The deadlines an idle client waits for still come: heartbeats go out,
+    /// and a request nobody answers times out, with no other wake.
+    #[test]
+    fn heartbeats_and_request_timeouts_fire_while_idle() {
+        let stream = Counting::default();
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client = RemoteClient::with_timing(
+            CountingStream(stream.clone(), 0),
+            identity(),
+            root,
+            Duration::from_millis(150),
+            Duration::from_millis(400),
+        )
+        .unwrap();
+        let id = client
+            .request(
+                Operation::GitRead {
+                    command: GitRead::Status,
+                },
+                None,
+            )
+            .unwrap();
+        let started = Instant::now();
+        let mut reply = None;
+        until("the request never timed out", || {
+            reply = client.poll_reply();
+            reply.is_some()
+        });
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(350), "{elapsed:?}");
+        let reply = reply.unwrap();
+        assert_eq!(reply.request_id, id);
+        assert_eq!(
+            reply.operation,
+            Operation::Error {
+                code: ErrorCode::Timeout
+            }
+        );
+        let heartbeats = || {
+            stream
+                .sent()
+                .iter()
+                .filter(|frame| matches!(frame.operation, Operation::Heartbeat))
+                .count()
+        };
+        until("heartbeats stopped", || heartbeats() >= 3);
+        assert!(client.is_connected());
+        let passes = stream.polls();
+        assert!(
+            passes < 60,
+            "{passes} loop passes for a few heartbeats and one timeout"
+        );
+    }
+
+    /// Every kind of message the UI takes wakes it, not terminal output alone.
+    #[test]
+    fn every_delivered_message_kind_wakes_the_ui() {
+        let stream = Counting::default();
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client =
+            RemoteClient::new(CountingStream(stream.clone(), 0), identity(), root.clone()).unwrap();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = wakes.clone();
+        client.set_wake(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        let woke = || wakes.load(std::sync::atomic::Ordering::Relaxed);
+        let identity = client.identity();
+        let git = client
+            .request(
+                Operation::GitRead {
+                    command: GitRead::Status,
+                },
+                None,
+            )
+            .unwrap();
+        let validate = client
+            .request(Operation::RootValidate { path: root.clone() }, Some(&root))
+            .unwrap();
+        let session = client.request(Operation::SessionState, None).unwrap();
+        until("requests never went out", || stream.sent().len() == 3);
+        let replies = [
+            Operation::GitResult {
+                command: GitRead::Status,
+                offset: 0,
+                data: Chunk::new(Vec::new()).unwrap(),
+                done: true,
+            },
+            Operation::RootResult {
+                requested: root.clone(),
+                path: root.clone(),
+                generation: 1,
+            },
+            Operation::SessionSnapshot {
+                snapshot: snapshot(1),
+            },
+        ];
+        let mut sink = client.session_sink();
+        let mut resolver = client.root_resolver();
+        for (id, operation) in [git, validate, session].into_iter().zip(replies) {
+            let before = woke();
+            stream.feed(&WireEnvelope::new(identity.clone(), id, operation));
+            until("a reply did not wake the UI", || woke() > before);
+        }
+        assert!(client.poll_reply().is_some());
+        assert!(resolver.poll().is_some());
+        assert!(sink.poll().is_some());
+        let before = woke();
+        stream.feed(&WireEnvelope::new(
+            identity.clone(),
+            1u64 << 63,
+            Operation::TerminalExit { code: 0 },
+        ));
+        until("a terminal exit did not wake the UI", || woke() > before);
+        let before = woke();
+        client.disconnect();
+        until("a disconnect did not wake the UI", || woke() > before);
+    }
+
+    /// A wake says whether it announces terminal output alone, so the UI can
+    /// coalesce a hidden tab's output and still answer everything else.
+    #[test]
+    fn a_wake_says_whether_it_announces_terminal_output_only() {
+        let stream = Counting::default();
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client =
+            RemoteClient::new(CountingStream(stream.clone(), 0), identity(), root.clone()).unwrap();
+        let kinds: Arc<Mutex<Vec<Delivery>>> = Arc::default();
+        let seen = kinds.clone();
+        client.set_delivery_wake(move |delivery| seen.lock().unwrap().push(delivery));
+        let count = || kinds.lock().unwrap().len();
+        let last = || kinds.lock().unwrap().last().copied();
+        let identity = client.identity();
+        stream.feed(&WireEnvelope::new(
+            identity.clone(),
+            1u64 << 63,
+            Operation::TerminalOutput {
+                data: Chunk::new(b"x".to_vec()).unwrap(),
+                done: false,
+            },
+        ));
+        until("terminal output did not wake the UI", || count() == 1);
+        assert_eq!(last(), Some(Delivery::TerminalOutput));
+        let session = client.request(Operation::SessionState, None).unwrap();
+        until("the request never went out", || stream.sent().len() == 1);
+        stream.feed(&WireEnvelope::new(
+            identity.clone(),
+            session,
+            Operation::SessionSnapshot {
+                snapshot: snapshot(1),
+            },
+        ));
+        until("a reply did not wake the UI", || count() == 2);
+        assert_eq!(last(), Some(Delivery::Other));
+        let before = count();
+        client.disconnect();
+        until("a disconnect did not wake the UI", || count() > before);
+        assert_eq!(last(), Some(Delivery::Other));
     }
 
     fn identity() -> Identity {

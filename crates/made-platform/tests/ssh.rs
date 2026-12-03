@@ -2639,3 +2639,90 @@ fn a_living_ssh_that_closed_its_input_is_reported_and_takes_no_more() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// What a caller that waits on a fake ssh instead of sleeping sees: each event
+/// in order, how long after the start it came, and how often `wait` returned.
+#[cfg(unix)]
+fn waited(
+    process: &mut made_platform::ssh::SshProcess,
+    started: std::time::Instant,
+) -> (made_platform::ssh::SshEvent, std::time::Duration, usize) {
+    use std::time::Duration;
+
+    let mut waits = 0;
+    loop {
+        if let Some(event) = process.poll() {
+            return (event, started.elapsed(), waits);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "nothing was reported"
+        );
+        process.wait(Duration::from_secs(10));
+        waits += 1;
+    }
+}
+
+/// RE-05: `wait` sleeps while ssh is quiet, and ends when output comes and
+/// when ssh exits, also while a process it left behind holds its output open.
+#[test]
+#[cfg(unix)]
+fn wait_sleeps_while_ssh_is_quiet_and_ends_for_its_output_and_its_exit() {
+    use made_platform::ssh::{SshEvent, SshFailureKind};
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut process = fake_ssh(
+        temp.path(),
+        "printf ready\nsleep 1\nprintf late\n(sleep 30) 2>/dev/null &\nsleep 0.5\nexit 3",
+    );
+    let started = Instant::now();
+    let (event, _, _) = waited(&mut process, started);
+    assert!(
+        matches!(event, SshEvent::Data(ref bytes) if bytes == b"ready"),
+        "{event:?}"
+    );
+    let ready = Instant::now();
+    let (event, after, waits) = waited(&mut process, ready);
+    assert!(
+        matches!(event, SshEvent::Data(ref bytes) if bytes == b"late"),
+        "{event:?}"
+    );
+    assert!(after >= Duration::from_millis(700), "{after:?}");
+    assert!(waits <= 3, "{waits} waits in a quiet second");
+    // The exit is seen when it happens, and reported once the output that may
+    // still come has been quiet long enough: not by looking again and again.
+    let late = Instant::now();
+    let (event, after, waits) = waited(&mut process, late);
+    let SshEvent::Failed(failure) = event else {
+        panic!("{event:?}")
+    };
+    assert_eq!(failure.kind(), SshFailureKind::Io);
+    assert!(after < Duration::from_secs(6), "{after:?}");
+    assert!(waits <= 6, "{waits} waits for one exit");
+}
+
+/// The signal of a process ends its `wait` from another thread.
+#[test]
+#[cfg(unix)]
+fn the_signal_ends_a_wait_from_another_thread() {
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut process = fake_ssh(temp.path(), "printf ready\nsleep 30");
+    let (_, _, _) = waited(&mut process, Instant::now());
+    // Whatever earlier notices are left are taken by one wait.
+    while process.poll().is_some() {}
+    process.wait(Duration::ZERO);
+    let signal = process.signal();
+    let notifier = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        signal.notify();
+    });
+    let started = Instant::now();
+    process.wait(Duration::from_secs(10));
+    let after = started.elapsed();
+    notifier.join().unwrap();
+    assert!(after >= Duration::from_millis(250), "{after:?}");
+    assert!(after < Duration::from_secs(5), "{after:?}");
+}

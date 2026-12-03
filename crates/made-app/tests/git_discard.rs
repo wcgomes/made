@@ -3611,11 +3611,17 @@ fn undo_moves_untracked_files_to_the_trash_or_deletes_them_and_keeps_folders() {
     assert!(!undo.view_row(Section::Untracked, "inner").offers_undo());
 
     undo.ask(Section::Untracked, "scratch.log");
+    // The question says `Delete scratch.log?` until the trash probe answers.
+    let id = undo.id;
+    let asked = format!("Move scratch.log to {TRASH}?");
+    undo.app.pump_until(|app| {
+        app.explorer(id)
+            .discards()
+            .inline()
+            .is_some_and(|inline| inline.question.text() == asked)
+    });
     let text = undo.text();
-    assert!(
-        text.contains(&format!("Move scratch.log to {TRASH}?")),
-        "{text}"
-    );
+    assert!(text.contains(&asked), "{text}");
     assert!(root.join("scratch.log").exists(), "nothing before Confirm");
     undo.confirm();
     undo.finish();
@@ -3676,9 +3682,17 @@ fn a_trash_found_unavailable_after_confirming_asks_again_permanently() {
     undo.trash_fails();
 
     undo.ask(Section::Untracked, "n.txt");
-    assert!(undo.text().contains(&format!("Move n.txt to {TRASH}?")));
-    undo.confirm();
+    // The question says `Delete n.txt?` until the trash probe answers.
     let id = undo.id;
+    let asked = format!("Move n.txt to {TRASH}?");
+    undo.app.pump_until(|app| {
+        app.explorer(id)
+            .discards()
+            .inline()
+            .is_some_and(|inline| inline.question.text() == asked)
+    });
+    assert!(undo.text().contains(&asked));
+    undo.confirm();
     undo.app.pump_until(|app| {
         app.explorer(id)
             .discards()

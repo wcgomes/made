@@ -44,6 +44,7 @@ use crate::remote_workspace::{
     file_failure_reason, ActionError, ConnectionState, RemoteGitGroup, RemoteWorkspace,
     NEEDS_UPDATED_HELPER,
 };
+use crate::wake::{AppWake, WakingSender};
 use crate::worktree::{
     DiscardOutcome, GitGate, GitRunner, UntrackedRequest, WriteControl,
     DISCARD_FILE_FILTERS_MESSAGE, DISCARD_PENDING_AFTER,
@@ -145,13 +146,18 @@ pub struct SupportOps {
     reads: Option<Sender<ReadJob>>,
     handles: Vec<thread::JoinHandle<()>>,
     replies: Receiver<SupportReply>,
-    reply_sender: Sender<SupportReply>,
+    reply_sender: WakingSender<SupportReply>,
 }
 
 impl SupportOps {
     /// Workers that run `runner`'s git for what they read.
     pub fn new(runner: GitRunner) -> Self {
-        let (reply_sender, replies) = mpsc::channel();
+        Self::with_wake(runner, AppWake::new())
+    }
+
+    /// [`Self::new`] whose replies wake the window through `wake`.
+    pub fn with_wake(runner: GitRunner, wake: AppWake) -> Self {
+        let (reply_sender, replies) = WakingSender::channel(wake);
         Self {
             runner,
             abort: Arc::new(AtomicBool::new(false)),

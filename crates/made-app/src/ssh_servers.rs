@@ -3,6 +3,8 @@
 use std::{collections::HashMap, fmt};
 
 use made_platform::Platform;
+
+use crate::wake::AppWake;
 use made_remote::protocol::{AuthorityId, Capabilities, ErrorCode, RemotePath};
 use serde::{Deserialize, Serialize};
 
@@ -899,6 +901,31 @@ impl AttemptError {
     }
 }
 
+/// The sending end of a worker's prompt queue: the window wakes for each
+/// prompt that was queued.
+pub(crate) struct PromptSender {
+    prompts: std::sync::mpsc::SyncSender<made_platform::ssh_askpass::PromptRequest>,
+    wake: AppWake,
+}
+
+impl PromptSender {
+    pub(crate) fn new(
+        prompts: std::sync::mpsc::SyncSender<made_platform::ssh_askpass::PromptRequest>,
+        wake: AppWake,
+    ) -> Self {
+        Self { prompts, wake }
+    }
+
+    fn try_send(
+        &self,
+        prompt: made_platform::ssh_askpass::PromptRequest,
+    ) -> Result<(), std::sync::mpsc::TrySendError<made_platform::ssh_askpass::PromptRequest>> {
+        self.prompts.try_send(prompt)?;
+        self.wake.wake();
+        Ok(())
+    }
+}
+
 /// In-flight OpenSSH probe. Answers are delivered once and are not retained here.
 pub struct ProbeAttempt {
     ticket: ProbeTicket,
@@ -941,7 +968,7 @@ impl ProbeAttempt {
 }
 
 /// Start a read-only probe on a worker. Missing OpenSSH or askpass fails closed.
-pub fn spawn_probe(request: ProbeRequest) -> ProbeAttempt {
+pub fn spawn_probe(request: ProbeRequest, wake: AppWake) -> ProbeAttempt {
     let (prompt_tx, prompts) = std::sync::mpsc::sync_channel(4);
     let (answers, answer_rx) = std::sync::mpsc::channel();
     let (done_tx, done) = std::sync::mpsc::channel();
@@ -952,8 +979,10 @@ pub fn spawn_probe(request: ProbeRequest) -> ProbeAttempt {
     let _ = std::thread::Builder::new()
         .name("made-ssh-probe".to_owned())
         .spawn(move || {
+            let prompt_tx = PromptSender::new(prompt_tx, wake.clone());
             let result = run_probe(&metadata, &prompt_tx, &answer_rx, &worker_cancel);
             let _ = done_tx.send(result);
+            wake.wake();
         });
     ProbeAttempt {
         ticket,
@@ -966,7 +995,7 @@ pub fn spawn_probe(request: ProbeRequest) -> ProbeAttempt {
 
 fn run_probe(
     metadata: &ServerMetadata,
-    prompts: &std::sync::mpsc::SyncSender<made_platform::ssh_askpass::PromptRequest>,
+    prompts: &PromptSender,
     answers: &std::sync::mpsc::Receiver<ProbeAnswer>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<ProbeReport, AttemptError> {
@@ -1225,7 +1254,7 @@ pub(crate) fn scripted_grok_install() -> (GrokInstallAttempt, ScriptedAttempt<Gr
 
 /// Stage only after explicit consent. The payload must already include the
 /// platform staging header. This does not start a host shell.
-pub fn spawn_stage(metadata: ServerMetadata, payload: Vec<u8>) -> StageAttempt {
+pub fn spawn_stage(metadata: ServerMetadata, payload: Vec<u8>, wake: AppWake) -> StageAttempt {
     let (prompt_tx, prompts) = std::sync::mpsc::sync_channel(4);
     let (answers, answer_rx) = std::sync::mpsc::channel();
     let (done_tx, done) = std::sync::mpsc::channel();
@@ -1234,8 +1263,10 @@ pub fn spawn_stage(metadata: ServerMetadata, payload: Vec<u8>) -> StageAttempt {
     let _ = std::thread::Builder::new()
         .name("made-ssh-stage".to_owned())
         .spawn(move || {
+            let prompt_tx = PromptSender::new(prompt_tx, wake.clone());
             let result = run_stage(&metadata, &payload, &prompt_tx, &answer_rx, &worker_cancel);
             let _ = done_tx.send(result);
+            wake.wake();
         });
     StageAttempt {
         prompts,
@@ -1248,7 +1279,7 @@ pub fn spawn_stage(metadata: ServerMetadata, payload: Vec<u8>) -> StageAttempt {
 fn run_stage(
     metadata: &ServerMetadata,
     payload: &[u8],
-    prompts: &std::sync::mpsc::SyncSender<made_platform::ssh_askpass::PromptRequest>,
+    prompts: &PromptSender,
     answers: &std::sync::mpsc::Receiver<ProbeAnswer>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<(), AttemptError> {
@@ -1280,7 +1311,7 @@ fn run_stage(
 fn drive_stage(
     process: &mut made_platform::ssh::SshProcess,
     payload: &[u8],
-    prompts: &std::sync::mpsc::SyncSender<made_platform::ssh_askpass::PromptRequest>,
+    prompts: &PromptSender,
     answers: &std::sync::mpsc::Receiver<ProbeAnswer>,
     cancel: &std::sync::atomic::AtomicBool,
     deadline: std::time::Instant,
@@ -1457,8 +1488,9 @@ pub fn spawn_consented_stage(
     metadata: ServerMetadata,
     version: String,
     target: String,
+    wake: AppWake,
 ) -> StageAttempt {
-    spawn_stage_attempt(metadata, version, target, false)
+    spawn_stage_attempt(metadata, version, target, false, wake)
 }
 
 /// Stage only after this attempt's explicit `Update companion` approval. The
@@ -1468,8 +1500,9 @@ pub fn spawn_approved_update_stage(
     metadata: ServerMetadata,
     version: String,
     target: String,
+    wake: AppWake,
 ) -> StageAttempt {
-    spawn_stage_attempt(metadata, version, target, true)
+    spawn_stage_attempt(metadata, version, target, true, wake)
 }
 
 fn spawn_stage_attempt(
@@ -1477,6 +1510,7 @@ fn spawn_stage_attempt(
     version: String,
     target: String,
     update: bool,
+    wake: AppWake,
 ) -> StageAttempt {
     let (prompt_tx, prompts) = std::sync::mpsc::sync_channel(4);
     let (answers, answer_rx) = std::sync::mpsc::channel();
@@ -1486,6 +1520,7 @@ fn spawn_stage_attempt(
     let _ = std::thread::Builder::new()
         .name("made-ssh-stage".to_owned())
         .spawn(move || {
+            let prompt_tx = PromptSender::new(prompt_tx, wake.clone());
             let result = load_stage_files(&target).and_then(|files| {
                 if update {
                     crate::remote_session::update_stage_body(true, &version, &target, &files)
@@ -1504,6 +1539,7 @@ fn spawn_stage_attempt(
                 }),
             };
             let _ = done_tx.send(result);
+            wake.wake();
         });
     StageAttempt {
         prompts,
@@ -1629,6 +1665,8 @@ pub fn spawn_grok_install(
     version: String,
     target: String,
 ) -> GrokInstallAttempt {
+    // Started from a click inside a frame: that frame's window.
+    let wake = crate::wake::ambient();
     let (prompt_tx, prompts) = std::sync::mpsc::sync_channel(4);
     let (answers, answer_rx) = std::sync::mpsc::channel();
     let (done_tx, done) = std::sync::mpsc::channel();
@@ -1637,6 +1675,7 @@ pub fn spawn_grok_install(
     let _ = std::thread::Builder::new()
         .name("made-ssh-grok-install".to_owned())
         .spawn(move || {
+            let prompt_tx = PromptSender::new(prompt_tx, wake.clone());
             let result = run_grok_install(
                 &metadata,
                 &version,
@@ -1646,6 +1685,7 @@ pub fn spawn_grok_install(
                 &worker_cancel,
             );
             let _ = done_tx.send(result);
+            wake.wake();
         });
     GrokInstallAttempt {
         prompts,
@@ -1661,7 +1701,7 @@ fn run_grok_install(
     metadata: &ServerMetadata,
     version: &str,
     target: &str,
-    prompts: &std::sync::mpsc::SyncSender<made_platform::ssh_askpass::PromptRequest>,
+    prompts: &PromptSender,
     answers: &std::sync::mpsc::Receiver<ProbeAnswer>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<GrokInstallReport, AttemptError> {
@@ -1729,9 +1769,17 @@ pub struct SshFailureSlot {
     failure: std::sync::Arc<std::sync::Mutex<Option<made_platform::ssh::SshFailure>>>,
     /// ssh's last stderr lines for a generic I/O failure; log use only.
     tail: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Wakes the window when a failure lands: the client does not poll on a
+    /// short period any more, so nothing else would show it.
+    wake: std::sync::Arc<std::sync::OnceLock<crate::wake::WakeFn>>,
 }
 
 impl SshFailureSlot {
+    /// Wake the window through `wake` whenever a failure is recorded.
+    pub fn set_wake(&self, wake: crate::wake::WakeFn) {
+        let _ = self.wake.set(wake);
+    }
+
     /// What the observing stream records when ssh ends.
     #[cfg(test)]
     pub fn put(&self, failure: made_platform::ssh::SshFailure) {
@@ -1751,6 +1799,7 @@ struct ObservingStream {
     inner: made_platform::ssh::SshProcess,
     failure: std::sync::Arc<std::sync::Mutex<Option<made_platform::ssh::SshFailure>>>,
     tail: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    wake: std::sync::Arc<std::sync::OnceLock<crate::wake::WakeFn>>,
 }
 
 impl made_remote::client::ClientStream for ObservingStream {
@@ -1768,6 +1817,9 @@ impl made_remote::client::ClientStream for ObservingStream {
                 }
                 if let Ok(mut slot) = self.failure.lock() {
                     *slot = Some(failure);
+                }
+                if let Some(wake) = self.wake.get() {
+                    wake();
                 }
                 // The client treats every non-data event as a generic drop.
                 // Keep the sanitized failure in the slot and let the app disconnect.
@@ -1788,6 +1840,12 @@ impl made_remote::client::ClientStream for ObservingStream {
         answer: Option<made_platform::ssh_askpass::PromptAnswer>,
     ) -> std::io::Result<()> {
         self.inner.answer_prompt(id, answer)
+    }
+    fn wait(&mut self, timeout: std::time::Duration) {
+        self.inner.wait(timeout)
+    }
+    fn signal(&self) -> Option<made_platform::ssh::SshSignal> {
+        Some(self.inner.signal())
     }
 }
 
@@ -1852,6 +1910,7 @@ pub fn connect_companion(
             inner: process,
             failure: std::sync::Arc::clone(&failures.failure),
             tail: std::sync::Arc::clone(&failures.tail),
+            wake: std::sync::Arc::clone(&failures.wake),
         },
         identity,
         root,
@@ -1866,33 +1925,110 @@ pub fn connect_companion(
 
 /// The transport of the Open workspace screen's browse grant: OpenSSH in the
 /// product. Tests substitute a scripted stream.
-pub struct BrowseStream(Box<dyn made_remote::client::ClientStream>);
+pub struct BrowseStream {
+    stream: Box<dyn made_remote::client::ClientStream>,
+    /// Wakes the window for what the stream receives; none for a stream that
+    /// has no signal (the scripted one).
+    _waker: Option<SignalWaker>,
+}
 
 impl BrowseStream {
     pub fn new(stream: impl made_remote::client::ClientStream) -> Self {
-        Self(Box::new(stream))
+        Self {
+            stream: Box::new(stream),
+            _waker: None,
+        }
+    }
+
+    /// [`Self::new`] for a stream the window polls: `wake` runs when the
+    /// stream's signal fires, and while ssh has not yet produced output, when
+    /// an askpass prompt may come without one.
+    pub fn with_wake(
+        stream: impl made_remote::client::ClientStream,
+        wake: crate::wake::WakeFn,
+    ) -> Self {
+        let waker = stream
+            .signal()
+            .map(|signal| SignalWaker::spawn(signal, wake));
+        Self {
+            stream: Box::new(stream),
+            _waker: waker,
+        }
+    }
+}
+
+/// Calls a wake for each firing of an ssh signal, from its own thread.
+struct SignalWaker {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    signal: made_platform::ssh::SshSignal,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SignalWaker {
+    /// Before the first firing the thread also wakes every 50 ms, for the
+    /// prompt that ssh's helper may queue without one.
+    fn spawn(signal: made_platform::ssh::SshSignal, wake: crate::wake::WakeFn) -> Self {
+        use std::sync::atomic::Ordering;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (worker_stop, worker_signal) = (std::sync::Arc::clone(&stop), signal.clone());
+        let handle = std::thread::Builder::new()
+            .name("made-ssh-wake".to_owned())
+            .spawn(move || {
+                let mut seen = 0_u64;
+                while !worker_stop.load(Ordering::Acquire) {
+                    let before = seen;
+                    let timeout = if seen == 0 {
+                        std::time::Duration::from_millis(50)
+                    } else {
+                        std::time::Duration::from_secs(3600)
+                    };
+                    worker_signal.wait(&mut seen, timeout);
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if before == 0 || seen != before {
+                        wake();
+                    }
+                }
+            })
+            .ok();
+        Self {
+            stop,
+            signal,
+            handle,
+        }
+    }
+}
+
+impl Drop for SignalWaker {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.signal.notify();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
 impl made_remote::client::ClientStream for BrowseStream {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.0.write(bytes)
+        self.stream.write(bytes)
     }
     fn poll(&mut self) -> Option<made_platform::ssh::SshEvent> {
-        self.0.poll()
+        self.stream.poll()
     }
     fn detach(&mut self) {
-        self.0.detach();
+        self.stream.detach();
     }
     fn poll_prompt(&mut self) -> Option<made_platform::ssh_askpass::PromptRequest> {
-        self.0.poll_prompt()
+        self.stream.poll_prompt()
     }
     fn answer_prompt(
         &mut self,
         id: u64,
         answer: Option<made_platform::ssh_askpass::PromptAnswer>,
     ) -> std::io::Result<()> {
-        self.0.answer_prompt(id, answer)
+        self.stream.answer_prompt(id, answer)
     }
 }
 
@@ -2012,6 +2148,7 @@ pub fn connect_browse(
     version: &str,
     target: &str,
     browse: crate::remote_workspace::RemoteBrowse,
+    wake: &crate::wake::AppWake,
 ) -> Result<crate::remote_workspace::BrowseConnection<BrowseStream>, AttemptError> {
     if companion_artifact(target).is_none() {
         return Err(AttemptError {
@@ -2035,7 +2172,7 @@ pub fn connect_browse(
         fingerprint: None,
     })?;
     Ok(crate::remote_workspace::BrowseConnection::new(
-        BrowseStream::new(process),
+        BrowseStream::with_wake(process, wake.callback()),
         browse,
     ))
 }
@@ -2132,6 +2269,7 @@ mod stage_tests {
         deadline: Duration,
     ) -> Result<(), AttemptError> {
         let (prompt_tx, _prompts) = std::sync::mpsc::sync_channel(4);
+        let prompt_tx = PromptSender::new(prompt_tx, AppWake::new());
         let (_answers, answer_rx) = std::sync::mpsc::channel();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         drive_stage(
@@ -2213,6 +2351,7 @@ mod stage_tests {
                 ),
                 failure: std::sync::Arc::clone(&failures.failure),
                 tail: std::sync::Arc::clone(&failures.tail),
+                wake: std::sync::Arc::clone(&failures.wake),
             };
             // As the client's thread does it: each pass writes, then polls, and
             // a write that fails ends the session.

@@ -28,6 +28,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::paths::{PathError, PathGuard};
 use crate::root_switch::RootGeneration;
+use crate::wake::{Wake, WakeSlot};
 
 /// Default quiet window used to coalesce bursts of filesystem events.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -271,6 +272,7 @@ pub struct FsWatcher {
     /// to. Their events are accepted by the debounce thread's normalizer.
     extra_roots: Arc<Mutex<Vec<PathBuf>>>,
     watcher: RecommendedWatcher,
+    wake: WakeSlot,
     _thread: Option<JoinHandle<()>>,
 }
 
@@ -354,6 +356,7 @@ impl FsWatcher {
         let event_extras = Arc::clone(&extra_roots);
         let event_root = root.clone();
         let rescan_root = root.clone();
+        let wake = WakeSlot::default();
         let (events, thread) = start_debounce(
             raw_rx,
             raw_overflow,
@@ -361,6 +364,7 @@ impl FsWatcher {
             move |event| normalize_event(event, &event_root, &event_extras, generation),
             pair_split_renames,
             move || PendingEvent::Public(WatchEvent::rescan(rescan_root.clone(), generation)),
+            wake.clone(),
         );
 
         Ok(Self {
@@ -372,8 +376,15 @@ impl FsWatcher {
             pending_seen: HashSet::new(),
             extra_roots,
             watcher,
+            wake,
             _thread: Some(thread),
         })
+    }
+
+    /// Calls `wake` from the debounce thread right after each batch of events
+    /// is queued for [`FsWatcher::poll`]. Replaces any earlier callback.
+    pub fn set_wake(&mut self, wake: Wake) {
+        self.wake.set(wake);
     }
 
     /// Subscribes to `path` (a directory), directly or recursively. See
@@ -803,6 +814,7 @@ pub(crate) fn start_debounce<T, F, C, R>(
     mut convert: F,
     mut finalize: C,
     rescan: R,
+    wake: WakeSlot,
 ) -> (Receiver<Vec<T>>, JoinHandle<()>)
 where
     T: Clone + Eq + Hash + Send + 'static,
@@ -812,9 +824,6 @@ where
 {
     let (out_tx, out_rx) = mpsc::sync_channel(EVENT_BATCH_QUEUE_CAPACITY);
     let thread = thread::spawn(move || {
-        let poll_interval = (debounce / 4)
-            .max(Duration::from_millis(5))
-            .min(Duration::from_millis(50));
         let max_latency = debounce.checked_mul(4).unwrap_or(Duration::from_secs(2));
 
         let mut batch = PendingBatch::new(MAX_PENDING_EVENTS);
@@ -823,7 +832,16 @@ where
 
         loop {
             let mut activity = false;
-            match raw.recv_timeout(poll_interval) {
+            // With nothing pending the thread sleeps until an event arrives;
+            // it only has a deadline while a batch waits to be flushed.
+            let received = match first_at.filter(|_| !batch.is_empty()) {
+                None => raw.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                Some(first) => {
+                    let deadline = (last_at + debounce).min(first + max_latency);
+                    raw.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                }
+            };
+            match received {
                 Ok(Ok(event)) => {
                     let converted = convert(event);
                     if !converted.is_empty() {
@@ -851,6 +869,7 @@ where
                     if !batch.is_empty() {
                         let items = batch.finish(&mut finalize, &rescan);
                         let _ = out_tx.send(items);
+                        wake.call();
                     }
                     break;
                 }
@@ -882,6 +901,7 @@ where
                 if out_tx.send(items).is_err() {
                     break;
                 }
+                wake.call();
                 first_at = None;
             }
         }
@@ -1044,6 +1064,7 @@ mod tests {
             },
             |_| {},
             || "rescan".to_string(),
+            WakeSlot::default(),
         );
 
         for index in 0..(MAX_PENDING_EVENTS + 500) {
@@ -1086,6 +1107,7 @@ mod tests {
             |_| Vec::new(),
             |_| {},
             || "rescan".to_string(),
+            WakeSlot::default(),
         );
 
         raw_tx
@@ -1111,6 +1133,7 @@ mod tests {
             |_| Vec::new(),
             |_| {},
             || "rescan".to_string(),
+            WakeSlot::default(),
         );
 
         overflow.store(true, Ordering::Relaxed);

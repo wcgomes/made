@@ -100,6 +100,7 @@ impl HighlightWorker {
     fn start() -> Option<Self> {
         let (jobs, job_rx) = mpsc::channel::<HighlightJob>();
         let (result_tx, results) = mpsc::channel::<Highlight>();
+        let wake = crate::wake::ambient();
         thread::Builder::new()
             .name("made-editor-highlight".to_owned())
             .spawn(move || {
@@ -124,6 +125,7 @@ impl HighlightWorker {
                     if sent.is_err() {
                         break;
                     }
+                    wake.wake();
                 }
             })
             .ok()?;

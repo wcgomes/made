@@ -20,10 +20,12 @@
 //! `grok plugin install <staged> --trust` exactly once per missing/older
 //! version under a private lock and a hard time bound. It never edits
 //! `config.toml` and never redirects `GROK_HOME`.
+use crate::filesystem::FileWatch;
 use crate::protocol::{
     GrokActivity, GrokEventKind, GrokSessionEvent, GrokSessionInfo, GrokSessionSnapshot, Operation,
     RemotePath, MAX_PATH_BYTES,
 };
+use made_explorer::Wake;
 use made_platform::{find_executable_on_path, Environment};
 use serde::{
     de::{Deserializer, MapAccess, Visitor},
@@ -37,6 +39,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -167,6 +170,16 @@ pub struct GrokTracker {
     hooks_ready: bool,
     log_armed: bool,
     log_offset: u64,
+    /// Rings the supervisor when the hook log changes. `None` (tests that
+    /// tick a tracker by hand): the log is read on every fast pass.
+    wake: Option<Wake>,
+    watch: Option<FileWatch>,
+    /// Rings the supervisor when the session inventory changes, so a tab with
+    /// no Grok session of its own reads it only then.
+    inventory_watch: Option<FileWatch>,
+    /// The last snapshot listed a session of this tab: its process can end
+    /// without the inventory changing, so the inventory is read every second.
+    owns_rows: bool,
     last_inventory: Option<Instant>,
     last_alive: bool,
     /// Liveness of the last snapshot build, so the supervisor loop's fast
@@ -205,6 +218,10 @@ impl GrokTracker {
             hooks_ready: false,
             log_armed: false,
             log_offset: 0,
+            wake: None,
+            watch: None,
+            inventory_watch: None,
+            owns_rows: false,
             last_inventory: None,
             // The child was just spawned and alive at creation; the first tick
             // corrects this within one loop pass.
@@ -242,9 +259,14 @@ impl GrokTracker {
         self.last_alive = child_alive;
         let mut out = Vec::new();
         let mut dirty = self.last_built_alive != Some(child_alive) || self.pushed.is_none();
-        let due = self
-            .last_inventory
-            .is_none_or(|last| now.saturating_duration_since(last) >= INVENTORY_CADENCE);
+        let inventory_changed = self
+            .inventory_watch
+            .as_ref()
+            .is_some_and(FileWatch::take_changed);
+        let due = inventory_changed
+            || self.last_inventory.is_none_or(|last| {
+                self.inventory_timed() && now.saturating_duration_since(last) >= INVENTORY_CADENCE
+            });
         if due {
             self.last_inventory = Some(now);
             self.refresh_tier();
@@ -263,6 +285,69 @@ impl GrokTracker {
             self.last_built_alive = Some(child_alive);
         }
         out
+    }
+
+    /// Ring `wake` when the hook log changes, so a tab reads it when the
+    /// plugin appended a line instead of on a timer.
+    pub fn set_wake(&mut self, wake: Wake) {
+        self.inventory_watch = self
+            .files
+            .as_ref()
+            .and_then(|files| FileWatch::start(&files.sessions_file(), Arc::clone(&wake)));
+        self.wake = Some(wake);
+        self.watch_log();
+    }
+
+    /// Whether the inventory is read on the one-second cadence: a session of
+    /// this tab or a Grok launched as the tab can end without the inventory
+    /// changing, and without a live inventory watch (or a wake, in tests that
+    /// tick by hand) nothing else announces a new session.
+    fn inventory_timed(&self) -> bool {
+        self.owns_rows
+            || (self.grok_target && self.last_alive)
+            || !self
+                .inventory_watch
+                .as_ref()
+                .is_some_and(FileWatch::is_live)
+    }
+
+    /// When the inventory has to be read although nothing rang: every second
+    /// while [`inventory_timed`](Self::inventory_timed), else only when its
+    /// watch rings.
+    pub fn next_inventory_wake(&self, now: Instant) -> Option<Instant> {
+        if !self.inventory_timed() {
+            return None;
+        }
+        Some(
+            self.last_inventory
+                .map_or(now, |last| last + INVENTORY_CADENCE)
+                .max(now),
+        )
+    }
+
+    /// Watch the hook log while it is followed (the hooks are installed).
+    fn watch_log(&mut self) {
+        self.watch = match (&self.wake, &self.files) {
+            (Some(wake), Some(files)) if self.hooks_ready => {
+                FileWatch::start(&files.status_log(), Arc::clone(wake))
+            }
+            _ => None,
+        };
+    }
+
+    /// When the hook log has to be read although nothing rang: the log is
+    /// followed (the hooks are installed and the child is alive) and its file
+    /// watch is not established, so it is read on the inventory cadence. With
+    /// a live watch only a change to the log wakes the tab.
+    pub fn next_hook_wake(&self, now: Instant) -> Option<Instant> {
+        if !(self.hooks_ready && self.last_alive) {
+            return None;
+        }
+        if self.watch.as_ref().is_some_and(FileWatch::is_live) {
+            None
+        } else {
+            Some(now + INVENTORY_CADENCE)
+        }
     }
 
     /// The current snapshot as a `GrokState` reply. A fresh attachment builds
@@ -305,7 +390,11 @@ impl GrokTracker {
             self.log_armed = false;
             self.log_offset = 0;
         }
+        let changed = self.hooks_ready != ready;
         self.hooks_ready = ready;
+        if changed {
+            self.watch_log();
+        }
     }
 
     /// Hook tier two requires an installed grok-made copy at least the shipped
@@ -520,6 +609,7 @@ impl GrokTracker {
                 session_id: row.session_id,
             })
             .collect();
+        self.owns_rows = !sessions.is_empty();
         let unchanged = self.pushed.as_ref().is_some_and(
             |(_, pushed_running, pushed_hooks_ready, pushed_sessions)| {
                 *pushed_running == running

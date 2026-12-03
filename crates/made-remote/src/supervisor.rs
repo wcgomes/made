@@ -36,7 +36,7 @@ use made_platform::shell_integration::{CwdReportSink, ShellLaunchPlan};
 use made_platform::PtySize;
 use made_terminal::{
     CellAttributes, CellSnapshot, CursorShape, InputModes, LineSnapshot, MouseMode, PtyEvent,
-    PtyOptions, PtyProcess, TerminalColor, TerminalCore, TerminalSize, TerminalSnapshot,
+    PtyOptions, PtyProcess, TerminalColor, TerminalCore, TerminalSize, TerminalSnapshot, Wake,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -49,7 +49,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -163,6 +163,10 @@ impl Lease {
     pub fn expired(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.renewed) >= self.term
     }
+    /// When the lease ends unless it is renewed first.
+    fn deadline(&self) -> Option<Instant> {
+        self.renewed.checked_add(self.term)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -218,6 +222,9 @@ fn publish_private(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), Err
 pub struct NativeSession {
     process: PtyProcess,
     vt: VtState,
+    /// Called after the child's output or exit is queued, for this child and
+    /// every child that replaces it.
+    wake: Option<Wake>,
 }
 
 impl NativeSession {
@@ -231,7 +238,15 @@ impl NativeSession {
         Ok(Self {
             process,
             vt: VtState::new(rows, cols),
+            wake: None,
         })
+    }
+
+    /// Call `wake` after each output chunk or exit of the child is queued for
+    /// [`Self::poll`], and of every child that replaces it.
+    pub fn set_wake(&mut self, wake: Wake) {
+        self.process.set_wake(Arc::clone(&wake));
+        self.wake = Some(wake);
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -293,6 +308,9 @@ impl NativeSession {
             return Err(ErrorCode::InvalidRequest);
         }
         let mut next = PtyProcess::spawn(platform, options).map_err(io_error)?;
+        if let Some(wake) = &self.wake {
+            next.set_wake(Arc::clone(wake));
+        }
         std::mem::swap(&mut self.process, &mut next);
         let mut old = next;
         // The exit can be reported before the reader forwarded the child's
@@ -675,19 +693,83 @@ fn push_cursor(out: &mut Vec<u8>, snapshot: &TerminalSnapshot) {
     push_cup(out, cursor.row, cursor.col);
 }
 
+/// A latched wakeup: [`Bell::ring`] sets it and wakes the waiter, and
+/// [`Bell::wait`] returns once it is set, clearing it. A ring that comes
+/// before the wait is never lost, and several rings before one wait are one.
+#[derive(Default)]
+pub struct Bell {
+    rung: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Bell {
+    pub fn ring(&self) {
+        *self.rung.lock().unwrap_or_else(|error| error.into_inner()) = true;
+        self.changed.notify_all();
+    }
+
+    /// Wait until the bell rings or `deadline` passes (never, for `None`).
+    pub fn wait(&self, deadline: Option<Instant>) {
+        let mut rung = self.rung.lock().unwrap_or_else(|error| error.into_inner());
+        while !*rung {
+            match deadline {
+                None => {
+                    rung = self
+                        .changed
+                        .wait(rung)
+                        .unwrap_or_else(|error| error.into_inner());
+                }
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return;
+                    }
+                    rung = self
+                        .changed
+                        .wait_timeout(rung, left)
+                        .unwrap_or_else(|error| error.into_inner())
+                        .0;
+                }
+            }
+        }
+        *rung = false;
+    }
+
+    /// A [`Wake`] that rings this bell.
+    pub fn waker(self: &Arc<Self>) -> Wake {
+        let bell = Arc::clone(self);
+        Arc::new(move || bell.ring())
+    }
+}
+
+/// Rings its bell when dropped. Declared after the senders of a channel, it
+/// tells the thread waiting on the bell that the channel closed.
+pub struct RingOnDrop(pub Arc<Bell>);
+
+impl Drop for RingOnDrop {
+    fn drop(&mut self) {
+        self.0.ring();
+    }
+}
+
 #[derive(Clone)]
 struct OutputQueue {
     control: SyncSender<WireEnvelope>,
     data: SyncSender<WireEnvelope>,
     /// Streamed frames that are queued or being written.
     streamed: Arc<AtomicUsize>,
+    /// The writer's bell, rung for every queued frame.
+    queued: Arc<Bell>,
+    /// Shared by every clone, after the senders: the last clone dropped tells
+    /// the writer that both lanes closed.
+    _closed: Arc<RingOnDrop>,
 }
 
 impl OutputQueue {
     // The unsent frame has to travel in `TrySendError` so the caller can keep it.
     #[allow(clippy::result_large_err)]
     fn try_send(&self, frame: WireEnvelope) -> Result<(), TrySendError<WireEnvelope>> {
-        if is_streamed(&frame.operation) {
+        let sent = if is_streamed(&frame.operation) {
             // Counted first: the writer may be done with it at once.
             self.streamed.fetch_add(1, Ordering::Relaxed);
             let sent = self.data.try_send(frame);
@@ -699,7 +781,11 @@ impl OutputQueue {
             self.data.try_send(frame)
         } else {
             self.control.try_send(frame)
+        };
+        if sent.is_ok() {
+            self.queued.ring();
         }
+        sent
     }
 }
 
@@ -991,6 +1077,14 @@ pub struct Supervisor {
     redraw: Option<RedrawNudge>,
     closed: bool,
     git_reads: GitReads,
+    /// Rung by every source the loop serves when it delivers something: the
+    /// listener's accepts and authentications, the attachment's reader and
+    /// writer, the PTY, the cwd report and URL request sinks, the watchers,
+    /// the workers and the OpenCode bridge. The loop sleeps on it until then
+    /// or its next deadline.
+    bell: Arc<Bell>,
+    /// Counts loop passes and attachment writer passes, for tests.
+    counters: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
 }
 
 /// One Git read waiting for the Git thread.
@@ -1043,7 +1137,8 @@ impl GitWanted {
 const GIT_QUEUE: usize = 64;
 
 impl GitReads {
-    fn start() -> Self {
+    /// Start the Git thread; it calls `wake` after each finished read.
+    fn start(wake: Wake) -> Self {
         let (jobs, job_rx) = mpsc::sync_channel::<GitJob>(GIT_QUEUE);
         let (done_tx, results) = mpsc::channel();
         let current = Arc::new(GitWanted::default());
@@ -1068,6 +1163,7 @@ impl GitReads {
                 if done_tx.send(done).is_err() {
                     break;
                 }
+                wake();
             }
         });
         Self {
@@ -1091,6 +1187,16 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 /// Back-to-back resizes can be coalesced into one signal whose size matches
 /// the old one, which applications treat as "nothing changed".
 const NUDGE_STEP: Duration = Duration::from_millis(60);
+
+/// How often a closed tab looks whether the write it waits for ended, which
+/// nothing announces.
+const DRAIN_POLL: Duration = Duration::from_millis(50);
+/// How often a discard job that still runs is looked at: its idle time
+/// counts from when it is seen to have ended.
+const DISCARD_REFRESH: Duration = Duration::from_secs(1);
+/// How often a child's exit is looked at while it settles (its last output
+/// still on the way).
+const EXIT_SETTLE_POLL: Duration = Duration::from_millis(10);
 
 /// After a reattach the client holds only the supervisor's bounded text
 /// snapshot, while the application believes its previous screen is intact and
@@ -1181,7 +1287,19 @@ impl Supervisor {
                 rows: *rows,
                 cols: *cols,
             });
-        let session = NativeSession::spawn(&made_platform::host_platform(), options)?;
+        let bell = Arc::new(Bell::default());
+        let mut session = NativeSession::spawn(&made_platform::host_platform(), options)?;
+        session.set_wake(bell.waker());
+        let filesystem = filesystem.with_wake(bell.waker());
+        let mut cwd_sink = cwd_sink;
+        cwd_sink.set_wake(bell.waker()).map_err(io_error)?;
+        let mut url_open = url_open;
+        if let Some((sink, _)) = &mut url_open {
+            sink.set_wake(bell.waker()).map_err(io_error)?;
+        }
+        if let Some(integration) = &integration {
+            integration.set_wake(bell.waker());
+        }
         // Grok ingestion reads only the two fixed Grok-home files and filters
         // by live ancestry against this managed PTY child. The staged grok-made
         // directory sits beside the companion executable.
@@ -1189,7 +1307,7 @@ impl Supervisor {
             .parent()
             .map(|directory| directory.join("plugins/grok-made"));
         let environment = made_platform::Environment::current();
-        let grok_tracker = GrokTracker::new(
+        let mut grok_tracker = GrokTracker::new(
             session.pid(),
             matches!(
                 first.operation,
@@ -1203,10 +1321,11 @@ impl Supervisor {
                 staged,
             },
         );
+        grok_tracker.set_wake(bell.waker());
         let grok_detected = grok::detect_grok(&environment).is_some();
         // Claude Code ingestion reads only this tab's spool; the listing runs
         // the detected claude under the server user's app-owned coordination.
-        let claude_tracker = ClaudeTracker::new(
+        let mut claude_tracker = ClaudeTracker::new(
             session.pid(),
             matches!(
                 first.operation,
@@ -1223,6 +1342,7 @@ impl Supervisor {
                 data.join("remote/claude"),
             )),
         );
+        claude_tracker.set_wake(bell.waker());
         Ok(Self {
             identity: first.identity.clone(),
             runtime,
@@ -1268,7 +1388,9 @@ impl Supervisor {
             exit_reported: false,
             redraw: None,
             closed: false,
-            git_reads: GitReads::start(),
+            git_reads: GitReads::start(bell.waker()),
+            bell,
+            counters: None,
         })
     }
 
@@ -1294,6 +1416,19 @@ impl Supervisor {
     #[must_use]
     pub fn with_accept_failure(mut self, fails: AcceptFailure) -> Self {
         self.accept_fails = Some(fails);
+        self
+    }
+
+    /// Count the passes of the supervisor loop in `passes` and those of each
+    /// attachment writer in `writer_passes`, for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_pass_counters(
+        mut self,
+        passes: Arc<AtomicU64>,
+        writer_passes: Arc<AtomicU64>,
+    ) -> Self {
+        self.counters = Some((passes, writer_passes));
         self
     }
 
@@ -1374,10 +1509,13 @@ impl Supervisor {
         let (input_tx, input) = mpsc::sync_channel(MAX_IN_FLIGHT);
         let (data_tx, data_rx) = mpsc::sync_channel(MAX_QUEUED_CHUNKS);
         let (control_tx, control_rx) = mpsc::sync_channel(MAX_IN_FLIGHT);
+        let queued = Arc::new(Bell::default());
         let output = OutputQueue {
             control: control_tx,
             data: data_tx,
             streamed: Arc::default(),
+            queued: Arc::clone(&queued),
+            _closed: Arc::new(RingOnDrop(Arc::clone(&queued))),
         };
         let mut identity = first.identity.clone();
         identity.generation = self.filesystem.generation();
@@ -1414,15 +1552,25 @@ impl Supervisor {
         self.uploads.pending_abort_all();
         // A save the previous connection began is never completed by this one.
         self.saves.abort_all();
+        let bell = Arc::clone(&self.bell);
         thread::spawn(move || {
             while let Ok(frame) = read_envelope(&mut reader) {
                 if input_tx.send(frame).is_err() {
                     break;
                 }
+                bell.ring();
             }
+            // The loop learns that the connection ended.
+            drop(input_tx);
+            bell.ring();
         });
         let streamed = Arc::clone(&output.streamed);
-        thread::spawn(move || writer_loop(writer, control_rx, data_rx, &streamed));
+        let signals = WriterSignals {
+            queued,
+            drained: Some(self.bell.waker()),
+            passes: self.counters.as_ref().map(|(_, writer)| Arc::clone(writer)),
+        };
+        thread::spawn(move || writer_loop(writer, control_rx, data_rx, &streamed, &signals));
         // A TUI cannot be assumed to repaint from a text snapshot. A shell
         // prompt is left alone unless something full-screen runs inside it.
         self.redraw =
@@ -1471,10 +1619,11 @@ impl Supervisor {
     }
 
     pub fn run(mut self) -> Result<(), ErrorCode> {
-        let listener = Arc::new(
+        let mut listener =
             RpcListener::bind(capability_bytes(&self.identity)?, self.identity.authority.0)
-                .map_err(io_error)?,
-        );
+                .map_err(io_error)?;
+        listener.set_wake(self.bell.waker()).map_err(io_error)?;
+        let listener = Arc::new(listener);
         let endpoint = serde_json::to_vec(&Endpoint {
             addr: listener.local_addr().map_err(io_error)?,
         })
@@ -1483,6 +1632,9 @@ impl Supervisor {
         let (authenticated, ready) = mpsc::sync_channel(8);
         let pending = Arc::new(AtomicUsize::new(0));
         let ended = loop {
+            if let Some((passes, _)) = &self.counters {
+                passes.fetch_add(1, Ordering::Relaxed);
+            }
             // A closed tab still owns the write it started: the supervisor
             // stays, with no client, until git finishes, a deletion has stopped
             // between two files, or the lease ends, and only then removes the
@@ -1497,21 +1649,27 @@ impl Supervisor {
                 // it, with whatever it started.
                 Err(error) => break Err(error),
             };
+            // A source that may hold more than this pass took: the next pass
+            // runs at once instead of waiting.
+            let mut more = accepted.is_some();
             if let Some(stream) = accepted {
                 if pending.load(Ordering::Relaxed) < 8 {
                     pending.fetch_add(1, Ordering::Relaxed);
                     let listener = Arc::clone(&listener);
                     let pending = Arc::clone(&pending);
                     let authenticated = authenticated.clone();
+                    let bell = Arc::clone(&self.bell);
                     thread::spawn(move || {
                         if let Ok(connection) = listener.authenticate(stream) {
                             let _ = authenticated.try_send(connection);
+                            bell.ring();
                         }
                         pending.fetch_sub(1, Ordering::Relaxed);
                     });
                 }
             }
             if let Ok(connection) = ready.try_recv() {
+                more = true;
                 if !self.closed {
                     let _ = self.install_attachment(connection);
                 }
@@ -1528,6 +1686,7 @@ impl Supervisor {
                 }
                 _ => None,
             };
+            more |= request.is_some();
             if let Some(request) = request {
                 if !self.accept_request(&request) {
                     self.refuse_stale(&request);
@@ -1551,8 +1710,10 @@ impl Supervisor {
                 }
             }
             self.poll_heavy();
-            self.poll_events();
-            thread::sleep(Duration::from_millis(1));
+            more |= self.poll_events();
+            if !more {
+                self.bell.wait(self.next_deadline(Instant::now()));
+            }
         };
         self.detach_frontend();
         self.stop_work();
@@ -2135,12 +2296,14 @@ impl Supervisor {
         self.heavy.running_cancelled = false;
         let git = self.git.clone();
         let sender = self.heavy.sender.clone();
+        let bell = Arc::clone(&self.bell);
         thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_heavy(&files, &git, &request.operation)
             }))
             .unwrap_or(Err(ErrorCode::Unavailable));
             let _ = sender.send((request, result));
+            bell.ring();
         });
     }
 
@@ -2268,6 +2431,9 @@ impl Supervisor {
                 .and_then(|shell| shell.integration.take())
             {
                 self.integration = start();
+                if let Some(integration) = &self.integration {
+                    integration.set_wake(self.bell.waker());
+                }
             }
         }
         if let Some(integration) = &self.integration {
@@ -2424,7 +2590,9 @@ impl Supervisor {
         }
     }
 
-    fn poll_events(&mut self) {
+    /// One pass over every source the loop does not wait on alone. True when
+    /// a source stopped at its bound with more left.
+    fn poll_events(&mut self) -> bool {
         self.discards.expire(Instant::now());
         self.step_redraw_nudge();
         self.poll_url_requests();
@@ -2475,12 +2643,12 @@ impl Supervisor {
                 self.reply(&request, state);
             }
         }
-        self.observe_pty();
+        let more = self.observe_pty();
         if self.attachment.is_none() {
             if let Some(integration) = &mut self.integration {
                 integration.poll();
             }
-            return;
+            return more;
         }
         let restore_cwd = self.cwd_reported
             && self.attachment.as_mut().is_some_and(|attachment| {
@@ -2556,6 +2724,52 @@ impl Supervisor {
                 }
             }
         }
+        more
+    }
+
+    /// When the loop has to look again although nothing rang: the end of the
+    /// lease, the redraw nudge's next step, discards and replaced watched
+    /// directories that come due, the trackers' file reads while their
+    /// feature is active, an exit that is still settling, and a write a
+    /// closed tab waits for. `None`: only a ring wakes it.
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        // Claude Code's spool and Grok's hook log are plain files that nothing
+        // announces: file watches ring the loop when they change. Only while a
+        // Claude Code session is live in the tab, or before a watch is
+        // established, are they read on a timer. The Grok inventory, while
+        // Grok is on the server, is read when its watch rings, and every
+        // second only while this tab has a Grok session (whose process can
+        // end without the inventory changing) or its watch is not live.
+        let inventory = self
+            .grok_detected
+            .then(|| self.grok.next_inventory_wake(now))
+            .flatten();
+        let trackers = [
+            self.claude.next_wake(now),
+            self.grok.next_hook_wake(now),
+            inventory,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        // The child ended and its exit is not reported yet: it is reported
+        // once its last output is in, which nothing rings for.
+        let settling =
+            (self.attachment.is_some() && !self.exit_reported && self.session.has_ended())
+                .then(|| now + EXIT_SETTLE_POLL);
+        let draining = (self.closed && self.write_running()).then(|| now + DRAIN_POLL);
+        [
+            self.lease.deadline(),
+            self.redraw.as_ref().map(|nudge| nudge.due),
+            self.discards.next_expiry(now, DISCARD_REFRESH),
+            self.filesystem.next_rearm(),
+            trackers,
+            settling,
+            draining,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn flush_attachment(&mut self) {
@@ -2622,14 +2836,16 @@ impl Supervisor {
         }
     }
 
-    fn observe_pty(&mut self) {
+    /// Relay what the PTY queued. True when it stopped at its bound per pass
+    /// with more possibly queued.
+    fn observe_pty(&mut self) -> bool {
         const MAX_PTY_EVENTS_PER_TICK: usize = 256;
         let snapshot_pending = self
             .attachment
             .as_ref()
             .is_some_and(|attachment| !attachment.snapshot_closed);
         if snapshot_pending {
-            return;
+            return false;
         }
         // A single event per main-loop tick puts every later keystroke echo
         // behind the shell's startup output and command output. Drain the
@@ -2645,19 +2861,19 @@ impl Supervisor {
                     if let Some(attachment) = self.attachment.as_mut() {
                         attachment.pending_relay = Some(bytes);
                     }
-                    return;
+                    return false;
                 }
             }
             // The replaced child's last output and the mode reset go first.
             if let Some(bytes) = self.relay_tail.pop_front() {
                 if self.attachment.is_some() && !self.relay_terminal(bytes.clone()) {
                     self.relay_tail.push_front(bytes);
-                    return;
+                    return false;
                 }
                 continue;
             }
             let Some(event) = self.session.poll() else {
-                return;
+                return false;
             };
             match event {
                 PtyEvent::Data(bytes) => {
@@ -2666,7 +2882,7 @@ impl Supervisor {
                         if let Some(attachment) = self.attachment.as_mut() {
                             attachment.pending_relay = Some(bytes);
                         }
-                        return;
+                        return false;
                     }
                 }
                 PtyEvent::Exited(status) => {
@@ -2682,11 +2898,15 @@ impl Supervisor {
                             self.exit_reported = self.enqueue(frame);
                         }
                     }
-                    return;
+                    return false;
                 }
+                // Reported on every poll once the queue is empty, like an
+                // exit: nothing more is queued behind it.
+                PtyEvent::MonitorError(_) => return false,
                 _ => {}
             }
         }
+        true
     }
 
     fn relay_terminal(&mut self, bytes: Vec<u8>) -> bool {
@@ -2708,37 +2928,47 @@ impl Supervisor {
     }
 }
 
+/// What the attachment writer waits on and tells, besides its two lanes.
+pub struct WriterSignals {
+    /// Rung after a frame is queued on either lane, and once both lanes have
+    /// closed.
+    pub queued: Arc<Bell>,
+    /// Called each time the writer has written everything queued, before it
+    /// waits: the loop can then queue what a full lane held back.
+    pub drained: Option<Wake>,
+    /// Counts the writer's passes, for tests.
+    pub passes: Option<Arc<AtomicU64>>,
+}
+
 /// Writes queued frames to the attachment's socket until it ends. A frame the
 /// wire refuses is dropped on its own; only the socket failing ends the
-/// attachment.
+/// attachment. Control frames go first. With nothing queued the writer waits
+/// for `signals.queued`.
 pub fn writer_loop(
     mut writer: TcpStream,
     control_rx: Receiver<WireEnvelope>,
     data_rx: Receiver<WireEnvelope>,
     streamed: &AtomicUsize,
+    signals: &WriterSignals,
 ) {
     loop {
+        if let Some(passes) = &signals.passes {
+            passes.fetch_add(1, Ordering::Relaxed);
+        }
         let frame = match control_rx.try_recv() {
             Ok(frame) => frame,
-            Err(TryRecvError::Disconnected) => match data_rx.try_recv() {
+            Err(control) => match data_rx.try_recv() {
                 Ok(frame) => frame,
-                Err(TryRecvError::Empty) => {
-                    thread::sleep(Duration::from_millis(1));
-                    continue;
-                }
-                Err(TryRecvError::Disconnected) => break,
-            },
-            Err(TryRecvError::Empty) => match data_rx.try_recv() {
-                Ok(frame) => frame,
-                Err(TryRecvError::Empty) => {
-                    thread::sleep(Duration::from_millis(1));
-                    continue;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    match control_rx.recv_timeout(Duration::from_millis(5)) {
-                        Ok(frame) => frame,
-                        Err(_) => break,
+                // Both senders are gone: nothing more can come.
+                Err(TryRecvError::Disconnected) if control == TryRecvError::Disconnected => break,
+                // Nothing queued, or one lane closed while the other is
+                // still being dropped: its close rings the bell too.
+                Err(_) => {
+                    if let Some(drained) = &signals.drained {
+                        drained();
                     }
+                    signals.queued.wait(None);
+                    continue;
                 }
             },
         };
@@ -2894,10 +3124,13 @@ mod tests {
     fn a_streamed_frame_the_lane_has_no_room_for_is_not_counted() {
         let (control, _control_rx) = mpsc::sync_channel(1);
         let (data, data_rx) = mpsc::sync_channel(1);
+        let queued = Arc::new(Bell::default());
         let output = OutputQueue {
             control,
             data,
             streamed: Arc::default(),
+            queued: Arc::clone(&queued),
+            _closed: Arc::new(RingOnDrop(queued)),
         };
         let identity = Identity {
             authority: AuthorityId([1; 16]),

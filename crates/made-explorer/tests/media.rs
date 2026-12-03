@@ -301,6 +301,26 @@ mod decode {
     }
 
     #[test]
+    fn a_task_calls_its_wake_after_the_outcome_is_queued() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let woken = Arc::new(AtomicBool::new(false));
+        let flag = woken.clone();
+        let mut task = MediaTask::spawn_with_wake(
+            loader(),
+            fixtures().join("large.png"),
+            Arc::new(move || flag.store(true, Ordering::SeqCst)),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !woken.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "no wake");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(task.poll().is_some(), "outcome is ready when the wake runs");
+    }
+
+    #[test]
     fn decodes_each_image_format_with_its_dimensions() {
         for (name, format, size) in [
             ("sample.png", ImageFormat::Png, (32, 24)),

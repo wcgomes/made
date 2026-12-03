@@ -18,10 +18,11 @@ Environment: AMD Ryzen 9 7900X3D (12C/24T), 15.9 GB RAM; no `/dev/dri`; Vulkan l
 | Frame p95 after 14 ms repaint calibration | 14.86–15.80 ms | Under 16.667 ms; idle, normal, flood, hidden-output, 3 tabs |
 | Hidden grid paints | 0 | Hidden tabs consume bounded output without painting |
 | Hidden 3-tab memory | Bounded | Observation from the run, not a long-duration leak test |
+| Idle CPU, one local tab, unfocused (2026-12-02, Apple silicon) | ≈0.05% (was 24–27% with an SSH tab) | Event-driven repaint; see [evidence](../specs/changes/idle-event-driven-repaint/evidence.md) |
 
 ## How the numbers are produced
 
-- Active repaint cadence is calibrated to 14 ms.
+- Active repaint cadence is calibrated to 14 ms and runs only while output flows or input/animation is in progress; idle frames are zero.
 - Activation, cwd, preview, and layout metrics end at the **first submitted paint pass** via an end-of-pass callback, not at the start of UI work.
 - Startup is measured to an interactive terminal/root listing for a 10,000-file workspace; tree loading is lazy and off the UI thread.
 - `cwd_to_root` measures validated OSC 7 report to Explorer root change, not a shell prompt scrape.

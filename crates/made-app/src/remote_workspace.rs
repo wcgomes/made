@@ -5520,6 +5520,11 @@ impl RemoteBrowse {
         self.outbox.pop_front()
     }
 
+    /// Whether a frame waits to be written.
+    pub fn has_unsent(&self) -> bool {
+        !self.outbox.is_empty()
+    }
+
     /// The tree root; listings outside it are stale and dropped.
     pub fn set_root(&mut self, root: RemotePath) {
         self.root = Some(root);
@@ -5647,6 +5652,31 @@ impl RemoteBrowse {
         self.queued.clear();
         self.outbox.clear();
         self.git = None;
+    }
+
+    /// When [`Self::expire`] next fails a request, if nothing answers it:
+    /// the same rules, as a deadline.
+    pub fn next_expiry(&self) -> Option<Instant> {
+        let is_removal = |pending: &&BrowsePending| {
+            matches!(
+                pending.purpose,
+                BrowsePurpose::RemoveWorktree(_) | BrowsePurpose::AddWorktree(_)
+            )
+        };
+        // While a worktree write runs, nothing else ages.
+        if self.pending.iter().any(|pending| is_removal(&pending)) {
+            return self
+                .pending
+                .iter()
+                .filter(is_removal)
+                .map(|pending| pending.sent + WORKTREE_REMOVE_TIMEOUT)
+                .min();
+        }
+        self.pending
+            .iter()
+            .filter(|pending| !(self.open_paused && matches!(pending.purpose, BrowsePurpose::Open)))
+            .map(|pending| pending.sent + BROWSE_TIMEOUT)
+            .min()
     }
 
     /// Fail every request on the wire for [`BROWSE_TIMEOUT`] at `now`, except
@@ -6220,6 +6250,8 @@ pub struct BrowseConnection<S> {
     /// An encoded frame the stream refused with `WouldBlock`; written first
     /// on the next pump.
     unwritten: Option<Vec<u8>>,
+    /// The last pump stopped at its budget with data possibly still queued.
+    backlog: bool,
     end_failure: Option<SshFailureClass>,
 }
 
@@ -6231,8 +6263,30 @@ impl<S: made_remote::client::ClientStream> BrowseConnection<S> {
             decoder: BrowseFrameDecoder::new(),
             browse,
             unwritten: None,
+            backlog: false,
             end_failure: None,
         }
+    }
+
+    /// Whether the last pump left work nothing will announce: replies its
+    /// budget left queued, or a frame the stream could not take yet. The
+    /// owner pumps again soon.
+    pub fn wants_pump(&self) -> bool {
+        self.browse.phase() != BrowsePhase::Ended && (self.backlog || self.unwritten.is_some())
+    }
+
+    /// Whether a request was queued since the last pump and the next pump
+    /// writes it at once. Nothing announces it: the owner pumps again soon.
+    pub fn has_unsent(&self) -> bool {
+        self.browse.phase() != BrowsePhase::Ended
+            && self.unwritten.is_none()
+            && self.browse.has_unsent()
+    }
+
+    /// When the earliest request on the wire times out, which no data
+    /// announces: the owner pumps again then.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.browse.next_expiry()
     }
 
     /// Why the transport ended the grant, when SSH reported a failure: the
@@ -6279,6 +6333,7 @@ impl<S: made_remote::client::ClientStream> BrowseConnection<S> {
     /// replies are discarded; a broken stream ends the grant only.
     pub fn pump(&mut self, now: Instant) -> Vec<BrowseEvent> {
         let mut events = Vec::new();
+        self.backlog = false;
         if self.browse.phase() == BrowsePhase::Ended {
             return events;
         }
@@ -6340,6 +6395,7 @@ impl<S: made_remote::client::ClientStream> BrowseConnection<S> {
                 _ => return self.end(events),
             }
         }
+        self.backlog = frames >= PUMP_FRAME_BUDGET || read >= PUMP_BYTE_BUDGET;
         events.extend(self.browse.expire(now));
         events
     }
@@ -6349,5 +6405,95 @@ impl<S: made_remote::client::ClientStream> BrowseConnection<S> {
         self.stream.detach();
         events.push(BrowseEvent::Ended);
         events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use made_platform::ssh::SshEvent;
+    use made_remote::protocol::{encode_browse, AuthorityId};
+    use std::time::Duration;
+
+    /// Replays queued events; refuses the first `would_block` writes.
+    #[derive(Default)]
+    struct Scripted {
+        events: VecDeque<SshEvent>,
+        would_block: usize,
+    }
+
+    impl made_remote::client::ClientStream for Scripted {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<()> {
+            if self.would_block > 0 {
+                self.would_block -= 1;
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            Ok(())
+        }
+        fn poll(&mut self) -> Option<SshEvent> {
+            self.events.pop_front()
+        }
+        fn detach(&mut self) {}
+        fn poll_prompt(&mut self) -> Option<PromptRequest> {
+            None
+        }
+        fn answer_prompt(&mut self, _: u64, _: Option<PromptAnswer>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn browse() -> RemoteBrowse {
+        RemoteBrowse::open(AuthorityId([7; 16]), 1).unwrap()
+    }
+
+    /// Nothing announces what a pump leaves behind, so the connection says
+    /// when its owner must pump again: a budget that stopped it, a frame the
+    /// stream refused, a request queued since, and a request's timeout.
+    #[test]
+    fn a_pump_says_what_only_another_pump_finishes() {
+        let identity = browse().identity().clone();
+        let events = (0..PUMP_FRAME_BUDGET as u64 + 10)
+            .map(|index| {
+                let frame = BrowseEnvelope::new(
+                    identity.clone(),
+                    1_000 + index,
+                    BrowseOperation::BrowseOpened { home: None },
+                );
+                SshEvent::Data(encode_browse(&frame).unwrap())
+            })
+            .collect();
+        let mut flooded = BrowseConnection::new(
+            Scripted {
+                events,
+                ..Scripted::default()
+            },
+            browse(),
+        );
+        let now = Instant::now();
+        let _ = flooded.pump(now);
+        assert!(flooded.wants_pump(), "the budget left frames queued");
+        let deadline = flooded.next_deadline().expect("the open request ages");
+        assert!(deadline > now && deadline <= now + BROWSE_TIMEOUT + Duration::from_secs(1));
+
+        let mut blocked = BrowseConnection::new(
+            Scripted {
+                would_block: 1,
+                ..Scripted::default()
+            },
+            browse(),
+        );
+        let _ = blocked.pump(Instant::now());
+        assert!(blocked.wants_pump(), "a refused frame is retried");
+        assert!(
+            !blocked.has_unsent(),
+            "a blocked stream is not pumped at once"
+        );
+        let _ = blocked.pump(Instant::now());
+        assert!(!blocked.wants_pump());
+        assert!(!blocked.has_unsent());
+
+        // Paused for a prompt, the open request has no deadline.
+        blocked.browse_mut().pause_open_timeout(true);
+        assert_eq!(blocked.next_deadline(), None);
     }
 }

@@ -42,7 +42,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
-        Arc, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -86,7 +86,6 @@ const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 const CLOSE_DRAIN_TOTAL: Duration = Duration::from_millis(250);
 const REPLACEMENT_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 const REPLACEMENT_CLOSE_DRAIN_TOTAL: Duration = Duration::from_millis(750);
-const ACCEPT_POLL: Duration = Duration::from_millis(10);
 const AUTH_READ_SLICE: Duration = Duration::from_millis(100);
 const HANDSHAKE_POLL: Duration = Duration::from_millis(2);
 
@@ -481,7 +480,7 @@ impl BridgeHandle {
 
             let current = lock(&self.shared.current).take();
             if let Some(slot) = current {
-                let _ = slot.commands.try_send(ConnectionCommand::Shutdown {
+                let _ = slot.send(ConnectionCommand::Shutdown {
                     code: 1001,
                     reason: "bridge shutting down".to_owned(),
                     replaced: false,
@@ -493,9 +492,30 @@ impl BridgeHandle {
         self.join_accept_thread()
     }
 
+    /// Calls `wake` right after each event is queued for
+    /// [`try_recv`](Self::try_recv) (connections, snapshots, focus results,
+    /// errors). Replaces any earlier callback; events queued before this call
+    /// do not wake, so drain once after setting it.
+    pub fn set_wake(&self, wake: crate::Wake) {
+        self.shared.events.set_waker(wake);
+    }
+
+    /// How many passes the authenticated connection loops have made. A
+    /// connection that is idle makes none: it sleeps until its next heartbeat.
+    #[doc(hidden)]
+    pub fn connection_loop_passes(&self) -> u64 {
+        self.shared.loop_passes.load(Ordering::Relaxed)
+    }
+
     fn join_accept_thread(&self) -> io::Result<()> {
         let handle = lock(&self.accept_thread).take();
         if let Some(handle) = handle {
+            // The accept thread blocks in `accept`; a connection to the
+            // listener lets it see the shutdown flag. If that connection
+            // cannot be made the thread is left to end with the next one.
+            if TcpStream::connect_timeout(&self.local_addr, REPLACEMENT_WAIT).is_err() {
+                return Ok(());
+            }
             handle
                 .join()
                 .map_err(|_| io::Error::other("bridge accept thread panicked"))?;
@@ -536,7 +556,7 @@ impl BridgeHandle {
             ));
         }
 
-        match slot.commands.try_send(command) {
+        match slot.send(command) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -577,6 +597,8 @@ struct Shared {
     pending_connections: AtomicUsize,
     next_connection_id: AtomicU64,
     next_request_id: AtomicU64,
+    /// Passes of every authenticated connection loop, for idle tests.
+    loop_passes: AtomicU64,
 }
 
 struct ConnectionSlot {
@@ -584,6 +606,16 @@ struct ConnectionSlot {
     accepting: AtomicBool,
     commands: SyncSender<ConnectionCommand>,
     done: Receiver<()>,
+    /// Wakes the connection thread, which sleeps until its next deadline.
+    doorbell: Arc<Pump>,
+}
+
+impl ConnectionSlot {
+    fn send(&self, command: ConnectionCommand) -> Result<(), TrySendError<ConnectionCommand>> {
+        let result = self.commands.try_send(command);
+        self.doorbell.ring();
+        result
+    }
 }
 
 struct PendingConnectionGuard(Arc<Shared>);
@@ -640,7 +672,6 @@ pub fn start(options: BridgeOptions) -> io::Result<BridgeHandle> {
             format!("bridge bound to non-loopback address {local_addr}"),
         ));
     }
-    listener.set_nonblocking(true)?;
 
     let token_fingerprint = options.token.fingerprint();
     let pane_id = options.pane_id.clone();
@@ -654,6 +685,7 @@ pub fn start(options: BridgeOptions) -> io::Result<BridgeHandle> {
         pending_connections: AtomicUsize::new(0),
         next_connection_id: AtomicU64::new(0),
         next_request_id: AtomicU64::new(0),
+        loop_passes: AtomicU64::new(0),
     });
 
     let accept_shared = Arc::clone(&shared);
@@ -737,14 +769,7 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
                     );
                 }
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                thread::sleep(ACCEPT_POLL);
-            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => {
                 emit_protocol_error(
                     &shared,
@@ -877,6 +902,115 @@ fn connection_thread(
 struct DeadlineStream {
     stream: TcpStream,
     deadline: Arc<Mutex<Option<Instant>>>,
+    pump: Arc<Pump>,
+    /// How long a pumped read waits; `None` waits until something happens.
+    pump_timeout: Option<Duration>,
+    pumped: bool,
+}
+
+/// Bytes read from the socket by the pump thread, plus a doorbell.
+///
+/// Once a connection is authenticated its socket is read by a thread that
+/// only blocks in `read` and hands the bytes over here. The connection thread
+/// waits on the same condition for bytes, for the end of the stream, for a
+/// ring of the doorbell (a command was queued, or the bridge is shutting
+/// down) or for its next deadline. It never wakes on a period.
+#[derive(Default)]
+struct Pump {
+    state: Mutex<PumpState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct PumpState {
+    bytes: VecDeque<u8>,
+    eof: bool,
+    /// The connection side was dropped: nobody reads the buffer any more.
+    closed: bool,
+    error: Option<io::ErrorKind>,
+    rung: bool,
+}
+
+/// Longest the pump thread buffers before the connection thread catches up.
+const PUMP_BUFFER_LIMIT: usize = 1 << 20;
+
+impl Pump {
+    fn ring(&self) {
+        lock(&self.state).rung = true;
+        self.changed.notify_all();
+    }
+
+    fn read(&self, buffer: &mut [u8], timeout: Option<Duration>) -> io::Result<usize> {
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        let mut state = lock(&self.state);
+        loop {
+            if !state.bytes.is_empty() {
+                let count = buffer.len().min(state.bytes.len());
+                for (slot, byte) in buffer.iter_mut().zip(state.bytes.drain(..count)) {
+                    *slot = byte;
+                }
+                drop(state);
+                // Room for the pump thread to continue.
+                self.changed.notify_all();
+                return Ok(count);
+            }
+            if state.eof {
+                return Ok(0);
+            }
+            if let Some(kind) = state.error {
+                return Err(io::Error::from(kind));
+            }
+            if state.rung {
+                state.rung = false;
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            state = match deadline {
+                None => self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    self.changed
+                        .wait_timeout(state, deadline - now)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0
+                }
+            };
+        }
+    }
+
+    fn run(&self, mut stream: TcpStream) {
+        let mut buffer = [0u8; 4096];
+        loop {
+            let result = stream.read(&mut buffer);
+            let mut state = lock(&self.state);
+            match result {
+                Ok(0) => state.eof = true,
+                Ok(count) => {
+                    state.bytes.extend(&buffer[..count]);
+                    // A peer that outruns the connection thread waits here.
+                    while state.bytes.len() > PUMP_BUFFER_LIMIT && !state.eof && !state.closed {
+                        state = self
+                            .changed
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => state.error = Some(error.kind()),
+            }
+            let finished = state.eof || state.error.is_some() || state.closed;
+            drop(state);
+            self.changed.notify_all();
+            if finished {
+                break;
+            }
+        }
+    }
 }
 
 impl DeadlineStream {
@@ -884,7 +1018,26 @@ impl DeadlineStream {
         Self {
             stream,
             deadline: Arc::new(Mutex::new(None)),
+            pump: Arc::new(Pump::default()),
+            pump_timeout: None,
+            pumped: false,
         }
+    }
+
+    fn pump(&self) -> Arc<Pump> {
+        Arc::clone(&self.pump)
+    }
+
+    /// Moves reading to a thread that blocks on the socket.
+    fn start_pump(&mut self) -> io::Result<()> {
+        let stream = self.stream.try_clone()?;
+        stream.set_read_timeout(None)?;
+        let pump = Arc::clone(&self.pump);
+        thread::Builder::new()
+            .name("made-bridge-read".to_owned())
+            .spawn(move || pump.run(stream))?;
+        self.pumped = true;
+        Ok(())
     }
 
     fn set_auth_deadline(&self, deadline: Instant) {
@@ -899,7 +1052,11 @@ impl DeadlineStream {
         self.stream.set_nonblocking(nonblocking)
     }
 
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        if self.pumped {
+            self.pump_timeout = timeout;
+            return Ok(());
+        }
         self.stream.set_read_timeout(timeout)
     }
 
@@ -916,8 +1073,23 @@ fn authentication_deadline_error() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "authentication deadline exceeded")
 }
 
+impl Drop for DeadlineStream {
+    fn drop(&mut self) {
+        if self.pumped {
+            // Releases the pump thread, which holds the other handle: from a
+            // blocked read by the shutdown, from a full buffer by `closed`.
+            lock(&self.pump.state).closed = true;
+            self.pump.changed.notify_all();
+            let _ = self.stream.shutdown(Shutdown::Read);
+        }
+    }
+}
+
 impl Read for DeadlineStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.pumped {
+            return self.pump.read(buffer, self.pump_timeout);
+        }
         let deadline = *lock(&self.deadline);
         if let Some(deadline) = deadline {
             let now = Instant::now();
@@ -1302,8 +1474,10 @@ impl Session {
         }
 
         self.authenticated = true;
-        let tick = tick_interval(self.shared.options.heartbeat_interval);
-        let _ = self.socket.get_mut().set_read_timeout(Some(tick));
+        if self.socket.get_mut().start_pump().is_err() {
+            self.set_close(None, "could not start the socket reader");
+            return false;
+        }
         let _ = self
             .socket
             .get_mut()
@@ -1338,7 +1512,7 @@ impl Session {
         let old = lock(&self.shared.current).take();
         if let Some(old) = old {
             if old.connection_id != self.connection_id {
-                let _ = old.commands.try_send(ConnectionCommand::Shutdown {
+                let _ = old.send(ConnectionCommand::Shutdown {
                     code: 4409,
                     reason: "replaced by newer connection".to_owned(),
                     replaced: true,
@@ -1367,14 +1541,14 @@ impl Session {
             accepting: AtomicBool::new(true),
             commands,
             done,
+            doorbell: self.socket.get_ref().pump(),
         });
         true
     }
 
     fn loop_authenticated(&mut self) {
-        let tick = tick_interval(self.shared.options.heartbeat_interval);
-
         loop {
+            self.shared.loop_passes.fetch_add(1, Ordering::Relaxed);
             if self.shared.shutdown.load(Ordering::Acquire) {
                 self.close_now(1001, "bridge shutting down");
                 break;
@@ -1411,7 +1585,8 @@ impl Session {
             }
             self.expire_focus();
 
-            if self.socket.get_mut().set_read_timeout(Some(tick)).is_err() {
+            let wait = self.next_wait();
+            if self.socket.get_mut().set_read_timeout(Some(wait)).is_err() {
                 self.set_close(None, "could not configure socket read timeout");
                 break;
             }
@@ -1480,6 +1655,20 @@ impl Session {
                 break;
             }
         }
+    }
+
+    /// How long the connection may sleep: until the next heartbeat or the
+    /// earliest focus deadline. A queued command or a shutdown rings the
+    /// doorbell instead.
+    fn next_wait(&self) -> Duration {
+        let now = Instant::now();
+        let heartbeat = self.last_heartbeat + self.shared.options.heartbeat_interval;
+        self.pending_focus
+            .values()
+            .map(|pending| pending.deadline)
+            .fold(heartbeat, Instant::min)
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1))
     }
 
     fn heartbeat(&mut self) {
@@ -2064,10 +2253,6 @@ fn is_would_block(error: &io::Error) -> bool {
     )
 }
 
-fn tick_interval(heartbeat: Duration) -> Duration {
-    (heartbeat / 4).clamp(Duration::from_millis(5), Duration::from_millis(50))
-}
-
 fn duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -2076,4 +2261,51 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// A session that ends while the peer has sent more than the pump may
+    /// buffer must release the pump thread and its socket, not leave them
+    /// waiting for a reader that is gone.
+    #[test]
+    fn dropping_the_stream_releases_a_pump_waiting_on_a_full_buffer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let flood = thread::spawn(move || {
+            let mut peer = TcpStream::connect(address).unwrap();
+            let chunk = [0u8; 16 * 1024];
+            // Ends with an error once the server side lets go of the socket.
+            while peer.write_all(&chunk).is_ok() {}
+        });
+        let (accepted, _) = listener.accept().unwrap();
+        let mut stream = DeadlineStream::new(accepted);
+        let pump = stream.pump();
+        stream.start_pump().unwrap();
+
+        // Nobody reads: the pump fills its buffer and waits.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&pump.state).bytes.len() <= PUMP_BUFFER_LIMIT {
+            assert!(Instant::now() < deadline, "the pump never filled");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(50));
+        // This handle, the stream's and the pump thread's.
+        assert_eq!(Arc::strong_count(&pump), 3, "the pump thread is running");
+
+        drop(stream);
+        // The pump thread owns the other `Arc`; it is gone once the thread is.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&pump) > 1 {
+            assert!(
+                Instant::now() < deadline,
+                "the pump thread outlived its stream"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        flood.join().unwrap();
+    }
 }

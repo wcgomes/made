@@ -776,3 +776,41 @@ fn cmd_launch_plan_emits_osc7_from_a_launch_local_prompt() {
     drop((default, custom));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// With a wake callback, a report wakes the owner, which then finds it
+/// without looking at the socket on its own; dropping the sink ends its
+/// thread.
+#[test]
+#[cfg(unix)]
+fn a_cwd_sink_with_a_wake_callback_wakes_its_owner_for_each_report() {
+    use made_platform::shell_integration::{emit_cwd_report, CwdReportSink};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+    let temp = tempfile::tempdir().unwrap();
+    let mut sink = CwdReportSink::new(temp.path()).unwrap();
+    let (woke, wakes) = mpsc::channel();
+    let woke = Mutex::new(woke);
+    sink.set_wake(Arc::new(move || {
+        let _ = woke.lock().unwrap().send(());
+    }))
+    .unwrap();
+    assert_eq!(sink.poll().unwrap(), None);
+    emit_cwd_report(sink.path(), b"/first").unwrap();
+    emit_cwd_report(sink.path(), b"/second").unwrap();
+    wakes.recv_timeout(Duration::from_secs(5)).expect("no wake");
+    wakes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("no second wake");
+    // The latest report since the previous poll, then nothing.
+    assert_eq!(sink.poll().unwrap().as_deref(), Some(b"/second".as_slice()));
+    assert_eq!(sink.poll().unwrap(), None);
+    // An invalid report wakes nobody.
+    assert!(emit_cwd_report(sink.path(), b"relative").is_err());
+    assert!(wakes.recv_timeout(Duration::from_millis(100)).is_err());
+    drop(sink);
+    // The thread held the only other callback reference: it ended.
+    assert!(matches!(
+        wakes.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+}

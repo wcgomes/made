@@ -387,6 +387,7 @@ mod tracker {
     use std::collections::HashMap;
     use std::io::Write;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -1024,6 +1025,84 @@ mod tracker {
             !opened.iter().any(|path| path.starts_with(&claude_home)),
             "{opened:?}"
         );
+    }
+
+    /// A tracker with a wake counts how often the spool's file watch rings it.
+    fn watched_tab(dir: &Path, table: &Table) -> (ClaudeTracker, PathBuf, Arc<AtomicUsize>) {
+        let (mut tracker, path) = shell_tab(dir, table);
+        let rung = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&rung);
+        tracker.set_wake(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        (tracker, path, rung)
+    }
+
+    /// Wait until `rung` passes `above`; the watch rings once when it is
+    /// established and again after each change to the spool.
+    fn rung_past(rung: &AtomicUsize, above: usize) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if rung.load(Ordering::SeqCst) > above {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn an_idle_tab_waits_for_the_spool_to_change_instead_of_polling_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let table = Table::with(&[(10, 1), (20, 10)]);
+        let (mut tracker, path, rung) = watched_tab(temp.path(), &table);
+        let now = Instant::now();
+        // Until the watch is established the spool is read on the idle
+        // interval; once it is, with no session live, only a change wakes it.
+        assert_eq!(
+            tracker.next_wake(now),
+            Some(now + Duration::from_secs(1)),
+            "a slow fallback until the watch is up"
+        );
+        assert!(rung_past(&rung, 0), "the watch never came up");
+        tracker.tick(now, true);
+        assert_eq!(tracker.next_wake(now), None, "an idle tab sets no timer");
+
+        // The first hook record rings the loop and is read by the next pass,
+        // however early that pass runs after the previous read.
+        let rung_before = rung.load(Ordering::SeqCst);
+        append(
+            &path,
+            &record("s1", "/work/a", "SessionStart", "idle", &[99, 20, 10]),
+        );
+        assert!(
+            rung_past(&rung, rung_before),
+            "the spool change rang nothing"
+        );
+        let pushed = tracker.tick(now + Duration::from_millis(1), true);
+        let after = snapshot(&pushed).expect("the first record is read at once");
+        assert_eq!(after.sessions.len(), 1);
+
+        // A live session is followed on the spool interval.
+        assert_eq!(
+            tracker.next_wake(now),
+            Some(now + Duration::from_millis(50))
+        );
+        // Its process exiting returns the tab to waiting.
+        table.kill(20);
+        let pushed = tracker.tick(now + Duration::from_millis(400), true);
+        let ended = snapshot(&pushed).expect("the end is pushed");
+        assert!(ended.sessions.is_empty());
+        assert_eq!(tracker.next_wake(now), None);
+    }
+
+    #[test]
+    fn a_tab_without_a_spool_never_sets_a_timer() {
+        let table = Table::with(&[(10, 1)]);
+        let mut tracker =
+            ClaudeTracker::with_parent(Some(10), false, None, None, table.parent_of());
+        tracker.set_wake(Arc::new(|| {}));
+        assert_eq!(tracker.next_wake(Instant::now()), None);
     }
 }
 

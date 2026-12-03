@@ -270,3 +270,66 @@ fn only_a_full_platform_watch_table_is_a_resource_limit() {
     assert!(!limit(notify::ErrorKind::PathNotFound).is_resource_limit());
     assert!(!limit(notify::ErrorKind::Generic("x".into())).is_resource_limit());
 }
+
+fn counting_wake() -> (
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    made_explorer::Wake,
+) {
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = count.clone();
+    (
+        count,
+        std::sync::Arc::new(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }),
+    )
+}
+
+#[test]
+fn watcher_wakes_after_an_event_and_stays_silent_while_idle() {
+    use std::sync::atomic::Ordering;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fixture_root(&temp);
+    let mut watcher =
+        FsWatcher::with_debounce(&root, GENERATION, Duration::from_millis(40)).unwrap();
+    let (count, wake) = counting_wake();
+    watcher.set_wake(wake);
+
+    // macOS FSEvents delivers events for the fixture root, created just
+    // before the stream opened, to the new stream. Let them pass until the
+    // watcher has been quiet for a while, so the idle window below sees a
+    // quiet tree rather than that echo.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut seen = count.load(Ordering::SeqCst);
+    let mut quiet_since = Instant::now();
+    while quiet_since.elapsed() < Duration::from_secs(1) {
+        assert!(Instant::now() < deadline, "the watcher never went quiet");
+        while watcher.poll().is_some() {}
+        let now_seen = count.load(Ordering::SeqCst);
+        if now_seen != seen {
+            seen = now_seen;
+            quiet_since = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    count.store(0, Ordering::SeqCst);
+
+    // The debounce thread blocks while nothing is pending: it neither wakes
+    // the consumer nor flushes anything.
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert!(watcher.poll().is_none());
+
+    let created = root.join("woken.txt");
+    fs::write(&created, "x").unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while count.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "no wake after a file event");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        wait_for(&mut watcher, TIMEOUT, |event| event.path == created).is_some(),
+        "the wake announced a queued event"
+    );
+}

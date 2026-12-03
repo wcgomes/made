@@ -58,12 +58,14 @@ use crate::explorer_icons;
 use crate::file_view_label::{mode_label, FileViewState};
 use crate::git_discard_view::{self, DiscardIds, Discards, Place, RowView, Slot};
 use crate::media_view::{MediaView, SvgMode};
+use crate::offload::Offloaded;
 use crate::rendered_images::{root_reader, DocumentImages, ImageService};
 use crate::rendered_view::pool::Pool;
 use crate::rendered_view::{DocMode, LinkActivation, MarkupKind, RenderedParams, RenderedView};
 use crate::sanitize::sanitize_display;
 use crate::theme;
 use crate::unsaved::{Choice, Effect, Intent, Notice, NoticeAction, SaveOutcome, UnsavedEdits};
+use crate::wake::AppWake;
 use crate::worktree::{
     BranchReply, ChangeKind, DiffRequest, DiffSide, FolderMark, GitDiffRead, GitStatusRow,
     GitStatusSnapshot, GROUP_CHANGES, GROUP_MERGE, GROUP_STAGED, GROUP_UNTRACKED,
@@ -416,7 +418,7 @@ struct TreeWorker {
 }
 
 impl TreeWorker {
-    fn start() -> Self {
+    fn start(wake: AppWake) -> Self {
         let (jobs, job_rx) = mpsc::sync_channel::<TreeJob>(64);
         let (result_tx, results) = mpsc::sync_channel::<TreeResult>(256);
         thread::Builder::new()
@@ -436,6 +438,7 @@ impl TreeWorker {
                     {
                         break;
                     }
+                    wake.wake();
                 }
             })
             .ok();
@@ -517,7 +520,7 @@ struct WatcherInstaller {
 }
 
 impl WatcherInstaller {
-    fn start() -> Self {
+    fn start(wake: AppWake) -> Self {
         let (jobs, job_rx) = mpsc::sync_channel::<WatcherJob>(4);
         let (result_tx, results) = mpsc::sync_channel::<WatcherResult>(8);
         thread::Builder::new()
@@ -525,6 +528,12 @@ impl WatcherInstaller {
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
                     let watcher = FsWatcher::new(&job.root, job.generation)
+                        .map(|mut watcher| {
+                            // The watcher's events reach the UI through its
+                            // own queue; the window wakes for each.
+                            watcher.set_wake(wake.callback());
+                            watcher
+                        })
                         .map_err(|error| error.to_string());
                     if result_tx
                         .send(WatcherResult {
@@ -535,6 +544,7 @@ impl WatcherInstaller {
                     {
                         break;
                     }
+                    wake.wake();
                 }
             })
             .ok();
@@ -654,7 +664,7 @@ struct FileWorker {
 }
 
 impl FileWorker {
-    fn start() -> Self {
+    fn start(wake: AppWake) -> Self {
         let (jobs, job_rx) = mpsc::sync_channel::<FileJob>(8);
         let (result_tx, results) = mpsc::channel::<FileEvent>();
         thread::Builder::new()
@@ -727,6 +737,7 @@ impl FileWorker {
                     if result_tx.send(event).is_err() {
                         break;
                     }
+                    wake.wake();
                 }
             })
             .ok();
@@ -801,7 +812,7 @@ struct FileSession {
     owner: PathGuard,
     generation: RootGeneration,
     /// Selection token, parent-folder watcher and loader for this file.
-    refresher: PreviewRefresher,
+    refresher: Offloaded<PreviewRefresher>,
     worker: FileWorker,
     editing: Option<Editing>,
     /// A text file the user cannot write.
@@ -897,14 +908,16 @@ impl FileSession {
     fn new(
         owner: PathGuard,
         generation: RootGeneration,
-        refresher: PreviewRefresher,
+        mut refresher: PreviewRefresher,
         path: PathBuf,
+        wake: &AppWake,
     ) -> Self {
+        refresher.set_wake(wake.callback());
         Self {
             owner,
             generation,
-            refresher,
-            worker: FileWorker::start(),
+            refresher: Offloaded::new(refresher),
+            worker: FileWorker::start(wake.clone()),
             editing: None,
             read_only_text: false,
             unsaved: UnsavedEdits::new(path),
@@ -1262,10 +1275,12 @@ pub struct ExplorerGitChrome {
 
 /// Explorer + preview surface for one active root.
 pub struct ExplorerPane {
+    /// Wakes the window from this pane's workers.
+    wake: AppWake,
     root: Option<PathBuf>,
     generation: RootGeneration,
     tree: Option<TreeModel>,
-    watcher: Option<FsWatcher>,
+    watcher: Option<Offloaded<FsWatcher>>,
     watcher_installer: WatcherInstaller,
     watcher_loading: bool,
     watcher_error: Option<String>,
@@ -1387,17 +1402,24 @@ impl std::fmt::Debug for ExplorerPane {
 impl ExplorerPane {
     /// Install a root and begin loading its first listing in the background.
     pub fn new(root: impl AsRef<Path>, generation: RootGeneration) -> Self {
+        Self::with_wake(root, generation, AppWake::new())
+    }
+
+    /// [`Self::new`] whose workers wake the window through `wake` when they
+    /// deliver.
+    pub fn with_wake(root: impl AsRef<Path>, generation: RootGeneration, wake: AppWake) -> Self {
         let mut pane = Self {
+            wake: wake.clone(),
             root: None,
             generation,
             tree: None,
             watcher: None,
-            watcher_installer: WatcherInstaller::start(),
+            watcher_installer: WatcherInstaller::start(wake.clone()),
             watcher_loading: false,
             watcher_error: None,
             root_error: None,
             root_unavailable: None,
-            tree_worker: TreeWorker::start(),
+            tree_worker: TreeWorker::start(wake.clone()),
             pending_tree_loads: PendingTreeLoads::default(),
             rows: Vec::new(),
             row_icons: Vec::new(),
@@ -1429,7 +1451,7 @@ impl ExplorerPane {
             git_status_failed: false,
             git_status_loading: false,
             git_selected: None,
-            file_ops: ExplorerFileOps::default(),
+            file_ops: ExplorerFileOps::for_host(wake.clone()),
             created_open: None,
             conflicted_open: None,
             web_link: None,
@@ -2185,6 +2207,9 @@ impl ExplorerPane {
 
     /// Replace the file view with a new one for `path`.
     fn start_file_view(&mut self, path: PathBuf) {
+        // The views and workers this starts wake this pane's window, also
+        // when the call comes from outside a frame.
+        let _ambient = self.wake.enter();
         self.view_serial += 1;
         self.focus_preview();
         self.diff = None;
@@ -2209,8 +2234,13 @@ impl ExplorerPane {
         let canonical = refresher
             .current_path()
             .map_or_else(|| path.clone(), Path::to_path_buf);
-        let mut session =
-            FileSession::new(guard.clone(), self.generation, refresher, canonical.clone());
+        let mut session = FileSession::new(
+            guard.clone(),
+            self.generation,
+            refresher,
+            canonical.clone(),
+            &self.wake,
+        );
         // A file the user just created is empty text whatever its extension:
         // an empty `.png` is not an image to decode. An empty SVG opens as its
         // source.
@@ -2704,11 +2734,13 @@ impl ExplorerPane {
                 let document = file.unsaved.path().to_path_buf();
                 let fragment = target.fragment.clone().filter(|name| !name.is_empty());
                 let (sender, result) = mpsc::sync_channel(1);
+                let wake = self.wake.clone();
                 let started = Pool::submit(&self.link_pool, 0, move || {
                     let resolution =
                         made_explorer::markup::links::resolve_file(&guard, &document, &target);
                     // The link may have been replaced by another one.
                     drop(sender.send(resolution));
+                    wake.wake();
                 });
                 if started {
                     self.link_lookup = Some(LinkLookup {
@@ -2973,7 +3005,7 @@ impl ExplorerPane {
         self.watcher_loading = false;
         match result.watcher {
             Ok(watcher) => {
-                self.watcher = Some(watcher);
+                self.watcher = Some(Offloaded::new(watcher));
                 self.watcher_error = None;
                 // Catch a create/delete that raced the watcher installation.
                 if let Some(root) = self.root.clone() {
@@ -3122,6 +3154,11 @@ impl ExplorerPane {
             return;
         };
         let mut changed = false;
+        // The refresher looks for a lost watch again once a second, when it
+        // is polled: nothing else makes a frame for that deadline.
+        if file.refresher.current_path().is_some() && file.refresher.watched_directory().is_none() {
+            self.wake.wake_after(Duration::from_secs(1));
+        }
         while let Some(event) = file.refresher.poll_event() {
             if file.refresher.current_selection() != Some(event.selection) {
                 log.record(LogLevel::Info, "discarded stale preview change event");
@@ -3340,14 +3377,10 @@ impl ExplorerPane {
 
     pub fn tree_ui(&mut self, ui: &mut Ui, log: &mut DiagnosticLog, layout: &theme::Layout) {
         self.ensure_rows();
-        if self.has_pending_reloads() {
-            if self.pending_tree_loads.is_empty() {
-                ui.ctx().request_repaint();
-            } else {
-                // The worker is behind; poll slowly instead of spinning.
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(100));
-            }
+        // Reloads still to start go on next frame; while the worker is
+        // behind, its next result wakes the window.
+        if self.has_pending_reloads() && self.pending_tree_loads.is_empty() {
+            ui.ctx().request_repaint();
         }
         self.explorer_card(ui, log, layout);
     }
@@ -3870,10 +3903,6 @@ impl ExplorerPane {
             file.sync_markup(self.preview.document.as_ref());
         }
         self.poll_link_lookup();
-        if self.link_lookup.is_some() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(16));
-        }
         if let Some((path, name)) = self.pending_anchor.clone() {
             let ready = self.file.as_mut().is_some_and(|file| {
                 file.unsaved.path() == path.as_path()
@@ -9937,8 +9966,8 @@ mod tests {
         delay(&mut pane);
         let gated = delay(&mut pane);
         assert!(
-            gated > Duration::ZERO && gated <= Duration::from_millis(200),
-            "gated by the worker: a slow poll, got {gated:?}"
+            gated > Duration::from_secs(60),
+            "gated by the worker: it wakes the window when it is free, got {gated:?}"
         );
         pane.pending_tree_loads.take();
         assert_eq!(delay(&mut pane), Duration::ZERO, "it can progress");
@@ -9980,7 +10009,7 @@ mod tests {
         for dir in lost {
             pane.tree.as_mut().unwrap().cancel_load(&dir);
         }
-        pane.tree_worker = TreeWorker::start();
+        pane.tree_worker = TreeWorker::start(AppWake::new());
         settle(&mut pane, &mut log);
         let tree = pane.tree.as_ref().unwrap();
         for dir in &clicked {
@@ -10054,7 +10083,7 @@ mod tests {
 
         // The same folder as a new root is listed once, not once more for
         // what its predecessor waited for.
-        pane.tree_worker = TreeWorker::start();
+        pane.tree_worker = TreeWorker::start(AppWake::new());
         pane.install_root(&root);
         assert!(pane.reload_after.is_empty());
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -10105,7 +10134,7 @@ mod tests {
             "the reload is remembered"
         );
 
-        pane.tree_worker = TreeWorker::start();
+        pane.tree_worker = TreeWorker::start(AppWake::new());
         pane.retry_pending_tree_loads();
         let deadline = Instant::now() + Duration::from_secs(3);
         let listed = |pane: &ExplorerPane| {
@@ -10200,8 +10229,14 @@ mod tests {
         assert!(pane.watcher_loading());
     }
 
+    /// Upper bound of a wait for a background root or preview load. It is a
+    /// test bound, not a product budget (those are measured on their own):
+    /// on a loaded `macos-15-intel` runner, with the whole crate's tests in
+    /// parallel, a preview load outlasted 3 s on unchanged code.
+    const LOAD_DEADLINE: Duration = Duration::from_secs(30);
+
     fn wait_for_root(pane: &mut ExplorerPane, log: &mut DiagnosticLog) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + LOAD_DEADLINE;
         while Instant::now() < deadline && !pane.is_root_ready() {
             pane.tick(log);
             std::thread::sleep(Duration::from_millis(5));
@@ -10210,7 +10245,7 @@ mod tests {
     }
 
     fn wait_for_preview(pane: &mut ExplorerPane, log: &mut DiagnosticLog) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + LOAD_DEADLINE;
         while Instant::now() < deadline && pane.preview_document().is_none() {
             pane.tick(log);
             std::thread::sleep(Duration::from_millis(5));

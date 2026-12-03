@@ -141,10 +141,8 @@ impl AppState for GrokAppState {
                 self.phase = GrokDiagnosticsPhase::Ready;
                 ctx.mark_diagnostics_changed();
             }
-            Some(Err(TryRecvError::Empty)) => {
-                ctx.request_repaint_after(crate::metrics::ACTIVE_REPAINT_INTERVAL);
-            }
-            None => {}
+            // The install worker wakes the window when it ends.
+            Some(Err(TryRecvError::Empty)) | None => {}
         }
     }
 

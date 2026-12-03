@@ -12,6 +12,7 @@ use made_remote::supervisor::generation_exempt;
 use std::{
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -879,6 +880,108 @@ fn self_installed_newer_plugin_reports_ready_before_any_session_or_hook() {
     assert!(snapshot.hooks_ready);
     assert!(snapshot.sessions.is_empty());
     assert!(snap(&tracker.state()).hooks_ready);
+}
+
+#[test]
+fn a_followed_hook_log_waits_for_a_change_instead_of_polling() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = tempfile::tempdir().unwrap();
+    let home = grok_home(root.path());
+    let staged = tier_two_fixtures(root.path(), &home);
+    let mut tracker = tracker(
+        Some(home.clone()),
+        Some(staged),
+        Some(10),
+        true,
+        Box::new(parent_chain(vec![])),
+    );
+    let rung = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&rung);
+    tracker.set_wake(Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+    let clock = Clock::start();
+    // The tier is read on the first pass, which starts the file watch.
+    tracker.tick(clock.now(), true);
+    // The inventory watch rings too: wait for the log watch itself, after
+    // which a watched log sets no timer.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tracker.next_hook_wake(clock.now()).is_some() {
+        assert!(Instant::now() < deadline, "the log watch never came up");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // A line appended to the log rings the loop.
+    let before = rung.load(Ordering::SeqCst);
+    append(
+        &home.join("made-grok-status.jsonl"),
+        &hook_line("g1", "/work", "SessionStart", "idle"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rung.load(Ordering::SeqCst) == before {
+        assert!(Instant::now() < deadline, "the log change rang nothing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn the_inventory_is_read_every_second_only_while_the_tab_has_a_grok_session() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = tempfile::tempdir().unwrap();
+    let home = grok_home(root.path());
+    inventory(&home, "[]");
+    // A shell tab (not a Grok launch) whose child is pid 10; pid 20 is a Grok
+    // under it until it ends.
+    let grok_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let alive = Arc::clone(&grok_alive);
+    let mut tracker = tracker(
+        Some(home.clone()),
+        None,
+        Some(10),
+        false,
+        Box::new(move |pid| (pid == 20 && alive.load(Ordering::SeqCst)).then_some(10)),
+    );
+    let rung = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&rung);
+    tracker.set_wake(Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+    let wait_for_ring = |before: usize, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while rung.load(Ordering::SeqCst) == before {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut clock = Clock::start();
+    wait_for_ring(0, "the inventory watch never came up");
+    tracker.tick(clock.now(), true);
+    assert_eq!(
+        tracker.next_inventory_wake(clock.now()),
+        None,
+        "no session of this tab and a live watch: no timer"
+    );
+
+    // A Grok of this tab registers: the watch rings, the next pass reads it,
+    // and from then on the inventory is read every second.
+    let before = rung.load(Ordering::SeqCst);
+    inventory(&home, &format!("[{}]", owned_row(20, "g1", "/work", "t")));
+    wait_for_ring(before, "the inventory change rang nothing");
+    let operations = tracker.tick(clock.step(Duration::from_millis(10)), true);
+    let snapshot = snapshot_of(&operations).expect("the new session is pushed");
+    assert_eq!(session_ids(&snapshot), ["g1"]);
+    let now = clock.now();
+    assert_eq!(
+        tracker.next_inventory_wake(now),
+        Some(now + INVENTORY_CADENCE)
+    );
+
+    // Its process ends and leaves its row behind, so no file changes: the
+    // timed read drops the session, and the timer stops again.
+    grok_alive.store(false, Ordering::SeqCst);
+    let operations = tracker.tick(clock.step(INVENTORY_CADENCE), true);
+    let snapshot = snapshot_of(&operations).expect("the ended session is pushed");
+    assert!(snapshot.sessions.is_empty());
+    assert_eq!(tracker.next_inventory_wake(clock.now()), None);
 }
 
 #[test]

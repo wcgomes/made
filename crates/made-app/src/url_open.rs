@@ -13,6 +13,7 @@ use made_platform::open_url::{SafeUrl, UrlRejection, UrlRequestSink, UrlToken};
 use made_platform::AppPaths;
 
 use crate::integrations::{browser_contribution, EnvContribution};
+use crate::wake::AppWake;
 
 /// About one card per second for a local pane.
 pub const LOCAL_WINDOW: Duration = Duration::from_secs(1);
@@ -404,12 +405,15 @@ impl PaneUrlOpen {
     /// The core `BROWSER` contribution for a new local launch. Every launch
     /// gets a fresh token, so the children of an earlier launch are stale.
     /// Without the helper or an endpoint the variables are stripped instead.
+    /// The endpoint calls `wake` right after it queues a request, so an idle
+    /// window answers the helper before it gives up.
     pub fn launch_contribution(
         &mut self,
         paths: Option<&AppPaths>,
         helper: Option<&Path>,
         inherited_browser: Option<&OsStr>,
         inherited_original: Option<&OsStr>,
+        wake: &AppWake,
     ) -> EnvContribution {
         self.token = UrlToken::generate().ok();
         if self.sink.is_none() {
@@ -421,7 +425,11 @@ impl PaneUrlOpen {
                 {
                     made_platform::ensure_private_directory(&paths.temp_dir).ok()?;
                 }
-                UrlRequestSink::new(&paths.temp_dir).ok()
+                let mut sink = UrlRequestSink::new(&paths.temp_dir).ok()?;
+                // An endpoint nothing announces would leave the helper waiting
+                // on an idle window: without its wake there is no endpoint.
+                sink.set_wake(wake.callback()).ok()?;
+                Some(sink)
             });
         }
         match (helper, self.sink.as_ref(), self.token.as_ref()) {
@@ -466,6 +474,16 @@ impl PaneUrlOpen {
         self.prompt.offer_document(url, origin, now);
         self.shown += 1;
         true
+    }
+
+    /// The endpoint and the current launch's token, as the helper gets them.
+    /// Test support: a helper can be stood in for without a packaged one.
+    #[doc(hidden)]
+    pub fn endpoint(&self) -> Option<(&Path, &str)> {
+        Some((
+            self.sink.as_ref()?.socket_path(),
+            self.token.as_ref()?.as_str(),
+        ))
     }
 
     /// Drain this pane's sink. Returns how many new cards appeared.
@@ -846,7 +864,7 @@ mod tests {
             start
         ));
         let helper = Path::new("/opt/made/made-open");
-        let _ = pane.launch_contribution(None, Some(helper), None, None);
+        let _ = pane.launch_contribution(None, Some(helper), None, None, &AppWake::new());
         let first = pane.token.clone().unwrap();
         let foreign = UrlToken::generate().unwrap();
         assert!(!pane.admit(
@@ -857,7 +875,7 @@ mod tests {
         ));
         assert!(pane.prompt().card().is_none());
         // A relaunch rotates the token: the earlier launch's children are stale.
-        let _ = pane.launch_contribution(None, Some(helper), None, None);
+        let _ = pane.launch_contribution(None, Some(helper), None, None, &AppWake::new());
         assert!(!pane.admit(
             first.as_str(),
             url("https://a.example/"),
@@ -898,8 +916,13 @@ mod tests {
                 .map(|(_, v)| v.to_string_lossy().into_owned())
         };
         let mut pane = PaneUrlOpen::default();
-        let set =
-            pane.launch_contribution(Some(&paths), Some(&helper), Some(OsStr::new("lynx")), None);
+        let set = pane.launch_contribution(
+            Some(&paths),
+            Some(&helper),
+            Some(OsStr::new("lynx")),
+            None,
+            &AppWake::new(),
+        );
         assert_eq!(
             get(&set, "BROWSER").as_deref(),
             Some(helper.to_str().unwrap())
@@ -909,7 +932,13 @@ mod tests {
         assert!(get(&set, "MADE_URL_TOKEN").is_some());
 
         let mut missing = PaneUrlOpen::default();
-        let unset = missing.launch_contribution(Some(&paths), None, Some(OsStr::new("lynx")), None);
+        let unset = missing.launch_contribution(
+            Some(&paths),
+            None,
+            Some(OsStr::new("lynx")),
+            None,
+            &AppWake::new(),
+        );
         assert!(unset.set.is_empty(), "the user's BROWSER stays untouched");
         assert!(unset.strip.contains(&"MADE_URL_SOCKET"));
         assert!(unset.strip.contains(&"MADE_URL_TOKEN"));
@@ -918,10 +947,16 @@ mod tests {
         // Without a helper, an inherited Made helper BROWSER (Made started
         // from a Made pane) would only fail: restore the original or drop it.
         let outer = OsStr::new("/outer/made-open");
-        let restored =
-            missing.launch_contribution(Some(&paths), None, Some(outer), Some(OsStr::new("lynx")));
+        let restored = missing.launch_contribution(
+            Some(&paths),
+            None,
+            Some(outer),
+            Some(OsStr::new("lynx")),
+            &AppWake::new(),
+        );
         assert_eq!(get(&restored, "BROWSER").as_deref(), Some("lynx"));
-        let dropped = missing.launch_contribution(Some(&paths), None, Some(outer), None);
+        let dropped =
+            missing.launch_contribution(Some(&paths), None, Some(outer), None, &AppWake::new());
         assert!(get(&dropped, "BROWSER").is_none());
         assert!(dropped.strip.contains(&"BROWSER"));
     }
