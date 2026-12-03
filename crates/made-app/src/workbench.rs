@@ -13799,11 +13799,21 @@ mod tests {
                     data: Chunk::new(b"/home/vscode\n".to_vec()).unwrap(),
                     done: true,
                 },
-                Operation::GitRead { .. } | Operation::SessionState | Operation::GrokState => {
-                    Operation::Error {
+                // A companion answers a state request with the state it last
+                // pushed; one that pushed none has no integration to report.
+                Operation::SessionState => match bench
+                    .workbench
+                    .remote_workspace()
+                    .and_then(|workspace| workspace.projection().sessions.clone())
+                {
+                    Some(snapshot) => Operation::SessionSnapshot { snapshot },
+                    None => Operation::Error {
                         code: ErrorCode::Unavailable,
-                    }
-                }
+                    },
+                },
+                Operation::GitRead { .. } | Operation::GrokState => Operation::Error {
+                    code: ErrorCode::Unavailable,
+                },
                 Operation::Capabilities => capabilities(helper),
                 Operation::ClaudeTrigger => Operation::Ack,
                 _ => return false,
