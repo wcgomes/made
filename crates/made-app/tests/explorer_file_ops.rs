@@ -3842,7 +3842,14 @@ fn the_permanent_deletion_of_one_file_never_removes_a_folder_that_takes_its_plac
                 fs::rename(&spare, &target).unwrap();
                 std::thread::yield_now();
                 fs::rename(&target, &spare).unwrap();
-                fs::rename(&parked, &target).unwrap();
+                // A deletion that opened the file before it was parked
+                // removes it there: that is the file, so put one back.
+                match fs::rename(&parked, &target) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        fs::write(&target, "a").unwrap()
+                    }
+                    other => other.unwrap(),
+                }
             }
         })
     };
