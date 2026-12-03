@@ -195,6 +195,7 @@ The file editor is a plain text editor: no LSP. Made does not stage, commit, sta
 - [UI/UX spec](specs/made-ui-ux.md)
 - [Agent integration architecture](specs/agent-integration-architecture.md)
 - [SSH remote workspaces spec](specs/ssh-remote-workspaces.md)
+- [Resource efficiency spec](specs/resource-efficiency.md)
 - [Explorer editing and git actions (active change)](specs/changes/explorer-editing-and-git-actions/spec.md)
 - [Git discard and rich preview (active change)](specs/changes/git-discard-and-rich-preview/spec.md)
 - [Release and auto-update spec](specs/release-distribution.md)

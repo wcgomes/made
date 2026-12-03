@@ -18,7 +18,7 @@ Environment: AMD Ryzen 9 7900X3D (12C/24T), 15.9 GB RAM; no `/dev/dri`; Vulkan l
 | Frame p95 after 14 ms repaint calibration | 14.86–15.80 ms | Under 16.667 ms; idle, normal, flood, hidden-output, 3 tabs |
 | Hidden grid paints | 0 | Hidden tabs consume bounded output without painting |
 | Hidden 3-tab memory | Bounded | Observation from the run, not a long-duration leak test |
-| Idle CPU, one local tab, unfocused (2026-12-02, Apple silicon) | ≈0.05% (was 24–27% with an SSH tab) | Event-driven repaint; see [evidence](../specs/changes/idle-event-driven-repaint/evidence.md) |
+| Idle CPU, one local tab, unfocused (2026-12-02, Apple silicon) | ≈0.05% (was 24–27% with an SSH tab) | Event-driven repaint; see [evidence](../specs/changes/archive/20261203-idle-event-driven-repaint/evidence.md) |
 
 ## How the numbers are produced
 
