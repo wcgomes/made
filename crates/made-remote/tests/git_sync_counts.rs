@@ -42,6 +42,13 @@ fn git_run(directory: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+/// `path` as git takes it for a repository: a canonical Windows path has a
+/// `\\?\` prefix that git reads as a host name.
+fn git_url(path: &Path) -> String {
+    let path = path.to_str().unwrap();
+    path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+}
+
 /// `count` empty commits on `reference` of the repository at `directory`.
 fn bulk_commits(directory: &Path, reference: &str, count: u32, epoch: u32) {
     let mut script = String::new();
@@ -94,16 +101,10 @@ impl Fixture {
         fs::write(seed.join("a.txt"), "a").unwrap();
         git_run(&seed, &["add", "-A"]);
         git_run(&seed, &["commit", "-m", "one"]);
-        git_run(
-            &seed,
-            &["remote", "add", "origin", origin.to_str().unwrap()],
-        );
+        git_run(&seed, &["remote", "add", "origin", &git_url(&origin)]);
         git_run(&seed, &["push", "-u", "origin", "main"]);
         let clone = base.join("clone");
-        git_run(
-            &base,
-            &["clone", origin.to_str().unwrap(), clone.to_str().unwrap()],
-        );
+        git_run(&base, &["clone", &git_url(&origin), &git_url(&clone)]);
         Self {
             _temp: temp,
             base,
@@ -121,11 +122,7 @@ impl Fixture {
         if !other.exists() {
             git_run(
                 &self.base,
-                &[
-                    "clone",
-                    self.origin().to_str().unwrap(),
-                    other.to_str().unwrap(),
-                ],
+                &["clone", &git_url(&self.origin()), &git_url(&other)],
             );
         }
         bulk_commits(&other, "refs/heads/main", count, 1_700_000_000);

@@ -8,6 +8,7 @@
 
 #[allow(dead_code)] // shared by every app-level test binary; each uses a part
 mod app_harness;
+mod git_paths;
 mod git_repo;
 mod painted;
 mod private_home;
@@ -1579,15 +1580,15 @@ impl Fixture {
         let temp = tempfile::tempdir().unwrap();
         let seed = git_repo::repo(temp.path(), files);
         let origin = temp.path().join("origin.git");
-        let url = format!("file://{}", origin.display());
+        let url = git_paths::file_url(&origin);
         git_repo::git(
             temp.path(),
             &[
                 "clone",
                 "-q",
                 "--bare",
-                seed.to_str().unwrap(),
-                origin.to_str().unwrap(),
+                &git_paths::git_path(&seed),
+                &git_paths::git_path(&origin),
             ],
         );
         let clone = |name: &str| {

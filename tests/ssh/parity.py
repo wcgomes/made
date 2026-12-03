@@ -4128,9 +4128,11 @@ def discard_repo(work, files, marker=None):
 
 
 def listed(tab):
-    """The rows of the git view as the companion reads them."""
+    """The rows of the git view as the companion reads them, without the
+    leading sync counts record."""
     out = tab.stream_bytes(tab.answer('GitRead', {'command': 'Status'}))
-    return sorted(line for line in out.split(b'\0') if line)
+    return sorted(line for line in out.split(b'\0')
+                  if line and not line.startswith(b'!! made-sync:'))
 
 
 def shows_the_disk(tab, work, what):
@@ -4975,10 +4977,15 @@ def sync_ssh_wrapper(h, directory, key, log, identities_only=True):
     # Git first runs `ssh -G` to learn which ssh it is: that run is not logged.
     script.write_text('#!/bin/sh\n'
                       '[ "$1" = -G ] || '
-                      f'echo "ssh agent=${{SSH_AUTH_SOCK:+set}} askpass=${{SSH_ASKPASS:+set}}" >> {shlex.quote(str(log))}\n'
+                      f'echo "ssh agent=${{SSH_AUTH_SOCK:+set}} askpass=${{SSH_ASKPASS}}" >> {shlex.quote(str(log))}\n'
                       f'exec /usr/bin/ssh {" ".join(shlex.quote(o) for o in options)} "$@"\n')
     script.chmod(0o755)
     return script
+
+
+# The environment ssh may see on the server: no agent, and no askpass or one
+# that only answers no (old OpenSSH ignores SSH_ASKPASS_REQUIRE=never).
+QUIET_SSH = {'ssh agent= askpass=', 'ssh agent= askpass=/usr/bin/false', 'ssh agent= askpass=/bin/false'}
 
 
 def sync_repo(h, fx, name, key=None, identities_only=True):
@@ -5104,7 +5111,7 @@ def sync_remote_operations(h, fx, workspace):
             raise AssertionError('a repository hook ran on the server')
         # One ssh run each: the fetch, both pulls' fetches and the push.
         runs = log.read_text().splitlines()
-        if len(runs) != 4 or any(line != 'ssh agent= askpass=' for line in runs):
+        if len(runs) != 4 or any(line not in QUIET_SSH for line in runs):
             raise AssertionError(f'ssh on the server: {runs}')
         # The server starts nothing on its own.
         time.sleep(5)
@@ -5210,7 +5217,7 @@ def sync_server_credentials_only(h, fx, workspace):
                 raise AssertionError(f'{op} waited on a prompt')
         expect(sync_rev(work, 'refs/remotes/origin/main'), before, 'nothing fetched')
         runs = log.read_text().splitlines()
-        if len(runs) != 3 or any(line != 'ssh agent= askpass=' for line in runs):
+        if len(runs) != 3 or any(line not in QUIET_SSH for line in runs):
             raise AssertionError(f'ssh on the server saw a host credential: {runs}')
         if marker.exists():
             raise AssertionError('a repository hook ran on the server')

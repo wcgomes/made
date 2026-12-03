@@ -9,6 +9,7 @@
 mod app_harness;
 #[allow(dead_code)] // shared by the git view test binaries; each uses a part
 mod git_pane;
+mod git_paths;
 mod git_repo;
 mod painted;
 mod private_home;
@@ -54,11 +55,11 @@ impl Tracking {
                 "clone",
                 "-q",
                 "--bare",
-                seed.to_str().unwrap(),
-                origin.to_str().unwrap(),
+                &git_paths::git_path(&seed),
+                &git_paths::git_path(&origin),
             ],
         );
-        let url = format!("file://{}", origin.display());
+        let url = git_paths::file_url(&origin);
         let clone = |name: &str| {
             git(temp.path(), &["clone", "-q", &url, name]);
             let path = temp.path().join(name).canonicalize().unwrap();
@@ -868,7 +869,12 @@ fn branch_without_upstream_shows_publish() {
     let fixture = Tracking::new(&[("a.txt", b"one\n")]);
     git(
         &fixture.work,
-        &["remote", "add", "fork", fixture.origin.to_str().unwrap()],
+        &[
+            "remote",
+            "add",
+            "fork",
+            &git_paths::git_path(&fixture.origin),
+        ],
     );
     git(&fixture.work, &["checkout", "-q", "-b", "feature"]);
     let mut pane = pane(&fixture.work);
@@ -937,7 +943,7 @@ fn no_sync_remote_or_a_foreign_upstream() {
     git(&fixture.work, &["remote", "rename", "origin", "a"]);
     git(
         &fixture.work,
-        &["remote", "add", "b", fixture.origin.to_str().unwrap()],
+        &["remote", "add", "b", &git_paths::git_path(&fixture.origin)],
     );
     git(&fixture.work, &["branch", "--unset-upstream"]);
     let mut pane = pane(&fixture.work);

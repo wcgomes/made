@@ -4,6 +4,7 @@
 
 #[allow(dead_code)] // shared by every app-level test binary; each uses a part
 mod app_harness;
+mod git_paths;
 mod git_repo;
 mod idle_harness;
 mod private_home;
@@ -445,18 +446,13 @@ fn repository_with_remote(temp: &std::path::Path) -> std::path::PathBuf {
             "clone",
             "-q",
             "--bare",
-            seed.to_str().unwrap(),
-            origin.to_str().unwrap(),
+            &git_paths::git_path(&seed),
+            &git_paths::git_path(&origin),
         ],
     );
     git_repo::git(
         temp,
-        &[
-            "clone",
-            "-q",
-            &format!("file://{}", origin.display()),
-            "work",
-        ],
+        &["clone", "-q", &git_paths::file_url(&origin), "work"],
     );
     temp.join("work").canonicalize().unwrap()
 }
