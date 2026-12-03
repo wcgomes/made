@@ -86,6 +86,8 @@ pub enum WriteKind {
     Restore,
     Unstage,
     Delete,
+    /// A fetch, pull, push or publish of the git sync strip.
+    Sync,
 }
 
 /// The write running on the server now.
@@ -93,7 +95,7 @@ pub enum WriteKind {
 #[serde(deny_unknown_fields)]
 pub struct RunningWrite {
     /// Ask for its end with `BranchWriteStatus` for a branch write, with
-    /// `DiscardStatus` for any other.
+    /// `SyncStatus` for a sync, with `DiscardStatus` for any other.
     pub write_id: u64,
     pub kind: WriteKind,
 }

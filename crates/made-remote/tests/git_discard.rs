@@ -434,7 +434,7 @@ fn the_discard_write_set_is_exactly_eight_restore_vectors() {
 
 #[test]
 fn the_object_format_and_restore_usage_probes_are_read_only_templates() {
-    assert_eq!(GitCommand::ALL.len(), 24);
+    assert_eq!(GitCommand::ALL.len(), 25);
     assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
     for command in [GitCommand::ObjectFormat, GitCommand::RestoreUsage] {
         assert!(GitCommand::ALL.contains(&command));

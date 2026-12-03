@@ -14,7 +14,7 @@ Made is a native desktop workspace for working with coding agents in the termina
 - **Follows the agent you already use.** OpenCode v2, Claude Code and Grok Build are integrated, with no lock-in. The explorer follows the active session's directory, including a worktree. The tab label shows the session title, and dots show whether each session is busy, idle or waiting for you.
 - **One screen to open any workspace.** Pick Local or an SSH host, paste a path or browse to it, see the repository's worktrees and their pending changes, then launch a Terminal or any detected agent directly in that folder or worktree.
 - **SSH works like local.** Remote browsing, git and worktree views, terminals and agent TUIs work the same as on your machine. Remote sessions survive a dropped connection and reattach.
-- **Careful with your repositories.** Made never saves a file or writes to git on its own. The only git writes are the branch switch, create and delete you start in the branch list, and Undo on changed files. Delete and Undo ask first, and nothing is forced. Every git command is hardened so that opening a repository never runs commands defined by that repository.
+- **Careful with your repositories.** Made never saves a file or writes to git on its own. The only git writes are the branch switch, create and delete you start in the branch list, Undo on changed files, and the fetch, pull, push and publish you start in the Repos view. Automatic fetch runs only in repositories where you turn it on. Delete and Undo ask first, and nothing is forced. Opening a repository never runs commands defined by that repository, and git hooks never run.
 - **Native and quiet.** Built with Rust and `egui` on a PTY-backed terminal, with no webview. The calm dark design keeps the terminal in focus.
 
 ## Features
@@ -44,7 +44,8 @@ Made is a native desktop workspace for working with coding agents in the termina
 - The source-control view groups changes, shows change dots on files and folders, and opens a unified or side-by-side diff for a changed file.
 - The head line opens a branch list. You can switch to a local or remote-tracking branch, create a branch, and safely delete a local branch, each without force.
 - Undo on a changed row restores a modified file to its staged content, unstages a staged change, or deletes an untracked file. Undo all changes applies it to every row that offers Undo, after one confirmation. Made cannot recover discarded edits. Conflicted paths and submodules offer no Undo.
-- Every git command disables fsmonitor, protocol transports and lazy fetch. Filter drivers set by the repository are turned off for these commands.
+- The Repos icon shows small up and down carets when the branch is ahead of or behind its upstream. Below the branch line, the commit counts are the pull and push buttons (pull is fast-forward only), Publish appears for a branch without an upstream, and the fetch icon fetches. After your first successful sync Made asks once whether to fetch automatically every 5 minutes; the fetch icon's menu changes that later. Nothing prompts in a terminal or opens a console window.
+- Every git command that reads the repository disables fsmonitor, protocol transports and lazy fetch, and filter drivers set by the repository are turned off for it. Fetch, pull, push and publish use your git and repository settings as a terminal would, with hooks disabled.
 
 **Everyday details**
 - **Clipboard image paste:** Cmd/Ctrl+V forwards the paste so agent TUIs read the image natively. Cmd/Ctrl+Shift+V saves the image as a private PNG (kept 7 days, at most 64 files) and pastes its path as a fallback.
@@ -198,6 +199,7 @@ The file editor is a plain text editor: no LSP. Made does not stage, commit, sta
 - [Resource efficiency spec](specs/resource-efficiency.md)
 - [Explorer editing and git actions (active change)](specs/changes/explorer-editing-and-git-actions/spec.md)
 - [Git discard and rich preview (active change)](specs/changes/git-discard-and-rich-preview/spec.md)
+- [Explorer git sync (active change)](specs/changes/explorer-git-sync/spec.md)
 - [Release and auto-update spec](specs/release-distribution.md)
 - [UX validation checklist (v1)](tests/e2e/ux_validation.md)
 - [Release acceptance record](tests/e2e/release_validation.md)

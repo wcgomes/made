@@ -1,7 +1,9 @@
 //! Deterministic fake stream boundary tests, NOT SSH/tmux parity acceptance.
+#[path = "../../made-app/tests/isolated_home/mod.rs"]
+mod isolated_home;
 use made_platform::ssh::SshEvent;
 use made_remote::{
-    client::{ClientStream, RemoteClient, TerminalFrame},
+    client::{BackgroundAnswer, ClientStream, RemoteClient, TerminalFrame},
     protocol::*,
 };
 use made_terminal::{PtyError, TerminalTransport};
@@ -1363,4 +1365,116 @@ fn after_reset_only_current_attach_claude_pushes_bypass_the_discard_window() {
     assert!(sink.poll().is_none());
     assert!(client.poll_reply().is_none());
     assert!(client.is_connected());
+}
+
+/// A manual sync the user started goes out once before a close; an automatic
+/// fetch is the client's own and goes with the tab. Nothing is sent again on a
+/// later connection: a new epoch is a new client.
+#[test]
+fn a_close_sends_a_queued_manual_sync_once_and_drops_an_automatic_fetch() {
+    use made_remote::git_sync::SyncOp;
+    let manual = Operation::SyncStart {
+        op: SyncOp::Push,
+        automatic_bound_secs: None,
+    };
+    let automatic = Operation::SyncStart {
+        op: SyncOp::Fetch,
+        automatic_bound_secs: Some(120),
+    };
+    let (client, fake) = client();
+    stall(&client, &fake);
+    client.request(automatic.clone(), None).unwrap();
+    client.request(manual.clone(), None).unwrap();
+    client
+        .request(Operation::SyncStatus { sync_id: 4 }, None)
+        .unwrap();
+    client.reset_for_close().unwrap();
+    let close = client.request(Operation::Close, None).unwrap();
+    fake.lock().unwrap().blocked = false;
+    let mut sent = Vec::new();
+    wait(|| {
+        sent.extend(sent_frames(&fake));
+        sent.iter().any(|frame| frame.request_id == close)
+    });
+    let operations: Vec<_> = sent.iter().map(|frame| frame.operation.clone()).collect();
+    assert_eq!(
+        operations,
+        vec![Operation::GrokState, manual.clone(), Operation::Close]
+    );
+    // The connection is lost before any answer: nothing is retried.
+    client.disconnect();
+    wait(|| fake.lock().unwrap().detached);
+    thread::sleep(Duration::from_millis(50));
+    assert!(sent_frames(&fake).is_empty());
+}
+
+#[test]
+fn a_background_reply_goes_to_its_waiter_and_neither_queues_nor_wakes() {
+    if isolated_home::isolated("a_background_reply_goes_to_its_waiter_and_neither_queues_nor_wakes")
+    {
+        return;
+    }
+    let (client, fake) = client();
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = wakes.clone();
+    client.set_delivery_wake(move |_| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let reply = client.request_background(Operation::Capabilities).unwrap();
+    let mut request_id = None;
+    wait(|| {
+        request_id = sent_frames(&fake).last().map(|frame| frame.request_id);
+        request_id.is_some()
+    });
+    let request_id = request_id.unwrap();
+    assert_eq!(
+        reply.wait(Duration::from_millis(10)),
+        BackgroundAnswer::Waiting
+    );
+    push(
+        &fake,
+        client.identity(),
+        request_id,
+        Operation::Error {
+            code: ErrorCode::Io,
+        },
+    );
+    assert_eq!(
+        reply.wait(Duration::from_secs(2)),
+        BackgroundAnswer::Replied(Box::new(Operation::Error {
+            code: ErrorCode::Io
+        }))
+    );
+    assert!(client.poll_reply().is_none(), "not queued for the window");
+    assert_eq!(
+        wakes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no wake"
+    );
+    // A request the connection loses is answered as lost, not left waiting.
+    let lost = client.request_background(Operation::Capabilities).unwrap();
+    client.disconnect();
+    assert_eq!(lost.wait(Duration::from_secs(2)), BackgroundAnswer::Lost);
+}
+
+#[test]
+fn a_root_change_cancels_a_background_request_and_a_disconnect_loses_it() {
+    if isolated_home::isolated(
+        "a_root_change_cancels_a_background_request_and_a_disconnect_loses_it",
+    ) {
+        return;
+    }
+    let (client, _fake) = client();
+    let before = client.reset_count();
+    let reply = client.request_background(Operation::Capabilities).unwrap();
+    client.reset_pending().unwrap();
+    assert_eq!(reply.wait(Duration::from_secs(2)), BackgroundAnswer::Lost);
+    assert!(client.is_connected(), "the connection is alive");
+    assert_eq!(client.reset_count(), before + 1, "a root change is counted");
+    // A real disconnect is not a root change.
+    let reply = client.request_background(Operation::Capabilities).unwrap();
+    client.disconnect();
+    assert_eq!(reply.wait(Duration::from_secs(2)), BackgroundAnswer::Lost);
+    assert!(!client.is_connected());
+    assert_eq!(client.reset_count(), before + 1, "a disconnect is not");
 }

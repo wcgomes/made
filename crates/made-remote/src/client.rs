@@ -7,7 +7,7 @@ use made_terminal::{PtyError, PtyEvent, TerminalTransport, TransportStatus};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Condvar, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -64,6 +64,56 @@ impl ClientStream for SshProcess {
 /// How many cancelled or expired request ids are remembered. A peer answers
 /// late within moments, so only the most recent ones matter.
 const MAX_ABANDONED_IDS: usize = 256;
+
+/// The reply to a request nobody on the UI thread waits for, see
+/// [`RemoteClient::request_background`].
+struct Slot {
+    answer: Mutex<BackgroundAnswer>,
+    changed: Condvar,
+}
+
+impl Slot {
+    fn put(&self, answer: BackgroundAnswer) {
+        let mut held = self.answer.lock().unwrap_or_else(|e| e.into_inner());
+        if *held == BackgroundAnswer::Waiting {
+            *held = answer;
+        }
+        drop(held);
+        self.changed.notify_all();
+    }
+}
+
+/// What became of a request made with [`RemoteClient::request_background`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundAnswer {
+    /// No answer yet.
+    Waiting,
+    /// The server answered (an `Error` operation included, and the timeout
+    /// the client gives a request nobody answers).
+    Replied(Box<Operation>),
+    /// The connection ended, or the request was dropped with its root, before
+    /// an answer came.
+    Lost,
+}
+
+/// A request whose answer the caller takes itself, on its own thread, so the
+/// UI neither sees nor is woken by it.
+pub struct BackgroundReply {
+    slot: Arc<Slot>,
+}
+
+impl BackgroundReply {
+    /// The answer, waiting at most `timeout` for one to come.
+    pub fn wait(&self, timeout: Duration) -> BackgroundAnswer {
+        let held = self.slot.answer.lock().unwrap_or_else(|e| e.into_inner());
+        let (held, _) = self
+            .slot
+            .changed
+            .wait_timeout_while(held, timeout, |answer| *answer == BackgroundAnswer::Waiting)
+            .unwrap_or_else(|e| e.into_inner());
+        held.clone()
+    }
+}
 
 struct Pending {
     request: WireEnvelope,
@@ -128,6 +178,10 @@ struct State {
     signal: Option<SshSignal>,
     /// The transport loop waits for room in a queue the UI drains.
     drain_wanted: bool,
+    /// Requests whose single reply goes to a caller, not to the UI queue.
+    background: HashMap<u64, Arc<Slot>>,
+    /// How many times a root change discarded the pending work.
+    resets: u64,
 }
 /// Fire what [`State::kick`] or [`State::drained`] returned, outside the lock.
 fn fire(signal: Option<SshSignal>) {
@@ -167,7 +221,14 @@ impl State {
             .then(|| self.signal.clone())
             .flatten()
     }
+    /// No background request will be answered any more.
+    fn lose_background(&mut self) {
+        for (_, slot) in self.background.drain() {
+            slot.put(BackgroundAnswer::Lost);
+        }
+    }
     fn disconnect(&mut self) {
+        self.lose_background();
         self.note_wake(Delivery::Other);
         self.connected = false;
         self.status = TransportStatus::Disconnected;
@@ -206,6 +267,8 @@ impl State {
         self.roots.clear();
         self.sessions.clear();
         self.resnapshot_done = false;
+        self.resets += 1;
+        self.lose_background();
     }
     /// A new child runs in this terminal: the old child's exit is history,
     /// and the terminal takes input and resizes again.
@@ -293,6 +356,12 @@ impl State {
         Ok(())
     }
     fn deliver(&mut self, frame: WireEnvelope) -> Result<(), ProtocolError> {
+        // The reply of a background request goes to its caller: nothing is
+        // queued for the UI and nothing wakes it.
+        if let Some(slot) = self.background.remove(&frame.request_id) {
+            slot.put(BackgroundAnswer::Replied(Box::new(frame.operation)));
+            return Ok(());
+        }
         if self.replies.len() >= MAX_QUEUED_CHUNKS
             || self.roots.len() >= MAX_IN_FLIGHT
             || self.sessions.len() >= MAX_IN_FLIGHT
@@ -592,6 +661,7 @@ impl State {
             }
         }
         if closed {
+            self.lose_background();
             self.note_wake(Delivery::Other);
             self.connected = false;
             self.status = TransportStatus::Disconnected;
@@ -668,6 +738,11 @@ pub const fn confirmed_write(operation: &Operation) -> bool {
             | Operation::BranchWriteStart { .. }
             | Operation::DiscardStart { .. }
             | Operation::DiscardCancel { .. }
+            // A manual sync; an automatic fetch is the client's own.
+            | Operation::SyncStart {
+                automatic_bound_secs: None,
+                ..
+            }
     )
 }
 
@@ -738,6 +813,8 @@ impl RemoteClient {
             rpc_timeout,
             signal: signal.clone(),
             drain_wanted: false,
+            background: HashMap::new(),
+            resets: 0,
         }));
         let weak = Arc::downgrade(&state);
         std::thread::spawn(move || run(stream, weak, heartbeat));
@@ -783,6 +860,31 @@ impl RemoteClient {
         drop(state);
         fire(kick);
         Ok(id)
+    }
+    /// Like [`Self::request`], but the single reply goes to the returned
+    /// handle: it is never queued for the UI and never wakes it. For work the
+    /// UI shows nothing of until it ends, such as an automatic fetch, whose
+    /// polling must not run a frame. Only for operations answered by one frame.
+    pub fn request_background(
+        &self,
+        operation: Operation,
+    ) -> Result<BackgroundReply, ProtocolError> {
+        let mut state = self.state.lock().map_err(|_| ProtocolError::Identity)?;
+        let id = state
+            .external_id
+            .checked_add(1)
+            .ok_or(ProtocolError::Limit)?;
+        let frame = WireEnvelope::new(state.request_identity(&operation), id, operation);
+        state.submit(frame, None, Instant::now())?;
+        let slot = Arc::new(Slot {
+            answer: Mutex::new(BackgroundAnswer::Waiting),
+            changed: Condvar::new(),
+        });
+        state.background.insert(id, Arc::clone(&slot));
+        let kick = state.kick();
+        drop(state);
+        fire(kick);
+        Ok(BackgroundReply { slot })
     }
     /// Discard every queued and pending old-root request without sending
     /// Cancel frames. A root transition resets here before RootSelect so the
@@ -881,6 +983,12 @@ impl RemoteClient {
     }
     pub fn is_connected(&self) -> bool {
         self.state.lock().is_ok_and(|s| s.connected)
+    }
+    /// How many times pending work was discarded for a root change or a
+    /// close: a background request that ended while this moved was cancelled,
+    /// not lost with the connection.
+    pub fn reset_count(&self) -> u64 {
+        self.state.lock().map_or(0, |s| s.resets)
     }
     pub fn root_resolver(&self) -> RemoteRootResolver {
         RemoteRootResolver(self.clone())
@@ -984,6 +1092,7 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>, heartbeat_interv
             busy = true;
             state.cancel(id);
             if stop {
+                state.lose_background();
                 state.connected = false;
                 state.status = TransportStatus::Disconnected;
                 state.control.clear();

@@ -90,7 +90,7 @@ fn script(base: &Path, name: &str, body: &str) -> PathBuf {
 
 #[test]
 fn the_recoverability_reads_join_the_closed_read_set_as_read_only_entries() {
-    assert_eq!(GitCommand::ALL.len(), 24);
+    assert_eq!(GitCommand::ALL.len(), 25);
     assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
     for command in [GitCommand::RecoverFiles, GitCommand::RecoverStatus] {
         assert!(GitCommand::ALL.contains(&command));

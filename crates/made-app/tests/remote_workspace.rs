@@ -5262,6 +5262,452 @@ mod editing {
             },
         );
     }
+
+    // ── Sync operations of the git sync strip over the remote workspace (explorer-git-sync 4.2) ──
+
+    mod sync {
+        use super::*;
+        use made_remote::git::SyncInfo;
+        use made_remote::git_sync::{SyncFailureKind, SyncOp, SyncOutcome};
+        use made_remote::protocol::{GitRead, SyncState};
+
+        fn syncing(authority: u8) -> RemoteWorkspace {
+            let mut workspace = model(authority);
+            workspace.set_features(RemoteFeatures {
+                git_branches: true,
+                git_discard: true,
+                sync: true,
+                ..RemoteFeatures::default()
+            });
+            workspace
+        }
+
+        fn started(workspace: &mut RemoteWorkspace, sync_id: u64) -> WireEnvelope {
+            let start = next(workspace);
+            feed(
+                workspace,
+                &start,
+                Operation::SyncStarted {
+                    sync_id,
+                    fresh: true,
+                },
+            );
+            start
+        }
+
+        fn phase(workspace: &RemoteWorkspace) -> SyncPhase {
+            workspace
+                .projection()
+                .sync_write
+                .as_ref()
+                .unwrap()
+                .phase
+                .clone()
+        }
+
+        fn counts_json() -> Vec<u8> {
+            serde_json::to_vec(&SyncInfo {
+                branch: Some("main".into()),
+                upstream: Some("origin/main".into()),
+                upstream_present: true,
+                foreign_upstream: None,
+                ahead: 1,
+                behind: 2,
+                sync_remote: Some("origin".into()),
+                remote_count: 1,
+            })
+            .unwrap()
+        }
+
+        /// Answer every queued Git read; `counts` is what the server puts in
+        /// front of the status as the counts (nothing when `None`), `common`
+        /// what it says of the git common directory.
+        fn serve_reads(
+            workspace: &mut RemoteWorkspace,
+            counts: Option<&[u8]>,
+            common: &[u8],
+        ) -> usize {
+            let mut served = 0;
+            while let Some(request) = workspace.next_command() {
+                let Operation::GitRead { command } = request.operation else {
+                    continue;
+                };
+                served += 1;
+                let status = [
+                    counts.map_or(Vec::new(), |counts| {
+                        [&b"!! made-sync:"[..], counts, b"\0"].concat()
+                    }),
+                    b" M a.txt\0".to_vec(),
+                ]
+                .concat();
+                let data: &[u8] = match command {
+                    GitRead::ShowToplevel => b"/project\n",
+                    GitRead::Branch => b"main\n",
+                    GitRead::GitDir => b"/project/.git\n",
+                    GitRead::CommonDir => common,
+                    GitRead::WorktreeList => b"",
+                    GitRead::CommitId => b"12345678\n",
+                    GitRead::CommitSubject => b"Subject\n",
+                    GitRead::Status => &status,
+                };
+                feed(
+                    workspace,
+                    &request,
+                    Operation::GitResult {
+                        command,
+                        offset: 0,
+                        data: Chunk::new(data.to_vec()).unwrap(),
+                        done: true,
+                    },
+                );
+            }
+            served
+        }
+
+        #[test]
+        fn a_manual_operation_is_started_polled_and_delivered_and_an_automatic_fetch_carries_its_bound(
+        ) {
+            let mut workspace = syncing(1);
+            let now = Instant::now();
+            workspace.start_sync(SyncOp::Pull, None).unwrap();
+            assert_eq!(phase(&workspace), SyncPhase::Starting);
+            let start = next(&mut workspace);
+            assert_eq!(
+                start.operation,
+                Operation::SyncStart {
+                    op: SyncOp::Pull,
+                    automatic_bound_secs: None
+                },
+                "a manual operation has no bound"
+            );
+            feed(
+                &mut workspace,
+                &start,
+                Operation::SyncStarted {
+                    sync_id: 7,
+                    fresh: true,
+                },
+            );
+            assert_eq!(phase(&workspace), SyncPhase::Running { sync_id: 7 });
+            // One write at a time in a tab: no sync, branch write or discard.
+            assert_eq!(
+                workspace.start_sync(SyncOp::Push, None),
+                Err(ActionError::Busy)
+            );
+            assert_eq!(
+                workspace.start_branch_write(BranchWrite::Create { name: "x".into() }),
+                Err(ActionError::Busy)
+            );
+            // Far past the RPC bound with the connection alive it is running,
+            // never failed or unknown; each poll is answered `Running`.
+            let mut clock = now;
+            for round in 0..20 {
+                clock += Duration::from_secs(1);
+                workspace.poll_sync(clock);
+                let status = next(&mut workspace);
+                assert_eq!(status.operation, Operation::SyncStatus { sync_id: 7 });
+                workspace.poll_sync(clock);
+                assert!(workspace.next_command().is_none(), "one poll at a time");
+                feed(
+                    &mut workspace,
+                    &status,
+                    Operation::SyncProgress {
+                        sync_id: 7,
+                        state: SyncState::Running,
+                    },
+                );
+                assert_eq!(
+                    phase(&workspace),
+                    SyncPhase::Running { sync_id: 7 },
+                    "round {round}"
+                );
+                let _ = workspace.expire(clock);
+                assert!(workspace.take_lost().is_empty());
+            }
+            assert!(clock - now > RPC_BOUND);
+            workspace.poll_sync(clock + WRITE_POLL_INTERVAL / 4);
+            assert!(workspace.next_command().is_none(), "bounded polling");
+            // The result comes when git ends; the counts are read again.
+            workspace.poll_sync(clock + WRITE_POLL_INTERVAL * 2);
+            let status = next(&mut workspace);
+            let done = workspace
+                .accept(reply(
+                    &status,
+                    Operation::SyncProgress {
+                        sync_id: 7,
+                        state: SyncState::Finished {
+                            outcome: SyncOutcome::Done,
+                            quiet: false,
+                        },
+                    },
+                ))
+                .unwrap();
+            assert!(matches!(
+                done,
+                Some(RemoteResult::SyncWrite(SyncPhase::Finished {
+                    outcome: SyncOutcome::Done,
+                    ..
+                }))
+            ));
+            workspace.clear_sync();
+            assert!(workspace.projection().sync_write.is_none());
+            // The next one may start; an automatic fetch carries its bound.
+            workspace.start_sync(SyncOp::Fetch, Some(120)).unwrap();
+            let start = next(&mut workspace);
+            assert_eq!(
+                start.operation,
+                Operation::SyncStart {
+                    op: SyncOp::Fetch,
+                    automatic_bound_secs: Some(120)
+                }
+            );
+            assert!(
+                workspace
+                    .projection()
+                    .sync_write
+                    .as_ref()
+                    .unwrap()
+                    .automatic
+            );
+        }
+
+        #[test]
+        fn an_older_helper_is_sent_no_sync_operation_and_no_counts_read() {
+            let mut workspace = model(1);
+            workspace.set_features(RemoteFeatures {
+                git_branches: true,
+                ..RemoteFeatures::default()
+            });
+            assert_eq!(
+                workspace.start_sync(SyncOp::Fetch, None),
+                Err(ActionError::NeedsUpdatedHelper)
+            );
+            assert!(workspace.next_command().is_none(), "nothing was queued");
+            workspace.refresh_git().unwrap();
+            let mut reads = Vec::new();
+            while let Some(request) = workspace.next_command() {
+                if let Operation::GitRead { command } = request.operation {
+                    reads.push(command);
+                }
+            }
+            assert_eq!(reads.len(), 8);
+            // A helper that counts sends them with the status: the same eight
+            // reads, none of them for the counts alone.
+            let mut counting = syncing(2);
+            counting.refresh_git().unwrap();
+            let mut reads = Vec::new();
+            while let Some(request) = counting.next_command() {
+                if let Operation::GitRead { command } = request.operation {
+                    reads.push(command);
+                }
+            }
+            assert_eq!(reads.len(), 8);
+            // A helper that does not say it syncs shows no counts, even when
+            // a stale one sent them.
+            let mut stale = model(3);
+            stale.set_features(RemoteFeatures {
+                git_branches: true,
+                ..RemoteFeatures::default()
+            });
+            stale.refresh_git().unwrap();
+            serve_reads(&mut stale, Some(&counts_json()), b".git\n");
+            let view = stale.projection().git_view.clone().unwrap();
+            assert_eq!(view.sync, None);
+            assert!(view.has_status);
+        }
+
+        #[test]
+        fn a_sync_lost_with_the_connection_is_unknown_never_retried_and_the_counts_are_read_after_it(
+        ) {
+            let mut workspace = syncing(1);
+            workspace.start_sync(SyncOp::Push, None).unwrap();
+            started(&mut workspace, 3);
+            workspace.disconnect();
+            assert_eq!(phase(&workspace), SyncPhase::Unknown);
+            assert!(workspace
+                .take_lost()
+                .iter()
+                .any(|lost| lost.kind == ActionKind::SyncWrite));
+            assert!(!workspace.sync_writing(), "it no longer holds the tab");
+            workspace.reattach(2).unwrap();
+            workspace.set_features(RemoteFeatures {
+                git_branches: true,
+                sync: true,
+                ..RemoteFeatures::default()
+            });
+            workspace.refresh_git().unwrap();
+            let mut sent = Vec::new();
+            while let Some(request) = workspace.next_command() {
+                sent.push(request.operation.clone());
+            }
+            assert!(
+                !sent.iter().any(|operation| matches!(
+                    operation,
+                    Operation::SyncStart { .. } | Operation::SyncStatus { .. }
+                )),
+                "nothing is retried: {sent:?}"
+            );
+            let status = sent.iter().any(|operation| {
+                matches!(
+                    operation,
+                    Operation::GitRead {
+                        command: GitRead::Status
+                    }
+                )
+            });
+            assert!(status, "the counts come from the server, with the status");
+        }
+
+        #[test]
+        fn a_server_that_lost_the_record_and_a_start_nobody_acknowledged_are_unknown() {
+            let mut workspace = syncing(1);
+            workspace.start_sync(SyncOp::Pull, None).unwrap();
+            started(&mut workspace, 9);
+            workspace.poll_sync(Instant::now() + Duration::from_secs(2));
+            let status = next(&mut workspace);
+            feed(
+                &mut workspace,
+                &status,
+                Operation::SyncProgress {
+                    sync_id: 9,
+                    state: SyncState::Unknown,
+                },
+            );
+            assert_eq!(phase(&workspace), SyncPhase::Unknown);
+            // A start the server never acknowledged may have run.
+            let mut silent = syncing(2);
+            silent.start_sync(SyncOp::Fetch, Some(120)).unwrap();
+            let _start = next(&mut silent);
+            let _ = silent.expire(Instant::now() + RPC_BOUND * 2);
+            assert_eq!(phase(&silent), SyncPhase::Unknown);
+            assert!(!silent.sync_writing());
+            // Another write holds the server: nothing was started.
+            let mut busy = syncing(3);
+            busy.start_sync(SyncOp::Push, None).unwrap();
+            let start = next(&mut busy);
+            feed(
+                &mut busy,
+                &start,
+                Operation::SyncStarted {
+                    sync_id: 5,
+                    fresh: false,
+                },
+            );
+            assert_eq!(phase(&busy), SyncPhase::Busy);
+        }
+
+        #[test]
+        fn the_counts_and_the_common_directory_come_from_the_server_and_hostile_ones_are_dropped() {
+            let mut workspace = syncing(1);
+            workspace.refresh_git().unwrap();
+            assert_eq!(
+                serve_reads(&mut workspace, Some(&counts_json()), b".git\n"),
+                8
+            );
+            let view = workspace.projection().git_view.clone().unwrap();
+            let sync = view.sync.expect("the counts of the server");
+            assert_eq!((sync.ahead, sync.behind), (1, 2));
+            assert_eq!(
+                view.common_dir,
+                Some(path("/project/.git")),
+                "a relative directory is made absolute from the root"
+            );
+            // A directory above the root, as a linked worktree's is.
+            workspace.refresh_git().unwrap();
+            serve_reads(&mut workspace, Some(&counts_json()), b"../main/.git\n");
+            assert_eq!(
+                workspace.projection().git_view.as_ref().unwrap().common_dir,
+                Some(path("/main/.git"))
+            );
+            // Names with control characters, and what is not counts, show none.
+            let hostile = serde_json::to_vec(&SyncInfo {
+                branch: Some("ma\u{1b}in".into()),
+                ..serde_json::from_slice(&counts_json()).unwrap()
+            })
+            .unwrap();
+            for bad in [hostile, b"not json".to_vec(), Vec::new()] {
+                workspace.refresh_git().unwrap();
+                serve_reads(&mut workspace, Some(&bad), b"/project/.git\n");
+                let view = workspace.projection().git_view.clone().unwrap();
+                assert_eq!(view.sync, None);
+                assert!(view.has_status, "the git view itself still works");
+            }
+            // A status that carries none shows none, and is still the status.
+            workspace.refresh_git().unwrap();
+            serve_reads(&mut workspace, None, b"/project/.git\n");
+            let view = workspace.projection().git_view.clone().unwrap();
+            assert!(view.has_status);
+            assert_eq!(view.sync, None);
+        }
+
+        /// How much the projection changes when a fetch ends.
+        fn revision_change_after(quiet: bool) -> u64 {
+            let mut workspace = syncing(1);
+            workspace.start_sync(SyncOp::Fetch, Some(120)).unwrap();
+            started(&mut workspace, 4);
+            workspace.poll_sync(Instant::now() + Duration::from_secs(2));
+            let status = next(&mut workspace);
+            let before = workspace.projection().revision;
+            feed(
+                &mut workspace,
+                &status,
+                Operation::SyncProgress {
+                    sync_id: 4,
+                    state: SyncState::Finished {
+                        outcome: SyncOutcome::Done,
+                        quiet,
+                    },
+                },
+            );
+            workspace.projection().revision.wrapping_sub(before)
+        }
+
+        #[test]
+        fn a_fetch_that_changed_nothing_reads_nothing_again_and_one_that_did_does() {
+            if crate::isolated_home::isolated(
+                "editing::sync::a_fetch_that_changed_nothing_reads_nothing_again_and_one_that_did_does",
+            ) {
+                return;
+            }
+            let changed = revision_change_after(false);
+            let quiet = revision_change_after(true);
+            assert!(
+                quiet < changed,
+                "a quiet end marks nothing to read again: {quiet} against {changed}"
+            );
+        }
+
+        #[test]
+        fn a_failure_the_server_reports_is_shown_as_git_said_it_without_control_characters() {
+            let mut workspace = syncing(1);
+            workspace.start_sync(SyncOp::Push, None).unwrap();
+            started(&mut workspace, 2);
+            workspace.poll_sync(Instant::now() + Duration::from_secs(2));
+            let status = next(&mut workspace);
+            feed(
+                &mut workspace,
+                &status,
+                Operation::SyncProgress {
+                    sync_id: 2,
+                    state: SyncState::Finished {
+                        outcome: SyncOutcome::Failed {
+                            kind: SyncFailureKind::Rejected,
+                            message: "rejected\u{1b}[31m (fetch first)".into(),
+                        },
+                        quiet: false,
+                    },
+                },
+            );
+            let SyncPhase::Finished {
+                outcome: SyncOutcome::Failed { message, .. },
+                ..
+            } = phase(&workspace)
+            else {
+                panic!("finished")
+            };
+            assert!(!message.contains('\u{1b}'), "{message:?}");
+        }
+    }
 }
 
 // ── Images and links of a rendered document (git-discard-and-rich-preview, G3 and G5) ──
@@ -8821,6 +9267,7 @@ mod discard_on_a_server {
                 git_discard: true,
                 document_image: true,
                 link_resolve: true,
+                sync: false,
             });
             if !self.ws.resnapshot_pending() {
                 self.ws.begin_resnapshot().unwrap();

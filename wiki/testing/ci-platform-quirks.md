@@ -121,7 +121,7 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 ## Known flaky and location-dependent tests
 
 - `claude_agents` is location-dependent: its result can change with the checkout location, so compare against a clean HEAD in the same location.
-- Under load: the `workspace_tabs` root and preview tests, `unavailable_root`, and made-explorer's `oversized_file_is_reclassified…` can time out. Re-run alone before treating a failure as a regression; never relax the assertion.
+- Under load: the `workspace_tabs` root and preview tests, `unavailable_root`, and made-explorer's `oversized_file_is_reclassified…` can time out. Re-run alone before treating a failure as a regression; never relax the assertion. Also load-flaky on macOS (2026-12-03), each passing alone: `made-app` `explorer_file_ops` rename, permanent-delete, drag and watched-rename tests, `made-remote` `grok::the_inventory_is_read_every_second…`, the workbench test `a_nested_write_and_a_git_add_reach_the_projection_through_a_real_supervisor`, `remote_workspace` `discard_on_a_server::*` and `document_on_a_server::*` (real supervisor children), `idle_wake` media, file-operation and URL wakes, and `made-remote` filesystem watch and `supervisor_watch` tests.
 
 ## CI invocation
 

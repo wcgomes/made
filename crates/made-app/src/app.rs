@@ -17,6 +17,7 @@ use made_platform::native_backdrop::NativeBackdropStatus;
 use made_platform::{Platform, PlatformFamily};
 
 use crate::cli::LaunchArgs;
+use crate::git_sync::{SyncCoordinator, SyncStore, SyncTiming, SystemClock};
 use crate::integrations::{
     AppCtx, AppInit, AppState, IntegrationList, IntegrationRef, Slots, PRODUCT,
 };
@@ -433,6 +434,8 @@ pub struct AppModel {
     remote_closes: Vec<Receiver<crate::remote_session::CloseReport>>,
     /// Git writes that closed tabs left running, which quitting stops.
     closed_writes: Vec<RunningWrites>,
+    /// Git sync operations, automatic fetch choices and schedule of every tab.
+    sync: SyncCoordinator,
     remote_close_notice: Option<String>,
     /// The Open workspace screen while it is shown.
     screen: Option<Screen>,
@@ -551,6 +554,12 @@ impl AppModel {
                 catalog: &options.compatible_tuis,
             })
         });
+        let sync = SyncCoordinator::new(
+            Arc::new(SystemClock),
+            wake.clone(),
+            SyncStore::from_app_paths().unwrap_or_else(SyncStore::in_memory),
+            SyncTiming::default(),
+        );
         Self {
             wake,
             launch,
@@ -597,6 +606,7 @@ impl AppModel {
             prompt_draft: String::new(),
             remote_closes: Vec::new(),
             closed_writes: Vec::new(),
+            sync,
             remote_close_notice: None,
             screen: None,
             screen_staged: Vec::new(),
@@ -1833,6 +1843,7 @@ impl AppModel {
             workbench.notify_from(state.as_ref());
         }
         workbench.set_benchmark_frames(self.smoke.is_some());
+        workbench.attach_sync(&self.sync);
         workbench.set_visible(false);
         workbench.set_visible(true);
         self.workspaces.push((id, workbench));
@@ -2233,6 +2244,10 @@ impl AppModel {
         self.apply_focus_reset(ctx);
         self.poll_pending_start();
         self.begin_pending_start();
+        // Automatic fetch runs only in a focused window; a window that has
+        // not reported its focus yet counts as focused.
+        self.sync
+            .set_window_focus(ctx.input(|input| input.viewport().focused).unwrap_or(true));
         for (_, workbench) in &mut self.workspaces {
             workbench.tick(ctx);
         }
@@ -2567,6 +2582,7 @@ impl AppModel {
         for writes in &mut self.closed_writes {
             writes.abandon_on_quit();
         }
+        self.sync.abandon_on_quit();
         for state in self.app_states.iter_mut() {
             state.shutdown();
         }
@@ -2603,6 +2619,28 @@ impl AppModel {
     /// Smoke mode enabled.
     pub fn smoke_mode(&self) -> bool {
         self.smoke.is_some()
+    }
+
+    /// The git sync coordinator the tabs share.
+    pub fn sync_coordinator(&self) -> &SyncCoordinator {
+        &self.sync
+    }
+
+    /// Replace the sync coordinator by one on `clock` with `store` and
+    /// `timing`, waking this window; the workspaces already open join it. For
+    /// tests that control time or the timing.
+    #[doc(hidden)]
+    pub fn set_sync_backend(
+        &mut self,
+        clock: Arc<dyn crate::git_sync::Clock>,
+        store: SyncStore,
+        timing: SyncTiming,
+    ) -> SyncCoordinator {
+        self.sync = SyncCoordinator::new(clock, self.wake.clone(), store, timing);
+        for (_, workbench) in &mut self.workspaces {
+            workbench.attach_sync(&self.sync);
+        }
+        self.sync.clone()
     }
 
     /// Install the update scheduler and the REL-10 preference store. The

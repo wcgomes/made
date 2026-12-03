@@ -131,6 +131,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod pipe;
 pub use pipe::ChildPipe;
+mod piped_child;
+pub use piped_child::PipedChild;
 mod private_metadata;
 pub use private_metadata::{
     private_dacl_is_owner_only, private_dacl_refusal, read_private_metadata,

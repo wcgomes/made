@@ -1441,7 +1441,7 @@ mod diff_reads {
             GitCommand::DiffWorkingTree,
             GitCommand::DiffUntracked,
         ];
-        assert_eq!(GitCommand::ALL.len(), 24);
+        assert_eq!(GitCommand::ALL.len(), 25);
         assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
         for command in diffs {
             assert!(is_read_only_git_args(command.args()), "{}", command.label());
@@ -3413,4 +3413,29 @@ fn the_new_worktree_path_sits_beside_the_main_worktree() {
     assert!(check_worktree_name("feat/x").is_ok());
     assert!(check_worktree_name("..").is_err());
     assert!(check_worktree_name("-x").is_err());
+}
+
+#[test]
+fn every_status_read_carries_the_sync_counts() {
+    if isolated("every_status_read_carries_the_sync_counts") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let main = temp.path().join("main");
+    init_repo(&main);
+    run_git(&main, &["remote", "add", "origin", "/nowhere/origin.git"]);
+    fs::write(main.join("fresh.txt"), "new\n").unwrap();
+    let canonical = fs::canonicalize(&main).unwrap();
+    let GitStatusRead::Ready(snapshot) = runner().read_status(&main, Some(&canonical)) else {
+        panic!("status should be ready");
+    };
+    let sync = snapshot
+        .sync
+        .as_ref()
+        .expect("the counts ride on the status read");
+    assert_eq!(sync.branch.as_deref(), Some("main"));
+    assert_eq!(sync.upstream, None);
+    assert_eq!(sync.sync_remote.as_deref(), Some("origin"));
+    assert_eq!(sync.remote_count, 1);
+    assert!(row_letters(&snapshot, "fresh.txt").contains(&'U'));
 }
