@@ -2198,12 +2198,12 @@ fn worktrees_ui(
 }
 
 /// The New worktree form's height inside the Worktrees section, 0 when it is
-/// closed: three rows of fields, path and actions, and a reason line under
-/// the name when it is refused.
+/// closed: a row of fields, a row with the path and the actions, and a reason
+/// line under the name when it is refused.
 fn new_worktree_form_height(model: &mut AppModel) -> f32 {
     match model.worktree_create() {
         Some(create) if create.is_open() => {
-            150.0
+            106.0
                 + if create.name_problem().is_some() {
                     16.0
                 } else {
@@ -2251,8 +2251,12 @@ fn new_worktree_form_ui(
             .layout(egui::Layout::top_down(Align::Min)),
     );
     form.spacing_mut().item_spacing = egui::vec2(12.0, 4.0);
+    // A focused field shows the accent border, not the white one.
+    form.visuals_mut().selection.stroke = Stroke::new(1.0, theme::ACCENT);
     let gap = 12.0;
-    let width = ((form.available_width() - gap) / 2.0).max(80.0);
+    let half = ((form.available_width() - gap) / 2.0).max(80.0);
+    let name_width = half.min(NEW_WORKTREE_NAME_WIDTH);
+    let base_width = half.min(NEW_WORKTREE_BASE_WIDTH);
     let base_label = |base: &crate::worktree::WorktreeBase| match base {
         crate::worktree::WorktreeBase::Local { name } => sanitize_display(name, 120),
         crate::worktree::WorktreeBase::Remote { remote, name } => {
@@ -2262,10 +2266,10 @@ fn new_worktree_form_ui(
     form.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         ui.allocate_ui_with_layout(
-            egui::vec2(width, 0.0),
+            egui::vec2(name_width, 0.0),
             egui::Layout::top_down(Align::Min),
             |ui| {
-                ui.set_width(width);
+                ui.set_width(name_width);
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ui.label(theme::micro("Branch"));
                 let response = ui.add_enabled(
@@ -2273,8 +2277,10 @@ fn new_worktree_form_ui(
                     egui::TextEdit::singleline(&mut name)
                         .id(new_worktree_control_id("name"))
                         .hint_text("new-branch")
-                        .desired_width(width)
-                        .margin(egui::Margin::symmetric(8, 6)),
+                        .desired_width(name_width)
+                        .min_size(egui::vec2(name_width, NEW_WORKTREE_FIELD_HEIGHT))
+                        .align(egui::Align2::LEFT_CENTER)
+                        .margin(egui::Margin::symmetric(8, 4)),
                 );
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Branch")
@@ -2308,10 +2314,10 @@ fn new_worktree_form_ui(
             },
         );
         ui.allocate_ui_with_layout(
-            egui::vec2(width, 0.0),
+            egui::vec2(base_width, 0.0),
             egui::Layout::top_down(Align::Min),
             |ui| {
-                ui.set_width(width);
+                ui.set_width(base_width);
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -2326,9 +2332,10 @@ fn new_worktree_form_ui(
                 ui.add_enabled_ui(
                     !busy && matches!(branches, crate::app::WorktreeBranches::Ready(_)),
                     |ui| {
+                        ui.spacing_mut().interact_size.y = NEW_WORKTREE_FIELD_HEIGHT;
                         let combo = egui::ComboBox::from_id_salt(new_worktree_control_id("from"))
                             .selected_text(selected)
-                            .width(width)
+                            .width(base_width)
                             .height(240.0)
                             .show_ui(ui, |ui| {
                                 let crate::app::WorktreeBranches::Ready(list) = &branches else {
@@ -2376,52 +2383,83 @@ fn new_worktree_form_ui(
             },
         );
     });
-    form.add_space(4.0);
-    form.label(theme::micro("Path"));
+    form.add_space(6.0);
+    // `Path` and its value at the left, `Cancel` and `Create` at the right,
+    // on one line. `Create` is added first, so Tab still reaches it first.
+    let line = egui::Rect::from_min_size(
+        form.cursor().min,
+        egui::vec2(form.available_width(), layout.button_height),
+    );
+    form.allocate_rect(line, Sense::hover());
+    let mut actions = form.new_child(
+        UiBuilder::new()
+            .max_rect(line)
+            .layout(egui::Layout::right_to_left(Align::Center)),
+    );
+    actions.spacing_mut().item_spacing.x = 8.0;
+    let create = theme::primary_action(
+        &mut actions,
+        new_worktree_control_id("create"),
+        "Create",
+        layout.button_height,
+        can_create,
+        theme::BG_HEADER,
+    );
+    if create.activated && can_create {
+        *command = Some(ScreenCommand::CreateWorktree);
+    }
+    let cancel = theme::secondary_action(
+        &mut actions,
+        new_worktree_control_id("cancel"),
+        "Cancel",
+        layout.button_height,
+        !busy,
+        theme::BG_HEADER,
+    );
+    if cancel.activated && !busy {
+        *command = Some(ScreenCommand::CloseNewWorktree);
+    }
+    if busy {
+        actions.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));
+    }
+    let path_rect = egui::Rect::from_min_max(
+        line.min,
+        egui::pos2(
+            (actions.min_rect().left() - 12.0).max(line.left()),
+            line.bottom(),
+        ),
+    );
+    let mut path_ui = form.new_child(
+        UiBuilder::new()
+            .max_rect(path_rect)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+    );
+    path_ui.spacing_mut().item_spacing.x = 8.0;
+    path_ui.label(theme::micro("Path"));
     let shown = path.map_or_else(
         || "—".to_owned(),
         |path| sanitize_display(&path.display().to_string(), 900),
     );
     let path_font = FontId::monospace(11.0);
-    let path_width = form.available_width();
-    let text = middle_ellipsized(&form, &shown, &path_font, path_width);
-    form.label(
-        RichText::new(text)
-            .font(path_font)
-            .color(theme::TEXT_SECONDARY),
-    )
-    .on_hover_text(shown);
-    form.add_space(4.0);
-    form.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let create = theme::primary_action(
-            ui,
-            new_worktree_control_id("create"),
-            "Create",
-            layout.button_height,
-            can_create,
-            theme::BG_HEADER,
-        );
-        if create.activated && can_create {
-            *command = Some(ScreenCommand::CreateWorktree);
-        }
-        if busy {
-            ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));
-        }
-        let cancel = theme::ghost_action_with(
-            ui,
-            new_worktree_control_id("cancel"),
-            "Cancel",
-            false,
-            layout.button_height,
-            theme::BG_HEADER,
-            !busy,
-        );
-        if cancel.activated && !busy {
-            *command = Some(ScreenCommand::CloseNewWorktree);
-        }
-    });
+    let path_width = path_ui.available_width();
+    let text = middle_ellipsized(&path_ui, &shown, &path_font, path_width);
+    path_ui
+        .label(
+            RichText::new(text)
+                .font(path_font)
+                .color(theme::TEXT_SECONDARY),
+        )
+        .on_hover_text(shown);
 }
+
+/// The widest the New worktree `Branch` field grows.
+const NEW_WORKTREE_NAME_WIDTH: f32 = 260.0;
+
+/// The widest the New worktree `From` control grows.
+const NEW_WORKTREE_BASE_WIDTH: f32 = 220.0;
+
+/// The height of the New worktree `Branch` field and `From` control.
+const NEW_WORKTREE_FIELD_HEIGHT: f32 = 26.0;
 
 fn launch_bar_ui(
     model: &mut AppModel,

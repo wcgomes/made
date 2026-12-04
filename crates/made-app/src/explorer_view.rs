@@ -4251,7 +4251,7 @@ fn explorer_card_ui(
     native_backdrop: bool,
     layout: &theme::Layout,
     mut ops: Option<&mut OpsFrame<'_>>,
-    mut discard: Option<&mut DiscardFrame<'_>>,
+    discard: Option<&mut DiscardFrame<'_>>,
 ) -> ExplorerCardResult {
     let mut result = ExplorerCardResult::default();
     // Allocate the whole card so the resizable split panel does not
@@ -4269,19 +4269,7 @@ fn explorer_card_ui(
     let icon_extent = theme::icon_action_extent(24.0);
     // The name stops before the gap and both 24×24 icons. A character
     // estimate cannot do that: wide glyphs would paint into the icons.
-    // `Undo all changes` sits before the view icons while a row offers Undo,
-    // and the head line stops before it as it does before them.
-    let undo_all = show_icon
-        && view.git_open
-        && discard
-            .as_deref()
-            .is_some_and(|frame| frame.state.undo_all_shown());
-    let undo_all_reserve = if undo_all {
-        icon_extent + HEADER_ICON_GAP
-    } else {
-        0.0
-    };
-    let icon_reserve = header_icon_reserve(icon_extent, spacing, show_icon) + undo_all_reserve;
+    let icon_reserve = header_icon_reserve(icon_extent, spacing, show_icon);
     let left_rect = egui::Rect::from_min_max(
         content.min,
         egui::pos2(
@@ -4335,7 +4323,6 @@ fn explorer_card_ui(
             spacing,
             icon_extent,
             show_icon,
-            undo_all_reserve,
         );
         if name_width >= 1.0 {
             let name_left = left.min_rect().right() + spacing;
@@ -4380,30 +4367,6 @@ fn explorer_card_ui(
             },
         ) {
             result.switch = Some(switch);
-        }
-    }
-    if undo_all {
-        if let Some(frame) = discard.as_deref_mut() {
-            let extent = icon_extent;
-            let rect = egui::Rect::from_min_size(
-                egui::pos2(
-                    content.right() - extent * 3.0 - HEADER_ICON_GAP * 2.0,
-                    content.top(),
-                ),
-                egui::vec2(extent, content.height()),
-            );
-            let mut undo_ui = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(rect)
-                    .layout(egui::Layout::right_to_left(Align::Center)),
-            );
-            frame.state.undo_all_ui(
-                &mut undo_ui,
-                &frame.ids,
-                extent,
-                theme::explorer_header_glass(native_backdrop),
-                frame.gate_busy,
-            );
         }
     }
     theme::paint_card_border(ui, card_rect, layout);
@@ -5211,16 +5174,20 @@ fn git_body_ui(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
+            let mut first_group = true;
             for (group_index, group) in body.groups.iter().enumerate() {
                 if group.rows.is_empty() {
                     continue;
                 }
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!("{} ({})", group.title, group.rows.len()))
-                        .font(FontId::proportional(10.5))
-                        .color(theme::TEXT_TERTIARY),
-                );
+                let title = RichText::new(format!("{} ({})", group.title, group.rows.len()))
+                    .font(FontId::proportional(10.5))
+                    .color(theme::TEXT_TERTIARY);
+                if std::mem::take(&mut first_group) {
+                    group_header_with_undo_all(ui, title, discard.as_deref_mut());
+                } else {
+                    ui.label(title);
+                }
                 for (row_index, row) in group.rows.iter().enumerate() {
                     if git_row_ui(
                         ui,
@@ -5237,6 +5204,49 @@ fn git_body_ui(
         result.git_row = Some(clicked);
     }
 }
+
+/// The first group's title, as a 24-point line that carries `Undo all
+/// changes` at its right while a row offers Undo, in the column of the rows'
+/// own Undo buttons.
+fn group_header_with_undo_all(
+    ui: &mut Ui,
+    title: RichText,
+    discard: Option<&mut DiscardFrame<'_>>,
+) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
+    let mut label = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+    );
+    label.label(title);
+    let Some(frame) = discard else {
+        return;
+    };
+    // The rows' Undo ends where their status dot's gap starts.
+    let extent = theme::icon_action_extent(24.0);
+    let right = rect.right() - GIT_ROW_CONTROLS_INSET;
+    let button = egui::Rect::from_min_max(
+        egui::pos2(right - extent, rect.top()),
+        egui::pos2(right, rect.bottom()),
+    );
+    let mut undo_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(button)
+            .layout(egui::Layout::right_to_left(Align::Center)),
+    );
+    frame.state.undo_all_ui(
+        &mut undo_ui,
+        &frame.ids,
+        extent,
+        theme::BG_CARD,
+        frame.gate_busy,
+    );
+}
+
+/// From a git row's right edge to the right edge of its Undo controls: the
+/// status dot's 8-point inset, its 6-point width and the 6-point gap.
+const GIT_ROW_CONTROLS_INSET: f32 = 8.0 + 3.0 + 3.0 + 6.0;
 
 fn git_row_ui(
     ui: &mut Ui,
@@ -5276,7 +5286,7 @@ fn git_row_ui(
     let dot_center = egui::pos2(rect.right() - 8.0 - 3.0, rect.center().y);
     let relative = sanitize_display(&row.name, 240);
     let text_left = rect.left() + 28.0;
-    let mut text_right = dot_center.x - 3.0 - 6.0;
+    let mut text_right = rect.right() - GIT_ROW_CONTROLS_INSET;
     let name_color = if row.selected {
         theme::TEXT_PRIMARY
     } else {
@@ -6160,9 +6170,8 @@ fn root_name_width(
     spacing: f32,
     icon_extent: f32,
     show_icon: bool,
-    extra_reserve: f32,
 ) -> f32 {
-    let reserve = header_icon_reserve(icon_extent, spacing, show_icon) + extra_reserve;
+    let reserve = header_icon_reserve(icon_extent, spacing, show_icon);
     let name_left = label_right + spacing;
     let name_right = content_right - reserve;
     (name_right - name_left).max(0.0)
@@ -7703,11 +7712,11 @@ mod tests {
 
     #[test]
     fn root_name_width_stops_before_the_icon_and_its_gap() {
-        let width = root_name_width(80.0, 200.0, 8.0, 24.0, true, 0.0);
+        let width = root_name_width(80.0, 200.0, 8.0, 24.0, true);
         assert_eq!(width, 200.0 - 52.0 - 8.0 - 80.0 - 8.0);
         assert!(width + 80.0 + 8.0 <= 200.0 - 52.0 - 8.0);
-        assert_eq!(root_name_width(80.0, 200.0, 8.0, 24.0, false, 0.0), 112.0);
-        assert_eq!(root_name_width(190.0, 200.0, 8.0, 24.0, true, 0.0), 0.0);
+        assert_eq!(root_name_width(80.0, 200.0, 8.0, 24.0, false), 112.0);
+        assert_eq!(root_name_width(190.0, 200.0, 8.0, 24.0, true), 0.0);
     }
 
     #[test]

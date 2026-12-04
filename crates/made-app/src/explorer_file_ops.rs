@@ -3339,80 +3339,93 @@ impl ExplorerFileOps {
         ];
         let mut confirm = false;
         let mut cancel = false;
-        let modal = egui::Modal::new(scope.with("file-op-dialog-modal")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.label(
-                RichText::new(&text.title)
-                    .font(FontId::proportional(13.5))
-                    .color(theme::TEXT_PRIMARY),
-            );
-            for line in &text.lines {
-                ui.add(egui::Label::new(theme::micro(line.clone())).wrap());
-            }
-            // The spinner's place is kept when it goes, so nothing below moves.
-            let (spinner, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
-            if matches!(
-                stage,
-                DeleteStage::Probing | DeleteStage::Determining | DeleteStage::Working
-            ) {
-                ui.put(
-                    spinner,
-                    egui::Spinner::new().size(12.0).color(theme::ACCENT),
+        let modal = egui::Modal::new(scope.with("file-op-dialog-modal"))
+            .frame(theme::floating_frame())
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(
+                    RichText::new(&text.title)
+                        .font(FontId::proportional(13.5))
+                        .color(theme::TEXT_PRIMARY),
                 );
-            }
-            // The keyboard stays in the dialog. A permanent deletion starts on
-            // Cancel; the others on the action they offer.
-            let initial = match (stage, text.confirm) {
-                (DeleteStage::Permanent, _) | (_, None) => ids[1],
-                _ => ids[0],
-            };
-            if refocus
-                || !ids
-                    .iter()
-                    .any(|id| ctx.memory(|memory| memory.has_focus(*id)))
-            {
-                ctx.memory_mut(|memory| memory.request_focus(initial));
-            }
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |row| {
-                row.spacing_mut().item_spacing.x = 8.0;
-                // The delete action has one place, as wide as the widest of
-                // them and empty while none is offered, so that `Cancel`
-                // beside it never moves and nothing appears under a pointer
-                // that was on it.
-                let width = delete_action_width(row);
-                let (slot, _) = row.allocate_exact_size(egui::vec2(width, 26.0), Sense::hover());
-                let acts = arming.paint(row, &(&text.title, &text.lines), slot, offered);
-                if let Some(label) = text.confirm {
-                    let mut place = row.new_child(
-                        UiBuilder::new()
-                            .max_rect(slot)
-                            .layout(egui::Layout::right_to_left(Align::Center)),
-                    );
-                    let action = if stage == DeleteStage::Permanent {
-                        theme::secondary_action(
-                            &mut place,
-                            ids[0],
-                            label,
-                            26.0,
-                            acts,
-                            theme::BG_CARD,
-                        )
-                    } else {
-                        theme::primary_action(&mut place, ids[0], label, 26.0, acts, theme::BG_CARD)
-                    };
-                    confirm = arming.confirms(&action.response);
+                for line in &text.lines {
+                    ui.add(egui::Label::new(theme::micro(line.clone())).wrap());
                 }
-                // While a delete runs the dialog can still be closed; the
-                // delete goes on and its result is a notice.
-                let label = if stage == DeleteStage::Working {
-                    "Close"
-                } else {
-                    "Cancel"
+                // The spinner's place is kept when it goes, so nothing below moves.
+                let (spinner, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                if matches!(
+                    stage,
+                    DeleteStage::Probing | DeleteStage::Determining | DeleteStage::Working
+                ) {
+                    ui.put(
+                        spinner,
+                        egui::Spinner::new().size(12.0).color(theme::ACCENT),
+                    );
+                }
+                // The keyboard stays in the dialog. A permanent deletion starts on
+                // Cancel; the others on the action they offer.
+                let initial = match (stage, text.confirm) {
+                    (DeleteStage::Permanent, _) | (_, None) => ids[1],
+                    _ => ids[0],
                 };
-                let action = theme::ghost_action(row, ids[1], label, false, 26.0, theme::BG_CARD);
-                cancel = fresh_press(&action.response).is_some();
+                if refocus
+                    || !ids
+                        .iter()
+                        .any(|id| ctx.memory(|memory| memory.has_focus(*id)))
+                {
+                    ctx.memory_mut(|memory| memory.request_focus(initial));
+                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |row| {
+                    row.spacing_mut().item_spacing.x = 8.0;
+                    // The delete action has one place, as wide as the widest
+                    // of them and empty while none is offered, and fills it,
+                    // so that `Cancel` sits right beside it, never moves, and
+                    // nothing appears under a pointer that was on it.
+                    let width = delete_action_width(row);
+                    let (slot, _) =
+                        row.allocate_exact_size(egui::vec2(width, 26.0), Sense::hover());
+                    let acts = arming.paint(row, &(&text.title, &text.lines), slot, offered);
+                    if let Some(label) = text.confirm {
+                        let mut place = row.new_child(
+                            UiBuilder::new()
+                                .max_rect(slot)
+                                .layout(egui::Layout::right_to_left(Align::Center)),
+                        );
+                        let action = if stage == DeleteStage::Permanent {
+                            theme::secondary_action_sized(
+                                &mut place,
+                                ids[0],
+                                label,
+                                width,
+                                26.0,
+                                acts,
+                                theme::BG_CARD,
+                            )
+                        } else {
+                            theme::primary_action_sized(
+                                &mut place,
+                                ids[0],
+                                label,
+                                width,
+                                26.0,
+                                acts,
+                                theme::BG_CARD,
+                            )
+                        };
+                        confirm = arming.confirms(&action.response);
+                    }
+                    // While a delete runs the dialog can still be closed; the
+                    // delete goes on and its result is a notice.
+                    let label = if stage == DeleteStage::Working {
+                        "Close"
+                    } else {
+                        "Cancel"
+                    };
+                    let action =
+                        theme::secondary_action(row, ids[1], label, 26.0, true, theme::BG_CARD);
+                    cancel = fresh_press(&action.response).is_some();
+                });
             });
-        });
         if modal.should_close() {
             cancel = true;
         }
