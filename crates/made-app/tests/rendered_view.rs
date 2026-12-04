@@ -130,6 +130,8 @@ impl Bench {
         };
         self.view.poll();
         let mut output = self.ctx.run_ui(raw, |ui| {
+            // The app decides this at the start of every frame.
+            made_app::theme::track_focus_visible(ui.ctx());
             let interactive = self.interactive;
             let produced = self.view.ui(ui, &RenderedParams { interactive });
             if produced.link.is_some() {
@@ -185,6 +187,8 @@ impl Bench {
 
     fn focus_view(&mut self) {
         let id = self.view.focus_id();
+        // As if Tab moved it there, so focus rings show.
+        made_app::theme::note_keyboard_focus(&self.ctx);
         self.ctx.memory_mut(|memory| memory.request_focus(id));
         self.frame(Vec::new());
         self.frame(Vec::new());

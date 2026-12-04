@@ -3005,11 +3005,12 @@ fn the_git_view_paints_the_question_in_the_row_with_check_and_cancel() {
     assert!(pane.text().contains("Delete new.txt permanently?"));
 }
 
-/// `Undo all changes shown before the view icons only while a row offers Undo`,
-/// `the head line truncating before it with its hover text kept`.
+/// `Undo all changes shown on the first group's line only while a row offers
+/// Undo`, `the header keeping only the view icons`.
 #[test]
-fn undo_all_shows_before_the_view_icons_only_while_a_row_offers_undo() {
-    if app_harness::isolated("undo_all_shows_before_the_view_icons_only_while_a_row_offers_undo") {
+fn undo_all_shows_on_the_first_group_line_only_while_a_row_offers_undo() {
+    if app_harness::isolated("undo_all_shows_on_the_first_group_line_only_while_a_row_offers_undo")
+    {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -3037,8 +3038,12 @@ fn undo_all_shows_before_the_view_icons_only_while_a_row_offers_undo() {
     let explorer_icon = pane.h.response(scope.with("explorer-view")).rect;
     let source_icon = pane.h.response(scope.with("source-control")).rect;
     assert!(
-        button.right() <= explorer_icon.left() - 3.0,
-        "immediately before the Explorer icon: {button:?} {explorer_icon:?}"
+        button.top() >= explorer_icon.bottom(),
+        "in the list, below the header: {button:?} {explorer_icon:?}"
+    );
+    assert!(
+        button.right() <= source_icon.right() - 8.0,
+        "in the column of the rows' Undo, before the status dots: {button:?} {source_icon:?}"
     );
     assert!(explorer_icon.right() <= source_icon.left());
     let names = pane.click_names_of(ids.undo_all());
@@ -3052,9 +3057,9 @@ fn undo_all_shows_before_the_view_icons_only_while_a_row_offers_undo() {
     );
     pane.key(Key::Escape, Modifiers::NONE);
 
-    // The head line stops before it and keeps its hover text.
+    // The head line no longer stops for it and keeps its hover text.
     let head = pane.h.response(pane.h.pane.branch_ids().head()).rect;
-    assert!(head.right() <= button.left(), "{head:?} before {button:?}");
+    assert!(head.bottom() <= button.top(), "{head:?} above {button:?}");
     let position = head.center();
     pane.frame(vec![egui::Event::PointerMoved(position)]);
     for _ in 0..4 {

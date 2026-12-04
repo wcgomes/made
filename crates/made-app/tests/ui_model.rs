@@ -470,6 +470,8 @@ impl Headless {
     }
 
     fn focus(&mut self, id: egui::Id) {
+        // As if Tab moved it there, so focus rings show.
+        made_app::theme::note_keyboard_focus(&self.ctx);
         self.ctx.memory_mut(|memory| memory.request_focus(id));
         // One pass registers focus; a second lets the widget install its
         // arrow-key focus-lock filter before any test key is injected.
@@ -12262,7 +12264,7 @@ fn launch_buttons_share_one_quiet_style() {
             headless.render_events(vec![egui::Event::PointerMoved(away)]);
             headless.render_events(vec![pointer_button(away, false)]);
         }
-        // Keyboard focus: the 2px gap and 2px FOCUS ring.
+        // Keyboard focus: the 2px gap and 1.5px FOCUS ring.
         let terminal = headless.response(launch_id(LaunchKind::Terminal)).rect;
         headless.focus(launch_id(LaunchKind::Terminal));
         let focused = headless.render();
@@ -12275,9 +12277,9 @@ fn launch_buttons_share_one_quiet_style() {
         assert!(
             rings
                 .iter()
-                .any(|ring| (ring.stroke.width - 2.0).abs() < 0.01
+                .any(|ring| (ring.stroke.width - 1.5).abs() < 0.01
                     && (ring.rect.left() - (terminal.left() - 3.0)).abs() < 0.5),
-            "2px gap and 2px FOCUS ring: {rings:?}"
+            "2px gap and 1.5px FOCUS ring: {rings:?}"
         );
         // Left/Right move between launch buttons.
         headless.press_key(egui::Key::ArrowRight);

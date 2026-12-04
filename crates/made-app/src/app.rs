@@ -2457,6 +2457,7 @@ impl AppModel {
         // replaced it (only a pass's start does).
         crate::render::font_atlas_generation(ui.ctx());
         self.apply_focus_reset(ui.ctx());
+        theme::track_focus_visible(ui.ctx());
         self.ui_frames = self.ui_frames.saturating_add(1);
         if !self.theme_ready {
             theme::install(ui.ctx());

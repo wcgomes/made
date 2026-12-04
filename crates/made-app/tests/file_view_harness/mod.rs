@@ -88,6 +88,8 @@ impl PaneHarness {
         let raw = self.raw(events);
         let mut action = PreviewUiAction::None;
         let mut output = self.ctx.run_ui(raw, |ui| {
+            // The app decides this at the start of every frame.
+            made_app::theme::track_focus_visible(ui.ctx());
             action = self.pane.preview_ui(ui, &mut self.log, &self.layout);
         });
         self.last_action = action;
@@ -286,6 +288,8 @@ impl AppHarness {
     }
 
     pub fn focus(&mut self, id: egui::Id) {
+        // As if Tab moved it there, so focus rings show.
+        made_app::theme::note_keyboard_focus(&self.ctx);
         self.ctx.memory_mut(|memory| memory.request_focus(id));
         self.settle();
     }

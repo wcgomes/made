@@ -1899,7 +1899,7 @@ impl DiscardIds {
         self.scope.with(("discard-dismiss", row))
     }
 
-    /// The `Undo all changes` action of the explorer header.
+    /// The `Undo all changes` action of the git view's first group line.
     pub fn undo_all(&self) -> egui::Id {
         self.scope.with("discard-undo-all")
     }
@@ -2160,7 +2160,7 @@ impl Discards {
         }
     }
 
-    /// Whether the header action is shown: a row offers Undo, or an Undo all
+    /// Whether the Undo all action is shown: a row offers Undo, or an Undo all
     /// is running.
     pub fn undo_all_shown(&self) -> bool {
         RowView::any_undo(&self.rows) || self.undo_all_running()
@@ -3047,8 +3047,8 @@ impl Discards {
         paint
     }
 
-    /// The `Undo all changes` action of the explorer header, shown only while a
-    /// row offers Undo. Returns whether it opened the dialog.
+    /// The `Undo all changes` action on the git view's first group line, shown
+    /// only while a row offers Undo. Returns whether it opened the dialog.
     pub fn undo_all_ui(
         &mut self,
         ui: &mut Ui,

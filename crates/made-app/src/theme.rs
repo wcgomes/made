@@ -847,8 +847,89 @@ pub fn floating_frame() -> Frame {
         .shadow(SHADOW_FLOAT)
 }
 
-/// Paint the standard two-stage focus ring.
+/// Where [`track_focus_visible`] keeps its state in the context's temp data.
+fn focus_visible_id() -> egui::Id {
+    egui::Id::unique("made-focus-visible")
+}
+
+/// What [`track_focus_visible`] remembers between frames.
+#[derive(Clone, Copy, Default)]
+struct FocusVisible {
+    /// Focus rings are painted.
+    visible: bool,
+    /// Frames left in which a focus change counts as made by a navigation key.
+    nav_frames: u8,
+    /// The widget that had focus last frame.
+    last: Option<egui::Id>,
+}
+
+/// Decide, once per frame before any widget, whether focus rings are shown.
+///
+/// Like the web's `:focus-visible`: a ring shows only on a widget that got
+/// focus from Tab, Shift+Tab or an arrow key. Focus that the app sets (a
+/// dialog or form opening) or that a click gives shows none, and a pointer
+/// press hides the ring until the keyboard moves focus again.
+pub fn track_focus_visible(ctx: &egui::Context) {
+    let (nav, pointer) = ctx.input(|input| {
+        let nav = input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Tab
+                        | egui::Key::ArrowUp
+                        | egui::Key::ArrowDown
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        (nav, input.pointer.any_pressed())
+    });
+    let focused = ctx.memory(egui::Memory::focused);
+    ctx.data_mut(|data| {
+        let state = data.get_temp_mut_or_default::<FocusVisible>(focus_visible_id());
+        if nav {
+            // egui moves Tab focus at the end of the frame, so the change
+            // shows up one frame after the key.
+            state.nav_frames = 2;
+        }
+        if state.last != focused {
+            state.visible = state.nav_frames > 0 && focused.is_some();
+            state.last = focused;
+        }
+        if pointer {
+            state.visible = false;
+        }
+        state.nav_frames = state.nav_frames.saturating_sub(1);
+    });
+}
+
+/// Count the next focus change as one the keyboard made, and show focus
+/// rings now: for focus that code moves in answer to a key egui does not
+/// count, or that a test gives as if by the keyboard.
+pub fn note_keyboard_focus(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        let state = data.get_temp_mut_or_default::<FocusVisible>(focus_visible_id());
+        state.visible = true;
+        state.nav_frames = 2;
+    });
+}
+
+/// Whether focus rings are shown this frame; see [`track_focus_visible`].
+pub fn focus_visible(ctx: &egui::Context) -> bool {
+    ctx.data(|data| {
+        data.get_temp::<FocusVisible>(focus_visible_id())
+            .is_some_and(|state| state.visible)
+    })
+}
+
+/// Paint the standard two-stage focus ring, only while focus rings are shown.
 pub fn paint_focus_ring(ui: &Ui, rect: egui::Rect, radius: impl Into<CornerRadius>, gap: Color32) {
+    if !focus_visible(ui.ctx()) {
+        return;
+    }
     let radius = radius.into();
     let painter = ui.painter();
     painter.rect_stroke(
@@ -860,17 +941,21 @@ pub fn paint_focus_ring(ui: &Ui, rect: egui::Rect, radius: impl Into<CornerRadiu
     painter.rect_stroke(
         rect.expand(3.0),
         radius,
-        Stroke::new(2.0, FOCUS),
+        Stroke::new(1.5, FOCUS),
         StrokeKind::Outside,
     );
 }
 
-/// Paint a 1.5px focus ring inside a clipped custom row.
+/// Paint a 1.5px focus ring inside a clipped custom row, only while focus
+/// rings are shown.
 pub fn paint_inside_focus_ring(
     painter: &egui::Painter,
     rect: egui::Rect,
     radius: impl Into<CornerRadius>,
 ) {
+    if !focus_visible(painter.ctx()) {
+        return;
+    }
     painter.rect_stroke(
         rect.shrink(1.0),
         radius,
@@ -1183,7 +1268,7 @@ pub fn row_segmented(
         );
     }
     for (rect, response) in &segments {
-        if response.has_focus() {
+        if response.has_focus() && focus_visible(ui.ctx()) {
             let ring = egui::Rect::from_min_max(
                 egui::pos2(rect.left(), box_rect.top()),
                 egui::pos2(rect.right(), box_rect.bottom()),
@@ -1945,7 +2030,7 @@ fn launch_button_padding(height: f32) -> (f32, f32) {
 
 /// One Open workspace launch button: radius 6, `height` tall, a 16px leading
 /// mark and a label, painted with [`launch_button_colors`] and the 2px gap
-/// plus 2px `FOCUS` ring on keyboard focus. A disabled button keeps the shape
+/// plus 1.5px `FOCUS` ring on keyboard focus. A disabled button keeps the shape
 /// at reduced opacity and shows `tooltip` as the reason.
 pub(crate) fn launch_action(
     ui: &mut Ui,
@@ -2089,11 +2174,24 @@ pub fn primary_action(
     enabled: bool,
     gap: Color32,
 ) -> ActionResponse {
+    primary_action_sized(ui, id, label, 0.0, height, enabled, gap)
+}
+
+/// [`primary_action`] at least `min_width` wide, its label centered.
+pub fn primary_action_sized(
+    ui: &mut Ui,
+    id: egui::Id,
+    label: &str,
+    min_width: f32,
+    height: f32,
+    enabled: bool,
+    gap: Color32,
+) -> ActionResponse {
     filled_action(
         ui,
         id,
         label,
-        height,
+        egui::vec2(min_width, height),
         ButtonColors {
             rest: if enabled {
                 ACCENT
@@ -2194,11 +2292,24 @@ pub fn secondary_action(
     enabled: bool,
     gap: Color32,
 ) -> ActionResponse {
+    secondary_action_sized(ui, id, label, 0.0, height, enabled, gap)
+}
+
+/// [`secondary_action`] at least `min_width` wide, its label centered.
+pub fn secondary_action_sized(
+    ui: &mut Ui,
+    id: egui::Id,
+    label: &str,
+    min_width: f32,
+    height: f32,
+    enabled: bool,
+    gap: Color32,
+) -> ActionResponse {
     filled_action(
         ui,
         id,
         label,
-        height,
+        egui::vec2(min_width, height),
         ButtonColors {
             rest: if enabled { BG_ELEVATED } else { BG_CARD },
             hover: if enabled { BG_HOVER } else { BG_CARD },
@@ -2228,7 +2339,7 @@ pub fn quiet_secondary_action(
         ui,
         id,
         label,
-        height,
+        egui::vec2(0.0, height),
         ButtonColors {
             rest: if enabled { BG_ELEVATED } else { BG_CARD },
             hover: if enabled { BG_HOVER } else { BG_CARD },
@@ -2245,11 +2356,12 @@ pub fn quiet_secondary_action(
     )
 }
 
+/// `size` is the least width and the height.
 fn filled_action(
     ui: &mut Ui,
     id: egui::Id,
     label: &str,
-    height: f32,
+    size: egui::Vec2,
     colors: ButtonColors,
     gap: Color32,
     enabled: bool,
@@ -2260,9 +2372,9 @@ fn filled_action(
         .layout_no_wrap(label.to_owned(), font.clone(), colors.text)
         .size()
         .x;
-    let width = (text_width + 20.0).max(28.0);
+    let width = (text_width + 20.0).max(28.0).max(size.x);
     let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(width, height.max(24.0)), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(width, size.y.max(24.0)), egui::Sense::hover());
     let response = ui.interact(rect, id, egui::Sense::click());
     let hovered = enabled && response.hovered();
     let down = hovered && ui.ctx().input(|input| input.pointer.any_down());
