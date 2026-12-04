@@ -230,6 +230,8 @@ impl GitPane {
 
     fn focus(&mut self, id: egui::Id) {
         self.settle();
+        // As if Tab moved it there, so focus rings show.
+        made_app::theme::note_keyboard_focus(&self.h.ctx);
         self.h.ctx.memory_mut(|memory| memory.request_focus(id));
         self.settle();
     }
