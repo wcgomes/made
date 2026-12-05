@@ -158,6 +158,8 @@ pub enum MenuItem {
     NewFolder,
     /// Copy the path of the row.
     CopyPath,
+    /// Make a folder row the current directory of the tab's shell.
+    SetTerminalFolder,
     /// Rename the row.
     Rename,
     /// Delete the row, or every selected row.
@@ -172,6 +174,7 @@ impl MenuItem {
             Self::NewFile => "New File",
             Self::NewFolder => "New Folder",
             Self::CopyPath => "Copy Path",
+            Self::SetTerminalFolder => "Set as terminal folder",
             Self::Rename => "Rename",
             Self::Delete => "Delete",
         }
@@ -180,13 +183,13 @@ impl MenuItem {
     /// Whether the item changes nothing, so it is offered even where file
     /// operations are not.
     const fn is_read_only(self) -> bool {
-        matches!(self, Self::CopyPath)
+        matches!(self, Self::CopyPath | Self::SetTerminalFolder)
     }
 
     /// The keyboard shortcut hint shown beside the label.
     const fn hint(self) -> &'static str {
         match self {
-            Self::NewFile | Self::NewFolder | Self::CopyPath => "",
+            Self::NewFile | Self::NewFolder | Self::CopyPath | Self::SetTerminalFolder => "",
             Self::Rename => "F2",
             Self::Delete => {
                 if matches!(PlatformFamily::current(), PlatformFamily::MacOs) {
@@ -216,6 +219,17 @@ pub fn menu_items(target: &OpsTarget) -> &'static [MenuItem] {
         OpsTarget::Empty => &[MenuItem::NewFile, MenuItem::NewFolder],
     }
 }
+
+/// The items of a folder row's menu while the tab's terminal is a running
+/// shell: [`menu_items`] after `Set as terminal folder`.
+const FOLDER_ROW_WITH_TERMINAL: [MenuItem; 6] = [
+    MenuItem::SetTerminalFolder,
+    MenuItem::NewFile,
+    MenuItem::NewFolder,
+    MenuItem::CopyPath,
+    MenuItem::Rename,
+    MenuItem::Delete,
+];
 
 /// The folder New File and New Folder create in: a folder row's own folder, a
 /// file or symlink row's folder, or the root from the empty area.
@@ -824,6 +838,8 @@ pub struct MenuState {
     focus_pending: bool,
     /// The frame the menu was first painted in.
     opened_frame: Option<u64>,
+    /// `Set as terminal folder` was offered when the menu opened.
+    terminal_folder: bool,
 }
 
 impl MenuState {
@@ -836,7 +852,13 @@ impl MenuState {
     /// The items it offers.
     #[must_use]
     pub fn items(&self) -> &'static [MenuItem] {
-        menu_items(&self.target)
+        match &self.target {
+            OpsTarget::Row {
+                kind: EntryKind::Directory,
+                ..
+            } if self.terminal_folder => &FOLDER_ROW_WITH_TERMINAL,
+            target => menu_items(target),
+        }
     }
 }
 
@@ -1171,6 +1193,11 @@ pub struct ExplorerFileOps {
     /// Why file operations are not offered, when the server's helper cannot
     /// run them. The menu says so and nothing starts.
     unavailable: Option<&'static str>,
+    /// A folder row's menu offers `Set as terminal folder`: the tab's
+    /// terminal is a running shell. The owner sets it every frame.
+    terminal_folder_offered: bool,
+    /// The folder `Set as terminal folder` chose, for the owner to take.
+    terminal_folder: Option<PathBuf>,
 }
 
 /// One operation for the server to run. Paths are the display paths of the
@@ -1393,6 +1420,8 @@ impl ExplorerFileOps {
             remote_jobs: Vec::new(),
             remote_work: std::collections::HashMap::new(),
             unavailable: None,
+            terminal_folder_offered: false,
+            terminal_folder: None,
         }
     }
 
@@ -1523,6 +1552,7 @@ impl ExplorerFileOps {
         self.pauses.clear();
         self.keyboard_menu_row = None;
         self.autoscroll = 0.0;
+        self.terminal_folder = None;
     }
 
     /// Closes the menu, the field and the drag, but keeps a notice and an
@@ -1671,7 +1701,19 @@ impl ExplorerFileOps {
             focus: 0,
             focus_pending: true,
             opened_frame: None,
+            terminal_folder: self.terminal_folder_offered,
         });
+    }
+
+    /// Whether a folder row's menu offers `Set as terminal folder`.
+    pub fn set_terminal_folder_offered(&mut self, offered: bool) {
+        self.terminal_folder_offered = offered;
+    }
+
+    /// The folder `Set as terminal folder` chose: a local path, or a remote
+    /// row's display path.
+    pub fn take_terminal_folder(&mut self) -> Option<PathBuf> {
+        self.terminal_folder.take()
     }
 
     /// Closes the context menu.
@@ -3150,6 +3192,11 @@ impl OpsFrame<'_> {
                 if let OpsTarget::Row { path, .. } = target {
                     ctx.copy_text(self.ops.path_text(&path));
                     self.ops.restore_tree_focus = true;
+                }
+            }
+            MenuItem::SetTerminalFolder => {
+                if let OpsTarget::Row { path, .. } = target {
+                    self.ops.terminal_folder = Some(path);
                 }
             }
         }

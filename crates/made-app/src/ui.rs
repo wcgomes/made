@@ -3173,6 +3173,8 @@ struct WorkspaceTabInfo {
     /// The integration that brands the tab: its label, mark and dots.
     brand: Option<TabBrand>,
     sessions: Vec<SessionActivity>,
+    /// What the tab's context menu can open in the tab's folder.
+    launch_kinds: Vec<crate::open_workspace::LaunchKind>,
 }
 
 /// Center of the SSH host badge: the bottom-right of the leading icon slot.
@@ -3373,6 +3375,7 @@ fn workspace_tab_info(id: WorkspaceId, workbench: &Workbench) -> WorkspaceTabInf
         }),
         brand,
         sessions,
+        launch_kinds: Vec::new(),
     }
 }
 
@@ -3738,7 +3741,11 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
     let tabs: Vec<WorkspaceTabInfo> = slots
         .iter()
         .flat_map(Slot::members)
-        .filter_map(|id| Some(workspace_tab_info(*id, model.workspace(*id)?)))
+        .filter_map(|id| {
+            let mut tab = workspace_tab_info(*id, model.workspace(*id)?);
+            tab.launch_kinds = model.tab_launch_kinds(*id);
+            Some(tab)
+        })
         .collect();
     let views: Vec<SlotView> = slots
         .iter()
@@ -4146,6 +4153,16 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
     if let Some(id) = frame.activate {
         model.switch_workspace(id);
     }
+    if let Some((id, kind)) = frame.launch {
+        if let Err(error) = model.launch_from_tab(id, kind) {
+            if let Some(workbench) = model.workspace_mut(id) {
+                workbench
+                    .diag
+                    .log_mut()
+                    .record(crate::diagnostics::LogLevel::Warn, error);
+            }
+        }
+    }
     if let Some(id) = frame.close {
         model.close_workspace(id);
     }
@@ -4281,6 +4298,12 @@ pub fn tab_menu_ungroup_id() -> egui::Id {
     egui::Id::unique("made-tab-menu-ungroup")
 }
 
+/// Stable id of the tab context menu item that opens `kind` in the tab's
+/// folder.
+pub fn tab_menu_launch_id(kind: crate::open_workspace::LaunchKind) -> egui::Id {
+    egui::Id::unique(("made-tab-menu-launch", launch_key(kind)))
+}
+
 /// The widget id of a slot's tab: a plain tab keeps its workspace id.
 pub fn tab_slot_id(slot: &Slot) -> egui::Id {
     match slot {
@@ -4414,6 +4437,7 @@ struct StripFrame {
     close: Option<WorkspaceId>,
     remove_from_group: Option<WorkspaceId>,
     ungroup: Option<GroupId>,
+    launch: Option<(WorkspaceId, crate::open_workspace::LaunchKind)>,
     drag_started: Option<DragStart>,
     drag_stopped: Option<DragSource>,
 }
@@ -4934,16 +4958,20 @@ fn keep_group_focus(ctx: &egui::Context, group: GroupId) {
     ctx.data_mut(|data| data.insert_temp(group_refocus_id(), group_tab_id(group)));
 }
 
-/// The context menu of a group tab or member icon, opened by secondary click,
+/// The context menu of a tab or group member icon, opened by secondary click,
 /// the Menu key or Shift+F10 on the focused element. A primary click neither
 /// opens nor toggles it. A pointer-opened menu stays where it opened; one
-/// opened by keyboard anchors to the widget.
-fn group_context_menu(
+/// opened by keyboard anchors to the widget. It opens a Terminal or a detected
+/// TUI in the tab's folder and, in a group, removes the member or ungroups.
+fn tab_context_menu(
     response: &egui::Response,
-    member: WorkspaceId,
-    group: GroupId,
+    tab: &WorkspaceTabInfo,
+    group: Option<GroupId>,
     frame: &mut StripFrame,
 ) {
+    if tab.launch_kinds.is_empty() && group.is_none() {
+        return;
+    }
     let keyboard = response.has_focus()
         && response.ctx.input(|input| {
             input.events.iter().any(|event| {
@@ -4984,21 +5012,52 @@ fn group_context_menu(
     };
     popup.show(|ui| {
         ui.set_min_width(148.0);
-        for (id, label, chosen) in [
-            (tab_menu_remove_id(), "Remove from group", 0),
-            (tab_menu_ungroup_id(), "Ungroup", 1),
-        ] {
-            let item = theme::ghost_action(ui, id, label, false, 26.0, theme::BG_CARD);
-            if item.activated {
-                match chosen {
-                    0 => frame.remove_from_group = Some(member),
-                    _ => frame.ungroup = Some(group),
+        if let Some(group) = group {
+            for (id, label, chosen) in [
+                (tab_menu_remove_id(), "Remove from group", 0),
+                (tab_menu_ungroup_id(), "Ungroup", 1),
+            ] {
+                let item = theme::ghost_action(ui, id, label, false, 26.0, theme::BG_CARD);
+                if item.activated {
+                    match chosen {
+                        0 => frame.remove_from_group = Some(tab.id),
+                        _ => frame.ungroup = Some(group),
+                    }
+                    ui.close();
                 }
+            }
+        }
+        let caption = (!tab.launch_kinds.is_empty())
+            .then(|| theme::menu_section_caption(ui, TAB_MENU_OPEN_CAPTION));
+        for kind in &tab.launch_kinds {
+            let leading = match kind {
+                crate::open_workspace::LaunchKind::Terminal => {
+                    theme::MenuLeading::Glyph(theme::IconGlyph::Terminal)
+                }
+                crate::open_workspace::LaunchKind::Tui(tui) => mark_leading(tui.descriptor().mark),
+            };
+            let name = format!("Open {} in current path", kind.label());
+            let item = theme::menu_action(
+                ui,
+                tab_menu_launch_id(*kind),
+                leading,
+                (kind.label(), &name),
+                26.0,
+                theme::BG_CARD,
+            );
+            if item.activated {
+                frame.launch = Some((tab.id, *kind));
                 ui.close();
             }
         }
+        if let Some(end) = caption {
+            theme::paint_menu_section_rule(ui, end);
+        }
     });
 }
+
+/// The caption over the tab context menu's Terminal and TUI items.
+const TAB_MENU_OPEN_CAPTION: &str = "Open in current path";
 
 /// Paint a tab's leading icon: the program mark or the terminal glyph, and the
 /// SSH host badge on a remote tab. `cutout` is the fill behind the badge.
@@ -5314,7 +5373,7 @@ fn member_icon_ui(
             keep_group_focus(ui.ctx(), group);
         }
     }
-    group_context_menu(&response, tab.id, group, frame);
+    tab_context_menu(&response, tab, Some(group), frame);
     response.on_hover_text(member_icon_tooltip(tab, summary.as_deref()));
 }
 
@@ -5584,9 +5643,7 @@ fn workspace_tab_ui(
     } else {
         response
     };
-    if let Some(group) = group {
-        group_context_menu(&tab_response, tab.id, group, frame);
-    }
+    tab_context_menu(&tab_response, tab, group, frame);
     let keyboard = keyboard_activation(ui, &tab_response);
     let close_keyboard = keyboard_activation(ui, &close_response);
     if tab_response.has_focus()
@@ -5898,9 +5955,18 @@ impl Workbench {
                                 .id_salt(("made-explorer-content", self.pane_id())),
                         );
                         content_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                        let terminal_folder_offered = self.terminal_folder_offered();
                         if let Some(explorer) = explorer.as_mut() {
                             explorer.set_native_backdrop_applied(native_backdrop_applied);
+                            explorer
+                                .file_ops_mut()
+                                .set_terminal_folder_offered(terminal_folder_offered);
                             explorer.tree_ui(&mut content_ui, self.diag.log_mut(), layout);
+                            if let Some(folder) = explorer.file_ops_mut().take_terminal_folder() {
+                                if self.set_terminal_folder(&folder) {
+                                    self.request_terminal_focus(ui.ctx());
+                                }
+                            }
                         } else if self.is_remote() {
                             let root = self.remote_path_label().and_then(|path| {
                                 made_remote::protocol::RemotePath::new(path.into_bytes()).ok()
@@ -5917,6 +5983,11 @@ impl Workbench {
                                 Vec::new()
                             };
                             self.apply_remote_actions(ui.ctx(), actions);
+                            if let Some(folder) = self.take_remote_terminal_folder() {
+                                if self.set_terminal_folder(&folder) {
+                                    self.request_terminal_focus(ui.ctx());
+                                }
+                            }
                         } else if let Some(error) = self.workspace_error.clone() {
                             unavailable_card(
                                 &mut content_ui,

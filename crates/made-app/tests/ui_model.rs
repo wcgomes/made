@@ -26,7 +26,8 @@ use made_app::ui::{
     top_workspace_action_id, workspace_tab_close_id, workspace_tab_id,
 };
 use made_app::ui::{
-    group_member_icon_id, tab_menu_remove_id, tab_menu_ungroup_id, tab_slot_close_id, tab_slot_id,
+    group_member_icon_id, tab_menu_launch_id, tab_menu_remove_id, tab_menu_ungroup_id,
+    tab_slot_close_id, tab_slot_id,
 };
 use made_app::workbench::LeftSurface;
 use made_app::workspace::{
@@ -16153,6 +16154,156 @@ fn tab_groups_remove_from_group_and_ungroup() {
     headless.click(tab_menu_ungroup_id());
     assert_eq!(slot_members(&headless.model), [[a], [c], [b]]);
     assert_eq!(headless.model.active_workspace_id(), Some(a));
+}
+
+/// A plain tab's context menu opens a Terminal in the folder the tab shows,
+/// as a new tab grouped with it; a TUI that is not detected is not offered.
+#[cfg(unix)]
+#[test]
+fn tab_menu_opens_a_terminal_in_the_tab_folder_grouped_with_the_tab() {
+    if isolated("tab_menu_opens_a_terminal_in_the_tab_folder_grouped_with_the_tab") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 2);
+    let [a, b] = [ids[0], ids[1]];
+    assert_eq!(
+        headless.model.tab_launch_kinds(a),
+        [made_app::open_workspace::LaunchKind::Terminal],
+        "no TUI was detected"
+    );
+    headless.render();
+    let position = headless.response(workspace_tab_id(a)).rect.center();
+    headless.render_events(vec![egui::Event::PointerMoved(position)]);
+    for pressed in [true, false] {
+        headless.render_events(vec![egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    headless.render();
+    assert!(
+        headless.ctx.read_response(tab_menu_remove_id()).is_none(),
+        "not a group"
+    );
+    headless.click(tab_menu_launch_id(
+        made_app::open_workspace::LaunchKind::Terminal,
+    ));
+    headless.pump_until(|model| model.workspace_count() == 3);
+    let c = headless.model.active_workspace_id().unwrap();
+    assert!(c != a && c != b);
+    assert_eq!(slot_members(&headless.model), [vec![a, c], vec![b]]);
+    assert_eq!(group_focus(&headless.model, 0), c);
+    let root = headless
+        .model
+        .workspace(a)
+        .unwrap()
+        .explorer_root()
+        .unwrap()
+        .to_path_buf();
+    assert_eq!(
+        headless.model.workspace(c).unwrap().explorer_root(),
+        Some(root.as_path())
+    );
+    headless.pump_until(|model| {
+        model
+            .workspace(c)
+            .and_then(Workbench::terminal)
+            .is_some_and(made_app::TerminalPane::is_running)
+    });
+    assert_eq!(
+        headless.model.workspace(c).unwrap().terminal_target(),
+        TerminalTarget::Shell
+    );
+
+    // From a member of the group: the new tab joins that group.
+    assert!(headless
+        .model
+        .launch_from_tab(a, made_app::open_workspace::LaunchKind::Terminal)
+        .is_ok());
+    headless.pump_until(|model| model.workspace_count() == 4);
+    let d = headless.model.active_workspace_id().unwrap();
+    assert_eq!(slot_members(&headless.model), [vec![a, c, d], vec![b]]);
+
+    // In a group the group items come first, then the open items below them.
+    headless.render();
+    let position = headless.response(group_member_icon_id(a)).rect.center();
+    headless.render_events(vec![egui::Event::PointerMoved(position)]);
+    for pressed in [true, false] {
+        headless.render_events(vec![egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    let text = output_text(&headless.render());
+    assert!(text.contains("Open in current path"), "{text}");
+    assert!(
+        !text.contains("Open Terminal"),
+        "the caption says Open: {text}"
+    );
+    let remove = headless.response(tab_menu_remove_id()).rect;
+    let ungroup = headless.response(tab_menu_ungroup_id()).rect;
+    let terminal = headless
+        .response(tab_menu_launch_id(
+            made_app::open_workspace::LaunchKind::Terminal,
+        ))
+        .rect;
+    assert!(remove.bottom() <= ungroup.top(), "{remove:?} {ungroup:?}");
+    let menu = headless
+        .ctx
+        .memory(|memory| memory.area_rect(group_member_icon_id(a).with("made-tab-menu")))
+        .expect("the menu is shown");
+    assert!(
+        menu.width() < 240.0,
+        "the divider must not widen the menu: {menu:?}"
+    );
+    assert!(
+        ungroup.bottom() + 4.0 < terminal.top(),
+        "a divider between: {ungroup:?} {terminal:?}"
+    );
+}
+
+/// `Set as terminal folder` runs `cd` at the shell prompt: the shell, and so
+/// the tab's folder, moves there. A tab whose terminal is not a shell at its
+/// prompt is not offered it.
+#[cfg(unix)]
+#[test]
+fn set_as_terminal_folder_moves_the_shell() {
+    if isolated("set_as_terminal_folder_moves_the_shell") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 1);
+    let a = ids[0];
+    let root = headless
+        .model
+        .workspace(a)
+        .unwrap()
+        .explorer_root()
+        .unwrap()
+        .to_path_buf();
+    let folder = root.join("it's a dir");
+    fs::create_dir(&folder).unwrap();
+    let folder = folder.canonicalize().unwrap();
+    // The shell reports its folder once its prompt is up.
+    headless.pump_until(|model| model.workspace(a).unwrap().shell_cwd() == root);
+    assert!(headless
+        .model
+        .workspace(a)
+        .unwrap()
+        .terminal_folder_offered());
+    assert!(headless
+        .model
+        .workspace_mut(a)
+        .unwrap()
+        .set_terminal_folder(&folder));
+    headless.pump_until(|model| model.workspace(a).unwrap().shell_cwd() == folder);
+    assert_eq!(
+        headless.model.workspace(a).unwrap().explorer_root(),
+        Some(folder.as_path())
+    );
 }
 
 /// Spec `Members of a group are keyboard reachable`, the Menu key and the

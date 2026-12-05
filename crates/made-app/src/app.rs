@@ -367,6 +367,9 @@ pub struct AppModel {
     /// Strip order and groups of the open workspaces; `workspaces` keeps
     /// creation order.
     tab_strip: TabStrip,
+    /// The tab whose context menu started the workspace being prepared: the
+    /// new tab joins its group (or makes one with it) when it is inserted.
+    group_origin: Option<WorkspaceId>,
     /// The platform family whose window chrome is drawn; tests set it to
     /// exercise every family on any host.
     chrome_family: PlatformFamily,
@@ -565,6 +568,7 @@ impl AppModel {
             launch,
             workspaces: Vec::new(),
             tab_strip: TabStrip::default(),
+            group_origin: None,
             chrome_family: PlatformFamily::current(),
             traffic_light_inset: None,
             window_requests: Vec::new(),
@@ -744,6 +748,77 @@ impl AppModel {
     /// Compatible TUIs offered by the `+` new-tab menu.
     pub fn compatible_tuis(&self) -> &[IntegrationRef] {
         &self.compatible_tuis
+    }
+
+    /// What the context menu of tab `id` can open in the tab's current
+    /// folder: a Terminal, then each TUI detected where the tab runs (this
+    /// computer, or the tab's SSH server). Empty when the tab has no folder.
+    pub fn tab_launch_kinds(&self, id: WorkspaceId) -> Vec<LaunchKind> {
+        let Some(workbench) = self.workspace(id) else {
+            return Vec::new();
+        };
+        match workbench.remote_authority() {
+            Some(authority) => {
+                if workbench.remote_path_label().is_none() {
+                    return Vec::new();
+                }
+                let Ok(registry) = self.ssh.as_ref() else {
+                    return Vec::new();
+                };
+                // The Terminal too only while the tab's server is still saved.
+                std::iter::once(LaunchKind::Terminal)
+                    .chain(self.integrations.iter().copied().map(LaunchKind::Tui))
+                    .filter(|kind| {
+                        registry.can_launch_target(crate::remote_workspace::remote_launch_target(
+                            *kind, authority,
+                        ))
+                    })
+                    .collect()
+            }
+            None if workbench.explorer_root().is_some() => std::iter::once(LaunchKind::Terminal)
+                .chain(self.compatible_tuis.iter().copied().map(LaunchKind::Tui))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Open a Terminal or a TUI from tab `id`'s context menu in the folder the
+    /// tab shows now (its explorer root), on the same computer or server. The
+    /// new tab is grouped with tab `id` once it starts. A refusal starts
+    /// nothing and says why.
+    pub fn launch_from_tab(&mut self, id: WorkspaceId, kind: LaunchKind) -> Result<(), String> {
+        if !self.tab_launch_kinds(id).contains(&kind) {
+            return Err(
+                "That program is not available for this tab. Nothing was started.".to_owned(),
+            );
+        }
+        let workbench = self.workspace(id).expect("a tab with launch kinds exists");
+        if let Some(authority) = workbench.remote_authority() {
+            let directory = workbench
+                .remote_path_label()
+                .and_then(|path| made_remote::protocol::RemotePath::new(path.into_bytes()).ok())
+                .ok_or_else(|| {
+                    "This tab has no folder on the server. Nothing was started.".to_owned()
+                })?;
+            self.group_origin = Some(id);
+            let started = self.begin_remote_workspace_in(
+                crate::remote_workspace::remote_launch_target(kind, authority),
+                directory,
+            );
+            self.group_origin = None;
+            return started;
+        }
+        let path = workbench
+            .explorer_root()
+            .expect("a local tab with launch kinds has a root")
+            .to_path_buf();
+        match kind {
+            LaunchKind::Terminal => self.begin_terminal_workspace_in(&path),
+            LaunchKind::Tui(tui) => self.begin_tui_workspace_in(tui, &path),
+        }
+        .map_err(|error| error.message())?;
+        self.group_origin = Some(id);
+        Ok(())
     }
 
     // BEGIN remote-path (AIA-02)
@@ -1848,6 +1923,13 @@ impl AppModel {
         workbench.set_visible(true);
         self.workspaces.push((id, workbench));
         self.tab_strip.open(id);
+        if let Some(origin) = self.group_origin.take() {
+            if let (Some(source), Some(target)) =
+                (self.tab_strip.slot_of(id), self.tab_strip.slot_of(origin))
+            {
+                self.tab_strip.group(source, target, Some(id));
+            }
+        }
         self.workspace_sources.push((id, source));
         self.active = Some(id);
         self.reset_ui_focus = true;
@@ -2126,6 +2208,7 @@ impl AppModel {
                 self.pending_start = None;
                 if generation == self.start_generation {
                     self.start_pending = false;
+                    self.group_origin = None;
                     eprintln!("made: workspace preparation ended without a runtime");
                 }
             }
@@ -2136,6 +2219,7 @@ impl AppModel {
     /// already finished, is shut down on a helper thread rather than the UI
     /// thread.
     fn cancel_pending_start(&mut self) {
+        self.group_origin = None;
         let Some(pending) = self.pending_start.take() else {
             return;
         };

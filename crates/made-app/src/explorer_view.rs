@@ -5206,8 +5206,8 @@ fn git_body_ui(
 }
 
 /// The first group's title, as a 24-point line that carries `Undo all
-/// changes` at its right while a row offers Undo, in the column of the rows'
-/// own Undo buttons.
+/// changes` at its right end while a row offers Undo, flush with the sync
+/// strip's fetch control above it.
 fn group_header_with_undo_all(
     ui: &mut Ui,
     title: RichText,
@@ -5223,9 +5223,9 @@ fn group_header_with_undo_all(
     let Some(frame) = discard else {
         return;
     };
-    // The rows' Undo ends where their status dot's gap starts.
+    // The line ends where the sync strip's fetch control does.
     let extent = theme::icon_action_extent(24.0);
-    let right = rect.right() - GIT_ROW_CONTROLS_INSET;
+    let right = rect.right();
     let button = egui::Rect::from_min_max(
         egui::pos2(right - extent, rect.top()),
         egui::pos2(right, rect.bottom()),
