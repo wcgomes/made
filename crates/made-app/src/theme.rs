@@ -1988,6 +1988,118 @@ fn menu_label_origin_y(galley: &egui::Galley, center_y: f32) -> f32 {
     center_y - body_center
 }
 
+/// Opacity of a menu section caption over `TEXT_TERTIARY`: dimmer than the
+/// items at rest (also `TEXT_TERTIARY`), so it does not read as one, and
+/// still 4.63:1 on `BG_CARD`.
+const MENU_CAPTION_OPACITY: f32 = 0.78;
+
+/// The caption of a section of menu items, after a short soft rule: a 10px
+/// rule 4px in, then the 10.5px caption in [`MENU_CAPTION_OPACITY`]
+/// `TEXT_TERTIARY`, on a 22px row. The row is only as wide as the caption, so
+/// it never widens the menu. Returns the end of the caption: pass it to
+/// [`paint_menu_section_rule`] once every item is laid out.
+pub fn menu_section_caption(ui: &mut Ui, caption: &str) -> egui::Pos2 {
+    let color = TEXT_TERTIARY.gamma_multiply(MENU_CAPTION_OPACITY);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(caption.to_owned(), FontId::proportional(10.5), color);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(20.0 + galley.size().x, 22.0),
+        egui::Sense::hover(),
+    );
+    let y = rect.center().y;
+    paint_menu_rule(ui, rect.left() + 4.0, rect.left() + 14.0, y);
+    let origin = egui::pos2(rect.left() + 20.0, y - galley.size().y * 0.5);
+    let end = egui::pos2(origin.x + galley.size().x, y);
+    ui.painter().galley(origin, galley, color);
+    end
+}
+
+/// A 1px `BORDER` line at 70% from `left` to `right` at `y`.
+fn paint_menu_rule(ui: &Ui, left: f32, right: f32, y: f32) {
+    if right <= left {
+        return;
+    }
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(egui::pos2(left, y - 0.5), egui::pos2(right, y + 0.5)),
+        CornerRadius::ZERO,
+        BORDER.gamma_multiply(0.7),
+    );
+}
+
+/// The soft rule that runs from a section caption's `end`, 6px after it, to
+/// the right edge of the items laid out so far, 4px in.
+pub fn paint_menu_section_rule(ui: &Ui, end: egui::Pos2) {
+    paint_menu_rule(ui, end.x + 6.0, ui.min_rect().right() - 4.0, end.y);
+}
+
+/// A menu item with a 16px leading mark and a label, as wide as its content:
+/// no fill at rest, `BG_HOVER` with a primary label on
+/// hover, like [`ghost_action`], and the focus ring on keyboard focus. `name`
+/// is its accessible name, which can say what a section caption implies;
+/// `gap` is the surface under the item.
+pub(crate) fn menu_action(
+    ui: &mut Ui,
+    id: egui::Id,
+    leading: MenuLeading,
+    (label, name): (&str, &str),
+    height: f32,
+    gap: Color32,
+) -> ActionResponse {
+    let font = FontId::proportional(11.5);
+    let galley_width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), TEXT_TERTIARY)
+        .size()
+        .x;
+    let width = 8.0 + 16.0 + 6.0 + galley_width + 8.0;
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(width, height.max(24.0)), egui::Sense::hover());
+    let response = ui.interact(rect, id, egui::Sense::click());
+    let hovered = response.hovered();
+    let (fill, color) = if hovered {
+        (BG_HOVER, TEXT_PRIMARY)
+    } else {
+        (Color32::TRANSPARENT, TEXT_TERTIARY)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 8.0, rect.center().y - 8.0),
+        egui::Vec2::splat(16.0),
+    );
+    match leading {
+        MenuLeading::Glyph(glyph) => paint_icon(ui.painter(), icon_rect, glyph, color),
+        MenuLeading::Image { uri, bytes } => {
+            egui::Image::from_bytes(uri, bytes).paint_at(ui, icon_rect);
+        }
+    }
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
+    ui.painter().galley(
+        egui::pos2(
+            icon_rect.right() + 6.0,
+            menu_label_origin_y(&galley, rect.center().y),
+        ),
+        galley,
+        color,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.has_focus() {
+        paint_focus_ring(ui, rect, CornerRadius::same(6), gap);
+    }
+    let keyboard = response.has_focus()
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+        });
+    let activated = response.clicked() || keyboard;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    ActionResponse {
+        response,
+        activated,
+    }
+}
+
 /// Fill and label color of an Open workspace launch button. Every launch
 /// button, Terminal and each TUI alike, shares these: rest `BG_SELECTED` with
 /// a `TEXT_SECONDARY` label, hover `ACCENT_TINT` with `TEXT_PRIMARY`, pressed

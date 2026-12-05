@@ -3042,8 +3042,8 @@ fn undo_all_shows_on_the_first_group_line_only_while_a_row_offers_undo() {
         "in the list, below the header: {button:?} {explorer_icon:?}"
     );
     assert!(
-        button.right() <= source_icon.right() - 8.0,
-        "in the column of the rows' Undo, before the status dots: {button:?} {source_icon:?}"
+        (button.right() - (source_icon.right() + 4.0)).abs() < 0.5,
+        "flush with the card's content edge, where the fetch control ends: {button:?} {source_icon:?}"
     );
     assert!(explorer_icon.right() <= source_icon.left());
     let names = pane.click_names_of(ids.undo_all());

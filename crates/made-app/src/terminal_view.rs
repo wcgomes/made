@@ -1074,6 +1074,25 @@ impl TerminalPane {
         self.write(&bytes, log)
     }
 
+    /// Run a command line Made composed at the shell prompt: Ctrl+U first
+    /// when `clear_line` (the line editor drops what was half typed), the line
+    /// as a paste so line-editor plugins leave its quotes alone, then Return.
+    pub fn run_command_line(
+        &mut self,
+        line: &str,
+        clear_line: bool,
+        log: &mut DiagnosticLog,
+    ) -> bool {
+        self.clear_selection_for_input();
+        let mut bytes = Vec::new();
+        if clear_line {
+            bytes.push(0x15);
+        }
+        bytes.extend(self.encoder.encode_paste(line));
+        bytes.push(b'\r');
+        self.write(&bytes, log)
+    }
+
     /// Encode and write one key press.
     pub fn send_key(
         &mut self,
