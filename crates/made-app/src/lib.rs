@@ -50,6 +50,7 @@ pub mod session_follow;
 pub mod session_map;
 pub mod ssh_servers;
 pub mod tab_strip;
+pub mod terminal_folder;
 pub mod terminal_view;
 pub mod theme;
 pub mod tui;

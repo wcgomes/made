@@ -606,6 +606,59 @@ fn secondary_click_opens_the_menu_on_a_file_row_a_folder_row_and_the_empty_area(
     );
 }
 
+/// `Set as terminal folder` is offered on folder rows only, and only while
+/// the owner says the tab's terminal is a shell at its prompt; choosing it
+/// hands the folder to the owner and changes nothing on disk.
+#[test]
+fn set_as_terminal_folder_is_offered_on_folder_rows_while_the_terminal_is_a_shell() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = canonical_workspace(temp.path(), &[("a.txt", "a"), ("dir/b.txt", "b")], &[]);
+    let mut tree = Tree::new(&root);
+
+    tree.right_click_row(&root.join("dir"));
+    let menu = tree.pane.file_ops().menu().expect("a menu on a folder row");
+    assert!(
+        !menu.items().contains(&MenuItem::SetTerminalFolder),
+        "not a shell"
+    );
+    tree.press(Key::Escape);
+
+    tree.pane.file_ops_mut().set_terminal_folder_offered(true);
+    tree.right_click_row(&root.join("a.txt"));
+    let menu = tree.pane.file_ops().menu().expect("a menu on a file row");
+    assert!(
+        !menu.items().contains(&MenuItem::SetTerminalFolder),
+        "a file row"
+    );
+    tree.press(Key::Escape);
+    tree.right_click_empty();
+    let menu = tree
+        .pane
+        .file_ops()
+        .menu()
+        .expect("a menu on the empty area");
+    assert!(
+        !menu.items().contains(&MenuItem::SetTerminalFolder),
+        "the empty area"
+    );
+    tree.press(Key::Escape);
+
+    tree.right_click_row(&root.join("dir"));
+    let menu = tree.pane.file_ops().menu().expect("a menu on a folder row");
+    assert_eq!(menu.items()[0], MenuItem::SetTerminalFolder);
+    assert_eq!(menu.items().len(), 6);
+    let text = output_text(&tree.render());
+    assert!(text.contains("Set as terminal folder"), "{text}");
+    tree.choose(MenuItem::SetTerminalFolder);
+    assert!(tree.pane.file_ops().menu().is_none());
+    assert_eq!(
+        tree.pane.file_ops_mut().take_terminal_folder(),
+        Some(root.join("dir"))
+    );
+    assert_eq!(tree.pane.file_ops_mut().take_terminal_folder(), None);
+    assert!(root.join("dir/b.txt").is_file());
+}
+
 #[test]
 fn shift_f10_opens_the_menu_for_the_focused_row_and_every_item_takes_the_keyboard() {
     let temp = tempfile::tempdir().unwrap();

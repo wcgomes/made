@@ -1181,22 +1181,89 @@ impl ClaudeTab {
         (!session.cwd.is_empty()).then(|| session.cwd.clone())
     }
 
-    /// One status per live owned session, in attachment order, or exactly one
-    /// when Claude Code is present only through a protocol status. The protocol
-    /// status applies to the most recent session; every other session keeps its
-    /// hook-derived status.
+    /// The outermost live session that `index` runs under, or `index` itself.
+    /// A remote session the server marks nested carries no ancestry here: it
+    /// goes with the tab's current session.
+    fn lineage_root(&self, index: usize) -> usize {
+        let session = &self.sessions[index];
+        if let Some(position) = session.chain.iter().position(|pid| *pid == session.anchor) {
+            // The chain runs nearest first, so the last match is the outermost.
+            if let Some(outer) = session.chain[position + 1..]
+                .iter()
+                .rev()
+                .find_map(|pid| self.sessions.iter().position(|other| other.anchor == *pid))
+            {
+                return outer;
+            }
+        }
+        if session.nested {
+            if let Some(latest) = self
+                .latest()
+                .filter(|latest| !self.sessions[*latest].nested)
+            {
+                return latest;
+            }
+        }
+        index
+    }
+
+    /// Whether session `inner` runs under session `outer`: `outer`'s process
+    /// is an ancestor of `inner`'s, or for a remote session the server marks
+    /// nested, `outer` is the lineage it was given.
+    fn runs_under(&self, inner: usize, outer: usize, roots: &[usize]) -> bool {
+        let session = &self.sessions[inner];
+        let anchor = self.sessions[outer].anchor;
+        if let Some(position) = session.chain.iter().position(|pid| *pid == session.anchor) {
+            if session.chain[position + 1..].contains(&anchor) {
+                return true;
+            }
+        }
+        session.nested && !self.sessions[outer].nested && roots[inner] == outer
+    }
+
+    /// One status per lineage of live owned sessions, in attachment order of
+    /// its outermost session, or exactly one when Claude Code is present only
+    /// through a protocol status. Sessions running under another one, such as
+    /// a `claude -p` Claude Code starts or the forked session Claude Code's
+    /// daemon continues a conversation in, are the same conversation and share
+    /// its dot. The protocol status applies to the lineage of the most recent
+    /// session; another lineage shows the most urgent hook-derived status
+    /// (attention, then busy, then idle) of its sessions, leaving out a session
+    /// that a session running under it was active after: the conversation has
+    /// moved on, as from the client Claude Code leaves behind when its daemon
+    /// takes the conversation over, which never reports again.
     pub fn dots(&self) -> Vec<ClaudeActivity> {
         let Some(latest) = self.latest() else {
             return self.protocol.into_iter().collect();
         };
-        self.sessions
-            .iter()
-            .enumerate()
-            .map(|(index, session)| {
-                if index == latest {
-                    self.protocol.unwrap_or(session.hook)
+        let count = self.sessions.len();
+        let roots: Vec<usize> = (0..count).map(|index| self.lineage_root(index)).collect();
+        let latest_root = roots[latest];
+        let superseded = |index: usize| {
+            (0..count).any(|other| {
+                other != index
+                    && roots[other] == roots[index]
+                    && self.sessions[other].recency > self.sessions[index].recency
+                    && self.runs_under(other, index, &roots)
+            })
+        };
+        let urgency = |activity: ClaudeActivity| match activity {
+            ClaudeActivity::Idle => 0,
+            ClaudeActivity::Busy => 1,
+            ClaudeActivity::Attention => 2,
+        };
+        (0..count)
+            .filter(|index| roots[*index] == *index)
+            .map(|root| {
+                let hook = (0..count)
+                    .filter(|index| roots[*index] == root && !superseded(*index))
+                    .map(|index| self.sessions[index].hook)
+                    .max_by_key(|activity| urgency(*activity))
+                    .unwrap_or(ClaudeActivity::Idle);
+                if root == latest_root {
+                    self.protocol.unwrap_or(hook)
                 } else {
-                    session.hook
+                    hook
                 }
             })
             .collect()

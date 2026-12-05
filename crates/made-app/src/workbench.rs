@@ -2181,6 +2181,68 @@ impl Workbench {
     pub fn terminal_target(&self) -> TerminalTarget {
         self.terminal_target
     }
+
+    /// Whether the Explorer offers `Set as terminal folder`: the tab's
+    /// terminal is a running shell, here or on its server, with no agent
+    /// session branding the tab and no full-screen program on it. Made cannot
+    /// see the shell's prompt or foreground job, so a line-mode program run
+    /// from the shell (a REPL, a `read` prompt) would get the line instead.
+    pub fn terminal_folder_offered(&self) -> bool {
+        matches!(
+            self.terminal_target,
+            TerminalTarget::Shell | TerminalTarget::RemoteShell { .. }
+        ) && self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.is_running() && !terminal.alternate_screen())
+            && crate::ui::tab_brand(self).is_none()
+    }
+
+    /// The folder the remote Explorer's `Set as terminal folder` chose.
+    pub(crate) fn take_remote_terminal_folder(&mut self) -> Option<PathBuf> {
+        self.remote_file_ops.take_terminal_folder()
+    }
+
+    /// `Set as terminal folder`: run `cd` to `folder` (a local path, or a
+    /// remote row's display path) at the shell prompt. Returns whether the
+    /// line was written; a path the shell cannot be given safely writes
+    /// nothing.
+    pub fn set_terminal_folder(&mut self, folder: &Path) -> bool {
+        use crate::terminal_folder::{cd_line, ShellSyntax};
+        if !self.terminal_folder_offered() {
+            return false;
+        }
+        let target = if self.is_remote() {
+            // The server's shell is not known here; POSIX quoting is the guess.
+            crate::explorer_file_ops::remote_from_display(folder)
+                .and_then(|path| String::from_utf8(path.as_bytes().to_vec()).ok())
+                .map(|path| (ShellSyntax::Posix, path))
+        } else {
+            let Some(terminal) = self.terminal.as_ref() else {
+                return false;
+            };
+            let program = made_platform::host_platform()
+                .resolve_shell(terminal.options().shell.as_deref())
+                .map(|shell| shell.program)
+                .unwrap_or_default();
+            folder
+                .to_str()
+                .map(|path| (ShellSyntax::of_program(&program), path.to_owned()))
+        };
+        let Some((syntax, line)) =
+            target.and_then(|(syntax, path)| Some((syntax, cd_line(syntax, &path)?)))
+        else {
+            self.diag.log_mut().record(
+                LogLevel::Warn,
+                "Set as terminal folder: the folder's path cannot be typed at the shell",
+            );
+            return false;
+        };
+        let Some(terminal) = self.terminal.as_mut() else {
+            return false;
+        };
+        terminal.run_command_line(&line, syntax.clears_line_with_ctrl_u(), self.diag.log_mut())
+    }
     /// Validated launch plan for picker cancellation and folder labels.
     pub fn launch_plan(&self) -> Option<&LaunchPlan> {
         self.plan.as_ref()
@@ -3639,6 +3701,8 @@ impl Workbench {
                 .is_some_and(|features| features.file_ops))
             .then_some(crate::remote_workspace::NEEDS_UPDATED_HELPER),
         );
+        let offered = self.terminal_folder_offered();
+        self.remote_file_ops.set_terminal_folder_offered(offered);
         self.remote_file_ops.begin_frame();
         let unsaved = self
             .remote_file
