@@ -9867,6 +9867,8 @@ mod tests {
         nested.nested = true;
         tab.apply_remote_sessions(&[session("new", 2, Remote::Idle, "Newest"), nested]);
         assert_eq!(tab.directory().as_deref(), Some("/srv/new"));
+        // It shares the current session's dot, which shows the protocol status.
+        assert_eq!(tab.dots(), vec![ClaudeActivity::Busy]);
         // No session and no protocol: the default title.
         tab.apply_remote_sessions(&[]);
         tab.note_shell_prompt();

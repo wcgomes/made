@@ -1099,3 +1099,145 @@ fn the_plugin_is_present_only_with_an_executable_hook_binary() {
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(ready_claude_plugin_dir(Some(&plugin)), Some(plugin.clone()));
 }
+
+/// Claude Code moves a conversation to its daemon: the tab's `claude` keeps
+/// running as the attached client and its session goes quiet, the
+/// conversation continues as a forked session under `claude daemon` and a
+/// `--bg-pty-host`, and the daemon may start a spare session. They are one
+/// conversation in the tab: one dot, with the most urgent status of the
+/// lineage's sessions that the conversation has not moved on from.
+#[test]
+fn sessions_under_another_session_share_its_dot() {
+    const DAEMON: u32 = 610;
+    const HOST: u32 = 620;
+    const FORK: u32 = 630;
+    const SPARE_HOST: u32 = 640;
+    const SPARE: u32 = 650;
+    let tree = Tree::new(&[
+        (ROOT, 50),
+        (DAEMON, ROOT),
+        (HOST, DAEMON),
+        (FORK, HOST),
+        (SPARE_HOST, DAEMON),
+        (SPARE, SPARE_HOST),
+    ]);
+    let mut tab = ClaudeTab::new(ROOT, true);
+    let mut original = record(
+        "original",
+        "/w",
+        "UserPromptSubmit",
+        Some(HookStatus::Working),
+    );
+    original.pids = vec![HOOK_SHELL, ROOT, 50];
+    tab.ingest(vec![original], tree.parent());
+    let mut idle = record("original", "/w", "Stop", Some(HookStatus::Idle));
+    idle.pids = vec![HOOK_SHELL, ROOT, 50];
+    tab.ingest(vec![idle], tree.parent());
+    assert_eq!(tab.dots(), vec![ClaudeActivity::Idle]);
+
+    let mut fork = record("fork", "/w", "UserPromptSubmit", Some(HookStatus::Working));
+    fork.pids = vec![HOOK_SHELL, FORK, HOST, DAEMON, ROOT, 50];
+    let mut spare = record("spare", "/w", "SessionStart", Some(HookStatus::Idle));
+    spare.pids = vec![HOOK_SHELL, SPARE, SPARE_HOST, DAEMON, ROOT, 50];
+    tab.ingest(vec![fork, spare], tree.parent());
+    assert_eq!(tab.session_count(), 3);
+    assert_eq!(
+        tab.dots(),
+        vec![ClaudeActivity::Busy],
+        "one dot for the lineage, with the forked session's status"
+    );
+
+    let mut done = record("fork", "/w", "Stop", Some(HookStatus::Idle));
+    done.pids = vec![HOOK_SHELL, FORK, HOST, DAEMON, ROOT, 50];
+    tab.ingest(vec![done], tree.parent());
+    assert_eq!(tab.dots(), vec![ClaudeActivity::Idle]);
+}
+
+/// A `claude -p` that Claude Code starts runs under the main session: the tab
+/// keeps one dot, showing the nested run while it is the most recent.
+#[test]
+fn a_nested_claude_p_shares_the_main_session_dot() {
+    let tree = Tree::new(&[(ROOT, 50), (TOOL_SHELL, ROOT), (SUB, TOOL_SHELL)]);
+    let mut tab = ClaudeTab::new(ROOT, true);
+    let mut main = record(
+        "main",
+        "/main",
+        "UserPromptSubmit",
+        Some(HookStatus::Working),
+    );
+    main.pids = vec![HOOK_SHELL, ROOT, 50];
+    tab.ingest(vec![main], tree.parent());
+    let mut sub = record("sub", "/sub", "UserPromptSubmit", Some(HookStatus::Working));
+    sub.pids = vec![HOOK_SHELL, SUB, TOOL_SHELL, ROOT, 50];
+    tab.ingest(vec![sub], tree.parent());
+    assert_eq!(tab.session_count(), 2);
+    assert_eq!(tab.dots(), vec![ClaudeActivity::Busy]);
+
+    let mut tree = tree;
+    tree.kill(SUB);
+    assert!(tab.check_liveness(tree.parent()));
+    assert_eq!(tab.dots(), vec![ClaudeActivity::Busy], "the main session");
+}
+
+/// Two Claude Code processes that do not run under each other keep a dot
+/// each.
+#[test]
+fn unrelated_sessions_keep_a_dot_each() {
+    const OTHER: u32 = 700;
+    let tree = Tree::new(&[(ROOT, 50), (CLAUDE, ROOT), (OTHER, ROOT)]);
+    let mut tab = ClaudeTab::new(ROOT, false);
+    let first = record("first", "/a", "UserPromptSubmit", Some(HookStatus::Working));
+    let mut second = record("second", "/b", "Stop", Some(HookStatus::Idle));
+    second.pids = vec![HOOK_SHELL, OTHER, ROOT, 50];
+    tab.ingest(vec![first, second], tree.parent());
+    assert_eq!(tab.session_count(), 2);
+    assert_eq!(tab.dots().len(), 2);
+}
+
+/// The client Claude Code leaves behind when its daemon takes the
+/// conversation over never reports again: a busy status it was left with
+/// stops counting once the forked session is active. An unrelated Claude Code
+/// in the same shell keeps its own dot and status.
+#[test]
+fn a_session_the_conversation_moved_on_from_stops_counting() {
+    const DAEMON: u32 = 610;
+    const FORK: u32 = 630;
+    const OTHER: u32 = 700;
+    let tree = Tree::new(&[
+        (ROOT, 50),
+        (CLAUDE, ROOT),
+        (DAEMON, CLAUDE),
+        (FORK, DAEMON),
+        (OTHER, ROOT),
+    ]);
+    let mut tab = ClaudeTab::new(ROOT, false);
+    let stuck = record(
+        "original",
+        "/w",
+        "UserPromptSubmit",
+        Some(HookStatus::Working),
+    );
+    tab.ingest(vec![stuck], tree.parent());
+    assert_eq!(tab.dots(), vec![ClaudeActivity::Busy]);
+    let mut fork = record("fork", "/w", "UserPromptSubmit", Some(HookStatus::Working));
+    fork.pids = vec![HOOK_SHELL, FORK, DAEMON, CLAUDE, ROOT, 50];
+    tab.ingest(vec![fork], tree.parent());
+    let mut done = record("fork", "/w", "Stop", Some(HookStatus::Idle));
+    done.pids = vec![HOOK_SHELL, FORK, DAEMON, CLAUDE, ROOT, 50];
+    tab.ingest(vec![done], tree.parent());
+    assert_eq!(tab.session_count(), 2);
+    assert_eq!(
+        tab.dots(),
+        vec![ClaudeActivity::Idle],
+        "the quiet original no longer holds the dot busy"
+    );
+
+    let mut other = record("other", "/o", "Notification", Some(HookStatus::Attention));
+    other.pids = vec![HOOK_SHELL, OTHER, ROOT, 50];
+    tab.ingest(vec![other], tree.parent());
+    assert_eq!(tab.session_count(), 3);
+    assert_eq!(
+        tab.dots(),
+        vec![ClaudeActivity::Idle, ClaudeActivity::Attention]
+    );
+}
