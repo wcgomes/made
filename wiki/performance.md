@@ -19,6 +19,7 @@ Environment: AMD Ryzen 9 7900X3D (12C/24T), 15.9 GB RAM; no `/dev/dri`; Vulkan l
 | Hidden grid paints | 0 | Hidden tabs consume bounded output without painting |
 | Hidden 3-tab memory | Bounded | Observation from the run, not a long-duration leak test |
 | Idle CPU, one local tab, unfocused (2026-12-02, Apple silicon) | ≈0.05% (was 24–27% with an SSH tab) | Event-driven repaint; see [evidence](../specs/changes/archive/20261203-idle-event-driven-repaint/evidence.md) |
+| CPU with a TUI-like workload, 1700×1080 window (2026-12-06, Apple M4 Pro) | spinner 10 Hz 2.3% (was 6.4%); spinner 20 Hz 4.1% (11.2%); stream 20 Hz 4.7% (16.0%); stream 100 Hz 16.0% (34.0%) | Release builds with a frame counter; see [Terminal frame cost](#terminal-frame-cost) |
 
 ## How the numbers are produced
 
@@ -28,6 +29,18 @@ Environment: AMD Ryzen 9 7900X3D (12C/24T), 15.9 GB RAM; no `/dev/dri`; Vulkan l
 - `cwd_to_root` measures validated OSC 7 report to Explorer root change, not a shell prompt scrape.
 - Frame pacing is measured with harness frame intervals in software rendering; it is not a native click-to-pixel or hardware 60 fps claim.
 - Hidden-work evidence includes three live tabs with sustained output, zero hidden grid paints, and bounded hidden queues/scrollback.
+
+## Terminal frame cost
+
+While a TUI animates or streams, CPU is frames times cost per frame; the 2026-12-06 pass cut both. Rules that keep it low:
+
+- **Output wakes its own frame.** Visible terminal output (local and SSH) wakes the window paced to the 14 ms cadence, so a frame that consumed output asks for no follow-up; only a pump backlog or pending input does. The removed follow-up doubled frames (a 10 Hz spinner ran 20 frames/s).
+- **Rows are cached by content, not position.** A row keeps its laid-out glyphs and their tessellated mesh relative to its top; a row that scrolled reuses the layout, runs and mesh of the row it moved from, translated. A frame lays out and tessellates only rows whose cells are new.
+- **Mid-pass atlas growth.** egui normalizes text uvs by the font atlas size when the pass ends, and a glyph laid out after the grid painted can grow the atlas; `render::settle_font_atlas`, called last in `AppModel::ui`, rescales the uvs of the meshes painted that pass.
+- **Cadence stays at 14 ms.** Lowering it under sustained output (an adaptive 30 fps) was rejected: `opencode-session-follow` asks for 60 fps sustained output.
+- **What remains.** The per-frame floor is egui-wgpu copying every vertex to the GPU and submitting (about a third of the main thread's frame), plus the Metal driver threads. Removing it needs a retained terminal renderer (own wgpu pipeline and buffers in a paint callback, with egui's font texture); deferred as high cost and risk for the remaining gain.
+
+Method: an isolated release instance (private `HOME`/`TMPDIR`) with a temporary frame counter, a `.zshrc` that runs a Python workload (spinner and status box redrawn in place, optionally streaming lines), `top` over 15 s and `sample` for the stack split.
 
 ## Interpretation rules
 

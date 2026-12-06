@@ -5285,7 +5285,7 @@ impl Workbench {
         // BEGIN remote-path (AIA-02)
         self.sync_remote_claude();
         // END remote-path
-        let terminal_changed = self.pump_remote_terminal();
+        self.pump_remote_terminal();
         if let Some(terminal) = self.terminal.as_mut() {
             terminal.apply_clipboard_store(&self.platform, ctx, self.diag.log_mut());
         }
@@ -5299,25 +5299,21 @@ impl Workbench {
         if let Some(delay) = self.reconnect_wake(now) {
             ctx.request_repaint_after(delay);
         }
-        // Remote output belongs to this tab, not the window. A hidden tab
-        // must not drive an immediate repaint of the active local tab: its
-        // output wakes at the coalescing interval instead. Keyboard input
-        // still requests its own immediate repaint in the terminal view.
-        let backlog = self
+        // New remote output wakes the window itself when it arrives (paced
+        // while the tab is shown, coalesced while hidden), so a frame that
+        // consumed output asks for no other. Only output the pump left
+        // behind does: soon while shown; at the next coalesced drain while
+        // hidden, so a hidden tab never drives an immediate repaint of the
+        // active local tab. Keyboard input still requests its own immediate
+        // repaint in the terminal view.
+        if let Some(terminal) = self
             .terminal
             .as_ref()
-            .is_some_and(TerminalPane::has_backlog);
-        if terminal_changed || backlog {
-            // A backlog the hidden pump left waits for its next coalesced
-            // drain; output a resnapshot fed waits one coalescing window.
+            .filter(|terminal| terminal.has_backlog())
+        {
             let delay = Self::remote_output_repaint_delay(self.visible).unwrap_or_else(|| {
-                self.terminal
-                    .as_ref()
-                    .filter(|_| backlog)
-                    .map_or(
-                        crate::wake::HIDDEN_COALESCE,
-                        TerminalPane::hidden_drain_due_in,
-                    )
+                terminal
+                    .hidden_drain_due_in()
                     .max(crate::wake::MIN_WAKE_DELAY)
             });
             ctx.request_repaint_after(delay);
@@ -7107,22 +7103,25 @@ impl Workbench {
         }
     }
 
-    fn pump_remote_terminal(&mut self) -> bool {
-        let before = self.terminal.as_ref().map(TerminalPane::output_bytes);
-        let holding = self
-            .remote
-            .as_ref()
-            .is_some_and(|remote| remote.holding_input);
-        if !holding {
+    fn pump_remote_terminal(&mut self) {
+        let holding = |workbench: &Self| {
+            workbench
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.holding_input)
+        };
+        if holding(self) {
+            self.pull_resnapshot();
+        }
+        // Also right after the resnapshot completed: what queued behind its
+        // last frame (an exit, more output) is not announced again.
+        if !holding(self) {
             let hidden = !self.visible;
             if let Some(terminal) = self.terminal.as_mut() {
                 terminal.set_hidden(hidden);
                 let _ = terminal.pump(self.diag.log_mut());
             }
-        } else {
-            self.pull_resnapshot();
         }
-        before != self.terminal.as_ref().map(TerminalPane::output_bytes)
     }
 
     /// Apply queued `TerminalOutput` frames. `poll_output` returning `None` does
@@ -7344,6 +7343,7 @@ impl Workbench {
             .store(terminal_visible, Ordering::Relaxed);
         let mut hidden_output_bytes = 0_u64;
         let mut backlog = false;
+        let mut pending_input = false;
         let mut hidden_drain_due_in = crate::wake::HIDDEN_COALESCE;
         if let Some(terminal) = self.terminal.as_mut() {
             if !terminal.has_wake() {
@@ -7357,7 +7357,8 @@ impl Workbench {
             // Output of a terminal nobody sees does not make this a busy frame.
             terminal.set_hidden(!terminal_visible);
             let pumped = terminal.pump(self.diag.log_mut());
-            if (pumped && terminal_visible) || terminal.has_pending_input() {
+            pending_input = terminal.has_pending_input();
+            if (pumped && terminal_visible) || pending_input {
                 active = true;
                 self.last_activity = now;
             }
@@ -7561,13 +7562,14 @@ impl Workbench {
         // not a measurement of frame pacing.
         self.last_tick_active = active || backlog;
 
-        // Everything else wakes the window itself when it has news. Another
-        // frame follows soon only while output keeps coming, the pump left
-        // output behind, or input is being sent; a hidden terminal's backlog
-        // waits for its next coalesced drain instead.
+        // Everything wakes the window itself when it has news, terminal output
+        // included (paced while shown), so a frame that only consumed output
+        // asks for no other. Another frame follows soon only while the pump
+        // left output behind or input is still being sent; a hidden
+        // terminal's backlog waits for its next coalesced drain instead.
         if backlog && !terminal_visible {
             ctx.request_repaint_after(hidden_drain_due_in.max(crate::wake::MIN_WAKE_DELAY));
-        } else if active || backlog {
+        } else if backlog || pending_input {
             ctx.request_repaint_after(crate::metrics::ACTIVE_REPAINT_INTERVAL);
         }
     }
@@ -7677,6 +7679,12 @@ impl Workbench {
         }
         if events.is_empty() {
             return false;
+        }
+        // A burst past the cap was announced by wakes this frame already
+        // took: the rest is drained in the next frame, which nothing else asks
+        // for.
+        if events.len() == MAX_BRIDGE_EVENTS_PER_FRAME {
+            self.wake.wake();
         }
         for event in events {
             self.handle_bridge_event(event);

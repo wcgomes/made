@@ -5903,7 +5903,15 @@ fn assert_terminal_takes_each_frame_input(headless: &mut Headless, id: Workspace
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     let echoed = loop {
-        let flat: String = output_text(&headless.render())
+        headless.render();
+        let painted = headless
+            .model
+            .workspace(id)
+            .unwrap()
+            .terminal()
+            .unwrap()
+            .painted_text();
+        let flat: String = painted
             .chars()
             .filter(|character| !character.is_whitespace())
             .collect();

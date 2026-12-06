@@ -2556,6 +2556,8 @@ impl AppModel {
         // Registered last, so the ring beats whatever card, tab or terminal
         // reaches into its 6px; popups and tooltips sit in higher layers.
         window_chrome::resize_ring(ui, &chrome);
+        // After everything that can lay out a new glyph this pass.
+        crate::render::settle_font_atlas(ui.ctx());
         // A browse request this frame queued (an action on the screen, or
         // its sync) goes out with the next pump, which nothing else asks for.
         if self.browse_has_unsent() {
