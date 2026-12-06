@@ -427,6 +427,63 @@ fn a_changed_row_is_the_only_row_laid_out() {
 }
 
 #[test]
+fn scrolled_rows_keep_their_layout() {
+    let rig = PaintRig::new();
+    let (mut core, mut renderer) = busy_screen(24, 80);
+    frame(&mut core, &mut renderer, &rig.palette);
+    let cursor = core.snapshot().cursor;
+    rig.paint(&mut renderer, cursor, rig.options(), 1.0);
+
+    // One new line at the bottom scrolls every other row up by one.
+    core.feed(b"\x1b[24;1H\r\nscrolled in");
+    frame(&mut core, &mut renderer, &rig.palette);
+    // Only the new line's runs are built; the others are the rows above's.
+    assert_eq!(renderer.last_rebuild_rows(), 1);
+    let cursor = core.snapshot().cursor;
+    let shapes = rig.paint(&mut renderer, cursor, rig.options(), 1.0);
+    assert_eq!(renderer.layouts().last_frame_rows_laid_out(), 1);
+
+    // The moved rows paint what a cold cache would.
+    let mut cold = GridRenderer::new(rig.metrics);
+    cold.frame(
+        &core.snapshot(),
+        &TerminalDamage {
+            full: true,
+            lines: Vec::new(),
+        },
+        None,
+        &rig.palette,
+    );
+    let expected = rig.paint(&mut cold, cursor, rig.options(), 1.0);
+    assert_eq!(renderer.rows(), cold.rows());
+    assert_eq!(shapes, expected);
+
+    // Blank lines: the first two are new, then a third repeats the rows
+    // that are already blank, and every row above takes the layout of the
+    // row it moved from.
+    for (feed, laid_out) in [(&b"\r\n\r\n"[..], 2), (&b"\r\n"[..], 0)] {
+        core.feed(feed);
+        frame(&mut core, &mut renderer, &rig.palette);
+        let cursor = core.snapshot().cursor;
+        let shapes = rig.paint(&mut renderer, cursor, rig.options(), 1.0);
+        assert_eq!(renderer.layouts().last_frame_rows_laid_out(), laid_out);
+        let mut cold = GridRenderer::new(rig.metrics);
+        cold.frame(
+            &core.snapshot(),
+            &TerminalDamage {
+                full: true,
+                lines: Vec::new(),
+            },
+            None,
+            &rig.palette,
+        );
+        let expected = rig.paint(&mut cold, cursor, rig.options(), 1.0);
+        assert_eq!(renderer.rows(), cold.rows());
+        assert_eq!(shapes, expected);
+    }
+}
+
+#[test]
 fn a_scale_or_font_change_lays_out_every_row() {
     let rig = PaintRig::new();
     let (mut core, mut renderer) = busy_screen(24, 80);

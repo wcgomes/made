@@ -14,7 +14,6 @@ mod support;
 
 use std::time::Duration;
 
-use eframe::egui;
 use made_app::app::WorkspaceId;
 use made_app::diagnostics::DiagnosticLog;
 
@@ -56,20 +55,13 @@ fn grid_paints(app: &IdleApp, id: WorkspaceId) -> u64 {
         .map_or(0, made_app::TerminalPane::grid_paint_count)
 }
 
-/// Every glyph the frame painted, without the separators between shapes.
-fn painted(output: &egui::FullOutput) -> String {
-    fn visit(shape: &egui::Shape, text: &mut String) {
-        match shape {
-            egui::Shape::Text(text_shape) => text.push_str(&text_shape.galley.job.text),
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| visit(shape, text)),
-            _ => {}
-        }
-    }
-    let mut text = String::new();
-    for clipped in &output.shapes {
-        visit(&clipped.shape, &mut text);
-    }
-    text
+/// The terminal text the tab's grid last painted.
+fn painted(app: &IdleApp, id: WorkspaceId) -> String {
+    app.app
+        .workbench(id)
+        .terminal()
+        .map(made_app::TerminalPane::painted_text)
+        .unwrap_or_default()
 }
 
 #[test]
@@ -138,9 +130,10 @@ fn a_busy_hidden_local_tab_does_not_drive_the_window() {
         consumed = now;
     }
     assert!(app.app.model.switch_workspace(busy));
-    let output = app.input(Vec::new());
+    let paints = grid_paints(&app, busy);
+    app.input(Vec::new());
     assert!(
-        painted(&output).contains("HIDDEN-END-MARK"),
+        grid_paints(&app, busy) > paints && painted(&app, busy).contains("HIDDEN-END-MARK"),
         "first frame after switching does not show the latest output"
     );
 }

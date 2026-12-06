@@ -44,8 +44,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Color32, FontData, FontDefinitions, FontFamily, FontId, Galley, Painter, Pos2, Rect,
-    Stroke, Vec2,
+    self,
+    epaint::{Mesh, TessellationOptions, Tessellator, TextShape},
+    Color32, FontData, FontDefinitions, FontFamily, FontId, Galley, Painter, Pos2, Rangef, Rect,
+    Shape, Stroke, Vec2,
 };
 
 use crate::cell_glyphs::{self, Span};
@@ -453,7 +455,7 @@ impl SelectionRange {
 }
 
 /// The visual style of one grouped run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RunStyle {
     /// Foreground color.
     pub foreground: [u8; 3],
@@ -481,7 +483,7 @@ impl RunStyle {
 }
 
 /// A contiguous group of cells with one style.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GlyphRun {
     /// First column of the run.
     pub start_col: usize,
@@ -671,6 +673,8 @@ pub struct GridRenderer {
     metrics: CellMetrics,
     size: TerminalSize,
     rows: Vec<RowRuns>,
+    /// The cells `rows` were built from, row-major.
+    cells: Vec<CellSnapshot>,
     last_version: Option<u64>,
     last_selection: Option<SelectionRange>,
     last_palette: GridPalette,
@@ -687,6 +691,7 @@ impl GridRenderer {
             metrics,
             size: TerminalSize { rows: 0, cols: 0 },
             rows: Vec::new(),
+            cells: Vec::new(),
             last_version: None,
             last_selection: None,
             last_palette: GridPalette::default(),
@@ -756,6 +761,19 @@ impl GridRenderer {
         );
     }
 
+    /// The text of the rows the renderer last built, one line per row, which
+    /// its next paint draws (rows outside the clip are not drawn).
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        for row in &self.rows {
+            for run in &row.runs {
+                text.push_str(&run.text);
+            }
+            text.push('\n');
+        }
+        text
+    }
+
     /// Cached rows.
     pub fn rows(&self) -> &[RowRuns] {
         &self.rows
@@ -803,10 +821,14 @@ impl GridRenderer {
 
         let mut dirty_rows: Vec<usize> = Vec::new();
         let mut full = size_changed || palette_changed || self.last_version.is_none();
+        // Fully damaged content, as scrolling reports it: rows whose cells
+        // another row had keep that row's runs.
+        let mut matched = false;
 
         if version_changed && !full {
             if damage.full {
                 full = true;
+                matched = selection.is_none() && self.last_selection.is_none();
             } else {
                 for line in &damage.lines {
                     if line.row < snapshot.size.rows {
@@ -836,7 +858,10 @@ impl GridRenderer {
         dirty_rows.sort_unstable();
         dirty_rows.dedup();
 
-        if full {
+        if full && matched {
+            self.last_rebuild_rows = self.rebuild_moved_rows(snapshot, palette);
+            self.last_rebuild_full = self.last_rebuild_rows == snapshot.size.rows;
+        } else if full {
             self.rebuild_rows(snapshot, selection, palette, 0..snapshot.size.rows);
             self.last_rebuild_rows = snapshot.size.rows;
             self.last_rebuild_full = true;
@@ -864,14 +889,74 @@ impl GridRenderer {
         palette: &GridPalette,
         rows: std::ops::Range<usize>,
     ) {
+        if self.cells.len() != snapshot.cells.len() {
+            self.cells.clone_from(&snapshot.cells);
+        }
         for row in rows {
             let start = row * snapshot.size.cols;
             let end = start + snapshot.size.cols;
             let cells = snapshot.cells.get(start..end).unwrap_or(&[]);
             let runs = build_row_runs(row, cells, selection, palette);
             self.rows[row] = RowRuns { row, runs };
+            if let Some(kept) = self.cells.get_mut(start..end) {
+                kept.clone_from_slice(cells);
+            }
             self.rebuilds = self.rebuilds.saturating_add(1);
         }
+    }
+
+    /// Rebuild a fully damaged viewport without a selection, taking the runs
+    /// of a row whose cells an earlier row had (output scrolled it, or it
+    /// repeats one) instead of building them again. Returns the rows built.
+    fn rebuild_moved_rows(&mut self, snapshot: &TerminalSnapshot, palette: &GridPalette) -> usize {
+        /// Rows a frame may search the whole previous viewport for. Scrolling
+        /// moves every row by one shift, which the rows after the first find
+        /// without a search.
+        const MAX_SEARCHES: usize = 4;
+        let cols = snapshot.size.cols;
+        let count = snapshot.size.rows;
+        if cols == 0 || self.cells.len() != snapshot.cells.len() {
+            self.rebuild_rows(snapshot, None, palette, 0..count);
+            return count;
+        }
+        let previous = std::mem::take(&mut self.rows);
+        let previous_cells = std::mem::take(&mut self.cells);
+        let previous_row = |index: usize| previous_cells.get(index * cols..(index + 1) * cols);
+        let mut shift: Option<isize> = None;
+        let mut searches = 0;
+        let mut built = 0;
+        let mut rows = Vec::with_capacity(count);
+        for (row, cells) in snapshot.cells.chunks(cols).enumerate().take(count) {
+            let mut source = (previous_row(row) == Some(cells)).then_some(row);
+            if source.is_none() {
+                source = shift
+                    .and_then(|shift| row.checked_add_signed(shift))
+                    .filter(|&index| previous_row(index) == Some(cells));
+            }
+            if source.is_none() && searches < MAX_SEARCHES {
+                searches += 1;
+                source =
+                    (0..count).find(|&index| index != row && previous_row(index) == Some(cells));
+            }
+            let runs = match source.and_then(|index| previous.get(index)) {
+                Some(moved) => {
+                    if let Some(index) = source.filter(|&index| index != row) {
+                        shift = Some(index as isize - row as isize);
+                    }
+                    moved.runs.clone()
+                }
+                None => {
+                    built += 1;
+                    self.rebuilds = self.rebuilds.saturating_add(1);
+                    build_row_runs(row, cells, None, palette)
+                }
+            };
+            rows.push(RowRuns { row, runs });
+        }
+        self.rows = rows;
+        self.cells = previous_cells;
+        self.cells.clone_from(&snapshot.cells);
+        built
     }
 }
 
@@ -1018,29 +1103,35 @@ pub fn cursor_painted(cursor: CursorSnapshot, options: PaintOptions) -> bool {
     cursor.visible && (!cursor.blinking || options.cursor_blink_on)
 }
 
-/// One drawing step of a laid-out row, replayed in order each frame.
+/// One drawing step of a laid-out row, replayed in order each frame. It does
+/// not depend on the row it was laid out for: the row's top is added when it
+/// is painted, so a row that scrolled to another line keeps its layout.
 #[derive(Debug, Clone)]
 enum RowOp {
-    /// A laid-out glyph at its pixel-snapped position.
+    /// A laid-out glyph. It is drawn at `(x, row top)`, moved by `fit` and
+    /// then by `bold`, in that order, as the layout placed it.
     Text {
-        pos: Pos2,
+        x: f32,
+        fit: Option<Vec2>,
+        bold: Option<Vec2>,
         galley: Arc<Galley>,
         color: Color32,
     },
     /// A geometric glyph drawn by `cell_glyphs`. It needs no text layout.
     Graphic {
-        rect: Rect,
-        grid: cell_glyphs::GlyphGrid,
+        col: usize,
+        cols: usize,
         graphic: cell_glyphs::Graphic,
         color: Color32,
         background: Color32,
     },
 }
 
-/// What a row's laid-out text depends on besides its runs.
+/// What a row's laid-out text depends on besides its runs. The vertical
+/// origin is not part of it: the row's top is applied when it is painted.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RowLayoutParams {
-    origin: Pos2,
+    origin_x: f32,
     font_size: f32,
     pixels_per_point: f32,
     metrics: CellMetrics,
@@ -1049,14 +1140,189 @@ struct RowLayoutParams {
 /// One row's runs and the text laid out from them.
 #[derive(Debug, Clone)]
 struct CachedRow {
-    row: usize,
     runs: Vec<GlyphRun>,
     params: RowLayoutParams,
-    ops: Vec<RowOp>,
+    ops: Arc<Vec<RowOp>>,
+    /// The row's text already tessellated, once laid out and painted.
+    meshes: Option<RowMeshes>,
+}
+
+/// One drawing step of a painted row: text glyphs tessellated into one mesh,
+/// or the graphic op at that index of the row's ops.
+#[derive(Debug, Clone)]
+enum RowPart {
+    Text(Arc<Mesh>),
+    Graphic(usize),
+}
+
+/// What tessellating a row's text depends on besides its ops.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TessellationKey {
+    /// The clip's horizontal extent: glyphs outside it are culled, as egui
+    /// culls them when it tessellates a text shape.
+    clip_x: Rangef,
+    pixels_per_point: f32,
+    font_texture_size: [usize; 2],
+    options: TessellationOptions,
+}
+
+/// A row's text tessellated once relative to the row's top, and placed at the
+/// top it was last painted at.
+///
+/// Tessellating each glyph as its own text shape is most of a frame's cost.
+/// egui would produce the same vertices from the same glyphs every frame, so
+/// the row keeps them: the row's top is pixel-aligned, which makes moving the
+/// mesh down to it the same as tessellating the glyphs there.
+#[derive(Debug, Clone)]
+struct RowMeshes {
+    key: TessellationKey,
+    local: Arc<Vec<RowPart>>,
+    placed: Option<(f32, Arc<Vec<RowPart>>)>,
+}
+
+impl CachedRow {
+    /// The row's drawing steps at `top`, tessellated only when the row is new
+    /// or its tessellation inputs changed.
+    fn parts(&mut self, top: f32, key: TessellationKey) -> Arc<Vec<RowPart>> {
+        if self.meshes.as_ref().is_none_or(|meshes| meshes.key != key) {
+            self.meshes = Some(RowMeshes {
+                key,
+                local: Arc::new(tessellate_row(&self.ops, key)),
+                placed: None,
+            });
+        }
+        let Some(meshes) = self.meshes.as_mut() else {
+            return Arc::default();
+        };
+        if let Some((placed_top, parts)) = &meshes.placed {
+            if *placed_top == top {
+                return Arc::clone(parts);
+            }
+        }
+        let parts: Arc<Vec<RowPart>> = Arc::new(
+            meshes
+                .local
+                .iter()
+                .map(|part| match part {
+                    RowPart::Text(mesh) => {
+                        let mut mesh = Mesh::clone(mesh);
+                        mesh.translate(Vec2::new(0.0, top));
+                        RowPart::Text(Arc::new(mesh))
+                    }
+                    RowPart::Graphic(index) => RowPart::Graphic(*index),
+                })
+                .collect(),
+        );
+        meshes.placed = Some((top, Arc::clone(&parts)));
+        parts
+    }
+}
+
+/// The text meshes terminal grids painted in one pass.
+#[derive(Clone, Default)]
+struct PaintedMeshes {
+    pass: u64,
+    grids: Vec<PaintedGrid>,
+}
+
+/// One grid paint's text meshes, the painter that added them and the font
+/// atlas size their uvs were normalized by.
+#[derive(Clone)]
+struct PaintedGrid {
+    painter: Painter,
+    atlas_size: [usize; 2],
+    meshes: Vec<(egui::layers::ShapeIdx, Arc<Mesh>)>,
+}
+
+fn painted_meshes_id() -> egui::Id {
+    egui::Id::unique("made-terminal-painted-meshes")
+}
+
+/// Make the text meshes terminal grids painted this pass match the font atlas
+/// as the pass ends. Call it once per pass, after everything is painted.
+///
+/// egui normalizes a text shape's uvs by the atlas size when the pass ends, but
+/// a grid's cached mesh was normalized when the grid painted. A glyph laid out
+/// for the first time later in the pass can grow the atlas; the meshes then
+/// get uvs for the size the pass ends with, so the frame samples the right
+/// texels. The next pass tessellates those rows again for the new size.
+pub fn settle_font_atlas(ctx: &egui::Context) {
+    let Some(painted) = ctx.data_mut(|data| data.remove_temp::<PaintedMeshes>(painted_meshes_id()))
+    else {
+        return;
+    };
+    if painted.pass != ctx.cumulative_pass_nr() {
+        return;
+    }
+    let size = ctx.fonts(|fonts| fonts.font_image_size());
+    for grid in painted.grids {
+        if grid.atlas_size == size {
+            continue;
+        }
+        // Atlas sides are powers of two, so the scale is exact.
+        let scale = Vec2::new(
+            grid.atlas_size[0] as f32 / size[0] as f32,
+            grid.atlas_size[1] as f32 / size[1] as f32,
+        );
+        for (index, mesh) in grid.meshes {
+            let mut mesh = Mesh::clone(&mesh);
+            for vertex in &mut mesh.vertices {
+                vertex.uv = Pos2::new(vertex.uv.x * scale.x, vertex.uv.y * scale.y);
+            }
+            grid.painter.set(index, Shape::Mesh(Arc::new(mesh)));
+        }
+    }
+}
+
+/// Tessellate a row's text ops relative to the row's top, merging the glyphs
+/// between two graphic ops into one mesh so the drawing order is kept.
+fn tessellate_row(ops: &[RowOp], key: TessellationKey) -> Vec<RowPart> {
+    let mut tessellator = Tessellator::new(
+        key.pixels_per_point,
+        key.options,
+        key.font_texture_size,
+        Vec::new(),
+    );
+    tessellator.set_clip_rect(Rect::from_x_y_ranges(key.clip_x, Rangef::EVERYTHING));
+    let mut parts = Vec::new();
+    let mut mesh = Mesh::default();
+    for (index, op) in ops.iter().enumerate() {
+        match op {
+            RowOp::Text {
+                x,
+                fit,
+                bold,
+                galley,
+                color,
+            } => {
+                let mut pos = Pos2::new(*x, 0.0);
+                if let Some(fit) = fit {
+                    pos += *fit;
+                }
+                if let Some(bold) = bold {
+                    pos += *bold;
+                }
+                tessellator
+                    .tessellate_text(&TextShape::new(pos, Arc::clone(galley), *color), &mut mesh);
+            }
+            RowOp::Graphic { .. } => {
+                if !mesh.is_empty() {
+                    parts.push(RowPart::Text(Arc::new(std::mem::take(&mut mesh))));
+                }
+                parts.push(RowPart::Graphic(index));
+            }
+        }
+    }
+    if !mesh.is_empty() {
+        parts.push(RowPart::Text(Arc::new(mesh)));
+    }
+    parts
 }
 
 /// Laid-out text per visible row, so a frame redoes layout only for rows whose
-/// runs, font, scale, metrics or origin changed.
+/// runs, font, scale, metrics or horizontal origin changed. A row whose runs
+/// another row had in the previous frame (output scrolled it, or it repeats
+/// another row) takes that row's layout instead of laying it out again.
 ///
 /// Cursor, selection, backgrounds and underlines are not cached: the cursor
 /// and a selection change the runs they touch or are drawn outside the row,
@@ -1145,6 +1411,88 @@ impl RowLayoutCache {
         self.last_frame_laid_out = 0;
     }
 
+    /// Make the cached layout of every row in `visible` current, and drop
+    /// the others. A row keeps its own layout when its runs did not change;
+    /// otherwise it takes the layout of a row that had the same runs in the
+    /// previous frame, and only a row no previous row matches is laid out.
+    fn prepare(
+        &mut self,
+        painter: &Painter,
+        rows: &[RowRuns],
+        visible: &[bool],
+        params: RowLayoutParams,
+    ) {
+        let mut previous = std::mem::take(&mut self.rows);
+        let matches =
+            |cached: &CachedRow, row: &RowRuns| cached.params == params && cached.runs == row.runs;
+        let in_place = |row: &RowRuns| {
+            previous
+                .get(row.row)
+                .and_then(Option::as_ref)
+                .is_some_and(|cached| matches(cached, row))
+        };
+        let changed: Vec<&RowRuns> = rows
+            .iter()
+            .zip(visible)
+            .filter(|(row, visible)| **visible && !in_place(row))
+            .map(|(row, _)| row)
+            .collect();
+        // Previous rows by their runs. A single changed row (a spinner, a
+        // typed character) is rarely another row moved, so it is laid out
+        // without hashing every previous row.
+        let mut moved = Vec::new();
+        if changed.len() > 1 {
+            let by_runs: std::collections::HashMap<&[GlyphRun], usize> = previous
+                .iter()
+                .enumerate()
+                .filter_map(|(index, cached)| {
+                    cached
+                        .as_ref()
+                        .filter(|cached| cached.params == params)
+                        .map(|cached| (cached.runs.as_slice(), index))
+                })
+                .collect();
+            moved.extend(changed.iter().filter_map(|row| {
+                by_runs
+                    .get(row.runs.as_slice())
+                    .map(|source| (row.row, *source))
+            }));
+        }
+        self.rows.resize_with(rows.len(), || None);
+        // Copies first: a row that stayed is moved out of `previous` below.
+        for (row, source) in &moved {
+            if let Some(slot) = self.rows.get_mut(*row) {
+                *slot = previous[*source].clone();
+            }
+        }
+        let mut reference_baseline = None;
+        for (row, _) in rows.iter().zip(visible).filter(|(_, visible)| **visible) {
+            let Some(slot) = self.rows.get_mut(row.row) else {
+                continue;
+            };
+            if slot.is_some() {
+                continue;
+            }
+            let kept = previous
+                .get_mut(row.row)
+                .and_then(Option::take)
+                .filter(|cached| matches(cached, row));
+            *slot = Some(match kept {
+                Some(cached) => cached,
+                None => {
+                    self.laid_out = self.laid_out.saturating_add(1);
+                    self.last_frame_laid_out += 1;
+                    CachedRow {
+                        runs: row.runs.clone(),
+                        params,
+                        meshes: None,
+                        ops: Arc::new(layout_row(painter, row, params, &mut reference_baseline)),
+                    }
+                }
+            });
+        }
+    }
+
     /// Note the generation the rows laid out this frame belong to: laying
     /// them out may have grown the atlas.
     fn end_frame(&mut self, painter: &Painter) {
@@ -1160,13 +1508,12 @@ fn layout_row(
     reference_baseline: &mut Option<f32>,
 ) -> Vec<RowOp> {
     let RowLayoutParams {
-        origin,
+        origin_x,
         font_size,
         pixels_per_point: ppp,
         metrics,
     } = params;
     let font = terminal_font(font_size);
-    let y = row_top(origin.y, row.row, metrics.height, ppp);
     let mut ops = Vec::new();
     for run in &row.runs {
         if run.style.is_invisible(&run.text) {
@@ -1178,18 +1525,8 @@ fn layout_row(
             match span {
                 Span::Graphic { graphic, .. } => {
                     ops.push(RowOp::Graphic {
-                        rect: Rect::from_min_size(
-                            Pos2::new(origin.x + span.col() as f32 * metrics.width, y),
-                            Vec2::new(span.cols() as f32 * metrics.width, metrics.height),
-                        ),
-                        grid: cell_glyphs::GlyphGrid {
-                            origin,
-                            col: span.col(),
-                            row: row.row,
-                            cols: span.cols(),
-                            width: metrics.width,
-                            height: metrics.height,
-                        },
+                        col: span.col(),
+                        cols: span.cols(),
                         graphic: *graphic,
                         color,
                         background: rgb(run.style.background),
@@ -1204,14 +1541,13 @@ fn layout_row(
                     let bold = synthetic_bold_offset(span, run.style.bold);
                     let span_width = if run.wide { run.cells } else { 1 } as f32 * metrics.width;
                     for (range, x) in
-                        text_glyph_places(origin.x, *col, text, run.wide, metrics.width, ppp)
+                        text_glyph_places(origin_x, *col, text, run.wide, metrics.width, ppp)
                     {
-                        let pos = Pos2::new(x, y);
                         let glyph = &text[range];
-                        let (galley, pos) = if glyph.is_ascii() {
+                        let (galley, fit) = if glyph.is_ascii() {
                             (
                                 painter.layout_no_wrap(glyph.to_owned(), font.clone(), color),
-                                pos,
+                                None,
                             )
                         } else {
                             let reference = *reference_baseline.get_or_insert_with(|| {
@@ -1223,22 +1559,24 @@ fn layout_row(
                             });
                             let (galley, offset) =
                                 fit_glyph(painter, glyph, &font, color, span_width, reference);
-                            (galley, pos + offset)
+                            (galley, Some(offset))
                         };
-                        if let Some(offset) = bold {
+                        if bold.is_some() {
                             ops.push(RowOp::Text {
-                                pos,
+                                x,
+                                fit,
+                                bold: None,
                                 galley: Arc::clone(&galley),
                                 color,
                             });
-                            ops.push(RowOp::Text {
-                                pos: pos + offset,
-                                galley,
-                                color,
-                            });
-                        } else {
-                            ops.push(RowOp::Text { pos, galley, color });
                         }
+                        ops.push(RowOp::Text {
+                            x,
+                            fit,
+                            bold,
+                            galley,
+                            color,
+                        });
                     }
                 }
             }
@@ -1264,25 +1602,32 @@ pub fn paint_grid(
     let metrics = options.metrics;
     let ppp = painter.pixels_per_point();
     let params = RowLayoutParams {
-        origin,
+        origin_x: origin.x,
         font_size: options.font_size,
         pixels_per_point: ppp,
         metrics,
     };
-    let mut reference_baseline = None;
     layouts.begin_frame(&painter, rows.len());
+    let visible: Vec<bool> = rows
+        .iter()
+        .map(|row| {
+            let y = row_top(origin.y, row.row, metrics.height, ppp);
+            let next_y = row_top(origin.y, row.row + 1, metrics.height, ppp);
+            !(next_y < grid_rect.top() || y > grid_rect.bottom())
+        })
+        .collect();
+    layouts.prepare(&painter, rows, &visible, params);
+    let tessellation = TessellationKey {
+        clip_x: painter.clip_rect().x_range(),
+        pixels_per_point: ppp,
+        font_texture_size: painter.ctx().fonts(|fonts| fonts.font_image_size()),
+        options: painter.ctx().tessellation_options(|options| *options),
+    };
 
-    for row in rows {
+    let mut painted = Vec::new();
+    for (row, _) in rows.iter().zip(&visible).filter(|(_, visible)| **visible) {
         let y = row_top(origin.y, row.row, metrics.height, ppp);
         let next_y = row_top(origin.y, row.row + 1, metrics.height, ppp);
-        let visible = !(next_y < grid_rect.top() || y > grid_rect.bottom());
-        let Some(slot) = layouts.rows.get_mut(row.row) else {
-            continue;
-        };
-        if !visible {
-            *slot = None;
-            continue;
-        }
         let row_origin = Pos2::new(origin.x, y);
         for run in &row.runs {
             if run.style.background != palette.background {
@@ -1291,39 +1636,44 @@ pub fn paint_grid(
                 painter.rect_filled(rect, 0.0, rgb(run.style.background));
             }
         }
-        let fresh = slot.as_ref().is_some_and(|cached| {
-            cached.row == row.row && cached.params == params && cached.runs == row.runs
-        });
-        if !fresh {
-            *slot = Some(CachedRow {
-                row: row.row,
-                runs: row.runs.clone(),
-                params,
-                ops: layout_row(&painter, row, params, &mut reference_baseline),
-            });
-            layouts.laid_out = layouts.laid_out.saturating_add(1);
-            layouts.last_frame_laid_out += 1;
-        }
-        if let Some(cached) = slot {
-            for op in &cached.ops {
-                match op {
-                    RowOp::Text { pos, galley, color } => {
-                        painter.galley(*pos, Arc::clone(galley), *color);
+        if let Some(cached) = layouts.rows.get_mut(row.row).and_then(Option::as_mut) {
+            let parts = cached.parts(y, tessellation);
+            for part in parts.iter() {
+                match part {
+                    RowPart::Text(mesh) => {
+                        let index = painter.add(Shape::Mesh(Arc::clone(mesh)));
+                        painted.push((index, Arc::clone(mesh)));
                     }
-                    RowOp::Graphic {
-                        rect,
-                        grid,
-                        graphic,
-                        color,
-                        background,
-                    } => cell_glyphs::paint_graphic(
-                        &painter,
-                        *rect,
-                        *grid,
-                        *graphic,
-                        *color,
-                        *background,
-                    ),
+                    RowPart::Graphic(index) => {
+                        let Some(RowOp::Graphic {
+                            col,
+                            cols,
+                            graphic,
+                            color,
+                            background,
+                        }) = cached.ops.get(*index)
+                        else {
+                            continue;
+                        };
+                        cell_glyphs::paint_graphic(
+                            &painter,
+                            Rect::from_min_size(
+                                Pos2::new(origin.x + *col as f32 * metrics.width, y),
+                                Vec2::new(*cols as f32 * metrics.width, metrics.height),
+                            ),
+                            cell_glyphs::GlyphGrid {
+                                origin,
+                                col: *col,
+                                row: row.row,
+                                cols: *cols,
+                                width: metrics.width,
+                                height: metrics.height,
+                            },
+                            *graphic,
+                            *color,
+                            *background,
+                        );
+                    }
                 }
             }
         }
@@ -1359,6 +1709,23 @@ pub fn paint_grid(
         }
     }
     layouts.end_frame(&painter);
+    if !painted.is_empty() {
+        let pass = painter.ctx().cumulative_pass_nr();
+        painter.ctx().data_mut(|data| {
+            let list = data.get_temp_mut_or_default::<PaintedMeshes>(painted_meshes_id());
+            if list.pass != pass {
+                *list = PaintedMeshes {
+                    pass,
+                    grids: Vec::new(),
+                };
+            }
+            list.grids.push(PaintedGrid {
+                painter: painter.clone(),
+                atlas_size: tessellation.font_texture_size,
+                meshes: painted,
+            });
+        });
+    }
 
     if cursor_painted(cursor, options) {
         let cursor_pos = Pos2::new(
@@ -2015,5 +2382,216 @@ mod tests {
         assert!(range.contains(CellPoint::new(2, 3)));
         assert!(!range.contains(CellPoint::new(2, 4)));
         assert!(!range.contains(CellPoint::new(0, 0)));
+    }
+
+    /// A row's cached mesh holds the vertices egui makes from tessellating
+    /// each glyph as its own text shape at the row's top: same uvs and
+    /// colors, positions equal to float precision.
+    #[test]
+    fn cached_row_meshes_match_tessellating_each_glyph() {
+        let ctx = egui::Context::default();
+        install_terminal_font(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        let size = TerminalSize { rows: 6, cols: 60 };
+        let mut core = made_terminal::TerminalCore::with_size(size, 10);
+        let line = "plain \x1b[1mbold\x1b[0m \x1b[38;2;10;200;30mgreen\x1b[0m \u{2554}\u{2550}\u{2557} \u{754c}\u{2713} caf\u{e9}\r\n";
+        core.feed(line.repeat(6).as_bytes());
+        let metrics = CellMetrics::new(8.0, 16.0);
+        let palette = GridPalette::default();
+        for ppp in [1.0, 1.5, 2.0] {
+            let mut renderer = GridRenderer::new(metrics);
+            let snapshot = core.snapshot();
+            renderer.frame(
+                &snapshot,
+                &TerminalDamage {
+                    full: true,
+                    lines: Vec::new(),
+                },
+                None,
+                &palette,
+            );
+            let mut input = egui::RawInput::default();
+            if let Some(viewport) = input.viewports.get_mut(&input.viewport_id) {
+                viewport.native_pixels_per_point = Some(ppp);
+            }
+            let options = PaintOptions {
+                font_size: DEFAULT_FONT_SIZE,
+                metrics,
+                focused: true,
+                cursor_blink_on: true,
+            };
+            ctx.run_ui(input, |ui| {
+                let pane = Rect::from_min_size(Pos2::new(3.3, 7.7), Vec2::new(520.0, 140.0));
+                let content = terminal_content_layout(pane, metrics, false, 0.0);
+                renderer.paint(ui.painter(), &content, snapshot.cursor, options, &palette);
+                let mut compared = 0;
+                for cached in renderer.layouts.rows.iter().flatten() {
+                    let meshes = cached
+                        .meshes
+                        .as_ref()
+                        .expect("a painted row is tessellated");
+                    let (top, parts) = meshes.placed.as_ref().expect("and placed");
+                    let key = meshes.key;
+                    let mut tessellator = Tessellator::new(
+                        key.pixels_per_point,
+                        key.options,
+                        key.font_texture_size,
+                        Vec::new(),
+                    );
+                    tessellator.set_clip_rect(ui.clip_rect().intersect(content.grid_rect));
+                    let mut expected = Mesh::default();
+                    for op in cached.ops.iter() {
+                        if let RowOp::Text {
+                            x,
+                            fit,
+                            bold,
+                            galley,
+                            color,
+                        } = op
+                        {
+                            let mut pos = Pos2::new(*x, *top);
+                            if let Some(fit) = fit {
+                                pos += *fit;
+                            }
+                            if let Some(bold) = bold {
+                                pos += *bold;
+                            }
+                            tessellator.tessellate_text(
+                                &TextShape::new(pos, Arc::clone(galley), *color),
+                                &mut expected,
+                            );
+                        }
+                    }
+                    let actual: Vec<_> = parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            RowPart::Text(mesh) => Some(mesh.vertices.iter()),
+                            RowPart::Graphic(_) => None,
+                        })
+                        .flatten()
+                        .collect();
+                    assert_eq!(actual.len(), expected.vertices.len(), "ppp {ppp}");
+                    for (actual, expected) in actual.iter().zip(&expected.vertices) {
+                        assert!(
+                            (actual.pos - expected.pos).length() < 1e-3,
+                            "ppp {ppp}: {:?} != {:?}",
+                            actual.pos,
+                            expected.pos
+                        );
+                        assert_eq!(actual.uv, expected.uv);
+                        assert_eq!(actual.color, expected.color);
+                    }
+                    compared += actual.len();
+                }
+                assert!(compared > 0);
+            })
+            .textures_delta
+            .clear();
+        }
+    }
+
+    /// A glyph laid out after the grid painted can grow the font atlas within
+    /// the pass. Settling the pass gives the grid's meshes the uvs egui gives
+    /// text shapes: normalized by the atlas size the pass ends with.
+    #[test]
+    fn an_atlas_grown_after_the_grid_painted_is_settled_into_its_uvs() {
+        let ctx = egui::Context::default();
+        install_terminal_font(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        let size = TerminalSize { rows: 3, cols: 40 };
+        let mut core = made_terminal::TerminalCore::with_size(size, 10);
+        core.feed(b"settle the atlas\r\nsecond row\r\n");
+        let metrics = CellMetrics::new(8.0, 16.0);
+        let palette = GridPalette::default();
+        let mut renderer = GridRenderer::new(metrics);
+        let snapshot = core.snapshot();
+        renderer.frame(
+            &snapshot,
+            &TerminalDamage {
+                full: true,
+                lines: Vec::new(),
+            },
+            None,
+            &palette,
+        );
+        let options = PaintOptions {
+            font_size: DEFAULT_FONT_SIZE,
+            metrics,
+            focused: true,
+            cursor_blink_on: true,
+        };
+        let mut expected = Vec::new();
+        let mut grew = false;
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let pane = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 80.0));
+            let content = terminal_content_layout(pane, metrics, false, 0.0);
+            renderer.paint(ui.painter(), &content, snapshot.cursor, options, &palette);
+            let before = ui.ctx().fonts(|fonts| fonts.font_image_size());
+            // Large glyphs the atlas has never held.
+            let big = egui::FontId::proportional(180.0);
+            for glyph in ["W", "Q", "M", "@", "#", "%", "&", "8"] {
+                let _ = ui
+                    .painter()
+                    .layout_no_wrap(glyph.to_owned(), big.clone(), Color32::WHITE);
+            }
+            let after = ui.ctx().fonts(|fonts| fonts.font_image_size());
+            grew = after != before;
+            settle_font_atlas(ui.ctx());
+            for cached in renderer.layouts.rows.iter().flatten() {
+                let (top, _) = cached.meshes.as_ref().unwrap().placed.as_ref().unwrap();
+                let mut tessellator = Tessellator::new(
+                    1.0,
+                    ui.ctx().tessellation_options(|options| *options),
+                    after,
+                    Vec::new(),
+                );
+                tessellator.set_clip_rect(content.grid_rect);
+                let mut mesh = Mesh::default();
+                for op in cached.ops.iter() {
+                    if let RowOp::Text {
+                        x,
+                        fit,
+                        bold,
+                        galley,
+                        color,
+                    } = op
+                    {
+                        let mut pos = Pos2::new(*x, *top);
+                        if let Some(fit) = fit {
+                            pos += *fit;
+                        }
+                        if let Some(bold) = bold {
+                            pos += *bold;
+                        }
+                        tessellator.tessellate_text(
+                            &TextShape::new(pos, Arc::clone(galley), *color),
+                            &mut mesh,
+                        );
+                    }
+                }
+                expected.extend(mesh.vertices);
+            }
+        });
+        let mut output = output;
+        output.textures_delta.clear();
+        assert!(grew, "the test grows the atlas after the grid painted");
+        let actual: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Mesh(mesh) => Some(mesh.vertices.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(actual.uv, expected.uv);
+            assert!((actual.pos - expected.pos).length() < 1e-3);
+        }
     }
 }

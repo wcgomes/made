@@ -582,6 +582,13 @@ impl TerminalPane {
         self.grid_paint_count
     }
 
+    /// The text of the grid's rows as the last grid paint drew them, one line
+    /// per row. The grid paints its glyphs as tessellated meshes, so a frame's
+    /// shapes do not carry this text.
+    pub fn painted_text(&self) -> String {
+        self.renderer.text()
+    }
+
     /// Whether the most recent actual grid paint happened while the pane was
     /// visible. Surface transitions inside one pass (for example File ->
     /// preview after the terminal was painted) must not be counted as hidden
