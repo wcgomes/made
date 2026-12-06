@@ -792,9 +792,10 @@ impl TerminalPane {
                     self.note_cwd_after_feed();
                     rendered = true;
                 }
+                // An exit queued behind the end of output is taken in this
+                // pump: its wake may have been spent on the frame running it.
                 made_terminal::PtyEvent::Eof => {
                     self.eof = true;
-                    break;
                 }
                 made_terminal::PtyEvent::ReadError(message) => {
                     log.record(LogLevel::Warn, format!("terminal read failed: {message}"));
