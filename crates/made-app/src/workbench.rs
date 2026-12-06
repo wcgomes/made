@@ -7680,6 +7680,12 @@ impl Workbench {
         if events.is_empty() {
             return false;
         }
+        // A burst past the cap was announced by wakes this frame already
+        // took: the rest is drained in the next frame, which nothing else asks
+        // for.
+        if events.len() == MAX_BRIDGE_EVENTS_PER_FRAME {
+            self.wake.wake();
+        }
         for event in events {
             self.handle_bridge_event(event);
         }
