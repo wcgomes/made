@@ -763,3 +763,376 @@ mod osc52 {
         );
     }
 }
+
+// Incremental snapshot: `update_snapshot` must give what `snapshot` gives.
+
+/// Everything in a snapshot except the row ids and hashes, which only the
+/// incremental path fills in.
+fn assert_same_content(
+    updated: &made_terminal::TerminalSnapshot,
+    full: &made_terminal::TerminalSnapshot,
+    context: &str,
+) {
+    assert_eq!(updated.size, full.size, "{context}: size");
+    assert_eq!(updated.cursor, full.cursor, "{context}: cursor");
+    assert_eq!(
+        updated.alternate_screen, full.alternate_screen,
+        "{context}: alternate screen"
+    );
+    assert_eq!(updated.title, full.title, "{context}: title");
+    assert_eq!(updated.cwd, full.cwd, "{context}: cwd");
+    assert_eq!(
+        updated.display_offset, full.display_offset,
+        "{context}: display offset"
+    );
+    assert_eq!(updated.version, full.version, "{context}: version");
+    assert_eq!(updated.cells.len(), full.cells.len(), "{context}: cells");
+    for (index, (a, b)) in updated.cells.iter().zip(&full.cells).enumerate() {
+        assert_eq!(
+            a,
+            b,
+            "{context}: cell {},{}",
+            index / full.size.cols,
+            index % full.size.cols
+        );
+    }
+    assert_eq!(updated.row_ids.len(), full.size.rows, "{context}: row ids");
+    assert_eq!(
+        updated.row_hashes.len(),
+        full.size.rows,
+        "{context}: row hashes"
+    );
+}
+
+/// Update `kept` and check it against a fresh `snapshot()`.
+fn update_and_compare(
+    core: &mut TerminalCore,
+    kept: &mut made_terminal::TerminalSnapshot,
+    context: &str,
+) {
+    core.update_snapshot(kept);
+    assert_same_content(kept, &core.snapshot(), context);
+}
+
+/// A numbered screen: row `n` reads `line n`, so every row is distinct.
+fn numbered_screen(rows: usize, cols: usize) -> TerminalCore {
+    let mut core = terminal(rows, cols);
+    for n in 0..rows {
+        if n > 0 {
+            core.feed(b"\r\n");
+        }
+        core.feed(format!("line {n}").as_bytes());
+    }
+    core
+}
+
+/// A small deterministic generator, so the random output is reproducible.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 >> 33
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+fn random_output(rng: &mut Lcg) -> Vec<u8> {
+    const WORDS: [&str; 8] = [
+        "alpha",
+        "beta",
+        "gamma",
+        "日本語",
+        "e\u{301}",
+        "😀",
+        "tab\tbed",
+        "    ",
+    ];
+    const ERASES: [&[u8]; 4] = [b"\x1b[K", b"\x1b[1K", b"\x1b[2K", b"\x1b[J"];
+    const MODES: [&[u8]; 4] = [b"\x1b[?1049h", b"\x1b[?1049l", b"\x1b[?25l", b"\x1b[?25h"];
+    let mut out = Vec::new();
+    for _ in 0..1 + rng.below(6) {
+        match rng.below(16) {
+            0..=4 => out.extend_from_slice(WORDS[rng.below(8) as usize].as_bytes()),
+            5 | 6 => out.extend_from_slice(b"\r\n"),
+            7 => out.extend_from_slice(format!("\x1b[{}m", rng.below(108)).as_bytes()),
+            8 => out.extend_from_slice(
+                format!(
+                    "\x1b[38;2;{};{};{}m",
+                    rng.below(256),
+                    rng.below(256),
+                    rng.below(256)
+                )
+                .as_bytes(),
+            ),
+            9 => out.extend_from_slice(
+                format!("\x1b[{};{}H", 1 + rng.below(30), 1 + rng.below(90)).as_bytes(),
+            ),
+            10 => out.extend_from_slice(ERASES[rng.below(4) as usize]),
+            11 => out.extend_from_slice(
+                format!(
+                    "\x1b[{}{}",
+                    1 + rng.below(4),
+                    ["L", "M", "S", "T"][rng.below(4) as usize]
+                )
+                .as_bytes(),
+            ),
+            12 => out.extend_from_slice(
+                format!("\x1b[{};{}r", 1 + rng.below(5), 8 + rng.below(12)).as_bytes(),
+            ),
+            13 => out.extend_from_slice(b"\x1b[r"),
+            14 => out.extend_from_slice(MODES[rng.below(4) as usize]),
+            _ => out.extend_from_slice(b"\x1b[0m"),
+        }
+    }
+    out
+}
+
+#[test]
+fn an_updated_snapshot_equals_a_fresh_one_after_random_output() {
+    for seed in 1..=12u64 {
+        let mut rng = Lcg(seed);
+        let mut core = terminal(24, 80);
+        let mut kept = core.snapshot();
+        for step in 0..400 {
+            match rng.below(40) {
+                0 => core.scroll(rng.below(7) as i32 - 3),
+                1 => core.scroll_to_bottom(),
+                2 => {
+                    let rows = 1 + rng.below(30) as usize;
+                    let cols = 8 + rng.below(100) as usize;
+                    core.resize(rows, cols);
+                }
+                _ => core.feed(&random_output(&mut rng)),
+            }
+            // Output while scrolled back can leave alacritty 0.26 with a
+            // display offset past its history, which makes `snapshot()`
+            // itself panic; the test returns to the live screen then.
+            if core.display_offset() > core.history_len() {
+                core.scroll_to_bottom();
+            }
+            update_and_compare(&mut core, &mut kept, &format!("seed {seed} step {step}"));
+            // The pane takes damage after every frame; skipping some frames
+            // checks that damage accumulates across updates too.
+            if rng.below(4) != 0 {
+                core.take_damage();
+            }
+        }
+    }
+}
+
+#[test]
+fn an_updated_snapshot_follows_scrolls_and_scrollback_offsets() {
+    let mut core = terminal(6, 20);
+    let mut kept = core.snapshot();
+    for n in 0..30 {
+        core.feed(format!("row {n}\r\n").as_bytes());
+        update_and_compare(&mut core, &mut kept, &format!("output {n}"));
+        core.take_damage();
+    }
+    for delta in [3, 5, -2, 40, -100] {
+        core.scroll(delta);
+        update_and_compare(&mut core, &mut kept, &format!("scroll {delta}"));
+        core.take_damage();
+    }
+    core.scroll(4);
+    core.update_snapshot(&mut kept);
+    core.take_damage();
+    // Output while scrolled back moves the viewport's anchor with it.
+    core.feed(b"more output\r\nand more\r\n");
+    update_and_compare(&mut core, &mut kept, "output while scrolled back");
+    core.take_damage();
+    core.scroll_to_bottom();
+    update_and_compare(&mut core, &mut kept, "back to the bottom");
+}
+
+#[test]
+fn an_updated_snapshot_follows_resizes() {
+    let mut core = numbered_screen(10, 30);
+    let mut kept = core.snapshot();
+    for (rows, cols) in [(6, 30), (6, 12), (14, 40), (14, 40), (1, 2), (10, 30)] {
+        core.resize(rows, cols);
+        update_and_compare(&mut core, &mut kept, &format!("resize {rows}x{cols}"));
+        core.take_damage();
+        core.feed(b"after");
+        update_and_compare(&mut core, &mut kept, &format!("output after {rows}x{cols}"));
+        core.take_damage();
+    }
+}
+
+#[test]
+fn an_updated_snapshot_follows_the_alternate_screen() {
+    let mut core = numbered_screen(8, 24);
+    let mut kept = core.snapshot();
+    core.update_snapshot(&mut kept);
+    core.take_damage();
+
+    core.feed(b"\x1b[?1049hfull screen app\x1b[3;1Hmiddle");
+    update_and_compare(&mut core, &mut kept, "enter");
+    assert!(kept.alternate_screen);
+    core.take_damage();
+
+    core.feed(b"\x1b[5;1Hmore");
+    update_and_compare(&mut core, &mut kept, "output on the alternate screen");
+    core.take_damage();
+
+    core.feed(b"\x1b[?1049l");
+    update_and_compare(&mut core, &mut kept, "exit");
+    assert!(!kept.alternate_screen);
+    assert_eq!(kept.row_text(7), "line 7");
+}
+
+#[test]
+fn the_first_update_converts_an_empty_kept_snapshot_in_full() {
+    let mut core = numbered_screen(10, 30);
+    let mut kept = made_terminal::TerminalSnapshot::default();
+    let before = core.converted_rows();
+    core.update_snapshot(&mut kept);
+    assert_same_content(&kept, &core.snapshot(), "first update");
+    assert_eq!(core.converted_rows() - before, 10);
+    assert!(kept.row_ids.iter().all(|&id| id != 0));
+
+    // A kept snapshot of another size is converted in full as well.
+    let mut other = numbered_screen(5, 12).snapshot();
+    let before = core.converted_rows();
+    core.update_snapshot(&mut other);
+    assert_same_content(&other, &core.snapshot(), "size mismatch");
+    assert_eq!(core.converted_rows() - before, 10);
+}
+
+#[test]
+fn an_update_does_not_consume_damage_and_a_repeat_update_is_unchanged() {
+    let mut core = numbered_screen(10, 30);
+    let mut kept = made_terminal::TerminalSnapshot::default();
+    core.update_snapshot(&mut kept);
+    core.feed(b"\x1b[3;1Hchanged");
+    update_and_compare(&mut core, &mut kept, "after output");
+
+    let pending = core.take_damage();
+    assert!(
+        !pending.is_empty(),
+        "update_snapshot left the damage for the caller"
+    );
+
+    // Update, take damage, no output, update.
+    let kept_before = kept.clone();
+    let converted = core.converted_rows();
+    update_and_compare(&mut core, &mut kept, "no output");
+    assert_eq!(kept, kept_before);
+    assert_eq!(core.converted_rows(), converted);
+}
+
+#[test]
+fn a_damaged_but_unchanged_row_keeps_its_row_id() {
+    let mut core = numbered_screen(10, 30);
+    let mut kept = made_terminal::TerminalSnapshot::default();
+    core.update_snapshot(&mut kept);
+    core.take_damage();
+    let ids = kept.row_ids.clone();
+
+    // The cursor sits on row 9. Moving it to row 2 damages both rows
+    // without changing a cell.
+    core.feed(b"\x1b[3;1H");
+    let converted = core.converted_rows();
+    core.update_snapshot(&mut kept);
+    assert!(
+        core.converted_rows() > converted,
+        "the cursor rows were damaged"
+    );
+    assert_eq!(kept.row_ids, ids);
+
+    // A changed row gets a new id and leaves the others alone.
+    core.take_damage();
+    core.feed(b"edit");
+    core.update_snapshot(&mut kept);
+    assert_ne!(kept.row_ids[2], ids[2]);
+    for row in (0..10).filter(|&row| row != 2) {
+        assert_eq!(kept.row_ids[row], ids[row], "row {row}");
+    }
+}
+
+#[test]
+fn a_scrolled_row_keeps_its_row_id_and_is_not_converted_again() {
+    let mut core = numbered_screen(10, 30);
+    let mut kept = made_terminal::TerminalSnapshot::default();
+    core.update_snapshot(&mut kept);
+    core.take_damage();
+    let ids = kept.row_ids.clone();
+
+    // One new line at the bottom scrolls every row up by one.
+    core.feed(b"\r\nline 10");
+    let converted = core.converted_rows();
+    core.update_snapshot(&mut kept);
+    assert_same_content(&kept, &core.snapshot(), "scrolled");
+    assert_eq!(
+        core.converted_rows() - converted,
+        1,
+        "only the new bottom row is converted"
+    );
+    assert_eq!(&kept.row_ids[..9], &ids[1..], "rows keep their ids");
+    assert!(!ids.contains(&kept.row_ids[9]));
+    assert_eq!(kept.row_text(8), "line 9");
+    assert_eq!(kept.row_text(9), "line 10");
+
+    // Scrolling the viewport through history moves rows as well.
+    core.take_damage();
+    let ids = kept.row_ids.clone();
+    core.scroll(1);
+    let converted = core.converted_rows();
+    core.update_snapshot(&mut kept);
+    assert_same_content(&kept, &core.snapshot(), "scrolled back one line");
+    assert_eq!(core.converted_rows() - converted, 1);
+    assert_eq!(&kept.row_ids[1..], &ids[..9]);
+}
+
+#[test]
+fn undamaged_rows_are_not_converted() {
+    let mut core = terminal(8, 20);
+    core.feed(b"top");
+    let mut kept = made_terminal::TerminalSnapshot::default();
+    core.update_snapshot(&mut kept);
+    core.take_damage();
+
+    // No output and no damage: nothing is converted.
+    let converted = core.converted_rows();
+    core.update_snapshot(&mut kept);
+    assert_eq!(core.converted_rows(), converted);
+
+    // Output on one row converts that row and the row the cursor left.
+    core.feed(b"\x1b[5;1Hmid");
+    core.update_snapshot(&mut kept);
+    assert!(core.converted_rows() - converted <= 2);
+    assert_same_content(&kept, &core.snapshot(), "partial damage");
+}
+
+#[test]
+fn a_fresh_snapshot_has_zeroed_row_ids_and_hashes() {
+    let core = numbered_screen(6, 10);
+    let snapshot = core.snapshot();
+    assert_eq!(snapshot.row_ids, vec![0; 6]);
+    assert_eq!(snapshot.row_hashes, vec![0; 6]);
+}
+
+#[test]
+fn an_updated_snapshot_follows_a_leading_spacer_cleared_on_the_row_above() {
+    // The wide character does not fit in the last column, so a leading
+    // spacer fills it and the character wraps to the next row.
+    let mut core = terminal(4, 5);
+    core.feed("abcd日".as_bytes());
+    let mut kept = made_terminal::TerminalSnapshot::default();
+    update_and_compare(&mut core, &mut kept, "wrapped wide character");
+    assert!(kept.cell(0, 4).unwrap().wide_spacer);
+    core.take_damage();
+
+    // Overwriting the character removes the spacer on the row above, which
+    // the terminal does not report as damage.
+    core.feed(b"\x1b[2;1Hx");
+    update_and_compare(&mut core, &mut kept, "spacer cleared");
+    assert!(!kept.cell(0, 4).unwrap().wide_spacer);
+}
