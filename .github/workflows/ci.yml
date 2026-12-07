@@ -75,6 +75,9 @@ jobs:
             target: x86_64-apple-darwin
             artifact: made-macos-x64
             exe: ""
+            # The slowest runner: at full parallelism its timing tests miss
+            # their budgets.
+            test-threads: 2
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: made-linux-x64
@@ -126,8 +129,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          threads="${{ matrix.test-threads }}"
           cargo nextest run --workspace --locked --no-fail-fast \
-            --profile ci --target "${{ matrix.target }}"
+            --profile ci --target "${{ matrix.target }}" ${threads:+--test-threads "$threads"}
 
       # nextest does not run doctests.
       - name: Test the documentation examples

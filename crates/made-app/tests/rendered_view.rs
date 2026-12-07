@@ -604,16 +604,22 @@ fn distinct(colors: impl IntoIterator<Item = Color32>) -> Vec<Color32> {
 
 #[test]
 fn tagged_code_blocks_use_the_file_view_grammars_and_colors() {
-    let bench = Bench::markdown(&fixture("code.md"));
-    for (needle, name, code) in [
+    let blocks = [
         ("fn main", "a.rs", "fn main() {}"),
         ("const x", "a.ts", "const x: number = 1;"),
         ("color: red", "a.css", "a { color: red; }"),
         ("echo hi", "a.sh", "echo hi"),
-    ] {
+    ];
+    // The file view's colors first: the grammars load once per process, and a
+    // cold load on a busy machine would spend the document's highlight time.
+    let expected: Vec<Vec<Color32>> = blocks
+        .iter()
+        .map(|(_, name, code)| distinct(file_view_colors(name, code)))
+        .collect();
+    let bench = Bench::markdown(&fixture("code.md"));
+    for ((needle, _, _), expected) in blocks.into_iter().zip(expected) {
         let item = bench.text(needle);
         let painted = distinct(item.sections.iter().map(|section| section.color));
-        let expected = distinct(file_view_colors(name, code));
         assert_eq!(painted, expected, "{needle} uses the file view colors");
         assert!(
             item.sections

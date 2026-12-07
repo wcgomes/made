@@ -1294,9 +1294,12 @@ fn block_rows_redrawn_one_row_higher_draw_what_a_pane_writing_them_in_place_draw
 
 /// The grid asked for a repaint in the previous pass.
 fn grid_repaint_requested(ctx: &egui::Context) -> bool {
-    ctx.repaint_causes()
-        .iter()
-        .any(|cause| cause.file.ends_with("grid_gpu/shared.rs"))
+    ctx.repaint_causes().iter().any(|cause| {
+        cause
+            .file
+            .replace('\\', "/")
+            .ends_with("grid_gpu/shared.rs")
+    })
 }
 
 /// The atlas fills up while the second pane builds its records, after the
