@@ -2121,6 +2121,7 @@ dependencies = [
  "egui_kittest",
  "egui_system_font_provider",
  "embed-resource",
+ "image",
  "made-bridge",
  "made-explorer",
  "made-platform",

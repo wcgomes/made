@@ -6,20 +6,31 @@
 //! The images are the visual reference a different grid renderer is judged
 //! against: `MADE_REF_SCREENS_DIR` names the directory (default
 //! `tests/snapshots/terminal`, relative to the crate), and `draw_grid` is the
-//! only step that touches the renderer.
+//! only step that touches the renderer. It draws through the GPU grid
+//! callback by default; `MADE_REF_SCREENS_RENDERER=old` draws with the old
+//! painter path, which is how the images in `old/` were made.
 //!
 //! Needs a wgpu adapter and runs on macOS only; elsewhere, or without an
 //! adapter, the test reports why on stderr and returns.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::{Arc, PoisonError};
 
 use eframe::egui::{self, vec2};
-use egui_kittest::{wgpu::WgpuTestRenderer, Harness, SnapshotOptions, SnapshotResults};
+use eframe::egui_wgpu::{RenderState, RendererOptions};
+use egui_kittest::{
+    wgpu::{create_render_state, default_wgpu_setup, WgpuTestRenderer},
+    Harness, SnapshotOptions, SnapshotResults,
+};
 use egui_system_font_provider::SystemFontProvider;
+use made_app::grid_gpu::{
+    paint_callback, CursorPaint, GridCallback, GridGeometry, GridShared, PaneId, RecordParams,
+    RecordStore,
+};
 use made_app::render::{
-    install_terminal_font, terminal_content_layout, CellMetrics, CellPoint, GridPalette,
-    GridRenderer, PaintOptions, SelectionRange, DEFAULT_FONT_SIZE,
+    cursor_painted, install_terminal_font, terminal_content_layout, CellMetrics, CellPoint,
+    GridPalette, GridRenderer, PaintOptions, SelectionRange, DEFAULT_FONT_SIZE,
 };
 use made_terminal::{CursorShape, TerminalCore, TerminalDamage, TerminalSize, TerminalSnapshot};
 
@@ -34,6 +45,11 @@ struct CoreState {
     selection: Option<SelectionRange>,
     renderer: GridRenderer,
     palette: GridPalette,
+    /// The records of the GPU path, and the id its GPU state is filed under.
+    store: Arc<RecordStore>,
+    id: PaneId,
+    /// Draw with the old painter path.
+    old_path: bool,
 }
 
 /// One reference screen: a name, a grid size, the bytes that produce it, and
@@ -66,8 +82,14 @@ impl Screen {
     }
 }
 
-/// The single drawing step: paint `state` into `ui` with the grid renderer.
-/// A later renderer replaces the body of this function and nothing else.
+/// Whether the screens are drawn by the old painter path
+/// (`MADE_REF_SCREENS_RENDERER=old`) instead of the GPU callback.
+fn old_path() -> bool {
+    std::env::var("MADE_REF_SCREENS_RENDERER").is_ok_and(|value| value == "old")
+}
+
+/// The single drawing step: paint `state` into `ui` with the grid renderer,
+/// through the GPU callback unless the old path is asked for.
 fn draw_grid(ui: &mut egui::Ui, state: &mut CoreState, options: PaintOptions) {
     // Only the bundled faces are installed, so the machine's fonts cannot
     // change the images; a glyph none has draws as tofu (the harness's own
@@ -93,13 +115,59 @@ fn draw_grid(ui: &mut egui::Ui, state: &mut CoreState, options: PaintOptions) {
     state
         .renderer
         .frame(&state.snapshot, &damage, state.selection, &palette);
-    state.renderer.paint(
-        ui.painter(),
-        &content,
-        state.snapshot.cursor,
-        options,
-        &palette,
-    );
+    if state.old_path {
+        state.renderer.paint(
+            ui.painter(),
+            &content,
+            state.snapshot.cursor,
+            options,
+            &palette,
+        );
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let shared = GridShared::get(&ctx).expect("the harness installs the shared GPU state");
+    let pixels_per_point = ctx.pixels_per_point();
+    {
+        let mut atlas = shared.atlas.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::make_mut(&mut state.store).sync(
+            &mut state.renderer,
+            &palette,
+            &mut atlas,
+            &ctx,
+            RecordParams {
+                origin: content.origin,
+                font_size: options.font_size,
+                metrics: options.metrics,
+                pixels_per_point,
+            },
+        );
+    }
+    GridShared::end_frame(&ctx);
+    let cursor = state.snapshot.cursor;
+    let callback = GridCallback {
+        pane: state.id,
+        target_format: shared.target_format,
+        evictions: shared.evictions.clone(),
+        atlas: Arc::clone(&shared.atlas),
+        store: Arc::clone(&state.store),
+        geometry: GridGeometry {
+            origin: content.origin,
+            metrics: options.metrics,
+            pixels_per_point,
+            cols: state.snapshot.size.cols,
+            rows: state.snapshot.size.rows,
+        },
+        cursor: cursor_painted(cursor, options).then_some(CursorPaint {
+            col: cursor.col,
+            row: cursor.row,
+            shape: cursor.shape,
+            focused: options.focused,
+            color: palette.cursor,
+        }),
+    };
+    ui.painter()
+        .add(paint_callback(content.grid_rect, callback));
 }
 
 fn snapshot_dir() -> PathBuf {
@@ -136,6 +204,9 @@ fn build_state(screen: &Screen, metrics: CellMetrics) -> CoreState {
         selection: screen.selection,
         renderer: GridRenderer::new(metrics),
         palette: GridPalette::default(),
+        store: Arc::new(RecordStore::new()),
+        id: PaneId::next(),
+        old_path: old_path(),
     }
 }
 
@@ -144,7 +215,7 @@ fn render_screen(
     metrics: CellMetrics,
     ppp: f32,
     dir: &std::path::Path,
-    renderer: WgpuTestRenderer,
+    render_state: RenderState,
     results: &mut SnapshotResults,
 ) {
     let size = TerminalSize {
@@ -164,13 +235,17 @@ fn render_screen(
     let mut harness = Harness::builder()
         .with_size(points)
         .with_pixels_per_point(ppp)
-        .with_context_setup(move |ctx| {
-            install_terminal_font(ctx);
-            if system_fonts {
-                ctx.add_font_provider(std::sync::Arc::new(SystemFontProvider::new()));
+        .with_context_setup({
+            let render_state = render_state.clone();
+            move |ctx| {
+                GridShared::install(ctx, &render_state);
+                install_terminal_font(ctx);
+                if system_fonts {
+                    ctx.add_font_provider(Arc::new(SystemFontProvider::new()));
+                }
             }
         })
-        .renderer(renderer)
+        .renderer(WgpuTestRenderer::from_render_state(render_state))
         .build_ui(move |ui| draw_grid(ui, &mut state, options));
     // The font installed by the context setup applies from the next pass.
     harness.run();
@@ -426,8 +501,12 @@ fn skip_reason() -> Option<String> {
     None
 }
 
-fn new_wgpu_renderer() -> Result<WgpuTestRenderer, String> {
-    catch_unwind(AssertUnwindSafe(WgpuTestRenderer::new)).map_err(|panic| {
+/// A fresh render state (kittest wants one for every harness).
+fn new_render_state() -> Result<RenderState, String> {
+    catch_unwind(AssertUnwindSafe(|| {
+        create_render_state(default_wgpu_setup(), RendererOptions::PREDICTABLE)
+    }))
+    .map_err(|panic| {
         let reason = panic
             .downcast_ref::<String>()
             .cloned()
@@ -444,7 +523,7 @@ fn reference_screens_match_the_snapshots() {
         return;
     }
     // Fail early, and skip, when the machine has no adapter at all.
-    if let Err(reason) = new_wgpu_renderer() {
+    if let Err(reason) = new_render_state() {
         eprintln!("skipping reference screens: {reason}");
         return;
     }
@@ -453,8 +532,104 @@ fn reference_screens_match_the_snapshots() {
     let mut results = SnapshotResults::new();
     for screen in screens() {
         for ppp in PIXELS_PER_POINT {
-            let renderer = new_wgpu_renderer().expect("adapter was available a moment ago");
+            let renderer = new_render_state().expect("adapter was available a moment ago");
             render_screen(&screen, metrics, ppp, &dir, renderer, &mut results);
         }
     }
+}
+
+/// Compare the images of two directories screen by screen and write
+/// `old | new | difference (amplified x8)` side by side into
+/// `target/ref-compare/`, with the count of pixels that differ under the
+/// snapshot threshold. Run by hand after producing both sets:
+///
+/// ```text
+/// MADE_REF_SCREENS_RENDERER=old MADE_REF_SCREENS_DIR=tests/snapshots/terminal/old UPDATE_SNAPSHOTS=1 cargo test -p made-app --test reference_screens
+/// MADE_REF_SCREENS_DIR=tests/snapshots/terminal/new UPDATE_SNAPSHOTS=1 cargo test -p made-app --test reference_screens
+/// cargo test -p made-app --test reference_screens -- --ignored compare_sets --nocapture
+/// ```
+///
+/// `MADE_REF_COMPARE_OLD` and `MADE_REF_COMPARE_NEW` name the directories
+/// (defaults `tests/snapshots/terminal/old` and `.../new`).
+#[test]
+#[ignore = "run by hand to compare two sets of reference images"]
+fn compare_sets() {
+    use image::{Rgba, RgbaImage};
+
+    let dir_of = |var: &str, default: &str| {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(default))
+    };
+    let old_dir = dir_of("MADE_REF_COMPARE_OLD", "tests/snapshots/terminal/old");
+    let new_dir = dir_of("MADE_REF_COMPARE_NEW", "tests/snapshots/terminal/new");
+    let out_dir = PathBuf::from("../../target/ref-compare");
+    let work_dir = out_dir.join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(&new_dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            let stem = name.strip_suffix(".png")?;
+            (!stem.ends_with(".diff") && !stem.ends_with(".old") && !stem.ends_with(".new"))
+                .then(|| stem.to_owned())
+        })
+        .collect();
+    names.sort();
+    let mut summary = String::new();
+    for name in &names {
+        let old = image::open(old_dir.join(format!("{name}.png")))
+            .unwrap()
+            .to_rgba8();
+        let new = image::open(new_dir.join(format!("{name}.png")))
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(old.dimensions(), new.dimensions(), "{name}: sizes differ");
+        let (width, height) = old.dimensions();
+        let allowed = (FAILED_PIXEL_FRACTION * f64::from(width) * f64::from(height)).floor();
+        // The count kittest's comparison reports at its threshold.
+        std::fs::copy(
+            old_dir.join(format!("{name}.png")),
+            work_dir.join(format!("{name}.png")),
+        )
+        .unwrap();
+        let options = SnapshotOptions::new()
+            .threshold(0.6)
+            .max_failed_pixels(0)
+            .output_path(&work_dir);
+        let failing = match egui_kittest::try_image_snapshot_options(&new, name, &options) {
+            Ok(()) => 0,
+            Err(egui_kittest::SnapshotError::Diff { diff, .. }) => diff,
+            Err(error) => panic!("{name}: {error:?}"),
+        };
+
+        let mut differing = 0_u64;
+        let mut worst = 0_u8;
+        let mut sheet = RgbaImage::from_pixel(width * 3 + 8, height, Rgba([40, 40, 40, 255]));
+        for y in 0..height {
+            for x in 0..width {
+                let (a, b) = (old.get_pixel(x, y), new.get_pixel(x, y));
+                let mut amplified = [0, 0, 0, 255];
+                let mut delta = 0;
+                for channel in 0..3 {
+                    let d = a[channel].abs_diff(b[channel]);
+                    delta = delta.max(d);
+                    amplified[channel] = d.saturating_mul(8);
+                }
+                differing += u64::from(delta > 0);
+                worst = worst.max(delta);
+                sheet.put_pixel(x, y, *a);
+                sheet.put_pixel(x + width + 4, y, *b);
+                sheet.put_pixel(x + 2 * (width + 4), y, Rgba(amplified));
+            }
+        }
+        sheet.save(out_dir.join(format!("{name}.png"))).unwrap();
+        let line = format!(
+            "{name}: {failing} differing at threshold 0.6 (allowed {allowed}), {differing} of {} pixels differ at all, worst channel delta {worst}\n",
+            u64::from(width) * u64::from(height)
+        );
+        print!("{line}");
+        summary.push_str(&line);
+    }
+    std::fs::write(out_dir.join("summary.txt"), summary).unwrap();
 }

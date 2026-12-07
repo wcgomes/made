@@ -1726,13 +1726,10 @@ impl TerminalPane {
             Some(shared) => {
                 self.paint_grid_on_gpu(&painter, &shared, &content, snapshot.cursor, options)
             }
-            None => self.renderer.paint(
-                &painter,
-                &content,
-                snapshot.cursor,
-                options,
-                &self.palette,
-            ),
+            None => {
+                self.renderer
+                    .paint(&painter, &content, snapshot.cursor, options, &self.palette)
+            }
         }
         if let Some(delay) = cursor_blink_repaint_after(snapshot.cursor, focused, blink_elapsed) {
             ctx.request_repaint_after(delay);
