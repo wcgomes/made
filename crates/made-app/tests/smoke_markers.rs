@@ -69,7 +69,7 @@ const COMPANION_TARGETS: [&str; 3] = [
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Layout {
-    /// Plugin package, Grok Build hook, askpass helper and all four companions.
+    /// Plugin package, Grok Build hook, askpass helper and all three companions.
     Packaged,
     /// Plugin package only.
     PluginOnly,

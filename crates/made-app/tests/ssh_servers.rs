@@ -175,6 +175,16 @@ fn rejects_option_targets_controls_and_zero_ports_before_storage() {
     assert_eq!(storage.0.borrow().writes, 0);
 }
 
+/// SSH-09 "Intel Mac server refused": the probe fails with the
+/// unsupported-target error, so nothing is staged on it.
+#[test]
+fn an_intel_mac_server_is_refused_as_an_unsupported_target() {
+    assert_eq!(
+        parse_probe_output(&probe_output("Darwin", "x86_64", "", "")),
+        Err(ErrorCode::Unsupported)
+    );
+}
+
 #[test]
 fn probe_parses_grok_detection_honestly_and_never_reports_python3() {
     let detected = parse_probe_output(&probe_output(
@@ -202,11 +212,6 @@ fn probe_parses_grok_detection_honestly_and_never_reports_python3() {
     .unwrap();
     assert!(absent.opencode && !absent.grok && !absent.python3);
     assert_eq!(absent.target, RemoteTarget::MacosArm64);
-    // An Intel Mac server takes the unsupported-target path.
-    assert_eq!(
-        parse_probe_output(&probe_output("Darwin", "x86_64", "", "")),
-        Err(ErrorCode::Unsupported)
-    );
     // Missing additive lines are honest absence, not a malformed probe.
     let short = parse_probe_output(b"MADE-PROBE-1\nLinux\nx86_64\n\n\n").unwrap();
     assert!(!short.opencode && !short.grok && !short.python3);

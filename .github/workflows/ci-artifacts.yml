@@ -127,7 +127,7 @@ jobs:
           name: ssh-askpass-${{ matrix.target }}
           path: askpass-artifact
 
-      # Copies the four companions beside made-app. Missing, empty, or
+      # Copies the three companions beside made-app. Missing, empty, or
       # hash-mismatched artifacts fail this step. This is workflow-artifact
       # assembly, not a download when the user connects.
       - name: Assemble companions into the desktop package

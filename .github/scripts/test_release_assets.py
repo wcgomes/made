@@ -63,7 +63,7 @@ class ReleaseAssetsTest(unittest.TestCase):
                 self.assertFalse((dest / f"assets.{channel}.json").exists())
                 for name in EXPECTED[channel]:
                     self.assertIn("0.2.0", name)
-        # The four channels never collide in one release folder.
+        # The three channels never collide in one release folder.
         self.assertEqual(len(list(dest.iterdir())), sum(2 + len(v) for v in EXPECTED.values()))
 
     def test_sums_list_every_other_asset_with_a_correct_digest(self) -> None:

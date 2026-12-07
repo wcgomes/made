@@ -9,9 +9,9 @@ AppImage marked executable), then fails on any miss:
 
 - `--version` reports the release version;
 - `--smoke-test` passes and its markers report the installed OpenCode plugin,
-  a present `made-grok-status`, all four companions, askpass, updates disabled,
+  a present `made-grok-status`, all three companions, askpass, updates disabled,
   `update_repo=wcgomes/made` and no test-only update seam;
-- the four `remote/<target>` trees match `remote/manifest.json` hashes, each
+- the three `remote/<target>` trees match `remote/manifest.json` hashes, each
   with the 14-artifact companion set and an executable staged Claude Code hook;
 - `plugins/grok-made` holds an executable `made-grok-status` and no Python file;
 - `plugins/claude-code-made` resolves from the install root with its manifest,

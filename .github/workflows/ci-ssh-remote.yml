@@ -1,6 +1,6 @@
 name: SSH remote companions
 
-# Headless companion builds for the four approved remote targets, plus the
+# Headless companion builds for the three approved remote targets, plus the
 # native askpass helper for each desktop host. Packaging consumes these
 # artifacts in the same workflow run. Nothing in this workflow publishes a
 # companion for download at connection time.
