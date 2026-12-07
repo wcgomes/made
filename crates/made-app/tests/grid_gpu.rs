@@ -1007,3 +1007,152 @@ fn a_closed_terminal_pane_frees_its_gpu_state() {
     rig.draw();
     assert_eq!(rig.panes(), 1);
 }
+
+/// A full screen of mixed text, colors, wide glyphs and box drawing.
+fn busy_screen(rows: usize, cols: usize) -> String {
+    let mut bytes = String::new();
+    for row in 0..rows {
+        let text = "row {row:03} \x1b[1mbold\x1b[0m \x1b[4munder\x1b[0m \x1b[38;2;10;200;30mgreen\x1b[0m \x1b[44mblue bg\x1b[0m \u{2554}\u{2550}\u{2557} \u{754c}\u{2713} caf\u{e9} "
+            .replace("{row:03}", &format!("{row:03}"))
+            .repeat((cols / 55).max(1));
+        bytes.push_str(&format!("\x1b[{};1H{text}", row + 1));
+    }
+    bytes
+}
+
+/// RE-06 frame cost of a full 200x60 grid at 2x on the machine it runs on:
+/// the UI pass of the pane (snapshot, runs, records), tessellation, and
+/// egui-wgpu's texture and buffer preparation, which runs the callback's
+/// `prepare`. The submission and the wait for the device are not timed. Run
+/// on the reference machine with
+/// `cargo test -p made-app --release --test grid_gpu -- --ignored --nocapture frame_cost`.
+#[test]
+#[ignore = "timing probe, run in release on the reference machine"]
+fn gpu_grid_frame_cost() {
+    const BIG_ROWS: usize = 60;
+    const BIG_COLS: usize = 200;
+    const PPP: f32 = 2.0;
+    let state = match render_state() {
+        Ok(state) => state,
+        Err(reason) => {
+            eprintln!("skipping the frame cost probe: {reason}");
+            return;
+        }
+    };
+    let ctx = egui::Context::default();
+    install_terminal_font(&ctx);
+    ctx.set_pixels_per_point(PPP);
+    ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+    let run = |ctx: &egui::Context, size: egui::Vec2, draw: &mut dyn FnMut(&mut egui::Ui)| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| draw(ui))
+    };
+    // The font takes effect in the next pass.
+    for _ in 0..2 {
+        let output = run(&ctx, vec2(100.0, 100.0), &mut |_| {});
+        let mut renderer = state.renderer.write();
+        for (id, deltas) in &output.textures_delta.set {
+            for delta in deltas {
+                renderer.update_texture(&state.device, &state.queue, *id, delta);
+            }
+        }
+    }
+    let metrics = CellMetrics::from_context(&ctx, DEFAULT_FONT_SIZE);
+    let size = metrics.pixel_size(TerminalSize {
+        rows: BIG_ROWS,
+        cols: BIG_COLS,
+    }) + vec2(MARGIN * 2.0, MARGIN * 2.0);
+    GridShared::install(&ctx, &state);
+
+    // The real pane, a remote one (it needs no child), resized by its first
+    // pass to what fits.
+    let mut app = PaneApp::new(false, false);
+    app.pane
+        .as_mut()
+        .expect("open")
+        .feed_remote_output(busy_screen(BIG_ROWS, BIG_COLS).as_bytes());
+
+    let screen = eframe::egui_wgpu::ScreenDescriptor {
+        size_in_pixels: [(size.x * PPP).ceil() as u32, (size.y * PPP).ceil() as u32],
+        pixels_per_point: PPP,
+    };
+    let frame = |app: &mut PaneApp| -> std::time::Duration {
+        let started = std::time::Instant::now();
+        let mut output = run(&ctx, size, &mut |ui| app.draw(ui));
+        let jobs = ctx.tessellate(std::mem::take(&mut output.shapes), PPP);
+        let mut renderer = state.renderer.write();
+        for (id, deltas) in &output.textures_delta.set {
+            for delta in deltas {
+                renderer.update_texture(&state.device, &state.queue, *id, delta);
+            }
+        }
+        let mut encoder = state
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let buffers =
+            renderer.update_buffers(&state.device, &state.queue, &mut encoder, &jobs, &screen);
+        let elapsed = started.elapsed();
+        // Not timed: hand the work to the device and wait for it.
+        state
+            .queue
+            .submit(buffers.into_iter().chain([encoder.finish()]));
+        let _ = state.device.poll(wgpu::PollType::wait_indefinitely());
+        for id in &output.textures_delta.free {
+            renderer.free_texture(id);
+        }
+        elapsed
+    };
+    // First frames lay out and upload everything.
+    for _ in 0..5 {
+        frame(&mut app);
+    }
+    let text = app.pane.as_ref().expect("open").painted_text();
+    let (rows, cols) = (
+        text.lines().count(),
+        text.lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0),
+    );
+    println!("pane grid {rows}x{cols}");
+    assert!(
+        rows >= BIG_ROWS - 4 && cols >= BIG_COLS - 8,
+        "the pane does not fill a 200x60 grid"
+    );
+
+    let mut time = |label: &str, change: &mut dyn FnMut(&mut TerminalPane, u32)| {
+        let mut samples = Vec::new();
+        for tick in 0..120 {
+            change(app.pane.as_mut().expect("open"), tick);
+            samples.push(frame(&mut app));
+        }
+        samples.sort();
+        let ms = |duration: std::time::Duration| duration.as_secs_f64() * 1000.0;
+        println!(
+            "{label}: median {:.3} ms, p90 {:.3} ms, max {:.3} ms",
+            ms(samples[samples.len() / 2]),
+            ms(samples[samples.len() * 9 / 10]),
+            ms(samples[samples.len() - 1]),
+        );
+    };
+    time("unchanged 200x60", &mut |_, _| {});
+    time("one changed row", &mut |pane, tick| {
+        pane.feed_remote_output(format!("\x1b[30;1H{:08}", tick + 1).as_bytes());
+    });
+    time("one new line scrolling the grid", &mut |pane, tick| {
+        pane.feed_remote_output(
+            format!("\x1b[{BIG_ROWS};1H\r\nline {tick:05} of streamed output").as_bytes(),
+        );
+    });
+    let counters = state
+        .renderer
+        .read()
+        .callback_resources
+        .get::<GridGpu>()
+        .map(GridGpu::counters)
+        .unwrap_or_default();
+    println!("counters {counters:?}");
+}
