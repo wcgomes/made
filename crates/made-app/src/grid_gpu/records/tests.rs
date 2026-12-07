@@ -503,6 +503,47 @@ fn scrolled_rows_keep_their_records_and_only_the_new_row_is_built() {
 }
 
 #[test]
+fn scrolled_rows_with_blocks_are_built_again_for_their_new_row_under_new_ids() {
+    let mut pane = Pane::new(6, 20);
+    // Rows 0, 2 and 4 hold blocks, whose edges snap from the row's position.
+    let rows = [
+        "\u{2588}\u{2593}\u{2584}",
+        "text",
+        "\u{2580}\u{2588}",
+        "text two",
+        "\u{2588}",
+        "last",
+    ];
+    pane.frame(&rows.join("\r\n"));
+    let ids = pane.store.row_ids().to_vec();
+    let records: Vec<_> = pane.store.rows().to_vec();
+
+    // Everything moves up a row (the first scrolls off) and a new line comes
+    // in at the bottom.
+    assert_eq!(pane.frame("\r\nnew"), 3, "two block rows and the new line");
+    let after = pane.store.row_ids().to_vec();
+    // Rows 1 and 3 (text only) moved with their records and ids.
+    assert_eq!(after[0], ids[1]);
+    assert!(std::sync::Arc::ptr_eq(&pane.store.rows()[0], &records[1]));
+    assert_eq!(after[2], ids[3]);
+    assert!(std::sync::Arc::ptr_eq(&pane.store.rows()[2], &records[3]));
+    // The block rows are built for the row they are on, and are new content
+    // for the GPU.
+    for (row, from) in [(1, 2), (3, 4)] {
+        assert!(!ids.contains(&after[row]), "row {row} has a new id");
+        assert!(
+            !std::sync::Arc::ptr_eq(&pane.store.rows()[row], &records[from]),
+            "row {row} is not the records of row {from}"
+        );
+    }
+
+    // The new records are valid where they are: nothing is built again.
+    let settled = pane.store.row_ids().to_vec();
+    assert_eq!(pane.frame(""), 0);
+    assert_eq!(pane.store.row_ids(), settled);
+}
+
+#[test]
 fn a_new_atlas_epoch_builds_every_row_again_with_new_ids() {
     let mut pane = Pane::new(4, 20);
     pane.frame(&numbered(1..=3));

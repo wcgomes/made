@@ -844,6 +844,11 @@ struct PaneRig {
 
 impl PaneRig {
     fn new(ppp: f32, two_panes: bool) -> Option<Self> {
+        Self::with_atlas_max(ppp, two_panes, None)
+    }
+
+    /// A rig whose shared atlas is capped at `atlas_max` texels a side.
+    fn with_atlas_max(ppp: f32, two_panes: bool, atlas_max: Option<u32>) -> Option<Self> {
         let state = match render_state() {
             Ok(state) => state,
             Err(reason) => {
@@ -858,6 +863,9 @@ impl PaneRig {
             .with_context_setup(move |ctx| {
                 install_terminal_font(ctx);
                 GridShared::install(ctx, &install);
+                if let (Some(max), Some(shared)) = (atlas_max, GridShared::get(ctx)) {
+                    *shared.atlas.lock().unwrap() = GlyphAtlas::new(max);
+                }
             })
             .renderer(WgpuTestRenderer::from_render_state(state.clone()))
             .build_ui_state(
@@ -879,6 +887,23 @@ impl PaneRig {
     fn feed(&mut self, bytes: &str) {
         self.pane().feed_remote_output(bytes.as_bytes());
         self.harness.step();
+    }
+
+    /// Feed both panes and run one pass.
+    fn feed_both(&mut self, first: &str, second: &str) {
+        let app = self.harness.state_mut();
+        let panes = [app.pane.as_mut(), app.other.as_mut()];
+        for (pane, bytes) in panes.into_iter().flatten().zip([first, second]) {
+            pane.feed_remote_output(bytes.as_bytes());
+        }
+        self.harness.step();
+    }
+
+    /// The atlas epoch: it counts how often the shared atlas was emptied.
+    fn atlas_epoch(&self) -> u64 {
+        let shared = GridShared::get(&self.harness.ctx).expect("installed");
+        let epoch = shared.atlas.lock().unwrap().epoch();
+        epoch
     }
 
     fn frame(&mut self, bytes: &str) -> egui::ColorImage {
@@ -1174,4 +1199,148 @@ fn contiguous_changed_rows_are_uploaded_in_one_write() {
     let after = rig.counters();
     assert_eq!(after.rows_uploaded, before.rows_uploaded + 2);
     assert_eq!(after.buffer_writes, before.buffer_writes + 2);
+}
+
+/// Scales at which a row is a fractional number of device pixels high, so the
+/// snapped height of a row differs from one row to the next.
+const FRACTIONAL_SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
+
+/// A row of blocks, shades, halves and box lines, numbered `k`: its blocks
+/// snap their edges from where the row falls.
+fn block_line(k: usize) -> String {
+    format!("\u{2588}\u{2588}\u{2588}\u{2588}\u{2593}\u{2593}{k}\u{2580}\u{2584}\u{2502}\u{2502}")
+}
+
+/// Why two frames that must be the same are not, or nothing.
+fn exact_difference(actual: &egui::ColorImage, expected: &egui::ColorImage) -> Option<String> {
+    assert_eq!(actual.size, expected.size);
+    let differing: Vec<usize> = actual
+        .pixels
+        .iter()
+        .zip(&expected.pixels)
+        .enumerate()
+        .filter_map(|(index, (a, b))| (a != b).then_some(index))
+        .collect();
+    let first = *differing.first()?;
+    Some(format!(
+        "{} pixels differ, the first at ({}, {})",
+        differing.len(),
+        first % actual.size[0],
+        first / actual.size[0],
+    ))
+}
+
+/// A row of blocks is drawn from edges snapped at the position it was built
+/// for. Scrolled to another row, at a scale where rows are a fractional number
+/// of device pixels high, it must be drawn with the edges of the row it is on,
+/// as a pane that never scrolled draws it.
+#[test]
+fn scrolled_block_rows_draw_what_a_pane_writing_them_in_place_draws() {
+    const LINES_WRITTEN: usize = 13;
+    for ppp in FRACTIONAL_SCALES {
+        let (Some(mut scrolled), Some(mut fresh)) = (Rig::new(ppp), Rig::new(ppp)) else {
+            return;
+        };
+        let mut actual = None;
+        for k in 1..=LINES_WRITTEN {
+            let separator = if k == 1 { "" } else { "\r\n" };
+            actual = Some(scrolled.frame(&format!("{separator}{}", block_line(k))));
+        }
+        let lines: Vec<String> = (LINES_WRITTEN + 1 - ROWS..=LINES_WRITTEN)
+            .map(block_line)
+            .collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let expected = fresh.frame(&screen(&lines));
+        let actual = actual.expect("lines were written");
+        assert_eq!(
+            exact_difference(&actual, &expected),
+            None,
+            "scale {ppp}: scrolled rows differ from rows written in place"
+        );
+    }
+}
+
+/// The same when the rows are not scrolled but redrawn one row higher with
+/// cursor positioning, as a full-screen program does.
+#[test]
+fn block_rows_redrawn_one_row_higher_draw_what_a_pane_writing_them_in_place_draws() {
+    const SHIFTS: usize = 3;
+    for ppp in FRACTIONAL_SCALES {
+        let (Some(mut shifted), Some(mut fresh)) = (Rig::new(ppp), Rig::new(ppp)) else {
+            return;
+        };
+        let lines =
+            |first: usize| -> Vec<String> { (first..first + ROWS).map(block_line).collect() };
+        let refs = |lines: &[String]| -> String {
+            screen(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        shifted.frame(&refs(&lines(1)));
+        let mut actual = None;
+        for shift in 1..=SHIFTS {
+            let mut redraw = String::new();
+            for (row, line) in lines(1 + shift).iter().enumerate() {
+                redraw.push_str(&format!("\x1b[{};1H{line}\x1b[K", row + 1));
+            }
+            actual = Some(shifted.frame(&redraw));
+        }
+        let expected = fresh.frame(&refs(&lines(1 + SHIFTS)));
+        assert_eq!(
+            exact_difference(&actual.expect("rows were redrawn"), &expected),
+            None,
+            "scale {ppp}: redrawn rows differ from rows written in place"
+        );
+    }
+}
+
+/// The grid asked for a repaint in the previous pass.
+fn grid_repaint_requested(ctx: &egui::Context) -> bool {
+    ctx.repaint_causes()
+        .iter()
+        .any(|cause| cause.file.ends_with("grid_gpu/shared.rs"))
+}
+
+/// The atlas fills up while the second pane builds its records, after the
+/// first built its own: the first pane's records are of an epoch that is over
+/// and it is not drawn in that pass. The pass asks for another, where it is.
+#[test]
+fn a_pane_the_atlas_was_emptied_under_draws_in_the_repaint_that_follows() {
+    const CAP: u32 = 48;
+    let first = "\x1b[1;1Habcdefgh";
+    let second = "\x1b[1;1Hijklmnopqrstuv";
+    let (Some(mut small), Some(mut large)) = (
+        PaneRig::with_atlas_max(1.0, true, Some(CAP)),
+        PaneRig::new(1.0, true),
+    ) else {
+        return;
+    };
+    let epoch = small.atlas_epoch();
+    small.feed_both(first, second);
+    large.feed_both(first, second);
+    assert!(
+        small.atlas_epoch() > epoch,
+        "the second pane's glyphs emptied the atlas"
+    );
+    assert_eq!(large.atlas_epoch(), 0, "the large atlas was not emptied");
+    // egui reports the causes of a pass in the next one.
+    small.harness.step();
+    large.harness.step();
+    assert!(
+        grid_repaint_requested(&small.harness.ctx),
+        "the pass that emptied the atlas asked for another"
+    );
+    let (actual, expected) = (small.draw(), large.draw());
+    assert_eq!(
+        exact_difference(&actual, &expected),
+        None,
+        "both panes are drawn in the pass after the atlas was emptied"
+    );
+    assert!(
+        lit_pixels(&actual, rgb(GridPalette::default().background)) > 100,
+        "the panes show their text"
+    );
+    small.harness.step();
+    assert!(
+        !grid_repaint_requested(&small.harness.ctx),
+        "a pass that emptied nothing asks for nothing"
+    );
 }

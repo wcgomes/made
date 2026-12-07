@@ -4,7 +4,8 @@ usage: rusage.py <pid> <seconds>
 
 Reads proc_pid_rusage (RUSAGE_INFO_V4) before and after the interval and
 prints instructions and cycles retired per second, plus CPU time as a
-percentage of one core. On Apple silicon, %CPU changes with the core type and
+percentage of one core, and the billed energy per second (nanojoules) when
+the system reports any. On Apple silicon, %CPU changes with the core type and
 frequency macOS picks; instructions do not, so compare those.
 """
 
@@ -54,11 +55,15 @@ def main() -> None:
     b = read(pid)
     dt = time.monotonic() - t0
     ns = ((b.user_time - a.user_time) + (b.system_time - a.system_time)) * tb.numer / tb.denom
-    print(
+    line = (
         f"ginstr_s={(b.instructions - a.instructions) / dt / 1e9:.3f} "
         f"gcycles_s={(b.cycles - a.cycles) / dt / 1e9:.3f} "
         f"cpu={ns / 1e9 / dt * 100:.1f}"
     )
+    energy = b.billed_energy - a.billed_energy
+    if energy:
+        line += f" nj_s={energy / dt:.0f}"
+    print(line)
 
 
 if __name__ == "__main__":

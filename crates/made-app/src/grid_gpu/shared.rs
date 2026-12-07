@@ -49,13 +49,21 @@ impl GridShared {
     /// Finish the atlas frame of this pass: copy the texels of every glyph the
     /// panes laid out into their slots. Call it once per pass, after every pane
     /// has built its records. Does nothing without installed state.
+    ///
+    /// When the atlas was emptied during the pass, a pane that built its
+    /// records before that holds slots of an epoch that is over and is not
+    /// drawn this pass, and nothing else would make egui draw it again: the
+    /// next pass is requested here, where that pane builds its records anew.
     pub fn end_frame(ctx: &egui::Context) {
         if let Some(shared) = Self::get(ctx) {
-            shared
+            let report = shared
                 .atlas
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .end_frame(ctx);
+            if report.cleared {
+                ctx.request_repaint();
+            }
         }
     }
 }

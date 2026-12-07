@@ -8,7 +8,8 @@
 //! drawn at, which is what lets a scrolled row keep its data on the GPU.
 //!
 //! [`RecordStore`] keeps the records of one pane's rows and builds them only
-//! for rows whose content id is new.
+//! for rows whose content id is new, or that moved and hold a graphic whose
+//! pixels depend on the row it falls on.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -16,7 +17,7 @@ use bytemuck::{Pod, Zeroable};
 use eframe::egui::{Context, Pos2};
 
 use super::atlas::{GlyphAtlas, GlyphKey, GraphicKey, SlotId, SlotKind};
-use crate::cell_glyphs::{self, GlyphGrid, Span};
+use crate::cell_glyphs::{self, GlyphGrid, Graphic, Span};
 use crate::render::{CellMetrics, GridPalette, GridRenderer, RowRuns};
 
 /// The cell is underlined.
@@ -74,6 +75,11 @@ pub struct BuiltRow {
     /// A slot of the row was laid out in a pass whose text options egui
     /// replaces in the next one: the row has to be built again then.
     pub provisional: bool,
+    /// A graphic of the row is a block, shade or square, whose edges snap from
+    /// the absolute position of the row: where the row falls decides which
+    /// device pixels it covers, so the records are valid only for the row they
+    /// were built at.
+    pub position_dependent: bool,
 }
 
 /// Build the records of `row`, resolving its glyphs and graphics through
@@ -82,7 +88,8 @@ pub struct BuiltRow {
 /// The runs hold the colors cells are drawn with, so dim and selection are
 /// already applied. A cell's background is flagged only where it differs from
 /// the terminal background (`palette.background`). A graphic is keyed at the
-/// absolute position of its cell. A run with no visible text draws its
+/// absolute position of its cell, which
+/// [`BuiltRow::position_dependent`] reports. A run with no visible text draws its
 /// background and nothing else.
 pub fn build_row_records(
     row: &RowRuns,
@@ -164,6 +171,10 @@ pub fn build_row_records(
             for span in spans {
                 match span {
                     Span::Graphic { graphic, col, cols } => {
+                        built.position_dependent |= matches!(
+                            graphic,
+                            Graphic::Fill(_) | Graphic::Shade(_) | Graphic::Square(_)
+                        );
                         let key = GraphicKey::new(
                             graphic,
                             GlyphGrid {
@@ -250,6 +261,12 @@ fn opaque(color: [u8; 3]) -> [u8; 4] {
 ///
 /// Rows are `Arc` slices swapped in only when a row is built, so cloning the
 /// store, which a callback holds for the frame, copies pointers, never records.
+///
+/// A row that moved keeps its records, unless they are position dependent
+/// ([`BuiltRow::position_dependent`]): those are built again for the row they
+/// moved to, and the row gets a new content id, so the GPU sees new content
+/// and uploads it. Rows with only text, marks and backgrounds move without a
+/// build, as do rows that keep their place.
 #[derive(Clone, Debug, Default)]
 pub struct RecordStore {
     epoch: u64,
@@ -258,6 +275,7 @@ pub struct RecordStore {
     ids: Vec<u64>,
     rows: Vec<Arc<[CellRecord]>>,
     provisional: Vec<bool>,
+    position_dependent: Vec<bool>,
     rows_built: u64,
 }
 
@@ -272,8 +290,10 @@ impl RecordStore {
     /// only the others are built. Returns the number of rows built.
     ///
     /// A new atlas epoch or other [`RecordParams`] invalidate every row, and a
-    /// row with a provisional slot is built again. The caller ends the atlas
-    /// frame once after syncing all its panes.
+    /// row with a provisional slot is built again. A row that moved and holds
+    /// position-dependent graphics is built again too, under a new content id
+    /// ([`GridRenderer::renew_rows`]). The caller ends the atlas frame once
+    /// after syncing all its panes.
     pub fn sync(
         &mut self,
         renderer: &mut GridRenderer,
@@ -292,6 +312,7 @@ impl RecordStore {
                 self.ids.clear();
                 self.rows.clear();
                 self.provisional.clear();
+                self.position_dependent.clear();
             }
             renderer.renew_rows(
                 self.provisional
@@ -299,43 +320,43 @@ impl RecordStore {
                     .enumerate()
                     .filter_map(|(row, &provisional)| provisional.then_some(row)),
             );
+            let mut sources = self.sources(renderer.content_ids());
+            // Moved records of a row at the wrong position are out of date.
+            let stale: Vec<usize> = sources
+                .iter()
+                .enumerate()
+                .filter(|&(row, source)| {
+                    source.is_some_and(|source| source != row && self.position_dependent[source])
+                })
+                .map(|(row, _)| row)
+                .collect();
+            renderer.renew_rows(stale.iter().copied());
+            for &row in &stale {
+                sources[row] = None;
+            }
             let ids = renderer.content_ids();
 
-            let mut sources: Option<HashMap<u64, usize>> = None;
             let mut rows = Vec::with_capacity(count);
             let mut provisional = Vec::with_capacity(count);
-            for (row, &id) in ids.iter().enumerate() {
-                let source = (id != 0)
-                    .then(|| {
-                        if self.ids.get(row) == Some(&id) {
-                            return Some(row);
-                        }
-                        sources
-                            .get_or_insert_with(|| {
-                                let mut sources = HashMap::with_capacity(self.ids.len());
-                                for (index, &id) in self.ids.iter().enumerate() {
-                                    sources.entry(id).or_insert(index);
-                                }
-                                sources
-                            })
-                            .get(&id)
-                            .copied()
-                    })
-                    .flatten();
+            let mut position_dependent = Vec::with_capacity(count);
+            for (row, source) in sources.into_iter().enumerate() {
                 if let Some(source) = source {
                     rows.push(Arc::clone(&self.rows[source]));
                     provisional.push(self.provisional[source]);
+                    position_dependent.push(self.position_dependent[source]);
                 } else {
                     let row =
                         build_row_records(&renderer.rows()[row], palette, atlas, ctx, &params);
                     built += 1;
                     rows.push(Arc::from(row.records));
                     provisional.push(row.provisional);
+                    position_dependent.push(row.position_dependent);
                 }
             }
             self.ids = ids.to_vec();
             self.rows = rows;
             self.provisional = provisional;
+            self.position_dependent = position_dependent;
             self.epoch = epoch;
             self.params = Some(params);
             self.slot_count = atlas.slot_count();
@@ -345,6 +366,34 @@ impl RecordStore {
         }
         self.rows_built += built as u64;
         built
+    }
+
+    /// For each row of content id `ids`, the row of the store whose records it
+    /// can take: its own, or another that has its content id. A row with no
+    /// id has none.
+    fn sources(&self, ids: &[u64]) -> Vec<Option<usize>> {
+        let mut by_id: Option<HashMap<u64, usize>> = None;
+        ids.iter()
+            .enumerate()
+            .map(|(row, &id)| {
+                if id == 0 {
+                    return None;
+                }
+                if self.ids.get(row) == Some(&id) {
+                    return Some(row);
+                }
+                by_id
+                    .get_or_insert_with(|| {
+                        let mut by_id = HashMap::with_capacity(self.ids.len());
+                        for (index, &id) in self.ids.iter().enumerate() {
+                            by_id.entry(id).or_insert(index);
+                        }
+                        by_id
+                    })
+                    .get(&id)
+                    .copied()
+            })
+            .collect()
     }
 
     /// The atlas epoch the records were built in: their slots mean nothing in
