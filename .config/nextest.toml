@@ -26,3 +26,11 @@ package(made-app) & (
 )
 '''
 test-group = 'one-at-a-time'
+
+# On Windows the hung-child tests end processes found by parent id with
+# PowerShell, and four tests running beside them were ended too (exit code
+# 0xffffffff) in CI. They run alone there, as they did under `cargo test`.
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'package(made-app) & binary(hung_children)'
+threads-required = 'num-test-threads'
