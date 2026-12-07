@@ -1917,7 +1917,7 @@ fn text_glyph_places(
 ///
 /// Returns the galley and its offset from the cell's top-left corner. A glyph
 /// wider than `span_width` is laid out again at a smaller size.
-fn fit_glyph(
+pub(crate) fn fit_glyph(
     painter: &Painter,
     glyph: &str,
     font: &FontId,
@@ -1955,7 +1955,7 @@ fn shrunk_size(size: f32, scale: f32) -> f32 {
 }
 
 /// Baseline of a one-line galley, from its top.
-fn galley_baseline(galley: &Galley) -> f32 {
+pub(crate) fn galley_baseline(galley: &Galley) -> f32 {
     galley
         .rows
         .first()
@@ -1992,7 +1992,7 @@ fn glyph_offset(
 
 /// Second draw for synthetic bold. Geometric marks return none so a 1px
 /// square is not drawn twice 0.6px apart.
-fn synthetic_bold_offset(span: &Span, bold: bool) -> Option<Vec2> {
+pub(crate) fn synthetic_bold_offset(span: &Span, bold: bool) -> Option<Vec2> {
     if bold && matches!(span, Span::Text { .. }) {
         Some(Vec2::new(0.6, 0.0))
     } else {

@@ -25,6 +25,7 @@ pub mod file_view_label;
 pub mod git_discard_view;
 pub mod git_sync;
 pub mod git_sync_view;
+pub mod grid_gpu;
 pub mod integration_status;
 pub mod integrations;
 #[cfg(test)]
