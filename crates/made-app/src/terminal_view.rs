@@ -166,6 +166,9 @@ pub struct TerminalUiOutput {
 /// One running terminal pane.
 pub struct TerminalPane {
     core: TerminalCore,
+    /// The viewport snapshot the renderer reads, updated in place each frame.
+    /// It belongs to `core`: a replaced core starts from an empty one.
+    snapshot: TerminalSnapshot,
     pty: Option<PtyProcess>,
     /// Remote attachment. Local panes leave this empty and keep `pty`.
     remote_transport: Option<Box<dyn TerminalTransport>>,
@@ -269,6 +272,7 @@ impl TerminalPane {
         let encoder = InputEncoder::new(core.input_modes());
         let mut pane = Self {
             core,
+            snapshot: TerminalSnapshot::default(),
             pty: Some(pty),
             remote_transport: None,
             input_paused: false,
@@ -341,6 +345,7 @@ impl TerminalPane {
         let encoder = InputEncoder::new(core.input_modes());
         let mut pane = Self {
             core,
+            snapshot: TerminalSnapshot::default(),
             pty: None,
             remote_transport: None,
             input_paused: true,
@@ -424,6 +429,7 @@ impl TerminalPane {
             self.carried_clipboard_store = Some(text);
         }
         self.core = TerminalCore::with_size(size, SCROLLBACK_LINES);
+        self.replaced_core();
         if !bytes.is_empty() {
             self.core.feed(bytes);
             self.output_bytes = self.output_bytes.saturating_add(bytes.len() as u64);
@@ -432,6 +438,13 @@ impl TerminalPane {
         self.encoder.set_modes(self.core.input_modes());
         self.note_cwd_after_feed();
         self.input_paused = true;
+    }
+
+    /// Drop what was kept for the previous core. Row ids restart in a new
+    /// core, so the kept snapshot and the renderer's rows must not outlive it.
+    fn replaced_core(&mut self) {
+        self.snapshot = TerminalSnapshot::default();
+        self.renderer.invalidate_all();
     }
 
     pub fn resume_input(&mut self) {
@@ -1395,6 +1408,7 @@ impl TerminalPane {
         self.terminate(log);
         let pty = PtyProcess::spawn(platform, self.options.clone())?;
         self.core = TerminalCore::with_size(self.core.size(), SCROLLBACK_LINES);
+        self.replaced_core();
         self.reset_for_new_child(pty);
         self.cwd_reports_seen = 0;
         self.title = None;
@@ -1633,7 +1647,10 @@ impl TerminalPane {
             &mut output,
         );
         let pane_hovered = response.hovered();
-        let snapshot = self.core.snapshot();
+        // The kept snapshot is moved out for the frame so the rest of it can
+        // borrow the pane; it must be updated before the damage is taken.
+        let mut snapshot = std::mem::take(&mut self.snapshot);
+        self.core.update_snapshot(&mut snapshot);
         let damage = self.core.take_damage();
         let selection = self.selection;
         self.renderer
@@ -1665,11 +1682,13 @@ impl TerminalPane {
         if let Some(elapsed) = self.take_painted_input_latency(&snapshot, &damage) {
             metrics.record_input_latency(elapsed);
         }
+        let cursor = snapshot.cursor;
+        self.snapshot = snapshot;
 
         let cursor_position = content.origin
             + Vec2::new(
-                snapshot.cursor.col as f32 * cell_metrics.width,
-                snapshot.cursor.row as f32 * cell_metrics.height,
+                cursor.col as f32 * cell_metrics.width,
+                cursor.row as f32 * cell_metrics.height,
             );
         if focused {
             // The terminal is not an egui text widget, so it requests IME the

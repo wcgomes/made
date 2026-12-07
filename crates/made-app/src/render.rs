@@ -40,6 +40,7 @@
 //! The cell-glyph painter draws them as geometry fitted to the cell, then clips
 //! the ink, so a mark cannot cover the next column or merge into a solid rectangle.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -673,8 +674,11 @@ pub struct GridRenderer {
     metrics: CellMetrics,
     size: TerminalSize,
     rows: Vec<RowRuns>,
-    /// The cells `rows` were built from, row-major.
+    /// The cells `rows` were built from, row-major. Kept only for snapshots
+    /// without row ids; empty while the snapshots carry them.
     cells: Vec<CellSnapshot>,
+    /// The content id of each of `rows`, when the snapshot had ids.
+    row_ids: Vec<u64>,
     last_version: Option<u64>,
     last_selection: Option<SelectionRange>,
     last_palette: GridPalette,
@@ -692,6 +696,7 @@ impl GridRenderer {
             size: TerminalSize { rows: 0, cols: 0 },
             rows: Vec::new(),
             cells: Vec::new(),
+            row_ids: Vec::new(),
             last_version: None,
             last_selection: None,
             last_palette: GridPalette::default(),
@@ -789,6 +794,8 @@ impl GridRenderer {
         self.last_version = None;
         self.last_selection = None;
         self.rows.clear();
+        self.cells.clear();
+        self.row_ids.clear();
         self.size = TerminalSize { rows: 0, cols: 0 };
     }
 
@@ -876,6 +883,11 @@ impl GridRenderer {
             self.last_rebuild_full = false;
         }
 
+        if has_row_ids(snapshot) {
+            self.row_ids.clone_from(&snapshot.row_ids);
+        } else {
+            self.row_ids.clear();
+        }
         self.last_version = Some(snapshot.version);
         self.last_selection = selection;
         self.last_palette = *palette;
@@ -889,7 +901,10 @@ impl GridRenderer {
         palette: &GridPalette,
         rows: std::ops::Range<usize>,
     ) {
-        if self.cells.len() != snapshot.cells.len() {
+        let keep_cells = !has_row_ids(snapshot);
+        if !keep_cells {
+            self.cells.clear();
+        } else if self.cells.len() != snapshot.cells.len() {
             self.cells.clone_from(&snapshot.cells);
         }
         for row in rows {
@@ -898,7 +913,7 @@ impl GridRenderer {
             let cells = snapshot.cells.get(start..end).unwrap_or(&[]);
             let runs = build_row_runs(row, cells, selection, palette);
             self.rows[row] = RowRuns { row, runs };
-            if let Some(kept) = self.cells.get_mut(start..end) {
+            if let Some(kept) = keep_cells.then(|| self.cells.get_mut(start..end)).flatten() {
                 kept.clone_from_slice(cells);
             }
             self.rebuilds = self.rebuilds.saturating_add(1);
@@ -906,16 +921,91 @@ impl GridRenderer {
     }
 
     /// Rebuild a fully damaged viewport without a selection, taking the runs
-    /// of a row whose cells an earlier row had (output scrolled it, or it
+    /// of a row whose content an earlier row had (output scrolled it, or it
     /// repeats one) instead of building them again. Returns the rows built.
+    ///
+    /// Rows are matched by the snapshot's content ids when it has them, and
+    /// otherwise by comparing cells.
     fn rebuild_moved_rows(&mut self, snapshot: &TerminalSnapshot, palette: &GridPalette) -> usize {
+        let count = snapshot.size.rows;
+        if snapshot.size.cols == 0 {
+            self.rebuild_rows(snapshot, None, palette, 0..count);
+            return count;
+        }
+        if has_row_ids(snapshot) {
+            self.rebuild_moved_rows_by_id(snapshot, palette)
+        } else {
+            self.rebuild_moved_rows_by_cells(snapshot, palette)
+        }
+    }
+
+    /// [`Self::rebuild_moved_rows`] for a snapshot with row ids: a row takes
+    /// the runs of the previous row that had its id.
+    fn rebuild_moved_rows_by_id(
+        &mut self,
+        snapshot: &TerminalSnapshot,
+        palette: &GridPalette,
+    ) -> usize {
+        let count = snapshot.size.rows;
+        let previous = std::mem::take(&mut self.rows);
+        let previous_ids = std::mem::take(&mut self.row_ids);
+        // Rows with ids from before have their runs; ids are only
+        // comparable between snapshots of the same terminal.
+        let known = previous.len() == count && previous_ids.len() == count;
+        let mut sources: Option<HashMap<u64, usize>> = None;
+        self.cells.clear();
+        let mut built = 0;
+        let mut rows = Vec::with_capacity(count);
+        for (row, cells) in snapshot
+            .cells
+            .chunks(snapshot.size.cols)
+            .enumerate()
+            .take(count)
+        {
+            let id = snapshot.row_ids[row];
+            let source = known
+                .then(|| {
+                    if previous_ids[row] == id {
+                        return Some(row);
+                    }
+                    let sources = sources.get_or_insert_with(|| {
+                        let mut sources = HashMap::with_capacity(count);
+                        for (index, &id) in previous_ids.iter().enumerate() {
+                            sources.entry(id).or_insert(index);
+                        }
+                        sources
+                    });
+                    sources.get(&id).copied()
+                })
+                .flatten();
+            let runs = match source.and_then(|index| previous.get(index)) {
+                Some(moved) => moved.runs.clone(),
+                None => {
+                    built += 1;
+                    self.rebuilds = self.rebuilds.saturating_add(1);
+                    build_row_runs(row, cells, None, palette)
+                }
+            };
+            rows.push(RowRuns { row, runs });
+        }
+        self.rows = rows;
+        built
+    }
+
+    /// [`Self::rebuild_moved_rows`] for a snapshot without row ids: a row
+    /// takes the runs of a previous row whose cells equal its own.
+    fn rebuild_moved_rows_by_cells(
+        &mut self,
+        snapshot: &TerminalSnapshot,
+        palette: &GridPalette,
+    ) -> usize {
         /// Rows a frame may search the whole previous viewport for. Scrolling
         /// moves every row by one shift, which the rows after the first find
         /// without a search.
         const MAX_SEARCHES: usize = 4;
         let cols = snapshot.size.cols;
         let count = snapshot.size.rows;
-        if cols == 0 || self.cells.len() != snapshot.cells.len() {
+        if self.cells.len() != snapshot.cells.len() {
             self.rebuild_rows(snapshot, None, palette, 0..count);
             return count;
         }
@@ -958,6 +1048,14 @@ impl GridRenderer {
         self.cells.clone_from(&snapshot.cells);
         built
     }
+}
+
+/// Whether a snapshot carries a content id for every viewport row. Ids are
+/// nonzero: a snapshot from `TerminalCore::snapshot` has zeros.
+fn has_row_ids(snapshot: &TerminalSnapshot) -> bool {
+    snapshot.size.rows > 0
+        && snapshot.row_ids.len() == snapshot.size.rows
+        && snapshot.row_ids.iter().all(|&id| id != 0)
 }
 
 /// Build the grouped runs for one row. Pure function used by tests and the

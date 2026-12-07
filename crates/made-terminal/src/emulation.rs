@@ -24,7 +24,10 @@
 //!
 //! The crate stays OS-agnostic: no `cfg(target_os)` and no direct OS APIs.
 
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -214,6 +217,36 @@ pub struct TerminalSnapshot {
     pub cwd: Option<PathBuf>,
     pub display_offset: usize,
     pub version: u64,
+    /// A content id per viewport row, `size.rows` entries. Only
+    /// [`TerminalCore::update_snapshot`] assigns them: a row that moved keeps
+    /// the id of the row it came from, and a row whose content changed gets a
+    /// new one. Two rows with the same content may share an id. Ids are
+    /// nonzero; [`TerminalCore::snapshot`] fills the field with zeros, and a
+    /// zero id never identifies content.
+    pub row_ids: Vec<u64>,
+    /// The hash of the raw terminal row each row was taken from, used by
+    /// [`TerminalCore::update_snapshot`] to find moved rows. Keyed per core:
+    /// meaningless to anything else, and zeros in [`TerminalCore::snapshot`].
+    pub row_hashes: Vec<u64>,
+}
+
+impl Default for TerminalSnapshot {
+    /// An empty snapshot with no rows, which [`TerminalCore::update_snapshot`]
+    /// fills in full.
+    fn default() -> Self {
+        Self {
+            size: TerminalSize { rows: 0, cols: 0 },
+            cells: Vec::new(),
+            cursor: CursorSnapshot::default(),
+            alternate_screen: false,
+            title: None,
+            cwd: None,
+            display_offset: 0,
+            version: 0,
+            row_ids: Vec::new(),
+            row_hashes: Vec::new(),
+        }
+    }
 }
 
 impl fmt::Debug for TerminalSnapshot {
@@ -318,6 +351,16 @@ pub struct TerminalCore {
     cwd_reports: u64,
     protocol_events: Vec<ProtocolEvent>,
     last_probe_reply: Option<Instant>,
+    /// Keys the raw-row hashes of [`Self::update_snapshot`]; random per core
+    /// so terminal output cannot craft collisions.
+    row_hasher: RandomState,
+    /// The last row id handed out; ids start at 1.
+    last_row_id: u64,
+    converted_rows: u64,
+    /// The previous cell buffer of a full-damage update, reused.
+    spare_cells: Vec<CellSnapshot>,
+    /// The bytes of the row being hashed, reused.
+    hash_bytes: Vec<u8>,
 }
 
 impl TerminalCore {
@@ -355,6 +398,11 @@ impl TerminalCore {
             cwd_reports: 0,
             protocol_events: Vec::new(),
             last_probe_reply: None,
+            row_hasher: RandomState::new(),
+            last_row_id: 0,
+            converted_rows: 0,
+            spare_cells: Vec::new(),
+            hash_bytes: Vec::new(),
         };
         core.collect_damage();
         core
@@ -456,11 +504,89 @@ impl TerminalCore {
             cells[index] = map_cell(indexed.cell);
         }
 
-        let cursor_row = content.cursor.point.line.0 + offset as i32;
+        TerminalSnapshot {
+            size: self.size,
+            cells,
+            cursor: self.cursor_snapshot(content.cursor, offset),
+            alternate_screen: content.mode.contains(TermMode::ALT_SCREEN),
+            title: self.title(),
+            cwd: self.cwd.clone(),
+            display_offset: offset,
+            version: self.version,
+            row_ids: vec![0; self.size.rows],
+            row_hashes: vec![0; self.size.rows],
+        }
+    }
+
+    /// Bring `kept` up to date with the visible viewport, giving what
+    /// [`Self::snapshot`] gives plus the content id of every row.
+    ///
+    /// With partial damage only the damaged rows are converted. With full
+    /// damage, which is how a scroll, a scrollback offset change, an
+    /// alternate screen switch, a resize and a palette change report, every
+    /// raw viewport row is hashed and one that `kept` already holds is moved
+    /// instead of converted. A `kept` that is empty or of another size is
+    /// converted in full. Pending damage is read, not taken: the caller
+    /// keeps calling [`Self::take_damage`] after each update, and `kept` is
+    /// only correct if it is updated before each take.
+    pub fn update_snapshot(&mut self, kept: &mut TerminalSnapshot) {
+        let rows = self.size.rows;
+        let cols = self.size.cols;
+        let content = self.term.renderable_content();
+        let offset = content.display_offset;
+        let cursor = self.cursor_snapshot(content.cursor, offset);
+        let alternate_screen = content.mode.contains(TermMode::ALT_SCREEN);
+
+        let usable = kept.size == self.size
+            && kept.cells.len() == rows * cols
+            && kept.row_ids.len() == rows
+            && kept.row_hashes.len() == rows;
+        if !usable {
+            kept.size = self.size;
+            kept.cells.clear();
+            kept.row_ids.clear();
+            kept.row_hashes.clear();
+            self.update_rows_in_full(kept, offset);
+        } else if self.damage.full {
+            self.update_rows_in_full(kept, offset);
+        } else {
+            for index in 0..self.damage.lines.len() {
+                let row = self.damage.lines[index].row;
+                if row < rows {
+                    self.update_row(kept, row, offset);
+                }
+            }
+            // Writing at the start of a row can clear the leading wide
+            // character spacer in the last cell of the row above, which
+            // alacritty does not report as damage. Catch that cell here.
+            for index in 0..self.damage.lines.len() {
+                let row = self.damage.lines[index].row;
+                if (1..rows).contains(&row) && self.last_cell_changed(kept, row - 1, offset) {
+                    self.update_row(kept, row - 1, offset);
+                }
+            }
+        }
+
+        kept.cursor = cursor;
+        kept.alternate_screen = alternate_screen;
+        kept.title = self.title();
+        kept.cwd = self.cwd.clone();
+        kept.display_offset = offset;
+        kept.version = self.version;
+    }
+
+    /// Number of viewport rows [`Self::update_snapshot`] has converted from
+    /// terminal cells so far. A row it moved or left alone is not counted.
+    pub fn converted_rows(&self) -> u64 {
+        self.converted_rows
+    }
+
+    fn cursor_snapshot(&self, cursor: RenderableCursor, offset: usize) -> CursorSnapshot {
+        let cursor_row = cursor.point.line.0 + offset as i32;
         let visible_row = cursor_row.clamp(0, self.size.rows.saturating_sub(1) as i32) as usize;
-        let cursor_col = content.cursor.point.column.0.min(self.size.cols - 1);
-        let shape = map_cursor_shape(content.cursor);
-        let cursor = CursorSnapshot {
+        let cursor_col = cursor.point.column.0.min(self.size.cols - 1);
+        let shape = map_cursor_shape(cursor);
+        CursorSnapshot {
             row: visible_row,
             col: cursor_col,
             shape,
@@ -468,18 +594,108 @@ impl TerminalCore {
                 && cursor_row >= 0
                 && (cursor_row as usize) < self.size.rows,
             blinking: self.term.cursor_style().blinking,
-        };
-
-        TerminalSnapshot {
-            size: self.size,
-            cells,
-            cursor,
-            alternate_screen: content.mode.contains(TermMode::ALT_SCREEN),
-            title: self.title(),
-            cwd: self.cwd.clone(),
-            display_offset: offset,
-            version: self.version,
         }
+    }
+
+    /// Rebuild every row of `kept`, moving the rows it already holds.
+    fn update_rows_in_full(&mut self, kept: &mut TerminalSnapshot, offset: usize) {
+        let rows = self.size.rows;
+        let cols = self.size.cols;
+        let mut old_cells = std::mem::take(&mut kept.cells);
+        let old_ids = std::mem::take(&mut kept.row_ids);
+        let old_hashes = std::mem::take(&mut kept.row_hashes);
+        // Where each old row sits, by raw-row hash; the first of equal rows.
+        let mut sources: HashMap<u64, usize> = HashMap::with_capacity(old_hashes.len());
+        for (index, &hash) in old_hashes.iter().enumerate() {
+            sources.entry(hash).or_insert(index);
+        }
+
+        // Decide each row before any old row is moved out, so a converted
+        // row can still be compared with the old row at its position.
+        let mut moved_from: Vec<Option<usize>> = Vec::with_capacity(rows);
+        let mut converted: Vec<CellSnapshot> = Vec::new();
+        let mut ids = Vec::with_capacity(rows);
+        let mut hashes = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let raw = viewport_row(&self.term, row, offset, cols);
+            let hash = hash_raw_row(&self.row_hasher, raw, &mut self.hash_bytes);
+            hashes.push(hash);
+            if let Some(&source) = sources.get(&hash) {
+                moved_from.push(Some(source));
+                ids.push(old_ids[source]);
+                continue;
+            }
+            let start = converted.len();
+            converted.extend(raw.iter().map(map_cell));
+            self.converted_rows += 1;
+            moved_from.push(None);
+            let same_place = old_cells.len() == rows * cols
+                && old_cells[row * cols..(row + 1) * cols] == converted[start..];
+            ids.push(if same_place {
+                old_ids[row]
+            } else {
+                self.last_row_id += 1;
+                self.last_row_id
+            });
+        }
+
+        let mut cells = std::mem::take(&mut self.spare_cells);
+        cells.clear();
+        cells.reserve(rows * cols);
+        let mut converted = converted.into_iter();
+        // Where each old row went. A row that a second row repeats, such as a
+        // blank one, is cloned from the first.
+        let mut moved_to: Vec<Option<usize>> = vec![None; old_hashes.len()];
+        for (row, source) in moved_from.into_iter().enumerate() {
+            match source {
+                None => cells.extend(converted.by_ref().take(cols)),
+                Some(source) => match moved_to[source] {
+                    Some(first) => cells.extend_from_within(first * cols..(first + 1) * cols),
+                    None => {
+                        moved_to[source] = Some(row);
+                        cells.extend(
+                            old_cells[source * cols..(source + 1) * cols]
+                                .iter_mut()
+                                .map(std::mem::take),
+                        );
+                    }
+                },
+            }
+        }
+
+        kept.cells = cells;
+        kept.row_ids = ids;
+        kept.row_hashes = hashes;
+        self.spare_cells = old_cells;
+    }
+
+    /// Convert one damaged viewport row of `kept` in place. A row that comes
+    /// out equal keeps its id.
+    fn update_row(&mut self, kept: &mut TerminalSnapshot, row: usize, offset: usize) {
+        let cols = self.size.cols;
+        let raw = viewport_row(&self.term, row, offset, cols);
+        kept.row_hashes[row] = hash_raw_row(&self.row_hasher, raw, &mut self.hash_bytes);
+        let mut changed = false;
+        for (slot, cell) in kept.cells[row * cols..(row + 1) * cols].iter_mut().zip(raw) {
+            let converted = map_cell(cell);
+            if *slot != converted {
+                *slot = converted;
+                changed = true;
+            }
+        }
+        self.converted_rows += 1;
+        if changed {
+            self.last_row_id += 1;
+            kept.row_ids[row] = self.last_row_id;
+        }
+    }
+
+    /// Whether the last cell of a viewport row differs from `kept`'s.
+    fn last_cell_changed(&self, kept: &TerminalSnapshot, row: usize, offset: usize) -> bool {
+        let cols = self.size.cols;
+        viewport_row(&self.term, row, offset, cols)
+            .last()
+            .is_some_and(|cell| map_cell(cell) != kept.cells[(row + 1) * cols - 1])
     }
 
     /// Latest history lines, oldest first, limited to `max_lines` from the end.
@@ -796,6 +1012,49 @@ fn map_cell(cell: &VtCell) -> CellSnapshot {
         wide_spacer: flags
             .intersects(VtFlags::WIDE_CHAR_SPACER | VtFlags::LEADING_WIDE_CHAR_SPACER),
         wrapped: flags.contains(VtFlags::WRAPLINE),
+    }
+}
+
+/// The raw cells of viewport row `row` when the viewport is scrolled back by
+/// `offset`, as `display_iter` maps them.
+fn viewport_row(term: &Term<CoreListener>, row: usize, offset: usize, cols: usize) -> &[VtCell] {
+    let line = Line(row as i32 - offset as i32);
+    let cells = &term.grid()[line][..];
+    &cells[..cols.min(cells.len())]
+}
+
+/// Hash every field of the raw cells that [`map_cell`] reads. Each cell is
+/// packed into two words (plus its zero-width characters, announced by a bit
+/// of the first), so the hash stays injective over what `map_cell` reads
+/// while the keyed hasher is called as little as possible.
+fn hash_raw_row(hasher: &RandomState, cells: &[VtCell], bytes: &mut Vec<u8>) -> u64 {
+    bytes.clear();
+    for cell in cells {
+        let zerowidth = cell.zerowidth();
+        let first = u64::from(cell.c)
+            | u64::from(cell.flags.bits()) << 32
+            | u64::from(zerowidth.is_some()) << 48;
+        let second = u64::from(color_word(cell.fg)) | u64::from(color_word(cell.bg)) << 32;
+        bytes.extend_from_slice(&first.to_ne_bytes());
+        bytes.extend_from_slice(&second.to_ne_bytes());
+        if let Some(chars) = zerowidth {
+            bytes.extend_from_slice(&(chars.len() as u64).to_ne_bytes());
+            for &c in chars {
+                bytes.extend_from_slice(&u32::from(c).to_ne_bytes());
+            }
+        }
+    }
+    let mut hasher = hasher.build_hasher();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+/// One word per color: a tag in the top byte, the value below it.
+fn color_word(color: VtColor) -> u32 {
+    match color {
+        VtColor::Spec(rgb) => u32::from(rgb.r) << 16 | u32::from(rgb.g) << 8 | u32::from(rgb.b),
+        VtColor::Indexed(index) => 1 << 24 | u32::from(index),
+        VtColor::Named(named) => 2 << 24 | named as u32,
     }
 }
 

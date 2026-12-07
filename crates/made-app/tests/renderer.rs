@@ -30,6 +30,8 @@ fn snapshot(version: u64, rows: usize, cols: usize, cells: Vec<CellSnapshot>) ->
         cwd: None,
         display_offset: 0,
         version,
+        row_ids: vec![0; rows],
+        row_hashes: vec![0; rows],
     }
 }
 
@@ -645,4 +647,86 @@ fn full_grid_frame_timing() {
             core.feed(format!("\x1b[30;1H{tick:08}").as_bytes());
         },
     );
+}
+
+fn frame_incremental(
+    core: &mut TerminalCore,
+    kept: &mut TerminalSnapshot,
+    renderer: &mut GridRenderer,
+    palette: &GridPalette,
+) {
+    core.update_snapshot(kept);
+    let damage = core.take_damage();
+    renderer.frame(kept, &damage, None, palette);
+}
+
+fn cold_rows(snapshot: &TerminalSnapshot, palette: &GridPalette) -> Vec<made_app::render::RowRuns> {
+    let mut cold = GridRenderer::new(CellMetrics::new(8.0, 16.0));
+    cold.frame(
+        snapshot,
+        &TerminalDamage {
+            full: true,
+            lines: Vec::new(),
+        },
+        None,
+        palette,
+    );
+    cold.rows().to_vec()
+}
+
+#[test]
+fn rows_scrolled_by_the_incremental_snapshot_are_found_by_their_ids() {
+    let palette = GridPalette::default();
+    let (mut core, mut renderer) = busy_screen(24, 80);
+    let mut kept = TerminalSnapshot::default();
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    assert!(renderer.last_rebuild_was_full());
+
+    // One new line scrolls every other row up by one; only it is built.
+    core.feed(b"\x1b[24;1H\r\nscrolled in");
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    assert_eq!(renderer.last_rebuild_rows(), 1);
+    assert_eq!(renderer.rows(), cold_rows(&kept, &palette).as_slice());
+
+    // Blank lines repeat rows that are blank already.
+    for (feed, built) in [(&b"\r\n\r\n"[..], 2), (&b"\r\n"[..], 0)] {
+        core.feed(feed);
+        frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+        assert_eq!(renderer.last_rebuild_rows(), built);
+        assert_eq!(renderer.rows(), cold_rows(&kept, &palette).as_slice());
+    }
+
+    // Scrolling the viewport back through history moves rows too.
+    core.scroll(1);
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    assert_eq!(renderer.last_rebuild_rows(), 1);
+    assert_eq!(renderer.rows(), cold_rows(&kept, &palette).as_slice());
+}
+
+#[test]
+fn a_row_with_a_known_id_keeps_its_runs_without_its_cells_being_compared() {
+    let palette = GridPalette::default();
+    let plain = |ch| cell(ch, TerminalColor::Default, TerminalColor::Default);
+    let mut first = snapshot(1, 2, 1, vec![plain('a'), plain('b')]);
+    first.row_ids = vec![1, 2];
+    let mut renderer = GridRenderer::new(CellMetrics::new(8.0, 16.0));
+    let full = TerminalDamage {
+        full: true,
+        lines: Vec::new(),
+    };
+    renderer.frame(&first, &full, None, &palette);
+
+    // Row 1 now shows what row 0 showed and carries its id; its cells are
+    // not read to find that out.
+    let mut second = snapshot(2, 2, 1, vec![plain('x'), plain('y')]);
+    second.row_ids = vec![2, 1];
+    renderer.frame(&second, &full, None, &palette);
+    assert_eq!(renderer.last_rebuild_rows(), 0);
+    assert_eq!(renderer.rows()[0].runs[0].text, "b");
+    assert_eq!(renderer.rows()[1].runs[0].text, "a");
+
+    // A snapshot without ids is matched by its cells again.
+    let third = snapshot(3, 2, 1, vec![plain('b'), plain('q')]);
+    renderer.frame(&third, &full, None, &palette);
+    assert_eq!(renderer.rows(), cold_rows(&third, &palette).as_slice());
 }
