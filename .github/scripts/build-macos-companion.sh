@@ -5,7 +5,7 @@ set -euo pipefail
 
 target="${TARGET:?TARGET required}"
 case "$target" in
-  x86_64-apple-darwin|aarch64-apple-darwin) ;;
+  aarch64-apple-darwin) ;;
   *)
     echo "build-macos-companion.sh refuses $target" >&2
     exit 1

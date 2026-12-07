@@ -21,7 +21,7 @@ claude_hook="${4:?claude hook binary required}"
 out="${5:?output directory required}"
 
 case "$target" in
-  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-apple-darwin|aarch64-apple-darwin) ;;
+  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;;
   *)
     echo "unsupported companion target: $target" >&2
     exit 1

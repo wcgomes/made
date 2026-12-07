@@ -80,10 +80,6 @@ jobs:
             target: aarch64-apple-darwin
             channel: osx-arm64
             exe: ""
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            channel: osx-x64
-            exe: ""
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             channel: linux-x64
@@ -199,7 +195,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
             mv "companion-artifacts/ssh-companion-$target" "companion-artifacts/$target"
           done
           "$PY" .github/scripts/assemble-desktop-package.py --stage dist/stage \
@@ -260,8 +256,6 @@ jobs:
           - { os: windows-2025, channel: win-x64, form: setup }
           - { os: macos-15, channel: osx-arm64, form: pkg }
           - { os: macos-15, channel: osx-arm64, form: zip }
-          - { os: macos-15-intel, channel: osx-x64, form: pkg }
-          - { os: macos-15-intel, channel: osx-x64, form: zip }
           - { os: ubuntu-22.04, channel: linux-x64, form: appimage }
           - { os: ubuntu-24.04, channel: linux-x64, form: appimage }
     steps:

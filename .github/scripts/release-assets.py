@@ -27,7 +27,6 @@ from pathlib import Path
 DOWNLOADS = {
     "win-x64": ("windows-x64", {"-Setup.exe": "-setup.exe"}),
     "osx-arm64": ("macos-arm64", {"-Setup.pkg": ".pkg", "-Portable.zip": ".zip"}),
-    "osx-x64": ("macos-x64", {"-Setup.pkg": ".pkg", "-Portable.zip": ".zip"}),
     "linux-x64": ("linux-x64", {".AppImage": ".AppImage"}),
 }
 SUMS = "SHA256SUMS"

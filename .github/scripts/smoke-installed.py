@@ -38,7 +38,7 @@ import time
 from pathlib import Path
 
 REPOSITORY = "wcgomes/made"
-TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin")
+TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
 FAILURES: list[str] = []
 
 
@@ -241,7 +241,7 @@ def smoke(command: list[str], version: str) -> None:
         f"version={version}",
         "opencode_plugin=installed",
         "grok_status=present",
-        "companions=4/4",
+        "companions=3/3",
         "askpass=found",
         "updates=disabled",
         f"update_repo={REPOSITORY}",

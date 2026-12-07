@@ -69,10 +69,10 @@ class ReleaseWorkflowTest(unittest.TestCase):
             if name != "publish":
                 self.assertNotEqual(job.get("permissions", {}).get("contents"), "write", name)
         channels = {entry["channel"] for entry in jobs["build"]["strategy"]["matrix"]["include"]}
-        self.assertEqual(channels, {"win-x64", "osx-arm64", "osx-x64", "linux-x64"})
+        self.assertEqual(channels, {"win-x64", "osx-arm64", "linux-x64"})
         smoke = {(e["channel"], e["form"]) for e in jobs["smoke"]["strategy"]["matrix"]["include"]}
         for expected in [("win-x64", "setup"), ("osx-arm64", "pkg"), ("osx-arm64", "zip"),
-                         ("osx-x64", "pkg"), ("osx-x64", "zip"), ("linux-x64", "appimage")]:
+                         ("linux-x64", "appimage")]:
             self.assertIn(expected, smoke)
 
     def test_no_release_job_restores_a_cache(self) -> None:
