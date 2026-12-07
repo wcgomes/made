@@ -22,7 +22,7 @@ Made's tests are layered: fast domain/model tests, real PTY/bridge integration t
 | App smoke | `cargo run -p made-app -- --smoke-test` | Creates the window, pumps frames, prints `made smoke: OK`, exits. |
 | Session-follow E2E | `tests/e2e/run-session-follow-e2e.sh` | Real window plus synthetic plugin: bridge -> root follow -> explorer. Not real OpenCode evidence. |
 
-CI runs `cargo nextest run --workspace --profile ci` (config in [`.config/nextest.toml`](../../.config/nextest.toml)) and the doctests with `cargo test --doc`. Each test runs in its own process, so a `static Mutex` in a test file no longer serializes tests; use a nextest test group (`one-at-a-time`) for tests that must run alone. Locally, `cargo nextest run --workspace` took 370 s against 901 s for `cargo test --workspace` (2026-12-07, M4). Run local suites with `env -u BROWSER` when the shell was opened from Made: `launch_env_characterization` goldens fail with `BROWSER` set.
+CI runs `cargo nextest run --workspace --profile ci` (config in [`.config/nextest.toml`](../../.config/nextest.toml)) and the doctests with `cargo test --doc`. Each test runs in its own process, so a `static Mutex` in a test file no longer serializes tests; use a nextest test group (`one-at-a-time`) for tests that must run alone. Locally, `cargo nextest run --workspace` took 341 s against 901 s for `cargo test --workspace` (2026-12-07, M4). Run local suites with `env -u BROWSER` when the shell was opened from Made: `launch_env_characterization` goldens fail with `BROWSER` set.
 
 ## Scenario validation
 

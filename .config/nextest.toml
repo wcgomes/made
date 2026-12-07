@@ -12,11 +12,17 @@ slow-timeout = { period = "60s", terminate-after = 15 }
 failure-output = "immediate-final"
 
 # Tests that keep processors busy and measure, serialized in their own binaries
-# by an in-process lock (`in_child`, `alone`); nextest runs each test in its own
-# process, so the group keeps them one at a time.
+# by an in-process lock (`in_child` callers, and `alone` in remote_workspace's
+# `document_on_a_server`); nextest runs each test in its own process, so the
+# group keeps them one at a time. A new `in_child` test belongs in this list.
 [test-groups]
 one-at-a-time = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'package(made-app) & (binary(isolated_fonts) | binary(isolated_render) | binary(isolated_svg) | binary(media_view) | binary(rendered_images) | (binary(remote_workspace) & test(/document_on_a_server::/)))'
+filter = '''
+package(made-app) & (
+    test(/(^|::)(a_deeply_nested_svg_shows_the_render_error_and_its_source|a_document_spends_at_most_30_seconds_on_drawings_that_fail|a_drawing_that_lands_between_prepare_and_ui_is_taken_in_the_next_pass|a_good_svg_gives_the_picture_that_was_asked_for|a_hidden_view_gives_way_and_is_drawn_again_when_it_is_shown|a_missing_program_is_unavailable|a_newer_source_a_refresh_and_closing_end_the_drawing|a_program_that_ends_at_once_is_unavailable|a_remote_or_embedded_svg_that_would_end_the_app_shows_alternative_text|a_renderer_that_is_killed_from_outside_is_no_fault_of_the_image|a_stalled_or_idle_window_does_not_do_a_drawing_over_without_end|an_embedded_compressed_svg_is_not_opened_without_bound|an_svg_is_drawn_away_from_the_frame_that_shows_it|an_svg_that_costs_too_much_is_refused_and_the_app_lives|an_svg_that_could_not_be_drawn_here_is_shown_by_refresh_without_a_request|an_unset_program_draws_nothing|another_protocol_is_a_replaced_program_and_is_sent_nothing|another_version_is_a_replaced_program_and_is_sent_nothing|closing_an_edit_and_a_resize_end_the_drawing|drawings_restarted_for_their_size_use_up_the_budget_too|each_hostile_font_ends_its_own_drawing_process_quietly|each_hostile_font_shows_a_message_and_the_next_one_is_drawn|each_hostile_svg_ends_its_own_drawing_process_quietly|each_hostile_svg_shows_a_reason_and_the_next_one_is_drawn|fonts_and_svgs_of_a_server_are_drawn_by_a_process_and_hostile_ones_only_fail|four_svgs_that_hold_the_processor_do_not_disable_later_ones|hostile_svgs_fail_and_the_next_images_still_load|hostile_svgs_in_many_places_reach_the_budget_under_continuous_frames|places_of_one_svg_do_not_end_each_others_drawing|the_largest_place_of_an_svg_decides_how_it_is_drawn|the_newest_source_wins_and_no_stale_drawing_is_shown|there_are_never_more_than_three_and_none_is_left|two_views_that_wait_for_their_turn_do_not_fail_for_it|without_a_program_nothing_is_drawn_and_the_reason_is_shown)$/)
+    | (binary(remote_workspace) & test(/document_on_a_server::/))
+)
+'''
 test-group = 'one-at-a-time'
