@@ -27,4 +27,6 @@ Made owns the event loop. It runs the full egui pass when anything other than te
 - **Q:** Which target closes the change?
   **A:** Spinner at 20 Hz at or below Ghostty's instructions per second, measured with the committed harness at the same grid (user decision, 2026-12-07).
 - **Q:** Main-screen TUIs (output scrolling into history) change the scrollbar on each new line, which the UI pass draws. Do those frames stay full passes, or may the scrollbar lag behind terminal content?
-  [NEEDS CLARIFICATION: scrollbar update cadence while output scrolls into history]
+  **A:** The scrollbar may trail output by up to 250 ms (user decision, 2026-12-07). It is drawn only while the pointer is over the pane, so a hidden scrollbar costs nothing; a shown one is refreshed by a full frame at most 4 times a second while output alone changes it.
+- **Q:** Keep the eframe loop as a fallback for one release?
+  **A:** No (user decision, 2026-12-07): one start-up path; the smoke run on all three CI platforms guards it.

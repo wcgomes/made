@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: RE-11 Terminal-only frames skip the UI pass
-When the only change since the last drawn frame is the content of visible terminal grids, Made MUST draw the frame without running the egui UI pass and without uploading UI geometry; it MUST draw the grid changes over the last frame's UI. Input of any kind, an egui repaint request, a due timer, a change to terminal state the UI shows (title, scroll position or history length shown by the scrollbar, grid size, cursor shape or visibility), a window resize, a scale change and a change of focus or visibility MUST each cause a full frame. A terminal-only frame MUST be pixel-identical to the full frame drawn for the same state. Frames per second for terminal output MUST stay as today (paced, never above the display's refresh), and RE-01..RE-04 MUST keep holding.
+When the only change since the last drawn frame is the content of visible terminal grids, Made MUST draw the frame without running the egui UI pass and without uploading UI geometry; it MUST draw the grid changes over the last frame's UI. Input of any kind, an egui repaint request, a due timer, a change to terminal state the UI shows (title, scroll position, grid size, cursor shape or visibility, selection), a window resize, a scale change and a change of focus or visibility MUST each cause a full frame. History growing under output that scrolls is an exception: while the scrollbar is hidden it changes nothing on screen and MUST NOT cause a full frame; while the scrollbar is shown, output alone MUST cause a full frame at most every 250 ms, so the scrollbar trails the content by at most 250 ms and then shows it. Apart from that bounded scrollbar lag, a terminal-only frame MUST be pixel-identical to the full frame drawn for the same state. Frames per second for terminal output MUST stay as today (paced, never above the display's refresh), and RE-01..RE-04 MUST keep holding.
 
 #### Scenario: Spinner frames skip the UI pass
 - Given a visible pane running a TUI that redraws one row in place, with no input and nothing else changing
@@ -19,6 +19,11 @@ When the only change since the last drawn frame is the content of visible termin
 - Given a pane whose title, scrollbar, size or cursor shape changes with the output
 - When the output arrives
 - Then the frame runs the UI pass
+
+#### Scenario: Output scrolling into history
+- Given a pane on the main screen whose output scrolls into history, with no input
+- When lines keep arriving
+- Then frames are terminal-only while the scrollbar is hidden, and while it is shown a full frame updates it at most every 250 ms and at least once within 250 ms of the last change
 
 #### Scenario: Pixel equality
 - Given panes after a sequence of terminal-only frames
