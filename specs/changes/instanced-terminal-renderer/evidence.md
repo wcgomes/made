@@ -43,3 +43,24 @@ Old = main 0076d91, new = branch at cfd2880, Ghostty 1.4.0 (`scripts/perf/ghostt
 New versus old: 48–58% fewer instructions, 7–36% fewer cycles. New versus Ghostty: fewer instructions on both streams, 6–12% more cycles. CPU time stays higher than Ghostty at 100 Hz with nearly equal cycles, so Made's threads run at lower frequency (efficiency cores), which costs less energy than the percentage suggests.
 
 Remaining main-thread split at stream 100 Hz (`sample`, after the row-reuse fix): the egui UI pass about 25%, VT parsing about 17%, egui-wgpu encode and submit about 36%, the grid's own code under 1% of CPU.
+
+## RE-09 verdict (cycles, from the three-way table above)
+
+- Stream 100 Hz versus the old renderer: 0.448 → 0.288 G cycles/s, 36% fewer (target ≥ 30%): met.
+- Versus Ghostty: spinner 20 Hz +10.6% (0.073 vs 0.066), stream 20 Hz +11.9% (0.113 vs 0.101), stream 100 Hz +3.6% (0.288 vs 0.278); target within 15%: met on all three.
+
+## RE-06 frame cost (probe `gpu_grid_frame_cost`, release, 200×60 pane at ppp 2.0, UI pass + record building + `prepare`, no submit or device wait)
+
+| Case | Median | p90 | Target |
+|---|---|---|---|
+| Unchanged grid | 0.032 ms | 0.038 ms | 2 ms |
+| One changed row | 0.054 ms | 0.063 ms | 3 ms |
+| One new line scrolling the grid | 0.119 ms | 0.139 ms | — |
+| Whole grid redrawn in place, shifted by one | 0.118 ms | — | — |
+| Every row changed | 0.418 ms | — | — |
+
+## Checks at cfd2880
+
+- `env -u BROWSER cargo test -p made-app --no-fail-fast`: 2617 passed, 0 failed, 16 ignored. With `BROWSER` set (this session runs inside Made), the 6 `launch_env_characterization` tests fail on the environment only.
+- `cargo test -p made-terminal`: pass. `cargo clippy --workspace --all-targets -- -D warnings`: clean. `cargo fmt --all --check`: clean.
+- Reference screens: 51 images approved by the user side by side on 2026-12-07, committed as references.

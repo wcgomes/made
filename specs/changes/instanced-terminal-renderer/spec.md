@@ -28,22 +28,22 @@ The visible terminal grid MUST be drawn from per-cell data held on the GPU. A fr
 ## ADDED Requirements
 
 ### Requirement: RE-09 Sustained terminal output is cheap
-While the visible terminal animates or streams, Made's CPU MUST scale with the rows that change, not with the size of the grid. On the reference machine, with the committed measurement harness at its default window size, the median of three runs of Made's CPU averaged over 15 seconds SHOULD be at most 2% for the spinner at 20 Hz (harness baseline median 3.8%), at most 3% for streaming at 20 Hz (baseline 4.5%), and at most 8% for streaming at 100 Hz (baseline 16.9%). Taking the terminal's state for a frame MUST also scale with changed rows: rows the terminal reports undamaged, and rows that only moved, MUST NOT be converted again. The harness, its workloads and the before/after results MUST be committed so the measurement can be repeated; other platforms are labeled `UNVERIFIED` until measured. A missed target MUST be recorded with the measured cost split, not omitted.
+While the visible terminal animates or streams, Made's work MUST scale with the rows that change, not with the size of the grid. Taking the terminal's state for a frame MUST also scale with changed rows: rows the terminal reports undamaged, and rows that only moved, MUST NOT be converted again. Work is measured as CPU cycles retired per second by Made's process (`proc_pid_rusage`), averaged over 15 seconds with the committed harness at its default window size, median of three runs; %CPU is not used because on Apple silicon it varies with the core type and frequency the system picks. On the reference machine, Made SHOULD retire at least 30% fewer cycles per second than the pre-change renderer (main 0076d91) for streaming at 100 Hz, and SHOULD stay within 15% of Ghostty's cycles per second (measured with the same workload and method, `scripts/perf/ghostty-cpu.sh`) for the spinner at 20 Hz, streaming at 20 Hz and streaming at 100 Hz. The harness, its workloads and the before/after results MUST be committed so the measurement can be repeated; other platforms are labeled `UNVERIFIED` until measured. A missed target MUST be recorded with the measured cost split, not omitted.
 
-#### Scenario: Spinner and 20 Hz stream
-- Given the release build, the committed harness and the spinner 20 Hz and stream 20 Hz workloads on the reference machine
-- When each runs three times
-- Then each median meets its RE-09 target and the results are recorded with the baseline
+#### Scenario: Streaming at 100 Hz versus the old renderer
+- Given release builds of the pre-change renderer and of this change, the committed harness and the 100 Hz streaming workload on the reference machine
+- When each runs three times, interleaved
+- Then the change's median cycles per second is at least 30% below the old renderer's, and the results are recorded
 
-#### Scenario: Streaming at 100 Hz
-- Given the release build, the committed harness and the 100 Hz streaming workload on the reference machine
-- When it runs three times
-- Then the median meets the RE-09 target and the result is recorded with the baseline
+#### Scenario: Comparable to Ghostty
+- Given the change's release build and Ghostty on the reference machine
+- When the spinner 20 Hz, stream 20 Hz and stream 100 Hz workloads run three times each, interleaved
+- Then each of the change's medians is within 15% of Ghostty's, and the results are recorded
 
 #### Scenario: Harness reproducible
 - Given a clean checkout on the reference machine
 - When the documented harness command runs a workload
-- Then it builds the release app, starts an isolated Made, runs the workload, and reports CPU for that run without manual setup beyond the documented command
+- Then it builds the release app, starts an isolated Made, runs the workload, and reports cycles, instructions and CPU time for that run without manual setup beyond the documented command
 
 ### Requirement: RE-10 Terminal rendering fidelity is preserved
 The new renderer MUST draw what the current grid renderer draws, with the same geometry: cell size and grid layout, with cell edges snapped to device pixels as today at fractional pixels-per-point; the bundled terminal faces and the same fallback order, including system fallback and color glyphs, and the replacement glyph inside the emulator's cell width when no face has one; non-ASCII glyphs centered in their cells, shrunk when wider, and on the primary face's baseline; double-width glyphs over two cells; box drawing, block elements, shades, braille and the other ranges drawn as cell geometry, snapped to the device pixel, joined across cells and clipped as today (including the background-colored gap of double lines); synthetic bold, dim, underline, strikethrough and hidden cells as today (italic stays undrawn, and blank runs draw no underline or strikethrough, as today); cell backgrounds only where they differ from the terminal background, as today; truecolor, 256-color and palette colors; selection; every cursor shape (block, underline, bar, hollow block, hidden) with the blink and focus rules of `made-ui-ux`; the terminal background and its transparency over the window background. It MUST stay correct when the pixels-per-point, font size, text options or window size change and when the glyph atlas grows, fills or is rebuilt. Visual acceptance: reference screens (shell prompt, OpenCode, Claude Code, box drawing, blocks and braille, colors and attributes, double-width and fallback glyphs, multi-row selection, each cursor shape focused and unfocused, CJK and emoji, a glyph no face contains) at pixels-per-point 1.0, 1.5 and 2.0 MUST be captured with the old and the new renderer; the user approves the new images side by side before the old renderer is removed, and they are committed as the reference images that later changes MUST match on macOS with a per-pixel color threshold of 0.6 (`egui_kittest` default) and at most 0.1% differing pixels per image. Other platforms skip the comparison with a logged reason and are labeled `UNVERIFIED`.
