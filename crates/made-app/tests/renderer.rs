@@ -730,3 +730,146 @@ fn a_row_with_a_known_id_keeps_its_runs_without_its_cells_being_compared() {
     renderer.frame(&third, &full, None, &palette);
     assert_eq!(renderer.rows(), cold_rows(&third, &palette).as_slice());
 }
+
+fn content_screen(rows: usize, cols: usize, lines: usize) -> (TerminalCore, TerminalSnapshot) {
+    let mut core = TerminalCore::with_size(TerminalSize { rows, cols }, 100);
+    for line in 1..=lines {
+        core.feed(format!("line {line:02}\r\n").as_bytes());
+    }
+    (core, TerminalSnapshot::default())
+}
+
+#[test]
+fn content_ids_are_nonzero_and_stay_while_the_rows_do() {
+    let palette = GridPalette::default();
+    let (mut core, mut kept) = content_screen(6, 20, 3);
+    let mut renderer = GridRenderer::new(CellMetrics::new(8.0, 16.0));
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    let ids = renderer.content_ids().to_vec();
+    assert_eq!(ids.len(), 6);
+    assert!(ids.iter().all(|&id| id != 0));
+
+    // No output: nothing is rebuilt and no id changes.
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    assert_eq!(renderer.content_ids(), ids);
+
+    // One changed row has a new id; the others keep theirs.
+    core.feed(b"\x1b[2;1Hchanged");
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    let changed: Vec<usize> = (0..6)
+        .filter(|&row| renderer.content_ids()[row] != ids[row])
+        .collect();
+    assert_eq!(changed, [1]);
+}
+
+#[test]
+fn a_damaged_row_built_to_the_same_runs_keeps_its_id() {
+    let palette = GridPalette::default();
+    let (mut core, mut kept) = content_screen(6, 20, 3);
+    let mut renderer = GridRenderer::new(CellMetrics::new(8.0, 16.0));
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    let ids = renderer.content_ids().to_vec();
+    // Moving the cursor damages the rows it leaves and enters.
+    core.feed(b"\x1b[1;5H");
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    assert!(renderer.last_rebuild_rows() > 0, "the rows were damaged");
+    assert_eq!(renderer.content_ids(), ids);
+}
+
+#[test]
+fn a_scrolled_row_keeps_its_content_id_and_the_new_row_gets_one() {
+    let palette = GridPalette::default();
+    let (mut core, mut kept) = content_screen(6, 20, 5);
+    let mut renderer = GridRenderer::new(CellMetrics::new(8.0, 16.0));
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    let ids = renderer.content_ids().to_vec();
+    core.feed(b"line 06\r\n");
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    let after = renderer.content_ids();
+    assert_eq!(&after[..4], &ids[1..5]);
+    assert_eq!(after[5], ids[5], "the blank row is the blank row");
+    assert!(!ids.contains(&after[4]));
+}
+
+#[test]
+fn a_scrolled_row_keeps_its_content_id_without_snapshot_ids() {
+    let palette = GridPalette::default();
+    let plain = |ch| cell(ch, TerminalColor::Default, TerminalColor::Default);
+    let full = TerminalDamage {
+        full: true,
+        lines: Vec::new(),
+    };
+    let mut renderer = GridRenderer::new(CellMetrics::new(8.0, 16.0));
+    let first = snapshot(1, 3, 1, vec![plain('a'), plain('b'), plain('c')]);
+    renderer.frame(&first, &full, None, &palette);
+    let ids = renderer.content_ids().to_vec();
+    let second = snapshot(2, 3, 1, vec![plain('b'), plain('c'), plain('d')]);
+    renderer.frame(&second, &full, None, &palette);
+    assert_eq!(&renderer.content_ids()[..2], &ids[1..]);
+    assert!(!ids.contains(&renderer.content_ids()[2]));
+}
+
+#[test]
+fn a_selection_gives_the_rows_it_covers_new_ids_and_clearing_it_again() {
+    let palette = GridPalette::default();
+    let (mut core, mut kept) = content_screen(6, 20, 3);
+    let mut renderer = GridRenderer::new(CellMetrics::new(8.0, 16.0));
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    let ids = renderer.content_ids().to_vec();
+    let selection = SelectionRange {
+        start: CellPoint::new(1, 0),
+        end: CellPoint::new(1, 3),
+    };
+    let damage = core.take_damage();
+    renderer.frame(&kept, &damage, Some(selection), &palette);
+    let selected = renderer.content_ids().to_vec();
+    let changed: Vec<usize> = (0..6).filter(|&row| selected[row] != ids[row]).collect();
+    assert_eq!(changed, [1]);
+    renderer.frame(&kept, &damage, None, &palette);
+    assert_ne!(renderer.content_ids()[1], selected[1]);
+}
+
+#[test]
+fn a_new_palette_or_size_gives_every_row_a_new_id() {
+    let palette = GridPalette::default();
+    let (mut core, mut kept) = content_screen(6, 20, 3);
+    let mut renderer = GridRenderer::new(CellMetrics::new(8.0, 16.0));
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    let ids = renderer.content_ids().to_vec();
+    let other = GridPalette {
+        background: [1, 2, 3],
+        ..palette
+    };
+    let damage = core.take_damage();
+    renderer.frame(&kept, &damage, None, &other);
+    assert!(renderer
+        .content_ids()
+        .iter()
+        .all(|id| !ids.contains(id) && *id != 0));
+
+    let before = renderer.content_ids().to_vec();
+    core.resize(7, 20);
+    frame_incremental(&mut core, &mut kept, &mut renderer, &other);
+    assert_eq!(renderer.content_ids().len(), 7);
+    assert!(renderer.content_ids().iter().all(|id| !before.contains(id)));
+}
+
+#[test]
+fn renewed_rows_get_new_ids() {
+    let palette = GridPalette::default();
+    let (mut core, mut kept) = content_screen(4, 20, 2);
+    let mut renderer = GridRenderer::new(CellMetrics::new(8.0, 16.0));
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    let ids = renderer.content_ids().to_vec();
+    renderer.renew_rows([1, 3, 99]);
+    let renewed = renderer.content_ids();
+    assert_eq!(renewed[0], ids[0]);
+    assert_eq!(renewed[2], ids[2]);
+    assert!(renewed[1] != ids[1] && renewed[3] != ids[3]);
+    renderer.renew_all();
+    assert!(renderer
+        .content_ids()
+        .iter()
+        .zip(&ids)
+        .all(|(new, old)| new != old));
+}

@@ -305,7 +305,8 @@ impl RecordStore {
                     rows.push(Arc::clone(&self.rows[source]));
                     provisional.push(self.provisional[source]);
                 } else {
-                    let row = build_row_records(&renderer.rows()[row], palette, atlas, ctx, &params);
+                    let row =
+                        build_row_records(&renderer.rows()[row], palette, atlas, ctx, &params);
                     built += 1;
                     rows.push(Arc::from(row.records));
                     provisional.push(row.provisional);

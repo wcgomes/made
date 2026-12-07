@@ -1,0 +1,594 @@
+//! The instanced grid renderer through egui-wgpu: a small grid drawn by the
+//! paint callback inside an `egui_kittest` harness with the wgpu renderer, and
+//! the upload counters of RE-06 read from the renderer's `CallbackResources`.
+//!
+//! Needs a wgpu adapter; without one the tests report why on stderr and
+//! return.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex};
+
+use eframe::egui::{self, vec2, Color32};
+use eframe::egui_wgpu::{RenderState, RendererOptions};
+use egui_kittest::{
+    wgpu::{create_render_state, default_wgpu_setup, WgpuTestRenderer},
+    Harness,
+};
+use made_app::grid_gpu::{
+    paint_callback, CursorPaint, GlyphAtlas, GlyphKey, GpuCounters, GridCallback, GridGeometry,
+    GridGpu, PaneEvictions, PaneId, RecordParams, RecordStore,
+};
+use made_app::render::{
+    cursor_painted, install_terminal_font, rgb, terminal_content_layout, CellMetrics, GridPalette,
+    GridRenderer, PaintOptions, DEFAULT_FONT_SIZE,
+};
+use made_terminal::{CursorShape, TerminalCore, TerminalSize, TerminalSnapshot};
+
+const ROWS: usize = 10;
+const COLS: usize = 40;
+const MARGIN: f32 = 8.0;
+
+/// A render state with a headless adapter, or why there is none.
+fn render_state() -> Result<RenderState, String> {
+    catch_unwind(AssertUnwindSafe(|| {
+        create_render_state(default_wgpu_setup(), RendererOptions::PREDICTABLE)
+    }))
+    .map_err(|panic| {
+        let reason = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+            .unwrap_or_else(|| "unknown error".to_owned());
+        format!("no wgpu adapter available: {reason}")
+    })
+}
+
+fn measure_metrics() -> CellMetrics {
+    let ctx = egui::Context::default();
+    install_terminal_font(&ctx);
+    ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+    ctx.run_ui(egui::RawInput::default(), |_| {})
+        .textures_delta
+        .clear();
+    CellMetrics::from_context(&ctx, DEFAULT_FONT_SIZE)
+}
+
+/// One pane: a terminal, the CPU state the grid renderer keeps for it, and
+/// the handles its callbacks carry.
+struct Pane {
+    core: TerminalCore,
+    snapshot: TerminalSnapshot,
+    renderer: GridRenderer,
+    store: Arc<RecordStore>,
+    atlas: Arc<Mutex<GlyphAtlas>>,
+    id: PaneId,
+    evictions: PaneEvictions,
+    format: eframe::wgpu::TextureFormat,
+    metrics: CellMetrics,
+    palette: GridPalette,
+    cursor_on: bool,
+    /// Draw with the old painter instead, for comparison.
+    old_path: bool,
+    /// Fill the atlas past its first size in the next pass.
+    grow_atlas: bool,
+}
+
+impl Pane {
+    fn new(state: &RenderState, metrics: CellMetrics) -> Self {
+        let max_dimension = state.device.limits().max_texture_dimension_2d;
+        Self {
+            core: TerminalCore::with_size(
+                TerminalSize {
+                    rows: ROWS,
+                    cols: COLS,
+                },
+                100,
+            ),
+            snapshot: TerminalSnapshot::default(),
+            renderer: GridRenderer::new(metrics),
+            store: Arc::new(RecordStore::new()),
+            atlas: Arc::new(Mutex::new(GlyphAtlas::new(max_dimension))),
+            id: PaneId::next(),
+            evictions: PaneEvictions::new(),
+            format: state.target_format,
+            metrics,
+            palette: GridPalette::default(),
+            cursor_on: true,
+            old_path: false,
+            grow_atlas: false,
+        }
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+        let pane = ctx.content_rect();
+        let content = terminal_content_layout(pane, self.metrics, true, 0.0);
+        let palette = self.palette;
+        ui.painter().rect_filled(pane, 0.0, rgb(palette.background));
+        self.core.update_snapshot(&mut self.snapshot);
+        let damage = self.core.take_damage();
+        self.renderer.frame(&self.snapshot, &damage, None, &palette);
+        let options = PaintOptions {
+            font_size: DEFAULT_FONT_SIZE,
+            metrics: self.metrics,
+            focused: true,
+            cursor_blink_on: self.cursor_on,
+        };
+        if self.old_path {
+            self.renderer.paint(
+                ui.painter(),
+                &content,
+                self.snapshot.cursor,
+                options,
+                &palette,
+            );
+            return;
+        }
+        let ppp = ctx.pixels_per_point();
+        {
+            let mut atlas = self.atlas.lock().unwrap();
+            if std::mem::take(&mut self.grow_atlas) {
+                // Big glyphs, each its own slot, until the image doubles.
+                let mut size = 60.0;
+                while atlas.dimension() == 1024 {
+                    size += 0.5;
+                    let key = GlyphKey::new("W", false, 1, size, ppp, self.metrics.width);
+                    atlas.slot_for(&key, &ctx);
+                    assert!(size < 400.0, "the atlas never grew");
+                }
+            }
+            let params = RecordParams {
+                origin: content.origin,
+                font_size: DEFAULT_FONT_SIZE,
+                metrics: self.metrics,
+                pixels_per_point: ppp,
+            };
+            Arc::make_mut(&mut self.store).sync(
+                &mut self.renderer,
+                &palette,
+                &mut atlas,
+                &ctx,
+                params,
+            );
+            atlas.end_frame(&ctx);
+        }
+        let cursor = self.snapshot.cursor;
+        let callback = GridCallback {
+            pane: self.id,
+            target_format: self.format,
+            evictions: self.evictions.clone(),
+            atlas: Arc::clone(&self.atlas),
+            store: Arc::clone(&self.store),
+            geometry: GridGeometry {
+                origin: content.origin,
+                metrics: self.metrics,
+                pixels_per_point: ppp,
+                cols: self.snapshot.size.cols,
+                rows: self.snapshot.size.rows,
+            },
+            cursor: cursor_painted(cursor, options).then_some(CursorPaint {
+                col: cursor.col,
+                row: cursor.row,
+                shape: cursor.shape,
+                focused: true,
+                color: palette.cursor,
+            }),
+        };
+        ui.painter()
+            .add(paint_callback(content.grid_rect, callback));
+    }
+}
+
+struct Rig {
+    state: RenderState,
+    harness: Harness<'static, Pane>,
+}
+
+impl Rig {
+    /// A rig with a render state of its own (kittest wants a fresh one for
+    /// every harness), or None, with the reason on stderr, without an adapter.
+    fn new(ppp: f32, old_path: bool) -> Option<Self> {
+        match render_state() {
+            Ok(state) => Some(Self::with_state(&state, ppp, old_path)),
+            Err(reason) => {
+                eprintln!("skipping the GPU grid test: {reason}");
+                None
+            }
+        }
+    }
+
+    fn with_state(state: &RenderState, ppp: f32, old_path: bool) -> Self {
+        let metrics = measure_metrics();
+        let size = metrics.pixel_size(TerminalSize {
+            rows: ROWS,
+            cols: COLS,
+        }) + vec2(MARGIN * 2.0, MARGIN * 2.0);
+        let mut pane = Pane::new(state, metrics);
+        pane.old_path = old_path;
+        let mut harness = Harness::builder()
+            .with_size(size)
+            .with_pixels_per_point(ppp)
+            .with_context_setup(|ctx| install_terminal_font(ctx))
+            .renderer(WgpuTestRenderer::from_render_state(state.clone()))
+            .build_ui_state(|ui, pane: &mut Pane| pane.draw(ui), pane);
+        // The font installed by the context setup applies from the next pass.
+        harness.step();
+        Self {
+            state: state.clone(),
+            harness,
+        }
+    }
+
+    fn pane(&mut self) -> &mut Pane {
+        self.harness.state_mut()
+    }
+
+    /// Feed output and run one pass without drawing it.
+    fn feed_and_step(&mut self, bytes: &str) {
+        self.pane().core.feed(bytes.as_bytes());
+        self.harness.step();
+    }
+
+    /// Run one pass and draw it.
+    fn frame(&mut self, bytes: &str) -> egui::ColorImage {
+        self.feed_and_step(bytes);
+        self.draw()
+    }
+
+    fn draw(&mut self) -> egui::ColorImage {
+        let image = self.harness.render().expect("rendered");
+        let size = [image.width() as usize, image.height() as usize];
+        egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw())
+    }
+
+    fn counters(&self) -> GpuCounters {
+        self.state
+            .renderer
+            .read()
+            .callback_resources
+            .get::<GridGpu>()
+            .map(GridGpu::counters)
+            .unwrap_or_default()
+    }
+
+    fn has_pane(&self, pane: PaneId) -> bool {
+        self.state
+            .renderer
+            .read()
+            .callback_resources
+            .get::<GridGpu>()
+            .is_some_and(|gpu| gpu.has_pane(pane))
+    }
+
+    fn panes(&self) -> usize {
+        self.state
+            .renderer
+            .read()
+            .callback_resources
+            .get::<GridGpu>()
+            .map_or(0, GridGpu::pane_count)
+    }
+}
+
+/// Lines of text to show, one per row, from the home position.
+fn screen(lines: &[&str]) -> String {
+    let mut bytes = String::from("\x1b[2J\x1b[H");
+    for (row, line) in lines.iter().enumerate() {
+        bytes.push_str(&format!("\x1b[{};1H{line}", row + 1));
+    }
+    bytes
+}
+
+const LINES: [&str; ROWS] = [
+    "the quick brown fox jumps over",
+    "THE QUICK BROWN FOX JUMPS OVER",
+    "0123456789 abcdefghijklmnopqrstuvwxyz",
+    "{}[]()<>;:,.!?/\\|-_=+*&^%$#@~",
+    "second line of the screen",
+    "fifth ABC xyz 123",
+    "sixth",
+    "seventh",
+    "eighth",
+    "ninth",
+];
+
+/// Styles, box drawing, blocks, braille and wide glyphs over the last rows.
+const STYLED: &str = concat!(
+    "\x1b[7;1H\x1b[44m blue \x1b[0m \x1b[4munder\x1b[0m \x1b[9mstrike\x1b[0m \x1b[7minv\x1b[0m \x1b[1mbold\x1b[0m \x1b[2mdim\x1b[0m",
+    "\x1b[8;1H\x1b[38;5;208;48;5;17mcolor\x1b[0m \x1b[3mitalic\x1b[0m \x1b[1;4;31mbold under\x1b[0m",
+    "\x1b[9;1H\u{250c}\u{2500}\u{2500}\u{252c}\u{2500}\u{2510} \u{2554}\u{2550}\u{2557} \u{2588}\u{2593}\u{2592}\u{2591} \u{2800}\u{28ff}\u{2847} \u{4e2d}\u{6587}x",
+    "\x1b[10;1H\u{2502}  \u{2502}  \u{2502} \u{2551} \u{2551} \u{2580}\u{2584}\u{258c}\u{2590} \u{256d}\u{2500}\u{256e}",
+);
+
+fn lit_pixels(image: &egui::ColorImage, background: Color32) -> usize {
+    image
+        .pixels
+        .iter()
+        .filter(|pixel| **pixel != background)
+        .count()
+}
+
+#[test]
+fn the_first_frame_uploads_every_row_and_the_glyphs() {
+    let Some(mut rig) = Rig::new(1.0, false) else {
+        return;
+    };
+    let image = rig.frame(&screen(&LINES));
+    let counters = rig.counters();
+    assert_eq!(counters.rows_uploaded, ROWS as u64);
+    assert!(counters.atlas_texels_uploaded > 0);
+    assert_eq!(counters.edge_uploads, 1);
+    assert_eq!(rig.panes(), 1);
+    // Something was drawn: far more than the cursor's pixels.
+    assert!(lit_pixels(&image, rgb(GridPalette::default().background)) > 500);
+}
+
+#[test]
+fn blink_frames_upload_nothing() {
+    let Some(mut rig) = Rig::new(1.0, false) else {
+        return;
+    };
+    // A blinking block cursor.
+    rig.frame(&format!("{}\x1b[1 q", screen(&LINES)));
+    let first = rig.counters();
+    let on = rig.frame("");
+    let steady = rig.counters();
+    rig.pane().cursor_on = false;
+    let off = rig.frame("");
+    rig.pane().cursor_on = true;
+    rig.frame("");
+    let after = rig.counters();
+    assert_eq!(steady, first, "an unchanged frame writes no cell data");
+    assert_eq!(after, first, "blinking writes no cell data");
+    assert_ne!(on.pixels, off.pixels, "the cursor did blink");
+}
+
+#[test]
+fn one_changed_row_uploads_one_row_and_no_glyphs() {
+    let Some(mut rig) = Rig::new(1.0, false) else {
+        return;
+    };
+    rig.frame(&screen(&LINES));
+    let before = rig.counters();
+    // The row's characters are all in the atlas already.
+    rig.frame("\x1b[2;1Hfox jumps");
+    let after = rig.counters();
+    assert_eq!(after.rows_uploaded, before.rows_uploaded + 1);
+    assert_eq!(after.atlas_texels_uploaded, before.atlas_texels_uploaded);
+    assert_eq!(after.edge_uploads, before.edge_uploads);
+}
+
+#[test]
+fn scrolling_uploads_the_new_row_only() {
+    let Some(mut rig) = Rig::new(1.0, false) else {
+        return;
+    };
+    // A full screen of text whose characters the next lines reuse.
+    rig.frame(&screen(&LINES[..ROWS - 1]));
+    rig.frame(&format!("\x1b[{ROWS};1Hfifth abc xyz"));
+    let before = rig.counters();
+    for line in 0..4 {
+        rig.frame(&format!("\r\nsixth {line}"));
+        let after = rig.counters();
+        assert_eq!(
+            after.rows_uploaded,
+            before.rows_uploaded + line + 1,
+            "one row per scrolled line"
+        );
+        assert_eq!(
+            after.atlas_texels_uploaded, before.atlas_texels_uploaded,
+            "glyphs already in the atlas are not uploaded again"
+        );
+    }
+}
+
+#[test]
+fn rows_changed_while_no_frame_was_drawn_show_up_in_the_next_one() {
+    let (Some(mut skipping), Some(mut steady)) = (Rig::new(1.0, false), Rig::new(1.0, false))
+    else {
+        return;
+    };
+    skipping.frame(&screen(&LINES));
+    let before = skipping.counters();
+    // The window is minimized: output continues and passes run, but no frame
+    // reaches egui-wgpu, so `prepare` never runs.
+    skipping.feed_and_step("\x1b[2;1Hfox jumps");
+    skipping.feed_and_step("\x1b[5;1Hthe quick");
+    assert_eq!(skipping.counters(), before);
+    let restored = skipping.draw();
+    let after = skipping.counters();
+    assert_eq!(
+        after.rows_uploaded,
+        before.rows_uploaded + 2,
+        "both rows changed since the last prepare are uploaded"
+    );
+
+    // The same output drawn on every frame looks the same.
+    steady.frame(&screen(&LINES));
+    steady.frame("\x1b[2;1Hfox jumps");
+    let expected = steady.frame("\x1b[5;1Hthe quick");
+    assert_eq!(restored.pixels, expected.pixels);
+}
+
+#[test]
+fn a_closed_pane_frees_its_gpu_state_in_the_next_prepare() {
+    let Some(mut rig) = Rig::new(1.0, false) else {
+        return;
+    };
+    rig.frame(&screen(&LINES));
+    let closed = rig.pane().id;
+    assert_eq!(rig.panes(), 1);
+    // The harness draws another pane from now on: two hold GPU state.
+    rig.pane().id = PaneId::next();
+    rig.frame("");
+    assert_eq!(rig.panes(), 2);
+    // The first one closes; the next prepare frees it.
+    rig.pane().evictions.push(closed);
+    rig.frame("");
+    assert_eq!(rig.panes(), 1);
+    let id = rig.pane().id;
+    assert!(rig.has_pane(id));
+    assert!(!rig.has_pane(closed));
+    // Frames of the pane that is left upload nothing.
+    let before = rig.counters();
+    rig.frame("");
+    assert_eq!(rig.counters(), before);
+}
+
+#[test]
+fn a_new_scale_uploads_everything_again() {
+    let Some(mut rig) = Rig::new(1.0, false) else {
+        return;
+    };
+    rig.frame(&screen(&LINES));
+    let before = rig.counters();
+    rig.harness.set_pixels_per_point(2.0);
+    rig.harness.step();
+    rig.frame("");
+    let after = rig.counters();
+    assert_eq!(after.rows_uploaded, before.rows_uploaded + ROWS as u64);
+    assert!(after.atlas_texels_uploaded > before.atlas_texels_uploaded);
+    assert_eq!(after.edge_uploads, before.edge_uploads + 1);
+}
+
+/// How many pixels of `actual` differ from `expected` by more than 40 in some
+/// channel.
+fn differing_pixels(actual: &egui::ColorImage, expected: &egui::ColorImage) -> usize {
+    assert_eq!(actual.size, expected.size);
+    actual
+        .pixels
+        .iter()
+        .zip(&expected.pixels)
+        .filter(|(a, b)| {
+            a.to_array()
+                .iter()
+                .zip(b.to_array())
+                .any(|(a, b)| a.abs_diff(b) > 40)
+        })
+        .count()
+}
+
+#[test]
+fn scrolling_output_with_repeated_rows_and_skipped_frames_draws_what_the_old_painter_draws() {
+    for ppp in [1.0, 1.5] {
+        scroll_and_compare(ppp);
+    }
+}
+
+fn scroll_and_compare(ppp: f32) {
+    let (Some(mut old), Some(mut new)) = (Rig::new(ppp, true), Rig::new(ppp, false)) else {
+        return;
+    };
+    let mut seed = 12345_u32;
+    let mut next = move |modulus: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) % modulus
+    };
+    let words = [
+        "alpha",
+        "beta",
+        "gamma",
+        "",
+        "",
+        "delta  ",
+        "\u{2500}\u{2500}\u{2500}",
+        "x",
+    ];
+    let total = old.pane().core.snapshot().cells.len();
+    let mut drawn = 0;
+    for frame in 0..60 {
+        // Several lines, with blank and repeated ones, or an edit in place.
+        let mut bytes = String::new();
+        for _ in 0..next(4) {
+            bytes.push_str(words[next(words.len() as u32) as usize]);
+            bytes.push_str("\r\n");
+        }
+        if next(5) == 0 {
+            bytes.push_str(&format!("\x1b[{};1Hedit {frame}", 1 + next(ROWS as u32)));
+        }
+        old.pane().core.feed(bytes.as_bytes());
+        new.pane().core.feed(bytes.as_bytes());
+        old.harness.step();
+        new.harness.step();
+        // The new renderer misses some frames: they are never prepared.
+        if frame % 7 == 3 || frame % 11 == 5 {
+            continue;
+        }
+        let expected = old.draw();
+        let actual = new.draw();
+        drawn += 1;
+        let differing = differing_pixels(&actual, &expected);
+        assert!(
+            differing * 1000 < actual.pixels.len(),
+            "frame {frame}: {differing} of {} pixels differ ({total} cells)",
+            actual.pixels.len()
+        );
+    }
+    assert!(drawn > 40);
+}
+
+#[test]
+fn the_callback_draws_what_the_old_painter_draws() {
+    for ppp in [1.0, 1.5, 2.0] {
+        let (Some(mut old), Some(mut new)) = (Rig::new(ppp, true), Rig::new(ppp, false)) else {
+            return;
+        };
+        let bytes = format!("{}{STYLED}", screen(&LINES));
+        let expected = old.frame(&bytes);
+        let actual = new.frame(&bytes);
+        let differing = differing_pixels(&actual, &expected);
+        let total = actual.pixels.len();
+        // The cursor's outline at a fractional scale and the ends of lines
+        // that start inside a pixel are what differs (RE-10's own bound is
+        // 0.1% of the pixels).
+        assert!(
+            differing * 1000 < total,
+            "{differing} of {total} pixels differ at {ppp}"
+        );
+    }
+}
+
+#[test]
+fn the_cursor_shapes_draw() {
+    let Some(mut rig) = Rig::new(1.0, false) else {
+        return;
+    };
+    let background = rgb(GridPalette::default().background);
+    let block = lit_pixels(&rig.frame(&screen(&[])), background);
+    assert!(block > 0, "the block cursor is drawn");
+    for (shape, bytes, name) in [
+        (CursorShape::Underline, "\x1b[4 q", "underline"),
+        (CursorShape::Bar, "\x1b[6 q", "bar"),
+    ] {
+        let image = rig.frame(bytes);
+        assert_eq!(rig.pane().snapshot.cursor.shape, shape);
+        let lit = lit_pixels(&image, background);
+        assert!(lit > 0, "{name} cursor is drawn");
+        assert_ne!(lit, block, "{name} differs from the block");
+    }
+}
+
+#[test]
+fn the_atlas_texture_grows_keeping_what_it_holds() {
+    let Some(mut rig) = Rig::new(1.0, false) else {
+        return;
+    };
+    let before = rig.frame(&screen(&LINES));
+    let uploaded = rig.counters();
+    assert_eq!(uploaded.atlas_growths, 0);
+
+    // The CPU atlas doubles in the next pass; the GPU copies the texture it
+    // has into a larger one instead of uploading the glyphs it holds again.
+    rig.pane().grow_atlas = true;
+    let after = rig.frame("");
+    let grown = rig.counters();
+    assert_eq!(grown.atlas_growths, 1);
+    assert_eq!(grown.rows_uploaded, uploaded.rows_uploaded);
+    assert_eq!(after.pixels, before.pixels, "the glyphs survived the copy");
+
+    // Slots added after the growth are written into the new texture.
+    let again = rig.frame("\x1b[2;1Hfox jumps");
+    assert_ne!(again.pixels, before.pixels);
+    assert_eq!(rig.counters().atlas_growths, 1);
+}

@@ -136,7 +136,9 @@ fn dim_is_applied_to_the_foreground() {
     let rig = Rig::new();
     let rows = rig.records(ROW, "\x1b[2mx", None);
     let palette = palette();
-    let dimmed = palette.foreground.map(|channel| (u16::from(channel) * 2 / 3) as u8);
+    let dimmed = palette
+        .foreground
+        .map(|channel| (u16::from(channel) * 2 / 3) as u8);
     assert_eq!(rows[0][0].fg, rgba(dimmed));
 }
 
@@ -254,7 +256,12 @@ fn bold_text_has_its_own_glyph_slot() {
     // Separate atlases number slots alike, so compare in one.
     let params = rig.params(1.0);
     let mut renderer = GridRenderer::new(params.metrics);
-    renderer.frame(&snapshot(ROW, "a\x1b[1ma"), &full_damage(), None, &rig.palette);
+    renderer.frame(
+        &snapshot(ROW, "a\x1b[1ma"),
+        &full_damage(),
+        None,
+        &rig.palette,
+    );
     let mut atlas = GlyphAtlas::new(4096);
     let row = rig.pass(1.0, |ctx| {
         let row = build_row_records(&renderer.rows()[0], &rig.palette, &mut atlas, ctx, &params);
@@ -305,7 +312,9 @@ fn graphics_are_keyed_at_the_cells_absolute_position() {
                 1.5,
             );
             let slot = atlas.slot_for(&key, ctx);
-            let record = rows[row].iter().find(|record| usize::from(record.column) == col);
+            let record = rows[row]
+                .iter()
+                .find(|record| usize::from(record.column) == col);
             assert_eq!(
                 record.map(|record| record.slot),
                 Some(slot.index()),
@@ -480,7 +489,10 @@ fn scrolled_rows_keep_their_records_and_only_the_new_row_is_built() {
     assert_eq!(pane.frame("line 06\r\n"), 1);
     let after = pane.store.row_ids().to_vec();
     assert_eq!(&after[..4], &ids[1..5], "ids moved up a row");
-    assert_eq!(after[5], ids[5], "the blank row below is the blank row from before");
+    assert_eq!(
+        after[5], ids[5],
+        "the blank row below is the blank row from before"
+    );
     assert!(!ids.contains(&after[4]), "only the new line has a new id");
     for row in 0..4 {
         assert!(
@@ -499,11 +511,7 @@ fn a_new_atlas_epoch_builds_every_row_again_with_new_ids() {
     // A new pixels-per-point empties the atlas.
     assert_eq!(pane.frame_at("", 2.0), 4);
     assert_ne!(pane.store.epoch(), epoch);
-    assert!(pane
-        .store
-        .row_ids()
-        .iter()
-        .all(|id| !ids.contains(id)));
+    assert!(pane.store.row_ids().iter().all(|id| !ids.contains(id)));
 }
 
 #[test]

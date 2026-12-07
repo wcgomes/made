@@ -32,9 +32,9 @@ struct Params {
     screen: vec2<f32>,
     cols: u32,
     rows: u32,
-    // Top and thickness, in device pixels below the row's top edge.
-    underline: vec2<f32>,
-    strikethrough: vec2<f32>,
+    // Underline then strikethrough, three pieces each: top and bottom in
+    // device pixels below the row's top edge, and coverage.
+    decoration: array<vec4<f32>, 6>,
     cursor_rects: array<vec4<f32>, 5>,
     cursor_colors: array<vec4<f32>, 5>,
 }
@@ -205,25 +205,23 @@ fn vs_glyph(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instanc
     return quad(rect, vertex % 6u, color, vec2<i32>(slot.rect.xy), 1u);
 }
 
-// Six vertices for the underline, six for the strikethrough.
+// Six pieces of six vertices: the underline's three, then the strikethrough's.
+// A piece is a run of pixel rows drawn with the line's coverage as alpha.
 @vertex
 fn vs_decoration(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Out {
     let c = read_cell(instance);
-    if !c.valid {
-        return discarded();
-    }
-    var line = params.underline;
+    let piece = vertex / 6u;
+    let line = params.decoration[piece];
     var flag = FLAG_UNDERLINE;
-    if vertex >= 6u {
-        line = params.strikethrough;
+    if piece >= 3u {
         flag = FLAG_STRIKETHROUGH;
     }
-    if (c.flags & flag) == 0u {
+    if !c.valid || line.z <= 0.0 || (c.flags & flag) == 0u {
         return discarded();
     }
-    let top = cell_top(c) + line.x;
-    let rect = vec4<f32>(cell_left(c), top, cell_right(c), top + line.y);
-    return quad(rect, vertex % 6u, vec4<f32>(c.fg.rgb, 1.0), vec2<i32>(0), 0u);
+    let top = cell_top(c);
+    let rect = vec4<f32>(cell_left(c), top + line.x, cell_right(c), top + line.y);
+    return quad(rect, vertex % 6u, vec4<f32>(c.fg.rgb, 1.0) * line.z, vec2<i32>(0), 0u);
 }
 
 // Five rectangles, six vertices each; an unused one has no color.

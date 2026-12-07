@@ -146,7 +146,11 @@ impl CallbackTrait for GridCallback {
             .get::<GridGpu>()
             .is_none_or(|gpu| gpu.target_format != self.target_format)
         {
-            resources.insert(GridGpu::new(device, self.target_format, self.evictions.clone()));
+            resources.insert(GridGpu::new(
+                device,
+                self.target_format,
+                self.evictions.clone(),
+            ));
         }
         if let Some(gpu) = resources.get_mut::<GridGpu>() {
             gpu.prepare_pane(device, queue, screen, self);
@@ -233,8 +237,7 @@ struct Params {
     screen: [f32; 2],
     cols: u32,
     rows: u32,
-    underline: [f32; 2],
-    strikethrough: [f32; 2],
+    decoration: [[f32; 4]; 6],
     cursor_rects: [[f32; 4]; CURSOR_RECTS],
     cursor_colors: [[f32; 4]; CURSOR_RECTS],
 }
@@ -379,10 +382,9 @@ impl GridGpu {
         self.sync_atlas(device, queue, &atlas, store.slot_count());
         drop(atlas);
 
-        let pane = self
-            .panes
-            .entry(callback.pane)
-            .or_insert_with(|| PaneGpu::new(device, &self.pane_layout, &self.slot_table, rows, cols));
+        let pane = self.panes.entry(callback.pane).or_insert_with(|| {
+            PaneGpu::new(device, &self.pane_layout, &self.slot_table, rows, cols)
+        });
         if pane.rows != rows || pane.cols != cols {
             *pane = PaneGpu::new(device, &self.pane_layout, &self.slot_table, rows, cols);
         }
@@ -426,11 +428,13 @@ impl GridGpu {
 
         let rects = cursor_rects(&geometry, callback.cursor);
         let params = Params {
-            screen: [screen.size_in_pixels[0] as f32, screen.size_in_pixels[1] as f32],
+            screen: [
+                screen.size_in_pixels[0] as f32,
+                screen.size_in_pixels[1] as f32,
+            ],
             cols: cols as u32,
             rows: rows as u32,
-            underline: geometry.underline(),
-            strikethrough: geometry.strikethrough(),
+            decoration: geometry.decoration_lines(),
             cursor_rects: rects.map(|rect| rect.rect),
             cursor_colors: rects.map(|rect| rect.color),
         };
@@ -527,7 +531,11 @@ impl GridGpu {
             .map(SlotGpu::new)
             .collect();
         let offset = u64::from(from) * size_of::<SlotGpu>() as u64;
-        queue.write_buffer(&self.slot_table.buffer, offset, bytemuck::cast_slice(&table));
+        queue.write_buffer(
+            &self.slot_table.buffer,
+            offset,
+            bytemuck::cast_slice(&table),
+        );
     }
 
     fn write_texels(&mut self, queue: &wgpu::Queue, atlas: &GlyphAtlas, rect: AtlasRect) {
@@ -558,7 +566,12 @@ impl GridGpu {
         self.counters.atlas_texels_uploaded += u64::from(rect.w) * u64::from(rect.h);
     }
 
-    fn paint_pane(&self, id: PaneId, info: &PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>) {
+    fn paint_pane(
+        &self,
+        id: PaneId,
+        info: &PaintCallbackInfo,
+        pass: &mut wgpu::RenderPass<'static>,
+    ) {
         let Some(pane) = self.panes.get(&id).filter(|pane| pane.drawable) else {
             return;
         };
@@ -597,7 +610,7 @@ impl GridGpu {
         pass.set_pipeline(&self.pipelines.glyph);
         pass.draw(0..12, 0..instances);
         pass.set_pipeline(&self.pipelines.decoration);
-        pass.draw(0..12, 0..instances);
+        pass.draw(0..36, 0..instances);
         pass.set_pipeline(&self.pipelines.cursor);
         pass.draw(0..(6 * CURSOR_RECTS) as u32, 0..1);
     }
@@ -626,12 +639,22 @@ impl PaneGpu {
             storage,
         );
         let row_map = buffer("grid_gpu_row_map", rows * 2 * size_of::<u32>(), storage);
-        let edges = buffer("grid_gpu_edges", (cols + rows + 2) * size_of::<i32>(), storage);
-        let params = buffer("grid_gpu_params", size_of::<Params>(), wgpu::BufferUsages::UNIFORM);
+        let edges = buffer(
+            "grid_gpu_edges",
+            (cols + rows + 2) * size_of::<i32>(),
+            storage,
+        );
+        let params = buffer(
+            "grid_gpu_params",
+            size_of::<Params>(),
+            wgpu::BufferUsages::UNIFORM,
+        );
         Self {
             rows,
             cols,
-            bind_group: bind_group(device, layout, &params, &instances, &row_map, &edges, slot_table),
+            bind_group: bind_group(
+                device, layout, &params, &instances, &row_map, &edges, slot_table,
+            ),
             instances,
             row_map,
             edges,

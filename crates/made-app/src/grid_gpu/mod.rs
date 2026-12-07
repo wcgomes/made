@@ -20,9 +20,7 @@ pub use atlas::{
     SlotInfo, SlotKind,
 };
 pub use geometry::{cursor_rects, CursorPaint, CursorRect, GridGeometry, CURSOR_RECTS};
-pub use gpu::{
-    paint_callback, GpuCounters, GridCallback, GridGpu, PaneEvictions, PaneId,
-};
+pub use gpu::{paint_callback, GpuCounters, GridCallback, GridGpu, PaneEvictions, PaneId};
 pub use records::{
     build_row_records, BuiltRow, CellRecord, RecordParams, RecordStore, BACKGROUND_DRAWN,
     COLOR_GLYPH, NO_SLOT, STRIKETHROUGH, UNDERLINE, WIDE_LEAD,
