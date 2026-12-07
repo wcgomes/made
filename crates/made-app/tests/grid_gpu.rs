@@ -25,6 +25,11 @@ use made_app::render::{
 };
 use made_terminal::{CursorShape, TerminalCore, TerminalSize, TerminalSnapshot};
 
+use made_app::{
+    diagnostics::DiagnosticLog, grid_gpu::GridShared, metrics::Metrics, tui::TerminalTarget,
+    TerminalPane,
+};
+
 const ROWS: usize = 10;
 const COLS: usize = 40;
 const MARGIN: f32 = 8.0;
@@ -93,19 +98,23 @@ struct Pane {
     grow_atlas: bool,
     /// Small glyphs of this many sizes to load in the next pass.
     preload_slots: usize,
+    /// Font size in points.
+    font_size: f32,
+    /// A font size to switch to in the next pass, measuring its cells there.
+    new_font_size: Option<f32>,
+    /// Fill the atlas to its cap in the next pass, so it is emptied in it.
+    fill_atlas: bool,
 }
 
 impl Pane {
     fn new(state: &RenderState, metrics: CellMetrics) -> Self {
+        Self::sized(state, metrics, ROWS, COLS)
+    }
+
+    fn sized(state: &RenderState, metrics: CellMetrics, rows: usize, cols: usize) -> Self {
         let max_dimension = state.device.limits().max_texture_dimension_2d;
         Self {
-            core: TerminalCore::with_size(
-                TerminalSize {
-                    rows: ROWS,
-                    cols: COLS,
-                },
-                100,
-            ),
+            core: TerminalCore::with_size(TerminalSize { rows, cols }, 100),
             snapshot: TerminalSnapshot::default(),
             renderer: GridRenderer::new(metrics),
             store: Arc::new(RecordStore::new()),
@@ -119,6 +128,9 @@ impl Pane {
             old_path: false,
             grow_atlas: false,
             preload_slots: 0,
+            font_size: DEFAULT_FONT_SIZE,
+            new_font_size: None,
+            fill_atlas: false,
         }
     }
 
@@ -126,6 +138,11 @@ impl Pane {
         let ctx = ui.ctx().clone();
         ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
         let pane = ctx.content_rect();
+        if let Some(size) = self.new_font_size.take() {
+            self.font_size = size;
+            self.metrics = CellMetrics::from_context(&ctx, size);
+            self.renderer.set_metrics(self.metrics);
+        }
         let content = terminal_content_layout(pane, self.metrics, true, 0.0);
         let palette = self.palette;
         ui.painter().rect_filled(pane, 0.0, rgb(palette.background));
@@ -133,7 +150,7 @@ impl Pane {
         let damage = self.core.take_damage();
         self.renderer.frame(&self.snapshot, &damage, None, &palette);
         let options = PaintOptions {
-            font_size: DEFAULT_FONT_SIZE,
+            font_size: self.font_size,
             metrics: self.metrics,
             focused: true,
             cursor_blink_on: self.cursor_on,
@@ -172,9 +189,28 @@ impl Pane {
                 );
                 atlas.slot_for(&key, &ctx);
             }
+            if std::mem::take(&mut self.fill_atlas) {
+                // Big glyphs, each its own slot, until the atlas is full at
+                // its cap and empties itself.
+                let epoch = atlas.begin_frame(&ctx);
+                let mut step = 0;
+                while atlas.epoch() == epoch {
+                    let key = GlyphKey::new(
+                        "W",
+                        false,
+                        1,
+                        60.0 + step as f32 * 0.01,
+                        ppp,
+                        self.metrics.width,
+                    );
+                    atlas.slot_for(&key, &ctx);
+                    step += 1;
+                    assert!(step < 20_000, "the atlas never filled up");
+                }
+            }
             let params = RecordParams {
                 origin: content.origin,
-                font_size: DEFAULT_FONT_SIZE,
+                font_size: self.font_size,
                 metrics: self.metrics,
                 pixels_per_point: ppp,
             };
@@ -233,6 +269,22 @@ impl Rig {
     }
 
     fn with_state(state: &RenderState, ppp: f32, old_path: bool) -> Self {
+        Self::build(state, ppp, old_path, None)
+    }
+
+    /// A rig whose atlas, shared by the pane's records, is capped at
+    /// `atlas_max` texels a side.
+    fn with_atlas_max(ppp: f32, atlas_max: u32) -> Option<Self> {
+        match render_state() {
+            Ok(state) => Some(Self::build(&state, ppp, false, Some(atlas_max))),
+            Err(reason) => {
+                eprintln!("skipping the GPU grid test: {reason}");
+                None
+            }
+        }
+    }
+
+    fn build(state: &RenderState, ppp: f32, old_path: bool, atlas_max: Option<u32>) -> Self {
         let metrics = measure_metrics();
         let size = metrics.pixel_size(TerminalSize {
             rows: ROWS,
@@ -240,6 +292,9 @@ impl Rig {
         }) + vec2(MARGIN * 2.0, MARGIN * 2.0);
         let mut pane = Pane::new(state, metrics);
         pane.old_path = old_path;
+        if let Some(max) = atlas_max {
+            pane.atlas = Arc::new(Mutex::new(GlyphAtlas::new(max)));
+        }
         let mut harness = Harness::builder()
             .with_size(size)
             .with_pixels_per_point(ppp)
@@ -673,4 +728,282 @@ fn the_slot_table_grows_past_its_first_size_and_still_draws_what_the_old_painter
     );
     // And the screen is not blank.
     assert!(lit_pixels(&actual, rgb(GridPalette::default().background)) > 2000);
+}
+
+/// Scale change (RE-10): a new font size is drawn correctly in the next frame,
+/// with every row built again for the new cells.
+#[test]
+fn a_new_font_size_draws_what_a_fresh_pane_draws_at_that_size() {
+    let (Some(mut changed), Some(mut fresh)) = (Rig::new(1.0, false), Rig::new(1.0, false)) else {
+        return;
+    };
+    let bytes = format!("{}{STYLED}", screen(&LINES));
+    changed.frame(&bytes);
+    let before = changed.counters();
+
+    changed.pane().new_font_size = Some(11.0);
+    let actual = changed.frame("");
+    fresh.pane().new_font_size = Some(11.0);
+    let expected = fresh.frame(&bytes);
+
+    let after = changed.counters();
+    assert_eq!(after.rows_uploaded, before.rows_uploaded + ROWS as u64);
+    assert_eq!(after.edge_uploads, before.edge_uploads + 1);
+    assert_eq!(actual.pixels, expected.pixels);
+    let background = rgb(GridPalette::default().background);
+    assert!(lit_pixels(&actual, background) > 500);
+}
+
+/// Scale change (RE-10), the pixels-per-point half: the atlas is rebuilt and
+/// the next frame is what a pane at that scale draws.
+#[test]
+fn a_new_scale_draws_what_a_fresh_pane_draws_at_that_scale() {
+    let (Some(mut changed), Some(mut fresh)) = (Rig::new(1.0, false), Rig::new(2.0, false)) else {
+        return;
+    };
+    let bytes = format!("{}{STYLED}", screen(&LINES));
+    changed.frame(&bytes);
+    let epoch = changed.pane().atlas.lock().unwrap().epoch();
+    changed.harness.set_pixels_per_point(2.0);
+    changed.harness.step();
+    // The window keeps its size in pixels when the scale changes; give it the
+    // size in points of the fresh pane's window.
+    let points = fresh.harness.ctx.content_rect().size();
+    changed.harness.set_size(points);
+    changed.harness.step();
+    let actual = changed.frame("");
+    let expected = fresh.frame(&bytes);
+    assert!(
+        changed.pane().atlas.lock().unwrap().epoch() > epoch,
+        "the atlas was rebuilt for the new scale"
+    );
+    assert_eq!(actual.pixels, expected.pixels);
+}
+
+/// Atlas growth (RE-10): the atlas fills up to its cap and is emptied, the
+/// rows on screen are laid out into it again, and the frame is what it was.
+#[test]
+fn a_full_atlas_is_emptied_and_the_screen_drawn_again() {
+    // Starts at 1024 texels a side, grows to 2048 and stops there.
+    let Some(mut rig) = Rig::with_atlas_max(1.0, 2048) else {
+        return;
+    };
+    let bytes = format!("{}{STYLED}", screen(&LINES));
+    let before = rig.frame(&bytes);
+    let uploaded = rig.counters();
+    let epoch = rig.pane().atlas.lock().unwrap().epoch();
+
+    rig.pane().fill_atlas = true;
+    let after = rig.frame("");
+    let atlas = rig.pane().atlas.clone();
+    let atlas = atlas.lock().unwrap();
+    assert!(atlas.epoch() > epoch, "the full atlas was emptied");
+    assert_eq!(atlas.dimension(), 2048, "it grew to its cap first");
+    drop(atlas);
+    let counters = rig.counters();
+    assert!(counters.atlas_growths >= 1);
+    assert_eq!(
+        counters.rows_uploaded,
+        uploaded.rows_uploaded + ROWS as u64,
+        "every row was built again for the new slots"
+    );
+    assert_eq!(after.pixels, before.pixels, "the glyphs are all back");
+    // The thousands of big glyphs the test laid out may have made egui
+    // replace its own atlas, which empties this one again in the next pass;
+    // after that frames are as quiet as any.
+    rig.frame("");
+    let quiet = rig.counters();
+    let again = rig.frame("");
+    assert_eq!(rig.counters(), quiet);
+    assert_eq!(again.pixels, before.pixels);
+}
+
+/// A real terminal pane (a remote one, which needs no child) and what drives
+/// it, drawn by an `egui_kittest` harness with the wgpu renderer.
+struct PaneApp {
+    pane: Option<TerminalPane>,
+    /// A second pane drawn beside the first.
+    other: Option<TerminalPane>,
+    metrics: Metrics,
+    log: DiagnosticLog,
+}
+
+impl PaneApp {
+    fn new(old_path: bool, two_panes: bool) -> Self {
+        let make = || {
+            let mut pane = TerminalPane::open_remote(
+                TerminalTarget::RemoteShell {
+                    authority: made_remote::protocol::AuthorityId([3; 16]),
+                },
+                10,
+                40,
+            );
+            pane.set_old_grid_path(old_path);
+            pane
+        };
+        Self {
+            pane: Some(make()),
+            other: two_panes.then(make),
+            metrics: Metrics::new(),
+            log: DiagnosticLog::new(),
+        }
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        ui.ctx()
+            .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+        let platform = made_platform::host_platform();
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0.0, rgb(GridPalette::default().background));
+        let area = ui.max_rect();
+        let panes = [self.pane.as_mut(), self.other.as_mut()];
+        let count = panes.iter().flatten().count().max(1);
+        let width = area.width() / count as f32;
+        for (index, pane) in panes.into_iter().flatten().enumerate() {
+            let rect = egui::Rect::from_min_size(
+                area.min + vec2(width * index as f32, 0.0),
+                vec2(width, area.height()),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                pane.ui(ui, &platform, &mut self.metrics, &mut self.log);
+            });
+        }
+        // The app ends the atlas frame once, after every pane.
+        GridShared::end_frame(ui.ctx());
+    }
+}
+
+struct PaneRig {
+    state: RenderState,
+    harness: Harness<'static, PaneApp>,
+}
+
+impl PaneRig {
+    fn new(ppp: f32, old_path: bool, two_panes: bool) -> Option<Self> {
+        let state = match render_state() {
+            Ok(state) => state,
+            Err(reason) => {
+                eprintln!("skipping the GPU grid test: {reason}");
+                return None;
+            }
+        };
+        let install = state.clone();
+        let mut harness = Harness::builder()
+            .with_size(vec2(640.0, 220.0))
+            .with_pixels_per_point(ppp)
+            .with_context_setup(move |ctx| {
+                install_terminal_font(ctx);
+                GridShared::install(ctx, &install);
+            })
+            .renderer(WgpuTestRenderer::from_render_state(state.clone()))
+            .build_ui_state(
+                |ui, app: &mut PaneApp| app.draw(ui),
+                PaneApp::new(old_path, two_panes),
+            );
+        harness.step();
+        Some(Self { state, harness })
+    }
+
+    fn pane(&mut self) -> &mut TerminalPane {
+        self.harness
+            .state_mut()
+            .pane
+            .as_mut()
+            .expect("the first pane is open")
+    }
+
+    fn feed(&mut self, bytes: &str) {
+        self.pane().feed_remote_output(bytes.as_bytes());
+        self.harness.step();
+    }
+
+    fn frame(&mut self, bytes: &str) -> egui::ColorImage {
+        self.feed(bytes);
+        self.draw()
+    }
+
+    fn draw(&mut self) -> egui::ColorImage {
+        let image = self.harness.render().expect("rendered");
+        let size = [image.width() as usize, image.height() as usize];
+        egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw())
+    }
+
+    fn gpu<T>(&self, read: impl FnOnce(&GridGpu) -> T) -> Option<T> {
+        self.state
+            .renderer
+            .read()
+            .callback_resources
+            .get::<GridGpu>()
+            .map(read)
+    }
+
+    fn rows_uploaded(&self) -> u64 {
+        self.gpu(|gpu| gpu.counters().rows_uploaded).unwrap_or(0)
+    }
+
+    fn panes(&self) -> usize {
+        self.gpu(GridGpu::pane_count).unwrap_or(0)
+    }
+}
+
+#[test]
+fn a_terminal_pane_draws_its_grid_through_the_callback() {
+    for ppp in [1.0, 1.5, 2.0] {
+        let (Some(mut old), Some(mut new)) = (
+            PaneRig::new(ppp, true, false),
+            PaneRig::new(ppp, false, false),
+        ) else {
+            return;
+        };
+        let bytes = format!("{}{STYLED}", screen(&LINES));
+        let expected = old.frame(&bytes);
+        let actual = new.frame(&bytes);
+
+        assert_eq!(old.panes(), 0, "the old path puts nothing on the GPU");
+        assert_eq!(new.panes(), 1);
+        assert!(new.rows_uploaded() > 0);
+        let pane = new.pane();
+        assert!(pane.grid_paint_count() > 0);
+        assert!(pane.painted_text().contains("the quick brown fox"));
+        let differing = differing_pixels(&actual, &expected);
+        assert!(
+            differing * 1000 < actual.pixels.len(),
+            "{differing} of {} pixels differ at {ppp}",
+            actual.pixels.len()
+        );
+        let lit = lit_pixels(&actual, rgb(GridPalette::default().background));
+        assert!(lit > 1000, "{lit} lit pixels");
+
+        if ppp == 2.0 {
+            // Kept for looking at: what the pane drew.
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/pane-gpu-frame.png");
+            let image =
+                image::RgbaImage::from_fn(actual.width() as u32, actual.height() as u32, |x, y| {
+                    image::Rgba(actual.pixels[y as usize * actual.width() + x as usize].to_array())
+                });
+            image.save(path).expect("saved the frame");
+        }
+
+        // An unchanged frame writes nothing; a changed row writes one row.
+        let rows = new.rows_uploaded();
+        new.frame("");
+        assert_eq!(new.rows_uploaded(), rows);
+        new.frame("\x1b[2;1Hfox jumps");
+        assert_eq!(new.rows_uploaded(), rows + 1, "one changed row, one upload");
+    }
+}
+
+#[test]
+fn a_closed_terminal_pane_frees_its_gpu_state() {
+    let Some(mut rig) = PaneRig::new(1.0, false, true) else {
+        return;
+    };
+    rig.frame(&screen(&LINES));
+    assert_eq!(rig.panes(), 2);
+    // The pane closes: dropping it reports its id; the next frame frees it.
+    rig.harness.state_mut().pane = None;
+    rig.harness.step();
+    rig.draw();
+    assert_eq!(rig.panes(), 1);
 }
