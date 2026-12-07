@@ -95,7 +95,7 @@ Guard the guard with the non-destructive canary: re-run one helper in a child wh
 ## Current status
 
 - Rust: 658 passed, 0 failed, 2 ignored across 49 binaries on Linux x64 WSL2; fmt/clippy clean.
-- CI: all workflows observed green on Linux, macOS x64/arm64, and Windows x64 at the 2026-10-28 snapshot, including workspace tests, display/native smoke, and development artifacts. This is automated/smoke evidence, not native UX validation.
+- CI: all workflows observed green on Linux, macOS x64/arm64, and Windows x64 at the 2026-10-28 snapshot (macOS x64 was dropped on 2026-12-07), including workspace tests, display/native smoke, and development artifacts. This is automated/smoke evidence, not native UX validation.
 - Release: `release.yml` runs an installed-layout smoke per target and form, and `upgrade-check.yml` updates the previous release in place; the native Grok hook has Rust tests ported 1:1 plus a packaged-hook test with no Python on PATH. Build/CI Python scripts under `.github/scripts` have their own tests. See the [release record](../records/20261106-v0-1-0-release.md).
 - Plugin: 39/39 and typecheck pass.
 - Phase 0: 19/19 gate plus 5/5 supporting against OpenCode v2.1.4.

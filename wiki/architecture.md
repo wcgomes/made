@@ -44,7 +44,7 @@ Heavy UI/GPU dependencies are confined to `made-app`: eframe 0.37 brings egui, w
 
 ## Supported targets
 
-Made uses one source tree and one UI workflow for **macOS arm64/x64**, **Linux x64 on X11 and Wayland**, and **Windows x64** with native OpenCode. WSL-hosted OpenCode is not a substitute for native Windows support; it remains out of scope. Build and automated coverage is defined for all four targets, while native runtime validation is tracked in the [platform matrix](testing/platform-matrix.md).
+Made uses one source tree and one UI workflow for **macOS arm64**, **Linux x64 on X11 and Wayland**, and **Windows x64** with native OpenCode. WSL-hosted OpenCode is not a substitute for native Windows support; it remains out of scope. Build and automated coverage is defined for all three targets, while native runtime validation is tracked in the [platform matrix](testing/platform-matrix.md).
 
 ## Runtime model
 

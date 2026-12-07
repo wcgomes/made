@@ -60,7 +60,7 @@ Download Made from the [latest GitHub Release](https://github.com/wcgomes/made/r
 | System | Download |
 |---|---|
 | Windows 10 (1809 or later) and Windows 11, x64 | `made-<version>-windows-x64-setup.exe` |
-| macOS 12 or later, Apple silicon / Intel | `made-<version>-macos-arm64.pkg` / `made-<version>-macos-x64.pkg` (installer), or the `.zip` portable app |
+| macOS 12 or later, Apple silicon (Intel Macs are not supported) | `made-<version>-macos-arm64.pkg` (installer), or the `.zip` portable app |
 | Linux x64 with glibc 2.35 or later (Ubuntu 22.04, Ubuntu 24.04, current Fedora) | `made-<version>-linux-x64.AppImage` |
 
 Releases are not signed, so Windows SmartScreen and macOS Gatekeeper warn on first run. Open Made anyway for this app only, never by turning a protection off for the whole computer. The same warning can appear again after Made updates itself; the same steps apply.
@@ -82,7 +82,7 @@ Maintainers: the release procedure is in [`wiki/operations/release-ci.md`](wiki/
 ### Prerequisites
 
 - **Rust stable** via `rustup`.
-- **Linux x64 on X11 or Wayland**, **macOS arm64/x64**, or **Windows x64**.
+- **Linux x64 on X11 or Wayland**, **macOS arm64**, or **Windows x64**.
 - **OpenCode v2** is optional. Install the native distribution for your OS if you want OpenCode session follow. Made never launches it automatically; when `opencode` is on `PATH`, the Open workspace screen offers it as a launch button.
 - **Grok Build**, **Claude Code**, **OpenSSH** and **git** are optional. The Open workspace screen shows a launch button for each agent it finds on the selected host; OpenSSH is needed only for SSH workspaces.
 - **Node.js 24** is only needed for the OpenCode plugin tests; the Grok and Claude Code hooks are native and need no interpreter.
@@ -185,7 +185,6 @@ The file editor is a plain text editor: no LSP. Made does not stage, commit, sta
 ## Supported targets
 
 - `aarch64-apple-darwin`: macOS arm64
-- `x86_64-apple-darwin`: macOS x64
 - `x86_64-unknown-linux-gnu`: Linux x64 on X11 and Wayland
 - `x86_64-pc-windows-msvc`: Windows x64 with native OpenCode (ConPTY; WSL-hosted OpenCode is out of scope)
 

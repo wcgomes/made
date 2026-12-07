@@ -6,10 +6,10 @@ Made produces **unsigned development builds** on every push and **unsigned, inst
 
 | Workflow | Trigger | Coverage |
 |---|---|---|
-| [`ci.yml`](../../.github/workflows/ci.yml) | Push to main, PR, manual | Format/clippy; workspace build/test on macOS arm64/x64, Linux x64, Windows x64; plugin tests/typecheck. |
+| [`ci.yml`](../../.github/workflows/ci.yml) | Push to main, PR, manual | Format/clippy; workspace build/test on macOS arm64, Linux x64, Windows x64; plugin tests/typecheck. |
 | [`ci-artifacts.yml`](../../.github/workflows/ci-artifacts.yml) | Push to main, manual | Debug development artifact packaging for every target. |
 | [`ci-linux-display.yml`](../../.github/workflows/ci-linux-display.yml) | Push/PR/manual | `made-app --smoke-test` under Xvfb X11 and headless Weston Wayland; uploads logs. |
-| [`ci-macos.yml`](../../.github/workflows/ci-macos.yml) | Push/PR/manual | macOS arm64/x64 build, platform contract tests, app smoke, attempted native OpenCode install; TUI interaction manual. |
+| [`ci-macos.yml`](../../.github/workflows/ci-macos.yml) | Push/PR/manual | macOS arm64 build, platform contract tests, app smoke, attempted native OpenCode install; TUI interaction manual. |
 | [`ci-windows.yml`](../../.github/workflows/ci-windows.yml) | Push/PR/manual | Windows build, platform/PTY contract tests, app smoke, attempted native OpenCode install; TUI interaction manual. |
 | [`release.yml`](../../.github/workflows/release.yml) | `v*` tag push | Gate, release build and Velopack pack per target, installed smoke, publish (protected `release` environment), post-publish upgrade check. |
 | [`upgrade-check.yml`](../../.github/workflows/upgrade-check.yml) | Manual, called by `release.yml` | Installs the previous published release per target/form and updates it in place to the latest. |
@@ -20,10 +20,10 @@ CI jobs deliberately record “manual validation required” instead of claiming
 
 | Artifact | Contents |
 |---|---|
-| `made-macos-arm64`, `made-macos-x64`, `made-linux-x64`, `made-windows-x64` | `dist/made-app` (or `.exe`) from the build/test matrix; 7-day retention. |
+| `made-macos-arm64`, `made-linux-x64`, `made-windows-x64` | `dist/made-app` (or `.exe`) from the build/test matrix; 7-day retention. |
 | `made-development-<target>` | Debug `made-app`, README, Cargo metadata/toolchain, `plugins/opencode-made`, `version.json`; 14-day retention. |
 | `made-linux-x11-smoke-logs`, `made-linux-wayland-smoke-logs` | Xvfb/Weston smoke logs. |
-| `made-macos-arm64-smoke-logs`, `made-macos-x64-smoke-logs`, `made-windows-smoke-logs` | Platform smoke/OpenCode-install logs. |
+| `made-macos-arm64-smoke-logs`, `made-windows-smoke-logs` | Platform smoke/OpenCode-install logs. |
 
 The development artifact stages the plugin at `<artifact_root>/plugins/opencode-made`, matching release `AppPaths` resolution. It removes `node_modules` and includes no `/plugin` directory. CI assembled these artifacts at the 2026-10-28 snapshot, but the staged layout has not been launched end-to-end.
 
