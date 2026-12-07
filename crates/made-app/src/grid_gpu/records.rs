@@ -163,6 +163,11 @@ pub fn build_row_records(
                     } => {
                         let text = &run.text[start..end];
                         for (glyph, glyph_col) in glyph_clusters(text, col, run.wide) {
+                            // A space has no pixels: the atlas would only
+                            // lay it out to learn that.
+                            if glyph == " " {
+                                continue;
+                            }
                             let key = GlyphKey::new(
                                 glyph,
                                 run.style.bold,
@@ -347,3 +352,6 @@ impl RecordStore {
         self.rows_built
     }
 }
+
+#[cfg(test)]
+mod tests;
