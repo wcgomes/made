@@ -3,11 +3,20 @@
 # parallel; `cargo test` ran the binaries one after another.
 
 [profile.default]
-# A test that hangs is killed after 10 minutes instead of holding the run;
-# the slowest test takes about a minute.
-slow-timeout = { period = "60s", terminate-after = 10 }
+# A test that hangs is killed after 15 minutes instead of holding the run;
+# the slowest test takes about a minute. It stays above the 10 minutes after
+# which `bounded_child` reports a hung child with its process list.
+slow-timeout = { period = "60s", terminate-after = 15 }
 
 [profile.ci]
-fail-fast = false
 failure-output = "immediate-final"
-slow-timeout = { period = "60s", terminate-after = 10 }
+
+# Tests that keep processors busy and measure, serialized in their own binaries
+# by an in-process lock (`in_child`, `alone`); nextest runs each test in its own
+# process, so the group keeps them one at a time.
+[test-groups]
+one-at-a-time = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(made-app) & (binary(isolated_fonts) | binary(isolated_render) | binary(isolated_svg) | binary(media_view) | binary(rendered_images) | (binary(remote_workspace) & test(/document_on_a_server::/)))'
+test-group = 'one-at-a-time'

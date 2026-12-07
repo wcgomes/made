@@ -61,8 +61,7 @@ jobs:
   test:
     name: Build and test (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    # Leaves the Linux test step below its own limit plus a build without a
-    # cache; the macOS jobs take about 35 minutes.
+    # Leaves the test step's own limit plus a build without a cache.
     timeout-minutes: 75
     strategy:
       fail-fast: false
@@ -120,15 +119,19 @@ jobs:
 
       # nextest runs every test in its own process (and process group on
       # Unix), with the binaries in parallel; the `ci` profile in
-      # .config/nextest.toml kills a test that hangs after 10 minutes, so a
+      # .config/nextest.toml kills a test that hangs after 15 minutes, so a
       # hang fails the test with its log instead of the job.
       - name: Test the workspace
-        timeout-minutes: ${{ runner.os == 'Windows' && 45 || 60 }}
+        timeout-minutes: 45
         shell: bash
         run: |
           set -euo pipefail
           cargo nextest run --workspace --locked --no-fail-fast \
             --profile ci --target "${{ matrix.target }}"
+
+      # nextest does not run doctests.
+      - name: Test the documentation examples
+        run: cargo test --workspace --doc --locked --target ${{ matrix.target }}
 
       - name: Test the update capability through its test seam
         run: cargo test -p made-platform --features update-test-seam --test update --locked --target ${{ matrix.target }}

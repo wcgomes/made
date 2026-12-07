@@ -14,8 +14,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 /// The longest a child may take. Three times what the slowest whole test binary
-/// took on any CI runner (207 s), and one child runs one test. A hang is found
-/// well inside the 45 minutes of the Windows test step, which takes about 19.
+/// took on any CI runner (207 s), and one child runs one test. It reports a
+/// hang before nextest kills the test (15 minutes, `.config/nextest.toml`).
 pub const LIMIT: Duration = Duration::from_secs(600);
 
 /// How much of each output a report shows: its end, in bytes.
