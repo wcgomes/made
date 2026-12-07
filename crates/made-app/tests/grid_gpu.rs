@@ -209,7 +209,7 @@ impl Rig {
         let mut harness = Harness::builder()
             .with_size(size)
             .with_pixels_per_point(ppp)
-            .with_context_setup(|ctx| install_terminal_font(ctx))
+            .with_context_setup(install_terminal_font)
             .renderer(WgpuTestRenderer::from_render_state(state.clone()))
             .build_ui_state(|ui, pane: &mut Pane| pane.draw(ui), pane);
         // The font installed by the context setup applies from the next pass.

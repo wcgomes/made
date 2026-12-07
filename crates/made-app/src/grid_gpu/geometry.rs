@@ -251,13 +251,13 @@ mod tests {
             let geometry = geometry(ppp);
             let table = geometry.edge_table();
             assert_eq!(table.len(), 11 + 5);
-            for col in 0..=10 {
+            for (col, &edge) in table[..11].iter().enumerate() {
                 let expected = (grid_edge(8.3, col as f32, 7.4, ppp) * ppp).round() as i32;
-                assert_eq!(table[col], expected, "column {col} at {ppp}");
+                assert_eq!(edge, expected, "column {col} at {ppp}");
             }
-            for row in 0..=4 {
+            for (row, &edge) in table[11..].iter().enumerate() {
                 let expected = (grid_edge(8.7, row as f32, 15.3, ppp) * ppp).round() as i32;
-                assert_eq!(table[11 + row], expected, "row {row} at {ppp}");
+                assert_eq!(edge, expected, "row {row} at {ppp}");
             }
             assert!(table[..11].windows(2).all(|pair| pair[0] < pair[1]));
         }
