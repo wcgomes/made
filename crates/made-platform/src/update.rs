@@ -58,16 +58,12 @@ pub const UPDATE_CHANNEL: &str = "win-x64";
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub const UPDATE_CHANNEL: &str = "osx-arm64";
 /// Velopack channel of this target. Each target has its own feed file.
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-pub const UPDATE_CHANNEL: &str = "osx-x64";
-/// Velopack channel of this target. Each target has its own feed file.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub const UPDATE_CHANNEL: &str = "linux-x64";
 /// Velopack channel of this target. Unsupported targets have no feed.
 #[cfg(not(any(
     all(target_os = "windows", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "macos", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "x86_64"),
 )))]
 pub const UPDATE_CHANNEL: &str = "unsupported";

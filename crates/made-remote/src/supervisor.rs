@@ -3050,7 +3050,6 @@ fn current_target() -> Result<RemoteTarget, ErrorCode> {
     match made_platform::remote_target().map_err(io_error)?.as_str() {
         "x86_64-unknown-linux-gnu" => Ok(RemoteTarget::LinuxX64),
         "aarch64-unknown-linux-gnu" => Ok(RemoteTarget::LinuxArm64),
-        "x86_64-apple-darwin" => Ok(RemoteTarget::MacosX64),
         "aarch64-apple-darwin" => Ok(RemoteTarget::MacosArm64),
         _ => Err(ErrorCode::Unsupported),
     }

@@ -963,7 +963,6 @@ impl AppModel {
                 Some(match capabilities.target {
                     made_remote::protocol::RemoteTarget::LinuxX64 => "x86_64-unknown-linux-gnu",
                     made_remote::protocol::RemoteTarget::LinuxArm64 => "aarch64-unknown-linux-gnu",
-                    made_remote::protocol::RemoteTarget::MacosX64 => "x86_64-apple-darwin",
                     made_remote::protocol::RemoteTarget::MacosArm64 => "aarch64-apple-darwin",
                 })
             }
@@ -2881,10 +2880,9 @@ impl AppModel {
     /// resolution, the update state, the production update repository and
     /// whether the test-only update seam was compiled in.
     pub fn smoke_layout_markers(&self) -> String {
-        const COMPANION_TARGETS: [&str; 4] = [
+        const COMPANION_TARGETS: [&str; 3] = [
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
-            "x86_64-apple-darwin",
             "aarch64-apple-darwin",
         ];
         let paths = made_platform::host_platform().app_paths().ok();
@@ -2906,7 +2904,7 @@ impl AppModel {
             })
             .is_some_and(|path| path.is_file());
         format!(
-            "version={APP_VERSION} {markers}companions={companions}/4 askpass={} updates={} update_repo={} update_seam={}",
+            "version={APP_VERSION} {markers}companions={companions}/3 askpass={} updates={} update_repo={} update_seam={}",
             if askpass { "found" } else { "missing" },
             if self.updates.available() { "enabled" } else { "disabled" },
             made_platform::update::UPDATE_REPOSITORY,
@@ -3280,7 +3278,6 @@ fn remote_target_triple(target: &made_remote::protocol::RemoteTarget) -> &'stati
     match target {
         made_remote::protocol::RemoteTarget::LinuxX64 => "x86_64-unknown-linux-gnu",
         made_remote::protocol::RemoteTarget::LinuxArm64 => "aarch64-unknown-linux-gnu",
-        made_remote::protocol::RemoteTarget::MacosX64 => "x86_64-apple-darwin",
         made_remote::protocol::RemoteTarget::MacosArm64 => "aarch64-apple-darwin",
     }
 }

@@ -104,7 +104,6 @@ fn stages_the_exact_file_set_with_an_executable_hook() {
     for target in [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
-        "x86_64-apple-darwin",
         "aarch64-apple-darwin",
     ] {
         let fixture = Fixture::new();
@@ -178,9 +177,9 @@ fn windows_target_generates_the_exe_hooks_json() {
 #[test]
 fn restaging_replaces_the_output_and_bad_input_fails() {
     let fixture = Fixture::new();
-    assert!(fixture.stage("x86_64-apple-darwin").status.success());
+    assert!(fixture.stage("aarch64-apple-darwin").status.success());
     std::fs::write(fixture.out().join("stale.py"), "x").unwrap();
-    assert!(fixture.stage("x86_64-apple-darwin").status.success());
+    assert!(fixture.stage("aarch64-apple-darwin").status.success());
     assert!(!fixture.out().join("stale.py").exists());
 
     let unsupported = fixture.stage("aarch64-pc-windows-msvc");
@@ -188,7 +187,7 @@ fn restaging_replaces_the_output_and_bad_input_fails() {
     assert!(String::from_utf8_lossy(&unsupported.stderr).contains("unsupported"));
 
     std::fs::remove_file(fixture.root.path().join("hook")).unwrap();
-    let missing = fixture.stage("x86_64-apple-darwin");
+    let missing = fixture.stage("aarch64-apple-darwin");
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("hook binary"));
 }

@@ -5510,7 +5510,6 @@ impl Workbench {
         let target = match capabilities.target {
             made_remote::protocol::RemoteTarget::LinuxX64 => "x86_64-unknown-linux-gnu",
             made_remote::protocol::RemoteTarget::LinuxArm64 => "aarch64-unknown-linux-gnu",
-            made_remote::protocol::RemoteTarget::MacosX64 => "x86_64-apple-darwin",
             made_remote::protocol::RemoteTarget::MacosArm64 => "aarch64-apple-darwin",
         };
         remote.remote_target = Some(target.to_owned());

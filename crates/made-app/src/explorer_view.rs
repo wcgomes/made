@@ -10388,8 +10388,8 @@ mod tests {
 
     /// Upper bound of a wait for a background root or preview load. It is a
     /// test bound, not a product budget (those are measured on their own):
-    /// on a loaded `macos-15-intel` runner, with the whole crate's tests in
-    /// parallel, a preview load outlasted 3 s on unchanged code.
+    /// on a loaded CI runner, with the whole crate's tests in parallel, a
+    /// preview load outlasted 3 s on unchanged code.
     const LOAD_DEADLINE: Duration = Duration::from_secs(30);
 
     fn wait_for_root(pane: &mut ExplorerPane, log: &mut DiagnosticLog) {
@@ -10830,18 +10830,13 @@ mod tests {
         // Test-local guard. The product contract is a 60 Hz frame p95 below
         // 16.667 ms (wiki/performance.md). macOS arm64 and Linux keep a 5 ms
         // guard; Windows CI debug runners exceed it, so they get one frame.
-        // macOS x86_64 has no timing assertion: the hosted macos-15-intel
-        // runner swung from 5.465 ms to 16.23 ms and 25.96 ms on unchanged
-        // selection code (a version-only bump), so any fixed bound there
-        // measures the VM, not this code. The value is still reported via
-        // stderr, which libtest does not capture, and the rebuild assertion
-        // below still guards the O(1) selection path on every platform.
-        let budget = if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-            None
-        } else if cfg!(windows) {
-            Some(Duration::from_millis(16))
+        // The value is also reported via stderr, which libtest does not
+        // capture, and the rebuild assertion below guards the O(1) selection
+        // path on every platform.
+        let budget = if cfg!(windows) {
+            Duration::from_millis(16)
         } else {
-            Some(Duration::from_millis(5))
+            Duration::from_millis(5)
         };
         use std::io::Write as _;
         let _ = writeln!(
@@ -10853,12 +10848,10 @@ mod tests {
             rebuilds,
             "selection movement must not rebuild all rows"
         );
-        if let Some(budget) = budget {
-            assert!(
-                p95 < budget,
-                "10k-row selection median p95 was {p95:?} (budget {budget:?})"
-            );
-        }
+        assert!(
+            p95 < budget,
+            "10k-row selection median p95 was {p95:?} (budget {budget:?})"
+        );
         assert!(pane.preview_path().is_none());
         assert!(pane.selected_path().is_some());
         let rebuilds_before_click = pane.row_rebuilds();

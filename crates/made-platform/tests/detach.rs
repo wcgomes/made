@@ -15,7 +15,6 @@ fn remote_target_matches_this_build_or_fails_preflight() {
             let expected = match (std::env::consts::OS, std::env::consts::ARCH) {
                 ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
                 ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
-                ("macos", "x86_64") => "x86_64-apple-darwin",
                 ("macos", "aarch64") => "aarch64-apple-darwin",
                 _ => panic!("remote_target succeeded on an unsupported host: {target}"),
             };

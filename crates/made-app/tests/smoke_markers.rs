@@ -4,7 +4,7 @@
 //! The installed-layout smoke check (REL-03, REL-11) parses this one line, so
 //! its format is a fixed template:
 //!
-//! `version={} opencode_plugin={} grok_status={} companions={}/4 askpass={}
+//! `version={} opencode_plugin={} grok_status={} companions={}/3 askpass={}
 //! updates={} update_repo={} update_seam={}`
 //!
 //! Field names, order and separators are exact, the slots are filled from a
@@ -61,10 +61,9 @@ fn stage_integration_files(install: &Path, full: bool) {
 const CHILD_ENV: &str = "MADE_SMOKE_MARKERS_CHILD";
 const LAYOUT_ENV: &str = "MADE_SMOKE_MARKERS_LAYOUT";
 
-const COMPANION_TARGETS: [&str; 4] = [
+const COMPANION_TARGETS: [&str; 3] = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
-    "x86_64-apple-darwin",
     "aarch64-apple-darwin",
 ];
 
@@ -160,7 +159,7 @@ fn template(
     updates: &str,
 ) -> String {
     format!(
-        "version={} opencode_plugin={plugin} grok_status={grok_status} companions={companions}/4 askpass={askpass} updates={updates} update_repo={} update_seam={}",
+        "version={} opencode_plugin={plugin} grok_status={grok_status} companions={companions}/3 askpass={askpass} updates={updates} update_repo={} update_seam={}",
         made_app::APP_VERSION,
         made_platform::update::UPDATE_REPOSITORY,
         u8::from(made_platform::update::TEST_SEAM_ENABLED),
@@ -180,7 +179,7 @@ fn the_smoke_line_of_a_packaged_layout_matches_the_fixed_template() {
         Ok("packaged"),
         "the child runs the packaged layout"
     );
-    let expected = template("installed", "present", 4, "found", "disabled");
+    let expected = template("installed", "present", 3, "found", "disabled");
     assert_eq!(smoke_line(), expected);
     assert_eq!(smoke_line_without_catalog(), expected);
     assert_eq!(

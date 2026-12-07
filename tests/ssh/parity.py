@@ -1833,7 +1833,6 @@ def current_stage_artifact_names():
 def native_remote_target():
     return {
         ('Darwin', 'arm64'): 'aarch64-apple-darwin',
-        ('Darwin', 'x86_64'): 'x86_64-apple-darwin',
         ('Linux', 'aarch64'): 'aarch64-unknown-linux-gnu',
         ('Linux', 'x86_64'): 'x86_64-unknown-linux-gnu',
     }.get((platform.system(), platform.machine())) or _unsupported_native_target()

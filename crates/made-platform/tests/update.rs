@@ -82,7 +82,6 @@ fn each_target_uses_its_own_channel() {
     let expected = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => "win-x64",
         ("macos", "aarch64") => "osx-arm64",
-        ("macos", "x86_64") => "osx-x64",
         ("linux", "x86_64") => "linux-x64",
         _ => "unsupported",
     };

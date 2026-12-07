@@ -105,7 +105,6 @@ fn capabilities() -> io::Result<Capabilities> {
     let target = match convert(made_platform::remote_target())?.as_str() {
         "x86_64-unknown-linux-gnu" => RemoteTarget::LinuxX64,
         "aarch64-unknown-linux-gnu" => RemoteTarget::LinuxArm64,
-        "x86_64-apple-darwin" => RemoteTarget::MacosX64,
         "aarch64-apple-darwin" => RemoteTarget::MacosArm64,
         _ => return Err(fail()),
     };
@@ -1270,7 +1269,6 @@ fn stage() -> io::Result<()> {
     let name = match manifest.target {
         RemoteTarget::LinuxX64 => "x86_64-unknown-linux-gnu",
         RemoteTarget::LinuxArm64 => "aarch64-unknown-linux-gnu",
-        RemoteTarget::MacosX64 => "x86_64-apple-darwin",
         RemoteTarget::MacosArm64 => "aarch64-apple-darwin",
     };
     let destination = root.join(name);

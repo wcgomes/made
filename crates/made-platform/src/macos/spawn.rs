@@ -6,7 +6,7 @@
 //! initialization at that moment (for example the first libnotify use), the
 //! child's handler waits on a once-gate whose owner thread does not exist in
 //! the child and traps: `BUG IN CLIENT OF LIBPLATFORM: os_once_t is corrupt`,
-//! seen as `Illegal instruction: 4` on Intel.
+//! seen as `Illegal instruction: 4` on x86_64 macOS.
 //!
 //! `posix_spawn` creates the child in the kernel: no atfork handlers and no
 //! user code run between the parent and the new image. Callers prepare every

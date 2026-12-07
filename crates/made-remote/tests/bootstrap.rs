@@ -69,7 +69,6 @@ mod legacy_stage {
         match (std::env::consts::OS, std::env::consts::ARCH) {
             ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
             ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
-            ("macos", "x86_64") => "x86_64-apple-darwin",
             ("macos", "aarch64") => "aarch64-apple-darwin",
             _ => "x86_64-unknown-linux-gnu",
         }
@@ -79,7 +78,6 @@ mod legacy_stage {
         match (std::env::consts::OS, std::env::consts::ARCH) {
             ("linux", "x86_64") => RemoteTarget::LinuxX64,
             ("linux", "aarch64") => RemoteTarget::LinuxArm64,
-            ("macos", "x86_64") => RemoteTarget::MacosX64,
             ("macos", "aarch64") => RemoteTarget::MacosArm64,
             _ => RemoteTarget::LinuxX64,
         }
@@ -224,10 +222,6 @@ mod legacy_stage {
 
     #[test]
     fn version_root_entries_assume_sorted_order_for_x86_64_targets() {
-        assert_eq!(
-            version_root_entries_for("x86_64-apple-darwin"),
-            vec!["stage.lock".to_owned(), "x86_64-apple-darwin".to_owned()]
-        );
         assert_eq!(
             version_root_entries_for("x86_64-unknown-linux-gnu"),
             vec![

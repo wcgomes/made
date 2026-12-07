@@ -160,7 +160,6 @@ fn fixed_bootstrap_scripts_parse_and_headers_cannot_inject_script_source() {
 fn probe_fixture_uname(dir: &std::path::Path) -> std::path::PathBuf {
     let (os, arch) = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => ("Darwin", "arm64"),
-        ("macos", "x86_64") => ("Darwin", "x86_64"),
         ("linux", "x86_64") => ("Linux", "x86_64"),
         ("linux", "aarch64") => ("Linux", "aarch64"),
         _ => ("FixtureOS", "fixturearch"),
@@ -406,7 +405,6 @@ fn grok_plugin_install_command_runs_only_the_staged_companion_in_install_mode() 
     let target = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
         ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
-        ("macos", "x86_64") => "x86_64-apple-darwin",
         ("macos", "aarch64") => "aarch64-apple-darwin",
         _ => return,
     };
@@ -524,7 +522,6 @@ fn staging_fixed_script_checks_hashes_and_only_writes_owned_private_files() {
     let target = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
         ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
-        ("macos", "x86_64") => "x86_64-apple-darwin",
         ("macos", "aarch64") => "aarch64-apple-darwin",
         _ => return,
     };
@@ -692,7 +689,6 @@ mod fixed_staging {
         match (std::env::consts::OS, std::env::consts::ARCH) {
             ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
             ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
-            ("macos", "x86_64") => Some("x86_64-apple-darwin"),
             ("macos", "aarch64") => Some("aarch64-apple-darwin"),
             _ => None,
         }

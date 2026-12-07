@@ -195,13 +195,18 @@ fn probe_parses_grok_detection_honestly_and_never_reports_python3() {
     // Relative or option-like text is absence, never a host executable.
     let absent = parse_probe_output(&probe_output(
         "Darwin",
-        "x86_64",
+        "arm64",
         "/usr/local/bin/opencode",
         "grok",
     ))
     .unwrap();
     assert!(absent.opencode && !absent.grok && !absent.python3);
-    assert_eq!(absent.target, RemoteTarget::MacosX64);
+    assert_eq!(absent.target, RemoteTarget::MacosArm64);
+    // An Intel Mac server takes the unsupported-target path.
+    assert_eq!(
+        parse_probe_output(&probe_output("Darwin", "x86_64", "", "")),
+        Err(ErrorCode::Unsupported)
+    );
     // Missing additive lines are honest absence, not a malformed probe.
     let short = parse_probe_output(b"MADE-PROBE-1\nLinux\nx86_64\n\n\n").unwrap();
     assert!(!short.opencode && !short.grok && !short.python3);

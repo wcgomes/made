@@ -835,7 +835,6 @@ pub fn parse_probe_report(bytes: &[u8]) -> Result<ProbeReport, ErrorCode> {
     let target = match (os, arch) {
         ("Linux", "x86_64") => made_remote::protocol::RemoteTarget::LinuxX64,
         ("Linux", "aarch64") => made_remote::protocol::RemoteTarget::LinuxArm64,
-        ("Darwin", "x86_64") => made_remote::protocol::RemoteTarget::MacosX64,
         ("Darwin", "arm64") => made_remote::protocol::RemoteTarget::MacosArm64,
         _ => return Err(ErrorCode::Unsupported),
     };
