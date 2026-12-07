@@ -97,6 +97,8 @@ pub fn build_row_records(
         metrics,
         pixels_per_point,
     } = *params;
+    // The ASCII table does not look at the pass itself.
+    atlas.begin_frame(ctx);
     let mut built = BuiltRow::default();
     let mut cells: Vec<CellRecord> = Vec::new();
     for run in &row.runs {
@@ -140,7 +142,26 @@ pub fn build_row_records(
                     }
                 }
             };
-            for span in cell_glyphs::layout_spans(run.start_col, run.cells, &run.text, run.wide) {
+            // ASCII text has no graphics and no marks, one glyph per column:
+            // its slots come from a table, with no key built per cell.
+            let ascii = !run.wide && run.text.is_ascii();
+            if ascii {
+                for (index, byte) in run.text.bytes().take(run.cells).enumerate() {
+                    // A space has no pixels.
+                    if byte == b' ' {
+                        continue;
+                    }
+                    let slot =
+                        atlas.ascii_slot(byte, run.style.bold, font_size, pixels_per_point, ctx);
+                    place(run.start_col + index, slot, atlas);
+                }
+            }
+            let spans = if ascii {
+                Vec::new()
+            } else {
+                cell_glyphs::layout_spans(run.start_col, run.cells, &run.text, run.wide)
+            };
+            for span in spans {
                 match span {
                     Span::Graphic { graphic, col, cols } => {
                         let key = GraphicKey::new(

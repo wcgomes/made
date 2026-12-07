@@ -122,6 +122,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct GpuCounters {
     /// Rows whose records were written to an instance buffer.
     pub rows_uploaded: u64,
+    /// Writes to instance buffers: rows in neighbouring slots share one.
+    pub buffer_writes: u64,
     /// Texels written to the atlas texture.
     pub atlas_texels_uploaded: u64,
     /// Row maps written.
@@ -206,6 +208,8 @@ pub struct GridGpu {
     slot_table: SlotTable,
     panes: HashMap<PaneId, PaneGpu>,
     counters: GpuCounters,
+    /// The records of a run of slots being written, reused.
+    scratch: Vec<CellRecord>,
 }
 
 struct Pipelines {
@@ -367,6 +371,7 @@ impl GridGpu {
             },
             panes: HashMap::new(),
             counters: GpuCounters::default(),
+            scratch: Vec::new(),
         }
     }
 
@@ -440,14 +445,37 @@ impl GridGpu {
         }
 
         let plan = plan_row_slots(&mut pane.held, store.row_ids());
-        for &(row, slot) in &plan.uploads {
-            let records = store.rows()[row].as_ref();
-            let records = &records[..records.len().min(cols)];
-            if !records.is_empty() {
-                let offset = u64::from(slot) * (cols * size_of::<CellRecord>()) as u64;
-                queue.write_buffer(&pane.instances, offset, bytemuck::cast_slice(records));
+        self.counters.rows_uploaded += plan.uploads.len() as u64;
+        // Rows in neighbouring slots go in one write, one staging allocation
+        // for the run. A slot holds `cols` records and a row fills the start of
+        // it; the row map's count says how many the shader reads.
+        let mut uploads = plan.uploads.clone();
+        uploads.sort_unstable_by_key(|&(_, slot)| slot);
+        let mut index = 0;
+        while index < uploads.len() {
+            let first = uploads[index].1;
+            let mut end = index + 1;
+            while end < uploads.len() && uploads[end].1 == first + (end - index) as u32 {
+                end += 1;
             }
-            self.counters.rows_uploaded += 1;
+            let run = &uploads[index..end];
+            index = end;
+            if run
+                .iter()
+                .all(|&(row, _)| store.rows()[row].len().min(cols) == 0)
+            {
+                continue;
+            }
+            self.scratch.clear();
+            self.scratch.resize(run.len() * cols, CellRecord::zeroed());
+            for (position, &(row, _)) in run.iter().enumerate() {
+                let records = store.rows()[row].as_ref();
+                let records = &records[..records.len().min(cols)];
+                self.scratch[position * cols..][..records.len()].copy_from_slice(records);
+            }
+            let offset = u64::from(first) * (cols * size_of::<CellRecord>()) as u64;
+            queue.write_buffer(&pane.instances, offset, bytemuck::cast_slice(&self.scratch));
+            self.counters.buffer_writes += 1;
         }
         let mapped: Vec<[u32; 2]> = plan
             .map

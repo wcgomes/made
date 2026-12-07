@@ -1405,3 +1405,55 @@ fn graphic_slots_are_cached_per_key_and_rasterized_once() {
         "graphics read nothing from egui"
     );
 }
+
+#[test]
+fn an_ascii_glyph_resolves_to_the_slot_of_its_key_without_building_one_again() {
+    let rig = Rig::new();
+    let cell_width = rig.cell_width(1.0);
+    let mut atlas = GlyphAtlas::new(4096);
+    let ascii = rig.pass(1.0, |ctx| {
+        atlas.begin_frame(ctx);
+        let slots: Vec<SlotId> = "aB%"
+            .bytes()
+            .flat_map(|byte| [false, true].map(|bold| (byte, bold)))
+            .map(|(byte, bold)| atlas.ascii_slot(byte, bold, SIZE, 1.0, ctx))
+            .collect();
+        atlas.end_frame(ctx);
+        slots
+    });
+    let laid_out = atlas.counters().keys_laid_out;
+    assert_eq!(laid_out, 6);
+
+    // The same slots as the keys give, and nothing is laid out for them.
+    rig.pass(1.0, |ctx| {
+        atlas.begin_frame(ctx);
+        let keyed: Vec<SlotId> = "aB%"
+            .chars()
+            .flat_map(|c| [false, true].map(|bold| (c, bold)))
+            .map(|(c, bold)| {
+                atlas.slot_for(
+                    &GlyphKey::new(&c.to_string(), bold, 1, SIZE, 1.0, cell_width),
+                    ctx,
+                )
+            })
+            .collect();
+        assert_eq!(keyed, ascii);
+        for (byte, slot) in "aB%".bytes().zip(ascii.chunks(2)) {
+            assert_eq!(atlas.ascii_slot(byte, false, SIZE, 1.0, ctx), slot[0]);
+            assert_eq!(atlas.ascii_slot(byte, true, SIZE, 1.0, ctx), slot[1]);
+        }
+        atlas.end_frame(ctx);
+    });
+    assert_eq!(atlas.counters().keys_laid_out, laid_out);
+
+    // Another scale is another glyph, and the old slots are gone with the
+    // atlas epoch.
+    let epoch = atlas.epoch();
+    rig.pass(2.0, |ctx| {
+        atlas.begin_frame(ctx);
+        atlas.ascii_slot(b'a', false, SIZE, 2.0, ctx);
+        atlas.end_frame(ctx);
+    });
+    assert_ne!(atlas.epoch(), epoch);
+    assert_eq!(atlas.counters().keys_laid_out, laid_out + 1);
+}

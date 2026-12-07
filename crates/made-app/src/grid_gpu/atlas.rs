@@ -553,6 +553,26 @@ struct Bitmap {
     gap: Option<Vec<u8>>,
 }
 
+/// The slots of the ASCII glyphs at one font size and pixels per point, by
+/// byte: an ASCII glyph's key holds neither the span nor the cell width, so
+/// these are what a glyph key resolves to, found without building the key.
+struct AsciiSlots {
+    font_size: u32,
+    pixels_per_point: u32,
+    /// Regular and bold, indexed by byte.
+    slots: [[Option<SlotId>; 128]; 2],
+}
+
+impl AsciiSlots {
+    fn new(font_size: u32, pixels_per_point: u32) -> Self {
+        Self {
+            font_size,
+            pixels_per_point,
+            slots: [[None; 128]; 2],
+        }
+    }
+}
+
 /// The shared CPU glyph atlas. See the module documentation.
 pub struct GlyphAtlas {
     dimension: u32,
@@ -564,6 +584,8 @@ pub struct GlyphAtlas {
     graphics: HashMap<GraphicKey, SlotId>,
     /// Keys laid out in this pass under text options egui replaces in the next.
     provisional: HashMap<GlyphKey, SlotId>,
+    /// The ASCII slots of `glyphs`, not the provisional ones.
+    ascii: AsciiSlots,
     empty: Option<SlotId>,
     pending: Vec<Pending>,
     /// Baseline of "M" per font size (`f32` bits): where fitted glyphs sit.
@@ -602,6 +624,7 @@ impl GlyphAtlas {
             glyphs: HashMap::new(),
             graphics: HashMap::new(),
             provisional: HashMap::new(),
+            ascii: AsciiSlots::new(0, 0),
             empty: None,
             pending: Vec::new(),
             reference_baselines: HashMap::new(),
@@ -628,6 +651,41 @@ impl GlyphAtlas {
     /// after [`Self::end_frame`].
     pub fn slot_for<K: AtlasKey>(&mut self, key: &K, ctx: &Context) -> SlotId {
         key.resolve(self, ctx)
+    }
+
+    /// The slot of the ASCII glyph `byte`, the same as [`Self::slot_for`] of
+    /// its [`GlyphKey`], without building the key for a glyph resolved before.
+    /// The frame must have begun in this pass ([`Self::begin_frame`]): a glyph
+    /// found here does not look at the pass.
+    pub fn ascii_slot(
+        &mut self,
+        byte: u8,
+        bold: bool,
+        font_size: f32,
+        pixels_per_point: f32,
+        ctx: &Context,
+    ) -> SlotId {
+        debug_assert!(byte.is_ascii(), "not an ASCII glyph: {byte}");
+        let (size_bits, ppp_bits) = (font_size.to_bits(), pixels_per_point.to_bits());
+        if self.ascii.font_size != size_bits || self.ascii.pixels_per_point != ppp_bits {
+            self.ascii = AsciiSlots::new(size_bits, ppp_bits);
+        }
+        let index = usize::from(byte & 0x7f);
+        if let Some(slot) = self.ascii.slots[usize::from(bold)][index] {
+            return slot;
+        }
+        let text = [byte];
+        let text = std::str::from_utf8(&text).unwrap_or(" ");
+        let key = GlyphKey::new(text, bold, 1, font_size, pixels_per_point, 0.0);
+        let slot = self.glyph_slot(&key, ctx);
+        if !self.slots[slot.0 as usize].provisional {
+            // Resolving may have cleared the atlas, which reset this table;
+            // the slot is of the new epoch then, like the table.
+            self.ascii.font_size = size_bits;
+            self.ascii.pixels_per_point = ppp_bits;
+            self.ascii.slots[usize::from(bold)][index] = Some(slot);
+        }
+        slot
     }
 
     /// Finish the frame: clone egui's font image once if any key was laid out
@@ -745,6 +803,7 @@ impl GlyphAtlas {
         self.glyphs.clear();
         self.graphics.clear();
         self.provisional.clear();
+        self.ascii = AsciiSlots::new(0, 0);
         self.slots.clear();
         self.pending.clear();
         self.empty = None;
