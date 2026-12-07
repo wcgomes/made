@@ -3,17 +3,21 @@
 Readiness: `analyze` must pass before implementation; review runs `verify` against the persisted spec.
 
 ## Global constraints
-- Branch `perf/instanced-terminal-renderer` (same PR #54); main checkout; no new branch.
-- Desktop targets after the change: `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`. Update channels: `osx-arm64`, `linux-x64`, `win-x64`.
-- Companion targets unchanged: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`.
-- Third-party steps in `release.yml` and `ci-ssh-remote.yml` stay pinned to immutable versions (REL-01).
+- Branch `perf/instanced-terminal-renderer` (PR #54), main checkout, no worktree.
+- Desktop targets after the change: `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`; update channels `osx-arm64`, `linux-x64`, `win-x64`.
+- Companion and remote hook targets after the change: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`.
+- An Intel Mac server (`Darwin` + `x86_64`) must take the existing unsupported-target path; no new user-facing text.
+- Third-party steps in `release.yml` and reusable workflows stay pinned to immutable versions (REL-01).
 
-## 1. Workflows and scripts
-- [ ] 1.1 Remove the `macos-15-intel` desktop entries: `ci.yml` (matrix entry and its `test-threads`), `ci-macos.yml`, `ci-artifacts.yml` (desktop build), `release.yml` (build matrix `osx-x64` and the install-verify `osx-x64` pkg/zip rows), `upgrade-check.yml` (OS list, excludes, x64 patterns) (paths: .github/workflows/*.yml) (executor: builder, tier: standard)
-- [ ] 1.2 Companion: `ci-ssh-remote.yml` builds and tests `x86_64-apple-darwin` on `macos-15` (Apple silicon), installing Rosetta 2 first (`softwareupdate --install-rosetta --agree-to-license`) so `cargo test --target x86_64-apple-darwin` executes; same for any `ci-artifacts.yml` companion artifact built on the Intel runner (paths: .github/workflows/ci-ssh-remote.yml, .github/workflows/ci-artifacts.yml, .github/scripts/build-macos-companion.sh if needed) (executor: builder, tier: standard)
-- [ ] 1.3 Scripts and their tests: `release-assets.py` drops `osx-x64`; `test_release_assets.py`, `test_release_workflow.py` expect three desktop channels; `upgrade-check.py` refuses a non-arm64 Mac; desktop-target lists that include `x86_64-apple-darwin` only as a desktop target lose it (companion lists keep it) (paths: .github/scripts/*) (executor: builder, tier: standard)
-- [ ] 1.4 Docs: README downloads table and target list, wiki release and platform pages (paths: README.md, wiki/**) (executor: main)
+## 1. Code
+- [ ] 1.1 Remove `RemoteTarget::MacosX64` and every mapping to or from `x86_64-apple-darwin` / `Darwin:x86_64` (made-remote protocol, main, supervisor; made-app ssh_servers, app, workbench; made-platform ssh scripts and target lists, detach); remove the `osx-x64` update channel and other `macos`+`x86_64` cfg paths in made-platform; update tests (e.g. made-remote/tests/bootstrap.rs, made-app/tests/ssh_servers.rs) so an Intel Mac server is detected as unsupported. Test first: a `Darwin`/`x86_64` probe result is refused as unsupported and stages nothing (paths: crates/**) (executor: builder, tier: standard)
+
+## 2. Workflows and scripts
+- [ ] 2.1 Remove every `macos-15-intel` / `x86_64-apple-darwin` / `osx-x64` / `macos-x64` entry: `ci.yml` (matrix entry and its `test-threads`), `ci-macos.yml`, `ci-artifacts.yml` (desktop build and the companion artifact), `ci-ssh-remote.yml` (Intel companion job), `release.yml` (build matrix, companion assembly loop, install-verify rows), `upgrade-check.yml`; scripts `release-assets.py`, `assemble-desktop-package.py`, `stage-desktop-package.py`, `smoke-installed.py`, `build-macos-companion.sh`, `stage-*.sh`, `upgrade-check.py` and the `test_*.py` expectations (paths: .github/**) (executor: builder, tier: standard)
+
+## 3. Docs
+- [ ] 3.1 README downloads table and target list; wiki release, platform and SSH pages (paths: README.md, wiki/**) (executor: main)
 
 ## Checkpoint
-- [ ] verify REL-01 "Tag produces a complete release" through `test_release_workflow.py` and `test_release_assets.py`; REL-04 "Fresh macOS machine" wording; REL-03 companion clause through the `ci-ssh-remote.yml` run on the PR (the x86_64 companion tests executed under Rosetta); `python3 .github/scripts/check-versions.py`; all `.github/scripts/test_*.py`; CI on PR #54 green
-- [ ] On archive: update the Purpose paragraph of `specs/release-distribution.md` (target list) alongside the merged requirements
+- [ ] verify each MODIFIED requirement: no `x86_64-apple-darwin`, `osx-x64`, `macos-x64`, `macos-15-intel` or `MacosX64` left outside `specs/changes/archive/` and git history (grep); REL-01 through `test_release_workflow.py`/`test_release_assets.py`; SSH-09 unsupported Intel server through the new test; `cargo nextest run --workspace`, clippy, fmt, `.github/scripts/test_*.py`, `check-versions.py`; CI on PR #54 green
+- [ ] On archive: update the Purpose paragraphs of `specs/release-distribution.md` and `specs/made-ui-ux.md` that list macOS x64
