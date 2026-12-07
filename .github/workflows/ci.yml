@@ -113,26 +113,22 @@ jobs:
       - name: Build the workspace
         run: cargo build --workspace --locked --target ${{ matrix.target }}
 
-      # A test that hangs on Windows fails this step instead of the whole job:
-      # the step takes about 19 minutes there (6 of test builds, 12 of tests),
-      # a hung child of a test is reported after 10 (`bounded_child`), and the
-      # steps before it take 4 of the job's 75. Linux has its own limit below.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      # nextest runs every test in its own process (and process group on
+      # Unix), with the binaries in parallel; the `ci` profile in
+      # .config/nextest.toml kills a test that hangs after 10 minutes, so a
+      # hang fails the test with its log instead of the job.
       - name: Test the workspace
-        timeout-minutes: ${{ runner.os == 'Windows' && 45 || 75 }}
+        timeout-minutes: ${{ runner.os == 'Windows' && 45 || 60 }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            # Serial Linux runs keep the real-PTY and detached-process cases
-            # from contending for the same process groups. `timeout` turns a
-            # hung test into a released log instead of a job timeout. Serial,
-            # the step is estimated at up to 2000 s (205 s of test builds, 981 s
-            # up to made-platform, about 800 s of made-remote after it).
-            timeout 2700 cargo test --workspace --locked --no-fail-fast \
-              --target "${{ matrix.target }}" -- --test-threads=1 --nocapture
-          else
-            cargo test --workspace --locked --no-fail-fast --target "${{ matrix.target }}"
-          fi
+          cargo nextest run --workspace --locked --no-fail-fast \
+            --profile ci --target "${{ matrix.target }}"
 
       - name: Test the update capability through its test seam
         run: cargo test -p made-platform --features update-test-seam --test update --locked --target ${{ matrix.target }}
