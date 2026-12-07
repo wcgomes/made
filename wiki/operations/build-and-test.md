@@ -58,6 +58,7 @@ For X11 under Xvfb, unset `WAYLAND_DISPLAY`; use `LIBGL_ALWAYS_SOFTWARE=1` and `
 
 ```bash
 cargo test --workspace
+cargo nextest run --workspace   # what CI runs; about 2.4x faster locally
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
