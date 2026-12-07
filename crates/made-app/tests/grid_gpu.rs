@@ -92,8 +92,6 @@ struct Pane {
     metrics: CellMetrics,
     palette: GridPalette,
     cursor_on: bool,
-    /// Draw with the old painter instead, for comparison.
-    old_path: bool,
     /// Fill the atlas past its first size in the next pass.
     grow_atlas: bool,
     /// Small glyphs of this many sizes to load in the next pass.
@@ -125,7 +123,6 @@ impl Pane {
             metrics,
             palette: GridPalette::default(),
             cursor_on: true,
-            old_path: false,
             grow_atlas: false,
             preload_slots: 0,
             font_size: DEFAULT_FONT_SIZE,
@@ -155,16 +152,6 @@ impl Pane {
             focused: true,
             cursor_blink_on: self.cursor_on,
         };
-        if self.old_path {
-            self.renderer.paint(
-                ui.painter(),
-                &content,
-                self.snapshot.cursor,
-                options,
-                &palette,
-            );
-            return;
-        }
         let ppp = ctx.pixels_per_point();
         {
             let mut atlas = self.atlas.lock().unwrap();
@@ -258,9 +245,9 @@ struct Rig {
 impl Rig {
     /// A rig with a render state of its own (kittest wants a fresh one for
     /// every harness), or None, with the reason on stderr, without an adapter.
-    fn new(ppp: f32, old_path: bool) -> Option<Self> {
+    fn new(ppp: f32) -> Option<Self> {
         match render_state() {
-            Ok(state) => Some(Self::with_state(&state, ppp, old_path)),
+            Ok(state) => Some(Self::with_state(&state, ppp)),
             Err(reason) => {
                 eprintln!("skipping the GPU grid test: {reason}");
                 None
@@ -268,15 +255,15 @@ impl Rig {
         }
     }
 
-    fn with_state(state: &RenderState, ppp: f32, old_path: bool) -> Self {
-        Self::build(state, ppp, old_path, None)
+    fn with_state(state: &RenderState, ppp: f32) -> Self {
+        Self::build(state, ppp, None)
     }
 
     /// A rig whose atlas, shared by the pane's records, is capped at
     /// `atlas_max` texels a side.
     fn with_atlas_max(ppp: f32, atlas_max: u32) -> Option<Self> {
         match render_state() {
-            Ok(state) => Some(Self::build(&state, ppp, false, Some(atlas_max))),
+            Ok(state) => Some(Self::build(&state, ppp, Some(atlas_max))),
             Err(reason) => {
                 eprintln!("skipping the GPU grid test: {reason}");
                 None
@@ -284,14 +271,13 @@ impl Rig {
         }
     }
 
-    fn build(state: &RenderState, ppp: f32, old_path: bool, atlas_max: Option<u32>) -> Self {
+    fn build(state: &RenderState, ppp: f32, atlas_max: Option<u32>) -> Self {
         let metrics = measure_metrics();
         let size = metrics.pixel_size(TerminalSize {
             rows: ROWS,
             cols: COLS,
         }) + vec2(MARGIN * 2.0, MARGIN * 2.0);
         let mut pane = Pane::new(state, metrics);
-        pane.old_path = old_path;
         if let Some(max) = atlas_max {
             pane.atlas = Arc::new(Mutex::new(GlyphAtlas::new(max)));
         }
@@ -414,7 +400,7 @@ fn the_tests_run_on_a_device_without_storage_buffers() {
 
 #[test]
 fn the_first_frame_uploads_every_row_and_the_glyphs() {
-    let Some(mut rig) = Rig::new(1.0, false) else {
+    let Some(mut rig) = Rig::new(1.0) else {
         return;
     };
     let image = rig.frame(&screen(&LINES));
@@ -429,7 +415,7 @@ fn the_first_frame_uploads_every_row_and_the_glyphs() {
 
 #[test]
 fn blink_frames_upload_nothing() {
-    let Some(mut rig) = Rig::new(1.0, false) else {
+    let Some(mut rig) = Rig::new(1.0) else {
         return;
     };
     // A blinking block cursor.
@@ -449,7 +435,7 @@ fn blink_frames_upload_nothing() {
 
 #[test]
 fn one_changed_row_uploads_one_row_and_no_glyphs() {
-    let Some(mut rig) = Rig::new(1.0, false) else {
+    let Some(mut rig) = Rig::new(1.0) else {
         return;
     };
     rig.frame(&screen(&LINES));
@@ -464,7 +450,7 @@ fn one_changed_row_uploads_one_row_and_no_glyphs() {
 
 #[test]
 fn scrolling_uploads_the_new_row_only() {
-    let Some(mut rig) = Rig::new(1.0, false) else {
+    let Some(mut rig) = Rig::new(1.0) else {
         return;
     };
     // A full screen of text whose characters the next lines reuse.
@@ -488,8 +474,7 @@ fn scrolling_uploads_the_new_row_only() {
 
 #[test]
 fn rows_changed_while_no_frame_was_drawn_show_up_in_the_next_one() {
-    let (Some(mut skipping), Some(mut steady)) = (Rig::new(1.0, false), Rig::new(1.0, false))
-    else {
+    let (Some(mut skipping), Some(mut steady)) = (Rig::new(1.0), Rig::new(1.0)) else {
         return;
     };
     skipping.frame(&screen(&LINES));
@@ -516,7 +501,7 @@ fn rows_changed_while_no_frame_was_drawn_show_up_in_the_next_one() {
 
 #[test]
 fn a_closed_pane_frees_its_gpu_state_in_the_next_prepare() {
-    let Some(mut rig) = Rig::new(1.0, false) else {
+    let Some(mut rig) = Rig::new(1.0) else {
         return;
     };
     rig.frame(&screen(&LINES));
@@ -541,7 +526,7 @@ fn a_closed_pane_frees_its_gpu_state_in_the_next_prepare() {
 
 #[test]
 fn a_new_scale_uploads_everything_again() {
-    let Some(mut rig) = Rig::new(1.0, false) else {
+    let Some(mut rig) = Rig::new(1.0) else {
         return;
     };
     rig.frame(&screen(&LINES));
@@ -573,14 +558,17 @@ fn differing_pixels(actual: &egui::ColorImage, expected: &egui::ColorImage) -> u
 }
 
 #[test]
-fn scrolling_output_with_repeated_rows_and_skipped_frames_draws_what_the_old_painter_draws() {
+fn scrolling_output_with_repeated_rows_and_skipped_frames_draws_what_a_pane_drawing_every_frame_draws(
+) {
     for ppp in [1.0, 1.5] {
         scroll_and_compare(ppp);
     }
 }
 
 fn scroll_and_compare(ppp: f32) {
-    let (Some(mut old), Some(mut new)) = (Rig::new(ppp, true), Rig::new(ppp, false)) else {
+    // `steady` draws every frame; `skipping` misses some, which are never
+    // prepared, and must still show the same screen when it draws.
+    let (Some(mut steady), Some(mut skipping)) = (Rig::new(ppp), Rig::new(ppp)) else {
         return;
     };
     let mut seed = 12345_u32;
@@ -598,7 +586,7 @@ fn scroll_and_compare(ppp: f32) {
         "\u{2500}\u{2500}\u{2500}",
         "x",
     ];
-    let total = old.pane().core.snapshot().cells.len();
+    let total = steady.pane().core.snapshot().cells.len();
     let mut drawn = 0;
     for frame in 0..60 {
         // Several lines, with blank and repeated ones, or an edit in place.
@@ -610,16 +598,15 @@ fn scroll_and_compare(ppp: f32) {
         if next(5) == 0 {
             bytes.push_str(&format!("\x1b[{};1Hedit {frame}", 1 + next(ROWS as u32)));
         }
-        old.pane().core.feed(bytes.as_bytes());
-        new.pane().core.feed(bytes.as_bytes());
-        old.harness.step();
-        new.harness.step();
-        // The new renderer misses some frames: they are never prepared.
+        steady.pane().core.feed(bytes.as_bytes());
+        skipping.pane().core.feed(bytes.as_bytes());
+        steady.harness.step();
+        skipping.harness.step();
+        let expected = steady.draw();
         if frame % 7 == 3 || frame % 11 == 5 {
             continue;
         }
-        let expected = old.draw();
-        let actual = new.draw();
+        let actual = skipping.draw();
         drawn += 1;
         let differing = differing_pixels(&actual, &expected);
         assert!(
@@ -632,29 +619,8 @@ fn scroll_and_compare(ppp: f32) {
 }
 
 #[test]
-fn the_callback_draws_what_the_old_painter_draws() {
-    for ppp in [1.0, 1.5, 2.0] {
-        let (Some(mut old), Some(mut new)) = (Rig::new(ppp, true), Rig::new(ppp, false)) else {
-            return;
-        };
-        let bytes = format!("{}{STYLED}", screen(&LINES));
-        let expected = old.frame(&bytes);
-        let actual = new.frame(&bytes);
-        let differing = differing_pixels(&actual, &expected);
-        let total = actual.pixels.len();
-        // The cursor's outline at a fractional scale and the ends of lines
-        // that start inside a pixel are what differs (RE-10's own bound is
-        // 0.1% of the pixels).
-        assert!(
-            differing * 1000 < total,
-            "{differing} of {total} pixels differ at {ppp}"
-        );
-    }
-}
-
-#[test]
 fn the_cursor_shapes_draw() {
-    let Some(mut rig) = Rig::new(1.0, false) else {
+    let Some(mut rig) = Rig::new(1.0) else {
         return;
     };
     let background = rgb(GridPalette::default().background);
@@ -674,7 +640,7 @@ fn the_cursor_shapes_draw() {
 
 #[test]
 fn the_atlas_texture_grows_keeping_what_it_holds() {
-    let Some(mut rig) = Rig::new(1.0, false) else {
+    let Some(mut rig) = Rig::new(1.0) else {
         return;
     };
     let before = rig.frame(&screen(&LINES));
@@ -697,8 +663,8 @@ fn the_atlas_texture_grows_keeping_what_it_holds() {
 }
 
 #[test]
-fn the_slot_table_grows_past_its_first_size_and_still_draws_what_the_old_painter_draws() {
-    let (Some(mut old), Some(mut new)) = (Rig::new(1.0, true), Rig::new(1.0, false)) else {
+fn the_slot_table_grows_past_its_first_size_and_still_draws_what_a_fresh_pane_draws() {
+    let (Some(mut fresh), Some(mut new)) = (Rig::new(1.0), Rig::new(1.0)) else {
         return;
     };
     // Glyphs of many sizes take the first slots in the first pass, so the
@@ -716,7 +682,7 @@ fn the_slot_table_grows_past_its_first_size_and_still_draws_what_the_old_painter
         }
         bytes.extend(row);
     }
-    let expected = old.frame(&bytes);
+    let expected = fresh.frame(&bytes);
     let actual = new.frame(&bytes);
     let slots = new.pane().atlas.lock().unwrap().slot_count();
     assert!(slots > 1024, "{slots} slots");
@@ -734,7 +700,7 @@ fn the_slot_table_grows_past_its_first_size_and_still_draws_what_the_old_painter
 /// with every row built again for the new cells.
 #[test]
 fn a_new_font_size_draws_what_a_fresh_pane_draws_at_that_size() {
-    let (Some(mut changed), Some(mut fresh)) = (Rig::new(1.0, false), Rig::new(1.0, false)) else {
+    let (Some(mut changed), Some(mut fresh)) = (Rig::new(1.0), Rig::new(1.0)) else {
         return;
     };
     let bytes = format!("{}{STYLED}", screen(&LINES));
@@ -758,7 +724,7 @@ fn a_new_font_size_draws_what_a_fresh_pane_draws_at_that_size() {
 /// the next frame is what a pane at that scale draws.
 #[test]
 fn a_new_scale_draws_what_a_fresh_pane_draws_at_that_scale() {
-    let (Some(mut changed), Some(mut fresh)) = (Rig::new(1.0, false), Rig::new(2.0, false)) else {
+    let (Some(mut changed), Some(mut fresh)) = (Rig::new(1.0), Rig::new(2.0)) else {
         return;
     };
     let bytes = format!("{}{STYLED}", screen(&LINES));
@@ -829,17 +795,15 @@ struct PaneApp {
 }
 
 impl PaneApp {
-    fn new(old_path: bool, two_panes: bool) -> Self {
+    fn new(two_panes: bool) -> Self {
         let make = || {
-            let mut pane = TerminalPane::open_remote(
+            TerminalPane::open_remote(
                 TerminalTarget::RemoteShell {
                     authority: made_remote::protocol::AuthorityId([3; 16]),
                 },
                 10,
                 40,
-            );
-            pane.set_old_grid_path(old_path);
-            pane
+            )
         };
         Self {
             pane: Some(make()),
@@ -879,7 +843,7 @@ struct PaneRig {
 }
 
 impl PaneRig {
-    fn new(ppp: f32, old_path: bool, two_panes: bool) -> Option<Self> {
+    fn new(ppp: f32, two_panes: bool) -> Option<Self> {
         let state = match render_state() {
             Ok(state) => state,
             Err(reason) => {
@@ -898,7 +862,7 @@ impl PaneRig {
             .renderer(WgpuTestRenderer::from_render_state(state.clone()))
             .build_ui_state(
                 |ui, app: &mut PaneApp| app.draw(ui),
-                PaneApp::new(old_path, two_panes),
+                PaneApp::new(two_panes),
             );
         harness.step();
         Some(Self { state, harness })
@@ -949,41 +913,19 @@ impl PaneRig {
 #[test]
 fn a_terminal_pane_draws_its_grid_through_the_callback() {
     for ppp in [1.0, 1.5, 2.0] {
-        let (Some(mut old), Some(mut new)) = (
-            PaneRig::new(ppp, true, false),
-            PaneRig::new(ppp, false, false),
-        ) else {
+        let Some(mut new) = PaneRig::new(ppp, false) else {
             return;
         };
         let bytes = format!("{}{STYLED}", screen(&LINES));
-        let expected = old.frame(&bytes);
         let actual = new.frame(&bytes);
 
-        assert_eq!(old.panes(), 0, "the old path puts nothing on the GPU");
         assert_eq!(new.panes(), 1);
         assert!(new.rows_uploaded() > 0);
         let pane = new.pane();
         assert!(pane.grid_paint_count() > 0);
         assert!(pane.painted_text().contains("the quick brown fox"));
-        let differing = differing_pixels(&actual, &expected);
-        assert!(
-            differing * 1000 < actual.pixels.len(),
-            "{differing} of {} pixels differ at {ppp}",
-            actual.pixels.len()
-        );
         let lit = lit_pixels(&actual, rgb(GridPalette::default().background));
         assert!(lit > 1000, "{lit} lit pixels");
-
-        if ppp == 2.0 {
-            // Kept for looking at: what the pane drew.
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/pane-gpu-frame.png");
-            let image =
-                image::RgbaImage::from_fn(actual.width() as u32, actual.height() as u32, |x, y| {
-                    image::Rgba(actual.pixels[y as usize * actual.width() + x as usize].to_array())
-                });
-            image.save(path).expect("saved the frame");
-        }
 
         // An unchanged frame writes nothing; a changed row writes one row.
         let rows = new.rows_uploaded();
@@ -996,7 +938,7 @@ fn a_terminal_pane_draws_its_grid_through_the_callback() {
 
 #[test]
 fn a_closed_terminal_pane_frees_its_gpu_state() {
-    let Some(mut rig) = PaneRig::new(1.0, false, true) else {
+    let Some(mut rig) = PaneRig::new(1.0, true) else {
         return;
     };
     rig.frame(&screen(&LINES));
@@ -1069,7 +1011,7 @@ fn gpu_grid_frame_cost() {
 
     // The real pane, a remote one (it needs no child), resized by its first
     // pass to what fits.
-    let mut app = PaneApp::new(false, false);
+    let mut app = PaneApp::new(false);
     app.pane
         .as_mut()
         .expect("open")
@@ -1186,7 +1128,7 @@ fn gpu_grid_frame_cost() {
 
 #[test]
 fn content_redrawn_in_place_one_row_higher_builds_and_uploads_one_row() {
-    let Some(mut rig) = Rig::new(1.0, false) else {
+    let Some(mut rig) = Rig::new(1.0) else {
         return;
     };
     rig.frame(&screen(&LINES[..ROWS - 1]));
@@ -1211,7 +1153,7 @@ fn content_redrawn_in_place_one_row_higher_builds_and_uploads_one_row() {
 
 #[test]
 fn contiguous_changed_rows_are_uploaded_in_one_write() {
-    let Some(mut rig) = Rig::new(1.0, false) else {
+    let Some(mut rig) = Rig::new(1.0) else {
         return;
     };
     rig.frame(&screen(&LINES));

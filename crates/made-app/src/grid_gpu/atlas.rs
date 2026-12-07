@@ -305,9 +305,8 @@ enum PxShape {
 impl GraphicKey {
     /// The key of `graphic` at the grid position `grid`, at `pixels_per_point`.
     ///
-    /// The geometry is computed at the absolute position, as `paint_grid`
-    /// hands it to `cell_glyphs::paint_graphic`, so every snap and every
-    /// rounding of the clip falls where it falls today. The cell origin the
+    /// The geometry is computed at the absolute position of the cell, so
+    /// every snap and every rounding of the clip falls where the grid is. The cell origin the
     /// slot's offset is relative to is the snapped left edge of `grid.col` and
     /// the snapped top of `grid.row`.
     pub fn new(graphic: Graphic, grid: GlyphGrid, pixels_per_point: f32) -> Self {
@@ -894,7 +893,6 @@ impl GlyphAtlas {
         };
         let span = Span::Text {
             col: 0,
-            cols: usize::from(key.cells),
             start: 0,
             end: text.len(),
         };

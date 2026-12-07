@@ -59,7 +59,4 @@ serde_json = "1"
 tempfile = "3"
 egui_system_font_provider = "0.37"
 egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }
-# Reads and writes the comparison images of `tests/reference_screens.rs`; the
-# version `egui_kittest` already links.
-image = { version = "0.25", default-features = false, features = ["png"] }
 tungstenite = "0.30"

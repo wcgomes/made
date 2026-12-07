@@ -14,17 +14,15 @@
 
 use std::cell::RefCell;
 
-use eframe::egui::{self, pos2, vec2, Color32, Painter, Pos2, Rect, Stroke};
+use eframe::egui::{pos2, vec2, Color32, Pos2, Rect};
 
 /// One placed piece of a glyph run, in column order.
 #[derive(Clone, Debug)]
 pub(crate) enum Span {
-    /// Ordinary font text covering `cols` columns.
+    /// Ordinary font text.
     Text {
         /// First column.
         col: usize,
-        /// Columns occupied.
-        cols: usize,
         /// Byte start in the run text.
         start: usize,
         /// Byte end in the run text.
@@ -39,22 +37,6 @@ pub(crate) enum Span {
         /// What to draw.
         graphic: Graphic,
     },
-}
-
-impl Span {
-    /// First column of this span.
-    pub(crate) fn col(&self) -> usize {
-        match self {
-            Span::Text { col, .. } | Span::Graphic { col, .. } => *col,
-        }
-    }
-
-    /// Number of columns this span occupies.
-    pub(crate) fn cols(&self) -> usize {
-        match self {
-            Span::Text { cols, .. } | Span::Graphic { cols, .. } => *cols,
-        }
-    }
 }
 
 /// A terminal-chrome glyph drawn inside one cell.
@@ -183,7 +165,6 @@ pub(crate) fn layout_spans(start_col: usize, cells: usize, text: &str, wide: boo
             if text_cols > 0 {
                 spans.push(Span::Text {
                     col: text_col,
-                    cols: text_cols,
                     start: text_start.unwrap_or(index),
                     end: text_end,
                 });
@@ -209,7 +190,6 @@ pub(crate) fn layout_spans(start_col: usize, cells: usize, text: &str, wide: boo
     if text_cols > 0 {
         spans.push(Span::Text {
             col: text_col,
-            cols: text_cols,
             start: text_start.unwrap_or(0),
             end: text_end,
         });
@@ -220,12 +200,7 @@ pub(crate) fn layout_spans(start_col: usize, cells: usize, text: &str, wide: boo
 fn span_for(col: usize, cols: usize, start: usize, end: usize, graphic: Option<Graphic>) -> Span {
     match graphic {
         Some(graphic) => Span::Graphic { col, cols, graphic },
-        None => Span::Text {
-            col,
-            cols,
-            start,
-            end,
-        },
+        None => Span::Text { col, start, end },
     }
 }
 
@@ -246,9 +221,8 @@ pub struct GlyphGrid {
     pub height: f32,
 }
 
-/// Where the marks of a geometric glyph go: a painter, or a recorder for the
-/// renderer that rasterizes them once into its glyph atlas. The geometry is
-/// written once, against this, so both draw the same marks.
+/// Where the marks of a geometric glyph go: a recorder for the renderer that
+/// rasterizes them once into its glyph atlas.
 trait Ink {
     /// Device pixels per logical point of the surface being drawn on.
     fn pixels_per_point(&self) -> f32;
@@ -260,31 +234,6 @@ trait Ink {
     fn circle(&self, center: Pos2, radius: f32, color: Color32);
     /// An open polyline stroke.
     fn path(&self, points: Vec<Pos2>, width: f32, color: Color32);
-}
-
-impl Ink for Painter {
-    fn pixels_per_point(&self) -> f32 {
-        Painter::pixels_per_point(self)
-    }
-
-    fn rect(&self, rect: Rect, color: Color32) {
-        self.rect_filled(rect, 0.0, color);
-    }
-
-    fn line(&self, from: Pos2, to: Pos2, width: f32, color: Color32) {
-        self.line_segment([from, to], Stroke::new(width, color));
-    }
-
-    fn circle(&self, center: Pos2, radius: f32, color: Color32) {
-        self.circle_filled(center, radius, color);
-    }
-
-    fn path(&self, points: Vec<Pos2>, width: f32, color: Color32) {
-        self.add(egui::epaint::PathShape::line(
-            points,
-            Stroke::new(width, color),
-        ));
-    }
 }
 
 /// One mark of a geometric glyph, in logical points.
@@ -428,24 +377,6 @@ pub(crate) fn graphic_marks(
     draw_graphic(&recorder, rect, grid, graphic, fg, bg);
     let clip = graphic_clip(graphic, rect, pixels_per_point).unwrap_or(rect);
     (clip, recorder.marks.into_inner())
-}
-
-/// Draw one geometric glyph inside `rect`.
-///
-/// `rect` is the logical span for font-like marks. Block and shade edges ignore
-/// it and use [`GlyphGrid`], so a neighbor's shared border is the same pixel.
-pub(crate) fn paint_graphic(
-    painter: &Painter,
-    rect: Rect,
-    grid: GlyphGrid,
-    graphic: Graphic,
-    fg: Color32,
-    bg: Color32,
-) {
-    match graphic_clip(graphic, rect, painter.pixels_per_point()) {
-        Some(clip) => draw_graphic(&painter.with_clip_rect(clip), rect, grid, graphic, fg, bg),
-        None => draw_graphic(painter, rect, grid, graphic, fg, bg),
-    }
 }
 
 /// What a geometric glyph is clipped to, if anything. Marks stay inside the
@@ -1312,6 +1243,8 @@ fn block_graphic(ch: char) -> Option<Graphic> {
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui;
+
     use super::*;
 
     fn near(left: f32, right: f32) -> bool {
@@ -1425,13 +1358,12 @@ mod tests {
         assert!(matches!(
             spans[0],
             Span::Graphic {
+                col: 4,
+                cols: 1,
                 graphic: Graphic::Cross,
-                ..
             }
         ));
-        assert_eq!(spans[0].col(), 4);
-        assert_eq!(spans[0].cols(), 1);
-        assert_eq!(spans[1].col(), 5);
+        assert!(matches!(spans[1], Span::Text { col: 5, .. }));
         assert!(matches!(classify('\u{2716}'), Some(Graphic::Cross)));
     }
 
@@ -1440,15 +1372,18 @@ mod tests {
         let spans = layout_spans(0, 2, "╭A", false);
 
         assert_eq!(spans.len(), 2);
-        assert_eq!(spans[0].col(), 0);
-        assert_eq!(spans[0].cols(), 1);
-        assert!(matches!(spans[0], Span::Graphic { .. }));
-        assert_eq!(spans[1].col(), 1);
-        assert_eq!(spans[1].cols(), 1);
-        assert!(spans[0].col() + spans[0].cols() <= spans[1].col());
+        assert!(matches!(
+            spans[0],
+            Span::Graphic {
+                col: 0,
+                cols: 1,
+                ..
+            }
+        ));
         assert!(matches!(
             spans[1],
             Span::Text {
+                col: 1,
                 start: 3,
                 end: 4,
                 ..
@@ -1461,7 +1396,14 @@ mod tests {
         let spans = layout_spans(0, 2, "a\u{0301}b", false);
 
         assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].cols(), 2);
+        assert!(matches!(
+            spans[0],
+            Span::Text {
+                col: 0,
+                start: 0,
+                end: 4
+            }
+        ));
     }
 
     #[test]
@@ -1685,14 +1627,7 @@ mod tests {
             assert!(classify(ch).is_none(), "{ch} is font text");
             let spans = layout_spans(3, 1, &ch.to_string(), false);
             assert!(
-                matches!(
-                    spans[..],
-                    [Span::Text {
-                        col: 3,
-                        cols: 1,
-                        ..
-                    }]
-                ),
+                matches!(spans[..], [Span::Text { col: 3, .. }]),
                 "{ch} keeps its one cell"
             );
         }

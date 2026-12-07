@@ -2556,8 +2556,6 @@ impl AppModel {
         // Registered last, so the ring beats whatever card, tab or terminal
         // reaches into its 6px; popups and tooltips sit in higher layers.
         window_chrome::resize_ring(ui, &chrome);
-        // After everything that can lay out a new glyph this pass.
-        crate::render::settle_font_atlas(ui.ctx());
         // The GPU grid's glyphs, laid out by every pane in this pass, get
         // their texels once, for all panes.
         crate::grid_gpu::GridShared::end_frame(ui.ctx());

@@ -264,8 +264,6 @@ struct GpuGrid {
     /// Set by the first frame drawn through the callback; the pane pushes its
     /// id here when it is dropped so the GPU frees its buffers.
     evictions: Option<PaneEvictions>,
-    /// Draw with the old painter path instead, for comparison.
-    old_path: bool,
 }
 
 impl GpuGrid {
@@ -274,7 +272,6 @@ impl GpuGrid {
             id: PaneId::next(),
             store: Arc::new(RecordStore::new()),
             evictions: None,
-            old_path: false,
         }
     }
 }
@@ -1576,14 +1573,6 @@ impl TerminalPane {
         self.selecting || self.selection.is_some() || self.core.has_selection()
     }
 
-    /// Draw the grid with the old painter path instead of the GPU callback.
-    /// For comparing the two renderers in tests; the path goes away with the
-    /// comparison.
-    #[doc(hidden)]
-    pub fn set_old_grid_path(&mut self, old_path: bool) {
-        self.gpu.old_path = old_path;
-    }
-
     /// Visible screen text.
     #[cfg(test)]
     pub(crate) fn screen_text(&self) -> String {
@@ -1720,16 +1709,10 @@ impl TerminalPane {
             cursor_blink_on,
         };
         // Without a wgpu render state (a harness with no GPU) there is no
-        // shared atlas or callback target, and the grid is painted by the old
-        // path, as it is when a test asks for it. The app always has one.
-        match GridShared::get(&ctx).filter(|_| !self.gpu.old_path) {
-            Some(shared) => {
-                self.paint_grid_on_gpu(&painter, &shared, &content, snapshot.cursor, options)
-            }
-            None => {
-                self.renderer
-                    .paint(&painter, &content, snapshot.cursor, options, &self.palette)
-            }
+        // shared atlas or callback target, and the grid draws nothing. The
+        // app always has one.
+        if let Some(shared) = GridShared::get(&ctx) {
+            self.paint_grid_on_gpu(&painter, &shared, &content, snapshot.cursor, options);
         }
         if let Some(delay) = cursor_blink_repaint_after(snapshot.cursor, focused, blink_elapsed) {
             ctx.request_repaint_after(delay);

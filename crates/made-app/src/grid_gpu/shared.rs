@@ -1,7 +1,7 @@
 //! What every terminal pane shares for GPU drawing: the glyph atlas, the list
 //! of closed panes and the framebuffer format. The app installs it once in
 //! egui's context data when it has a wgpu render state; a pane that finds none
-//! (a headless harness without wgpu) draws with the old painter path instead.
+//! (a headless harness without wgpu) draws nothing.
 
 use std::sync::{Arc, Mutex, PoisonError};
 

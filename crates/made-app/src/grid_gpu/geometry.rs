@@ -148,7 +148,7 @@ pub struct CursorRect {
     pub color: [f32; 4],
 }
 
-/// The rectangles of `cursor`, as `paint_grid` draws it: a block is a
+/// The rectangles of `cursor`: a block is a
 /// translucent fill with a one-point outline inside it, an underline the
 /// bottom two points of the cell, a bar its left two points, a hollow block
 /// the outline, and an unfocused pane the outline in a dimmer color.

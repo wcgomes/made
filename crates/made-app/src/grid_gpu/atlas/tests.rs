@@ -1,14 +1,14 @@
-//! The atlas against the path it replaces: what egui tessellates for a glyph
-//! and what `cell_glyphs` paints for a graphic, rasterized by a small
-//! software rasterizer so the texels can be compared.
+//! The atlas against what egui tessellates for a glyph, rasterized by a small
+//! software rasterizer so the texels can be compared. Graphics are covered by
+//! the reference screens.
 
 use std::sync::Arc;
 
 use eframe::egui::{
     self,
     epaint::{ClippedPrimitive, Mesh, Primitive, TessellationOptions, Tessellator, TextShape},
-    pos2, vec2, Color32, ColorImage, Context, FontData, FontDefinitions, FontFamily, LayerId,
-    Painter, Pos2, Rect,
+    pos2, Color32, ColorImage, Context, FontData, FontDefinitions, FontFamily, LayerId, Painter,
+    Pos2, Rect,
 };
 
 use super::*;
@@ -68,12 +68,6 @@ impl Canvas {
             height,
             pixels: vec![[0.0; 4]; width * height],
         }
-    }
-
-    fn filled(width: usize, height: usize, color: Color32) -> Self {
-        let mut canvas = Self::new(width, height);
-        canvas.pixels.fill(premultiplied(color));
-        canvas
     }
 
     fn blend(&mut self, x: i32, y: i32, source: [f32; 4]) {
@@ -279,8 +273,8 @@ fn compare(actual: &Canvas, expected: &Canvas, tolerance: u8) -> (u8, usize) {
     (worst, over)
 }
 
-/// The old path's text for one glyph, as `layout_row` lays it out and
-/// `tessellate_row` tessellates it, placed with its cell origin at `origin`.
+/// The text egui tessellates for one glyph, laid out with `fit_glyph` and
+/// `synthetic_bold_offset`, placed with its cell origin at `origin`.
 fn old_text(
     ctx: &Context,
     glyph: &str,
@@ -310,7 +304,6 @@ fn old_text(
     };
     let span = Span::Text {
         col: 0,
-        cols: cells,
         start: 0,
         end: glyph.len(),
     };
@@ -936,130 +929,6 @@ impl Placement {
             height: self.height,
         }
     }
-
-    /// The span rectangle `paint_grid` hands to `paint_graphic`.
-    fn rect(&self, pixels_per_point: f32) -> Rect {
-        let top = cell_glyphs::grid_edge(
-            self.origin.y,
-            self.row as f32,
-            self.height,
-            pixels_per_point,
-        );
-        Rect::from_min_size(
-            pos2(self.origin.x + self.col as f32 * self.width, top),
-            vec2(self.cols as f32 * self.width, self.height),
-        )
-    }
-
-    /// The device pixel of the cell origin.
-    fn cell_px(&self, pixels_per_point: f32) -> [i32; 2] {
-        let px = |value: f32| (value * pixels_per_point).round() as i32;
-        [
-            px(cell_glyphs::grid_edge(
-                self.origin.x,
-                self.col as f32,
-                self.width,
-                pixels_per_point,
-            )),
-            px(cell_glyphs::grid_edge(
-                self.origin.y,
-                self.row as f32,
-                self.height,
-                pixels_per_point,
-            )),
-        ]
-    }
-}
-
-const FG: Color32 = Color32::from_rgb(220, 140, 60);
-const BG: Color32 = Color32::from_rgb(20, 40, 90);
-const TERMINAL_BG: Color32 = Color32::from_rgb(8, 8, 8);
-
-/// The old painter's output for `graphic` rasterized on a canvas whose top
-/// left is the device pixel `canvas_origin`, over `base`.
-fn old_graphic(
-    rig: &Rig,
-    placement: &Placement,
-    graphic: Graphic,
-    pixels_per_point: f32,
-    canvas_origin: [i32; 2],
-    base: Color32,
-) -> Canvas {
-    let shapes = {
-        let mut input = egui::RawInput::default();
-        if let Some(viewport) = input.viewports.get_mut(&input.viewport_id) {
-            viewport.native_pixels_per_point = Some(pixels_per_point);
-        }
-        let rect = placement.rect(pixels_per_point);
-        let grid = placement.grid();
-        let mut output = rig.ctx.run_ui(input, |ui| {
-            cell_glyphs::paint_graphic(ui.painter(), rect, grid, graphic, FG, BG);
-        });
-        output.textures_delta.clear();
-        output.shapes
-    };
-    let primitives = rig.ctx.tessellate(shapes, pixels_per_point);
-    let image = rig.ctx.fonts(|fonts| fonts.image());
-    let mut canvas = Canvas::filled(CANVAS, CANVAS, base);
-    for primitive in &primitives {
-        raster(
-            primitive,
-            &image,
-            pixels_per_point,
-            canvas_origin,
-            &mut canvas,
-        );
-    }
-    canvas
-}
-
-/// The slot(s) of `graphic` composited as the shader will: ink in the cell's
-/// color, then the double line's gap in its background.
-fn new_graphic(
-    atlas: &GlyphAtlas,
-    slot: SlotId,
-    cell_px: [i32; 2],
-    canvas_origin: [i32; 2],
-    base: Color32,
-) -> Canvas {
-    let mut canvas = Canvas::filled(CANVAS, CANVAS, base);
-    let origin = [cell_px[0] - canvas_origin[0], cell_px[1] - canvas_origin[1]];
-    canvas.draw_slot(atlas, slot, FG, origin);
-    if let Some(gap) = atlas.slot(slot).gap {
-        canvas.draw_slot(atlas, gap, BG, origin);
-    }
-    canvas
-}
-
-/// Resolve `graphic` at `placement` and compare it with the old painter.
-fn graphic_matches_old_painter(
-    graphic: Graphic,
-    placement: &Placement,
-    pixels_per_point: f32,
-    base: Color32,
-) -> (u8, usize, usize) {
-    let rig = Rig::new();
-    let cell_px = placement.cell_px(pixels_per_point);
-    let canvas_origin = [cell_px[0] - 30, cell_px[1] - 30];
-    let expected = old_graphic(
-        &rig,
-        placement,
-        graphic,
-        pixels_per_point,
-        canvas_origin,
-        base,
-    );
-    let mut atlas = GlyphAtlas::new(4096);
-    let slot = rig.pass(pixels_per_point, |ctx| {
-        let key = GraphicKey::new(graphic, placement.grid(), pixels_per_point);
-        let slot = atlas.slot_for(&key, ctx);
-        atlas.end_frame(ctx);
-        slot
-    });
-    let actual = new_graphic(&atlas, slot, cell_px, canvas_origin, base);
-    let (worst, over) = compare(&actual, &expected, 8);
-    let (_, differing) = compare(&actual, &expected, 0);
-    (worst, over, differing)
 }
 
 fn graphic_of(ch: char) -> Graphic {
@@ -1080,219 +949,6 @@ fn placement(col: usize, row: usize, width: f32, height: f32) -> Placement {
         cols: 1,
         width,
         height,
-    }
-}
-
-#[test]
-fn blocks_shades_and_squares_match_the_old_painter_to_the_texel() {
-    for pixels_per_point in [1.0, 1.5, 2.0] {
-        for col in [0, 1, 2, 5, 11] {
-            for ch in [
-                '\u{2588}', '\u{258c}', '\u{2590}', '\u{2580}', '\u{2584}', '\u{2596}', '\u{259a}',
-                '\u{2591}', '\u{2592}', '\u{2593}', '\u{25a0}', '\u{2b1d}',
-            ] {
-                let at = placement(col, 3, 7.8, 16.4);
-                let (worst, over, _) =
-                    graphic_matches_old_painter(graphic_of(ch), &at, pixels_per_point, TERMINAL_BG);
-                assert_eq!(
-                    over, 0,
-                    "{ch:?} col {col} at {pixels_per_point}: differs by up to {worst}"
-                );
-                assert!(
-                    worst <= 1,
-                    "{ch:?} col {col} at {pixels_per_point}: differs by {worst}"
-                );
-            }
-        }
-    }
-}
-
-/// Light, heavy, double and dashed lines: everything box drawing draws
-/// except arcs and diagonals.
-const STRAIGHT_LINES: [char; 24] = [
-    '\u{2500}', '\u{2502}', '\u{250c}', '\u{2510}', '\u{2514}', '\u{2518}', '\u{251c}', '\u{2524}',
-    '\u{252c}', '\u{2534}', '\u{253c}', '\u{2501}', '\u{2503}', '\u{254b}', '\u{2550}', '\u{2551}',
-    '\u{2554}', '\u{2557}', '\u{255a}', '\u{255d}', '\u{256c}', '\u{2504}', '\u{2506}', '\u{254c}',
-];
-
-#[test]
-fn straight_box_lines_match_the_old_painter_to_the_texel() {
-    // A fractional cell width puts every column on a different phase.
-    for pixels_per_point in [1.0, 1.5, 2.0] {
-        for ch in STRAIGHT_LINES {
-            for col in 0..6 {
-                let at = placement(col, 2, 7.8, 16.4);
-                let (worst, _, _) =
-                    graphic_matches_old_painter(graphic_of(ch), &at, pixels_per_point, TERMINAL_BG);
-                assert!(
-                    worst <= 1,
-                    "{ch:?} col {col} at {pixels_per_point}: differs by {worst}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn box_drawing_on_a_whole_pixel_phase_matches_the_old_painter_to_the_texel() {
-    for pixels_per_point in [1.0, 1.5, 2.0] {
-        for ch in ['\u{2500}', '\u{2502}', '\u{253c}', '\u{2554}', '\u{2550}'] {
-            let at = Placement {
-                origin: pos2(8.0, 8.0),
-                col: 3,
-                row: 2,
-                cols: 1,
-                width: 12.0 / pixels_per_point,
-                height: 24.0 / pixels_per_point,
-            };
-            let (worst, _, _) =
-                graphic_matches_old_painter(graphic_of(ch), &at, pixels_per_point, TERMINAL_BG);
-            assert!(
-                worst <= 1,
-                "{ch:?} at {pixels_per_point}: differs by {worst}"
-            );
-        }
-    }
-}
-
-/// A grid of graphics drawn by the old painter and from the atlas, each over
-/// the terminal background, compared as one picture.
-fn frame_matches_old_painter(lines: &[&str], pixels_per_point: f32) -> (u8, usize) {
-    const SIDE: usize = 256;
-    let rig = Rig::new();
-    let at = |col, row| placement(col, row, 7.8, 16.4);
-    let cells: Vec<(Placement, Graphic)> = lines
-        .iter()
-        .enumerate()
-        .flat_map(|(row, line)| {
-            line.chars()
-                .enumerate()
-                .map(move |(col, ch)| (at(col, row), graphic_of(ch)))
-        })
-        .collect();
-    let canvas_origin = {
-        let [x, y] = at(0, 0).cell_px(pixels_per_point);
-        [x - 8, y - 8]
-    };
-    let shapes = {
-        let mut input = egui::RawInput::default();
-        if let Some(viewport) = input.viewports.get_mut(&input.viewport_id) {
-            viewport.native_pixels_per_point = Some(pixels_per_point);
-        }
-        let mut output = rig.ctx.run_ui(input, |ui| {
-            for (placement, graphic) in &cells {
-                let rect = placement.rect(pixels_per_point);
-                cell_glyphs::paint_graphic(ui.painter(), rect, placement.grid(), *graphic, FG, BG);
-            }
-        });
-        output.textures_delta.clear();
-        output.shapes
-    };
-    let image = rig.ctx.fonts(|fonts| fonts.image());
-    let mut expected = Canvas::filled(SIDE, SIDE, TERMINAL_BG);
-    for primitive in &rig.ctx.tessellate(shapes, pixels_per_point) {
-        raster(
-            primitive,
-            &image,
-            pixels_per_point,
-            canvas_origin,
-            &mut expected,
-        );
-    }
-    let mut actual = Canvas::filled(SIDE, SIDE, TERMINAL_BG);
-    let mut atlas = GlyphAtlas::new(4096);
-    rig.pass(pixels_per_point, |ctx| {
-        let slots: Vec<SlotId> = cells
-            .iter()
-            .map(|(placement, graphic)| {
-                atlas.slot_for(
-                    &GraphicKey::new(*graphic, placement.grid(), pixels_per_point),
-                    ctx,
-                )
-            })
-            .collect();
-        atlas.end_frame(ctx);
-        for ((placement, _), slot) in cells.iter().zip(slots) {
-            let [x, y] = placement.cell_px(pixels_per_point);
-            let origin = [x - canvas_origin[0], y - canvas_origin[1]];
-            actual.draw_slot(&atlas, slot, FG, origin);
-            if let Some(gap) = atlas.slot(slot).gap {
-                actual.draw_slot(&atlas, gap, BG, origin);
-            }
-        }
-    });
-    let (_, inked) = compare(&expected, &Canvas::filled(SIDE, SIDE, TERMINAL_BG), 0);
-    assert!(
-        inked > 500,
-        "the old painter drew the frame ({inked} texels)"
-    );
-    let (worst, _) = compare(&actual, &expected, 0);
-    let (_, over) = compare(&actual, &expected, 1);
-    (worst, over)
-}
-
-#[test]
-fn a_box_drawing_join_at_pixels_per_point_1_5_matches_the_old_painter() {
-    // A TUI frame: neighbors' arms meet across cell edges that snap to
-    // different pixel phases column by column.
-    let frame = [
-        "\u{250c}\u{2500}\u{2500}\u{252c}\u{2500}\u{2510}\u{2554}\u{2550}\u{2557}",
-        "\u{2502}\u{2504}\u{2504}\u{253c}\u{2500}\u{2524}\u{2551}\u{2550}\u{2551}",
-        "\u{251c}\u{2501}\u{2501}\u{254b}\u{2501}\u{2524}\u{2560}\u{2550}\u{2563}",
-        "\u{2514}\u{2500}\u{2500}\u{2534}\u{2500}\u{2518}\u{255a}\u{2550}\u{255d}",
-    ];
-    for pixels_per_point in [1.5, 1.0, 2.0] {
-        let (worst, over) = frame_matches_old_painter(&frame, pixels_per_point);
-        assert!(
-            worst <= 1,
-            "at {pixels_per_point}: {over} texels differ, by up to {worst}"
-        );
-    }
-}
-
-/// Largest per-channel difference, out of 255, between the atlas and the old
-/// painter for arcs, diagonals, braille and crosses, measured at pixels per
-/// point 1, 1.5 and 2 over six column phases. The old painter's mesh fades a
-/// stroke's edges over one pixel sampled at the pixel center; the atlas
-/// rasterizes the same strokes by area coverage with `vello_cpu`, which
-/// differs along slanted and curved edges. Dots reproduce egui's
-/// pre-rasterized discs and differ by the eighth of a pixel their position is
-/// quantized to. Measured: arcs 51, crosses 53, diagonals 19, braille 16.
-const RESIDUALS: [(&str, &[char], u8); 4] = [
-    (
-        "arcs",
-        &['\u{256d}', '\u{256e}', '\u{256f}', '\u{2570}'],
-        56,
-    ),
-    ("crosses", &['\u{2715}', '\u{2716}'], 56),
-    ("diagonals", &['\u{2571}', '\u{2572}', '\u{2573}'], 24),
-    (
-        "braille",
-        &['\u{28ff}', '\u{2801}', '\u{28ed}', '\u{2847}'],
-        20,
-    ),
-];
-
-#[test]
-fn arcs_diagonals_braille_and_crosses_stay_within_their_measured_residual() {
-    for (name, chars, bound) in RESIDUALS {
-        for pixels_per_point in [1.0, 1.5, 2.0] {
-            for ch in chars {
-                for col in 0..6 {
-                    let at = placement(col, 2, 7.8, 16.4);
-                    let (worst, _, _) = graphic_matches_old_painter(
-                        graphic_of(*ch),
-                        &at,
-                        pixels_per_point,
-                        TERMINAL_BG,
-                    );
-                    assert!(
-                        worst <= bound,
-                        "{name} {ch:?} col {col} at {pixels_per_point}: differs by {worst}"
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -1320,13 +976,6 @@ fn a_double_line_gap_is_a_second_slot_drawn_in_the_background_color() {
         assert_eq!(atlas.slot(single).gap, None);
         assert!(atlas.region_pixels(gap.rect).iter().any(|byte| *byte != 0));
     });
-    // Composited over a background different from the terminal's, the gap
-    // shows the cell's background as the old opaque stroke did.
-    for ch in ['\u{2550}', '\u{2551}', '\u{256c}', '\u{2554}'] {
-        let (worst, over, _) =
-            graphic_matches_old_painter(graphic_of(ch), &at, 1.5, Color32::from_rgb(90, 20, 20));
-        assert_eq!(over, 0, "{ch:?}: differs by up to {worst}");
-    }
 }
 
 #[test]
