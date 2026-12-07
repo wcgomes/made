@@ -1147,6 +1147,33 @@ fn gpu_grid_frame_cost() {
             format!("\x1b[{BIG_ROWS};1H\r\nline {tick:05} of streamed output").as_bytes(),
         );
     });
+    // What a TUI does: every row rewritten in place, with the content one
+    // row higher and one new row at the bottom.
+    time(
+        "whole grid redrawn in place, shifted by one",
+        &mut |pane, tick| {
+            let mut out = String::new();
+            for row in 0..BIG_ROWS {
+                let line = tick as usize + row + 1;
+                out.push_str(&format!(
+                "\x1b[{};1H{line:06} streaming line with some text payload abcdefghijklmnopqrstuvwxyz\x1b[K",
+                row + 1
+            ));
+            }
+            pane.feed_remote_output(out.as_bytes());
+        },
+    );
+    // Every row has new text: all of them are built and uploaded.
+    time("every row changes", &mut |pane, tick| {
+        let mut out = String::new();
+        for row in 0..BIG_ROWS {
+            out.push_str(&format!(
+                "\x1b[{};1H{tick:06} {row:03} streaming line with some text payload abcdefghijklmnopqrstuvwxyz 0123456789\x1b[K",
+                row + 1
+            ));
+        }
+        pane.feed_remote_output(out.as_bytes());
+    });
     let counters = state
         .renderer
         .read()
