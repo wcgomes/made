@@ -46,8 +46,9 @@ fn code_font() -> FontId {
     FontId::monospace(13.0)
 }
 
-/// The syntax set and theme are large; every editor shares one.
-pub(crate) fn shared_highlighter() -> &'static Highlighter {
+/// The syntax set and theme are large; every editor and rendered document
+/// shares one.
+pub fn shared_highlighter() -> &'static Highlighter {
     static HIGHLIGHTER: OnceLock<Highlighter> = OnceLock::new();
     HIGHLIGHTER.get_or_init(Highlighter::new)
 }

@@ -610,12 +610,17 @@ fn tagged_code_blocks_use_the_file_view_grammars_and_colors() {
         ("color: red", "a.css", "a { color: red; }"),
         ("echo hi", "a.sh", "echo hi"),
     ];
-    // The file view's colors first: the grammars load once per process, and a
-    // cold load on a busy machine would spend the document's highlight time.
     let expected: Vec<Vec<Color32>> = blocks
         .iter()
         .map(|(_, name, code)| distinct(file_view_colors(name, code)))
         .collect();
+    // A grammar's first parse compiles its patterns, seconds in a debug build
+    // on a busy machine, which would spend the document's highlight time:
+    // compile them first in the highlighter the document uses.
+    for (_, name, code) in blocks {
+        let _ =
+            made_app::editor_view::shared_highlighter().highlight(std::path::Path::new(name), code);
+    }
     let bench = Bench::markdown(&fixture("code.md"));
     for ((needle, _, _), expected) in blocks.into_iter().zip(expected) {
         let item = bench.text(needle);
