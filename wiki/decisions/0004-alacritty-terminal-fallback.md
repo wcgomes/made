@@ -1,6 +1,6 @@
 # 0004: Alacritty Terminal Fallback
 
-**Status:** Accepted fallback for v1.
+**Status:** Accepted; re-evaluated and kept on 2026-12-07.
 
 ## Context
 
@@ -17,6 +17,10 @@ Use **`alacritty_terminal` 0.26** as the VT implementation behind Made's `Termin
 - `alacritty_terminal` applies width per code point, not full grapheme clusters. Single emoji/CJK are correct; multi-code-point ZWJ sequences can occupy multiple cells. This is a documented fallback caveat, not a claim of full grapheme shaping.
 - The renderer draws the cells it is given; native visual validation remains pending.
 - The terminal still uses a real PTY/TUI path; the fallback does not replace process, input, or terminal-fidelity behavior.
+
+## Re-evaluation (2026-12-07)
+
+Kept over `libghostty-vt` by user decision: measured VT parsing is a small share of terminal CPU, the GPU renderer reads only Made's snapshot types, and the core is pure Rust (no Zig toolchain in the build for four targets). Revisit only for grapheme (ZWJ) shaping or Kitty-protocol images. Known core bug worked around in `TerminalCore::feed_at`: a scroll region below the top raises a scrolled-back view past history, which panics when read.
 
 ## Evidence
 
