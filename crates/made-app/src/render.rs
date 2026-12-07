@@ -677,8 +677,11 @@ pub struct GridRenderer {
     /// The cells `rows` were built from, row-major. Kept only for snapshots
     /// without row ids; empty while the snapshots carry them.
     cells: Vec<CellSnapshot>,
-    /// The content id of each of `rows`, when the snapshot had ids.
+    /// The snapshot id of each of `rows`, when the snapshot had ids.
     row_ids: Vec<u64>,
+    /// The content id of each of `rows`: see [`Self::content_ids`].
+    content_ids: Vec<u64>,
+    next_content_id: u64,
     last_version: Option<u64>,
     last_selection: Option<SelectionRange>,
     last_palette: GridPalette,
@@ -697,6 +700,8 @@ impl GridRenderer {
             rows: Vec::new(),
             cells: Vec::new(),
             row_ids: Vec::new(),
+            content_ids: Vec::new(),
+            next_content_id: 1,
             last_version: None,
             last_selection: None,
             last_palette: GridPalette::default(),
@@ -789,6 +794,41 @@ impl GridRenderer {
         self.rows.get(row)
     }
 
+    /// A content id per viewport row, nonzero once the row has runs. Rows with
+    /// the same id have the same runs, so anything built from a row's runs can
+    /// be kept while its id stays.
+    ///
+    /// A row whose runs changed, or that was built again for another reason
+    /// (a new palette or metrics, [`Self::renew_rows`]), has a new id. A row
+    /// the terminal moved keeps the id of the row it came from, and so does a
+    /// damaged row that was built again to the same runs (the cursor leaving
+    /// it, say). Two rows with identical content may share an id. Unlike the
+    /// snapshot's row ids, these also account for selection and palette.
+    pub fn content_ids(&self) -> &[u64] {
+        &self.content_ids
+    }
+
+    /// Give rows new content ids, for whatever was built from their runs and
+    /// is now out of date.
+    pub fn renew_rows(&mut self, rows: impl IntoIterator<Item = usize>) {
+        for row in rows {
+            if row < self.content_ids.len() {
+                self.content_ids[row] = self.fresh_content_id();
+            }
+        }
+    }
+
+    /// Give every row a new content id.
+    pub fn renew_all(&mut self) {
+        self.renew_rows(0..self.content_ids.len());
+    }
+
+    fn fresh_content_id(&mut self) -> u64 {
+        let id = self.next_content_id;
+        self.next_content_id += 1;
+        id
+    }
+
     /// Drop every cached row.
     pub fn invalidate_all(&mut self) {
         self.last_version = None;
@@ -796,6 +836,7 @@ impl GridRenderer {
         self.rows.clear();
         self.cells.clear();
         self.row_ids.clear();
+        self.content_ids.clear();
         self.size = TerminalSize { rows: 0, cols: 0 };
     }
 
@@ -815,11 +856,18 @@ impl GridRenderer {
         if size_changed {
             self.size = snapshot.size;
             self.rows = vec![RowRuns::default(); snapshot.size.rows];
+            self.content_ids = vec![0; snapshot.size.rows];
             self.last_version = None;
         }
         if self.rows.len() != snapshot.size.rows {
             self.rows.resize_with(snapshot.size.rows, RowRuns::default);
             self.last_version = None;
+        }
+        self.content_ids.resize(snapshot.size.rows, 0);
+        if *palette != self.last_palette {
+            // Records built from the runs depend on the palette beyond the
+            // colors the runs hold (which cells have the default background).
+            self.content_ids.fill(0);
         }
 
         let palette_changed = *palette != self.last_palette;
@@ -894,6 +942,15 @@ impl GridRenderer {
         &self.rows
     }
 
+    /// Store the runs built for `row`; its content id stays when they equal
+    /// the ones it had.
+    fn set_built_row(&mut self, row: usize, runs: Vec<GlyphRun>) {
+        if self.content_ids[row] == 0 || self.rows[row].runs != runs {
+            self.content_ids[row] = self.fresh_content_id();
+        }
+        self.rows[row] = RowRuns { row, runs };
+    }
+
     fn rebuild_rows(
         &mut self,
         snapshot: &TerminalSnapshot,
@@ -912,7 +969,7 @@ impl GridRenderer {
             let end = start + snapshot.size.cols;
             let cells = snapshot.cells.get(start..end).unwrap_or(&[]);
             let runs = build_row_runs(row, cells, selection, palette);
-            self.rows[row] = RowRuns { row, runs };
+            self.set_built_row(row, runs);
             if let Some(kept) = keep_cells.then(|| self.cells.get_mut(start..end)).flatten() {
                 kept.clone_from_slice(cells);
             }
@@ -949,6 +1006,7 @@ impl GridRenderer {
         let count = snapshot.size.rows;
         let previous = std::mem::take(&mut self.rows);
         let previous_ids = std::mem::take(&mut self.row_ids);
+        let previous_content = std::mem::take(&mut self.content_ids);
         // Rows with ids from before have their runs; ids are only
         // comparable between snapshots of the same terminal.
         let known = previous.len() == count && previous_ids.len() == count;
@@ -956,6 +1014,7 @@ impl GridRenderer {
         self.cells.clear();
         let mut built = 0;
         let mut rows = Vec::with_capacity(count);
+        let mut content = Vec::with_capacity(count);
         for (row, cells) in snapshot
             .cells
             .chunks(snapshot.size.cols)
@@ -978,17 +1037,19 @@ impl GridRenderer {
                     sources.get(&id).copied()
                 })
                 .flatten();
-            let runs = match source.and_then(|index| previous.get(index)) {
-                Some(moved) => moved.runs.clone(),
+            let (runs, id) = match source.and_then(|index| previous.get(index).zip(Some(index))) {
+                Some((moved, index)) => (moved.runs.clone(), previous_content[index]),
                 None => {
                     built += 1;
                     self.rebuilds = self.rebuilds.saturating_add(1);
-                    build_row_runs(row, cells, None, palette)
+                    (build_row_runs(row, cells, None, palette), 0)
                 }
             };
+            content.push(if id == 0 { self.fresh_content_id() } else { id });
             rows.push(RowRuns { row, runs });
         }
         self.rows = rows;
+        self.content_ids = content;
         built
     }
 
@@ -1010,12 +1071,14 @@ impl GridRenderer {
             return count;
         }
         let previous = std::mem::take(&mut self.rows);
+        let previous_content = std::mem::take(&mut self.content_ids);
         let previous_cells = std::mem::take(&mut self.cells);
         let previous_row = |index: usize| previous_cells.get(index * cols..(index + 1) * cols);
         let mut shift: Option<isize> = None;
         let mut searches = 0;
         let mut built = 0;
         let mut rows = Vec::with_capacity(count);
+        let mut content = Vec::with_capacity(count);
         for (row, cells) in snapshot.cells.chunks(cols).enumerate().take(count) {
             let mut source = (previous_row(row) == Some(cells)).then_some(row);
             if source.is_none() {
@@ -1028,22 +1091,24 @@ impl GridRenderer {
                 source =
                     (0..count).find(|&index| index != row && previous_row(index) == Some(cells));
             }
-            let runs = match source.and_then(|index| previous.get(index)) {
-                Some(moved) => {
-                    if let Some(index) = source.filter(|&index| index != row) {
+            let (runs, id) = match source.and_then(|index| previous.get(index).zip(Some(index))) {
+                Some((moved, index)) => {
+                    if index != row {
                         shift = Some(index as isize - row as isize);
                     }
-                    moved.runs.clone()
+                    (moved.runs.clone(), previous_content[index])
                 }
                 None => {
                     built += 1;
                     self.rebuilds = self.rebuilds.saturating_add(1);
-                    build_row_runs(row, cells, None, palette)
+                    (build_row_runs(row, cells, None, palette), 0)
                 }
             };
+            content.push(if id == 0 { self.fresh_content_id() } else { id });
             rows.push(RowRuns { row, runs });
         }
         self.rows = rows;
+        self.content_ids = content;
         self.cells = previous_cells;
         self.cells.clone_from(&snapshot.cells);
         built

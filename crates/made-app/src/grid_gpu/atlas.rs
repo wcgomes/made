@@ -670,6 +670,12 @@ impl GlyphAtlas {
         &self.slots[slot.0 as usize]
     }
 
+    /// The metadata of every slot, in slot order: the entry at `i` belongs to
+    /// the slot with [`SlotId::index`] `i`.
+    pub fn slots(&self) -> &[SlotInfo] {
+        &self.slots
+    }
+
     /// Side of the square image, in texels. When it grows the GPU copies its
     /// texture into a larger one before uploading regions.
     pub fn dimension(&self) -> u32 {

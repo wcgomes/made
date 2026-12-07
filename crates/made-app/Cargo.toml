@@ -35,6 +35,10 @@ eframe = { version = "0.37", default-features = false, features = [
 # for its glyph rasterizer, with only the pipeline the atlas needs.
 vello_cpu = { version = "0.2.0", default-features = false, features = ["std", "u8_pipeline"] }
 
+# Cell records and the GPU's uniforms are plain structs written to buffers as
+# bytes. egui-wgpu already links it.
+bytemuck = { version = "1", features = ["derive"] }
+
 # Explorer icons are embedded SVGs decoded through egui's image pipeline. Only
 # the SVG loader is enabled; no file, HTTP, or raster loader is ever installed.
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
