@@ -337,6 +337,17 @@ pub enum ProtocolEvent {
     Clear { bare: bool },
 }
 
+/// What [`TerminalCore::update_snapshot`] does with one viewport row.
+#[derive(Clone, Copy)]
+enum RowPlan {
+    /// The row is as it was.
+    Keep,
+    /// The row has the content of this old row.
+    Move(usize),
+    /// The row is converted from the terminal's cells.
+    Convert,
+}
+
 /// VT terminal state behind the replaceable `TerminalCore` boundary.
 pub struct TerminalCore {
     term: Term<CoreListener>,
@@ -521,14 +532,17 @@ impl TerminalCore {
     /// Bring `kept` up to date with the visible viewport, giving what
     /// [`Self::snapshot`] gives plus the content id of every row.
     ///
-    /// With partial damage only the damaged rows are converted. With full
-    /// damage, which is how a scroll, a scrollback offset change, an
-    /// alternate screen switch, a resize and a palette change report, every
-    /// raw viewport row is hashed and one that `kept` already holds is moved
-    /// instead of converted. A `kept` that is empty or of another size is
-    /// converted in full. Pending damage is read, not taken: the caller
-    /// keeps calling [`Self::take_damage`] after each update, and `kept` is
-    /// only correct if it is updated before each take.
+    /// Only damaged rows are looked at: with full damage, which is how a
+    /// scroll, a scrollback offset change, an alternate screen switch, a
+    /// resize and a palette change report, that is every row. The raw row is
+    /// hashed, and a row that `kept` already holds, at its own position or at
+    /// another, is kept or moved instead of converted. TUIs redraw shifted
+    /// content in place with cursor positioning, which alacritty reports as
+    /// partial damage on every row, so this holds for partial damage too. A
+    /// `kept` that is empty or of another size is converted in full. Pending
+    /// damage is read, not taken: the caller keeps calling
+    /// [`Self::take_damage`] after each update, and `kept` is only correct if
+    /// it is updated before each take.
     pub fn update_snapshot(&mut self, kept: &mut TerminalSnapshot) {
         let rows = self.size.rows;
         let cols = self.size.cols;
@@ -546,23 +560,30 @@ impl TerminalCore {
             kept.cells.clear();
             kept.row_ids.clear();
             kept.row_hashes.clear();
-            self.update_rows_in_full(kept, offset);
-        } else if self.damage.full {
-            self.update_rows_in_full(kept, offset);
-        } else {
-            for index in 0..self.damage.lines.len() {
-                let row = self.damage.lines[index].row;
-                if row < rows {
-                    self.update_row(kept, row, offset);
+        }
+        let full = !usable || self.damage.full;
+        let (plan, hashes) = self.plan_rows(kept, offset, full);
+        let moves = plan.iter().any(|row| matches!(row, RowPlan::Move(_)));
+        if usable && !moves {
+            // Nothing moves, so the rows convert in place.
+            for (row, plan) in plan.iter().enumerate() {
+                if matches!(plan, RowPlan::Convert) {
+                    self.convert_row(kept, row, offset, hashes[row]);
                 }
             }
+        } else {
+            self.rebuild_rows(kept, offset, &plan, hashes);
+        }
+        if !full {
             // Writing at the start of a row can clear the leading wide
             // character spacer in the last cell of the row above, which
             // alacritty does not report as damage. Catch that cell here.
             for index in 0..self.damage.lines.len() {
                 let row = self.damage.lines[index].row;
                 if (1..rows).contains(&row) && self.last_cell_changed(kept, row - 1, offset) {
-                    self.update_row(kept, row - 1, offset);
+                    let raw = viewport_row(&self.term, row - 1, offset, cols);
+                    let hash = hash_raw_row(&self.row_hasher, raw, &mut self.hash_bytes);
+                    self.convert_row(kept, row - 1, offset, hash);
                 }
             }
         }
@@ -597,46 +618,105 @@ impl TerminalCore {
         }
     }
 
-    /// Rebuild every row of `kept`, moving the rows it already holds.
-    fn update_rows_in_full(&mut self, kept: &mut TerminalSnapshot, offset: usize) {
+    /// Decide what each viewport row of `kept` needs, and hash the raw rows
+    /// that were looked at. The hashes returned are `kept`'s, with those of
+    /// the damaged rows replaced (every row's, with `all`).
+    ///
+    /// A damaged row whose hash is its old row's is [`RowPlan::Keep`]. One
+    /// whose hash another old row has moves from it, the first of equal old
+    /// rows if there are several. Any other is converted.
+    fn plan_rows(
+        &mut self,
+        kept: &TerminalSnapshot,
+        offset: usize,
+        all: bool,
+    ) -> (Vec<RowPlan>, Vec<u64>) {
+        let rows = self.size.rows;
+        let cols = self.size.cols;
+        let mut hashes = kept.row_hashes.clone();
+        hashes.resize(rows, 0);
+        let mut plan = vec![RowPlan::Keep; rows];
+        let mut damaged = vec![all; rows];
+        if !all {
+            for line in &self.damage.lines {
+                if line.row < rows {
+                    damaged[line.row] = true;
+                }
+            }
+        }
+        // Where each old row sits, by raw-row hash; the first of equal rows.
+        let mut sources: Option<HashMap<u64, usize>> = None;
+        for row in 0..rows {
+            if !damaged[row] {
+                continue;
+            }
+            let raw = viewport_row(&self.term, row, offset, cols);
+            let hash = hash_raw_row(&self.row_hasher, raw, &mut self.hash_bytes);
+            if kept.row_hashes.get(row) == Some(&hash) {
+                continue;
+            }
+            hashes[row] = hash;
+            let sources = sources.get_or_insert_with(|| {
+                let mut sources = HashMap::with_capacity(kept.row_hashes.len());
+                for (index, &hash) in kept.row_hashes.iter().enumerate() {
+                    sources.entry(hash).or_insert(index);
+                }
+                sources
+            });
+            plan[row] = match sources.get(&hash) {
+                Some(&source) => RowPlan::Move(source),
+                None => RowPlan::Convert,
+            };
+        }
+        (plan, hashes)
+    }
+
+    /// Rebuild the cells of `kept` as `plan` says, moving the rows it already
+    /// holds. `plan` and `hashes` come from [`Self::plan_rows`].
+    fn rebuild_rows(
+        &mut self,
+        kept: &mut TerminalSnapshot,
+        offset: usize,
+        plan: &[RowPlan],
+        hashes: Vec<u64>,
+    ) {
         let rows = self.size.rows;
         let cols = self.size.cols;
         let mut old_cells = std::mem::take(&mut kept.cells);
         let old_ids = std::mem::take(&mut kept.row_ids);
-        let old_hashes = std::mem::take(&mut kept.row_hashes);
-        // Where each old row sits, by raw-row hash; the first of equal rows.
-        let mut sources: HashMap<u64, usize> = HashMap::with_capacity(old_hashes.len());
-        for (index, &hash) in old_hashes.iter().enumerate() {
-            sources.entry(hash).or_insert(index);
-        }
+        let old_rows = old_ids.len();
 
         // Decide each row before any old row is moved out, so a converted
         // row can still be compared with the old row at its position.
         let mut moved_from: Vec<Option<usize>> = Vec::with_capacity(rows);
         let mut converted: Vec<CellSnapshot> = Vec::new();
         let mut ids = Vec::with_capacity(rows);
-        let mut hashes = Vec::with_capacity(rows);
-        for row in 0..rows {
-            let raw = viewport_row(&self.term, row, offset, cols);
-            let hash = hash_raw_row(&self.row_hasher, raw, &mut self.hash_bytes);
-            hashes.push(hash);
-            if let Some(&source) = sources.get(&hash) {
-                moved_from.push(Some(source));
-                ids.push(old_ids[source]);
-                continue;
+        for (row, plan) in plan.iter().enumerate() {
+            match *plan {
+                RowPlan::Keep => {
+                    moved_from.push(Some(row));
+                    ids.push(old_ids[row]);
+                }
+                RowPlan::Move(source) => {
+                    moved_from.push(Some(source));
+                    ids.push(old_ids[source]);
+                }
+                RowPlan::Convert => {
+                    let raw = viewport_row(&self.term, row, offset, cols);
+                    let start = converted.len();
+                    converted.extend(raw.iter().map(map_cell));
+                    self.converted_rows += 1;
+                    moved_from.push(None);
+                    let same_place = old_cells.len() == rows * cols
+                        && old_cells[row * cols..(row + 1) * cols] == converted[start..];
+                    ids.push(if same_place {
+                        old_ids[row]
+                    } else {
+                        self.last_row_id += 1;
+                        self.last_row_id
+                    });
+                }
             }
-            let start = converted.len();
-            converted.extend(raw.iter().map(map_cell));
-            self.converted_rows += 1;
-            moved_from.push(None);
-            let same_place = old_cells.len() == rows * cols
-                && old_cells[row * cols..(row + 1) * cols] == converted[start..];
-            ids.push(if same_place {
-                old_ids[row]
-            } else {
-                self.last_row_id += 1;
-                self.last_row_id
-            });
         }
 
         let mut cells = std::mem::take(&mut self.spare_cells);
@@ -645,7 +725,7 @@ impl TerminalCore {
         let mut converted = converted.into_iter();
         // Where each old row went. A row that a second row repeats, such as a
         // blank one, is cloned from the first.
-        let mut moved_to: Vec<Option<usize>> = vec![None; old_hashes.len()];
+        let mut moved_to: Vec<Option<usize>> = vec![None; old_rows];
         for (row, source) in moved_from.into_iter().enumerate() {
             match source {
                 None => cells.extend(converted.by_ref().take(cols)),
@@ -669,12 +749,12 @@ impl TerminalCore {
         self.spare_cells = old_cells;
     }
 
-    /// Convert one damaged viewport row of `kept` in place. A row that comes
-    /// out equal keeps its id.
-    fn update_row(&mut self, kept: &mut TerminalSnapshot, row: usize, offset: usize) {
+    /// Convert one damaged viewport row of `kept` in place, whose raw hash is
+    /// `hash`. A row that comes out equal keeps its id.
+    fn convert_row(&mut self, kept: &mut TerminalSnapshot, row: usize, offset: usize, hash: u64) {
         let cols = self.size.cols;
         let raw = viewport_row(&self.term, row, offset, cols);
-        kept.row_hashes[row] = hash_raw_row(&self.row_hasher, raw, &mut self.hash_bytes);
+        kept.row_hashes[row] = hash;
         let mut changed = false;
         for (slot, cell) in kept.cells[row * cols..(row + 1) * cols].iter_mut().zip(raw) {
             let converted = map_cell(cell);

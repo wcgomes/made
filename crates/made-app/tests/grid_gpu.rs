@@ -1156,3 +1156,53 @@ fn gpu_grid_frame_cost() {
         .unwrap_or_default();
     println!("counters {counters:?}");
 }
+
+#[test]
+fn content_redrawn_in_place_one_row_higher_builds_and_uploads_one_row() {
+    let Some(mut rig) = Rig::new(1.0, false) else {
+        return;
+    };
+    rig.frame(&screen(&LINES[..ROWS - 1]));
+    let built = rig.pane().store.rows_built();
+    let before = rig.counters();
+
+    // A TUI rewrites every row with cursor positioning: all rows are damaged
+    // but the content only moved up by one.
+    let mut redraw = String::new();
+    for row in 0..ROWS - 2 {
+        redraw.push_str(&format!("\x1b[{};1H{}\x1b[K", row + 1, LINES[row + 1]));
+    }
+    redraw.push_str(&format!("\x1b[{};1Htenth abc\x1b[K", ROWS - 1));
+    redraw.push_str(&format!("\x1b[{ROWS};1H\x1b[K"));
+    rig.frame(&redraw);
+    let after = rig.counters();
+    assert_eq!(rig.pane().store.rows_built(), built + 1);
+    assert_eq!(after.rows_uploaded, before.rows_uploaded + 1);
+    assert_eq!(after.buffer_writes, before.buffer_writes + 1);
+    assert_eq!(after.atlas_texels_uploaded, before.atlas_texels_uploaded);
+}
+
+#[test]
+fn contiguous_changed_rows_are_uploaded_in_one_write() {
+    let Some(mut rig) = Rig::new(1.0, false) else {
+        return;
+    };
+    rig.frame(&screen(&LINES));
+    let before = rig.counters();
+    // Four neighbouring rows change; their slots are neighbours too.
+    let mut redraw = String::new();
+    for row in 2..6 {
+        redraw.push_str(&format!("\x1b[{};1Habc {row}", row + 1));
+    }
+    rig.frame(&redraw);
+    let after = rig.counters();
+    assert_eq!(after.rows_uploaded, before.rows_uploaded + 4);
+    assert_eq!(after.buffer_writes, before.buffer_writes + 1);
+
+    // Two separate runs are two writes.
+    let before = after;
+    rig.frame("\x1b[1;1Hxyz 1\x1b[9;1Hxyz 2");
+    let after = rig.counters();
+    assert_eq!(after.rows_uploaded, before.rows_uploaded + 2);
+    assert_eq!(after.buffer_writes, before.buffer_writes + 2);
+}

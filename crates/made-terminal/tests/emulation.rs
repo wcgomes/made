@@ -1041,9 +1041,10 @@ fn a_damaged_but_unchanged_row_keeps_its_row_id() {
     core.feed(b"\x1b[3;1H");
     let converted = core.converted_rows();
     core.update_snapshot(&mut kept);
-    assert!(
-        core.converted_rows() > converted,
-        "the cursor rows were damaged"
+    assert_eq!(
+        core.converted_rows(),
+        converted,
+        "the rows' raw hashes are unchanged, so they are not converted"
     );
     assert_eq!(kept.row_ids, ids);
 
@@ -1135,4 +1136,93 @@ fn an_updated_snapshot_follows_a_leading_spacer_cleared_on_the_row_above() {
     core.feed(b"\x1b[2;1Hx");
     update_and_compare(&mut core, &mut kept, "spacer cleared");
     assert!(!kept.cell(0, 4).unwrap().wide_spacer);
+}
+
+/// Rewrite rows from `first` (1-based) on in place with cursor positioning,
+/// as TUIs do, to the texts in `lines`.
+fn redraw_in_place(core: &mut TerminalCore, first: usize, lines: &[String]) {
+    let mut out = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        out.push_str(&format!("\x1b[{};1H{line}\x1b[K", first + index));
+    }
+    core.feed(out.as_bytes());
+}
+
+#[test]
+fn content_redrawn_in_place_one_row_higher_moves_instead_of_converting() {
+    let mut core = numbered_screen(10, 30);
+    let mut kept = made_terminal::TerminalSnapshot::default();
+    core.update_snapshot(&mut kept);
+    core.take_damage();
+    let ids = kept.row_ids.clone();
+
+    // Every row is rewritten with the text of the row below it, and the last
+    // one with a new line: partial damage on all ten rows.
+    let lines: Vec<String> = (1..=10).map(|n| format!("line {n}")).collect();
+    redraw_in_place(&mut core, 1, &lines);
+    let converted = core.converted_rows();
+    core.update_snapshot(&mut kept);
+    let damage = core.take_damage();
+    assert!(!damage.full, "an in-place redraw is partial damage");
+    assert_eq!(damage.lines.len(), 10, "every row is damaged");
+    assert_same_content(&kept, &core.snapshot(), "redrawn in place");
+    assert_eq!(
+        core.converted_rows() - converted,
+        1,
+        "only the new bottom row is converted"
+    );
+    assert_eq!(&kept.row_ids[..9], &ids[1..], "moved rows keep their ids");
+    assert!(!ids.contains(&kept.row_ids[9]));
+    assert_eq!(kept.row_text(0), "line 1");
+    assert_eq!(kept.row_text(9), "line 10");
+
+    // Again.
+    let ids = kept.row_ids.clone();
+    let lines: Vec<String> = (2..=11).map(|n| format!("line {n}")).collect();
+    redraw_in_place(&mut core, 1, &lines);
+    let converted = core.converted_rows();
+    core.update_snapshot(&mut kept);
+    core.take_damage();
+    assert_same_content(&kept, &core.snapshot(), "redrawn in place again");
+    assert_eq!(core.converted_rows() - converted, 1);
+    assert_eq!(&kept.row_ids[..9], &ids[1..]);
+}
+
+#[test]
+fn rows_swapped_by_an_in_place_redraw_keep_their_ids() {
+    let mut core = numbered_screen(6, 20);
+    let mut kept = made_terminal::TerminalSnapshot::default();
+    core.update_snapshot(&mut kept);
+    core.take_damage();
+    let ids = kept.row_ids.clone();
+
+    // Rows 1 and 2 trade places: a source row is itself overwritten.
+    redraw_in_place(&mut core, 2, &["line 2".to_string(), "line 1".to_string()]);
+    let converted = core.converted_rows();
+    core.update_snapshot(&mut kept);
+    assert_same_content(&kept, &core.snapshot(), "swapped");
+    assert_eq!(core.converted_rows(), converted, "nothing is converted");
+    assert_eq!(kept.row_ids[1], ids[2]);
+    assert_eq!(kept.row_ids[2], ids[1]);
+    assert_eq!(kept.row_text(1), "line 2");
+    assert_eq!(kept.row_text(2), "line 1");
+}
+
+#[test]
+fn a_row_redrawn_blank_takes_the_id_of_a_blank_row() {
+    let mut core = numbered_screen(6, 20);
+    core.feed(b"\x1b[3;1H\x1b[K");
+    let mut kept = made_terminal::TerminalSnapshot::default();
+    core.update_snapshot(&mut kept);
+    core.take_damage();
+    let ids = kept.row_ids.clone();
+
+    // Row 5 is erased too: its content equals row 3's.
+    redraw_in_place(&mut core, 5, &[String::new()]);
+    let converted = core.converted_rows();
+    core.update_snapshot(&mut kept);
+    assert_same_content(&kept, &core.snapshot(), "erased");
+    assert_eq!(core.converted_rows(), converted);
+    assert_eq!(kept.row_ids[4], ids[2]);
+    assert_eq!(kept.row_ids[2], ids[2]);
 }

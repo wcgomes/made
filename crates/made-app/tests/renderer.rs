@@ -772,7 +772,11 @@ fn a_damaged_row_built_to_the_same_runs_keeps_its_id() {
     // Moving the cursor damages the rows it leaves and enters.
     core.feed(b"\x1b[1;5H");
     frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
-    assert!(renderer.last_rebuild_rows() > 0, "the rows were damaged");
+    assert_eq!(
+        renderer.last_rebuild_rows(),
+        0,
+        "the damaged rows have their ids, so nothing is built"
+    );
     assert_eq!(renderer.content_ids(), ids);
 }
 
@@ -872,4 +876,32 @@ fn renewed_rows_get_new_ids() {
         .iter()
         .zip(&ids)
         .all(|(new, old)| new != old));
+}
+
+#[test]
+fn rows_redrawn_in_place_one_row_higher_keep_their_runs_and_content_ids() {
+    let palette = GridPalette::default();
+    let (mut core, mut kept) = content_screen(8, 20, 7);
+    let mut renderer = GridRenderer::new(CellMetrics::new(8.0, 16.0));
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    let ids = renderer.content_ids().to_vec();
+
+    // A TUI rewrites every row with cursor positioning, so the damage is
+    // partial and covers all rows, but the content only moved up by one.
+    let mut redraw = String::new();
+    for row in 0..7 {
+        redraw.push_str(&format!("\x1b[{};1Hline {:02}\x1b[K", row + 1, row + 2));
+    }
+    redraw.push_str("\x1b[8;1H\x1b[K");
+    core.feed(redraw.as_bytes());
+    frame_incremental(&mut core, &mut kept, &mut renderer, &palette);
+    assert_eq!(renderer.last_rebuild_rows(), 1, "only the new row is built");
+    assert!(!renderer.last_rebuild_was_full());
+    assert_eq!(&renderer.content_ids()[..6], &ids[1..7]);
+    assert!(!ids.contains(&renderer.content_ids()[6]));
+    assert_eq!(renderer.rows(), cold_rows(&kept, &palette).as_slice());
+    assert_eq!(
+        renderer.text().lines().next().map(str::trim_end),
+        Some("line 02")
+    );
 }

@@ -921,10 +921,21 @@ impl GridRenderer {
             self.last_rebuild_rows = snapshot.size.rows;
             self.last_rebuild_full = true;
         } else if !dirty_rows.is_empty() {
-            for &row in &dirty_rows {
-                self.rebuild_rows(snapshot, selection, palette, row..row + 1);
+            // TUIs redraw shifted content in place, which damages every row
+            // while the terminal's row ids say which ones moved.
+            let by_id = selection.is_none()
+                && self.last_selection.is_none()
+                && has_row_ids(snapshot)
+                && self.row_ids.len() == snapshot.size.rows;
+            if by_id {
+                self.last_rebuild_rows =
+                    self.rebuild_damaged_rows_by_id(snapshot, palette, &dirty_rows);
+            } else {
+                for &row in &dirty_rows {
+                    self.rebuild_rows(snapshot, selection, palette, row..row + 1);
+                }
+                self.last_rebuild_rows = dirty_rows.len();
             }
-            self.last_rebuild_rows = dirty_rows.len();
             self.last_rebuild_full = false;
         } else {
             self.last_rebuild_rows = 0;
@@ -975,6 +986,58 @@ impl GridRenderer {
             }
             self.rebuilds = self.rebuilds.saturating_add(1);
         }
+    }
+
+    /// Rebuild damaged rows of a snapshot with row ids and no selection. A
+    /// row whose id the previous frame had at the same position is as it was;
+    /// one whose id another row had takes that row's runs and content id; any
+    /// other is built. Returns the rows built.
+    fn rebuild_damaged_rows_by_id(
+        &mut self,
+        snapshot: &TerminalSnapshot,
+        palette: &GridPalette,
+        dirty: &[usize],
+    ) -> usize {
+        let cols = snapshot.size.cols;
+        let mut sources: Option<HashMap<u64, usize>> = None;
+        let mut moved: Vec<(usize, Vec<GlyphRun>, u64)> = Vec::new();
+        let mut built: Vec<usize> = Vec::new();
+        for &row in dirty {
+            let id = snapshot.row_ids[row];
+            if self.row_ids[row] == id && self.content_ids[row] != 0 {
+                continue;
+            }
+            let sources = sources.get_or_insert_with(|| {
+                let mut sources = HashMap::with_capacity(self.row_ids.len());
+                for (index, &id) in self.row_ids.iter().enumerate() {
+                    sources.entry(id).or_insert(index);
+                }
+                sources
+            });
+            match sources.get(&id) {
+                Some(&source) if self.content_ids[source] != 0 => {
+                    let runs = self.rows[source].runs.clone();
+                    moved.push((row, runs, self.content_ids[source]));
+                }
+                _ => built.push(row),
+            }
+        }
+        // Runs and content ids were read before any row changes, because a
+        // row that moves may come from one that is built.
+        for &row in &built {
+            let cells = snapshot
+                .cells
+                .get(row * cols..(row + 1) * cols)
+                .unwrap_or(&[]);
+            let runs = build_row_runs(row, cells, None, palette);
+            self.set_built_row(row, runs);
+            self.rebuilds = self.rebuilds.saturating_add(1);
+        }
+        for (row, runs, id) in moved {
+            self.rows[row] = RowRuns { row, runs };
+            self.content_ids[row] = id;
+        }
+        built.len()
     }
 
     /// Rebuild a fully damaged viewport without a selection, taking the runs
