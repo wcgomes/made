@@ -11,7 +11,7 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 - Reference-image comparison: `egui_kittest` threshold 0.6, at most 0.1% differing pixels per image (the test sets kittest's absolute `max_failed_pixels` to floor(0.001 × width × height) per image), pixels-per-point 1.0, 1.5 and 2.0.
 
 ## Interfaces
-- 1.1 produces `scripts/perf/terminal-cpu.sh <workload> <hz> [runs]` (workloads `spinner`, `stream`) building the release app first and printing one line per run `workload=<w> hz=<hz> run=<n> cpu=<pct>` and a final `median=<pct>`; consumed by 1.2 and 5.2.
+- 1.1 produces `scripts/perf/terminal-cpu.sh <workload> <hz> [runs]` (workloads `spinner`, `stream`) building the release app first and printing one line per run `workload=<w> hz=<hz> run=<n> ginstr_s=… gcycles_s=… cpu=… grid=CxR ticks_s=…` and a final `median_ginstr_s=… median_gcycles_s=… median_cpu=…`; consumed by 1.2 and 5.2.
 - 2.1 produces `crates/made-app/tests/reference_screens.rs`, rendering named screens through `egui_kittest` wgpu snapshots into `crates/made-app/tests/snapshots/terminal/<name>@<ppp>.png`, consumed by 2.2, 4.3 and 5.1.
 - 3.0 produces `TerminalCore::update_snapshot(&mut TerminalSnapshot)` (does not consume damage), `TerminalSnapshot::row_ids: Vec<u64>` and `row_hashes: Vec<u64>`, and a converted-row counter on `TerminalCore`, consumed by 3.1 and 4.1.
 - 3.1 produces `grid_gpu::CellRecord` (`#[repr(C)]`, `bytemuck::Pod`), `GridRenderer` content ids per viewport row (from `row_ids`), and `grid_gpu::build_row_records(&RowRuns, &GridPalette, &mut GlyphAtlas) -> Vec<CellRecord>`, consumed by 3.3 and 4.1.
@@ -55,4 +55,4 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 - [x] 5.3 Full suite, clippy with warnings denied, and fmt on all crates (executor: main)
 
 ## Checkpoint
-- [x] verify RE-06 targets, RE-09 "Spinner and 20 Hz stream" and "Streaming at 100 Hz", RE-10 "Reference screens"; idle tests unchanged and passing
+- [x] verify RE-06 targets, RE-09 "Fewer instructions than the old renderer" and "Ghostty reference recorded", RE-10 "Reference screens"; idle tests unchanged and passing

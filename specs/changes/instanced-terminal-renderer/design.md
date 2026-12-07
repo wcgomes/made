@@ -11,7 +11,7 @@ Run building (`rebuild_rows`) stays, made cheaper by the incremental snapshot's 
 
 ### GPU state, pipeline and lifetime
 - `CallbackResources` holds one `GridGpu` value: the pipeline, the shared glyph atlas, and a map from pane id to that pane's instance buffer, row map and generations.
-- The pipeline is built from `RenderState.target_format`, taken from `CreationContext::wgpu_render_state` at start-up and inserted into `CallbackResources` then. The fragment output follows egui-wgpu's rule for gamma versus linear framebuffers (`egui.wgsl` `fs_main_gamma_framebuffer` / `fs_main_linear_framebuffer`) with premultiplied alpha blending like egui's. Tests use the same setup through `egui_kittest`'s `WgpuTestRenderer::from_render_state`.
+- The pipeline is built from `RenderState.target_format`, carried by each callback; `GridGpu` is built lazily in the first `prepare` (the shared atlas and eviction list are installed in egui's context data from `CreationContext::wgpu_render_state` at start-up). The fragment output follows egui-wgpu's rule for gamma versus linear framebuffers (`egui.wgsl` `fs_main_gamma_framebuffer` / `fs_main_linear_framebuffer`) with premultiplied alpha blending like egui's. Tests use the same setup through `egui_kittest`'s `WgpuTestRenderer::from_render_state`.
 - Each callback carries the target format and an `Arc` of its pane's CPU record store (rows are swapped in only when rebuilt), so no frame clones the grid. If `GridGpu` is missing from `CallbackResources` (first frame, or egui-wgpu recreated its renderer after a device loss), `prepare` builds it from that format and uploads everything.
 - A pane that closes pushes its id to a shared eviction list (`Arc<Mutex<Vec<PaneId>>>` held by `GridGpu` and the app); the next `prepare` frees those entries.
 
@@ -64,7 +64,7 @@ TerminalPane::ui ─> egui_wgpu::Callback(grid rect, row ids, slot count) ─pre
 ```
 
 ## Architectural boundaries
-- `render.rs` keeps font installation, metrics, layout parameters, palette, runs, selection and blink logic. The GPU renderer is a new module beside it (`grid_gpu.rs`, with `grid_gpu.wgsl`) and consumes `RowRuns` and `made_terminal` snapshot types only.
+- `render.rs` keeps font installation, metrics, layout parameters, palette, runs, selection and blink logic. The GPU renderer is a new module beside it (`grid_gpu/`: atlas, records, slots, geometry, gpu, shared, and `grid_gpu.wgsl`) and consumes `RowRuns` and `made_terminal` snapshot types only.
 - `cell_glyphs.rs` keeps the graphic classification and snapped geometry and gains a CPU rasterization entry point. Its painter-based drawing is removed with the old path.
 - Removed at the end: `paint_grid` and its `lib.rs` re-export, `RowLayoutCache`, row meshes, `settle_font_atlas` and its call in `app.rs`, and the tests that exercise only them. `TerminalPane::grid_paint_count` and `painted_text`, which the idle tests use, keep working: they count drawn grids and record the drawn text from the `RowRuns` handed to the callback.
 
