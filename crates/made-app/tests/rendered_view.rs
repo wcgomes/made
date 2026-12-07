@@ -726,7 +726,7 @@ fn table_in(source: &str, pane: f32) -> (f32, f32, bool, Bench) {
 
 #[test]
 fn a_table_wraps_to_the_column_of_a_narrow_pane_while_its_words_fit() {
-    let readme = "| System | Download |\n|---|---|\n| Windows 10 (1809 or later) and Windows 11, x64 | `made-<version>-windows-x64-setup.exe` |\n| macOS 12 or later, Apple silicon / Intel | `made-<version>-macos-arm64.pkg` / `made-<version>-macos-x64.pkg` (installer), or the `.zip` portable app |\n| Linux x64 with glibc 2.35 or later (Ubuntu 22.04, Ubuntu 24.04, current Fedora) | `made-<version>-linux-x64.AppImage` |\n";
+    let readme = "| System | Download |\n|---|---|\n| Windows 10 (1809 or later) and Windows 11, x64 | `made-<version>-windows-x64-setup.exe` |\n| macOS 12 or later, Apple silicon | `made-<version>-macos-arm64.pkg` (installer) or `made-<version>-macos-arm64.zip` (portable app) |\n| Linux x64 with glibc 2.35 or later (Ubuntu 22.04, Ubuntu 24.04, current Fedora) | `made-<version>-linux-x64.AppImage` |\n";
     let sentences = format!(
         "|{}\n|{}\n|{}\n",
         " a heading |".repeat(4),
@@ -1451,7 +1451,7 @@ fn a_chip_at_either_end_of_a_line_stays_in_the_column_with_its_space() {
 #[test]
 fn a_chip_in_a_table_cell_stays_in_the_cell_whatever_its_alignment() {
     for (marker, align) in [(":--", "left"), (":-:", "center"), ("--:", "right")] {
-        let cell = "`made-<version>-macos-arm64.pkg` / `made-<version>-macos-x64.pkg` (installer), or the `.zip` portable app and `one_more_of_them_here` `last`";
+        let cell = "`made-<version>-macos-arm64.pkg` / `made-<version>-macos-arm64.zip` (installer), or the `.zip` portable app and `one_more_of_them_here` `last`";
         let source =
             format!("| k | v |\n|{marker}|{marker}|\n| `{align}` | {cell} |\n| b | {cell} |\n");
         for pane in (600..960).step_by(17) {
