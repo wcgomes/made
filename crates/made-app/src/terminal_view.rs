@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Event, Key, Rect, Sense, Ui, Vec2};
@@ -22,10 +23,15 @@ use made_terminal::{
 };
 
 use crate::diagnostics::{DiagnosticLog, LogLevel};
+use crate::grid_gpu::{
+    paint_callback, CursorPaint, GridCallback, GridGeometry, GridShared, PaneEvictions, PaneId,
+    RecordParams, RecordStore,
+};
 use crate::metrics::Metrics;
 use crate::render::{
-    cursor_blink_on, cursor_blink_repaint_after, terminal_content_layout, CellMetrics, CellPoint,
-    GridPalette, GridRenderer, PaintOptions, SelectionRange, SCROLLBAR_WIDTH, TERMINAL_PADDING,
+    cursor_blink_on, cursor_blink_repaint_after, cursor_painted, terminal_content_layout,
+    CellMetrics, CellPoint, GridPalette, GridRenderer, PaintOptions, SelectionRange,
+    TerminalContentLayout, SCROLLBAR_WIDTH, TERMINAL_PADDING,
 };
 use crate::tui::TerminalTarget;
 
@@ -231,6 +237,8 @@ pub struct TerminalPane {
     reset_focus: bool,
     grid_paint_count: u64,
     last_grid_paint_visible: bool,
+    /// What drawing the grid through the GPU callback keeps for this pane.
+    gpu: GpuGrid,
     output_bytes: u64,
     /// The last pump stopped at its per-frame cap with output left.
     backlog: bool,
@@ -245,6 +253,38 @@ pub struct TerminalPane {
     /// Area drawn over the terminal (the URL dialog) whose pointer input the
     /// terminal must not take.
     pointer_exclusion: Option<Rect>,
+}
+
+/// A pane's side of the GPU grid renderer: the id its GPU state is filed
+/// under, the records built for its rows, and the list it reports its closing
+/// to.
+struct GpuGrid {
+    id: PaneId,
+    store: Arc<RecordStore>,
+    /// Set by the first frame drawn through the callback; the pane pushes its
+    /// id here when it is dropped so the GPU frees its buffers.
+    evictions: Option<PaneEvictions>,
+    /// Draw with the old painter path instead, for comparison.
+    old_path: bool,
+}
+
+impl GpuGrid {
+    fn new() -> Self {
+        Self {
+            id: PaneId::next(),
+            store: Arc::new(RecordStore::new()),
+            evictions: None,
+            old_path: false,
+        }
+    }
+}
+
+impl Drop for TerminalPane {
+    fn drop(&mut self) {
+        if let Some(evictions) = &self.gpu.evictions {
+            evictions.push(self.gpu.id);
+        }
+    }
 }
 
 impl std::fmt::Debug for TerminalPane {
@@ -318,6 +358,7 @@ impl TerminalPane {
             reset_focus: false,
             grid_paint_count: 0,
             last_grid_paint_visible: false,
+            gpu: GpuGrid::new(),
             output_bytes: 0,
             backlog: false,
             hidden: false,
@@ -391,6 +432,7 @@ impl TerminalPane {
             reset_focus: false,
             grid_paint_count: 0,
             last_grid_paint_visible: false,
+            gpu: GpuGrid::new(),
             output_bytes: 0,
             backlog: false,
             hidden: false,
@@ -1534,6 +1576,14 @@ impl TerminalPane {
         self.selecting || self.selection.is_some() || self.core.has_selection()
     }
 
+    /// Draw the grid with the old painter path instead of the GPU callback.
+    /// For comparing the two renderers in tests; the path goes away with the
+    /// comparison.
+    #[doc(hidden)]
+    pub fn set_old_grid_path(&mut self, old_path: bool) {
+        self.gpu.old_path = old_path;
+    }
+
     /// Visible screen text.
     #[cfg(test)]
     pub(crate) fn screen_text(&self) -> String {
@@ -1663,18 +1713,27 @@ impl TerminalPane {
         self.last_grid_paint_visible = self.visible;
         let blink_elapsed = self.blink_epoch.elapsed();
         let cursor_blink_on = cursor_blink_on(snapshot.cursor.blinking, focused, blink_elapsed);
-        self.renderer.paint(
-            &painter,
-            &content,
-            snapshot.cursor,
-            PaintOptions {
-                font_size: self.font_size,
-                metrics: cell_metrics,
-                focused,
-                cursor_blink_on,
-            },
-            &self.palette,
-        );
+        let options = PaintOptions {
+            font_size: self.font_size,
+            metrics: cell_metrics,
+            focused,
+            cursor_blink_on,
+        };
+        // Without a wgpu render state (a harness with no GPU) there is no
+        // shared atlas or callback target, and the grid is painted by the old
+        // path, as it is when a test asks for it. The app always has one.
+        match GridShared::get(&ctx).filter(|_| !self.gpu.old_path) {
+            Some(shared) => {
+                self.paint_grid_on_gpu(&painter, &shared, &content, snapshot.cursor, options)
+            }
+            None => self.renderer.paint(
+                &painter,
+                &content,
+                snapshot.cursor,
+                options,
+                &self.palette,
+            ),
+        }
         if let Some(delay) = cursor_blink_repaint_after(snapshot.cursor, focused, blink_elapsed) {
             ctx.request_repaint_after(delay);
         }
@@ -1745,6 +1804,65 @@ impl TerminalPane {
         }
 
         output
+    }
+
+    /// Draw the grid of the latest [`GridRenderer::frame`] with the paint
+    /// callback: bring the pane's records up to date (only rows with a new
+    /// content id are built) and hand the GPU what it needs to catch up.
+    ///
+    /// The shared atlas is finished once per pass by the app, after every
+    /// pane has built its records.
+    fn paint_grid_on_gpu(
+        &mut self,
+        painter: &egui::Painter,
+        shared: &GridShared,
+        content: &TerminalContentLayout,
+        cursor: made_terminal::CursorSnapshot,
+        options: PaintOptions,
+    ) {
+        let ctx = painter.ctx();
+        let pixels_per_point = ctx.pixels_per_point();
+        {
+            let mut atlas = shared.atlas.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::make_mut(&mut self.gpu.store).sync(
+                &mut self.renderer,
+                &self.palette,
+                &mut atlas,
+                ctx,
+                RecordParams {
+                    origin: content.origin,
+                    font_size: options.font_size,
+                    metrics: options.metrics,
+                    pixels_per_point,
+                },
+            );
+        }
+        self.gpu
+            .evictions
+            .get_or_insert_with(|| shared.evictions.clone());
+        let size = self.renderer.size();
+        let callback = GridCallback {
+            pane: self.gpu.id,
+            target_format: shared.target_format,
+            evictions: shared.evictions.clone(),
+            atlas: Arc::clone(&shared.atlas),
+            store: Arc::clone(&self.gpu.store),
+            geometry: GridGeometry {
+                origin: content.origin,
+                metrics: options.metrics,
+                pixels_per_point,
+                cols: size.cols,
+                rows: size.rows,
+            },
+            cursor: cursor_painted(cursor, options).then_some(CursorPaint {
+                col: cursor.col,
+                row: cursor.row,
+                shape: cursor.shape,
+                focused: options.focused,
+                color: self.palette.cursor,
+            }),
+        };
+        painter.add(paint_callback(content.grid_rect, callback));
     }
 
     fn process_keyboard(

@@ -2558,6 +2558,9 @@ impl AppModel {
         window_chrome::resize_ring(ui, &chrome);
         // After everything that can lay out a new glyph this pass.
         crate::render::settle_font_atlas(ui.ctx());
+        // The GPU grid's glyphs, laid out by every pane in this pass, get
+        // their texels once, for all panes.
+        crate::grid_gpu::GridShared::end_frame(ui.ctx());
         // A browse request this frame queued (an action on the screen, or
         // its sync) goes out with the next pump, which nothing else asks for.
         if self.browse_has_unsent() {

@@ -231,6 +231,11 @@ fn run(args: cli::LaunchArgs) -> ExitCode {
             // Queued before the first pass, so the first terminal frame is
             // laid out and measured with the terminal font.
             made_app::render::install_terminal_font(&cc.egui_ctx);
+            // The terminal grid draws through the GPU when there is one to
+            // share: the glyph atlas and the callback's target format.
+            if let Some(state) = cc.wgpu_render_state.as_ref() {
+                made_app::grid_gpu::GridShared::install(&cc.egui_ctx, state);
+            }
             // A normal GUI session must not share the launching console: its
             // Ctrl+C or close would end Made. CLI actions and smoke runs keep
             // it for their output. Done once the window exists so a creation
