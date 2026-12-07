@@ -48,4 +48,6 @@ serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"
+egui_system_font_provider = "0.37"
+egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }
 tungstenite = "0.30"
