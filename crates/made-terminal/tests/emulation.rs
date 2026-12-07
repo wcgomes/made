@@ -1226,3 +1226,30 @@ fn a_row_redrawn_blank_takes_the_id_of_a_blank_row() {
     assert_eq!(kept.row_ids[4], ids[2]);
     assert_eq!(kept.row_ids[2], ids[2]);
 }
+
+/// Lines scrolled out of a region below the top go nowhere, so the view of a
+/// terminal scrolled back to its oldest line must not move past history.
+#[test]
+fn scrolling_a_region_below_the_top_while_viewing_the_oldest_line_keeps_the_view_in_history() {
+    for scroll_region in [
+        &b"\x1b[3H\x1b[2M"[..],
+        b"\x1b[2;10r\x1b[10H\n\n\n\x1b[r",
+        b"\x1b[2;10r\x1b[3S\x1b[r",
+    ] {
+        let mut core = terminal(10, 20);
+        for line in 0..30 {
+            core.feed(format!("line {line}\r\n").as_bytes());
+        }
+        core.scroll(1000);
+        let oldest = core.display_offset();
+        assert_eq!(oldest, core.history_len());
+
+        core.feed(scroll_region);
+
+        assert!(core.display_offset() <= core.history_len());
+        let snapshot = core.snapshot();
+        let mut kept = core.snapshot();
+        core.update_snapshot(&mut kept);
+        assert_eq!(kept.text(), snapshot.text());
+    }
+}
