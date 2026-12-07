@@ -26,9 +26,30 @@
 //! # Rows
 //!
 //! A pane's instance buffer is a ring of one slot per viewport row, each with
-//! room for a record per column. The row map says which slot each viewport row
-//! draws and how many of its records are live; [`plan_row_slots`] decides it.
-//! A scroll rewrites the row map and the one new row.
+//! room for a record per column. [`plan_row_slots`] decides which slot each
+//! viewport row draws; the row map the shader reads is that assignment turned
+//! around (per ring slot: the viewport row it shows and how many of its records
+//! are live), because an instance is a position in the ring and the shader
+//! needs its row. A scroll rewrites the row map and the one new row.
+//!
+//! # No storage buffers
+//!
+//! The GL backend wgpu falls back to on Linux has no vertex-stage storage
+//! buffers (`max_storage_buffers_per_shader_stage` is 0 in its downlevel
+//! limits), so the pipeline binds none:
+//!
+//! * the cell records are the instance buffer itself, an instance-rate vertex
+//!   buffer (`Uint32x4`, one 16-byte record per instance), drawn in one draw
+//!   per pass over the whole ring;
+//! * the row map, the edge table and the slot table are data textures
+//!   (`Rgba32Uint`, [`DATA_WIDTH`] texels per row, read with `textureLoad`), not
+//!   uniform arrays, because their sizes are unbounded (a pane has as many
+//!   rows and columns as the window fits, the atlas as many slots as glyphs
+//!   it has seen) while a uniform binding is capped at 16 KiB on that backend;
+//! * the parameters stay a single small uniform of fixed size.
+//!
+//! The tests create their device with those downlevel limits, so wgpu's
+//! validation rejects a pipeline that needs more.
 
 use std::{
     collections::HashMap,
@@ -52,6 +73,11 @@ use super::{
     records::{CellRecord, RecordStore, NO_SLOT},
     slots::{plan_row_slots, NO_ID},
 };
+
+/// Texels per row of a data texture: entry `i` is at `(i % DATA_WIDTH,
+/// i / DATA_WIDTH)`. Mirrored by the shader. Within the 2048-texel texture
+/// limit of the downlevel profile, so a table holds up to two million texels.
+const DATA_WIDTH: usize = 1024;
 
 /// Identifies a pane's GPU state. Panes allocate one when they are created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -201,11 +227,12 @@ struct AtlasGpu {
     slot_count: u32,
 }
 
-/// Per-slot placement the shader reads, parallel to the atlas's slots.
+/// Per-slot placement the shader reads, parallel to the atlas's slots: two
+/// texels of a data texture per slot.
 struct SlotTable {
-    buffer: wgpu::Buffer,
+    texture: wgpu::Texture,
     capacity: u32,
-    /// Changes when the buffer is replaced, which invalidates pane bind groups.
+    /// Changes when the texture is replaced, which invalidates pane bind groups.
     version: u64,
 }
 
@@ -213,9 +240,12 @@ struct SlotTable {
 struct PaneGpu {
     rows: usize,
     cols: usize,
+    /// The instance-rate vertex buffer: the ring of record slots.
     instances: wgpu::Buffer,
-    row_map: wgpu::Buffer,
-    edges: wgpu::Buffer,
+    /// Data texture, one entry per ring slot.
+    row_map: wgpu::Texture,
+    /// Data texture, one edge per entry.
+    edges: wgpu::Texture,
     params: wgpu::Buffer,
     /// What each ring slot holds, as a content id ([`NO_ID`]: nothing usable).
     held: Vec<u64>,
@@ -242,6 +272,7 @@ struct Params {
     cursor_colors: [[f32; 4]; CURSOR_RECTS],
 }
 
+/// Two texels of the slot table: the rect, then offset x, offset y, gap.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct SlotGpu {
@@ -272,13 +303,13 @@ impl GridGpu {
         target_format: wgpu::TextureFormat,
         evictions: PaneEvictions,
     ) -> Self {
-        let storage = |binding| wgpu::BindGroupLayoutEntry {
+        let data = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::VERTEX,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
             },
             count: None,
         };
@@ -295,10 +326,9 @@ impl GridGpu {
                     },
                     count: None,
                 },
-                storage(1),
-                storage(2),
-                storage(3),
-                storage(4),
+                data(1),
+                data(2),
+                data(3),
             ],
         });
         let atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -331,7 +361,7 @@ impl GridGpu {
                 slot_count: 0,
             },
             slot_table: SlotTable {
-                buffer: slot_buffer(device, START_SLOTS),
+                texture: data_texture(device, "grid_gpu_slots", 2 * START_SLOTS as usize),
                 capacity: START_SLOTS,
                 version: 0,
             },
@@ -399,7 +429,12 @@ impl GridGpu {
         }
 
         if pane.geometry != Some(geometry) {
-            queue.write_buffer(&pane.edges, 0, bytemuck::cast_slice(&geometry.edge_table()));
+            let edges: Vec<[u32; 4]> = geometry
+                .edge_table()
+                .iter()
+                .map(|&edge| [edge as u32, 0, 0, 0])
+                .collect();
+            write_data(queue, &pane.edges, 0, bytemuck::cast_slice(&edges));
             pane.geometry = Some(geometry);
             self.counters.edge_uploads += 1;
         }
@@ -421,7 +456,13 @@ impl GridGpu {
             .map(|(&slot, records)| [slot, records.len().min(cols) as u32])
             .collect();
         if mapped != pane.mapped {
-            queue.write_buffer(&pane.row_map, 0, bytemuck::cast_slice(&mapped));
+            // Turned around, per ring slot. The plan gives every row a slot of
+            // its own, so every slot is written.
+            let mut by_slot = vec![[0_u32; 4]; rows];
+            for (row, &[slot, count]) in mapped.iter().enumerate() {
+                by_slot[slot as usize] = [row as u32, count, 0, 0];
+            }
+            write_data(queue, &pane.row_map, 0, bytemuck::cast_slice(&by_slot));
             pane.mapped = mapped;
             self.counters.row_map_uploads += 1;
         }
@@ -504,11 +545,11 @@ impl GridGpu {
         if slot_count > self.slot_table.capacity {
             let capacity = slot_count.next_power_of_two();
             self.slot_table = SlotTable {
-                buffer: slot_buffer(device, capacity),
+                texture: data_texture(device, "grid_gpu_slots", 2 * capacity as usize),
                 capacity,
                 version: self.slot_table.version + 1,
             };
-            // The new buffer is empty: every slot's metadata goes in again.
+            // The new texture is empty: every slot's metadata goes in again.
             self.write_slot_metadata(queue, atlas, 0, slot_count);
         } else {
             self.write_slot_metadata(queue, atlas, first, slot_count);
@@ -530,10 +571,10 @@ impl GridGpu {
             .iter()
             .map(SlotGpu::new)
             .collect();
-        let offset = u64::from(from) * size_of::<SlotGpu>() as u64;
-        queue.write_buffer(
-            &self.slot_table.buffer,
-            offset,
+        write_data(
+            queue,
+            &self.slot_table.texture,
+            2 * from as usize,
             bytemuck::cast_slice(&table),
         );
     }
@@ -604,6 +645,7 @@ impl GridGpu {
         );
         pass.set_bind_group(0, &pane.bind_group, &[]);
         pass.set_bind_group(1, &self.atlas.bind_group, &[]);
+        pass.set_vertex_buffer(0, pane.instances.slice(..));
         let instances = (pane.rows * pane.cols) as u32;
         pass.set_pipeline(&self.pipelines.background);
         pass.draw(0..6, 0..instances);
@@ -627,23 +669,18 @@ impl PaneGpu {
         let buffer = |label, size: usize, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: size.max(16) as u64,
+                size: size as u64,
                 usage: usage | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         };
-        let storage = wgpu::BufferUsages::STORAGE;
         let instances = buffer(
             "grid_gpu_instances",
             rows * cols * size_of::<CellRecord>(),
-            storage,
+            wgpu::BufferUsages::VERTEX,
         );
-        let row_map = buffer("grid_gpu_row_map", rows * 2 * size_of::<u32>(), storage);
-        let edges = buffer(
-            "grid_gpu_edges",
-            (cols + rows + 2) * size_of::<i32>(),
-            storage,
-        );
+        let row_map = data_texture(device, "grid_gpu_row_map", rows);
+        let edges = data_texture(device, "grid_gpu_edges", cols + rows + 2);
         let params = buffer(
             "grid_gpu_params",
             size_of::<Params>(),
@@ -652,9 +689,7 @@ impl PaneGpu {
         Self {
             rows,
             cols,
-            bind_group: bind_group(
-                device, layout, &params, &instances, &row_map, &edges, slot_table,
-            ),
+            bind_group: bind_group(device, layout, &params, &row_map, &edges, slot_table),
             instances,
             row_map,
             edges,
@@ -678,7 +713,6 @@ impl PaneGpu {
             device,
             layout,
             &self.params,
-            &self.instances,
             &self.row_map,
             &self.edges,
             slot_table,
@@ -690,37 +724,92 @@ fn bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     params: &wgpu::Buffer,
-    instances: &wgpu::Buffer,
-    row_map: &wgpu::Buffer,
-    edges: &wgpu::Buffer,
+    row_map: &wgpu::Texture,
+    edges: &wgpu::Texture,
     slot_table: &SlotTable,
 ) -> wgpu::BindGroup {
-    fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
-        wgpu::BindGroupEntry {
-            binding,
-            resource: buffer.as_entire_binding(),
-        }
-    }
+    let view =
+        |texture: &wgpu::Texture| texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let (row_map, edges, slots) = (view(row_map), view(edges), view(&slot_table.texture));
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("grid_gpu_pane"),
         layout,
         entries: &[
-            entry(0, params),
-            entry(1, instances),
-            entry(2, row_map),
-            entry(3, edges),
-            entry(4, &slot_table.buffer),
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&row_map),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&edges),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&slots),
+            },
         ],
     })
 }
 
-fn slot_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("grid_gpu_slots"),
-        size: u64::from(capacity) * size_of::<SlotGpu>() as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+/// A data texture with room for `entries` texels of four words, in rows of
+/// [`DATA_WIDTH`].
+fn data_texture(device: &wgpu::Device, label: &str, entries: usize) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: DATA_WIDTH as u32,
+            height: entries.div_ceil(DATA_WIDTH).max(1) as u32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
     })
+}
+
+/// Write `bytes`, whole texels of four words, into `texture` from texel
+/// `first` on, a texture row at a time.
+fn write_data(queue: &wgpu::Queue, texture: &wgpu::Texture, first: usize, bytes: &[u8]) {
+    const TEXEL: usize = 16;
+    let mut at = first;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let x = at % DATA_WIDTH;
+        let (head, tail) = rest.split_at(rest.len().min((DATA_WIDTH - x) * TEXEL));
+        let texels = head.len() / TEXEL;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: x as u32,
+                    y: (at / DATA_WIDTH) as u32,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            head,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(head.len() as u32),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: texels as u32,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        at += texels;
+        rest = tail;
+    }
 }
 
 fn atlas_texture(
@@ -772,14 +861,20 @@ impl Pipelines {
         });
         // egui-wgpu's rule: an sRGB framebuffer wants linear output.
         let linear = if target_format.is_srgb() { 1.0 } else { 0.0 };
-        let pipeline = |label: &str, vertex: &str| {
+        let attributes = wgpu::vertex_attr_array![0 => Uint32x4];
+        let records = wgpu::VertexBufferLayout {
+            array_stride: size_of::<CellRecord>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &attributes,
+        };
+        let pipeline = |label: &str, vertex: &str, buffers: &[Option<wgpu::VertexBufferLayout>]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &module,
                     entry_point: Some(vertex),
-                    buffers: &[],
+                    buffers,
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 primitive: wgpu::PrimitiveState::default(),
@@ -814,11 +909,13 @@ impl Pipelines {
                 cache: None,
             })
         };
+        let from_records = &[Some(records)];
         Self {
-            background: pipeline("grid_gpu_background", "vs_background"),
-            glyph: pipeline("grid_gpu_glyph", "vs_glyph"),
-            decoration: pipeline("grid_gpu_decoration", "vs_decoration"),
-            cursor: pipeline("grid_gpu_cursor", "vs_cursor"),
+            background: pipeline("grid_gpu_background", "vs_background", from_records),
+            glyph: pipeline("grid_gpu_glyph", "vs_glyph", from_records),
+            decoration: pipeline("grid_gpu_decoration", "vs_decoration", from_records),
+            // The cursor reads only the uniform.
+            cursor: pipeline("grid_gpu_cursor", "vs_cursor", &[]),
         }
     }
 }

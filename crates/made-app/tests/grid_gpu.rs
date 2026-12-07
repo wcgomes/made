@@ -9,7 +9,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, vec2, Color32};
-use eframe::egui_wgpu::{RenderState, RendererOptions};
+use eframe::egui_wgpu::{RenderState, RendererOptions, WgpuSetup};
+use eframe::wgpu;
 use egui_kittest::{
     wgpu::{create_render_state, default_wgpu_setup, WgpuTestRenderer},
     Harness,
@@ -28,10 +29,29 @@ const ROWS: usize = 10;
 const COLS: usize = 40;
 const MARGIN: f32 = 8.0;
 
+/// The setup of the kittest renderer with the limits of the GL backend that
+/// egui-wgpu falls back to on Linux (WebGL2 downlevel limits, 8192 texels as
+/// egui sets it): no storage buffers in any stage, so wgpu's validation fails
+/// any pipeline that needs one, whichever adapter the test runs on.
+fn downlevel_setup() -> WgpuSetup {
+    let mut setup = default_wgpu_setup();
+    if let WgpuSetup::CreateNew(create) = &mut setup {
+        create.device_descriptor = Arc::new(|_adapter| wgpu::DeviceDescriptor {
+            label: Some("downlevel test device"),
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d: 8192,
+                ..wgpu::Limits::downlevel_webgl2_defaults()
+            },
+            ..Default::default()
+        });
+    }
+    setup
+}
+
 /// A render state with a headless adapter, or why there is none.
 fn render_state() -> Result<RenderState, String> {
     catch_unwind(AssertUnwindSafe(|| {
-        create_render_state(default_wgpu_setup(), RendererOptions::PREDICTABLE)
+        create_render_state(downlevel_setup(), RendererOptions::PREDICTABLE)
     }))
     .map_err(|panic| {
         let reason = panic
@@ -71,6 +91,8 @@ struct Pane {
     old_path: bool,
     /// Fill the atlas past its first size in the next pass.
     grow_atlas: bool,
+    /// Small glyphs of this many sizes to load in the next pass.
+    preload_slots: usize,
 }
 
 impl Pane {
@@ -96,6 +118,7 @@ impl Pane {
             cursor_on: true,
             old_path: false,
             grow_atlas: false,
+            preload_slots: 0,
         }
     }
 
@@ -137,6 +160,17 @@ impl Pane {
                     atlas.slot_for(&key, &ctx);
                     assert!(size < 400.0, "the atlas never grew");
                 }
+            }
+            for step in 0..std::mem::take(&mut self.preload_slots) {
+                let key = GlyphKey::new(
+                    "W",
+                    false,
+                    1,
+                    8.0 + step as f32 * 0.01,
+                    ppp,
+                    self.metrics.width,
+                );
+                atlas.slot_for(&key, &ctx);
             }
             let params = RecordParams {
                 origin: content.origin,
@@ -307,6 +341,20 @@ fn lit_pixels(image: &egui::ColorImage, background: Color32) -> usize {
         .iter()
         .filter(|pixel| **pixel != background)
         .count()
+}
+
+#[test]
+fn the_tests_run_on_a_device_without_storage_buffers() {
+    let state = match render_state() {
+        Ok(state) => state,
+        Err(reason) => {
+            eprintln!("skipping the GPU grid test: {reason}");
+            return;
+        }
+    };
+    let limits = state.device.limits();
+    assert_eq!(limits.max_storage_buffers_per_shader_stage, 0);
+    assert_eq!(limits.max_uniform_buffer_binding_size, 16384);
 }
 
 #[test]
@@ -591,4 +639,38 @@ fn the_atlas_texture_grows_keeping_what_it_holds() {
     let again = rig.frame("\x1b[2;1Hfox jumps");
     assert_ne!(again.pixels, before.pixels);
     assert_eq!(rig.counters().atlas_growths, 1);
+}
+
+#[test]
+fn the_slot_table_grows_past_its_first_size_and_still_draws_what_the_old_painter_draws() {
+    let (Some(mut old), Some(mut new)) = (Rig::new(1.0, true), Rig::new(1.0, false)) else {
+        return;
+    };
+    // Glyphs of many sizes take the first slots in the first pass, so the
+    // letters drawn in it are in slots past the slot table's first size.
+    new.pane().preload_slots = 1100;
+    let letters: Vec<char> = (0xA1_u32..0x52F)
+        .filter_map(char::from_u32)
+        .filter(|letter| letter.is_alphabetic())
+        .take(ROWS * COLS)
+        .collect();
+    let mut bytes = String::new();
+    for (index, row) in letters.chunks(COLS).enumerate() {
+        if index > 0 {
+            bytes.push_str("\r\n");
+        }
+        bytes.extend(row);
+    }
+    let expected = old.frame(&bytes);
+    let actual = new.frame(&bytes);
+    let slots = new.pane().atlas.lock().unwrap().slot_count();
+    assert!(slots > 1024, "{slots} slots");
+    let differing = differing_pixels(&actual, &expected);
+    assert!(
+        differing * 1000 < actual.pixels.len(),
+        "{differing} of {} pixels differ",
+        actual.pixels.len()
+    );
+    // And the screen is not blank.
+    assert!(lit_pixels(&actual, rgb(GridPalette::default().background)) > 2000);
 }

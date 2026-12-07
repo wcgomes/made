@@ -1,11 +1,17 @@
 // The terminal grid, drawn from per-cell records.
 //
-// One instance per (viewport row, column) pair: the row map says which slot of
-// the pane's instance ring holds the row's records, and an instance past the
-// row's record count is discarded in the vertex stage. All positions are
-// whole device pixels from the edge table the CPU computed, so nothing here
-// rounds. Glyph and graphic texels are read one per pixel with `textureLoad`,
-// never filtered.
+// Nothing here is a storage buffer, because the GL backend wgpu falls back to
+// on Linux has none in the vertex stage. The cell records are the pane's
+// instance-rate vertex buffer; the row map, edge table and slot table are
+// data textures (`Rgba32Uint`, `DATA_WIDTH` texels per row, one `textureLoad`
+// per read); the parameters are one small uniform.
+//
+// One instance per (ring slot, column) pair, in the order of the instance
+// buffer: the row map says which viewport row a slot shows and how many of its
+// records are live, and an instance past that count is discarded in the vertex
+// stage. All positions are whole device pixels from the edge table the CPU
+// computed, so nothing here rounds. Glyph and graphic texels are read one per
+// pixel with `textureLoad`, never filtered.
 //
 // Passes (three draws, in this order, from one render pass):
 //   1. `vs_background`  opaque cell backgrounds where flagged
@@ -46,17 +52,20 @@ struct Slot {
     offset: vec2<i32>,
     // Slot of the double line's gap, or NO_SLOT.
     gap: u32,
-    padding: u32,
 }
 
+// Texels per row of a data texture; the CPU lays entry `i` at
+// `(i % DATA_WIDTH, i / DATA_WIDTH)`.
+const DATA_WIDTH: u32 = 1024u;
+
 @group(0) @binding(0) var<uniform> params: Params;
-// Four words per record: column | flags << 16, slot, fg, bg.
-@group(0) @binding(1) var<storage, read> records: array<vec4<u32>>;
-// Per viewport row: the slot of the instance ring it draws and its record count.
-@group(0) @binding(2) var<storage, read> row_map: array<vec2<u32>>;
-// `cols + 1` column edges, then `rows + 1` row edges.
-@group(0) @binding(3) var<storage, read> edges: array<i32>;
-@group(0) @binding(4) var<storage, read> slots: array<Slot>;
+// Per ring slot: x the viewport row it shows, y its live record count.
+@group(0) @binding(1) var row_map: texture_2d<u32>;
+// One edge per texel (x, as an i32): `cols + 1` column edges, then `rows + 1`
+// row edges.
+@group(0) @binding(2) var edges: texture_2d<u32>;
+// Two texels per atlas slot: the rect, then offset x, offset y (as i32), gap.
+@group(0) @binding(3) var slots: texture_2d<u32>;
 
 @group(1) @binding(0) var atlas: texture_2d<f32>;
 
@@ -115,6 +124,20 @@ fn quad(rect: vec4<f32>, vertex: u32, color: vec4<f32>, texel: vec2<i32>, textur
     return out;
 }
 
+fn data(table: texture_2d<u32>, index: u32) -> vec4<u32> {
+    return textureLoad(table, vec2<i32>(i32(index % DATA_WIDTH), i32(index / DATA_WIDTH)), 0);
+}
+
+fn edge(index: u32) -> f32 {
+    return f32(bitcast<i32>(data(edges, index).x));
+}
+
+fn slot_at(index: u32) -> Slot {
+    let rect = data(slots, 2u * index);
+    let rest = data(slots, 2u * index + 1u);
+    return Slot(rect, bitcast<vec2<i32>>(rest.xy), rest.z);
+}
+
 // The record an instance draws, or false for the unused tail of a row's slot.
 struct Cell {
     valid: bool,
@@ -126,18 +149,15 @@ struct Cell {
     bg: vec4<f32>,
 }
 
-fn read_cell(instance: u32) -> Cell {
+fn read_cell(instance: u32, record: vec4<u32>) -> Cell {
     var result: Cell;
     result.valid = false;
-    let row = instance / params.cols;
-    let index = instance % params.cols;
-    let entry = row_map[row];
-    if index >= entry.y {
+    let entry = data(row_map, instance / params.cols);
+    if instance % params.cols >= entry.y {
         return result;
     }
-    let record = records[entry.x * params.cols + index];
     result.valid = true;
-    result.row = row;
+    result.row = entry.x;
     result.column = record.x & 0xffffu;
     result.flags = record.x >> 16u;
     result.slot = record.y;
@@ -147,7 +167,7 @@ fn read_cell(instance: u32) -> Cell {
 }
 
 fn cell_left(cell: Cell) -> f32 {
-    return f32(edges[cell.column]);
+    return edge(cell.column);
 }
 
 fn cell_right(cell: Cell) -> f32 {
@@ -155,20 +175,24 @@ fn cell_right(cell: Cell) -> f32 {
     if (cell.flags & FLAG_WIDE_LEAD) != 0u {
         cols = 2u;
     }
-    return f32(edges[min(cell.column + cols, params.cols)]);
+    return edge(min(cell.column + cols, params.cols));
 }
 
 fn cell_top(cell: Cell) -> f32 {
-    return f32(edges[params.cols + 1u + cell.row]);
+    return edge(params.cols + 1u + cell.row);
 }
 
 fn cell_bottom(cell: Cell) -> f32 {
-    return f32(edges[params.cols + 2u + cell.row]);
+    return edge(params.cols + 2u + cell.row);
 }
 
 @vertex
-fn vs_background(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Out {
-    let c = read_cell(instance);
+fn vs_background(
+    @builtin(vertex_index) vertex: u32,
+    @builtin(instance_index) instance: u32,
+    @location(0) record: vec4<u32>,
+) -> Out {
+    let c = read_cell(instance, record);
     if !c.valid || (c.flags & FLAG_BACKGROUND) == 0u {
         return discarded();
     }
@@ -178,12 +202,16 @@ fn vs_background(@builtin(vertex_index) vertex: u32, @builtin(instance_index) in
 
 // Six vertices for the glyph or graphic, six for the double line's gap.
 @vertex
-fn vs_glyph(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Out {
-    let c = read_cell(instance);
+fn vs_glyph(
+    @builtin(vertex_index) vertex: u32,
+    @builtin(instance_index) instance: u32,
+    @location(0) record: vec4<u32>,
+) -> Out {
+    let c = read_cell(instance, record);
     if !c.valid || c.slot == NO_SLOT {
         return discarded();
     }
-    var slot = slots[c.slot];
+    var slot = slot_at(c.slot);
     var color = vec4<f32>(c.fg.rgb, 1.0);
     if (c.flags & FLAG_COLOR_GLYPH) != 0u {
         color = vec4<f32>(1.0);
@@ -193,7 +221,7 @@ fn vs_glyph(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instanc
         if slot.gap == NO_SLOT {
             return discarded();
         }
-        slot = slots[slot.gap];
+        slot = slot_at(slot.gap);
         color = vec4<f32>(c.bg.rgb, 1.0);
     }
     if slot.rect.z == 0u || slot.rect.w == 0u {
@@ -208,8 +236,12 @@ fn vs_glyph(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instanc
 // Six pieces of six vertices: the underline's three, then the strikethrough's.
 // A piece is a run of pixel rows drawn with the line's coverage as alpha.
 @vertex
-fn vs_decoration(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Out {
-    let c = read_cell(instance);
+fn vs_decoration(
+    @builtin(vertex_index) vertex: u32,
+    @builtin(instance_index) instance: u32,
+    @location(0) record: vec4<u32>,
+) -> Out {
+    let c = read_cell(instance, record);
     let piece = vertex / 6u;
     let line = params.decoration[piece];
     var flag = FLAG_UNDERLINE;
