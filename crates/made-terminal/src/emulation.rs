@@ -456,7 +456,8 @@ impl TerminalCore {
         }
         // alacritty_terminal 0.26 moves a scrolled-back view up when a region
         // below the top scrolls, though no line entered history; a view past
-        // history panics when the grid is read. A zero scroll clamps it.
+        // history reads wrapped rows (a debug assertion in debug builds). A
+        // zero scroll clamps it.
         let grid = self.term.grid();
         if grid.display_offset() > grid.history_size() {
             self.term.scroll_display(Scroll::Delta(0));

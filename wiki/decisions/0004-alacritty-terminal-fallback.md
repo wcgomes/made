@@ -20,7 +20,7 @@ Use **`alacritty_terminal` 0.26** as the VT implementation behind Made's `Termin
 
 ## Re-evaluation (2026-12-07)
 
-Kept over `libghostty-vt` by user decision: measured VT parsing is a small share of terminal CPU, the GPU renderer reads only Made's snapshot types, and the core is pure Rust (no Zig toolchain in the build for four targets). Revisit only for grapheme (ZWJ) shaping or Kitty-protocol images. Known core bug worked around in `TerminalCore::feed_at`: a scroll region below the top raises a scrolled-back view past history, which panics when read.
+Kept over `libghostty-vt` by user decision: measured VT parsing is a small share of terminal CPU, the GPU renderer reads only Made's snapshot types, and the core is pure Rust (no Zig toolchain in the build for four targets). Revisit only for grapheme (ZWJ) shaping or Kitty-protocol images. Known core bug worked around in `TerminalCore::feed_at`: a scroll region below the top raises a scrolled-back view past history, which then shows wrapped rows (a debug assertion in debug builds); a view scrolled back partway still drifts up with such scrolls (upstream behavior, not fixed).
 
 ## Evidence
 
