@@ -3,10 +3,10 @@
 #
 # Usage: scripts/perf/terminal-cpu.sh <spinner|stream> <hz> [runs]
 #
-# macOS only (uses `top -l`). Builds the release app, then for each run starts
+# macOS only. Builds the release app, then for each run starts
 # an isolated Made (private HOME and TMPDIR, default window size) whose shell
-# runs scripts/perf/tui_workload.py, waits 6 s, samples `top -l 4 -s 5` and
-# takes the mean of the last three samples. Prints one line per run and the
+# runs scripts/perf/tui_workload.py, waits 6 s, then reads 15 s of instructions,
+# cycles and CPU time with scripts/perf/rusage.py. Prints one line per run and the
 # median of the runs (default 3). Set MADE_PERF_SAMPLE=1 to also save a 5 s
 # `sample` of the last run next to the printed path.
 set -euo pipefail
@@ -30,14 +30,15 @@ for run in $(seq 1 "$runs"); do
     HOME="$work/home" TMPDIR="$work/tmp/" SHELL=/bin/zsh "$app" --workspace "$work/ws" > "$work/app.log" 2>&1 &
     pid=$!
     sleep 6
-    cpu=$(top -l 4 -s 5 -pid "$pid" -stats pid,cpu | awk -v pid="$pid" '$1 == pid { v[n++] = $2 } END { printf "%.1f", (v[1] + v[2] + v[3]) / 3 }')
+    m=$(python3 "$root/scripts/perf/rusage.py" "$pid" 15)
+    cpu=${m##*cpu=}
     if [[ ${MADE_PERF_SAMPLE:-0} == 1 && $run == "$runs" ]]; then
         out="$root/target/perf-sample-$workload-$hz.txt"
         sample "$pid" 5 -file "$out" > /dev/null 2>&1 && echo "sample=$out"
     fi
     kill "$pid"
     wait "$pid" 2> /dev/null || true
-    echo "workload=$workload hz=$hz run=$run cpu=$cpu"
-    results+=("$cpu")
+    echo "workload=$workload hz=$hz run=$run $m"
+    v=${m%% *}; results+=("${v#ginstr_s=}")
 done
-printf '%s\n' "${results[@]}" | sort -n | awk '{ v[n++] = $1 } END { printf "median=%s\n", v[int(n / 2)] }'
+printf '%s\n' "${results[@]}" | sort -n | awk '{ v[n++] = $1 } END { printf "median_ginstr_s=%s\n", v[int(n / 2)] }'
