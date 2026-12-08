@@ -19,3 +19,8 @@ Thumbs.db
 
 # Python bytecode from the CI helper scripts
 __pycache__/
+
+# egui_kittest scratch images next to the reference screens
+crates/made-app/tests/snapshots/**/*.new.png
+crates/made-app/tests/snapshots/**/*.old.png
+crates/made-app/tests/snapshots/**/*.diff.png

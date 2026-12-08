@@ -10,7 +10,6 @@ Automated coverage was observed green on **Linux x64, macOS arm64/x64, and Windo
 | Linux x64 native X11 | CI green 2026-10-28 (build/test); Xvfb smoke | None | **PENDING native UX** | Real WM, pointer/keyboard, IME, clipboard, resize, native home, compositor glass; CI Xvfb is not native X11. |
 | Linux x64 native Wayland | CI green 2026-10-28 (build/test); headless Weston smoke | Weston smoke only | **PENDING native UX** | Native compositor input/IME/clipboard and real OpenCode TUI. |
 | macOS arm64 | CI green 2026-10-28 (build/contract/app smoke) | Manual native check 2026-10-28: window/UI rendered, HudWindow vibrancy applied and visible; windowed/resized/fullscreen. Clipboard image paste user-confirmed 2026-11-01. | **PENDING native UX** | Rendering/vibrancy and clipboard image paste checked; native home, terminal, tabs, cwd, preview, IME/mouse/full clipboard, full UX pass pending. |
-| macOS x64 | CI green 2026-10-28 (build/contract/app smoke) | CI smoke only | **PENDING native UX** | No native run; native backdrop and UI remain compile-checked only. |
 | Windows x64 native/ConPTY | CI green 2026-10-28 (build/contract/PTY/app smoke) | CI smoke only | **PENDING native UX** | Native OpenCode, ConPTY resize, Job Object cleanup, Acrylic (focus-loss solid fallback, resize/drag smoothness), IME/clipboard. WSL is not a substitute. |
 
 ## Shell support
@@ -30,8 +29,8 @@ The shell matrix is a release-blocking gap for v1: the spec names all four suppo
 
 | Capability | Linux Xvfb | Native Linux | macOS | Windows |
 |---|---|---|---|---|
-| In-app glass fallback (Explorer) | Verified | Pending compositor | **Rendered on arm64**; x64 compile-only | Compile-only |
-| Native backdrop | N/A (honest fallback log) | N/A | **Verified on arm64**; x64 compile-only | **Compile-only** (Acrylic on 22H2+; native unverified) |
+| In-app glass fallback (Explorer) | Verified | Pending compositor | **Rendered on arm64** | Compile-only |
+| Native backdrop | N/A (honest fallback log) | N/A | **Verified on arm64** | **Compile-only** (Acrylic on 22H2+; native unverified) |
 | Mint header, 26/24 card-edge header, 215 fallback alpha, tab/close scale per the [UI spec](../../specs/changes/archive/20261029-made-ui-ux-v1/spec.md), splitter fade, scrollbars, picker tree/path chip (picker since replaced by the Open workspace screen) | Headless + temporary Xvfb checks | Pointer/compositor pending | Pointer pending | Pointer pending |
 | Preview roundtrip | Native Xvfb | Pending | Pending | Pending |
 | Diagnostics log rotation, `.1` retention, 0600/0700, bounded lock/refusal, final-exit stderr visibility gap | Verified Linux automated | Pending native lock/reparse check | Pending native lock/reparse check | Pending native lock/reparse check |
@@ -42,7 +41,7 @@ The shell matrix is a release-blocking gap for v1: the spec names all four suppo
 
 ## CI coverage and observed status
 
-Release workflows (`release.yml`, `upgrade-check.yml`) are summarized in [Release and CI](../operations/release-ci.md). Development workflows cover Linux lint/test, four-target build/test, Linux X11/Wayland smoke, macOS arm64/x64 smoke, Windows native smoke, and development artifacts. They can prove compilation, contract tests, window/PTY smoke markers, and artifact assembly. They do **not** prove native UX, real WM/compositor input, native shell hooks, IME/clipboard/mouse/paste, Job Object cleanup, native OpenCode TUI interaction, native backdrop rendering, or hardware-GPU pacing.
+Release workflows (`release.yml`, `upgrade-check.yml`) are summarized in [Release and CI](../operations/release-ci.md). Development workflows cover Linux lint/test, three-target build/test, Linux X11/Wayland smoke, macOS arm64 smoke, Windows native smoke, and development artifacts. They can prove compilation, contract tests, window/PTY smoke markers, and artifact assembly. They do **not** prove native UX, real WM/compositor input, native shell hooks, IME/clipboard/mouse/paste, Job Object cleanup, native OpenCode TUI interaction, native backdrop rendering, or hardware-GPU pacing.
 
 At the 2026-10-28 snapshot, all five workflows were observed green for the CI-stabilization commit: CI (all six jobs), macOS smoke x64/arm64, Windows native smoke, Linux display smoke, and Development artifacts. Green CI proves compilation, contract/PTY tests, window/PTY smoke markers, and artifact assembly; it does not prove the native UX list above, and the packaged layout has not been launched end-to-end. Visual captures are ad hoc validation artifacts and are not committed or maintained in the wiki. See [Release and CI](../operations/release-ci.md) and [v1 evidence](../records/20261026-v1-evidence.md).
 
@@ -62,7 +61,7 @@ Full release acceptance stays blocked until both run and results are recorded.
 ## Release-blocking gaps
 
 - Native Linux X11/Wayland with real desktop input.
-- macOS arm64 full native UX pass; macOS x64 native run, including HudWindow vibrancy.
+- macOS arm64 full native UX pass.
 - Windows x64 native/ConPTY, including Acrylic (focus-loss appearance, resize/drag smoothness; DWM shows a solid fallback when inactive, with Transparency effects off, or in energy saver, while status stays `applied=true`), Job Object cleanup, and native OpenCode.
 - Real zsh/fish/PowerShell cwd runs.
 - Live real-OpenCode switching, worktree removal/indicator, and native session-map focus.

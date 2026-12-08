@@ -102,7 +102,9 @@ def channel(form: str) -> str:
         return "win-x64"
     if form == "appimage":
         return "linux-x64"
-    return "osx-arm64" if platform.machine() == "arm64" else "osx-x64"
+    if platform.machine() != "arm64":
+        sys.exit(f"upgrade-check: no update channel for macOS {platform.machine()}")
+    return "osx-arm64"
 
 
 def wait_for_latest(form: str, latest: str, timeout: float = 600) -> None:

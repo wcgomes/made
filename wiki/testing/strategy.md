@@ -22,7 +22,7 @@ Made's tests are layered: fast domain/model tests, real PTY/bridge integration t
 | App smoke | `cargo run -p made-app -- --smoke-test` | Creates the window, pumps frames, prints `made smoke: OK`, exits. |
 | Session-follow E2E | `tests/e2e/run-session-follow-e2e.sh` | Real window plus synthetic plugin: bridge -> root follow -> explorer. Not real OpenCode evidence. |
 
-CI invokes `cargo test --workspace --locked --no-fail-fast`, so one run reports every failing test binary instead of stopping at the first failure.
+CI runs `cargo nextest run --workspace --profile ci` (config in [`.config/nextest.toml`](../../.config/nextest.toml)) and the doctests with `cargo test --doc`. Each test runs in its own process, so a `static Mutex` in a test file no longer serializes tests; use a nextest test group (`one-at-a-time`) for tests that must run alone. Locally, `cargo nextest run --workspace` took 341 s against 901 s for `cargo test --workspace` (2026-12-07, M4). Run local suites with `env -u BROWSER` when the shell was opened from Made: `launch_env_characterization` goldens fail with `BROWSER` set.
 
 ## Scenario validation
 
@@ -95,12 +95,12 @@ Guard the guard with the non-destructive canary: re-run one helper in a child wh
 ## Current status
 
 - Rust: 658 passed, 0 failed, 2 ignored across 49 binaries on Linux x64 WSL2; fmt/clippy clean.
-- CI: all workflows observed green on Linux, macOS x64/arm64, and Windows x64 at the 2026-10-28 snapshot, including workspace tests, display/native smoke, and development artifacts. This is automated/smoke evidence, not native UX validation.
+- CI: all workflows observed green on Linux, macOS x64/arm64, and Windows x64 at the 2026-10-28 snapshot (macOS x64 was dropped on 2026-12-07), including workspace tests, display/native smoke, and development artifacts. This is automated/smoke evidence, not native UX validation.
 - Release: `release.yml` runs an installed-layout smoke per target and form, and `upgrade-check.yml` updates the previous release in place; the native Grok hook has Rust tests ported 1:1 plus a packaged-hook test with no Python on PATH. Build/CI Python scripts under `.github/scripts` have their own tests. See the [release record](../records/20261106-v0-1-0-release.md).
 - Plugin: 39/39 and typecheck pass.
 - Phase 0: 19/19 gate plus 5/5 supporting against OpenCode v2.1.4.
 - UI/behavior: Linux automated/headless evidence for launch, tabs, preview, Explorer, glass fallback, conditional Explorer glass, and primary/alternate terminal surfaces, picker, bash cwd, deleted-cwd recovery, 10k startup, final software performance, bounded diagnostics-log rotation/retention and previous-log presentation, and the current visual refinements (mint accent, darker 215 fallback clear, card-edge 26/24 header with 42/36 content top, right-side wordmark with 24/18 gaps, `+` after tabs, Sessions/Explorer order, MADE wordmark About trigger and About diagnostics active/animated reveal, workspace-tab states per the [UI spec](../../specs/changes/archive/20261029-made-ui-ux-v1/spec.md), scaled red close, faded splitter, no-outline rows, inline picker tree expansion/keyboard/path chip/minimal scroll, fading scrollbars).
-- Not validated: native Linux desktop, full native macOS UX, and Windows/ConPTY runtime UX (green CI smoke is not native evidence), native log-lock/reparse behavior, final-exit log failure visibility (stderr only), real zsh/fish/PowerShell, live real-OpenCode switching, native IME/clipboard/mouse, hardware-GPU pacing, Windows/macOS x64 native backdrop rendering, Phase 15 post-fix terminal pixel parity, native Explorer tint contrast, packaged artifact launch.
+- Not validated: native Linux desktop, full native macOS UX, and Windows/ConPTY runtime UX (green CI smoke is not native evidence), native log-lock/reparse behavior, final-exit log failure visibility (stderr only), real zsh/fish/PowerShell, live real-OpenCode switching, native IME/clipboard/mouse, hardware-GPU pacing, Windows native backdrop rendering, Phase 15 post-fix terminal pixel parity, native Explorer tint contrast, packaged artifact launch.
 
 Related: [Platform matrix](platform-matrix.md), [CI platform quirks](ci-platform-quirks.md), [Performance](../performance.md), [v1 evidence](../records/20261026-v1-evidence.md).
 

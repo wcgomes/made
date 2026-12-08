@@ -18,13 +18,11 @@ spec.loader.exec_module(assets)
 VELOPACK_OUTPUT = {
     "win-x64": ["Made-win-x64-Setup.exe"],
     "osx-arm64": ["Made-osx-arm64-Setup.pkg", "Made-osx-arm64-Portable.zip"],
-    "osx-x64": ["Made-osx-x64-Setup.pkg", "Made-osx-x64-Portable.zip"],
     "linux-x64": ["Made-linux-x64.AppImage"],
 }
 EXPECTED = {
     "win-x64": ["made-0.2.0-windows-x64-setup.exe"],
     "osx-arm64": ["made-0.2.0-macos-arm64.pkg", "made-0.2.0-macos-arm64.zip"],
-    "osx-x64": ["made-0.2.0-macos-x64.pkg", "made-0.2.0-macos-x64.zip"],
     "linux-x64": ["made-0.2.0-linux-x64.AppImage"],
 }
 
@@ -65,7 +63,7 @@ class ReleaseAssetsTest(unittest.TestCase):
                 self.assertFalse((dest / f"assets.{channel}.json").exists())
                 for name in EXPECTED[channel]:
                     self.assertIn("0.2.0", name)
-        # The four channels never collide in one release folder.
+        # The three channels never collide in one release folder.
         self.assertEqual(len(list(dest.iterdir())), sum(2 + len(v) for v in EXPECTED.values()))
 
     def test_sums_list_every_other_asset_with_a_correct_digest(self) -> None:
@@ -89,10 +87,10 @@ class ReleaseAssetsTest(unittest.TestCase):
         (out / "Made-win-x64-Portable.zip").write_bytes(b"not shipped on Windows")
         with self.assertRaises(SystemExit):
             assets.finish(out, "0.2.0", "win-x64", self.root / "a")
-        out = velopack_out(self.root, "osx-x64")
-        (out / "Made-osx-x64-Portable.zip").unlink()
+        out = velopack_out(self.root, "osx-arm64")
+        (out / "Made-osx-arm64-Portable.zip").unlink()
         with self.assertRaises(SystemExit):
-            assets.finish(out, "0.2.0", "osx-x64", self.root / "b")
+            assets.finish(out, "0.2.0", "osx-arm64", self.root / "b")
 
     def test_a_feed_entry_with_another_version_fails(self) -> None:
         out = velopack_out(self.root, "linux-x64", version="0.1.9")

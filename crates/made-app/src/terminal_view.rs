@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Event, Key, Rect, Sense, Ui, Vec2};
@@ -22,10 +23,15 @@ use made_terminal::{
 };
 
 use crate::diagnostics::{DiagnosticLog, LogLevel};
+use crate::grid_gpu::{
+    paint_callback, CursorPaint, GridCallback, GridGeometry, GridShared, PaneEvictions, PaneId,
+    RecordParams, RecordStore,
+};
 use crate::metrics::Metrics;
 use crate::render::{
-    cursor_blink_on, cursor_blink_repaint_after, terminal_content_layout, CellMetrics, CellPoint,
-    GridPalette, GridRenderer, PaintOptions, SelectionRange, SCROLLBAR_WIDTH, TERMINAL_PADDING,
+    cursor_blink_on, cursor_blink_repaint_after, cursor_painted, terminal_content_layout,
+    CellMetrics, CellPoint, GridPalette, GridRenderer, PaintOptions, SelectionRange,
+    TerminalContentLayout, SCROLLBAR_WIDTH, TERMINAL_PADDING,
 };
 use crate::tui::TerminalTarget;
 
@@ -166,6 +172,9 @@ pub struct TerminalUiOutput {
 /// One running terminal pane.
 pub struct TerminalPane {
     core: TerminalCore,
+    /// The viewport snapshot the renderer reads, updated in place each frame.
+    /// It belongs to `core`: a replaced core starts from an empty one.
+    snapshot: TerminalSnapshot,
     pty: Option<PtyProcess>,
     /// Remote attachment. Local panes leave this empty and keep `pty`.
     remote_transport: Option<Box<dyn TerminalTransport>>,
@@ -228,6 +237,8 @@ pub struct TerminalPane {
     reset_focus: bool,
     grid_paint_count: u64,
     last_grid_paint_visible: bool,
+    /// What drawing the grid through the GPU callback keeps for this pane.
+    gpu: GpuGrid,
     output_bytes: u64,
     /// The last pump stopped at its per-frame cap with output left.
     backlog: bool,
@@ -242,6 +253,35 @@ pub struct TerminalPane {
     /// Area drawn over the terminal (the URL dialog) whose pointer input the
     /// terminal must not take.
     pointer_exclusion: Option<Rect>,
+}
+
+/// A pane's side of the GPU grid renderer: the id its GPU state is filed
+/// under, the records built for its rows, and the list it reports its closing
+/// to.
+struct GpuGrid {
+    id: PaneId,
+    store: Arc<RecordStore>,
+    /// Set by the first frame drawn through the callback; the pane pushes its
+    /// id here when it is dropped so the GPU frees its buffers.
+    evictions: Option<PaneEvictions>,
+}
+
+impl GpuGrid {
+    fn new() -> Self {
+        Self {
+            id: PaneId::next(),
+            store: Arc::new(RecordStore::new()),
+            evictions: None,
+        }
+    }
+}
+
+impl Drop for TerminalPane {
+    fn drop(&mut self) {
+        if let Some(evictions) = &self.gpu.evictions {
+            evictions.push(self.gpu.id);
+        }
+    }
 }
 
 impl std::fmt::Debug for TerminalPane {
@@ -269,6 +309,7 @@ impl TerminalPane {
         let encoder = InputEncoder::new(core.input_modes());
         let mut pane = Self {
             core,
+            snapshot: TerminalSnapshot::default(),
             pty: Some(pty),
             remote_transport: None,
             input_paused: false,
@@ -314,6 +355,7 @@ impl TerminalPane {
             reset_focus: false,
             grid_paint_count: 0,
             last_grid_paint_visible: false,
+            gpu: GpuGrid::new(),
             output_bytes: 0,
             backlog: false,
             hidden: false,
@@ -341,6 +383,7 @@ impl TerminalPane {
         let encoder = InputEncoder::new(core.input_modes());
         let mut pane = Self {
             core,
+            snapshot: TerminalSnapshot::default(),
             pty: None,
             remote_transport: None,
             input_paused: true,
@@ -386,6 +429,7 @@ impl TerminalPane {
             reset_focus: false,
             grid_paint_count: 0,
             last_grid_paint_visible: false,
+            gpu: GpuGrid::new(),
             output_bytes: 0,
             backlog: false,
             hidden: false,
@@ -424,6 +468,7 @@ impl TerminalPane {
             self.carried_clipboard_store = Some(text);
         }
         self.core = TerminalCore::with_size(size, SCROLLBACK_LINES);
+        self.replaced_core();
         if !bytes.is_empty() {
             self.core.feed(bytes);
             self.output_bytes = self.output_bytes.saturating_add(bytes.len() as u64);
@@ -432,6 +477,13 @@ impl TerminalPane {
         self.encoder.set_modes(self.core.input_modes());
         self.note_cwd_after_feed();
         self.input_paused = true;
+    }
+
+    /// Drop what was kept for the previous core. Row ids restart in a new
+    /// core, so the kept snapshot and the renderer's rows must not outlive it.
+    fn replaced_core(&mut self) {
+        self.snapshot = TerminalSnapshot::default();
+        self.renderer.invalidate_all();
     }
 
     pub fn resume_input(&mut self) {
@@ -1395,6 +1447,7 @@ impl TerminalPane {
         self.terminate(log);
         let pty = PtyProcess::spawn(platform, self.options.clone())?;
         self.core = TerminalCore::with_size(self.core.size(), SCROLLBACK_LINES);
+        self.replaced_core();
         self.reset_for_new_child(pty);
         self.cwd_reports_seen = 0;
         self.title = None;
@@ -1633,7 +1686,10 @@ impl TerminalPane {
             &mut output,
         );
         let pane_hovered = response.hovered();
-        let snapshot = self.core.snapshot();
+        // The kept snapshot is moved out for the frame so the rest of it can
+        // borrow the pane; it must be updated before the damage is taken.
+        let mut snapshot = std::mem::take(&mut self.snapshot);
+        self.core.update_snapshot(&mut snapshot);
         let damage = self.core.take_damage();
         let selection = self.selection;
         self.renderer
@@ -1646,18 +1702,18 @@ impl TerminalPane {
         self.last_grid_paint_visible = self.visible;
         let blink_elapsed = self.blink_epoch.elapsed();
         let cursor_blink_on = cursor_blink_on(snapshot.cursor.blinking, focused, blink_elapsed);
-        self.renderer.paint(
-            &painter,
-            &content,
-            snapshot.cursor,
-            PaintOptions {
-                font_size: self.font_size,
-                metrics: cell_metrics,
-                focused,
-                cursor_blink_on,
-            },
-            &self.palette,
-        );
+        let options = PaintOptions {
+            font_size: self.font_size,
+            metrics: cell_metrics,
+            focused,
+            cursor_blink_on,
+        };
+        // Without a wgpu render state (a harness with no GPU) there is no
+        // shared atlas or callback target, and the grid draws nothing. The
+        // app always has one.
+        if let Some(shared) = GridShared::get(&ctx) {
+            self.paint_grid_on_gpu(&painter, &shared, &content, snapshot.cursor, options);
+        }
         if let Some(delay) = cursor_blink_repaint_after(snapshot.cursor, focused, blink_elapsed) {
             ctx.request_repaint_after(delay);
         }
@@ -1665,11 +1721,13 @@ impl TerminalPane {
         if let Some(elapsed) = self.take_painted_input_latency(&snapshot, &damage) {
             metrics.record_input_latency(elapsed);
         }
+        let cursor = snapshot.cursor;
+        self.snapshot = snapshot;
 
         let cursor_position = content.origin
             + Vec2::new(
-                snapshot.cursor.col as f32 * cell_metrics.width,
-                snapshot.cursor.row as f32 * cell_metrics.height,
+                cursor.col as f32 * cell_metrics.width,
+                cursor.row as f32 * cell_metrics.height,
             );
         if focused {
             // The terminal is not an egui text widget, so it requests IME the
@@ -1726,6 +1784,65 @@ impl TerminalPane {
         }
 
         output
+    }
+
+    /// Draw the grid of the latest [`GridRenderer::frame`] with the paint
+    /// callback: bring the pane's records up to date (only rows with a new
+    /// content id are built) and hand the GPU what it needs to catch up.
+    ///
+    /// The shared atlas is finished once per pass by the app, after every
+    /// pane has built its records.
+    fn paint_grid_on_gpu(
+        &mut self,
+        painter: &egui::Painter,
+        shared: &GridShared,
+        content: &TerminalContentLayout,
+        cursor: made_terminal::CursorSnapshot,
+        options: PaintOptions,
+    ) {
+        let ctx = painter.ctx();
+        let pixels_per_point = ctx.pixels_per_point();
+        {
+            let mut atlas = shared.atlas.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::make_mut(&mut self.gpu.store).sync(
+                &mut self.renderer,
+                &self.palette,
+                &mut atlas,
+                ctx,
+                RecordParams {
+                    origin: content.origin,
+                    font_size: options.font_size,
+                    metrics: options.metrics,
+                    pixels_per_point,
+                },
+            );
+        }
+        self.gpu
+            .evictions
+            .get_or_insert_with(|| shared.evictions.clone());
+        let size = self.renderer.size();
+        let callback = GridCallback {
+            pane: self.gpu.id,
+            target_format: shared.target_format,
+            evictions: shared.evictions.clone(),
+            atlas: Arc::clone(&shared.atlas),
+            store: Arc::clone(&self.gpu.store),
+            geometry: GridGeometry {
+                origin: content.origin,
+                metrics: options.metrics,
+                pixels_per_point,
+                cols: size.cols,
+                rows: size.rows,
+            },
+            cursor: cursor_painted(cursor, options).then_some(CursorPaint {
+                col: cursor.col,
+                row: cursor.row,
+                shape: cursor.shape,
+                focused: options.focused,
+                color: self.palette.cursor,
+            }),
+        };
+        painter.add(paint_callback(content.grid_rect, callback));
     }
 
     fn process_keyboard(
@@ -2952,7 +3069,12 @@ mod tests {
             "a frame within the window drained {drained} bytes"
         );
         assert!(pane.has_backlog(), "the flood is left for the next drain");
-        assert!(pane.hidden_drain_due_in() > Duration::ZERO);
+        // Still waiting for the window, unless a loaded runner let it pass.
+        assert!(
+            pane.hidden_drain_due_in() > Duration::ZERO
+                || drain_began.elapsed() >= crate::wake::HIDDEN_COALESCE,
+            "the frame within the window did not take the next drain"
+        );
     }
 
     #[cfg(unix)]

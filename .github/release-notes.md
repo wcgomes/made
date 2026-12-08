@@ -6,7 +6,6 @@ Made {{VERSION}}
 |---|---|
 | Windows 10 (1809 or later) and Windows 11, x64 | `made-{{VERSION}}-windows-x64-setup.exe` |
 | macOS 12 or later, Apple silicon | `made-{{VERSION}}-macos-arm64.pkg` (installer) or `made-{{VERSION}}-macos-arm64.zip` (portable app) |
-| macOS 12 or later, Intel | `made-{{VERSION}}-macos-x64.pkg` (installer) or `made-{{VERSION}}-macos-x64.zip` (portable app) |
 | Linux x64 (glibc 2.35 or later: Ubuntu 22.04, Ubuntu 24.04, current Fedora) | `made-{{VERSION}}-linux-x64.AppImage` |
 
 Nothing else needs to be installed first. OpenCode, Grok Build, OpenSSH and git are optional. Made installs for your user account only and never asks for administrator rights. The other files in this release (`releases.*.json`, `*.nupkg`) are update data used by Made itself.

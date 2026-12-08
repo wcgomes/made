@@ -12,17 +12,17 @@
 //! text: DejaVu Sans Mono or the bundled Iosevka symbols face has each one at
 //! the cell advance, inside the cell.
 
-use eframe::egui::{self, pos2, vec2, Color32, Painter, Pos2, Rect, Stroke};
+use std::cell::RefCell;
+
+use eframe::egui::{pos2, vec2, Color32, Pos2, Rect};
 
 /// One placed piece of a glyph run, in column order.
 #[derive(Clone, Debug)]
 pub(crate) enum Span {
-    /// Ordinary font text covering `cols` columns.
+    /// Ordinary font text.
     Text {
         /// First column.
         col: usize,
-        /// Columns occupied.
-        cols: usize,
         /// Byte start in the run text.
         start: usize,
         /// Byte end in the run text.
@@ -39,25 +39,9 @@ pub(crate) enum Span {
     },
 }
 
-impl Span {
-    /// First column of this span.
-    pub(crate) fn col(&self) -> usize {
-        match self {
-            Span::Text { col, .. } | Span::Graphic { col, .. } => *col,
-        }
-    }
-
-    /// Number of columns this span occupies.
-    pub(crate) fn cols(&self) -> usize {
-        match self {
-            Span::Text { cols, .. } | Span::Graphic { cols, .. } => *cols,
-        }
-    }
-}
-
 /// A terminal-chrome glyph drawn inside one cell.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Graphic {
+pub enum Graphic {
     /// Braille pattern bits, dot 1 in the low bit.
     Braille(u8),
     /// Box-drawing arms.
@@ -75,7 +59,7 @@ pub(crate) enum Graphic {
 
 /// Up to three axis-aligned pieces of a block element.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Fill {
+pub struct Fill {
     rects: [UnitRect; 3],
     len: u8,
 }
@@ -123,7 +107,7 @@ pub(crate) enum Diagonal {
 
 /// The arms of one box-drawing character.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BoxDraw {
+pub struct BoxDraw {
     /// Arm toward the left edge.
     pub(crate) left: LineWeight,
     /// Arm toward the right edge.
@@ -181,7 +165,6 @@ pub(crate) fn layout_spans(start_col: usize, cells: usize, text: &str, wide: boo
             if text_cols > 0 {
                 spans.push(Span::Text {
                     col: text_col,
-                    cols: text_cols,
                     start: text_start.unwrap_or(index),
                     end: text_end,
                 });
@@ -207,7 +190,6 @@ pub(crate) fn layout_spans(start_col: usize, cells: usize, text: &str, wide: boo
     if text_cols > 0 {
         spans.push(Span::Text {
             col: text_col,
-            cols: text_cols,
             start: text_start.unwrap_or(0),
             end: text_end,
         });
@@ -218,18 +200,13 @@ pub(crate) fn layout_spans(start_col: usize, cells: usize, text: &str, wide: boo
 fn span_for(col: usize, cols: usize, start: usize, end: usize, graphic: Option<Graphic>) -> Span {
     match graphic {
         Some(graphic) => Span::Graphic { col, cols, graphic },
-        None => Span::Text {
-            col,
-            cols,
-            start,
-            end,
-        },
+        None => Span::Text { col, start, end },
     }
 }
 
 /// Grid placement for a glyph. Block edges use `origin + index * size`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct GlyphGrid {
+pub struct GlyphGrid {
     /// Top-left of cell (0, 0), in logical points.
     pub origin: Pos2,
     /// First column of this glyph.
@@ -244,12 +221,179 @@ pub(crate) struct GlyphGrid {
     pub height: f32,
 }
 
-/// Draw one geometric glyph inside `rect`.
-///
-/// `rect` is the logical span for font-like marks. Block and shade edges ignore
-/// it and use [`GlyphGrid`], so a neighbor's shared border is the same pixel.
-pub(crate) fn paint_graphic(
-    painter: &Painter,
+/// Where the marks of a geometric glyph go: a recorder for the renderer that
+/// rasterizes them once into its glyph atlas.
+trait Ink {
+    /// Device pixels per logical point of the surface being drawn on.
+    fn pixels_per_point(&self) -> f32;
+    /// A filled rectangle.
+    fn rect(&self, rect: Rect, color: Color32);
+    /// A straight stroke with butt caps.
+    fn line(&self, from: Pos2, to: Pos2, width: f32, color: Color32);
+    /// A filled circle.
+    fn circle(&self, center: Pos2, radius: f32, color: Color32);
+    /// An open polyline stroke.
+    fn path(&self, points: Vec<Pos2>, width: f32, color: Color32);
+}
+
+/// One mark of a geometric glyph, in logical points.
+#[derive(Clone, Debug)]
+pub(crate) enum Mark {
+    /// A filled rectangle.
+    Rect {
+        /// The rectangle.
+        rect: Rect,
+        /// Fill color.
+        color: Color32,
+    },
+    /// A stroke with butt caps.
+    Line {
+        /// Start point.
+        from: Pos2,
+        /// End point.
+        to: Pos2,
+        /// Stroke width.
+        width: f32,
+        /// Stroke color.
+        color: Color32,
+    },
+    /// A filled circle.
+    Circle {
+        /// Center.
+        center: Pos2,
+        /// Radius.
+        radius: f32,
+        /// Fill color.
+        color: Color32,
+    },
+    /// An open polyline stroke.
+    Path {
+        /// The vertices.
+        points: Vec<Pos2>,
+        /// Stroke width.
+        width: f32,
+        /// Stroke color.
+        color: Color32,
+    },
+}
+
+/// An [`Ink`] that keeps what it was given, in drawing order.
+struct Recorder {
+    pixels_per_point: f32,
+    marks: RefCell<Vec<Mark>>,
+}
+
+impl Ink for Recorder {
+    fn pixels_per_point(&self) -> f32 {
+        self.pixels_per_point
+    }
+
+    fn rect(&self, rect: Rect, color: Color32) {
+        self.marks.borrow_mut().push(Mark::Rect { rect, color });
+    }
+
+    fn line(&self, from: Pos2, to: Pos2, width: f32, color: Color32) {
+        self.marks.borrow_mut().push(Mark::Line {
+            from,
+            to,
+            width,
+            color,
+        });
+    }
+
+    fn circle(&self, center: Pos2, radius: f32, color: Color32) {
+        self.marks.borrow_mut().push(Mark::Circle {
+            center,
+            radius,
+            color,
+        });
+    }
+
+    fn path(&self, points: Vec<Pos2>, width: f32, color: Color32) {
+        self.marks.borrow_mut().push(Mark::Path {
+            points,
+            width,
+            color,
+        });
+    }
+}
+
+/// A geometric glyph made of strokes and dots drawn at the cell's own,
+/// unsnapped position (braille, box drawing, the dingbat cross).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MarkGlyph {
+    /// Braille pattern bits.
+    Braille(u8),
+    /// Box-drawing arms.
+    Box(BoxDraw),
+    /// The dingbat cross.
+    Cross,
+}
+
+impl MarkGlyph {
+    /// The mark glyph of `graphic`, or none for a block, shade or square.
+    pub(crate) fn of(graphic: Graphic) -> Option<Self> {
+        match graphic {
+            Graphic::Braille(bits) => Some(Self::Braille(bits)),
+            Graphic::Box(draw) => Some(Self::Box(draw)),
+            Graphic::Cross => Some(Self::Cross),
+            Graphic::Fill(_) | Graphic::Shade(_) | Graphic::Square(_) => None,
+        }
+    }
+
+    fn graphic(self) -> Graphic {
+        match self {
+            Self::Braille(bits) => Graphic::Braille(bits),
+            Self::Box(draw) => Graphic::Box(draw),
+            Self::Cross => Graphic::Cross,
+        }
+    }
+}
+
+/// The marks of `glyph` drawn in the span `rect`, and the clip they are drawn
+/// under, exactly as [`paint_graphic`] draws them. Lines in `fg` are the ink;
+/// lines in `bg` are the gap of a double line, which is drawn over the ink.
+/// `fg` and `bg` must differ.
+pub(crate) fn graphic_marks(
+    glyph: MarkGlyph,
+    rect: Rect,
+    pixels_per_point: f32,
+    fg: Color32,
+    bg: Color32,
+) -> (Rect, Vec<Mark>) {
+    let graphic = glyph.graphic();
+    let recorder = Recorder {
+        pixels_per_point,
+        marks: RefCell::new(Vec::new()),
+    };
+    let grid = GlyphGrid {
+        origin: rect.min,
+        col: 0,
+        row: 0,
+        cols: 1,
+        width: rect.width(),
+        height: rect.height(),
+    };
+    draw_graphic(&recorder, rect, grid, graphic, fg, bg);
+    let clip = graphic_clip(graphic, rect, pixels_per_point).unwrap_or(rect);
+    (clip, recorder.marks.into_inner())
+}
+
+/// What a geometric glyph is clipped to, if anything. Marks stay inside the
+/// cell (a box arm may reach 0.75 pt past it so neighbors join); blocks and
+/// shades are exact device-pixel rectangles and need none.
+pub(crate) fn graphic_clip(graphic: Graphic, rect: Rect, pixels_per_point: f32) -> Option<Rect> {
+    match graphic {
+        Graphic::Braille(_) | Graphic::Cross => Some(rect),
+        Graphic::Box(_) => Some(rect.expand(0.75)),
+        Graphic::Fill(_) | Graphic::Shade(_) => None,
+        Graphic::Square(_) => Some(snap_rect(rect, pixels_per_point)),
+    }
+}
+
+/// The marks a geometric glyph is made of, drawn to any [`Ink`].
+fn draw_graphic(
+    ink: &impl Ink,
     rect: Rect,
     grid: GlyphGrid,
     graphic: Graphic,
@@ -257,32 +401,54 @@ pub(crate) fn paint_graphic(
     bg: Color32,
 ) {
     match graphic {
-        Graphic::Braille(bits) => {
-            let painter = painter.with_clip_rect(rect);
-            paint_braille(&painter, rect, bits, fg);
+        Graphic::Braille(bits) => paint_braille(ink, rect, bits, fg),
+        Graphic::Box(draw) => paint_box(ink, rect, draw, fg, bg),
+        Graphic::Fill(_) | Graphic::Shade(_) | Graphic::Square(_) => {
+            if let Some(pieces) = graphic_pieces(grid, rect, graphic, ink.pixels_per_point()) {
+                for piece in pieces.rects {
+                    ink.rect(piece, fg.gamma_multiply(pieces.alpha));
+                }
+            }
         }
-        Graphic::Box(draw) => {
-            let painter = painter.with_clip_rect(rect.expand(0.75));
-            paint_box(&painter, rect, draw, fg, bg);
-        }
-        Graphic::Fill(fill) => paint_fill(painter, grid, fill, fg),
-        Graphic::Shade(alpha) => {
-            let ppp = painter.pixels_per_point();
-            painter.rect_filled(
-                fill_piece_rect(grid, FULL_CELL, ppp),
-                0.0,
-                fg.gamma_multiply(alpha.clamp(0.0, 1.0)),
-            );
-        }
-        Graphic::Cross => {
-            let painter = painter.with_clip_rect(rect);
-            paint_cross(&painter, rect, fg);
-        }
-        Graphic::Square(scale) => {
-            let ppp = painter.pixels_per_point();
-            let painter = painter.with_clip_rect(snap_rect(rect, ppp));
-            painter.rect_filled(snap_rect(centered_square(rect, scale), ppp), 0.0, fg);
-        }
+        Graphic::Cross => paint_cross(ink, rect, fg),
+    }
+}
+
+/// The device-pixel rectangles a block, shade or square is made of. Their
+/// edges are snapped from the absolute grid position, so neighbors share them;
+/// a square is not yet clipped to its snapped cell.
+pub(crate) struct Pieces {
+    /// Rectangles in logical points, each edge on a device pixel.
+    pub(crate) rects: Vec<Rect>,
+    /// Opacity of the fill, 0-1.
+    pub(crate) alpha: f32,
+}
+
+/// The pieces of `graphic`, or none when it is made of marks.
+pub(crate) fn graphic_pieces(
+    grid: GlyphGrid,
+    rect: Rect,
+    graphic: Graphic,
+    pixels_per_point: f32,
+) -> Option<Pieces> {
+    match graphic {
+        Graphic::Fill(fill) => Some(Pieces {
+            rects: fill
+                .rects()
+                .iter()
+                .map(|unit| fill_piece_rect(grid, *unit, pixels_per_point))
+                .collect(),
+            alpha: 1.0,
+        }),
+        Graphic::Shade(alpha) => Some(Pieces {
+            rects: vec![fill_piece_rect(grid, FULL_CELL, pixels_per_point)],
+            alpha: alpha.clamp(0.0, 1.0),
+        }),
+        Graphic::Square(scale) => Some(Pieces {
+            rects: vec![snap_rect(centered_square(rect, scale), pixels_per_point)],
+            alpha: 1.0,
+        }),
+        Graphic::Braille(_) | Graphic::Box(_) | Graphic::Cross => None,
     }
 }
 
@@ -328,16 +494,16 @@ fn is_cross(ch: char) -> bool {
     matches!(ch, '\u{2715}' | '\u{2716}')
 }
 
-fn paint_cross(painter: &Painter, rect: Rect, fg: Color32) {
+fn paint_cross(ink: &impl Ink, rect: Rect, fg: Color32) {
     let inset_x = rect.width() * 0.28;
     let inset_y = rect.height() * 0.32;
     let top = rect.top() + inset_y;
     let bottom = rect.bottom() - inset_y;
     let left = rect.left() + inset_x;
     let right = rect.right() - inset_x;
-    let stroke = Stroke::new(stroke_width(rect).clamp(1.0, 2.0), fg);
-    painter.line_segment([pos2(left, top), pos2(right, bottom)], stroke);
-    painter.line_segment([pos2(right, top), pos2(left, bottom)], stroke);
+    let width = stroke_width(rect).clamp(1.0, 2.0);
+    ink.line(pos2(left, top), pos2(right, bottom), width, fg);
+    ink.line(pos2(right, top), pos2(left, bottom), width, fg);
 }
 
 fn braille_bits(ch: char) -> Option<u8> {
@@ -364,7 +530,7 @@ pub(crate) fn is_attached(ch: char) -> bool {
     )
 }
 
-fn paint_braille(painter: &Painter, rect: Rect, bits: u8, fg: Color32) {
+fn paint_braille(ink: &impl Ink, rect: Rect, bits: u8, fg: Color32) {
     if bits == 0 {
         return;
     }
@@ -393,7 +559,7 @@ fn paint_braille(painter: &Painter, rect: Rect, bits: u8, fg: Color32) {
             rect.left() + (*col + 0.5) * slot_w,
             rect.top() + (*row + 0.5) * slot_h,
         );
-        painter.circle_filled(center, radius, fg);
+        ink.circle(center, radius, fg);
     }
 }
 
@@ -401,13 +567,6 @@ fn paint_braille(painter: &Painter, rect: Rect, bits: u8, fg: Color32) {
 /// edge gap is at least the diameter and antialiasing does not join the dots.
 fn braille_radius(slot_w: f32, slot_h: f32) -> f32 {
     slot_w.min(slot_h) * 0.25
-}
-
-fn paint_fill(painter: &Painter, grid: GlyphGrid, fill: Fill, fg: Color32) {
-    let ppp = painter.pixels_per_point();
-    for unit in fill.rects() {
-        painter.rect_filled(fill_piece_rect(grid, *unit, ppp), 0.0, fg);
-    }
 }
 
 const FULL_CELL: UnitRect = UnitRect {
@@ -475,18 +634,18 @@ fn fill_piece_rect(grid: GlyphGrid, unit: UnitRect, pixels_per_point: f32) -> Re
     )
 }
 
-fn paint_box(painter: &Painter, rect: Rect, draw: BoxDraw, fg: Color32, bg: Color32) {
+fn paint_box(ink: &impl Ink, rect: Rect, draw: BoxDraw, fg: Color32, bg: Color32) {
     if draw.arc {
-        paint_arc(painter, rect, draw, fg);
+        paint_arc(ink, rect, draw, fg);
         return;
     }
     if draw.diagonal != Diagonal::None {
-        paint_diagonal(painter, rect, draw.diagonal, fg);
+        paint_diagonal(ink, rect, draw.diagonal, fg);
         return;
     }
-    paint_arms(painter, rect, draw, fg, bg, false);
+    paint_arms(ink, rect, draw, fg, bg, false);
     if is_double(draw.left) || is_double(draw.right) || is_double(draw.up) || is_double(draw.down) {
-        paint_arms(painter, rect, draw, fg, bg, true);
+        paint_arms(ink, rect, draw, fg, bg, true);
     }
 }
 
@@ -494,11 +653,11 @@ fn is_double(weight: LineWeight) -> bool {
     weight == LineWeight::Double
 }
 
-fn paint_arms(painter: &Painter, rect: Rect, draw: BoxDraw, fg: Color32, bg: Color32, punch: bool) {
+fn paint_arms(ink: &impl Ink, rect: Rect, draw: BoxDraw, fg: Color32, bg: Color32, punch: bool) {
     let light = stroke_width(rect);
     let center = rect.center();
     paint_axis(
-        painter,
+        ink,
         rect,
         center,
         draw.left,
@@ -511,7 +670,7 @@ fn paint_arms(painter: &Painter, rect: Rect, draw: BoxDraw, fg: Color32, bg: Col
         punch,
     );
     paint_axis(
-        painter,
+        ink,
         rect,
         center,
         draw.up,
@@ -527,7 +686,7 @@ fn paint_arms(painter: &Painter, rect: Rect, draw: BoxDraw, fg: Color32, bg: Col
 
 #[allow(clippy::too_many_arguments)]
 fn paint_axis(
-    painter: &Painter,
+    ink: &impl Ink,
     rect: Rect,
     center: Pos2,
     toward_min: LineWeight,
@@ -549,7 +708,7 @@ fn paint_axis(
             (pos2(center.x, rect.top()), pos2(center.x, rect.bottom()))
         };
         paint_segment(
-            painter,
+            ink,
             nudge_edge(rect, start),
             nudge_edge(rect, end),
             toward_min,
@@ -568,7 +727,7 @@ fn paint_axis(
             pos2(center.x, rect.top())
         };
         paint_segment(
-            painter,
+            ink,
             center,
             nudge_edge(rect, end),
             toward_min,
@@ -586,7 +745,7 @@ fn paint_axis(
             pos2(center.x, rect.bottom())
         };
         paint_segment(
-            painter,
+            ink,
             center,
             nudge_edge(rect, end),
             toward_max,
@@ -601,7 +760,7 @@ fn paint_axis(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_segment(
-    painter: &Painter,
+    ink: &impl Ink,
     start: Pos2,
     end: Pos2,
     weight: LineWeight,
@@ -613,7 +772,7 @@ fn paint_segment(
 ) {
     if punch {
         if weight == LineWeight::Double {
-            painter.line_segment([start, end], Stroke::new(light, bg));
+            ink.line(start, end, light, bg);
         }
         return;
     }
@@ -624,7 +783,7 @@ fn paint_segment(
             let from = f32::from(index) * 2.0 / parts;
             let to = (f32::from(index) * 2.0 + 1.0) / parts;
             paint_solid(
-                painter,
+                ink,
                 start + delta * from,
                 start + delta * to,
                 weight,
@@ -634,11 +793,11 @@ fn paint_segment(
         }
         return;
     }
-    paint_solid(painter, start, end, weight, light, fg);
+    paint_solid(ink, start, end, weight, light, fg);
 }
 
 fn paint_solid(
-    painter: &Painter,
+    ink: &impl Ink,
     start: Pos2,
     end: Pos2,
     weight: LineWeight,
@@ -651,10 +810,10 @@ fn paint_solid(
         LineWeight::Heavy => (light * 2.0).max(light + 1.0),
         LineWeight::Double => light * 3.0,
     };
-    painter.line_segment([start, end], Stroke::new(width, fg));
+    ink.line(start, end, width, fg);
 }
 
-fn paint_arc(painter: &Painter, rect: Rect, draw: BoxDraw, fg: Color32) {
+fn paint_arc(ink: &impl Ink, rect: Rect, draw: BoxDraw, fg: Color32) {
     let rx = rect.width() * 0.5;
     let ry = rect.height() * 0.5;
     // Screen angles: 0 is +x, and positive sine points down.
@@ -691,23 +850,20 @@ fn paint_arc(painter: &Painter, rect: Rect, draw: BoxDraw, fg: Color32) {
     if let Some(last) = points.last_mut() {
         *last = nudge_edge(rect, *last);
     }
-    painter.add(egui::epaint::PathShape::line(
-        points,
-        Stroke::new(stroke_width(rect), fg),
-    ));
+    ink.path(points, stroke_width(rect), fg);
 }
 
-fn paint_diagonal(painter: &Painter, rect: Rect, diagonal: Diagonal, fg: Color32) {
-    let stroke = Stroke::new(stroke_width(rect), fg);
+fn paint_diagonal(ink: &impl Ink, rect: Rect, diagonal: Diagonal, fg: Color32) {
+    let width = stroke_width(rect);
     let top_left = nudge_edge(rect, rect.left_top());
     let top_right = nudge_edge(rect, rect.right_top());
     let bottom_left = nudge_edge(rect, rect.left_bottom());
     let bottom_right = nudge_edge(rect, rect.right_bottom());
     if matches!(diagonal, Diagonal::Forward | Diagonal::Cross) {
-        painter.line_segment([top_right, bottom_left], stroke);
+        ink.line(top_right, bottom_left, width, fg);
     }
     if matches!(diagonal, Diagonal::Back | Diagonal::Cross) {
-        painter.line_segment([top_left, bottom_right], stroke);
+        ink.line(top_left, bottom_right, width, fg);
     }
 }
 
@@ -1087,6 +1243,8 @@ fn block_graphic(ch: char) -> Option<Graphic> {
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui;
+
     use super::*;
 
     fn near(left: f32, right: f32) -> bool {
@@ -1200,13 +1358,12 @@ mod tests {
         assert!(matches!(
             spans[0],
             Span::Graphic {
+                col: 4,
+                cols: 1,
                 graphic: Graphic::Cross,
-                ..
             }
         ));
-        assert_eq!(spans[0].col(), 4);
-        assert_eq!(spans[0].cols(), 1);
-        assert_eq!(spans[1].col(), 5);
+        assert!(matches!(spans[1], Span::Text { col: 5, .. }));
         assert!(matches!(classify('\u{2716}'), Some(Graphic::Cross)));
     }
 
@@ -1215,15 +1372,18 @@ mod tests {
         let spans = layout_spans(0, 2, "╭A", false);
 
         assert_eq!(spans.len(), 2);
-        assert_eq!(spans[0].col(), 0);
-        assert_eq!(spans[0].cols(), 1);
-        assert!(matches!(spans[0], Span::Graphic { .. }));
-        assert_eq!(spans[1].col(), 1);
-        assert_eq!(spans[1].cols(), 1);
-        assert!(spans[0].col() + spans[0].cols() <= spans[1].col());
+        assert!(matches!(
+            spans[0],
+            Span::Graphic {
+                col: 0,
+                cols: 1,
+                ..
+            }
+        ));
         assert!(matches!(
             spans[1],
             Span::Text {
+                col: 1,
                 start: 3,
                 end: 4,
                 ..
@@ -1236,7 +1396,14 @@ mod tests {
         let spans = layout_spans(0, 2, "a\u{0301}b", false);
 
         assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].cols(), 2);
+        assert!(matches!(
+            spans[0],
+            Span::Text {
+                col: 0,
+                start: 0,
+                end: 4
+            }
+        ));
     }
 
     #[test]
@@ -1460,14 +1627,7 @@ mod tests {
             assert!(classify(ch).is_none(), "{ch} is font text");
             let spans = layout_spans(3, 1, &ch.to_string(), false);
             assert!(
-                matches!(
-                    spans[..],
-                    [Span::Text {
-                        col: 3,
-                        cols: 1,
-                        ..
-                    }]
-                ),
+                matches!(spans[..], [Span::Text { col: 3, .. }]),
                 "{ch} keeps its one cell"
             );
         }

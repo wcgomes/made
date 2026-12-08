@@ -343,7 +343,6 @@ pub enum ErrorCode {
 pub enum RemoteTarget {
     LinuxX64,
     LinuxArm64,
-    MacosX64,
     MacosArm64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

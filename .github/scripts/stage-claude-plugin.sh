@@ -20,7 +20,7 @@ out="${3:?output directory required}"
 
 hook_name="made-claude-status"
 case "$target" in
-  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-apple-darwin|aarch64-apple-darwin) ;;
+  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;;
   x86_64-pc-windows-msvc) hook_name="made-claude-status.exe" ;;
   *)
     echo "unsupported claude-code-made target: $target" >&2

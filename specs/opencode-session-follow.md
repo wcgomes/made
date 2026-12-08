@@ -586,13 +586,13 @@ Made MUST bound the app-generated PNGs kept under `clipboard-images/`. After eac
 
 ### Requirement: Cross-Platform Delivery
 
-Made MUST build from one source tree for macOS arm64, macOS x64, Linux x64 on X11 and Wayland, and Windows x64 using the native OpenCode v2 distribution. Platform-specific behavior MUST be isolated so the observable workflow is the same on every supported platform. The UI structure and responsive presentation are owned by the UI spec. The window frame is the one deliberate per-OS difference: the native macOS traffic lights over the integrated title bar versus the app-drawn Windows and Linux caption buttons (`Integrated Window Title Bar` in the UI spec); every panel, workflow and session-follow behavior stays the same. CI MUST produce development artifacts for every supported target.
+Made MUST build from one source tree for macOS arm64, Linux x64 on X11 and Wayland, and Windows x64 using the native OpenCode v2 distribution. Platform-specific behavior MUST be isolated so the observable workflow is the same on every supported platform. The UI structure and responsive presentation are owned by the UI spec. The window frame is the one deliberate per-OS difference: the native macOS traffic lights over the integrated title bar versus the app-drawn Windows and Linux caption buttons (`Integrated Window Title Bar` in the UI spec); every panel, workflow and session-follow behavior stays the same. CI MUST produce development artifacts for every supported target.
 
 #### Scenario: CI builds all targets
 
 - Given the main branch
 - When CI runs
-- Then it produces development artifacts for macOS arm64, macOS x64, Linux x64, and Windows x64
+- Then it produces development artifacts for macOS arm64, Linux x64, and Windows x64
 
 #### Scenario: Linux X11 and Wayland
 
@@ -608,9 +608,9 @@ Made MUST build from one source tree for macOS arm64, macOS x64, Linux x64 on X1
 
 #### Scenario: macOS
 
-- Given a macOS build for arm64 and x64
+- Given a macOS build for arm64
 - When the user runs OpenCode v2
-- Then the terminal and session follow work on both architectures
+- Then the terminal and session follow work
 
 #### Scenario: No per-OS UI rewrite
 

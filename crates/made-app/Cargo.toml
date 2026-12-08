@@ -30,6 +30,15 @@ eframe = { version = "0.37", default-features = false, features = [
     "clipboard",
 ] }
 
+# Cell graphics (box lines, braille dots, crosses) are rasterized once on the CPU
+# into the terminal glyph atlas. The version is the one `epaint` already links
+# for its glyph rasterizer, with only the pipeline the atlas needs.
+vello_cpu = { version = "0.2.0", default-features = false, features = ["std", "u8_pipeline"] }
+
+# Cell records and the GPU's uniforms are plain structs written to buffers as
+# bytes. egui-wgpu already links it.
+bytemuck = { version = "1", features = ["derive"] }
+
 # Explorer icons are embedded SVGs decoded through egui's image pipeline. Only
 # the SVG loader is enabled; no file, HTTP, or raster loader is ever installed.
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
@@ -48,4 +57,6 @@ serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"
+egui_system_font_provider = "0.37"
+egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }
 tungstenite = "0.30"

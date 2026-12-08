@@ -25,6 +25,7 @@ pub mod file_view_label;
 pub mod git_discard_view;
 pub mod git_sync;
 pub mod git_sync_view;
+pub mod grid_gpu;
 pub mod integration_status;
 pub mod integrations;
 #[cfg(test)]
@@ -79,9 +80,7 @@ pub use integration_status::{
     StatusChange, StatusReason, V1_SCOPE,
 };
 pub use metrics::{BudgetStatus, Metrics, PerformanceReport};
-pub use render::{
-    paint_grid, CellMetrics, CellPoint, GridPalette, GridRenderer, PaintOptions, SelectionRange,
-};
+pub use render::{CellMetrics, CellPoint, GridPalette, GridRenderer, PaintOptions, SelectionRange};
 pub use sanitize::{sanitize_copy_text, sanitize_display, sanitize_log_text, sanitize_text};
 pub use session_focus::{
     FocusError, FocusErrorKind, FocusOutcome, FocusSink, FocusUpdate, PendingFocus,

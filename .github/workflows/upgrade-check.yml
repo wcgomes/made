@@ -67,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, macos-15, macos-15-intel, ubuntu-24.04]
+        os: [windows-2025, macos-15, ubuntu-24.04]
         form: [setup, pkg, zip, appimage]
         automatic: ["on", "off"]
         exclude:
@@ -76,8 +76,6 @@ jobs:
           - { os: windows-2025, form: appimage }
           - { os: macos-15, form: setup }
           - { os: macos-15, form: appimage }
-          - { os: macos-15-intel, form: setup }
-          - { os: macos-15-intel, form: appimage }
           - { os: ubuntu-24.04, form: setup }
           - { os: ubuntu-24.04, form: pkg }
           - { os: ubuntu-24.04, form: zip }
@@ -99,8 +97,6 @@ jobs:
             windows-2025/setup) pattern="made-$version-windows-x64-setup.exe" ;;
             macos-15/pkg) pattern="made-$version-macos-arm64.pkg" ;;
             macos-15/zip) pattern="made-$version-macos-arm64.zip" ;;
-            macos-15-intel/pkg) pattern="made-$version-macos-x64.pkg" ;;
-            macos-15-intel/zip) pattern="made-$version-macos-x64.zip" ;;
             ubuntu-24.04/appimage) pattern="made-$version-linux-x64.AppImage" ;;
           esac
           gh release download "$PREVIOUS" --repo wcgomes/made --pattern "$pattern" --dir previous

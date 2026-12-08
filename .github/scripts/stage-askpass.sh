@@ -9,7 +9,7 @@ set -euo pipefail
 
 target="${TARGET:?TARGET required}"
 case "$target" in
-  x86_64-unknown-linux-gnu|x86_64-apple-darwin|aarch64-apple-darwin|x86_64-pc-windows-msvc) ;;
+  x86_64-unknown-linux-gnu|aarch64-apple-darwin|x86_64-pc-windows-msvc) ;;
   *)
     echo "no desktop askpass target for $target" >&2
     exit 1

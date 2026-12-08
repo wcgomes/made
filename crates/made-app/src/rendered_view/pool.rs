@@ -150,9 +150,14 @@ mod tests {
         let pool = Arc::new(Pool::new("test-pool", 1));
         let (release, hold) = mpsc::channel::<()>();
         let (sender, done) = mpsc::channel();
+        let (started, running) = mpsc::channel();
         Pool::submit(&pool, 0, move || {
+            started.send(()).unwrap();
             hold.recv_timeout(WAIT).unwrap();
         });
+        // The only worker must hold job 0 before the others queue, or it
+        // could take one of them first.
+        running.recv_timeout(WAIT).unwrap();
         for (owner, value) in [(1, "stale"), (2, "closed"), (3, "other"), (1, "newest")] {
             let sender = sender.clone();
             Pool::submit(&pool, owner, move || sender.send(value).unwrap());

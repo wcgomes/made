@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble four remote companions, the hash manifest, and native askpass.
+"""Assemble three remote companions, the hash manifest, and native askpass.
 
 Missing, empty, oversized, or hash-mismatched artifacts fail this process.
 Nothing here downloads a companion. Callers must already have the build
@@ -19,7 +19,6 @@ from pathlib import Path
 TARGETS = (
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
-    "x86_64-apple-darwin",
     "aarch64-apple-darwin",
 )
 FILES = (

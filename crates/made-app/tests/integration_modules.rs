@@ -230,7 +230,7 @@ mod neutrality {
     /// markers, nested regions included). Widening a region changes the
     /// count and shows in the diff of this list.
     const EXEMPT_LINE_COUNTS: &[(&str, usize)] = &[
-        ("app.rs", 746),
+        ("app.rs", 745),
         ("diagnostics.rs", 228),
         ("tui.rs", 40),
         ("ui.rs", 51),

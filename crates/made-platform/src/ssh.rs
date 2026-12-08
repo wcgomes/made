@@ -85,7 +85,7 @@ impl SshCommand {
 // non-interactive ssh command never reads); claude is PATH-only
 // (SSH-09/SSH-10/SSH-11); no interpreter is looked up.
 const PROBE: &str = r#"sh -c 'set -eu; oldifs=$IFS; IFS=:; safe=""; for p in $PATH; do case "$p" in /*) safe=${safe:+$safe:}$p;; esac; done; IFS=$oldifs; PATH=$safe; export PATH; printf "MADE-PROBE-1\n"; uname -s; uname -m; opencode=$(command -v opencode || :); for p in "$HOME/.opencode/bin/opencode" "$HOME/.local/bin/opencode" "$HOME/.cargo/bin/opencode"; do test -x "$p" && { opencode=$p; break; }; done; printf "%s\n" "$opencode"; grok=$(command -v grok || :); for p in "$HOME/.grok/bin/grok" "$HOME/.local/bin/grok" "$HOME/.cargo/bin/grok"; do test -n "$grok" && break; test -x "$p" && { grok=$p; break; }; done; printf "%s\n" "$grok"; claude=$(command -v claude || :); printf "%s\n" "$claude"'"#;
-const COMPANION: &str = r#"sh -c 'set -eu; IFS= read -r version; IFS= read -r target; case "$version" in ""|.|..|*[!a-zA-Z0-9._-]*) exit 64;; esac; case "$target" in x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-apple-darwin|aarch64-apple-darwin) ;; *) exit 65;; esac; case $(uname -s) in Darwin) root="$HOME/Library/Application Support/Made";; Linux) case ${XDG_DATA_HOME-} in /*) root="$XDG_DATA_HOME/made";; *) root="$HOME/.local/share/made";; esac;; *) exit 65;; esac; exec "$root/remote/$version/$target/made-remote" --stdio'"#;
+const COMPANION: &str = r#"sh -c 'set -eu; IFS= read -r version; IFS= read -r target; case "$version" in ""|.|..|*[!a-zA-Z0-9._-]*) exit 64;; esac; case "$target" in x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;; *) exit 65;; esac; case $(uname -s) in Darwin) root="$HOME/Library/Application Support/Made";; Linux) case ${XDG_DATA_HOME-} in /*) root="$XDG_DATA_HOME/made";; *) root="$HOME/.local/share/made";; esac;; *) exit 65;; esac; exec "$root/remote/$version/$target/made-remote" --stdio'"#;
 // Automatic Grok plugin install: identical version/target/root/stdin
 // discipline, but the staged companion starts in its `--install-grok-plugin`
 // mode. Registering this command never runs it; a caller spawns it only after
@@ -93,7 +93,7 @@ const COMPANION: &str = r#"sh -c 'set -eu; IFS= read -r version; IFS= read -r ta
 // remote grok detection found grok, and the companion owns the official
 // `grok plugin install` invocation. Everything after the two
 // header lines is forwarded to the companion's stdin.
-const GROK_PLUGIN_INSTALL: &str = r#"sh -c 'set -eu; IFS= read -r version; IFS= read -r target; case "$version" in ""|.|..|*[!a-zA-Z0-9._-]*) exit 64;; esac; test ${#version} -le 128 || exit 64; case "$target" in x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-apple-darwin|aarch64-apple-darwin) ;; *) exit 65;; esac; case $(uname -s) in Darwin) root="$HOME/Library/Application Support/Made";; Linux) case ${XDG_DATA_HOME-} in /*) root="$XDG_DATA_HOME/made";; *) root="$HOME/.local/share/made";; esac;; *) exit 65;; esac; exec "$root/remote/$version/$target/made-remote" --install-grok-plugin'"#;
+const GROK_PLUGIN_INSTALL: &str = r#"sh -c 'set -eu; IFS= read -r version; IFS= read -r target; case "$version" in ""|.|..|*[!a-zA-Z0-9._-]*) exit 64;; esac; test ${#version} -le 128 || exit 64; case "$target" in x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;; *) exit 65;; esac; case $(uname -s) in Darwin) root="$HOME/Library/Application Support/Made";; Linux) case ${XDG_DATA_HOME-} in /*) root="$XDG_DATA_HOME/made";; *) root="$HOME/.local/share/made";; esac;; *) exit 65;; esac; exec "$root/remote/$version/$target/made-remote" --install-grok-plugin'"#;
 
 // First-install bootstrap does not assume an executable already exists. Exactly
 // fourteen allowlisted files, length-delimited stdin, remote checksum
@@ -115,7 +115,7 @@ case "$consent" in consent-v1) update=0;; consent-v2-update) update=1;; *) exit 
 IFS= read -r version; IFS= read -r target
 case "$version" in ""|.|..|*[!a-zA-Z0-9._-]*) exit 64;; esac
 test ${#version} -le 128 || exit 64
-case "$target" in x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-apple-darwin|aarch64-apple-darwin) ;; *) exit 65;; esac
+case "$target" in x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;; *) exit 65;; esac
 case "$HOME" in /*) ;; *) exit 65;; esac
 case $(uname -s) in
 Darwin) root="$HOME/Library/Application Support/Made"; statmode=bsd;;
@@ -123,7 +123,7 @@ Linux) case ${XDG_DATA_HOME-} in /*) root="$XDG_DATA_HOME/made";; *) root="$HOME
 *) exit 65;; esac
 case $(uname -s):$(uname -m) in
  Linux:x86_64) native=x86_64-unknown-linux-gnu;; Linux:aarch64) native=aarch64-unknown-linux-gnu;;
- Darwin:x86_64) native=x86_64-apple-darwin;; Darwin:arm64) native=aarch64-apple-darwin;; *) exit 65;; esac
+ Darwin:arm64) native=aarch64-apple-darwin;; *) exit 65;; esac
 test "$target" = "$native" || exit 65
 if test "$statmode" = gnu; then
  libc=$(getconf GNU_LIBC_VERSION) || exit 65; libc=${libc##* }; major=${libc%%.*}; minor=${libc#*.}; minor=${minor%%.*}
@@ -432,10 +432,7 @@ pub fn companion_header(version: &str, target: &str) -> io::Result<Vec<u8>> {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         || !matches!(
             target,
-            "x86_64-unknown-linux-gnu"
-                | "aarch64-unknown-linux-gnu"
-                | "x86_64-apple-darwin"
-                | "aarch64-apple-darwin"
+            "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "aarch64-apple-darwin"
         )
     {
         return Err(io::ErrorKind::InvalidInput.into());

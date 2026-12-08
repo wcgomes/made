@@ -19,11 +19,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The four delivery targets from the change spec. The triples are the
+/// The three delivery targets from the change spec. The triples are the
 /// identifiers used by CI and documented in `README.md`.
 const SUPPORTED_TARGETS: &[&str] = &[
     "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
     "x86_64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc",
 ];
@@ -408,11 +407,7 @@ fn supported_targets_are_documented_and_covered_by_ci() {
             "README.md must document the {phrase} delivery constraint"
         );
     }
-    for phrase in [
-        "macOS arm64/x64",
-        "Linux x64 on X11 and Wayland",
-        "Windows x64",
-    ] {
+    for phrase in ["macOS arm64", "Linux x64 on X11 and Wayland", "Windows x64"] {
         assert!(
             architecture.contains(phrase),
             "wiki/architecture.md must document {phrase}"

@@ -2,7 +2,7 @@
 //! signal setup as before.
 //!
 //! A forked child of a multithreaded process runs libSystem's atfork handlers,
-//! which can trap (`os_once_t is corrupt`, `Illegal instruction: 4` on Intel)
+//! which can trap (`os_once_t is corrupt`, `Illegal instruction: 4` on x86_64 macOS)
 //! when another thread was inside a one-time libSystem initialization at the
 //! fork. `posix_spawn` runs no atfork handlers.
 //!

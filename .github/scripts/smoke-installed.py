@@ -9,9 +9,9 @@ AppImage marked executable), then fails on any miss:
 
 - `--version` reports the release version;
 - `--smoke-test` passes and its markers report the installed OpenCode plugin,
-  a present `made-grok-status`, all four companions, askpass, updates disabled,
+  a present `made-grok-status`, all three companions, askpass, updates disabled,
   `update_repo=wcgomes/made` and no test-only update seam;
-- the four `remote/<target>` trees match `remote/manifest.json` hashes, each
+- the three `remote/<target>` trees match `remote/manifest.json` hashes, each
   with the 14-artifact companion set and an executable staged Claude Code hook;
 - `plugins/grok-made` holds an executable `made-grok-status` and no Python file;
 - `plugins/claude-code-made` resolves from the install root with its manifest,
@@ -38,7 +38,7 @@ import time
 from pathlib import Path
 
 REPOSITORY = "wcgomes/made"
-TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin")
+TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
 FAILURES: list[str] = []
 
 
@@ -241,7 +241,7 @@ def smoke(command: list[str], version: str) -> None:
         f"version={version}",
         "opencode_plugin=installed",
         "grok_status=present",
-        "companions=4/4",
+        "companions=3/3",
         "askpass=found",
         "updates=disabled",
         f"update_repo={REPOSITORY}",
