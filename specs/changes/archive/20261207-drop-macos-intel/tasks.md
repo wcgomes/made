@@ -22,5 +22,5 @@ Every task removes all references in its paths found by `git grep -nE 'x86_64-ap
 - [x] 3.1 README downloads table and target list; wiki `operations/release-ci.md`, `testing/platform-matrix.md`, `testing/ci-platform-quirks.md`, `testing/strategy.md`, `architecture.md` and any other current page the sweep finds; `tests/e2e/ux_validation.md` and `grok_native_hook_validation.md` where they state current support (paths: README.md, wiki/**, tests/e2e/**) (executor: main)
 
 ## Checkpoint
-- [ ] verify each MODIFIED requirement: the sweep grep finds nothing outside its stated exclusions; REL-01 through `test_release_workflow.py`/`test_release_assets.py`; SSH-09 "Intel Mac server refused" through the new `ssh_servers.rs` test; `cargo nextest run --workspace`, clippy, fmt, `.github/scripts/test_*.py`, `check-versions.py`; CI on PR #54 green
-- [ ] On archive: update the Purpose paragraphs of `specs/release-distribution.md` and `specs/made-ui-ux.md` that list macOS x64
+- [x] verify each MODIFIED requirement: the sweep grep finds nothing outside its stated exclusions; REL-01 through `test_release_workflow.py`/`test_release_assets.py`; SSH-09 "Intel Mac server refused" through the new `ssh_servers.rs` test; `cargo nextest run --workspace`, clippy, fmt, `.github/scripts/test_*.py`, `check-versions.py`; CI on PR #54 green
+- [x] On archive: update the Purpose paragraphs of `specs/release-distribution.md` and `specs/made-ui-ux.md` that list macOS x64
