@@ -53,6 +53,8 @@ fn output_is_drained_at_exit_while_another_process_holds_the_pipe() {
     // The background `cat` keeps the write end open until our stdin closes.
     let mut child = spawn("exec 3<&0; cat <&3 & echo out");
     let mut pipe = ChildPipe::stdout(child.stdout.take().unwrap()).unwrap();
+    // `wait` closes a stdin it still holds, which would end the holder.
+    let stdin = child.stdin.take();
     child.wait().unwrap();
 
     assert_eq!(take(&mut pipe), b"out\n");
@@ -62,7 +64,7 @@ fn output_is_drained_at_exit_while_another_process_holds_the_pipe() {
         "the output is complete once the child exited"
     );
 
-    drop(child.stdin.take());
+    drop(stdin);
     while !pipe.ended() {
         ChildPipe::wait_readable(&[&pipe], LONG);
         take(&mut pipe);
