@@ -12237,14 +12237,22 @@ mod tests {
         /// arriving in the same batch as the attach reply would otherwise be
         /// wiped by the attach resnapshot; a real tab starts disconnected and
         /// rejects pre-attach events outright.
+        /// Leaves what the tab wrote for the next [`pump_until`]: a request
+        /// written in the pump that completes the attach would be lost.
         fn wait_for_attach(bench: &mut RemoteBench) {
-            pump_until(bench, |bench, _| {
-                bench
-                    .workbench
-                    .remote
-                    .as_ref()
-                    .is_some_and(|remote| remote.attach_request.is_none() && remote.attached_once)
-            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                bench.pump();
+                let attached =
+                    bench.workbench.remote.as_ref().is_some_and(|remote| {
+                        remote.attach_request.is_none() && remote.attached_once
+                    });
+                if attached {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "remote workbench did not attach");
+                thread::sleep(Duration::from_millis(5));
+            }
         }
 
         fn assert_terminal_continues(bench: &RemoteBench, output: u64) {
