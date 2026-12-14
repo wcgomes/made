@@ -294,7 +294,7 @@ fn the_branch_reads_join_the_closed_read_set_and_stay_read_only() {
 }
 
 #[test]
-fn the_write_set_is_exactly_switch_create_and_safe_delete() {
+fn the_write_set_is_exactly_switch_create_and_delete() {
     assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 5);
     let verbs: Vec<_> = BRANCH_WRITE_ARGUMENTS.iter().map(|args| args[0]).collect();
     assert_eq!(verbs, ["switch", "switch", "switch", "branch", "branch"]);

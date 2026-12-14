@@ -415,7 +415,7 @@ fn the_discard_write_set_is_exactly_eight_restore_vectors() {
         );
     }
     // Nothing else is a discard write, and the branch write set is unchanged.
-    assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 4);
+    assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 5);
     for args in [
         &["restore", "--source=HEAD", "--"][..],
         &["restore", "--worktree", "--staged", "--"],

@@ -2695,6 +2695,12 @@ impl Supervisor {
                         attachment.request,
                         Operation::ShellCwd { path },
                     );
+                    // An older folder still waiting would arrive after it.
+                    if let Some(attachment) = &mut self.attachment {
+                        attachment
+                            .pending_control
+                            .retain(|frame| !matches!(frame.operation, Operation::ShellCwd { .. }));
+                    }
                     // A queue full of output has no room: sent on a later pass.
                     if !self.enqueue(frame) {
                         if let Some(attachment) = &mut self.attachment {

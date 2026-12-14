@@ -675,6 +675,12 @@ impl BranchSwitcher {
             }
             Action::ConfirmDelete(Confirming { key, force }) => {
                 self.confirming = None;
+                // The check is gone while git runs: the keyboard waits on the
+                // row, not in the terminal, for the answer may ask again.
+                if let Some(index) = self.focusable().iter().position(|row| *row == key) {
+                    self.focus = index;
+                    self.focus_pending = true;
+                }
                 match key {
                     RowKey::Local(name) if force => self.start(BranchWrite::ForceDelete { name }),
                     RowKey::Local(name) => self.start(BranchWrite::Delete { name }),
@@ -793,10 +799,14 @@ impl BranchSwitcher {
                     || memory.has_focus(ids.cancel(&key))
                     || memory.has_focus(ids.row(&key))
             });
-            if !inside
-                && !self.confirm_focus_pending
-                && ctx.memory(|memory| memory.focused().is_some())
-            {
+            let elsewhere = !inside && ctx.memory(|memory| memory.focused().is_some());
+            if elsewhere && self.confirming.as_ref().is_some_and(|asked| asked.force) {
+                // Git's answer asked again, and the keyboard was or went
+                // somewhere else: it is never taken from there, so what is
+                // typed cannot confirm. What git said stays.
+                self.confirming = None;
+                self.confirm_focus_pending = false;
+            } else if elsewhere && !self.confirm_focus_pending {
                 self.cancel_delete();
             }
         }

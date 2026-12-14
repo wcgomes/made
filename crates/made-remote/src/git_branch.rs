@@ -445,6 +445,9 @@ impl GitRunner {
                             SyncRefusal::NoRemote => {
                                 bounded(&format!("This repository has no remote named {remote}."))
                             }
+                            SyncRefusal::ForeignUpstream => bounded(&format!(
+                                "{remote}/{name} does not stand for one branch of {remote}. Delete it in the terminal."
+                            )),
                             _ => bounded(&format!(
                                 "Made does not pass the name {remote}/{name} to git."
                             )),

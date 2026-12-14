@@ -525,6 +525,27 @@ fn plan(
     })
 }
 
+/// The branches of `remote` that its fetch refspecs write to the
+/// remote-tracking branch `name`, as full references there: what a deletion
+/// must name, since a refspec may rename what it fetches.
+fn sources_of(settings: &Settings, remote: &str, name: &str) -> Vec<String> {
+    let tracking = format!("refs/remotes/{remote}/{name}");
+    let mut sources: Vec<String> = fetch_refspecs(settings, remote)
+        .iter()
+        .filter_map(|refspec| {
+            let (source, destination) = refspec.trim_start_matches('+').split_once(':')?;
+            let Some((before, after)) = destination.split_once('*') else {
+                return (destination == tracking).then(|| source.to_owned());
+            };
+            let matched = tracking.strip_prefix(before)?.strip_suffix(after)?;
+            Some(source.replacen('*', matched, 1))
+        })
+        .collect();
+    sources.sort();
+    sources.dedup();
+    sources
+}
+
 /// Plan the deletion of the branch `name` on `remote`.
 fn plan_delete(
     remote: &str,
@@ -541,10 +562,15 @@ fn plan_delete(
     if settings.is_true(&format!("remote.{remote}.mirror")) {
         return Err(SyncRefusal::Mirror);
     }
+    // Not one branch there (a pull request, several sources): nothing to name.
+    let source = match sources_of(settings, remote, name).as_slice() {
+        [source] if source.strip_prefix("refs/heads/").is_some_and(valid_name) => source.clone(),
+        _ => return Err(SyncRefusal::ForeignUpstream),
+    };
     Ok(Plan {
         remote: remote.to_owned(),
         refspecs: Vec::new(),
-        push: Some(format!(":refs/heads/{name}")),
+        push: Some(format!(":{source}")),
     })
 }
 
@@ -1160,6 +1186,48 @@ mod tests {
             Err(SyncRefusal::Mirror)
         );
         assert!(plan(&SyncOp::Pull, Some("main"), &all, &mirror).is_ok());
+    }
+
+    #[test]
+    fn a_deletion_names_the_branch_the_refspec_fetched() {
+        let remotes = ["origin".to_owned()];
+        let push = |refspecs: &[&str], name: &str| {
+            let list: Vec<_> = refspecs
+                .iter()
+                .map(|refspec| ("remote.origin.fetch", Some(*refspec)))
+                .collect();
+            plan_delete("origin", name, &remotes, &entries(&list)).map(|plan| plan.push.unwrap())
+        };
+        let usual = "+refs/heads/*:refs/remotes/origin/*";
+        assert_eq!(push(&[], "a/b"), Ok(":refs/heads/a/b".into()));
+        assert_eq!(push(&[usual], "a/b"), Ok(":refs/heads/a/b".into()));
+        let team = "+refs/heads/team/*:refs/remotes/origin/*";
+        assert_eq!(push(&[team], "fix"), Ok(":refs/heads/team/fix".into()));
+        let one = "refs/heads/main:refs/remotes/origin/trunk";
+        assert_eq!(push(&[one], "trunk"), Ok(":refs/heads/main".into()));
+        let pulls = "+refs/pull/*/head:refs/remotes/origin/pr/*";
+        assert_eq!(push(&[usual, pulls], "x"), Ok(":refs/heads/x".into()));
+        for (refspecs, name) in [
+            (&[pulls][..], "pr/7"),
+            (&[usual, pulls], "pr/7"),
+            (&[usual, team], "fix"),
+            (&[one], "other"),
+        ] {
+            assert_eq!(
+                push(refspecs, name),
+                Err(SyncRefusal::ForeignUpstream),
+                "{refspecs:?} {name}"
+            );
+        }
+        let plan = |remote: &str, name: &str| plan_delete(remote, name, &remotes, &entries(&[]));
+        assert_eq!(plan("other", "x"), Err(SyncRefusal::NoRemote));
+        assert_eq!(plan("-o", "x"), Err(SyncRefusal::InvalidName));
+        assert_eq!(plan("origin", "a b"), Err(SyncRefusal::InvalidName));
+        let mirror = entries(&[("remote.origin.mirror", None)]);
+        assert_eq!(
+            plan_delete("origin", "x", &remotes, &mirror),
+            Err(SyncRefusal::Mirror)
+        );
     }
 
     #[test]

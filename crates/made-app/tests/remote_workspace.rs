@@ -4298,6 +4298,37 @@ mod editing {
         }
     }
 
+    /// A helper that predates them is sent neither deletion.
+    #[test]
+    fn only_a_helper_that_can_is_asked_to_force_or_to_delete_on_a_remote() {
+        use made_remote::git_branch::BranchWrite;
+        let writes = [
+            BranchWrite::ForceDelete { name: "x".into() },
+            BranchWrite::DeleteRemote {
+                remote: "origin".into(),
+                name: "x".into(),
+            },
+        ];
+        for git_branch_delete in [false, true] {
+            for write in &writes {
+                let mut workspace = model(1);
+                workspace.set_features(RemoteFeatures {
+                    git_branches: true,
+                    git_branch_delete,
+                    ..RemoteFeatures::default()
+                });
+                drained(&mut workspace);
+                let asked = workspace.start_branch_write(write.clone());
+                if git_branch_delete {
+                    assert!(asked.is_ok(), "{asked:?}");
+                } else {
+                    assert_eq!(asked, Err(ActionError::NeedsUpdatedHelper));
+                    assert!(drained(&mut workspace).is_empty());
+                }
+            }
+        }
+    }
+
     /// The shell says its folder once: with no room to ask about it, and
     /// without an answer, it is asked about again.
     #[test]

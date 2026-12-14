@@ -2648,18 +2648,20 @@ impl AppModel {
 
     /// egui-winit leaves the clipboard keys alone for the terminal
     /// ([`native_options`]): when anything else has the keyboard, a text field
-    /// or a rendered document, they become the events it understands.
+    /// or a rendered document, they become the events it understands. The editor
+    /// does it itself.
     fn prepare_clipboard_keys(&self, ctx: &egui::Context) {
         let Some(focused) = ctx.memory(egui::Memory::focused) else {
             return;
         };
-        let terminal = self.workspaces.iter().any(|(_, workbench)| {
+        let own = self.workspaces.iter().any(|(_, workbench)| {
             workbench
                 .terminal()
                 .and_then(|terminal| terminal.focus_id())
                 == Some(focused)
+                || workbench.explorer().map(|explorer| explorer.editor_id()) == Some(focused)
         });
-        if !terminal {
+        if !own {
             crate::editor_view::prepare_events(ctx, &crate::explorer_view::system_clipboard_text);
         }
     }

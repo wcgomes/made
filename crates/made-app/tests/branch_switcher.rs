@@ -721,6 +721,40 @@ fn an_unmerged_branch_stays_and_git_says_why() {
     assert!(pane.message().is_none());
 }
 
+/// The second question comes with git's answer, when the keyboard may be
+/// elsewhere: it asks only where the first one was answered.
+#[test]
+fn the_second_question_never_takes_the_keyboard_from_elsewhere() {
+    if isolated("the_second_question_never_takes_the_keyboard_from_elsewhere") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = branches_repo(temp.path());
+    let mut pane = GitPane::new(&root);
+    pane.open_list();
+    let ids = pane.ids();
+    let a = local("feature/a");
+    let row = pane.row(&a);
+
+    pane.hover(row);
+    pane.click(ids.trash(&a));
+    pane.click(ids.confirm(&a));
+    pane.frame(Vec::new());
+    assert!(
+        pane.h.ctx.memory(|memory| memory.has_focus(row)),
+        "the keyboard waits on the row"
+    );
+    let other = ids.head();
+    pane.h.ctx.memory_mut(|memory| memory.request_focus(other));
+    pane.finish_write();
+    pane.settle();
+    assert!(pane.h.ctx.memory(|memory| memory.has_focus(other)));
+    assert!(!pane.h.pane.branch_switcher().is_confirming(&a));
+    let message = pane.message().expect("why it stays");
+    assert!(message.contains("not fully merged"));
+    assert!(local_branches(&root).contains(&"feature/a".to_owned()));
+}
+
 #[test]
 fn a_remote_branch_is_deleted_on_its_remote_after_the_same_question() {
     if isolated("a_remote_branch_is_deleted_on_its_remote_after_the_same_question") {
@@ -1300,8 +1334,8 @@ fn the_list_closes_on_a_click_outside_leaving_the_git_view_and_losing_the_worktr
 // ── Nothing else is offered ─────────────────────────────────────────────────
 
 #[test]
-fn the_list_offers_only_switch_create_and_safe_delete() {
-    if isolated("the_list_offers_only_switch_create_and_safe_delete") {
+fn the_list_offers_only_switch_create_and_delete() {
+    if isolated("the_list_offers_only_switch_create_and_delete") {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
