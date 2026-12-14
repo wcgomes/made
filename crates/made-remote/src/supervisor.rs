@@ -2694,7 +2694,12 @@ impl Supervisor {
                         attachment.request,
                         Operation::ShellCwd { path },
                     );
-                    self.enqueue(frame);
+                    // A queue full of output has no room: sent on a later pass.
+                    if !self.enqueue(frame) {
+                        if let Some(attachment) = &mut self.attachment {
+                            attachment.cwd_pending = true;
+                        }
+                    }
                 }
             }
         }

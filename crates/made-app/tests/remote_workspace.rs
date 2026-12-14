@@ -4298,6 +4298,37 @@ mod editing {
         }
     }
 
+    /// The shell says its folder once: with no room to ask about it, and
+    /// without an answer, it is asked about again.
+    #[test]
+    fn a_shell_folder_that_could_not_be_checked_is_checked_later() {
+        let asked = |workspace: &mut RemoteWorkspace| {
+            drained(workspace)
+                .into_iter()
+                .filter(|request| {
+                    request.operation == Operation::RootValidate { path: path("/cd") }
+                })
+                .count()
+        };
+        let mut workspace = capable(1);
+        while workspace.release_root().is_ok() {}
+        let identity = workspace.identity().clone();
+        assert!(workspace.report_shell_cwd(&identity, path("/cd")).is_err());
+        assert_eq!(asked(&mut workspace), 0);
+        // What filled the queue ends, and there is room again.
+        workspace
+            .expire(Instant::now() + Duration::from_secs(30))
+            .unwrap();
+        workspace.expire(Instant::now()).unwrap();
+        assert_eq!(asked(&mut workspace), 1);
+        // No answer within the bound.
+        workspace
+            .expire(Instant::now() + Duration::from_secs(600))
+            .unwrap();
+        workspace.expire(Instant::now()).unwrap();
+        assert_eq!(asked(&mut workspace), 1);
+    }
+
     /// A folder the shell reports while the root changes is asked about when
     /// the change is over, and the last one reported is followed.
     #[test]

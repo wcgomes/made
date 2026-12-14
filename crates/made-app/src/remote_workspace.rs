@@ -3685,20 +3685,23 @@ impl RemoteWorkspace {
         if self.connection != ConnectionState::Connected || !identity.matches(&self.identity) {
             return Err(ProtocolError::Identity);
         }
-        self.cancel_where(|p| matches!(p.purpose, Purpose::Shell))?;
+        self.shell_report = Some(path.clone());
+        let cancelled = self.cancel_where(|p| matches!(p.purpose, Purpose::Shell));
         if let Some(id) = self.follow_request {
             // Asked about under the root that is being left, it would be
             // refused: it is checked when that change is over.
-            self.shell_report = Some(path);
             return Ok(id);
         }
-        let id = self.enqueue(
-            Operation::RootValidate { path: path.clone() },
-            Some(&path),
-            Purpose::Shell,
-        )?;
-        self.shell_report = Some(path);
-        Ok(id)
+        let sent = cancelled.and_then(|()| {
+            self.enqueue(
+                Operation::RootValidate { path: path.clone() },
+                Some(&path),
+                Purpose::Shell,
+            )
+        });
+        // The shell says it once: without room now, it is asked about later.
+        self.shell_due = sent == Err(ProtocolError::Limit);
+        sent
     }
 
     /// Ask about the folder the shell reported last, when a root change kept it
@@ -4968,6 +4971,9 @@ impl RemoteWorkspace {
                             self.follow()?;
                         }
                     }
+                    // The shell says it once: an answer that never came is
+                    // asked for again.
+                    Purpose::Shell if *code == ErrorCode::Timeout => self.shell_due = true,
                     Purpose::Shell => {
                         self.shell_report = None;
                     }
