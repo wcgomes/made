@@ -1013,7 +1013,7 @@ fn session_loses_edits(file: Option<&FileSession>, path: &Path) -> bool {
 }
 
 /// The text on the system clipboard, or nothing when it cannot be read.
-fn system_clipboard_text() -> Option<String> {
+pub(crate) fn system_clipboard_text() -> Option<String> {
     use made_platform::Platform;
     made_platform::host_platform()
         .clipboard()
@@ -4954,12 +4954,16 @@ fn paint_repos_aside_ui(
     // With a control the tooltip belongs to it: `Switch branch` first, then
     // the existing hover text.
     let label_hover = |hover: &'_ str| control.is_none().then_some(hover.to_owned());
+    // The control's hover fill goes behind the text painted before it.
+    let backing = ui.painter().add(egui::Shape::Noop);
     let head_control = |ui: &mut Ui, text_rect: egui::Rect| {
         let ids = control?;
         if text_rect.width() < 1.0 {
             return None;
         }
-        Some(head_control_ui(ui, text_rect, clip, ids, head_hover))
+        Some(head_control_ui(
+            ui, text_rect, clip, ids, head_hover, backing,
+        ))
     };
     let Some(name) = shown else {
         if head.is_empty() {
@@ -5045,15 +5049,14 @@ fn head_control_ui(
     clip: egui::Rect,
     ids: &BranchIds,
     hover: &str,
+    backing: egui::layers::ShapeIdx,
 ) -> HeadControl {
     let hit = branch_switcher::head_hit_rect(text_rect, clip);
     let response = ui.interact(hit, ids.head(), Sense::click());
     if response.hovered() {
-        ui.painter().rect_stroke(
-            hit,
-            CornerRadius::same(6),
-            Stroke::new(1.0, theme::BORDER_CONTROL),
-            StrokeKind::Inside,
+        ui.painter().set(
+            backing,
+            egui::Shape::rect_filled(hit, CornerRadius::same(6), theme::BG_HOVER),
         );
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

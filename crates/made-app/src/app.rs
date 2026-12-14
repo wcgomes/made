@@ -2540,6 +2540,7 @@ impl AppModel {
         // replaced it (only a pass's start does).
         crate::render::font_atlas_generation(ui.ctx());
         self.apply_focus_reset(ui.ctx());
+        self.prepare_clipboard_keys(ui.ctx());
         theme::track_focus_visible(ui.ctx());
         self.ui_frames = self.ui_frames.saturating_add(1);
         if !self.theme_ready {
@@ -2643,6 +2644,24 @@ impl AppModel {
                 memory.surrender_focus(id);
             }
         });
+    }
+
+    /// egui-winit leaves the clipboard keys alone for the terminal
+    /// ([`native_options`]): when anything else has the keyboard, a text field
+    /// or a rendered document, they become the events it understands.
+    fn prepare_clipboard_keys(&self, ctx: &egui::Context) {
+        let Some(focused) = ctx.memory(egui::Memory::focused) else {
+            return;
+        };
+        let terminal = self.workspaces.iter().any(|(_, workbench)| {
+            workbench
+                .terminal()
+                .and_then(|terminal| terminal.focus_id())
+                == Some(focused)
+        });
+        if !terminal {
+            crate::editor_view::prepare_events(ctx, &crate::explorer_view::system_clipboard_text);
+        }
     }
 
     /// Terminate children, stop the bridge, verify config, and log. Idempotent.

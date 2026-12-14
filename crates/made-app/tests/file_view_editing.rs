@@ -3380,3 +3380,73 @@ mod info_row {
         );
     }
 }
+
+/// Clipboard keys reach the window as plain keys, for the terminal. Every
+/// other surface with the keyboard still copies and pastes with them.
+#[test]
+fn copy_works_in_the_rename_field_and_the_rendered_view_of_the_app() {
+    if isolated("copy_works_in_the_rename_field_and_the_rendered_view_of_the_app") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(temp.path(), "ws", &[("notes.md", b"copy these words\n")]);
+    let mut app = AppHarness::empty(1280.0, 800.0);
+    let id = app.open_workspace(&root);
+    app.wait_ready(id);
+    let copied = |app: &mut AppHarness| {
+        let output = app.render_events(vec![egui::Event::Key {
+            key: Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: COMMAND,
+        }]);
+        output
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+    };
+
+    let tree = app.explorer(id).tree_focus_id();
+    app.focus(tree);
+    app.key(Key::Home, Modifiers::NONE);
+    app.key(Key::F2, Modifiers::NONE);
+    app.settle();
+    assert!(app.explorer(id).file_ops().inline().is_some());
+    assert_eq!(copied(&mut app).as_deref(), Some("notes"));
+    app.key(Key::Escape, Modifiers::NONE);
+    app.settle();
+
+    app.open_row(id, 0);
+    app.pump_until(|app| {
+        app.render()
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("copy these words")))
+    });
+    let output = app.render();
+    let line = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().contains("copy these words") => {
+                Some(text.visual_bounding_rect())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let (from, to) = (
+        line.left_center() - egui::vec2(2.0, 0.0),
+        line.right_center() + egui::vec2(2.0, 0.0),
+    );
+    app.render_events(vec![egui::Event::PointerMoved(from)]);
+    app.render_events(vec![pointer_button(from, true)]);
+    app.render_events(vec![egui::Event::PointerMoved(line.center())]);
+    app.render_events(vec![egui::Event::PointerMoved(to)]);
+    app.render_events(vec![pointer_button(to, false)]);
+    assert_eq!(copied(&mut app).as_deref(), Some("copy these words"));
+}

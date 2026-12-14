@@ -236,6 +236,22 @@ fn the_head_line_is_a_keyboard_reachable_switch_branch_control_that_keeps_its_ho
         "the existing hover text stays: {hovered}"
     );
 
+    // Hovered, it has the app's hover fill and no border.
+    let output = pane.hover(head);
+    let rect = pane.h.response(head).rect;
+    let on_head: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(shape) if shape.rect == rect => Some(shape),
+            _ => None,
+        })
+        .collect();
+    assert!(on_head
+        .iter()
+        .any(|shape| shape.fill == made_app::theme::BG_HOVER));
+    assert!(on_head.iter().all(|shape| shape.stroke.is_empty()));
+
     // Its accessible name is `Switch branch`.
     let names = pane.click_names(head);
     assert!(names.iter().any(|name| name == SWITCH_BRANCH), "{names:?}");
