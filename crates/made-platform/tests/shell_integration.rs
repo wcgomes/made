@@ -872,19 +872,23 @@ fn a_folder_changed_while_a_command_runs_is_reported_apart_from_the_prompt() {
                 }
             }
         });
-        let until = |needle: &str| {
-            let mut seen = String::new();
+        // What comes with the needle and after it is left for the next call.
+        let mut rest = String::new();
+        let mut until = |needle: &str| {
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !seen.contains(needle) {
+            loop {
+                if let Some(at) = rest.find(needle) {
+                    let after = rest.split_off(at + needle.len());
+                    return std::mem::replace(&mut rest, after);
+                }
                 assert!(
                     Instant::now() < deadline,
-                    "{shell}: no {needle:?} in {seen:?}"
+                    "{shell}: no {needle:?} in {rest:?}"
                 );
                 if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(50)) {
-                    seen.push_str(&String::from_utf8_lossy(&bytes));
+                    rest.push_str(&String::from_utf8_lossy(&bytes));
                 }
             }
-            seen
         };
         let mut run = |line: &str| writer.write_all(format!("{line}\r").as_bytes()).unwrap();
         let at =
