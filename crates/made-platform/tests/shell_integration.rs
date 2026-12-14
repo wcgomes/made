@@ -863,7 +863,7 @@ fn a_folder_changed_while_a_command_runs_is_reported_apart_from_the_prompt() {
                 }
             }
         });
-        let mut until = |needle: &str| {
+        let until = |needle: &str| {
             let mut seen = String::new();
             let deadline = Instant::now() + Duration::from_secs(10);
             while !seen.contains(needle) {
