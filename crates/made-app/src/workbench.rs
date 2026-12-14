@@ -4365,6 +4365,12 @@ impl Workbench {
                 || remote.workspace.sync_writing()
                 || self.sync.shows_busy(),
         );
+        self.remote_branches.set_branch_delete(
+            remote
+                .workspace
+                .features()
+                .is_some_and(|features| features.git_branch_delete),
+        );
     }
 
     /// Paint the Undo all dialog of an SSH workspace over `body` and apply what

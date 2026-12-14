@@ -324,10 +324,8 @@ fn the_list_opens_below_the_head_line_by_pointer_and_keyboard_and_leaves_the_sur
 }
 
 #[test]
-fn remote_tracking_branches_follow_the_locals_without_a_symbolic_head_a_trash_or_a_fetch() {
-    if isolated(
-        "remote_tracking_branches_follow_the_locals_without_a_symbolic_head_a_trash_or_a_fetch",
-    ) {
+fn remote_tracking_branches_follow_the_locals_without_a_symbolic_head_or_a_fetch() {
+    if isolated("remote_tracking_branches_follow_the_locals_without_a_symbolic_head_or_a_fetch") {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -376,11 +374,6 @@ fn remote_tracking_branches_follow_the_locals_without_a_symbolic_head_a_trash_or
         !output_text(&output).contains("origin/HEAD"),
         "a remote's symbolic HEAD is not listed"
     );
-    // No remote row shows a trash, however it is hovered or focused.
-    let row = pane.row(&remote("origin", "feature"));
-    pane.hover(row);
-    assert!(!pane.has_widget(pane.ids().trash("origin/feature")));
-    assert!(!pane.has_widget(pane.ids().trash("feature")));
     assert!(
         !root.join(".git/FETCH_HEAD").exists(),
         "opening the list fetches nothing"
@@ -578,9 +571,9 @@ fn a_branch_checked_out_in_another_worktree_is_refused_to_switch_and_to_delete()
 
     let row = pane.row(&local("feature/a"));
     pane.hover(row);
-    let trash = pane.ids().trash("feature/a");
+    let trash = pane.ids().trash(&local("feature/a"));
     pane.click(trash);
-    let confirm = pane.ids().confirm("feature/a");
+    let confirm = pane.ids().confirm(&local("feature/a"));
     pane.click(confirm);
     pane.finish_write();
     assert!(pane.message().is_some(), "the delete is refused too");
@@ -602,15 +595,15 @@ fn the_trash_shows_on_hover_or_focus_and_deleting_asks_inline_first() {
     let fix = pane.row(&local("fix-b"));
 
     // At rest no row shows a trash; on hover the other rows still do not.
-    assert!(!pane.has_widget(ids.trash("fix-b")));
+    assert!(!pane.has_widget(ids.trash(&local("fix-b"))));
     pane.hover(fix);
     assert!(
-        pane.has_widget(ids.trash("fix-b")),
+        pane.has_widget(ids.trash(&local("fix-b"))),
         "the hovered row shows it"
     );
-    assert!(!pane.has_widget(ids.trash("feature/a")));
+    assert!(!pane.has_widget(ids.trash(&local("feature/a"))));
     let named = {
-        let trash = ids.trash("fix-b");
+        let trash = ids.trash(&local("fix-b"));
         let names = pane.click_names(trash);
         assert!(
             names.iter().any(|name| name == "Delete branch fix-b"),
@@ -618,25 +611,28 @@ fn the_trash_shows_on_hover_or_focus_and_deleting_asks_inline_first() {
         );
         output_text(&pane.settle())
     };
-    let tip = pane.hover(ids.confirm("fix-b"));
+    let tip = pane.hover(ids.confirm(&local("fix-b")));
     assert!(output_text(&tip).contains("Confirm delete"));
-    let tip = pane.hover(ids.cancel("fix-b"));
+    let tip = pane.hover(ids.cancel(&local("fix-b")));
     assert!(output_text(&tip).contains("Cancel"));
     // The row is now the question with a confirm and a cancel.
     assert!(named.contains("Delete fix-b?"), "{named}");
-    assert!(pane.has_widget(ids.confirm("fix-b")) && pane.has_widget(ids.cancel("fix-b")));
-    assert!(pane.h.pane.branch_switcher().is_confirming("fix-b"));
+    assert!(
+        pane.has_widget(ids.confirm(&local("fix-b")))
+            && pane.has_widget(ids.cancel(&local("fix-b")))
+    );
+    assert!(pane.h.pane.branch_switcher().is_confirming(&local("fix-b")));
 
     // Cancel restores the row with no change.
-    pane.click(ids.cancel("fix-b"));
-    assert!(!pane.h.pane.branch_switcher().is_confirming("fix-b"));
+    pane.click(ids.cancel(&local("fix-b")));
+    assert!(!pane.h.pane.branch_switcher().is_confirming(&local("fix-b")));
     assert!(pane.writes.is_empty());
     assert!(local_branches(&root).contains(&"fix-b".to_owned()));
 
     // Confirm deletes the branch and removes its row.
     pane.hover(fix);
-    pane.click(ids.trash("fix-b"));
-    pane.click(ids.confirm("fix-b"));
+    pane.click(ids.trash(&local("fix-b")));
+    pane.click(ids.confirm(&local("fix-b")));
     pane.finish_write();
     assert!(!local_branches(&root).contains(&"fix-b".to_owned()));
     pane.pump_until(|pane| !pane.has_widget(pane.ids().row(&local("fix-b"))));
@@ -658,24 +654,27 @@ fn keyboard_focus_shows_the_trash_and_escape_or_moving_away_restores_the_row() {
     pane.key(Key::ArrowDown, Modifiers::NONE);
     pane.key(Key::ArrowDown, Modifiers::NONE);
     pane.settle();
-    assert!(pane.has_widget(ids.trash("fix-b")), "focus shows the trash");
+    assert!(
+        pane.has_widget(ids.trash(&local("fix-b"))),
+        "focus shows the trash"
+    );
 
     // Delete starts the confirmation; Escape restores the row, list stays.
     pane.key(Key::Delete, Modifiers::NONE);
     pane.settle();
-    assert!(pane.h.pane.branch_switcher().is_confirming("fix-b"));
+    assert!(pane.h.pane.branch_switcher().is_confirming(&local("fix-b")));
     pane.key(Key::Escape, Modifiers::NONE);
     pane.settle();
-    assert!(!pane.h.pane.branch_switcher().is_confirming("fix-b"));
+    assert!(!pane.h.pane.branch_switcher().is_confirming(&local("fix-b")));
     assert!(pane.list_open(), "Escape peeled only the confirmation");
 
     // Moving the keyboard to another row also restores it.
     pane.key(Key::Delete, Modifiers::NONE);
     pane.settle();
-    assert!(pane.h.pane.branch_switcher().is_confirming("fix-b"));
+    assert!(pane.h.pane.branch_switcher().is_confirming(&local("fix-b")));
     pane.key(Key::ArrowUp, Modifiers::NONE);
     pane.settle();
-    assert!(!pane.h.pane.branch_switcher().is_confirming("fix-b"));
+    assert!(!pane.h.pane.branch_switcher().is_confirming(&local("fix-b")));
     assert!(pane.writes.is_empty());
 }
 
@@ -692,18 +691,102 @@ fn an_unmerged_branch_stays_and_git_says_why() {
 
     let row = pane.row(&local("feature/a"));
     pane.hover(row);
-    pane.click(ids.trash("feature/a"));
-    pane.click(ids.confirm("feature/a"));
+    pane.click(ids.trash(&local("feature/a")));
+    pane.click(ids.confirm(&local("feature/a")));
     pane.finish_write();
 
     let message = pane.message().expect("git's message");
     assert!(message.contains("not fully merged"), "{message}");
     assert!(local_branches(&root).contains(&"feature/a".to_owned()));
-    assert!(output_text(&pane.settle()).contains("not fully merged"));
-    // A forced deletion is never offered.
-    for (label, _) in positions(&pane.settle()) {
-        assert!(!label.to_lowercase().starts_with("force"), "{label}");
+    // The row asks once more, saying what may be lost.
+    let asked = output_text(&pane.settle());
+    assert!(asked.contains("not fully merged"), "{asked}");
+    assert!(asked.contains("Delete feature/a anyway?"), "{asked}");
+
+    // Cancel gives up the question with its message, and keeps the branch.
+    pane.click(ids.cancel(&local("feature/a")));
+    assert!(pane.message().is_none());
+    assert!(local_branches(&root).contains(&"feature/a".to_owned()));
+
+    // Asked again from the start, the second check deletes it.
+    pane.hover(row);
+    pane.click(ids.trash(&local("feature/a")));
+    pane.click(ids.confirm(&local("feature/a")));
+    pane.finish_write();
+    assert!(local_branches(&root).contains(&"feature/a".to_owned()));
+    pane.settle();
+    pane.click(ids.confirm(&local("feature/a")));
+    pane.finish_write();
+    assert!(!local_branches(&root).contains(&"feature/a".to_owned()));
+    assert!(pane.message().is_none());
+}
+
+#[test]
+fn a_remote_branch_is_deleted_on_its_remote_after_the_same_question() {
+    if isolated("a_remote_branch_is_deleted_on_its_remote_after_the_same_question") {
+        return;
     }
+    let temp = tempfile::tempdir().unwrap();
+    let root = branches_repo(temp.path());
+    let bare = temp.path().join("origin.git");
+    git(&root, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    git(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(
+        &root,
+        &["push", "-q", "origin", "main", "fix-b", "feature/a"],
+    );
+    // Deleted on the server since the last fetch.
+    git(&bare, &["update-ref", "-d", "refs/heads/feature/a"]);
+    let mut pane = GitPane::new(&root);
+    pane.open_list();
+    let ids = pane.ids();
+
+    let fix = remote("origin", "fix-b");
+    let row = pane.row(&fix);
+    pane.hover(row);
+    pane.click(ids.trash(&fix));
+    assert!(output_text(&pane.settle()).contains("Delete origin/fix-b?"));
+    pane.click(ids.cancel(&fix));
+    assert!(pane.writes.is_empty());
+
+    for (key, name) in [(fix, "fix-b"), (remote("origin", "feature/a"), "feature/a")] {
+        let row = pane.row(&key);
+        pane.hover(row);
+        pane.click(ids.trash(&key));
+        pane.click(ids.confirm(&key));
+        pane.finish_write();
+        assert!(pane.message().is_none(), "{name}: {:?}", pane.message());
+        for (repository, reference) in [
+            (&bare, format!("refs/heads/{name}")),
+            (&root, format!("refs/remotes/origin/{name}")),
+        ] {
+            assert_eq!(git(repository, &["for-each-ref", &reference]), "");
+        }
+        pane.pump_until(|pane| !pane.has_widget(pane.ids().row(&key)));
+        // Only the one on the remote.
+        assert!(local_branches(&root).contains(&name.to_owned()));
+    }
+    assert_ne!(git(&bare, &["for-each-ref", "refs/heads/main"]), "");
+}
+
+#[test]
+fn an_older_helper_is_not_asked_to_force_a_deletion() {
+    let mut switcher = made_app::branch_switcher::BranchSwitcher::new();
+    switcher.set_branch_delete(false);
+    switcher.open();
+    let write = BranchWrite::Delete { name: "x".into() };
+    switcher.start_write(write.clone());
+    switcher.apply_reply(made_app::worktree::BranchReply::Write {
+        generation: made_explorer::RootGeneration::new(1),
+        epoch: 0,
+        write,
+        outcome: made_app::worktree::BranchOutcome::Refused {
+            message: "error: the branch 'x' is not fully merged".into(),
+        },
+    });
+    assert!(!switcher.is_confirming(&local("x")));
+    let (_, message) = switcher.row_message().expect("git's message");
+    assert!(message.contains("not fully merged"));
 }
 
 #[test]
@@ -719,13 +802,13 @@ fn the_current_branch_has_no_trash_and_delete_starts_nothing() {
     let main = pane.row(&local("main"));
 
     pane.hover(main);
-    assert!(!pane.has_widget(ids.trash("main")), "not on hover");
+    assert!(!pane.has_widget(ids.trash(&local("main"))), "not on hover");
     pane.h.ctx.memory_mut(|memory| memory.request_focus(main));
     pane.settle();
-    assert!(!pane.has_widget(ids.trash("main")), "not on focus");
+    assert!(!pane.has_widget(ids.trash(&local("main"))), "not on focus");
     pane.key(Key::Delete, Modifiers::NONE);
     pane.settle();
-    assert!(!pane.h.pane.branch_switcher().is_confirming("main"));
+    assert!(!pane.h.pane.branch_switcher().is_confirming(&local("main")));
     assert!(pane.writes.is_empty());
 }
 
@@ -1172,8 +1255,8 @@ fn hostile_names_are_shown_sanitized_and_truncated_and_acted_on_exactly() {
     pane.open_list();
     let uni = pane.row(&local("uni-é-日本"));
     pane.hover(uni);
-    pane.click(pane.ids().trash("uni-é-日本"));
-    pane.click(pane.ids().confirm("uni-é-日本"));
+    pane.click(pane.ids().trash(&local("uni-é-日本")));
+    pane.click(pane.ids().confirm(&local("uni-é-日本")));
     pane.finish_write();
     let after = local_branches(&root);
     assert!(!after.contains(&"uni-é-日本".to_owned()));
@@ -1553,8 +1636,8 @@ fn no_row_paints_a_stroke_in_any_state() {
 
     // Confirming.
     pane.key(Key::Delete, Modifiers::NONE);
-    assert!(pane.h.pane.branch_switcher().is_confirming("fix-b"));
-    assert!(pane.has_widget(ids.confirm("fix-b")));
+    assert!(pane.h.pane.branch_switcher().is_confirming(&local("fix-b")));
+    assert!(pane.has_widget(ids.confirm(&local("fix-b"))));
     assert!(row_strokes(&pane.settle()).is_empty(), "confirming");
 }
 
@@ -1745,30 +1828,46 @@ fn icon_buttons_in_a_row_are_told_by_their_glyph_color_with_no_ring_and_no_fill(
     pane.key(Key::Tab, Modifiers::NONE);
     pane.settle();
     let focused = pane.h.ctx.memory(|memory| memory.focused());
-    assert_eq!(focused, Some(ids.trash("fix-b")), "Tab reaches the trash");
-    glyph_is(&mut pane, ids.trash("fix-b"), made_app::theme::ERROR);
+    assert_eq!(
+        focused,
+        Some(ids.trash(&local("fix-b"))),
+        "Tab reaches the trash"
+    );
+    glyph_is(
+        &mut pane,
+        ids.trash(&local("fix-b")),
+        made_app::theme::ERROR,
+    );
 
     // Activate it: check and x take its place, the row keeps its fill.
     pane.key(Key::Enter, Modifiers::NONE);
     let output = pane.settle();
-    assert!(pane.h.pane.branch_switcher().is_confirming("fix-b"));
+    assert!(pane.h.pane.branch_switcher().is_confirming(&local("fix-b")));
     let row = pane.h.response(pane.row(&local("fix-b"))).rect;
     assert_eq!(fills_on(&output, row, made_app::theme::BG_HOVER).len(), 1);
     // The focus it is given by itself does not color it; the pointer does,
     // once it acts.
     glyph_is(
         &mut pane,
-        ids.confirm("fix-b"),
+        ids.confirm(&local("fix-b")),
         made_app::theme::inactive_icon_color(),
     );
-    let check = pane.h.response(ids.confirm("fix-b")).rect;
+    let check = pane.h.response(ids.confirm(&local("fix-b"))).rect;
     pane.move_pointer(check.center());
-    glyph_is(&mut pane, ids.confirm("fix-b"), made_app::theme::ACCENT);
+    glyph_is(
+        &mut pane,
+        ids.confirm(&local("fix-b")),
+        made_app::theme::ACCENT,
+    );
     pane.move_pointer(egui::pos2(5.0, 790.0));
 
     // Tab between check and x.
     pane.key(Key::Tab, Modifiers::NONE);
-    glyph_is(&mut pane, ids.cancel("fix-b"), made_app::theme::ERROR);
+    glyph_is(
+        &mut pane,
+        ids.cancel(&local("fix-b")),
+        made_app::theme::ERROR,
+    );
 }
 
 #[test]
@@ -1915,7 +2014,7 @@ fn the_branch_list_is_disabled_while_a_discard_runs_and_acts_again_after() {
     let rect = app.response(fix_row).rect;
     app.render_events(vec![egui::Event::PointerMoved(rect.center())]);
     app.settle();
-    assert!(app.ctx.read_response(ids.trash("fix-b")).is_none());
+    assert!(app.ctx.read_response(ids.trash(&local("fix-b"))).is_none());
     app.click(ids.row(&RowKey::Create));
     app.settle();
     assert!(
@@ -1987,13 +2086,13 @@ fn a_double_click_a_held_key_or_an_early_enter_never_deletes_a_branch() {
 
     // A double click on the trash, and clicks around it.
     pane.hover(fix);
-    let trash = pane.h.response(ids.trash("fix-b")).rect.center();
+    let trash = pane.h.response(ids.trash(&local("fix-b"))).rect.center();
     for _ in 0..3 {
         pane.click_at(trash);
     }
     nothing(&pane, "a triple click on the trash");
     for offset in [-46.0, -36.0, -26.0, -20.0, 0.0] {
-        if pane.h.pane.branch_switcher().is_confirming("fix-b") {
+        if pane.h.pane.branch_switcher().is_confirming(&local("fix-b")) {
             pane.key(Key::Escape, Modifiers::NONE);
         }
         pane.hover(fix);
@@ -2002,74 +2101,74 @@ fn a_double_click_a_held_key_or_an_early_enter_never_deletes_a_branch() {
         nothing(&pane, "an early click beside the trash");
     }
     // A press that began before the check acts, held until after.
-    if pane.h.pane.branch_switcher().is_confirming("fix-b") {
+    if pane.h.pane.branch_switcher().is_confirming(&local("fix-b")) {
         pane.key(Key::Escape, Modifiers::NONE);
     }
     pane.hover(fix);
     pane.click_at(trash);
     let check = trash - egui::vec2(26.0, 0.0);
     pane.frame(vec![egui::Event::PointerMoved(check)]);
-    let place = pane.h.response(ids.confirm("fix-b")).rect;
+    let place = pane.h.response(ids.confirm(&local("fix-b"))).rect;
     assert!(place.contains(check));
     pane.frame(vec![pointer_button(check, true)]);
     pane.pass_time();
     pane.frame(vec![pointer_button(check, false)]);
     nothing(&pane, "a press from before");
     assert_eq!(
-        pane.h.response(ids.confirm("fix-b")).rect,
+        pane.h.response(ids.confirm(&local("fix-b"))).rect,
         place,
         "its place"
     );
     // Cancel and Escape act at once.
     pane.key(Key::Escape, Modifiers::NONE);
-    assert!(!pane.h.pane.branch_switcher().is_confirming("fix-b"));
+    assert!(!pane.h.pane.branch_switcher().is_confirming(&local("fix-b")));
     pane.hover(fix);
     pane.click_at(trash);
     pane.click_at(trash);
-    assert!(!pane.h.pane.branch_switcher().is_confirming("fix-b"));
+    assert!(!pane.h.pane.branch_switcher().is_confirming(&local("fix-b")));
 
     // The key that activates the trash, held down.
     pane.h
         .ctx
-        .memory_mut(|memory| memory.request_focus(ids.trash("fix-b")));
+        .memory_mut(|memory| memory.request_focus(ids.trash(&local("fix-b"))));
     pane.hover(fix);
     pane.h
         .ctx
-        .memory_mut(|memory| memory.request_focus(ids.trash("fix-b")));
+        .memory_mut(|memory| memory.request_focus(ids.trash(&local("fix-b"))));
     pane.settle();
     pane.frame(vec![enter(true, false)]);
-    assert!(pane.h.pane.branch_switcher().is_confirming("fix-b"));
+    assert!(pane.h.pane.branch_switcher().is_confirming(&local("fix-b")));
     for _ in 0..40 {
         pane.frame(vec![enter(true, true)]);
     }
     nothing(&pane, "a held Enter");
     pane.frame(vec![enter(false, false)]);
-    assert!(pane.h.pane.branch_switcher().is_confirming("fix-b"));
+    assert!(pane.h.pane.branch_switcher().is_confirming(&local("fix-b")));
     pane.key(Key::Escape, Modifiers::NONE);
     pane.settle();
 
     // A second Enter right after the first.
     pane.h
         .ctx
-        .memory_mut(|memory| memory.request_focus(ids.trash("fix-b")));
+        .memory_mut(|memory| memory.request_focus(ids.trash(&local("fix-b"))));
     pane.hover(fix);
     pane.h
         .ctx
-        .memory_mut(|memory| memory.request_focus(ids.trash("fix-b")));
+        .memory_mut(|memory| memory.request_focus(ids.trash(&local("fix-b"))));
     pane.settle();
     for _ in 0..2 {
         pane.frame(vec![enter(true, false)]);
         pane.frame(vec![enter(false, false)]);
     }
     nothing(&pane, "Enter twice");
-    assert!(pane.h.pane.branch_switcher().is_confirming("fix-b"));
+    assert!(pane.h.pane.branch_switcher().is_confirming(&local("fix-b")));
 
     // Once it has been seen, a new Enter on the focused check deletes.
     pane.pass_time();
     assert!(pane
         .h
         .ctx
-        .memory(|memory| memory.has_focus(ids.confirm("fix-b"))));
+        .memory(|memory| memory.has_focus(ids.confirm(&local("fix-b")))));
     pane.frame(vec![enter(true, false)]);
     pane.finish_write();
     assert!(!local_branches(&root).contains(&"fix-b".to_owned()));
@@ -2110,7 +2209,7 @@ fn the_delay_of_the_branch_check_is_not_restarted_by_hover_focus_or_a_press() {
     pane.open_list();
     let ids = pane.ids();
     pane.hover(pane.row(&local("fix-b")));
-    let trash = pane.h.response(ids.trash("fix-b")).rect.center();
+    let trash = pane.h.response(ids.trash(&local("fix-b"))).rect.center();
     pane.click_at(trash);
     let check = trash - egui::vec2(26.0, 0.0);
     for _ in 0..4 {
@@ -2118,7 +2217,7 @@ fn the_delay_of_the_branch_check_is_not_restarted_by_hover_focus_or_a_press() {
         pane.move_pointer(check - egui::vec2(60.0, 0.0));
         pane.h
             .ctx
-            .memory_mut(|memory| memory.request_focus(ids.confirm("fix-b")));
+            .memory_mut(|memory| memory.request_focus(ids.confirm(&local("fix-b"))));
         pane.frame(Vec::new());
     }
     assert!(pane.writes.is_empty(), "{:?}", pane.writes);

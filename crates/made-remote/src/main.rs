@@ -128,6 +128,7 @@ fn capabilities() -> io::Result<Capabilities> {
         file_ops: true,
         git_diff: true,
         git_branches: true,
+        git_branch_delete: true,
         git_discard: true,
         document_image: true,
         link_resolve: true,

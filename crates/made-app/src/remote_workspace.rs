@@ -183,6 +183,8 @@ pub struct RemoteFeatures {
     pub git_diff: bool,
     /// Reading the branch list and the branch writes.
     pub git_branches: bool,
+    /// Forced deletion of a local branch and deletion of a remote one.
+    pub git_branch_delete: bool,
     /// Discards, with the running-write query.
     pub git_discard: bool,
     /// Reading a local image of a rendered document.
@@ -201,6 +203,7 @@ impl RemoteFeatures {
             file_ops: capabilities.file_ops,
             git_diff: capabilities.git_diff,
             git_branches: capabilities.git_branches,
+            git_branch_delete: capabilities.git_branch_delete,
             git_discard: capabilities.git_discard,
             document_image: capabilities.document_image,
             link_resolve: capabilities.link_resolve,
@@ -1756,6 +1759,9 @@ impl RemoteWorkspace {
     /// git runs to completion there and the result comes back by status reads.
     pub fn start_branch_write(&mut self, write: BranchWrite) -> Result<u64, ActionError> {
         self.gate(|features| features.git_branches)?;
+        if write.needs_branch_delete() {
+            self.gate(|features| features.git_branch_delete)?;
+        }
         if self.branch_writing()
             || self.sync_writing()
             || self.discards.writing()

@@ -1152,7 +1152,8 @@ impl GitRunner {
     ) -> Result<GitOutput, GitRunError> {
         let write = run.template.is_write();
         let sync_write = write && matches!(run.template, Template::Sync(_));
-        let killable = !write || run.template.is_killed_at_deadline();
+        let killable =
+            !write || (run.template.is_killed_at_deadline() && run.on_deadline.is_none());
         let mut deadline = deadline;
         if let Some(folder) = bare_repository_above(directory, &device) {
             // As git ends where it finds no repository it may use.
@@ -1807,7 +1808,8 @@ impl Template {
     }
 
     /// A process stopped at its deadline although it writes: a sync operation,
-    /// whose caller passes a deadline only for an automatic fetch.
+    /// whose caller passes a deadline only for an automatic fetch, or with a
+    /// [`Run::on_deadline`], which then is called instead.
     const fn is_killed_at_deadline(self) -> bool {
         matches!(self, Self::Sync(_))
     }

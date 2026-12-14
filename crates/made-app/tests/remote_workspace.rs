@@ -9295,6 +9295,7 @@ mod discard_on_a_server {
                 file_ops: true,
                 git_diff: true,
                 git_branches: true,
+                git_branch_delete: true,
                 git_discard: true,
                 document_image: true,
                 link_resolve: true,

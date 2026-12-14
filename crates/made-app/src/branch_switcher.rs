@@ -1,11 +1,12 @@
 //! The branch list: a popup card anchored below the head line of the git
-//! view, to switch, create and delete local branches.
+//! view, to switch, create and delete branches.
 //!
 //! The list shows the local branches (the current one first) and the
 //! remote-tracking branches the repository already knows; nothing is fetched.
-//! The only git writes it can start are the three of
-//! [`crate::worktree::BRANCH_WRITE_ARGUMENTS`]: switch, create (also from a
-//! remote-tracking branch) and safe delete. This module is the state and the
+//! The only git writes it can start are those of [`BranchWrite`]: switch,
+//! create (also from a remote-tracking branch), delete a local branch, by force
+//! only after git refused and the user confirmed again, and delete a branch on
+//! its remote. This module is the state and the
 //! painting; the workbench runs the reads and writes off the UI thread through
 //! [`crate::worktree::BranchOps`] and hands the answers back.
 //!
@@ -46,6 +47,10 @@ pub const UPDATED_HELPER_MESSAGE: &str = "This needs the updated server helper."
 
 /// Tooltip of the mark on the current branch.
 pub const CURRENT_TOOLTIP: &str = "Current branch";
+
+/// What the second question about a branch git does not consider merged says.
+pub const NOT_MERGED_MESSAGE: &str =
+    "This branch is not fully merged. Commits that are only on it may be lost.";
 
 /// What a second write is told while one runs.
 pub const BUSY_MESSAGE: &str = "Another branch operation is still running.";
@@ -116,19 +121,19 @@ impl BranchIds {
         self.scope.with(("branch-row", key))
     }
 
-    /// The trash button of a local row.
-    pub fn trash(&self, name: &str) -> egui::Id {
-        self.scope.with(("branch-trash", name))
+    /// The trash button of a branch row.
+    pub fn trash(&self, key: &RowKey) -> egui::Id {
+        self.scope.with(("branch-trash", key))
     }
 
-    /// The confirm button of a local row that asks to delete.
-    pub fn confirm(&self, name: &str) -> egui::Id {
-        self.scope.with(("branch-confirm", name))
+    /// The confirm button of a branch row that asks to delete.
+    pub fn confirm(&self, key: &RowKey) -> egui::Id {
+        self.scope.with(("branch-confirm", key))
     }
 
-    /// The cancel button of a local row that asks to delete.
-    pub fn cancel(&self, name: &str) -> egui::Id {
-        self.scope.with(("branch-cancel", name))
+    /// The cancel button of a branch row that asks to delete.
+    pub fn cancel(&self, key: &RowKey) -> egui::Id {
+        self.scope.with(("branch-cancel", key))
     }
 
     /// The name field of the create row.
@@ -170,11 +175,19 @@ struct Creating {
     focus_pending: bool,
 }
 
+/// The deletion a row asks to confirm.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Confirming {
+    key: RowKey,
+    /// Git refused to delete the branch because it is not merged.
+    force: bool,
+}
+
 /// What painting one frame of the list asked for.
 enum Action {
     Activate(RowKey),
-    AskDelete(String),
-    ConfirmDelete(String),
+    AskDelete(RowKey),
+    ConfirmDelete(Confirming),
     CancelDelete,
     Create(String),
 }
@@ -198,8 +211,8 @@ pub struct BranchSwitcher {
     /// Which focusable row has the keyboard, by index.
     focus: usize,
     focus_pending: bool,
-    /// The local branch whose row asks to confirm its deletion.
-    confirming: Option<String>,
+    /// The deletion a row asks to confirm.
+    confirming: Option<Confirming>,
     confirm_focus_pending: bool,
     /// Whether the check of that row has been seen for long enough to act.
     arming: Arming,
@@ -212,6 +225,9 @@ pub struct BranchSwitcher {
     running: Option<Running>,
     /// Another write of the tab runs (a discard): nothing here starts.
     shared_busy: bool,
+    /// Whether a branch can be deleted by force and on its remote: a server's
+    /// helper may predate it.
+    branch_delete: bool,
     /// Git's message, shown under the row it belongs to.
     message: Option<(RowKey, String)>,
     /// A refusal that arrived while the list was closed.
@@ -228,11 +244,15 @@ impl Default for BranchSwitcher {
 
 fn row_key_of(write: &BranchWrite) -> RowKey {
     match write {
-        BranchWrite::Switch { name } | BranchWrite::Delete { name } => RowKey::Local(name.clone()),
-        BranchWrite::SwitchRemote { remote, name } => RowKey::Remote {
-            remote: remote.clone(),
-            name: name.clone(),
-        },
+        BranchWrite::Switch { name }
+        | BranchWrite::Delete { name }
+        | BranchWrite::ForceDelete { name } => RowKey::Local(name.clone()),
+        BranchWrite::SwitchRemote { remote, name } | BranchWrite::DeleteRemote { remote, name } => {
+            RowKey::Remote {
+                remote: remote.clone(),
+                name: name.clone(),
+            }
+        }
         BranchWrite::Create { .. } => RowKey::Create,
     }
 }
@@ -257,6 +277,7 @@ impl BranchSwitcher {
             creating: None,
             running: None,
             shared_busy: false,
+            branch_delete: true,
             message: None,
             notice: None,
             requests: VecDeque::new(),
@@ -326,6 +347,11 @@ impl BranchSwitcher {
         self.shared_busy = busy;
     }
 
+    /// Whether a branch can be deleted by force and on its remote.
+    pub fn set_branch_delete(&mut self, possible: bool) {
+        self.branch_delete = possible;
+    }
+
     /// Whether a write of the tab other than this list's runs.
     pub const fn is_shared_busy(&self) -> bool {
         self.shared_busy
@@ -358,9 +384,22 @@ impl BranchSwitcher {
             .map(|(key, message)| (key, message.as_str()))
     }
 
-    /// Whether a row asks to confirm the deletion of `name`.
-    pub fn is_confirming(&self, name: &str) -> bool {
-        self.confirming.as_deref() == Some(name)
+    /// Whether the row `key` asks to confirm its deletion.
+    pub fn is_confirming(&self, key: &RowKey) -> bool {
+        self.confirming
+            .as_ref()
+            .is_some_and(|confirming| confirming.key == *key)
+    }
+
+    /// Whether the branch of the row `key` can be deleted from the list.
+    fn is_deletable(&self, key: &RowKey) -> bool {
+        match key {
+            RowKey::Local(name) => self
+                .branches()
+                .is_some_and(|list| list.current.as_deref() != Some(name)),
+            RowKey::Remote { .. } => self.branch_delete,
+            RowKey::Create => false,
+        }
     }
 
     /// Whether the create row shows its name field.
@@ -474,6 +513,17 @@ impl BranchSwitcher {
         self.requests.push_back(BranchRequest::List);
         self.confirming = None;
         let key = row_key_of(write);
+        // Git keeps a branch that is not merged: the row asks once more.
+        if self.open
+            && self.branch_delete
+            && matches!(write, BranchWrite::Delete { .. })
+            && outcome.is_not_merged()
+        {
+            self.message = Some((key.clone(), NOT_MERGED_MESSAGE.to_owned()));
+            self.confirming = Some(Confirming { key, force: true });
+            self.confirm_focus_pending = true;
+            return;
+        }
         let (success, message) = match outcome {
             BranchOutcome::Done | BranchOutcome::Unchanged => (true, None),
             BranchOutcome::DoneWithWarning { message } => (true, Some(message)),
@@ -486,10 +536,18 @@ impl BranchSwitcher {
         let message = message.map(|message| shown(&message, MESSAGE_CHARS));
         if success {
             match write {
-                BranchWrite::Delete { name } => {
+                BranchWrite::Delete { .. }
+                | BranchWrite::ForceDelete { .. }
+                | BranchWrite::DeleteRemote { .. } => {
                     // The row disappears at once; the read confirms it.
                     if let ListState::Ready(list) = &mut self.list {
-                        list.locals.retain(|local| &local.name != name);
+                        match &key {
+                            RowKey::Local(name) => list.locals.retain(|row| &row.name != name),
+                            RowKey::Remote { remote, name } => list
+                                .remotes
+                                .retain(|row| (&row.remote, &row.name) != (remote, name)),
+                            RowKey::Create => {}
+                        }
                     }
                     // Its row is gone, so a warning has no row to sit under.
                     if let Some(message) = message {
@@ -608,19 +666,33 @@ impl BranchSwitcher {
     fn apply(&mut self, action: Action) {
         match action {
             Action::Activate(key) => self.activate(&key),
-            Action::AskDelete(name) => {
+            Action::AskDelete(key) => {
                 if self.running.is_none() && !self.shared_busy {
                     self.message = None;
-                    self.confirming = Some(name);
+                    self.confirming = Some(Confirming { key, force: false });
                     self.confirm_focus_pending = true;
                 }
             }
-            Action::ConfirmDelete(name) => {
+            Action::ConfirmDelete(Confirming { key, force }) => {
                 self.confirming = None;
-                self.start(BranchWrite::Delete { name });
+                match key {
+                    RowKey::Local(name) if force => self.start(BranchWrite::ForceDelete { name }),
+                    RowKey::Local(name) => self.start(BranchWrite::Delete { name }),
+                    RowKey::Remote { remote, name } => {
+                        self.start(BranchWrite::DeleteRemote { remote, name });
+                    }
+                    RowKey::Create => {}
+                }
             }
-            Action::CancelDelete => self.confirming = None,
+            Action::CancelDelete => self.cancel_delete(),
             Action::Create(name) => self.submit_create(name),
+        }
+    }
+
+    /// Give up the deletion a row asks to confirm, and what it said about it.
+    fn cancel_delete(&mut self) {
+        if self.confirming.take().is_some_and(|asked| asked.force) {
+            self.message = None;
         }
     }
 
@@ -628,15 +700,7 @@ impl BranchSwitcher {
     fn focused_row(&self, ctx: &egui::Context, ids: &BranchIds) -> Option<RowKey> {
         self.focusable().into_iter().find(|key| {
             let on_row = ctx.memory(|memory| memory.has_focus(ids.row(key)));
-            let on_button = match key {
-                RowKey::Local(name) => ctx.memory(|memory| {
-                    memory.has_focus(ids.trash(name))
-                        || memory.has_focus(ids.confirm(name))
-                        || memory.has_focus(ids.cancel(name))
-                }),
-                _ => false,
-            };
-            on_row || on_button
+            on_row || on_delete_button(ctx, ids, key)
         })
     }
 
@@ -681,7 +745,7 @@ impl BranchSwitcher {
         ctx.input_mut(|input| {
             if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
                 if self.confirming.is_some() {
-                    self.confirming = None;
+                    self.cancel_delete();
                     self.focus_pending = true;
                 } else if self.creating.is_some() {
                     self.creating = None;
@@ -705,24 +769,16 @@ impl BranchSwitcher {
                         self.awaiting_key = false;
                         self.focus = (self.focus + step) % count;
                         self.focus_pending = true;
-                        self.confirming = None;
+                        self.cancel_delete();
                     }
                 }
                 if input.consume_key(egui::Modifiers::NONE, egui::Key::Delete) {
-                    if let Some(RowKey::Local(name)) = &focused {
-                        ask_delete = Some(name.clone());
-                    }
+                    ask_delete.clone_from(&focused);
                 }
             }
         });
-        if let Some(name) = ask_delete {
-            let current = self
-                .rows()
-                .iter()
-                .any(|row| row.current && row.key == RowKey::Local(name.clone()));
-            if !current {
-                self.apply(Action::AskDelete(name));
-            }
+        if let Some(key) = ask_delete.filter(|key| self.is_deletable(key)) {
+            self.apply(Action::AskDelete(key));
         }
         if close_by_key {
             self.close();
@@ -731,17 +787,17 @@ impl BranchSwitcher {
         }
 
         // A confirmation ends when the keyboard leaves its row.
-        if let Some(name) = self.confirming.clone() {
+        if let Some(key) = self.confirming.as_ref().map(|asked| asked.key.clone()) {
             let inside = ctx.memory(|memory| {
-                memory.has_focus(ids.confirm(&name))
-                    || memory.has_focus(ids.cancel(&name))
-                    || memory.has_focus(ids.row(&RowKey::Local(name.clone())))
+                memory.has_focus(ids.confirm(&key))
+                    || memory.has_focus(ids.cancel(&key))
+                    || memory.has_focus(ids.row(&key))
             });
             if !inside
                 && !self.confirm_focus_pending
                 && ctx.memory(|memory| memory.focused().is_some())
             {
-                self.confirming = None;
+                self.cancel_delete();
             }
         }
 
@@ -869,25 +925,16 @@ impl BranchSwitcher {
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
         let id = ids.row(&row.key);
-        let name = match &row.key {
-            RowKey::Local(name) => Some(name.as_str()),
-            _ => None,
-        };
+        let key = &row.key;
         let pointer_in_row = ctx
             .input(|input| input.pointer.hover_pos())
             .is_some_and(|pos| rect.contains(pos));
-        let confirming = name.is_some_and(|name| self.is_confirming(name));
+        let confirming = self.confirming.clone().filter(|asked| asked.key == *key);
+        let asked = confirming.is_some();
         // Read before the row registers: Tab takes focus off the row there,
         // and its buttons must exist for Tab to reach them.
         let focused = ctx.memory(|memory| memory.has_focus(id));
-        let keyboard_in_row = ctx.memory(|memory| {
-            memory.has_focus(id)
-                || name.is_some_and(|name| {
-                    memory.has_focus(ids.trash(name))
-                        || memory.has_focus(ids.confirm(name))
-                        || memory.has_focus(ids.cancel(name))
-                })
-        });
+        let keyboard_in_row = focused || on_delete_button(&ctx, ids, key);
         let response = ui.interact(rect, id, Sense::click());
         if focus_key == Some(&row.key) {
             ui.memory_mut(|memory| memory.request_focus(id));
@@ -900,7 +947,7 @@ impl BranchSwitcher {
         // over hover. The fill lies inside the list's visible area.
         let fill = if focused {
             theme::BG_SELECTED
-        } else if confirming || response.hovered() || keyboard_in_row {
+        } else if asked || response.hovered() || keyboard_in_row {
             theme::BG_HOVER
         } else {
             egui::Color32::TRANSPARENT
@@ -957,18 +1004,17 @@ impl BranchSwitcher {
         );
         let check = slot.translate(egui::vec2(-26.0, 0.0));
         let show_trash = !own
-            && !confirming
-            && name.is_some()
+            && !asked
+            && self.is_deletable(key)
             && (pointer_in_row || keyboard_in_row)
-            && !row.current
             && busy.is_none()
             && !self.shared_busy;
         let trash_reveal = row_button_reveal(ui, id.with("trash"), show_trash);
-        let confirm_reveal = row_button_reveal(ui, id.with("confirm"), confirming && !own);
+        let confirm_reveal = row_button_reveal(ui, id.with("confirm"), asked && !own);
         if !show_trash {
             fade_row_glyph(ui, slot, theme::IconGlyph::Trash, trash_reveal);
         }
-        if !confirming || own {
+        if !asked || own {
             fade_row_glyph(ui, check, theme::IconGlyph::Check, confirm_reveal);
             fade_row_glyph(ui, slot, theme::IconGlyph::Close, confirm_reveal);
         }
@@ -999,57 +1045,55 @@ impl BranchSwitcher {
                 egui::Spinner::new().size(12.0).color(theme::ACCENT),
             );
             right -= 6.0;
-        } else if confirming {
-            if let Some(name) = name {
-                // Left to right, so Tab goes from check to x.
-                let confirmed = armed_row_button(
-                    ui,
-                    RowButton {
-                        id: ids.confirm(name),
-                        rect: check,
-                        glyph: theme::IconGlyph::Check,
-                        name: "Confirm delete",
-                        tooltip: None,
-                        tone: theme::ACCENT,
-                        enabled: !self.shared_busy,
-                        reveal: confirm_reveal,
-                    },
-                    &name,
-                    &mut self.arming,
-                );
-                let cancelled = row_button(
-                    ui,
-                    RowButton {
-                        id: ids.cancel(name),
-                        rect: slot,
-                        glyph: theme::IconGlyph::Close,
-                        name: "Cancel",
-                        tooltip: None,
-                        tone: theme::ERROR,
-                        enabled: true,
-                        reveal: confirm_reveal,
-                    },
-                );
-                if self.confirm_focus_pending {
-                    ui.memory_mut(|memory| memory.request_focus(ids.confirm(name)));
-                    self.confirm_focus_pending = false;
-                }
-                if confirmed {
-                    actions.push(Action::ConfirmDelete(name.to_owned()));
-                }
-                if cancelled {
-                    actions.push(Action::CancelDelete);
-                }
-                right = check.left() - 4.0;
+        } else if let Some(question) = &confirming {
+            // Left to right, so Tab goes from check to x.
+            let confirmed = armed_row_button(
+                ui,
+                RowButton {
+                    id: ids.confirm(key),
+                    rect: check,
+                    glyph: theme::IconGlyph::Check,
+                    name: "Confirm delete",
+                    tooltip: None,
+                    tone: theme::ACCENT,
+                    enabled: !self.shared_busy,
+                    reveal: confirm_reveal,
+                },
+                question,
+                &mut self.arming,
+            );
+            let cancelled = row_button(
+                ui,
+                RowButton {
+                    id: ids.cancel(key),
+                    rect: slot,
+                    glyph: theme::IconGlyph::Close,
+                    name: "Cancel",
+                    tooltip: None,
+                    tone: theme::ERROR,
+                    enabled: true,
+                    reveal: confirm_reveal,
+                },
+            );
+            if self.confirm_focus_pending {
+                ui.memory_mut(|memory| memory.request_focus(ids.confirm(key)));
+                self.confirm_focus_pending = false;
             }
-        } else if let Some(name) = name.filter(|_| show_trash) {
+            if confirmed {
+                actions.push(Action::ConfirmDelete(question.clone()));
+            }
+            if cancelled {
+                actions.push(Action::CancelDelete);
+            }
+            right = check.left() - 4.0;
+        } else if show_trash {
             let asked = row_button(
                 ui,
                 RowButton {
-                    id: ids.trash(name),
+                    id: ids.trash(key),
                     rect: slot,
                     glyph: theme::IconGlyph::Trash,
-                    name: &format!("Delete branch {}", shown(name, NAME_CHARS)),
+                    name: &format!("Delete branch {}", row.label),
                     tooltip: None,
                     tone: theme::ERROR,
                     enabled: true,
@@ -1057,14 +1101,15 @@ impl BranchSwitcher {
                 },
             );
             if asked {
-                actions.push(Action::AskDelete(name.to_owned()));
+                actions.push(Action::AskDelete(key.clone()));
             }
             right = slot.left() - 4.0;
         }
 
-        let text = match name {
-            Some(name) if confirming => format!("Delete {}?", shown(name, NAME_CHARS)),
-            _ => row.label.clone(),
+        let text = match &confirming {
+            Some(question) if question.force => format!("Delete {} anyway?", row.label),
+            Some(_) => format!("Delete {}?", row.label),
+            None => row.label.clone(),
         };
         let width = (right - text_left).max(1.0);
         theme::paint_ellipsized_centered(
@@ -1076,10 +1121,14 @@ impl BranchSwitcher {
             label_color,
             width,
         );
-        let tooltip = if confirming {
-            format!("Delete the branch {hover_name}")
-        } else {
-            hover_name.clone()
+        let tooltip = match key {
+            RowKey::Remote { remote, name } if asked => format!(
+                "Delete the branch {} on the remote {}",
+                shown(name, 400),
+                shown(remote, 400)
+            ),
+            _ if asked => format!("Delete the branch {hover_name}"),
+            _ => hover_name.clone(),
         };
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
@@ -1092,7 +1141,7 @@ impl BranchSwitcher {
                 },
             )
         });
-        let activated = !confirming
+        let activated = !asked
             && !disabled
             && (response.clicked()
                 || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))));
@@ -1171,6 +1220,15 @@ impl BranchSwitcher {
             }
         }
     }
+}
+
+/// Whether the keyboard is on a delete button of the row `key`.
+fn on_delete_button(ctx: &egui::Context, ids: &BranchIds, key: &RowKey) -> bool {
+    ctx.memory(|memory| {
+        [ids.trash(key), ids.confirm(key), ids.cancel(key)]
+            .into_iter()
+            .any(|id| memory.has_focus(id))
+    })
 }
 
 fn row_key_of_running(running: Option<&Running>) -> Option<RowKey> {

@@ -1,9 +1,11 @@
 //! Branch list and the closed set of hardened branch writes.
 //!
-//! The branch writes Made performs are the three here (the discard writes live
+//! The branch writes Made performs are those here (the discard writes live
 //! in [`crate::git_discard`]): switch, create
-//! (optionally from a remote-tracking branch, with its upstream) and safe
-//! delete. Each is a fixed template of [`BRANCH_WRITE_ARGUMENTS`] followed by
+//! (optionally from a remote-tracking branch, with its upstream), delete, safe
+//! or forced, and the deletion of a branch on its remote, which is a network
+//! operation and runs as one ([`crate::git_sync`]). Each of the others is a
+//! fixed template of [`BRANCH_WRITE_ARGUMENTS`] followed by
 //! a branch name validated not to start with a dash, run by the same hardened
 //! runner as the reads with hooks (those of the hooks directory and those
 //! defined in configuration), submodule recursion, editors and credential
@@ -20,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     git::{reports_error, GitCommand, GitOutput, GitRunError, GitRunner, Run, Template},
+    git_sync::{SyncOutcome, SyncRefusal},
     sanitize::sanitize_display,
 };
 
@@ -61,10 +64,16 @@ const CREATE_TRACKING_ARGS: &[&str] = &[
     "--create",
 ];
 const DELETE_ARGS: &[&str] = &["branch", "-d", "--end-of-options"];
+const FORCE_DELETE_ARGS: &[&str] = &["branch", "-D", "--end-of-options"];
 
-/// The complete set of git writes: no other write argument vector is run.
-pub const BRANCH_WRITE_ARGUMENTS: &[&[&str]] =
-    &[SWITCH_ARGS, CREATE_ARGS, CREATE_TRACKING_ARGS, DELETE_ARGS];
+/// The complete set of local branch writes: no other argument vector is run.
+pub const BRANCH_WRITE_ARGUMENTS: &[&[&str]] = &[
+    SWITCH_ARGS,
+    CREATE_ARGS,
+    CREATE_TRACKING_ARGS,
+    DELETE_ARGS,
+    FORCE_DELETE_ARGS,
+];
 
 /// The branch writes as a type: the runner starts only a [`Template`], so the
 /// closed set is enforced by the type and not by comparing argument text.
@@ -78,6 +87,8 @@ pub(crate) enum BranchTemplate {
     CreateTracking,
     /// Delete a merged local branch.
     Delete,
+    /// Delete a local branch, merged or not.
+    ForceDelete,
 }
 
 impl BranchTemplate {
@@ -88,6 +99,7 @@ impl BranchTemplate {
             Self::Create => CREATE_ARGS,
             Self::CreateTracking => CREATE_TRACKING_ARGS,
             Self::Delete => DELETE_ARGS,
+            Self::ForceDelete => FORCE_DELETE_ARGS,
         }
     }
 }
@@ -166,6 +178,35 @@ pub enum BranchWrite {
         /// Local branch name.
         name: String,
     },
+    /// Delete the local branch `name` although git does not consider it
+    /// merged, once the user confirmed that after a refused [`Self::Delete`].
+    ForceDelete {
+        /// Local branch name.
+        name: String,
+    },
+    /// Delete the branch `name` on `remote`, and its remote-tracking branch.
+    DeleteRemote {
+        /// Remote name.
+        remote: String,
+        /// Branch name on the remote.
+        name: String,
+    },
+}
+
+impl BranchWrite {
+    /// Whether only a helper that says so can run it
+    /// ([`crate::protocol::Capabilities::git_branch_delete`]).
+    pub const fn needs_branch_delete(&self) -> bool {
+        matches!(self, Self::ForceDelete { .. } | Self::DeleteRemote { .. })
+    }
+}
+
+impl BranchOutcome {
+    /// Whether git refused a [`BranchWrite::Delete`] because the branch is not
+    /// merged. Git runs in the C locale, so its words are these.
+    pub fn is_not_merged(&self) -> bool {
+        matches!(self, Self::Refused { message } if message.contains("is not fully merged"))
+    }
 }
 
 /// Outcome of a branch write.
@@ -307,7 +348,8 @@ impl GitRunner {
     ///
     /// Git's own refusals (a dirty tree, a branch in another worktree, a
     /// branch that is not fully merged, an invalid or existing name) are
-    /// returned as [`BranchOutcome::Refused`]; nothing is forced, stashed or
+    /// returned as [`BranchOutcome::Refused`]; nothing but a
+    /// [`BranchWrite::ForceDelete`] is forced, and nothing is stashed or
     /// retried. A switch that needs an object a partial clone lacks cannot
     /// fetch it; git reports the error but exits successfully. When HEAD then
     /// is the requested branch the outcome is
@@ -353,12 +395,16 @@ impl GitRunner {
                     control,
                 )
             }
-            BranchWrite::Delete { name } => {
+            BranchWrite::Delete { name } | BranchWrite::ForceDelete { name } => {
                 if let Err(reason) = check_name(name) {
                     return BranchOutcome::Invalid { reason };
                 }
                 self.run_write(
-                    BranchTemplate::Delete,
+                    if matches!(write, BranchWrite::ForceDelete { .. }) {
+                        BranchTemplate::ForceDelete
+                    } else {
+                        BranchTemplate::Delete
+                    },
                     vec![name.into()],
                     None,
                     directory,
@@ -373,6 +419,38 @@ impl GitRunner {
                     }
                 }
                 self.switch_to_remote(directory, remote, name, deadline, control)
+            }
+            BranchWrite::DeleteRemote { remote, name } => {
+                for part in [remote, name] {
+                    if let Err(reason) = check_name(part) {
+                        return BranchOutcome::Invalid { reason };
+                    }
+                }
+                let after = control
+                    .soft_deadline
+                    .or(self.limits().deadline)
+                    .unwrap_or(DEFAULT_WRITE_DEADLINE);
+                let pending = control.on_pending.map(|call| (after, call));
+                let deleted =
+                    self.delete_remote_branch(directory, (remote, name), control.abort, pending);
+                match deleted {
+                    SyncOutcome::Done => BranchOutcome::Done,
+                    SyncOutcome::Failed { message, .. } => BranchOutcome::Refused { message },
+                    SyncOutcome::Refused(refusal) => BranchOutcome::Refused {
+                        message: match refusal {
+                            SyncRefusal::Hooks => HOOKS_MESSAGE.to_owned(),
+                            SyncRefusal::Mirror => bounded(&format!(
+                                "{remote} is a mirror. Delete the branch in the terminal."
+                            )),
+                            SyncRefusal::NoRemote => {
+                                bounded(&format!("This repository has no remote named {remote}."))
+                            }
+                            _ => bounded(&format!(
+                                "Made does not pass the name {remote}/{name} to git."
+                            )),
+                        },
+                    },
+                }
             }
         }
     }
