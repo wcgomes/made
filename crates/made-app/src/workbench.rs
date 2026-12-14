@@ -7369,6 +7369,9 @@ impl Workbench {
             }
             backlog = terminal.has_backlog();
             hidden_drain_due_in = terminal.hidden_drain_due_in();
+            if let Some(settles_in) = terminal.cwd_settles_in() {
+                ctx.request_repaint_after(settles_in.max(crate::wake::MIN_WAKE_DELAY));
+            }
             terminal.apply_clipboard_store(&self.platform, ctx, self.diag.log_mut());
             if !terminal_visible {
                 hidden_output_bytes = terminal.output_bytes().saturating_sub(output_before);

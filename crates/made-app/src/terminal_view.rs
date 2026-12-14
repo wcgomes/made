@@ -589,6 +589,14 @@ impl TerminalPane {
         self.cwd.as_deref()
     }
 
+    /// How long until a folder the shell changed to while a command runs counts
+    /// as its folder; the next [`Self::pump`] then takes it.
+    pub fn cwd_settles_in(&self) -> Option<Duration> {
+        self.core
+            .cwd_settles_at()
+            .map(|due| due.saturating_duration_since(Instant::now()))
+    }
+
     /// Take a changed cwd together with the instant the report was parsed.
     ///
     /// The timestamp is captured when the PTY pump consumes the OSC 7 report,
@@ -808,6 +816,8 @@ impl TerminalPane {
         if self.remote_transport.is_some() && self.input_paused {
             return false;
         }
+        self.core.settle_cwd(Instant::now());
+        self.note_cwd_after_feed();
         self.flush_pending_input(log);
         let mut rendered = false;
         let mut bytes = 0_usize;

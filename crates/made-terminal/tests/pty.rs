@@ -929,7 +929,13 @@ fn real_bash_reports_initial_and_cd_preserving_rc_hooks_and_relaunch_cleanup() {
         let bootstrap = pty.bootstrap_directory().unwrap().to_owned();
         let mut output = Vec::new();
         assert!(
-            read_until(&mut pty, &mut output, "\x1b]7;", 1, Duration::from_secs(5)),
+            read_until(
+                &mut pty,
+                &mut output,
+                "\x1b]7;file",
+                1,
+                Duration::from_secs(5)
+            ),
             "{}",
             String::from_utf8_lossy(&output)
         );
@@ -952,7 +958,13 @@ fn real_bash_reports_initial_and_cd_preserving_rc_hooks_and_relaunch_cleanup() {
         )
         .unwrap();
         assert!(
-            read_until(&mut pty, &mut output, "\x1b]7;", 2, Duration::from_secs(5)),
+            read_until(
+                &mut pty,
+                &mut output,
+                "\x1b]7;file",
+                2,
+                Duration::from_secs(5)
+            ),
             "{}",
             String::from_utf8_lossy(&output)
         );

@@ -3,16 +3,17 @@ fn main() {
     #[cfg(unix)]
     if std::env::args_os()
         .nth(1)
-        .is_some_and(|a| a == "cwd-report")
+        .is_some_and(|a| a == "cwd-report" || a == "cd-report")
     {
         let result = (|| {
             let socket = std::env::args_os().nth(2).ok_or(())?;
             let path = std::env::args_os().nth(3).ok_or(())?;
-            made_platform::shell_integration::emit_cwd_report(
-                std::path::Path::new(&socket),
-                path.as_encoded_bytes(),
-            )
-            .map_err(|_| ())
+            let emit = if std::env::args_os().nth(1).is_some_and(|a| a == "cd-report") {
+                made_platform::shell_integration::emit_cd_report
+            } else {
+                made_platform::shell_integration::emit_cwd_report
+            };
+            emit(std::path::Path::new(&socket), path.as_encoded_bytes()).map_err(|_| ())
         })();
         if result.is_err() {
             std::process::exit(1);

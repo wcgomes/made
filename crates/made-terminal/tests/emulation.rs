@@ -99,6 +99,38 @@ fn osc_7_tracks_cwd_across_split_feeds_with_percent_decoding() {
 }
 
 #[test]
+fn a_folder_changed_while_a_command_runs_counts_once_it_stays() {
+    use made_platform::shell_integration::CWD_SETTLE;
+    let mut core = terminal(4, 20);
+    let path = |name: &str| std::env::temp_dir().join(name);
+    let report = |mark: &str, name: &str| {
+        format!(
+            "\x1b]7;{mark}file://{}\x07",
+            encoded_test_uri_path(&path(name))
+        )
+        .into_bytes()
+    };
+    let start = std::time::Instant::now();
+    core.feed_at(&report("", "home"), start);
+    core.feed_at(&report("+", "through"), start);
+    assert_eq!(core.cwd(), Some(path("home").as_path()));
+    core.settle_cwd(start);
+    assert_eq!(core.cwd(), Some(path("home").as_path()), "not yet");
+    // The prompt is back in the first folder.
+    core.feed_at(&report("", "home"), start);
+    core.settle_cwd(start + CWD_SETTLE);
+    assert_eq!(core.cwd(), Some(path("home").as_path()));
+
+    let prompts = core.cwd_report_count();
+    core.feed_at(&report("+", "stays"), start);
+    assert_eq!(core.cwd_settles_at(), Some(start + CWD_SETTLE));
+    core.settle_cwd(start + CWD_SETTLE);
+    assert_eq!(core.cwd(), Some(path("stays").as_path()));
+    assert_eq!(core.cwd_settles_at(), None);
+    assert_eq!(core.cwd_report_count(), prompts, "no prompt came back");
+}
+
+#[test]
 fn unicode_and_emoji_use_emulator_widths() {
     let mut core = terminal(4, 20);
     core.feed("中文😀a".as_bytes());

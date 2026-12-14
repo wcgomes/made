@@ -44,7 +44,7 @@ use alacritty_terminal::vte::ansi::{
     Color as VtColor, CursorShape as VtCursorShape, NamedColor, Processor, Rgb,
 };
 
-use made_platform::{Clipboard, PlatformError};
+use made_platform::{shell_integration::CWD_SETTLE, Clipboard, PlatformError};
 
 /// Maximum number of bytes retained for one OSC sequence by the cwd scanner.
 const OSC_BUFFER_LIMIT: usize = 8 * 1024;
@@ -360,6 +360,8 @@ pub struct TerminalCore {
     osc: OscScanner,
     cwd: Option<PathBuf>,
     cwd_reports: u64,
+    /// The folder changed to while a command runs, and when it counts.
+    cwd_moving: Option<(PathBuf, Instant)>,
     protocol_events: Vec<ProtocolEvent>,
     last_probe_reply: Option<Instant>,
     /// Keys the raw-row hashes of [`Self::update_snapshot`]; random per core
@@ -407,6 +409,7 @@ impl TerminalCore {
             osc: OscScanner::default(),
             cwd: None,
             cwd_reports: 0,
+            cwd_moving: None,
             protocol_events: Vec::new(),
             last_probe_reply: None,
             row_hasher: RandomState::new(),
@@ -465,6 +468,10 @@ impl TerminalCore {
         if let Some(cwd) = self.osc.take_cwd() {
             self.cwd = Some(cwd);
             self.cwd_reports = self.cwd_reports.wrapping_add(1);
+            self.cwd_moving = None;
+        }
+        if let Some(path) = self.osc.moving.take() {
+            self.cwd_moving = Some((path, now + CWD_SETTLE));
         }
         let excess = self
             .protocol_events
@@ -890,6 +897,20 @@ impl TerminalCore {
         self.cwd_reports
     }
 
+    /// When a folder the shell changed to while a command runs counts as its
+    /// folder: once it has stayed that for [`CWD_SETTLE`].
+    pub fn cwd_settles_at(&self) -> Option<Instant> {
+        self.cwd_moving.as_ref().map(|(_, due)| *due)
+    }
+
+    /// Take the folder whose time of [`Self::cwd_settles_at`] has come. It is
+    /// no prompt report and does not count as one.
+    pub fn settle_cwd(&mut self, now: Instant) {
+        if let Some((path, _)) = self.cwd_moving.take_if(|(_, due)| now >= *due) {
+            self.cwd = Some(path);
+        }
+    }
+
     /// Whether the alternate screen is active.
     pub fn alternate_screen(&self) -> bool {
         self.term.mode().contains(TermMode::ALT_SCREEN)
@@ -1299,6 +1320,8 @@ struct OscScanner {
     buffer: Vec<u8>,
     overflow: bool,
     cwd: Option<PathBuf>,
+    /// A folder reported while a command runs, after any in `cwd`.
+    moving: Option<PathBuf>,
     probe: bool,
     events: Vec<ProtocolEvent>,
 }
@@ -1365,6 +1388,11 @@ impl OscScanner {
         if !self.overflow {
             if let Some(path) = parse_osc7(&self.buffer) {
                 self.cwd = Some(path);
+                self.moving = None;
+            } else if let Some(uri) = self.buffer.strip_prefix(b"7;+") {
+                if let Some(path) = std::str::from_utf8(uri).ok().and_then(parse_file_uri) {
+                    self.moving = Some(path);
+                }
             } else if let Some(payload) = self.buffer.strip_prefix(b"7501;") {
                 if self.buffer.len() <= PROTOCOL_SEQUENCE_LIMIT {
                     match parse_protocol(payload) {
