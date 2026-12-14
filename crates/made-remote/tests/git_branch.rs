@@ -294,15 +294,14 @@ fn the_branch_reads_join_the_closed_read_set_and_stay_read_only() {
 }
 
 #[test]
-fn the_write_set_is_exactly_switch_create_and_safe_delete() {
-    assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 4);
+fn the_write_set_is_exactly_switch_create_and_delete() {
+    assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 5);
     let verbs: Vec<_> = BRANCH_WRITE_ARGUMENTS.iter().map(|args| args[0]).collect();
-    assert_eq!(verbs, ["switch", "switch", "switch", "branch"]);
+    assert_eq!(verbs, ["switch", "switch", "switch", "branch", "branch"]);
     for args in BRANCH_WRITE_ARGUMENTS {
         assert!(is_branch_write_args(args));
         assert!(!is_read_only_git_args(args), "{args:?} is also a read");
         for forbidden in [
-            "-D",
             "--force",
             "-f",
             "-C",
@@ -334,6 +333,9 @@ fn the_write_set_is_exactly_switch_create_and_safe_delete() {
     assert!(BRANCH_WRITE_ARGUMENTS
         .iter()
         .any(|args| *args == ["branch", "-d", "--end-of-options"]));
+    assert!(BRANCH_WRITE_ARGUMENTS
+        .iter()
+        .any(|args| *args == ["branch", "-D", "--end-of-options"]));
     assert!(BRANCH_WRITE_ARGUMENTS
         .iter()
         .all(|args| !args.contains(&"--no-recurse-submodules") || args[0] == "switch"));

@@ -2334,7 +2334,9 @@ mod stage_tests {
         use made_platform::ssh::SshFailureKind;
         use made_remote::client::ClientStream;
 
-        for held in ["", "sleep 60 2>/dev/null &\n"] {
+        // The last one closes its input well before it ends, as every process
+        // does for an instant.
+        for held in ["", "sleep 60 2>/dev/null &\n", "exec 0<&-\nsleep 0.1\n"] {
             let temp = tempfile::tempdir().unwrap();
             let failures = SshFailureSlot::default();
             let mut stream = ObservingStream {

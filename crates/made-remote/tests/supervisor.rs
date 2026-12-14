@@ -1843,6 +1843,7 @@ mod editing {
         };
         assert!(capabilities.editing && capabilities.media && capabilities.file_ops);
         assert!(capabilities.git_diff && capabilities.git_branches);
+        assert!(capabilities.git_branch_delete);
         assert!(capabilities.git_discard);
         assert_eq!(capabilities.helper_version, env!("CARGO_PKG_VERSION"));
         // Served for the current generation.

@@ -1935,6 +1935,7 @@ impl Supervisor {
                     file_ops: true,
                     git_diff: true,
                     git_branches: true,
+                    git_branch_delete: true,
                     git_discard: true,
                     sync: true,
                     document_image: true,
@@ -2694,7 +2695,18 @@ impl Supervisor {
                         attachment.request,
                         Operation::ShellCwd { path },
                     );
-                    self.enqueue(frame);
+                    // An older folder still waiting would arrive after it.
+                    if let Some(attachment) = &mut self.attachment {
+                        attachment
+                            .pending_control
+                            .retain(|frame| !matches!(frame.operation, Operation::ShellCwd { .. }));
+                    }
+                    // A queue full of output has no room: sent on a later pass.
+                    if !self.enqueue(frame) {
+                        if let Some(attachment) = &mut self.attachment {
+                            attachment.cwd_pending = true;
+                        }
+                    }
                 }
             }
         }
@@ -2761,7 +2773,7 @@ impl Supervisor {
 
     /// When the loop has to look again although nothing rang: the end of the
     /// lease, the redraw nudge's next step, discards and replaced watched
-    /// directories that come due, the trackers' file reads while their
+    /// directories that come due, a shell folder that settles, the trackers' file reads while their
     /// feature is active, an exit that is still settling, and a write a
     /// closed tab waits for. `None`: only a ring wakes it.
     fn next_deadline(&self, now: Instant) -> Option<Instant> {
@@ -2795,6 +2807,7 @@ impl Supervisor {
             self.redraw.as_ref().map(|nudge| nudge.due),
             self.discards.next_expiry(now, DISCARD_REFRESH),
             self.filesystem.next_rearm(),
+            self.cwd_sink.settles_at(),
             trackers,
             settling,
             draining,

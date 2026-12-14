@@ -1912,6 +1912,7 @@ fn capability_flags_for_the_new_operations_default_to_false_for_an_older_compani
     assert!(!legacy.file_ops);
     assert!(!legacy.git_diff);
     assert!(!legacy.git_branches);
+    assert!(!legacy.git_branch_delete);
     assert!(!legacy.git_discard);
     // The protocol stays at major 1: the additions are not a new version.
     assert_eq!(PROTOCOL_MAJOR, 1);
@@ -3679,6 +3680,7 @@ mod rendered_documents {
             file_ops: false,
             git_diff: false,
             git_branches: false,
+            git_branch_delete: false,
             git_discard: false,
             document_image: false,
             link_resolve: false,

@@ -128,6 +128,7 @@ fn capabilities() -> io::Result<Capabilities> {
         file_ops: true,
         git_diff: true,
         git_branches: true,
+        git_branch_delete: true,
         git_discard: true,
         document_image: true,
         link_resolve: true,
@@ -156,11 +157,15 @@ fn run() -> io::Result<()> {
         Some("--stdio") => frontend(),
         Some("--supervisor") => daemon(),
         Some("--child") => child(&PathBuf::from(args.next().ok_or_else(fail)?)),
-        Some("cwd-report") => {
+        Some(mode @ ("cwd-report" | "cd-report")) => {
             let socket = PathBuf::from(args.next().ok_or_else(fail)?);
             let path = PathBuf::from(args.next().ok_or_else(fail)?);
             let bytes = convert(made_platform::remote_path_bytes(&path))?;
-            made_platform::shell_integration::emit_cwd_report(&socket, &bytes)
+            if mode == "cd-report" {
+                made_platform::shell_integration::emit_cd_report(&socket, &bytes)
+            } else {
+                made_platform::shell_integration::emit_cwd_report(&socket, &bytes)
+            }
         }
         Some("--stage") => stage(),
         // Explicit only: the desktop's automatic install invokes this mode

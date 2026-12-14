@@ -15788,6 +15788,15 @@ fn tab_groups_a_group_tab_shows_the_focused_member_and_the_others_as_icons() {
     }
     assert!(cell_badge_discs(&output, shell_icon).is_empty(), "local");
     assert_eq!(cell_badge_discs(&output, prod_icon).len(), 1, "SSH badge");
+    // One short hairline, between the portion and the first icon.
+    let hairlines: Vec<_> = rect_shapes(&output)
+        .iter()
+        .map(|shape| shape.rect)
+        .filter(|rect| rect.width() == 1.0 && rect.height() == 12.0 && rect.top() < 20.0)
+        .collect();
+    assert_eq!(hairlines.len(), 1, "{hairlines:?}");
+    assert!((hairlines[0].right() - body.right()).abs() < 0.01);
+    assert!((hairlines[0].center().y - body.center().y).abs() < 0.01);
     assert_eq!(slot_rect(&headless, 0).width(), body.width() + 48.0);
     assert_eq!(
         rect_shapes(&output)

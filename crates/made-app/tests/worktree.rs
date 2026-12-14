@@ -1823,8 +1823,8 @@ mod branch_ops {
     }
 
     #[test]
-    fn the_only_writes_are_the_three_branch_operations() {
-        assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 4);
+    fn the_only_writes_are_the_branch_operations() {
+        assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 5);
         for args in BRANCH_WRITE_ARGUMENTS {
             assert!(is_branch_write_args(args));
             assert!(!is_read_only_git_args(args));

@@ -429,8 +429,8 @@ fn display_lines(text: &str) -> usize {
 /// Turns the clipboard keys into the events the text edit understands, and
 /// normalizes line breaks of text that arrives from outside to LF.
 ///
-/// Only called while the editor has keyboard focus.
-fn prepare_events(ctx: &egui::Context, paste: &dyn Fn() -> Option<String>) {
+/// Never called while a terminal has keyboard focus.
+pub(crate) fn prepare_events(ctx: &egui::Context, paste: &dyn Fn() -> Option<String>) {
     let wants_paste = ctx.input(|input| {
         input.events.iter().any(|event| {
             matches!(event, Event::Key { key: Key::V, pressed: true, modifiers, .. }

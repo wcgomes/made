@@ -1013,7 +1013,7 @@ fn session_loses_edits(file: Option<&FileSession>, path: &Path) -> bool {
 }
 
 /// The text on the system clipboard, or nothing when it cannot be read.
-fn system_clipboard_text() -> Option<String> {
+pub(crate) fn system_clipboard_text() -> Option<String> {
     use made_platform::Platform;
     made_platform::host_platform()
         .clipboard()
@@ -3050,12 +3050,19 @@ impl ExplorerPane {
             };
             let dir = request.dir().to_path_buf();
             let expanded = self.pending_expand.iter().any(|path| path == &dir);
+            // It may predate what was selected since, as an entry just moved
+            // here; the listing to come says whether that is there.
+            let outdated = self.reload_after.contains(&dir) || self.reload_queue.contains(&dir);
             let applied = {
                 let Some(tree) = self.tree.as_mut() else {
                     continue;
                 };
+                let selected = tree.selection().map(Path::to_path_buf);
                 match tree.finish_load(&request, listing) {
                     Ok(()) => {
+                        if let Some(selected) = selected.filter(|_| outdated) {
+                            tree.select(selected).ok();
+                        }
                         if expanded {
                             tree.expand(&dir).ok();
                         }
@@ -4954,12 +4961,16 @@ fn paint_repos_aside_ui(
     // With a control the tooltip belongs to it: `Switch branch` first, then
     // the existing hover text.
     let label_hover = |hover: &'_ str| control.is_none().then_some(hover.to_owned());
+    // The control's hover fill goes behind the text painted before it.
+    let backing = ui.painter().add(egui::Shape::Noop);
     let head_control = |ui: &mut Ui, text_rect: egui::Rect| {
         let ids = control?;
         if text_rect.width() < 1.0 {
             return None;
         }
-        Some(head_control_ui(ui, text_rect, clip, ids, head_hover))
+        Some(head_control_ui(
+            ui, text_rect, clip, ids, head_hover, backing,
+        ))
     };
     let Some(name) = shown else {
         if head.is_empty() {
@@ -5045,15 +5056,14 @@ fn head_control_ui(
     clip: egui::Rect,
     ids: &BranchIds,
     hover: &str,
+    backing: egui::layers::ShapeIdx,
 ) -> HeadControl {
     let hit = branch_switcher::head_hit_rect(text_rect, clip);
     let response = ui.interact(hit, ids.head(), Sense::click());
     if response.hovered() {
-        ui.painter().rect_stroke(
-            hit,
-            CornerRadius::same(6),
-            Stroke::new(1.0, theme::BORDER_CONTROL),
-            StrokeKind::Inside,
+        ui.painter().set(
+            backing,
+            egui::Shape::rect_filled(hit, CornerRadius::same(6), theme::BG_HOVER),
         );
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -10316,6 +10326,53 @@ mod tests {
                     .any(|entry| entry.path.ends_with("second.txt"))),
             "the listing shows the file created while the load was in flight"
         );
+    }
+
+    /// An entry moved into a folder is selected there while a listing of the
+    /// folder from before the move is still on its way.
+    #[test]
+    fn a_listing_from_before_a_move_keeps_the_moved_entry_selected() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut log = DiagnosticLog::new();
+        let mut pane = unwatched_pane(temp.path(), &mut log);
+        let root = pane.root.clone().expect("root");
+        let (jobs, taken) = mpsc::sync_channel(4);
+        let (answer, results) = mpsc::sync_channel(4);
+        pane.tree_worker = TreeWorker { jobs, results };
+        let guard = pane.tree.as_ref().unwrap().path_guard().clone();
+        let listing = |pane: &ExplorerPane| DirListing::load(&guard, &root, pane.generation);
+
+        let request = pane.tree.as_mut().unwrap().begin_load(&root).unwrap();
+        let before = listing(&pane).unwrap();
+        let moved = root.join("moved.txt");
+        fs::write(&moved, "here now").unwrap();
+        pane.queue_reload(root.clone());
+        pane.apply_selection_path(&moved);
+        answer
+            .send(TreeResult {
+                request,
+                listing: Ok(before),
+            })
+            .unwrap();
+        pane.poll_tree_results(&mut log);
+        let selection = |pane: &ExplorerPane| {
+            let tree = pane.tree.as_ref().unwrap();
+            tree.selection().map(Path::to_path_buf)
+        };
+        assert_eq!(selection(&pane), Some(moved.clone()));
+
+        // The listing that was asked for then does decide.
+        fs::remove_file(&moved).unwrap();
+        let request = taken.try_recv().expect("asked again").request;
+        let after = listing(&pane).unwrap();
+        answer
+            .send(TreeResult {
+                request,
+                listing: Ok(after),
+            })
+            .unwrap();
+        pane.poll_tree_results(&mut log);
+        assert_eq!(selection(&pane), None);
     }
 
     #[test]

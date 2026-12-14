@@ -183,6 +183,8 @@ pub struct RemoteFeatures {
     pub git_diff: bool,
     /// Reading the branch list and the branch writes.
     pub git_branches: bool,
+    /// Forced deletion of a local branch and deletion of a remote one.
+    pub git_branch_delete: bool,
     /// Discards, with the running-write query.
     pub git_discard: bool,
     /// Reading a local image of a rendered document.
@@ -201,6 +203,7 @@ impl RemoteFeatures {
             file_ops: capabilities.file_ops,
             git_diff: capabilities.git_diff,
             git_branches: capabilities.git_branches,
+            git_branch_delete: capabilities.git_branch_delete,
             git_discard: capabilities.git_discard,
             document_image: capabilities.document_image,
             link_resolve: capabilities.link_resolve,
@@ -1756,6 +1759,9 @@ impl RemoteWorkspace {
     /// git runs to completion there and the result comes back by status reads.
     pub fn start_branch_write(&mut self, write: BranchWrite) -> Result<u64, ActionError> {
         self.gate(|features| features.git_branches)?;
+        if write.needs_branch_delete() {
+            self.gate(|features| features.git_branch_delete)?;
+        }
         if self.branch_writing()
             || self.sync_writing()
             || self.discards.writing()
@@ -3685,20 +3691,23 @@ impl RemoteWorkspace {
         if self.connection != ConnectionState::Connected || !identity.matches(&self.identity) {
             return Err(ProtocolError::Identity);
         }
-        self.cancel_where(|p| matches!(p.purpose, Purpose::Shell))?;
+        self.shell_report = Some(path.clone());
+        let cancelled = self.cancel_where(|p| matches!(p.purpose, Purpose::Shell));
         if let Some(id) = self.follow_request {
             // Asked about under the root that is being left, it would be
             // refused: it is checked when that change is over.
-            self.shell_report = Some(path);
             return Ok(id);
         }
-        let id = self.enqueue(
-            Operation::RootValidate { path: path.clone() },
-            Some(&path),
-            Purpose::Shell,
-        )?;
-        self.shell_report = Some(path);
-        Ok(id)
+        let sent = cancelled.and_then(|()| {
+            self.enqueue(
+                Operation::RootValidate { path: path.clone() },
+                Some(&path),
+                Purpose::Shell,
+            )
+        });
+        // The shell says it once: without room now, it is asked about later.
+        self.shell_due = sent == Err(ProtocolError::Limit);
+        sent
     }
 
     /// Ask about the folder the shell reported last, when a root change kept it
@@ -4968,6 +4977,9 @@ impl RemoteWorkspace {
                             self.follow()?;
                         }
                     }
+                    // The shell says it once: an answer that never came is
+                    // asked for again.
+                    Purpose::Shell if *code == ErrorCode::Timeout => self.shell_due = true,
                     Purpose::Shell => {
                         self.shell_report = None;
                     }

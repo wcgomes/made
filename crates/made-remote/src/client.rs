@@ -263,7 +263,8 @@ impl State {
         self.data.clear();
         self.pending.retain(|id, _| declared.contains(id));
         self.terminal_pending.clear();
-        self.replies.retain(|f| declared.contains(&f.request_id));
+        self.replies
+            .retain(|f| declared.contains(&f.request_id) || is_shell_cwd(f));
         self.roots.clear();
         self.sessions.clear();
         self.resnapshot_done = false;
@@ -509,9 +510,9 @@ impl State {
         }
         // A reset or accepted root transition deliberately abandons old-root
         // work. Late replies for those request ids are drained, not treated as
-        // forged replies that would disconnect the new root. Unsolicited
-        // SessionSnapshot, Grok and Claude Code push events reuse the current Open/Attach
-        // request id, so only that event source survives the discard window;
+        // forged replies that would disconnect the new root. The shell's folder
+        // and unsolicited SessionSnapshot, Grok and Claude Code push events
+        // reuse the current Open/Attach request id, so only that event source survives the discard window;
         // downstream revision/identity validation still rejects stale or
         // foreign state.
         let unsolicited_plugin = matches!(
@@ -522,6 +523,7 @@ impl State {
                 | Operation::ClaudeEvent { .. }
                 | Operation::ClaudeListing { .. }
                 | Operation::OpenUrlRequest { .. }
+                | Operation::ShellCwd { .. }
         ) && self.attach_request == Some(frame.request_id);
         if !unsolicited_plugin
             && !self.pending.contains_key(&frame.request_id)
@@ -931,7 +933,7 @@ impl RemoteClient {
         state.pending.clear();
         state.terminal_pending.clear();
         state.declared.clear();
-        state.replies.clear();
+        state.replies.retain(is_shell_cwd);
         state.roots.clear();
         state.sessions.clear();
         state.root = root;
@@ -1016,6 +1018,11 @@ pub fn heartbeat_ready(due: bool, inflight: bool, control_len: usize, pending_le
     due && !inflight && control_len <= MAX_IN_FLIGHT && pending_len <= MAX_IN_FLIGHT
 }
 
+/// The folder the shell reported: an event of the attachment, said once, that
+/// no root change makes old.
+fn is_shell_cwd(frame: &WireEnvelope) -> bool {
+    matches!(frame.operation, Operation::ShellCwd { .. })
+}
 fn transport_current(frame: &Identity, current: &Identity) -> bool {
     frame.authority == current.authority
         && frame.tab.authenticates(&current.tab)
@@ -1765,6 +1772,52 @@ mod tests {
             state.receive(late_internal).is_ok(),
             "late heartbeat/cancel replies must also be drained"
         );
+    }
+
+    /// The shell's folder rides the attach id, which every root change leaves
+    /// behind: it is an event of the attachment, not an old-root reply.
+    #[test]
+    fn shell_folders_are_delivered_after_and_across_root_changes() {
+        let path = |name: &str| RemotePath::new(name.as_bytes().to_vec()).unwrap();
+        let client = RemoteClient::new(NullStream, identity(), path("/project")).unwrap();
+        let attach = client.request(Operation::SessionState, None).unwrap();
+        {
+            let mut state = client.state.lock().unwrap();
+            state.pending.remove(&attach);
+            state.attach_request = Some(attach);
+        }
+        let report = |folder: &str| {
+            let mut state = client.state.lock().unwrap();
+            let frame = WireEnvelope::new(
+                state.identity.clone(),
+                attach,
+                Operation::ShellCwd { path: path(folder) },
+            );
+            state.receive(frame).unwrap();
+        };
+        let next = || client.poll_reply().map(|reply| reply.operation);
+        for (generation, folder) in [(2, "/a"), (3, "/b")] {
+            client.reset_pending().unwrap();
+            client.set_root(path(folder), generation).unwrap();
+            report("/after");
+            assert_eq!(
+                next(),
+                Some(Operation::ShellCwd {
+                    path: path("/after")
+                })
+            );
+        }
+        // Received but not yet read when the root changes.
+        report("/during");
+        client.reset_pending().unwrap();
+        client.set_root(path("/c"), 4).unwrap();
+        assert_eq!(
+            next(),
+            Some(Operation::ShellCwd {
+                path: path("/during")
+            })
+        );
+        assert_eq!(next(), None);
     }
 
     #[test]

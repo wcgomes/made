@@ -814,3 +814,137 @@ fn a_cwd_sink_with_a_wake_callback_wakes_its_owner_for_each_report() {
         Err(mpsc::RecvTimeoutError::Disconnected)
     ));
 }
+
+/// `cd x && command` says the folder while the command runs, marked as such.
+/// Subshells, failed changes and commands of the user's own say nothing.
+#[cfg(unix)]
+#[test]
+fn a_folder_changed_while_a_command_runs_is_reported_apart_from_the_prompt() {
+    use made_platform::{host_platform, Platform};
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    for shell in ["bash", "zsh", "fish"] {
+        if std::process::Command::new(shell)
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("PENDING (not passed): {shell} executable unavailable");
+            continue;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        for folder in ["one", "two", "three"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+        }
+        // A PATH that also looks in the current folder, and a program there
+        // that nothing but the user may run.
+        let planted = root.join("three/sh");
+        std::fs::write(&planted, "#!/bin/sh\ntouch \"$HOME/planted-ran\"\n").unwrap();
+        std::fs::set_permissions(
+            &planted,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let own = "PATH=:$PATH\npushd() { printf OWN_PUSHD; }\n";
+        std::fs::write(root.join(".bashrc"), own).unwrap();
+        std::fs::write(root.join(".zshrc"), "PATH=:$PATH\n").unwrap();
+        let mut request = PtyRequest::new(shell, &root);
+        request.env = std::env::vars_os()
+            .filter(|(key, _)| key != "ZDOTDIR" && key != "HOME" && key != "XDG_CONFIG_HOME")
+            .chain([
+                ("HOME".into(), root.clone().into_os_string()),
+                ("XDG_CONFIG_HOME".into(), root.join(".config").into()),
+            ])
+            .collect();
+        let plan = ShellLaunchPlan::new(request);
+        assert!(plan.capability().is_supported());
+        let session = host_platform().spawn_pty(plan.request()).unwrap();
+        let mut reader = session.take_reader().unwrap();
+        let mut writer = session.take_writer().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buffer = [0; 8192];
+            while let Ok(n) = reader.read(&mut buffer) {
+                if n == 0 || tx.send(buffer[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        // What comes with the needle and after it is left for the next call.
+        let mut rest = String::new();
+        let mut until = |needle: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(at) = rest.find(needle) {
+                    let after = rest.split_off(at + needle.len());
+                    return std::mem::replace(&mut rest, after);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{shell}: no {needle:?} in {rest:?}"
+                );
+                if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(50)) {
+                    rest.push_str(&String::from_utf8_lossy(&bytes));
+                }
+            }
+        };
+        let mut run = |line: &str| writer.write_all(format!("{line}\r").as_bytes()).unwrap();
+        let at =
+            |mark: &str, folder: &str| format!("]7;{mark}file://{}/{folder}\x07", root.display());
+        until(&format!("]7;file://{}\x07", root.display()));
+
+        // While the command runs, also with the output sent elsewhere.
+        run("cd one >/dev/null && sleep 1 && echo en''d");
+        let seen = until("end");
+        assert!(seen.contains(&at("+", "one")), "{shell}: {seen:?}");
+        assert!(!seen.contains(&at("", "one")), "{shell}: {seen:?}");
+        until(&at("", "one"));
+        if shell == "fish" {
+            session.terminate().unwrap();
+            continue;
+        }
+
+        // Nothing that is not the shell's own change, and `$?` is kept.
+        run("(cd ../two); cat <(cd ../two); x=$(cd ../two && pwd); cd ../missing 2>/dev/null; echo \"st=$? x=$x.\"");
+        let seen = until(".\r\n") + &until(&at("", "one"));
+        assert!(seen.contains("st=1 x="), "{shell}: {seen:?}");
+        assert!(seen.contains("/two."), "{shell}: {seen:?}");
+        assert!(!seen.contains("]7;+"), "{shell}: {seen:?}");
+        run("cd ../three; echo \"st=$?.\"");
+        until("st=0.");
+        until(&at("", "three"));
+        assert!(!root.join("planted-ran").exists(), "{shell} ran it");
+        if shell == "bash" {
+            run("pushd ../two; echo do''ne");
+            let seen = until("done");
+            assert!(seen.contains("OWN_PUSHD"), "{seen:?}");
+        }
+        session.terminate().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_passed_through_by_a_command_never_counts() {
+    use made_platform::shell_integration::{
+        emit_cd_report, emit_cwd_report, CwdReportSink, CWD_SETTLE,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let sink = CwdReportSink::new(temp.path()).unwrap();
+    emit_cd_report(sink.path(), b"/through").unwrap();
+    assert_eq!(sink.poll().unwrap(), None);
+    assert!(sink.settles_at().is_some());
+    // The prompt is back: it alone counts.
+    emit_cwd_report(sink.path(), b"/home").unwrap();
+    assert_eq!(sink.poll().unwrap().as_deref(), Some(b"/home".as_slice()));
+    assert!(sink.settles_at().is_none());
+
+    emit_cd_report(sink.path(), b"/stays").unwrap();
+    assert_eq!(sink.poll().unwrap(), None);
+    std::thread::sleep(CWD_SETTLE + std::time::Duration::from_millis(20));
+    assert_eq!(sink.poll().unwrap().as_deref(), Some(b"/stays".as_slice()));
+    assert_eq!(sink.poll().unwrap(), None);
+    assert!(emit_cd_report(sink.path(), b"relative").is_err());
+}

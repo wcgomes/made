@@ -9,6 +9,7 @@ mod isolated_home;
 
 use isolated_home::isolated;
 use made_remote::git::{GitLimits, GitRunner};
+use made_remote::git_branch::{BranchOutcome, BranchWrite, WriteControl};
 use made_remote::git_sync::{
     SyncControl, SyncFailureKind, SyncOp, SyncOutcome, SyncRefusal, AUTOMATIC_FETCH_BOUND,
     DIVERGED_MESSAGE,
@@ -1158,6 +1159,26 @@ fn hooks_never_run() {
     );
     assert_eq!(inherited(SyncOp::Push), SyncOutcome::Done);
     assert_eq!(rev(&upstream, "main"), rev(&work, "HEAD"));
+    // The deletion of a branch on the remote is a push like it, waited for
+    // after its soft deadline and never killed.
+    git(&upstream, &["branch", "old", "main"]);
+    let pending = std::cell::Cell::new(0);
+    let deleted = runner().write_branch_with(
+        &work,
+        &BranchWrite::DeleteRemote {
+            remote: "origin".into(),
+            name: "old".into(),
+        },
+        &WriteControl {
+            soft_deadline: Some(Duration::ZERO),
+            on_pending: Some(&|| pending.set(pending.get() + 1)),
+            abort: None,
+        },
+    );
+    assert_eq!(deleted, BranchOutcome::Done);
+    assert_eq!(pending.get(), 1);
+    assert!(!has_ref(&upstream, "refs/heads/old"));
+    assert!(has_ref(&upstream, "refs/heads/main"));
     assert!(!has_ref(&decoy, "refs/remotes/origin/main"));
     assert!(markers(base).is_empty(), "{:?}", markers(base));
 }

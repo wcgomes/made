@@ -4298,6 +4298,68 @@ mod editing {
         }
     }
 
+    /// A helper that predates them is sent neither deletion.
+    #[test]
+    fn only_a_helper_that_can_is_asked_to_force_or_to_delete_on_a_remote() {
+        use made_remote::git_branch::BranchWrite;
+        let writes = [
+            BranchWrite::ForceDelete { name: "x".into() },
+            BranchWrite::DeleteRemote {
+                remote: "origin".into(),
+                name: "x".into(),
+            },
+        ];
+        for git_branch_delete in [false, true] {
+            for write in &writes {
+                let mut workspace = model(1);
+                workspace.set_features(RemoteFeatures {
+                    git_branches: true,
+                    git_branch_delete,
+                    ..RemoteFeatures::default()
+                });
+                drained(&mut workspace);
+                let asked = workspace.start_branch_write(write.clone());
+                if git_branch_delete {
+                    assert!(asked.is_ok(), "{asked:?}");
+                } else {
+                    assert_eq!(asked, Err(ActionError::NeedsUpdatedHelper));
+                    assert!(drained(&mut workspace).is_empty());
+                }
+            }
+        }
+    }
+
+    /// The shell says its folder once: with no room to ask about it, and
+    /// without an answer, it is asked about again.
+    #[test]
+    fn a_shell_folder_that_could_not_be_checked_is_checked_later() {
+        let asked = |workspace: &mut RemoteWorkspace| {
+            drained(workspace)
+                .into_iter()
+                .filter(|request| {
+                    request.operation == Operation::RootValidate { path: path("/cd") }
+                })
+                .count()
+        };
+        let mut workspace = capable(1);
+        while workspace.release_root().is_ok() {}
+        let identity = workspace.identity().clone();
+        assert!(workspace.report_shell_cwd(&identity, path("/cd")).is_err());
+        assert_eq!(asked(&mut workspace), 0);
+        // What filled the queue ends, and there is room again.
+        workspace
+            .expire(Instant::now() + Duration::from_secs(30))
+            .unwrap();
+        workspace.expire(Instant::now()).unwrap();
+        assert_eq!(asked(&mut workspace), 1);
+        // No answer within the bound.
+        workspace
+            .expire(Instant::now() + Duration::from_secs(600))
+            .unwrap();
+        workspace.expire(Instant::now()).unwrap();
+        assert_eq!(asked(&mut workspace), 1);
+    }
+
     /// A folder the shell reports while the root changes is asked about when
     /// the change is over, and the last one reported is followed.
     #[test]
@@ -9264,6 +9326,7 @@ mod discard_on_a_server {
                 file_ops: true,
                 git_diff: true,
                 git_branches: true,
+                git_branch_delete: true,
                 git_discard: true,
                 document_image: true,
                 link_resolve: true,

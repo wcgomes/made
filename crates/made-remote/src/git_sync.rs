@@ -1,5 +1,6 @@
 //! The four sync operations on the current branch: fetch, fast-forward-only
-//! pull, push and publish. They are the only git processes Made runs that may
+//! pull, push and publish, and the deletion of a branch on a remote, which the
+//! branch list asks for. They are the only git processes Made runs that may
 //! contact a remote, and they run through the same hardened runner as every
 //! other git process ([`crate::git`]). Unlike reads and other writes they use
 //! the repository's configuration as git in a terminal would (its SSH command,
@@ -74,7 +75,8 @@ const MERGE_ARGS: &[&str] = &[
     "--end-of-options",
     "@{upstream}",
 ];
-// Followed by the remote and one `refs/heads/<branch>:refs/heads/<branch>`.
+// Followed by the remote and one `refs/heads/<branch>:refs/heads/<branch>`, or
+// `:refs/heads/<branch>` to delete it there.
 const PUSH_ARGS: &[&str] = &[
     "push",
     "--no-follow-tags",
@@ -115,7 +117,7 @@ pub(crate) enum SyncTemplate {
     Fetch,
     /// Fast-forward the current branch to its upstream.
     Merge,
-    /// Push the current branch to its upstream branch.
+    /// Push the current branch to its upstream branch, or delete a branch.
     Push,
     /// Push the current branch and set its upstream.
     Publish,
@@ -155,6 +157,18 @@ pub enum SyncOp {
     Publish {
         /// The sync remote, as the caller saw it.
         remote: String,
+    },
+}
+
+/// What the runner is asked to do with a remote.
+#[derive(Clone, Copy)]
+enum Job<'a> {
+    Op(&'a SyncOp),
+    /// Delete the branch `name` on `remote`; any branch, whatever is checked
+    /// out.
+    DeleteBranch {
+        remote: &'a str,
+        name: &'a str,
     },
 }
 
@@ -511,6 +525,61 @@ fn plan(
     })
 }
 
+/// Whether the remote-tracking branch `name` of `remote` stands for the branch
+/// of the same name there and nothing else: a refspec may rename what it
+/// fetches, fetch what is no branch, or write where another one does. Every
+/// configured refspec counts, also those a sync does not use.
+fn tracks_same_name(settings: &Settings, remote: &str, name: &str) -> bool {
+    let tracking = format!("refs/remotes/{remote}/{name}");
+    let branch = format!("refs/heads/{name}");
+    let configured: Vec<&str> = settings
+        .values(&format!("remote.{remote}.fetch"))
+        .flatten()
+        .collect();
+    let default = format!("+refs/heads/*:refs/remotes/{remote}/*");
+    let refspecs = if configured.is_empty() {
+        vec![default.as_str()]
+    } else {
+        configured
+    };
+    let mut sources = refspecs.into_iter().filter_map(|refspec| {
+        let (source, destination) = refspec.trim_start_matches('+').split_once(':')?;
+        let Some((before, after)) = destination.split_once('*') else {
+            return (destination == tracking).then(|| source.to_owned());
+        };
+        let matched = tracking.strip_prefix(before)?.strip_suffix(after)?;
+        Some(source.replacen('*', matched, 1))
+    });
+    sources.next().is_some_and(|source| source == branch) && sources.all(|source| source == branch)
+}
+
+/// Plan the deletion of the branch `name` on `remote`.
+fn plan_delete(
+    remote: &str,
+    name: &str,
+    remotes: &[String],
+    settings: &Settings,
+) -> Result<Plan, SyncRefusal> {
+    if !valid_remote_name(remote) || !valid_name(name) {
+        return Err(SyncRefusal::InvalidName);
+    }
+    if !remotes.iter().any(|known| known == remote) {
+        return Err(SyncRefusal::NoRemote);
+    }
+    if settings.is_true(&format!("remote.{remote}.mirror")) {
+        return Err(SyncRefusal::Mirror);
+    }
+    // The user confirmed this name, so it must be the branch's name there.
+    if !tracks_same_name(settings, remote, name) {
+        return Err(SyncRefusal::ForeignUpstream);
+    }
+    Ok(Plan {
+        remote: remote.to_owned(),
+        refspecs: Vec::new(),
+        push: Some(format!(":refs/heads/{name}")),
+    })
+}
+
 /// The configured fetch refspecs of `remote` that write under
 /// `refs/remotes/<remote>/`, else the default one.
 fn fetch_refspecs(settings: &Settings, remote: &str) -> Vec<String> {
@@ -662,6 +731,39 @@ impl GitRunner {
     /// 4. git fetches or pushes; a pull then fast-forwards, and a diverged
     ///    branch fails with [`DIVERGED_MESSAGE`], its fetch kept.
     pub fn sync(&self, directory: &Path, op: &SyncOp, control: &SyncControl<'_>) -> SyncOutcome {
+        self.run_job(directory, Job::Op(op), control, None)
+    }
+
+    /// Delete the branch `name` on `remote`, in the steps of [`Self::sync`].
+    /// Git then drops the remote-tracking branch too, also when the branch was
+    /// already gone there. Never stopped for its duration: `pending` is a time
+    /// and what to call once when git still runs then.
+    pub(crate) fn delete_remote_branch(
+        &self,
+        directory: &Path,
+        (remote, name): (&str, &str),
+        abort: Option<&AtomicBool>,
+        pending: Option<(Duration, &dyn Fn())>,
+    ) -> SyncOutcome {
+        let control = SyncControl {
+            kill_after: None,
+            abort,
+        };
+        self.run_job(
+            directory,
+            Job::DeleteBranch { remote, name },
+            &control,
+            pending,
+        )
+    }
+
+    fn run_job(
+        &self,
+        directory: &Path,
+        job: Job<'_>,
+        control: &SyncControl<'_>,
+        pending: Option<(Duration, &dyn Fn())>,
+    ) -> SyncOutcome {
         let bound = control.kill_after.map(|limit| Instant::now() + limit);
         let read_deadline = {
             let read = Instant::now() + self.limits().deadline.unwrap_or(DEFAULT_READ_DEADLINE);
@@ -718,7 +820,11 @@ impl GitRunner {
                 .map(str::to_owned),
             Err(error) => return failure(error),
         };
-        let plan = match plan(op, branch.as_deref(), &remotes, &settings) {
+        let plan = match job {
+            Job::Op(op) => plan(op, branch.as_deref(), &remotes, &settings),
+            Job::DeleteBranch { remote, name } => plan_delete(remote, name, &remotes, &settings),
+        };
+        let plan = match plan {
             Ok(plan) => plan,
             Err(refusal) => return SyncOutcome::Refused(refusal),
         };
@@ -749,6 +855,7 @@ impl GitRunner {
         if quitting() {
             return closing();
         }
+        let deadline = bound.or(pending.map(|(after, _)| Instant::now() + after));
         let write = |template: SyncTemplate, operands: &[OsString]| -> Result<GitOutput, _> {
             let run = Run {
                 template: Template::Sync(template),
@@ -758,21 +865,22 @@ impl GitRunner {
                 ),
                 truncate_output: true,
                 abort: control.abort,
+                on_deadline: pending.map(|(_, call)| call),
                 ..Run::read(GitCommand::RemoteList, &[], None)
             };
-            self.spawn_with_env(&run, &overrides, &env, directory, false, bound)
+            self.spawn_with_env(&run, &overrides, &env, directory, false, deadline)
         };
         let remote = OsString::from(&plan.remote);
-        let result = match (op, &plan.push) {
-            (SyncOp::Push, Some(refspec)) => write(SyncTemplate::Push, &[remote, refspec.into()]),
-            (SyncOp::Publish { .. }, Some(refspec)) => {
+        let result = match (job, &plan.push) {
+            (Job::Op(SyncOp::Publish { .. }), Some(refspec)) => {
                 write(SyncTemplate::Publish, &[remote, refspec.into()])
             }
+            (_, Some(refspec)) => write(SyncTemplate::Push, &[remote, refspec.into()]),
             _ => {
                 let mut operands = vec![remote];
                 operands.extend(plan.refspecs.iter().map(OsString::from));
                 write(SyncTemplate::Fetch, &operands).and_then(|output| {
-                    if !matches!(op, SyncOp::Pull) {
+                    if !matches!(job, Job::Op(SyncOp::Pull)) {
                         return Ok(output);
                     }
                     if quitting() {
@@ -1084,6 +1192,53 @@ mod tests {
             Err(SyncRefusal::Mirror)
         );
         assert!(plan(&SyncOp::Pull, Some("main"), &all, &mirror).is_ok());
+    }
+
+    #[test]
+    fn a_deletion_needs_the_name_the_branch_has_on_the_remote() {
+        let remotes = ["origin".to_owned()];
+        let push = |refspecs: &[&str], name: &str| {
+            let list: Vec<_> = refspecs
+                .iter()
+                .map(|refspec| ("remote.origin.fetch", Some(*refspec)))
+                .collect();
+            plan_delete("origin", name, &remotes, &entries(&list)).map(|plan| plan.push.unwrap())
+        };
+        let usual = "+refs/heads/*:refs/remotes/origin/*";
+        assert_eq!(push(&[], "a/b"), Ok(":refs/heads/a/b".into()));
+        assert_eq!(push(&[usual], "a/b"), Ok(":refs/heads/a/b".into()));
+        let team = "+refs/heads/team/*:refs/remotes/origin/*";
+        let one = "refs/heads/main:refs/remotes/origin/trunk";
+        let nested = "+refs/heads/*:refs/remotes/*";
+        let elsewhere = "+refs/heads/*:refs/mirror/*";
+        let pulls = "+refs/pull/*/head:refs/remotes/origin/pr/*";
+        assert_eq!(push(&[usual, pulls], "x"), Ok(":refs/heads/x".into()));
+        for (refspecs, name) in [
+            (&[pulls][..], "pr/7"),
+            (&[usual, pulls], "pr/7"),
+            (&[usual, team], "fix"),
+            (&[one], "other"),
+            (&[one], "trunk"),
+            (&[team], "fix"),
+            (&[nested], "fix"),
+            (&[usual, nested], "fix"),
+            (&[elsewhere], "fix"),
+        ] {
+            assert_eq!(
+                push(refspecs, name),
+                Err(SyncRefusal::ForeignUpstream),
+                "{refspecs:?} {name}"
+            );
+        }
+        let plan = |remote: &str, name: &str| plan_delete(remote, name, &remotes, &entries(&[]));
+        assert_eq!(plan("other", "x"), Err(SyncRefusal::NoRemote));
+        assert_eq!(plan("-o", "x"), Err(SyncRefusal::InvalidName));
+        assert_eq!(plan("origin", "a b"), Err(SyncRefusal::InvalidName));
+        let mirror = entries(&[("remote.origin.mirror", None)]);
+        assert_eq!(
+            plan_delete("origin", "x", &remotes, &mirror),
+            Err(SyncRefusal::Mirror)
+        );
     }
 
     #[test]

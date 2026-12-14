@@ -4257,6 +4257,10 @@ const MEMBER_ICON_FILL: f32 = 20.0;
 /// Share of `BORDER_CONTROL` mixed into the tab fill behind a hovered member
 /// icon.
 const MEMBER_ICON_HOVER_SHARE: f32 = 0.4;
+/// Height of the hairline between the open tab of a group and its icons.
+const GROUP_SEPARATOR_HEIGHT: f32 = 12.0;
+/// Share of `BORDER_CONTROL` in that hairline, over the tab's fill.
+const GROUP_SEPARATOR_SHARE: f32 = 0.6;
 /// How long the dragged tab's ghost takes to lift, and how far it lifts.
 const GHOST_LIFT_TIME: f32 = 0.12;
 const GHOST_LIFT: f32 = 3.0;
@@ -5154,6 +5158,11 @@ fn member_icon_backdrop(under: Color32) -> Color32 {
     blend(under, theme::BORDER_CONTROL, MEMBER_ICON_HOVER_SHARE)
 }
 
+/// The hairline between a group's open tab and its icons, over `under`.
+fn group_separator_color(under: Color32) -> Color32 {
+    blend(under, theme::BORDER_CONTROL, GROUP_SEPARATOR_SHARE)
+}
+
 /// A focus swap in a group tab: the member that was focused, and how far the
 /// motion has come, eased.
 struct SwapMotion {
@@ -5604,6 +5613,18 @@ fn workspace_tab_ui(
                 egui::vec2(plan.slot, GROUP_ICON_EXTENT),
             )
         };
+        // A short hairline tells the open tab from the icons of the others. It
+        // lies in the open tab's last point, clear of a hovered icon's fill.
+        if !icons.is_empty() {
+            ui.painter().rect_filled(
+                egui::Rect::from_center_size(
+                    egui::pos2(plain.right() - 0.5, plain.center().y),
+                    egui::vec2(1.0, GROUP_SEPARATOR_HEIGHT),
+                ),
+                CornerRadius::ZERO,
+                group_separator_color(cutout),
+            );
+        }
         let mut from = None;
         for icon in icons {
             let rect = cell(x);

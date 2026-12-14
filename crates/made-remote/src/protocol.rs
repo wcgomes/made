@@ -382,6 +382,10 @@ pub struct Capabilities {
     /// Reading the branch list and the closed set of branch writes.
     #[serde(default)]
     pub git_branches: bool,
+    /// The branch writes `ForceDelete` and `DeleteRemote`. A client sends
+    /// neither without it.
+    #[serde(default)]
+    pub git_branch_delete: bool,
     /// The discards of `Git view discard actions`, with the running-write
     /// query. A client sends none of their operations without it.
     #[serde(default)]
@@ -433,6 +437,7 @@ impl Capabilities {
             file_ops: false,
             git_diff: false,
             git_branches: false,
+            git_branch_delete: false,
             git_discard: false,
             document_image: false,
             link_resolve: false,
@@ -1347,8 +1352,10 @@ fn validate_text_frame(
 fn branch_write_bounded(write: &crate::git_branch::BranchWrite) -> bool {
     use crate::git_branch::BranchWrite::*;
     match write {
-        Switch { name } | Create { name } | Delete { name } => name.len() <= MAX_WIRE_TEXT_BYTES,
-        SwitchRemote { remote, name } => {
+        Switch { name } | Create { name } | Delete { name } | ForceDelete { name } => {
+            name.len() <= MAX_WIRE_TEXT_BYTES
+        }
+        SwitchRemote { remote, name } | DeleteRemote { remote, name } => {
             remote.len() <= MAX_WIRE_TEXT_BYTES && name.len() <= MAX_WIRE_TEXT_BYTES
         }
     }

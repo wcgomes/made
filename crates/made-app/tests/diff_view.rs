@@ -1544,6 +1544,8 @@ fn the_workbench_reads_the_diff_of_a_git_view_row_and_close_returns_to_the_termi
         made_app::LeftSurface::Preview,
         "the diff replaces the terminal"
     );
+    // The rows are prepared off the UI thread once the diff is read.
+    app.pump_until(|app| output_text(&app.render()).contains("TWO"));
     let text = output_text(&app.settle());
     assert!(
         text.contains("TWO") && text.contains("Working tree"),

@@ -333,17 +333,17 @@ fn constants_naming_restore(source: &str) -> Vec<String> {
 }
 
 /// Source-control writes stay limited to the three branch operations:
-/// switch, create (with an optional upstream) and safe delete.
+/// switch, create (with an optional upstream) and delete, whose forced form is
+/// the one the user confirms after git refused the safe one.
 #[test]
-fn the_only_git_writes_are_the_three_branch_operations() {
-    assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 4);
+fn the_only_branch_writes_are_switch_create_and_delete() {
+    assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 5);
     let verbs: Vec<_> = BRANCH_WRITE_ARGUMENTS.iter().map(|args| args[0]).collect();
-    assert_eq!(verbs, ["switch", "switch", "switch", "branch"]);
+    assert_eq!(verbs, ["switch", "switch", "switch", "branch", "branch"]);
     for args in BRANCH_WRITE_ARGUMENTS {
         assert!(is_branch_write_args(args));
-        // Never forced, never destructive, never a rename.
+        // Never a forced switch, never a rename.
         for forbidden in [
-            "-D",
             "--force",
             "-f",
             "-C",
@@ -365,6 +365,7 @@ fn the_only_git_writes_are_the_three_branch_operations() {
         );
     }
     assert!(BRANCH_WRITE_ARGUMENTS.contains(&["branch", "-d", "--end-of-options"].as_slice()));
+    assert!(BRANCH_WRITE_ARGUMENTS.contains(&["branch", "-D", "--end-of-options"].as_slice()));
     for banned in [
         &["add", "."][..],
         &["restore", "--staged", "x"],
@@ -500,7 +501,13 @@ fn the_git_sources_name_no_other_git_verb() {
             "\"--hard\"",
             "\"--discard-changes\"",
         ] {
-            assert!(!source.contains(flag), "{name} passes {flag}");
+            // The forced deletion of a branch, once, in its vector.
+            let allowed = usize::from(*name == "git_branch.rs" && flag == "\"-D\"");
+            assert_eq!(
+                source.matches(flag).count(),
+                allowed,
+                "{name} passes {flag}"
+            );
         }
     }
 }
@@ -641,7 +648,7 @@ fn the_restore_verb_is_spelled_only_by_the_discard_templates_and_the_probe() {
 /// read-only templates that write nothing.
 #[test]
 fn the_discard_writes_are_exactly_eight_restore_vectors_and_the_probes_write_nothing() {
-    assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 4);
+    assert_eq!(BRANCH_WRITE_ARGUMENTS.len(), 5);
     assert_eq!(DISCARD_WRITE_ARGUMENTS.len(), 8);
     let separator = ["--pathspec-from-file=-", "--pathspec-file-nul"];
     let mut worktree = 0;

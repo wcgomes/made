@@ -380,16 +380,31 @@ fn cmd_prompt(existing: Option<&std::ffi::OsStr>) -> OsString {
 // A fresh, fixed helper invocation, not discovery injected into a live shell.
 // Unix datagram send is nonblocking and bounded; a full sink is retried at the
 // next prompt. Quoted argv preserves spaces/newlines/non-UTF8 POSIX path bytes.
+//
+// `__made_cd` reports a folder changed while a command runs (`cd x && make`);
+// the prompt's report follows when the command ends. It is told apart because
+// a command may come back from the folder at once, see [`CWD_SETTLE`].
 const POSIX_CWD_SINK: &str = r#"
 __made_cwd() {
     "$MADE_CWD_REPORTER" cwd-report "$MADE_CWD_SOCKET" "$PWD" >/dev/null 2>&1 || :
+}
+__made_cd() {
+    __made_main_shell || return 0
+    "$MADE_CWD_REPORTER" cd-report "$MADE_CWD_SOCKET" "$PWD" >/dev/null 2>&1 || :
 }
 "#;
 const FISH_CWD_SINK: &str = r#"
 function __made_cwd --on-event fish_prompt
     "$MADE_CWD_REPORTER" cwd-report "$MADE_CWD_SOCKET" "$PWD" >/dev/null 2>&1
 end
+function __made_cd --on-variable PWD
+    "$MADE_CWD_REPORTER" cd-report "$MADE_CWD_SOCKET" "$PWD" >/dev/null 2>&1
+end
 "#;
+
+/// How long a folder reported while a command runs must stay the shell's
+/// before it counts, so a function that only passes through one moves nothing.
+pub const CWD_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Private datagram sink survives SSH detach when owned by the supervisor.
 /// Reports are raw POSIX bytes, not host paths and not filesystem attestation.
@@ -400,6 +415,8 @@ pub struct CwdReportSink {
     path: PathBuf,
     /// Set by [`CwdReportSink::set_wake`]: a thread receives the reports.
     reader: Option<CwdReader>,
+    /// The folder changed to while a command runs, and when it counts.
+    moving: std::sync::Mutex<Option<(Vec<u8>, std::time::Instant)>>,
 }
 
 /// The thread that receives reports for a sink with a wake callback.
@@ -540,6 +557,7 @@ impl CwdReportSink {
             directory,
             path,
             reader: None,
+            moving: std::sync::Mutex::default(),
         })
     }
     /// Receive reports on a thread of the sink's own, which calls `wake` after
@@ -562,14 +580,14 @@ impl CwdReportSink {
         std::thread::Builder::new()
             .name("made-cwd-sink".to_owned())
             .spawn(move || {
-                let mut bytes = [0; 4097];
+                let mut bytes = [0; 4098];
                 loop {
                     let received = socket.recv(&mut bytes);
                     if thread_stop.load(Ordering::Acquire) {
                         break;
                     }
                     match received {
-                        Ok(n) if n <= 4096 && valid_report(&bytes[..n]) => {
+                        Ok(n) if valid_datagram(&bytes[..n]) => {
                             *thread_latest
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner()) =
@@ -590,7 +608,37 @@ impl CwdReportSink {
     }
     /// Bounded work, returns latest report. The caller must validate the real
     /// directory on this authority before publishing it as shell cwd.
+    ///
+    /// A folder reported while a command runs is returned once it has stayed
+    /// the shell's for [`CWD_SETTLE`]; see [`Self::settles_at`].
     pub fn poll(&self) -> std::io::Result<Option<Vec<u8>>> {
+        let report = self.latest_report()?;
+        let now = std::time::Instant::now();
+        let mut moving = self
+            .moving
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(report) = report {
+            match report.strip_prefix(MOVING) {
+                Some(path) => *moving = Some((path.to_vec(), now + CWD_SETTLE)),
+                None => {
+                    *moving = None;
+                    return Ok(Some(report));
+                }
+            }
+        }
+        Ok(moving.take_if(|(_, due)| now >= *due).map(|(path, _)| path))
+    }
+    /// When a folder reported while a command runs counts: [`Self::poll`] then
+    /// returns it, and nothing wakes the owner for it.
+    pub fn settles_at(&self) -> Option<std::time::Instant> {
+        self.moving
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|(_, due)| *due)
+    }
+    fn latest_report(&self) -> std::io::Result<Option<Vec<u8>>> {
         if let Some(reader) = &self.reader {
             return Ok(reader
                 .latest
@@ -599,12 +647,10 @@ impl CwdReportSink {
                 .take());
         }
         let mut latest = None;
-        let mut bytes = [0; 4097];
+        let mut bytes = [0; 4098];
         for _ in 0..32 {
             match self.socket.recv(&mut bytes) {
-                Ok(n) if n <= 4096 && valid_report(&bytes[..n]) => {
-                    latest = Some(bytes[..n].to_vec())
-                }
+                Ok(n) if valid_datagram(&bytes[..n]) => latest = Some(bytes[..n].to_vec()),
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
@@ -653,6 +699,10 @@ impl CwdReportSink {
 
     pub fn poll(&self) -> std::io::Result<Option<Vec<u8>>> {
         Ok(None)
+    }
+
+    pub fn settles_at(&self) -> Option<std::time::Instant> {
+        None
     }
 
     /// No report ever arrives, so `wake` is never called.
@@ -711,6 +761,15 @@ pub(crate) fn publish_private_socket(fd: std::os::fd::RawFd, path: &Path) -> std
     Ok(())
 }
 
+/// What a report of a folder changed while a command runs starts with.
+#[cfg(unix)]
+const MOVING: &[u8] = b"+";
+
+#[cfg(unix)]
+fn valid_datagram(bytes: &[u8]) -> bool {
+    valid_report(bytes.strip_prefix(MOVING).unwrap_or(bytes))
+}
+
 fn valid_report(bytes: &[u8]) -> bool {
     bytes.first() == Some(&b'/')
         && bytes.len() <= 4096
@@ -726,11 +785,23 @@ fn valid_report(bytes: &[u8]) -> bool {
 /// The signature is the same on every target. Unix sends one datagram. Windows
 /// returns [`std::io::ErrorKind::Unsupported`] and does not send one.
 pub fn emit_cwd_report(socket: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    emit_report(socket, bytes, false)
+}
+
+/// Companion `cd-report SOCKET PATH` entry mode: [`emit_cwd_report`] for a
+/// folder changed while a command runs.
+pub fn emit_cd_report(socket: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    emit_report(socket, bytes, true)
+}
+
+fn emit_report(socket: &Path, bytes: &[u8], moving: bool) -> std::io::Result<()> {
     if !valid_report(bytes) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     #[cfg(unix)]
     {
+        let mark = if moving { MOVING } else { b"" };
+        let bytes = &[mark, bytes].concat();
         let sender = std::os::unix::net::UnixDatagram::unbound()?;
         sender.set_nonblocking(true)?;
         sender.send_to(bytes, socket)?;
@@ -738,7 +809,7 @@ pub fn emit_cwd_report(socket: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = socket;
+        let _ = (socket, moving);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "cwd report datagrams are unsupported on this platform",
@@ -806,8 +877,32 @@ __made_cwd() {
         case "$c" in [a-zA-Z0-9/._~-]) out+=$c;; *) printf -v v '%d' "'$c"; printf -v n '%%%02X' "$((v & 255))"; out+=$n;; esac
     done
     (( ${#out} <= 8000 )) || return 0
-    printf '\033]7;file://%s\007' "$out"
+    printf '\033]7;%sfile://%s\007' "${1-}" "$out"
 }
+# Bash before 4 has no BASHPID and counts `<(...)` as no subshell: a child tells
+# which process asks. Its path is absolute: one looked up in PATH could be a
+# program of the folder just entered.
+__made_main_shell() {
+    (( BASH_SUBSHELL == 0 )) || return 1
+    [[ ${BASHPID:-$(exec /bin/sh -c 'echo $PPID' 2>/dev/null)} == "$$" ]]
+}
+# A folder changed while a command runs, written past any redirection.
+__made_cd() {
+    __made_main_shell || return 0
+    { __made_cwd +; } 2>/dev/null >/dev/tty || :
+}
+# Bash has no hook for a changed folder: the builtins are wrapped, unless the
+# user has a command of that name. Without `cd` the others would say where the
+# shell went and not that it came back.
+for __made_name in cd pushd popd; do
+    if [[ $(type -t "$__made_name") == builtin ]]; then
+        eval "$__made_name() { builtin $__made_name \"\$@\" && __made_cd; }"
+        export -nf "$__made_name"
+    elif [[ $__made_name == cd ]]; then
+        break
+    fi
+done
+unset __made_name
 if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a '* ]]; then
     # Bash 5.1 added PROMPT_COMMAND array execution. Older shells (including
     # macOS /bin/bash 3.2) execute only element zero, so flatten every hook
@@ -904,18 +999,30 @@ __made_cwd() {
         case "$c" in [a-zA-Z0-9/._~-]) out+=$c;; *) printf -v v '%d' "'$c"; printf -v n '%%%02X' "$((v & 255))"; out+=$n;; esac
     done
     (( ${#out} <= 8000 )) || return 0
-    printf '\033]7;file://%s\007' "$out"
+    printf '\033]7;%sfile://%s\007' "${1-}" "$out"
+}
+# `zpty` forks a shell that counts as no subshell but has a pid of its own.
+typeset -g __made_pid=$$
+__made_main_shell() { (( ZSH_SUBSHELL == 0 && $$ == __made_pid )); }
+# A folder changed while a command runs, written past any redirection.
+__made_cd() {
+    __made_main_shell || return 0
+    { __made_cwd +; } 2>/dev/null >$TTY || :
 }
 precmd_functions+=(__made_cwd)
+chpwd_functions+=(__made_cd)
 "#;
 const FISH: &str = r#"
 function __made_cwd --on-event fish_prompt
     if test (string length -- "$PWD") -le 4096
         set -l encoded (string replace -a '%2F' '/' -- (string escape --style=url -- "$PWD"))
         if test (string length -- "$encoded") -le 8000
-            printf '\e]7;file://%s\a' "$encoded"
+            printf '\e]7;%sfile://%s\a' "$argv[1]" "$encoded"
         end
     end
+end
+function __made_cd --on-variable PWD
+    __made_cwd + 2>/dev/null >/dev/tty
 end
 "#;
 const POWERSHELL: &str = r#"
