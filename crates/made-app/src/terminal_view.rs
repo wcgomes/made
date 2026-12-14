@@ -590,8 +590,14 @@ impl TerminalPane {
     }
 
     /// How long until a folder the shell changed to while a command runs counts
-    /// as its folder; the next [`Self::pump`] then takes it.
+    /// as its folder; the next [`Self::pump`] then takes it. `None` while a
+    /// pump would not: the child ended, or output is left to read first.
     pub fn cwd_settles_in(&self) -> Option<Duration> {
+        let ended =
+            self.exit.is_some() || self.monitor_error.is_some() || self.read_error.is_some();
+        if ended || self.backlog || self.input_paused {
+            return None;
+        }
         self.core
             .cwd_settles_at()
             .map(|due| due.saturating_duration_since(Instant::now()))
@@ -816,8 +822,6 @@ impl TerminalPane {
         if self.remote_transport.is_some() && self.input_paused {
             return false;
         }
-        self.core.settle_cwd(Instant::now());
-        self.note_cwd_after_feed();
         self.flush_pending_input(log);
         let mut rendered = false;
         let mut bytes = 0_usize;
@@ -881,6 +885,10 @@ impl TerminalPane {
         }
 
         self.backlog = out_of_time || events >= max_events || bytes >= max_bytes;
+        // Output still queued may say that the shell has left that folder.
+        if !self.backlog {
+            self.core.settle_cwd(Instant::now());
+        }
 
         let palette = self.palette;
         let replies = self.core.take_replies(|query| palette.reply_rgb(query));
@@ -3239,6 +3247,44 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(done(pane), "{}", pane.screen_text());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_a_running_command_settles_after_the_output_and_never_once_the_child_ended() {
+        fn report(mark: &str, folder: &str) -> Vec<u8> {
+            format!("\x1b]7;{mark}file:///{folder}\x07").into_bytes()
+        }
+        fn passing() -> Box<dyn Read + Send> {
+            let both = [report("+", "one"), report("+", "two")].concat();
+            Box::new(io::Cursor::new(both))
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut platform = test_platform(&temp, TestClipboardState::default());
+        platform.output = passing;
+        let mut pane = spawn_test_pane(&platform);
+        // Both were queued long before the first pump, then the time passes.
+        std::thread::sleep(Duration::from_millis(350));
+        pane.core.feed_at(
+            &report("+", "one"),
+            Instant::now() - Duration::from_millis(350),
+        );
+        let mut log = DiagnosticLog::new();
+        pump_until(&mut pane, |pane| pane.output_bytes > 0);
+        assert_ne!(pane.cwd(), Some(Path::new("/one")));
+
+        // The platform's child may have ended by itself already.
+        pane.exit = None;
+        pane.core.feed(&report("+", "two"));
+        assert!(pane.cwd_settles_in().is_some());
+        // The child ends first: nothing asks for a frame any more.
+        pane.exit = Some(ExitStatus {
+            code: 3,
+            signal: None,
+        });
+        pane.pump(&mut log);
+        assert_eq!(pane.cwd_settles_in(), None);
+        assert_eq!(pane.cwd(), None);
     }
 
     /// Output of a child that reported its exit while a process it left

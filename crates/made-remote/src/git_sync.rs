@@ -525,25 +525,32 @@ fn plan(
     })
 }
 
-/// The branches of `remote` that its fetch refspecs write to the
-/// remote-tracking branch `name`, as full references there: what a deletion
-/// must name, since a refspec may rename what it fetches.
-fn sources_of(settings: &Settings, remote: &str, name: &str) -> Vec<String> {
+/// Whether the remote-tracking branch `name` of `remote` stands for the branch
+/// of the same name there and nothing else: a refspec may rename what it
+/// fetches, fetch what is no branch, or write where another one does. Every
+/// configured refspec counts, also those a sync does not use.
+fn tracks_same_name(settings: &Settings, remote: &str, name: &str) -> bool {
     let tracking = format!("refs/remotes/{remote}/{name}");
-    let mut sources: Vec<String> = fetch_refspecs(settings, remote)
-        .iter()
-        .filter_map(|refspec| {
-            let (source, destination) = refspec.trim_start_matches('+').split_once(':')?;
-            let Some((before, after)) = destination.split_once('*') else {
-                return (destination == tracking).then(|| source.to_owned());
-            };
-            let matched = tracking.strip_prefix(before)?.strip_suffix(after)?;
-            Some(source.replacen('*', matched, 1))
-        })
+    let branch = format!("refs/heads/{name}");
+    let configured: Vec<&str> = settings
+        .values(&format!("remote.{remote}.fetch"))
+        .flatten()
         .collect();
-    sources.sort();
-    sources.dedup();
-    sources
+    let default = format!("+refs/heads/*:refs/remotes/{remote}/*");
+    let refspecs = if configured.is_empty() {
+        vec![default.as_str()]
+    } else {
+        configured
+    };
+    let mut sources = refspecs.into_iter().filter_map(|refspec| {
+        let (source, destination) = refspec.trim_start_matches('+').split_once(':')?;
+        let Some((before, after)) = destination.split_once('*') else {
+            return (destination == tracking).then(|| source.to_owned());
+        };
+        let matched = tracking.strip_prefix(before)?.strip_suffix(after)?;
+        Some(source.replacen('*', matched, 1))
+    });
+    sources.next().is_some_and(|source| source == branch) && sources.all(|source| source == branch)
 }
 
 /// Plan the deletion of the branch `name` on `remote`.
@@ -562,15 +569,14 @@ fn plan_delete(
     if settings.is_true(&format!("remote.{remote}.mirror")) {
         return Err(SyncRefusal::Mirror);
     }
-    // Not one branch there (a pull request, several sources): nothing to name.
-    let source = match sources_of(settings, remote, name).as_slice() {
-        [source] if source.strip_prefix("refs/heads/").is_some_and(valid_name) => source.clone(),
-        _ => return Err(SyncRefusal::ForeignUpstream),
-    };
+    // The user confirmed this name, so it must be the branch's name there.
+    if !tracks_same_name(settings, remote, name) {
+        return Err(SyncRefusal::ForeignUpstream);
+    }
     Ok(Plan {
         remote: remote.to_owned(),
         refspecs: Vec::new(),
-        push: Some(format!(":{source}")),
+        push: Some(format!(":refs/heads/{name}")),
     })
 }
 
@@ -1189,7 +1195,7 @@ mod tests {
     }
 
     #[test]
-    fn a_deletion_names_the_branch_the_refspec_fetched() {
+    fn a_deletion_needs_the_name_the_branch_has_on_the_remote() {
         let remotes = ["origin".to_owned()];
         let push = |refspecs: &[&str], name: &str| {
             let list: Vec<_> = refspecs
@@ -1202,9 +1208,9 @@ mod tests {
         assert_eq!(push(&[], "a/b"), Ok(":refs/heads/a/b".into()));
         assert_eq!(push(&[usual], "a/b"), Ok(":refs/heads/a/b".into()));
         let team = "+refs/heads/team/*:refs/remotes/origin/*";
-        assert_eq!(push(&[team], "fix"), Ok(":refs/heads/team/fix".into()));
         let one = "refs/heads/main:refs/remotes/origin/trunk";
-        assert_eq!(push(&[one], "trunk"), Ok(":refs/heads/main".into()));
+        let nested = "+refs/heads/*:refs/remotes/*";
+        let elsewhere = "+refs/heads/*:refs/mirror/*";
         let pulls = "+refs/pull/*/head:refs/remotes/origin/pr/*";
         assert_eq!(push(&[usual, pulls], "x"), Ok(":refs/heads/x".into()));
         for (refspecs, name) in [
@@ -1212,6 +1218,11 @@ mod tests {
             (&[usual, pulls], "pr/7"),
             (&[usual, team], "fix"),
             (&[one], "other"),
+            (&[one], "trunk"),
+            (&[team], "fix"),
+            (&[nested], "fix"),
+            (&[usual, nested], "fix"),
+            (&[elsewhere], "fix"),
         ] {
             assert_eq!(
                 push(refspecs, name),

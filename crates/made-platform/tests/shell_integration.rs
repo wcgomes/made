@@ -894,7 +894,7 @@ fn a_folder_changed_while_a_command_runs_is_reported_apart_from_the_prompt() {
         }
 
         // Nothing that is not the shell's own change, and `$?` is kept.
-        run("(cd ../two); x=$(cd ../two && pwd); cd ../missing 2>/dev/null; echo \"st=$? x=$x.\"");
+        run("(cd ../two); cat <(cd ../two); x=$(cd ../two && pwd); cd ../missing 2>/dev/null; echo \"st=$? x=$x.\"");
         let seen = until(".\r\n") + &until(&at("", "one"));
         assert!(seen.contains("st=1 x="), "{shell}: {seen:?}");
         assert!(seen.contains("/two."), "{shell}: {seen:?}");

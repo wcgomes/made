@@ -879,17 +879,26 @@ __made_cwd() {
     (( ${#out} <= 8000 )) || return 0
     printf '\033]7;%sfile://%s\007' "${1-}" "$out"
 }
-__made_main_shell() { (( BASH_SUBSHELL == 0 )); }
+# Bash before 4 has no BASHPID and counts `<(...)` as no subshell: a child tells
+# which process asks.
+__made_main_shell() {
+    (( BASH_SUBSHELL == 0 )) || return 1
+    [[ ${BASHPID:-$(exec sh -c 'echo $PPID')} == "$$" ]]
+}
 # A folder changed while a command runs, written past any redirection.
 __made_cd() {
     __made_main_shell || return 0
     { __made_cwd +; } 2>/dev/null >/dev/tty || :
 }
 # Bash has no hook for a changed folder: the builtins are wrapped, unless the
-# user has a command of that name.
+# user has a command of that name. Without `cd` the others would say where the
+# shell went and not that it came back.
 for __made_name in cd pushd popd; do
     if [[ $(type -t "$__made_name") == builtin ]]; then
         eval "$__made_name() { builtin $__made_name \"\$@\" && __made_cd; }"
+        export -nf "$__made_name"
+    elif [[ $__made_name == cd ]]; then
+        break
     fi
 done
 unset __made_name
