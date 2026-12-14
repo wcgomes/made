@@ -838,9 +838,18 @@ fn a_folder_changed_while_a_command_runs_is_reported_apart_from_the_prompt() {
         for folder in ["one", "two", "three"] {
             std::fs::create_dir(root.join(folder)).unwrap();
         }
-        let own = "pushd() { printf OWN_PUSHD; }\n";
+        // A PATH that also looks in the current folder, and a program there
+        // that nothing but the user may run.
+        let planted = root.join("three/sh");
+        std::fs::write(&planted, "#!/bin/sh\ntouch \"$HOME/planted-ran\"\n").unwrap();
+        std::fs::set_permissions(
+            &planted,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let own = "PATH=:$PATH\npushd() { printf OWN_PUSHD; }\n";
         std::fs::write(root.join(".bashrc"), own).unwrap();
-        std::fs::write(root.join(".zshrc"), "").unwrap();
+        std::fs::write(root.join(".zshrc"), "PATH=:$PATH\n").unwrap();
         let mut request = PtyRequest::new(shell, &root);
         request.env = std::env::vars_os()
             .filter(|(key, _)| key != "ZDOTDIR" && key != "HOME" && key != "XDG_CONFIG_HOME")
@@ -902,6 +911,7 @@ fn a_folder_changed_while_a_command_runs_is_reported_apart_from_the_prompt() {
         run("cd ../three; echo \"st=$?.\"");
         until("st=0.");
         until(&at("", "three"));
+        assert!(!root.join("planted-ran").exists(), "{shell} ran it");
         if shell == "bash" {
             run("pushd ../two; echo do''ne");
             let seen = until("done");

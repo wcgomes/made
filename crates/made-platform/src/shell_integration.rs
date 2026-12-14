@@ -880,10 +880,11 @@ __made_cwd() {
     printf '\033]7;%sfile://%s\007' "${1-}" "$out"
 }
 # Bash before 4 has no BASHPID and counts `<(...)` as no subshell: a child tells
-# which process asks.
+# which process asks. Its path is absolute: one looked up in PATH could be a
+# program of the folder just entered.
 __made_main_shell() {
     (( BASH_SUBSHELL == 0 )) || return 1
-    [[ ${BASHPID:-$(exec sh -c 'echo $PPID')} == "$$" ]]
+    [[ ${BASHPID:-$(exec /bin/sh -c 'echo $PPID' 2>/dev/null)} == "$$" ]]
 }
 # A folder changed while a command runs, written past any redirection.
 __made_cd() {
