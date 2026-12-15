@@ -24,9 +24,14 @@ pub fn keep_content_drags_in_the_app(window: &impl HasWindowHandle) {
 
 /// Zoom the window (maximize, or restore when already zoomed).
 ///
-/// Only meaningful on macOS, where it calls `NSWindow::zoom`; it does nothing
-/// on other platforms, off the main thread, or for a handle that is not an
-/// AppKit view with a window.
+/// Only meaningful on macOS, where it schedules `NSWindow::zoom` on the main
+/// run loop instead of calling it: `zoom` runs its frame animation before it
+/// returns, so a call from inside an egui pass held that pass, and every frame,
+/// for the whole animation (about 0.35–0.55 s) while AppKit stretched the last
+/// frame to the growing window. From the run loop the animation resizes the
+/// window the way the zoom button does, and eframe draws each step. It does
+/// nothing on other platforms, off the main thread, or for a handle that is not
+/// an AppKit view with a window.
 pub fn zoom(window: &impl HasWindowHandle) {
     #[cfg(target_os = "macos")]
     macos::zoom(window);
@@ -123,8 +128,23 @@ mod macos {
     }
 
     pub(super) fn zoom(window: &impl HasWindowHandle) {
+        use objc2::runtime::AnyObject;
+        use objc2::{msg_send, sel};
+
         if let Some(ns_window) = ns_window(window) {
-            ns_window.zoom(None);
+            let sender: Option<&AnyObject> = None;
+            // SAFETY: `performSelector:withObject:afterDelay:` is NSObject's
+            // `(SEL, id, NSTimeInterval) -> void`, called on the main thread
+            // (checked by `ns_window`). It retains the window until the
+            // request runs, and `zoom:` takes the nil sender.
+            unsafe {
+                let _: () = msg_send![
+                    &*ns_window,
+                    performSelector: sel!(zoom:),
+                    withObject: sender,
+                    afterDelay: 0.0_f64
+                ];
+            }
         }
     }
 
