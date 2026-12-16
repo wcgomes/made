@@ -200,6 +200,24 @@ impl UrlPrompt {
         Offer::Shown
     }
 
+    /// Offer a link the user Cmd+clicked in the terminal. Like a document
+    /// link it is the user's own activation, so it is not paced: it replaces
+    /// a pending terminal card, which then waits for its arming delay again.
+    pub fn offer_link(&mut self, url: SafeUrl, origin: UrlOrigin, now: Instant) -> Offer {
+        if self
+            .card
+            .as_ref()
+            .is_some_and(|card| card.url == url && card.origin == origin)
+        {
+            return Offer::Coalesced;
+        }
+        // A program's request right after the click is refused as after any
+        // card, so it cannot swap the card the user asked for.
+        self.last_shown = Some(now);
+        self.card = Some(UrlCard::new(url, origin, now));
+        Offer::Shown
+    }
+
     /// Offer a link the user activated in a rendered document. It replaces
     /// only a pending document card, which then waits for its arming delay
     /// again, and never a terminal card. A user's activation is not paced.
@@ -468,6 +486,16 @@ impl PaneUrlOpen {
         }
     }
 
+    /// Offer a link the user Cmd+clicked in the terminal. Returns whether a
+    /// new card appeared.
+    pub fn offer_link(&mut self, url: SafeUrl, origin: UrlOrigin, now: Instant) -> bool {
+        let shown = self.prompt.offer_link(url, origin, now) == Offer::Shown;
+        if shown {
+            self.shown += 1;
+        }
+        shown
+    }
+
     /// Offer a link the user activated in a rendered document. Returns whether
     /// it is on the card.
     pub fn offer_document(&mut self, url: SafeUrl, origin: UrlOrigin, now: Instant) -> bool {
@@ -513,6 +541,50 @@ mod tests {
 
     fn url(text: &str) -> SafeUrl {
         validate_url(text).unwrap()
+    }
+
+    #[test]
+    fn a_clicked_terminal_link_is_not_paced_and_is_armed_again() {
+        let start = Instant::now();
+        let mut prompt = UrlPrompt::default();
+        assert_eq!(
+            prompt.offer(url("https://a.example/"), UrlOrigin::Local, start),
+            Offer::Shown
+        );
+        prompt.mark_painted(start);
+        // A click right after the program's card replaces it: the user's own
+        // activation is not paced, and the replacement is not armed yet.
+        let click = start + Duration::from_millis(10);
+        assert_eq!(
+            prompt.offer_link(url("https://b.example/"), UrlOrigin::Local, click),
+            Offer::Shown
+        );
+        let card = prompt.card().unwrap();
+        assert_eq!(card.url, url("https://b.example/"));
+        assert!(card.painted_at.is_none());
+        assert_eq!(
+            prompt.act(UrlCardAction::Open, start + OPEN_ARM_DELAY),
+            None
+        );
+        // Clicking the same link again keeps the card and its arming.
+        prompt.mark_painted(click);
+        assert_eq!(
+            prompt.offer_link(url("https://b.example/"), UrlOrigin::Local, click),
+            Offer::Coalesced
+        );
+        assert_eq!(prompt.card().unwrap().painted_at, Some(click));
+        // Never a document card.
+        assert!(prompt.card_of(CardSurface::Document).is_none());
+        // A program's request right after the click cannot swap it.
+        assert_eq!(
+            prompt.offer(
+                url("https://evil.example/"),
+                UrlOrigin::Local,
+                click + Duration::from_millis(200)
+            ),
+            Offer::Refused
+        );
+        assert_eq!(prompt.card().unwrap().url, url("https://b.example/"));
     }
 
     #[test]
