@@ -841,6 +841,20 @@ impl TerminalCore {
         })
     }
 
+    /// The explicit hyperlink (OSC 8) of the cell at a viewport position:
+    /// its id, which tells apart two links with the same URI, and its URI.
+    /// The URI is untrusted terminal output.
+    pub fn hyperlink_at(&self, row: usize, col: usize) -> Option<(String, String)> {
+        if row >= self.size.rows || col >= self.size.cols {
+            return None;
+        }
+        let offset = self.term.grid().display_offset();
+        let link = viewport_row(&self.term, row, offset, self.size.cols)
+            .get(col)?
+            .hyperlink()?;
+        Some((link.id().to_owned(), link.uri().to_owned()))
+    }
+
     /// Text of one viewport row.
     pub fn row_text(&self, row: usize) -> String {
         let offset = self.term.grid().display_offset() as i32;

@@ -1285,3 +1285,32 @@ fn scrolling_a_region_below_the_top_while_viewing_the_oldest_line_keeps_the_view
         assert_eq!(kept.text(), snapshot.text());
     }
 }
+
+/// An OSC 8 hyperlink is kept per cell with its id and URI, in viewport
+/// coordinates, also while the view is scrolled back.
+#[test]
+fn osc8_hyperlinks_are_read_per_cell() {
+    let mut core = terminal(4, 20);
+    core.feed(b"a \x1b]8;id=x;https://example.com/a\x1b\\link\x1b]8;;\x1b\\ b");
+    assert_eq!(core.hyperlink_at(0, 0), None);
+    let (id, uri) = core.hyperlink_at(0, 2).expect("first link cell");
+    assert_eq!(id, "x");
+    assert_eq!(uri, "https://example.com/a");
+    assert_eq!(
+        core.hyperlink_at(0, 5).map(|link| link.1).as_deref(),
+        Some("https://example.com/a")
+    );
+    assert_eq!(core.hyperlink_at(0, 7), None);
+    assert_eq!(core.hyperlink_at(9, 0), None);
+
+    for _ in 0..6 {
+        core.feed(b"\r\n");
+    }
+    assert_eq!(core.hyperlink_at(0, 2), None);
+    core.scroll(3);
+    assert_eq!(core.display_offset(), 3);
+    assert!(
+        core.hyperlink_at(0, 2).is_some(),
+        "scrolled back, the link is on row 0 again"
+    );
+}

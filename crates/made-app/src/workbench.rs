@@ -2849,11 +2849,37 @@ impl Workbench {
     /// Offer a web link the user activated in a rendered document. A URL the
     /// card cannot show safely is refused with a notice.
     pub fn offer_document_url(&mut self, url: &str) {
+        let Some((url, origin)) = self.user_link(url) else {
+            return;
+        };
+        if self.url_open.offer_document(url, origin, Instant::now()) {
+            self.note_url_card();
+        }
+    }
+
+    /// Offer a link the user Cmd+clicked in this pane's terminal on the
+    /// pane's terminal card. A URL the card cannot show safely is refused
+    /// with a notice.
+    pub fn offer_terminal_link(&mut self, url: &str) {
+        let Some((url, origin)) = self.user_link(url) else {
+            return;
+        };
+        if self.url_open.offer_link(url, origin, Instant::now()) {
+            self.note_url_card();
+        }
+    }
+
+    /// A link the user activated, validated, with this pane's origin; or a
+    /// notice of why it cannot be opened.
+    fn user_link(
+        &mut self,
+        url: &str,
+    ) -> Option<(made_platform::open_url::SafeUrl, crate::url_open::UrlOrigin)> {
         let url = match made_platform::open_url::validate_url(url) {
             Ok(url) => url,
             Err(rejection) => {
                 self.set_notice(crate::url_open::rejection_notice(url, rejection));
-                return;
+                return None;
             }
         };
         let origin = if self.is_remote() {
@@ -2861,9 +2887,7 @@ impl Workbench {
         } else {
             crate::url_open::UrlOrigin::Local
         };
-        if self.url_open.offer_document(url, origin, Instant::now()) {
-            self.note_url_card();
-        }
+        Some((url, origin))
     }
 
     fn apply_url_effect(&mut self, effect: crate::url_open::UrlEffect) -> Option<String> {
@@ -10325,6 +10349,32 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn a_clicked_terminal_link_goes_to_this_panes_card_or_a_notice() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_clicked_terminal_link_goes_to_this_panes_card_or_a_notice",
+        ) {
+            return;
+        }
+        let (mut workbench, _) = recording_workbench();
+        let (mut other, _) = recording_workbench();
+        workbench.offer_terminal_link("file:///etc/passwd");
+        assert!(workbench.url_card().is_none());
+        assert_eq!(
+            workbench.notice(),
+            Some("Only http and https links can be opened.")
+        );
+        workbench.offer_terminal_link("https://example.com/x");
+        let card = workbench.url_card().expect("the card of the clicked pane");
+        assert_eq!(card.url.as_str(), "https://example.com/x");
+        assert!(other.url_card().is_none(), "no other pane shows it");
+        other.offer_terminal_link("https://example.com/y");
+        assert_eq!(
+            workbench.url_card().unwrap().url.as_str(),
+            "https://example.com/x"
+        );
     }
 
     #[test]

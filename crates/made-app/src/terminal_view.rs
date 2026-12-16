@@ -167,6 +167,9 @@ pub struct TerminalUiOutput {
     pub notice: Option<String>,
     /// F6 requested moving keyboard focus out of the terminal to workspace chrome.
     pub focus_exit_requested: bool,
+    /// The user Cmd+clicked (Ctrl+clicked off macOS) a link: its untrusted
+    /// URL, for the pane's confirmation card.
+    pub link_activated: Option<String>,
 }
 
 /// One running terminal pane.
@@ -211,6 +214,8 @@ pub struct TerminalPane {
     /// Buttons pressed over this grid and not yet released. A release with no
     /// press here belongs to another widget's drag and is ignored.
     presses_here: u8,
+    /// A press opened a link; its release is not the program's either.
+    link_press: bool,
     ime: ImeComposition,
     ime_preedit: String,
     input_echo: Option<InputEcho>,
@@ -336,6 +341,7 @@ impl TerminalPane {
             selection_anchor: None,
             mouse_button_down: None,
             presses_here: 0,
+            link_press: false,
             ime: ImeComposition::new(),
             ime_preedit: String::new(),
             input_echo: None,
@@ -410,6 +416,7 @@ impl TerminalPane {
             selection_anchor: None,
             mouse_button_down: None,
             presses_here: 0,
+            link_press: false,
             ime: ImeComposition::new(),
             ime_preedit: String::new(),
             input_echo: None,
@@ -694,6 +701,7 @@ impl TerminalPane {
         self.selection_anchor = None;
         self.mouse_button_down = None;
         self.presses_here = 0;
+        self.link_press = false;
         self.ime.reset();
         self.ime_preedit.clear();
     }
@@ -1571,6 +1579,7 @@ impl TerminalPane {
         self.selection_anchor = None;
         self.mouse_button_down = None;
         self.presses_here = 0;
+        self.link_press = false;
         self.focused = false;
         self.ime.reset();
         self.ime_preedit.clear();
@@ -1741,6 +1750,7 @@ impl TerminalPane {
         }
         let cursor = snapshot.cursor;
         self.snapshot = snapshot;
+        self.paint_hovered_link(&ctx, &painter, pane_hovered, grid_rect, cell_metrics);
 
         let cursor_position = content.origin
             + Vec2::new(
@@ -2015,27 +2025,18 @@ impl TerminalPane {
         let mouse_mode = self.core.input_modes().mouse_mode;
         let core_size = self.core.size();
         let exclusion = self.pointer_exclusion;
-        let cell_at = |pos: egui::Pos2| -> Option<CellPoint> {
-            if !grid_rect.contains(pos) || exclusion.is_some_and(|rect| rect.contains(pos)) {
-                return None;
-            }
-            let col = ((pos.x - grid_rect.left()) / cell_metrics.width).floor();
-            let row = ((pos.y - grid_rect.top()) / cell_metrics.height).floor();
-            if col < 0.0 || row < 0.0 {
-                return None;
-            }
-            Some(CellPoint::new(
-                (row as usize).min(core_size.rows.saturating_sub(1)),
-                (col as usize).min(core_size.cols.saturating_sub(1)),
-            ))
-        };
+        let cell_at =
+            |pos: egui::Pos2| grid_cell_at(pos, grid_rect, cell_metrics, core_size, exclusion);
 
         for event in events {
             match event {
                 Event::PointerButton { .. } | Event::PointerMoved(_) if foreign_drag => {}
                 // The release of a press made before the window lost the focus
                 // may never arrive; egui keeps the button down meanwhile.
-                Event::WindowFocused(false) => self.presses_here = 0,
+                Event::WindowFocused(false) => {
+                    self.presses_here = 0;
+                    self.link_press = false;
+                }
                 Event::PointerButton {
                     pos,
                     button,
@@ -2050,6 +2051,14 @@ impl TerminalPane {
                             continue;
                         }
                         self.presses_here -= 1;
+                        // The release of a link click is not the program's,
+                        // wherever it lands (over the card the click opened,
+                        // or outside the grid).
+                        if button == egui::PointerButton::Primary
+                            && std::mem::take(&mut self.link_press)
+                        {
+                            continue;
+                        }
                     }
                     let Some(point) = cell_at(pos) else {
                         if !pressed && self.selecting {
@@ -2064,6 +2073,16 @@ impl TerminalPane {
                     let Some(term_button) = map_pointer_button(button) else {
                         continue;
                     };
+                    // Cmd+click (Ctrl+click off macOS) on a link asks the
+                    // pane's card to open it. Neither the press nor its
+                    // release reaches the program or starts a selection.
+                    if term_button == MouseButton::Left && pressed && modifiers.command {
+                        if let Some(link) = self.link_under(point) {
+                            self.link_press = true;
+                            output.link_activated = Some(link.url);
+                            continue;
+                        }
+                    }
                     let shift = modifiers.shift;
                     let local_selection = term_button == MouseButton::Left
                         && local_selection_requested(mouse_mode, shift);
@@ -2170,7 +2189,60 @@ impl TerminalPane {
         // behind once the pointer is up.
         if !ctx.input(|input| input.pointer.any_down()) {
             self.presses_here = 0;
+            self.link_press = false;
         }
+    }
+
+    /// The link under a viewport cell. Its text is read as the last painted
+    /// frame shows it; an OSC 8 target is read from the live grid, which
+    /// output since that frame may have changed. Either way the card shows
+    /// the URL that would open.
+    fn link_under(&self, point: CellPoint) -> Option<crate::terminal_links::TerminalLink> {
+        crate::terminal_links::link_at(&self.snapshot, point.row, point.col, |row, col| {
+            self.core.hyperlink_at(row, col)
+        })
+    }
+
+    /// While Cmd (Ctrl off macOS) is held over a link, underline it and show
+    /// the pointing hand, so the user sees what a click would open.
+    fn paint_hovered_link(
+        &self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        pane_hovered: bool,
+        grid_rect: Rect,
+        cell_metrics: CellMetrics,
+    ) {
+        if !pane_hovered {
+            return;
+        }
+        let Some(pos) = ctx.input(|input| {
+            input
+                .modifiers
+                .command
+                .then(|| input.pointer.hover_pos())
+                .flatten()
+        }) else {
+            return;
+        };
+        let size = self.core.size();
+        let Some(point) = grid_cell_at(pos, grid_rect, cell_metrics, size, self.pointer_exclusion)
+        else {
+            return;
+        };
+        let Some(link) = self.link_under(point) else {
+            return;
+        };
+        for (row, first, last) in link.runs {
+            let y = grid_rect.top() + (row + 1) as f32 * cell_metrics.height - 1.0;
+            let left = grid_rect.left() + first as f32 * cell_metrics.width;
+            let right = grid_rect.left() + (last + 1) as f32 * cell_metrics.width;
+            painter.line_segment(
+                [egui::pos2(left, y), egui::pos2(right, y)],
+                egui::Stroke::new(1.0, crate::theme::ACCENT),
+            );
+        }
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
     fn process_scrollbar(
@@ -2705,6 +2777,29 @@ fn key_character(key: Key) -> Option<char> {
         Key::Quote => '\'',
         _ => return None,
     })
+}
+
+/// The grid cell under `pos`, unless it is outside the grid or over the
+/// excluded rect (a dialog over the terminal).
+fn grid_cell_at(
+    pos: egui::Pos2,
+    grid_rect: Rect,
+    cell_metrics: CellMetrics,
+    size: TerminalSize,
+    exclusion: Option<Rect>,
+) -> Option<CellPoint> {
+    if !grid_rect.contains(pos) || exclusion.is_some_and(|rect| rect.contains(pos)) {
+        return None;
+    }
+    let col = ((pos.x - grid_rect.left()) / cell_metrics.width).floor();
+    let row = ((pos.y - grid_rect.top()) / cell_metrics.height).floor();
+    if col < 0.0 || row < 0.0 {
+        return None;
+    }
+    Some(CellPoint::new(
+        (row as usize).min(size.rows.saturating_sub(1)),
+        (col as usize).min(size.cols.saturating_sub(1)),
+    ))
 }
 
 fn map_pointer_button(button: egui::PointerButton) -> Option<MouseButton> {
@@ -3818,6 +3913,125 @@ mod tests {
         fn detach(&mut self) -> Result<(), PtyError> {
             Ok(())
         }
+    }
+
+    /// Cmd+click (Ctrl+click off macOS) on a link hands its URL to the pane
+    /// and never reaches a mouse-reporting program; elsewhere, and without
+    /// the modifier, clicks are reported as before. Holding the modifier over
+    /// a link shows the pointing hand.
+    #[test]
+    fn a_command_click_on_a_link_asks_for_it_and_reaches_no_program() {
+        if crate::isolated_home::isolated(
+            "terminal_view::tests::a_command_click_on_a_link_asks_for_it_and_reaches_no_program",
+        ) {
+            return;
+        }
+        let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut pane = TerminalPane::open_remote(remote_grok(), 24, 80);
+        pane.attach_remote_transport(Box::new(RecordingTransport(written.clone())));
+        pane.resume_input();
+        pane.core
+            .feed(b"\x1b[?1000h\x1b[?1006hsee https://example.com/x now");
+        let ctx = terminal_context();
+        let platform = made_platform::host_platform();
+        let mut metrics = Metrics::new();
+        let mut log = DiagnosticLog::new();
+        let mut frame = |pane: &mut TerminalPane, events: Vec<egui::Event>| {
+            run_terminal_frame_capture(&ctx, pane, &platform, &mut metrics, &mut log, events)
+        };
+        frame(&mut pane, Vec::new());
+        frame(&mut pane, Vec::new());
+        let cell = pane.renderer.metrics();
+        let at = |col: usize| {
+            egui::pos2(
+                TERMINAL_PADDING + 1.0 + cell.width * (col as f32 + 0.5),
+                TERMINAL_PADDING + 1.0 + cell.height * 0.5,
+            )
+        };
+        let command = egui::Modifiers {
+            command: true,
+            mac_cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..egui::Modifiers::NONE
+        };
+        let button = |pos, pressed, modifiers| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+
+        // Hovering the link with the modifier held shows the pointing hand.
+        let hover = |pane: &mut TerminalPane, modifiers| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 500.0),
+                )),
+                events: vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::PointerMoved(at(8)),
+                ],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                pane.ui(
+                    ui,
+                    &platform,
+                    &mut Metrics::new(),
+                    &mut DiagnosticLog::new(),
+                );
+            });
+            output.textures_delta.clear();
+            output.platform_output.cursor_icon
+        };
+        assert_eq!(hover(&mut pane, command), egui::CursorIcon::PointingHand);
+        assert_ne!(
+            hover(&mut pane, egui::Modifiers::NONE),
+            egui::CursorIcon::PointingHand
+        );
+        let (pressed, _) = frame(&mut pane, vec![button(at(8), true, command)]);
+        assert_eq!(
+            pressed.link_activated.as_deref(),
+            Some("https://example.com/x")
+        );
+        let (released, _) = frame(&mut pane, vec![button(at(8), false, command)]);
+        assert!(released.link_activated.is_none());
+        assert!(
+            written.lock().unwrap().is_empty(),
+            "the program gets no report of the link click: {:?}",
+            written.lock().unwrap()
+        );
+        assert!(!pane.has_selection());
+
+        // Off the link, a Cmd+click is the program's as before.
+        let (off, _) = frame(&mut pane, vec![button(at(1), true, command)]);
+        frame(&mut pane, vec![button(at(1), false, command)]);
+        assert!(off.link_activated.is_none());
+        assert!(!written.lock().unwrap().is_empty());
+
+        // Without the modifier a click on the link is the program's too.
+        written.lock().unwrap().clear();
+        let (plain, _) = frame(&mut pane, vec![button(at(8), true, egui::Modifiers::NONE)]);
+        frame(&mut pane, vec![button(at(8), false, egui::Modifiers::NONE)]);
+        assert!(plain.link_activated.is_none());
+        assert!(!written.lock().unwrap().is_empty());
+
+        // The card the click opens covers the grid before the button comes
+        // up: that release is swallowed there, and the next plain click is
+        // reported whole, press and release.
+        frame(&mut pane, vec![button(at(8), true, command)]);
+        pane.set_pointer_exclusion(Some(Rect::EVERYTHING));
+        frame(&mut pane, vec![button(at(8), false, command)]);
+        pane.set_pointer_exclusion(None);
+        written.lock().unwrap().clear();
+        frame(&mut pane, vec![button(at(1), true, egui::Modifiers::NONE)]);
+        frame(&mut pane, vec![button(at(1), false, egui::Modifiers::NONE)]);
+        let reported = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            reported.contains('M') && reported.ends_with('m'),
+            "press and release both reach the program: {reported:?}"
+        );
     }
 
     /// A mouse-reporting terminal in the left 600px of the frame, with a

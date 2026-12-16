@@ -6393,6 +6393,7 @@ impl Workbench {
             output.input_sent = produced.input_sent;
             output.notice = produced.notice;
             output.focus_exit_requested = produced.focus_exit_requested;
+            output.link_activated = produced.link_activated;
         } else if self.is_remote() {
             let detail = self.remote_detail().unwrap_or(
                 "Remote terminal input is paused until SSH attaches. No local shell was started.",
@@ -6493,6 +6494,9 @@ impl Workbench {
         }
         if let Some(notice) = output.notice {
             self.set_notice(notice);
+        }
+        if let Some(url) = output.link_activated {
+            self.offer_terminal_link(&url);
         }
         if output.restart_requested {
             self.restart_terminal();
