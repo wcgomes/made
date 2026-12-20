@@ -141,6 +141,7 @@ jobs:
           cargo build --release --locked -p made-app --target "$TARGET"
           cargo build --release --locked -p made-grok-hook --target "$TARGET"
           cargo build --release --locked -p made-claude-hook --target "$TARGET"
+          cargo build --release --locked -p made-antigravity-hook --target "$TARGET"
           PROFILE=release bash .github/scripts/stage-askpass.sh
 
       - name: Check the Linux baseline (glibc 2.35, NEEDED allowlist)

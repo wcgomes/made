@@ -78,6 +78,9 @@ jobs:
       - name: Build the native Claude Code hook
         run: cargo build -p made-claude-hook --locked --release --target ${{ matrix.target }}
 
+      - name: Build the native Antigravity CLI hook
+        run: cargo build -p made-antigravity-hook --locked --release --target ${{ matrix.target }}
+
       # Development artifacts only: debug binaries, the app-owned OpenCode
       # plugin package, the shipped Grok plugin package (staged by
       # stage-grok-plugin.sh), the shipped Claude Code plugin package (staged
