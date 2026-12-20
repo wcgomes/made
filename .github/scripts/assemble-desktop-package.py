@@ -36,6 +36,10 @@ FILES = (
     "plugins/claude-code-made/README.md",
     "plugins/claude-code-made/hooks/hooks.json",
     "plugins/claude-code-made/bin/made-claude-status",
+    "plugins/antigravity-made/plugin.json",
+    "plugins/antigravity-made/README.md",
+    "plugins/antigravity-made/hooks.json",
+    "plugins/antigravity-made/bin/made-antigravity-status",
 )
 MAX_BYTES = 128 * 1024 * 1024
 
@@ -146,7 +150,11 @@ def copy_tree(source: Path, destination: Path) -> None:
     if not made.is_file() or made.stat().st_size <= 0:
         fail(f"copied companion is missing: {made}")
     made.chmod(made.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    for name in ("plugins/grok-made/hooks/bin/made-grok-status", "plugins/claude-code-made/bin/made-claude-status"):
+    for name in (
+        "plugins/grok-made/hooks/bin/made-grok-status",
+        "plugins/claude-code-made/bin/made-claude-status",
+        "plugins/antigravity-made/bin/made-antigravity-status",
+    ):
         hook = destination / name
         if not hook.is_file() or hook.stat().st_size <= 0:
             fail(f"copied native hook is missing or empty: {hook}")

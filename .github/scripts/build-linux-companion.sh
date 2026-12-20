@@ -61,6 +61,7 @@ cargo test -p made-remote --locked --no-fail-fast --target "$target" || failed=1
 cargo test -p made-platform --test headless --locked --no-fail-fast --no-default-features --target "$target" || failed=1
 cargo test -p made-grok-hook --locked --no-fail-fast --target "$target" || failed=1
 cargo test -p made-claude-hook --locked --no-fail-fast --target "$target" || failed=1
+cargo test -p made-antigravity-hook --locked --no-fail-fast --target "$target" || failed=1
 
 tree="$(cargo tree -p made-remote --locked --target "$target" -e features)"
 if printf '%s\n' "$tree" | grep -F 'feature "desktop"'; then
@@ -97,15 +98,18 @@ cargo build -p made-grok-hook --locked --release --target "$target"
 # The native session-event hook ships in the staged claude-code-made package
 # under the same glibc 2.31 constraint.
 cargo build -p made-claude-hook --locked --release --target "$target"
+cargo build -p made-antigravity-hook --locked --release --target "$target"
 
 target_dir="${CARGO_TARGET_DIR:-target}"
 bin="${target_dir}/${target}/release/made-remote"
 hook_bin="${target_dir}/${target}/release/made-grok-status"
 claude_hook_bin="${target_dir}/${target}/release/made-claude-status"
+agy_hook_bin="${target_dir}/${target}/release/made-antigravity-status"
 test -s "$bin"
 test -s "$hook_bin"
 test -s "$claude_hook_bin"
-chmod 755 "$bin" "$hook_bin" "$claude_hook_bin"
+test -s "$agy_hook_bin"
+chmod 755 "$bin" "$hook_bin" "$claude_hook_bin" "$agy_hook_bin"
 
 if ! command -v readelf >/dev/null 2>&1; then
   echo "readelf is required to reject a musl interpreter" >&2
@@ -113,7 +117,7 @@ if ! command -v readelf >/dev/null 2>&1; then
 fi
 # Every executable gets the same checks: no musl interpreter, no missing or GUI
 # library, and no glibc symbol newer than 2.31.
-for artifact in "$bin" "$hook_bin" "$claude_hook_bin"; do
+for artifact in "$bin" "$hook_bin" "$claude_hook_bin" "$agy_hook_bin"; do
   interpreter="$(readelf -l "$artifact" | awk '/Requesting program interpreter/ { print $NF }' | tr -d '[]')"
   echo "interpreter of $artifact: $interpreter"
   case "$interpreter" in
@@ -164,6 +168,6 @@ LINKAGE_KIND=glibc \
 LINKAGE_SYSTEM=2.31 \
 LINKAGE_MAX_SYMBOL=2.31 \
   bash "$root/.github/scripts/stage-companion.sh" \
-    "$target" "$bin" "$hook_bin" "$claude_hook_bin" "$root/dist/ssh-companion-${target}"
+    "$target" "$bin" "$hook_bin" "$claude_hook_bin" "$agy_hook_bin" "$root/dist/ssh-companion-${target}"
 
 echo "staged glibc 2.31 companion for $target"

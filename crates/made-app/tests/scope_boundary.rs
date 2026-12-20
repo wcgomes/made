@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use made_app::integration_status::V1_SCOPE;
-use made_app::integrations::{CLAUDE_CODE, GROK, OPENCODE, PRODUCT};
+use made_app::integrations::{ANTIGRAVITY, CLAUDE_CODE, GROK, OPENCODE, PRODUCT};
 use made_app::worktree::{
     is_branch_write_args, is_discard_write_args, is_read_only_git_args, GitCommand,
     BRANCH_WRITE_ARGUMENTS, DISCARD_WRITE_ARGUMENTS, EMPTY_TREE_SHA1, EMPTY_TREE_SHA256,
@@ -47,14 +47,16 @@ fn only_opencode_grok_and_claude_code_are_offered() {
     assert_eq!(
         rows,
         [
-            ("opencode-v2", "OpenCode v2"),
-            ("grok-build", "Grok Build"),
+            ("antigravity-cli", "Antigravity CLI"),
             ("claude-code", "Claude Code"),
+            ("grok-build", "Grok Build"),
+            ("opencode-v2", "OpenCode v2"),
         ]
     );
-    assert_eq!(V1_SCOPE.agent_integrations[0], OPENCODE);
-    assert_eq!(V1_SCOPE.agent_integrations[1], GROK);
-    assert_eq!(V1_SCOPE.agent_integrations[2], CLAUDE_CODE);
+    assert_eq!(V1_SCOPE.agent_integrations[0], ANTIGRAVITY);
+    assert_eq!(V1_SCOPE.agent_integrations[1], CLAUDE_CODE);
+    assert_eq!(V1_SCOPE.agent_integrations[2], GROK);
+    assert_eq!(V1_SCOPE.agent_integrations[3], OPENCODE);
 }
 
 /// Every `.rs` file under `dir`, read recursively, as (path, text).
@@ -109,7 +111,15 @@ fn there_is_no_chat_ui_or_other_agent_integration() {
     }
     let sources = integration_sources();
     for (path, source) in &sources {
-        let lower = source.to_ascii_lowercase();
+        // Antigravity CLI installs its plugin under the vendor's `.gemini`
+        // config directory inside `installed_plugin_dir`; strip only that
+        // exact literal line so any other mention still fails.
+        let filtered = if path.ends_with("integrations/antigravity/plugin.rs") {
+            source.replace("path.push(\".gemini\");", "")
+        } else {
+            source.clone()
+        };
+        let lower = filtered.to_ascii_lowercase();
         for forbidden in FORBIDDEN_SURFACES {
             assert!(
                 !lower.contains(forbidden),

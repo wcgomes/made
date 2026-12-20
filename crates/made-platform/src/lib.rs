@@ -162,6 +162,22 @@ pub fn artifact_permissions_match(metadata: &std::fs::Metadata, executable: bool
     }
 }
 
+/// Unix inode number for rotation detection, or `None` on platforms without
+/// POSIX inode metadata. Inspects already-fetched metadata without following
+/// symlinks.
+pub fn file_inode(metadata: &std::fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(metadata.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 #[cfg(feature = "desktop")]
 pub mod image_fetch;
 #[cfg(target_os = "linux")]

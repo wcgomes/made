@@ -80,9 +80,11 @@ def compose(stage: Path, bundle: Path, version: str, icon: Path) -> None:
     shutil.copy2(icon, resources / f"{ICON_NAME}.icns")
     for path in [macos / name for name in EXECUTABLES] + list((resources / "remote").rglob("made-remote")) + list(
         (resources / "remote").rglob("made-grok-status")
-    ) + list((resources / "plugins").rglob("made-grok-status")):
+    ) + list((resources / "plugins").rglob("made-grok-status")) + list(
+        (resources / "remote").rglob("made-antigravity-status")
+    ) + list((resources / "plugins").rglob("made-antigravity-status")):
         path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    for required in ("plugins/opencode-made/package.json", "plugins/grok-made/plugin.json", "LICENSE"):
+    for required in ("plugins/opencode-made/package.json", "plugins/grok-made/plugin.json", "plugins/antigravity-made/plugin.json", "LICENSE"):
         if not (resources / required).is_file():
             fail(f"bundle is missing Contents/Resources/{required}")
     print(f"composed {bundle}")

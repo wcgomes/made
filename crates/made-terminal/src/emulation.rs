@@ -57,8 +57,11 @@ const PROTOCOL_PROBE_REPLY: &[u8] = b"\x1b]7501;?\x07";
 /// A probe is answered at most once per this window, so a tty that echoes the
 /// reply (which equals the probe) cannot start an endless exchange.
 const PROTOCOL_PROBE_WINDOW: Duration = Duration::from_secs(1);
-/// The only `app` value acted upon.
-const PROTOCOL_APP: &[u8] = b"claude-code";
+/// Known `app` values accepted by the OSC 7501 parser.
+const PROTOCOL_APP_CLAUDE: &[u8] = b"claude-code";
+const PROTOCOL_APP_ANTIGRAVITY: &[u8] = b"antigravity";
+/// Maximum Unicode scalar values retained from an OSC 7501 `title` field.
+const PROTOCOL_TITLE_MAX_CHARS: usize = 120;
 
 /// Terminal viewport size in character cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,17 +327,33 @@ pub enum ProtocolState {
     Error,
 }
 
+/// Program that emitted a session-level OSC 7501 event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtocolApp {
+    /// `app=claude-code`.
+    ClaudeCode,
+    /// `app=antigravity`.
+    Antigravity,
+}
+
 /// Event produced by a Program Status Protocol (OSC 7501) sequence.
 ///
-/// Events never carry emission text: `msg`, `title` and `kind` are not kept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `msg` and `kind` are never retained. `title` is decoded only for
+/// [`ProtocolApp::Antigravity`], sanitized, and bounded to 120 Unicode scalar
+/// values.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolEvent {
     /// The capability probe was received (and already answered).
     Probe,
-    /// A session-level `app=claude-code` status emission.
-    Status { state: ProtocolState },
-    /// A session-level `state=clear`; `bare` when it carried no `app` field.
-    Clear { bare: bool },
+    /// A session-level status emission.
+    Status {
+        app: ProtocolApp,
+        state: ProtocolState,
+        title: Option<String>,
+    },
+    /// A session-level `state=clear`; `app` is `None` when the emission carried
+    /// no `app` field (bare clear).
+    Clear { app: Option<ProtocolApp> },
 }
 
 /// What [`TerminalCore::update_snapshot`] does with one viewport row.
@@ -1439,15 +1458,16 @@ impl OscScanner {
 
 /// Map one OSC 7501 payload (the bytes after `7501;`) to an event.
 ///
-/// Only the `state`, `app` and `id` values are inspected; `msg`, `title`,
-/// `kind` and unknown fields are skipped without being copied. Anything
-/// malformed, scoped to another app, or describing an `id` row yields `None`.
+/// `msg`, `kind` and unknown fields are skipped without being copied. `title`
+/// is decoded only for `app=antigravity`. Anything malformed, scoped to an
+/// unknown app, or describing an `id` row yields `None`.
 fn parse_protocol(payload: &[u8]) -> Option<ProtocolEvent> {
     if payload == b"?" {
         return Some(ProtocolEvent::Probe);
     }
     let mut state: Option<&[u8]> = None;
     let mut app: Option<&[u8]> = None;
+    let mut title: Option<&[u8]> = None;
     let mut has_id = false;
     for field in payload.split(|&b| b == b':') {
         let eq = field.iter().position(|&b| b == b'=')?;
@@ -1455,6 +1475,7 @@ fn parse_protocol(payload: &[u8]) -> Option<ProtocolEvent> {
         let slot = match key {
             b"state" => &mut state,
             b"app" => &mut app,
+            b"title" => &mut title,
             b"id" => {
                 has_id = true;
                 continue;
@@ -1469,14 +1490,14 @@ fn parse_protocol(payload: &[u8]) -> Option<ProtocolEvent> {
     if has_id {
         return None;
     }
+    let parsed_app = match app {
+        None => None,
+        Some(PROTOCOL_APP_CLAUDE) => Some(ProtocolApp::ClaudeCode),
+        Some(PROTOCOL_APP_ANTIGRAVITY) => Some(ProtocolApp::Antigravity),
+        Some(_) => return None,
+    };
     let state = match state? {
-        b"clear" => {
-            return match app {
-                None => Some(ProtocolEvent::Clear { bare: true }),
-                Some(PROTOCOL_APP) => Some(ProtocolEvent::Clear { bare: false }),
-                Some(_) => None,
-            };
-        }
+        b"clear" => return Some(ProtocolEvent::Clear { app: parsed_app }),
         b"idle" => ProtocolState::Idle,
         b"working" => ProtocolState::Working,
         b"done" => ProtocolState::Done,
@@ -1484,7 +1505,82 @@ fn parse_protocol(payload: &[u8]) -> Option<ProtocolEvent> {
         b"error" => ProtocolState::Error,
         _ => return None,
     };
-    (app == Some(PROTOCOL_APP)).then_some(ProtocolEvent::Status { state })
+    let app = parsed_app?;
+    let title = if app == ProtocolApp::Antigravity {
+        title.and_then(decode_protocol_title)
+    } else {
+        None
+    };
+    Some(ProtocolEvent::Status { app, state, title })
+}
+
+/// Base64-decode, sanitize, and bound an OSC 7501 `title` field.
+fn decode_protocol_title(encoded: &[u8]) -> Option<String> {
+    let raw = decode_base64(encoded)?;
+    let text = std::str::from_utf8(&raw).ok()?;
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in text.chars() {
+        if count >= PROTOCOL_TITLE_MAX_CHARS {
+            break;
+        }
+        if matches!(
+            ch,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        ) {
+            continue;
+        }
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        out.push(mapped);
+        count += 1;
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Strict RFC 4648 standard Base64 decoder (with optional trailing `=` padding).
+fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+    if input.is_empty() || !input.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let (chunks, _) = input.as_chunks::<4>();
+    let last_index = chunks.len() - 1;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let c_pad = chunk[2] == b'=';
+        let d_pad = chunk[3] == b'=';
+        if (c_pad || d_pad) && idx != last_index {
+            return None;
+        }
+        if c_pad && !d_pad {
+            return None;
+        }
+        out.push((a << 2) | (b >> 4));
+        if !c_pad {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if !d_pad {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
 }
 
 fn parse_osc7(buffer: &[u8]) -> Option<PathBuf> {

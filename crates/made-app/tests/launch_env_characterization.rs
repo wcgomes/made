@@ -768,7 +768,7 @@ fn app_launches_start_the_picker_folder_or_the_home_directory() {
 const GOLDEN_APP_LAUNCHES: &str = r#"== terminal
 program: <platform shell>
 args: []
-set: ["CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made", "MADE_CLAUDE_SPOOL=<spool>", "OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>"]
+set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>", "CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made", "MADE_CLAUDE_SPOOL=<spool>"]
 removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 explorer: <home>
@@ -798,7 +798,7 @@ explorer: <home>
 const GOLDEN_PLUGIN_AND_SPOOL: &str = r#"== shell
 program: <platform shell>
 args: []
-set: ["CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made", "MADE_CLAUDE_SPOOL=<spool>", "OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>"]
+set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>", "CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made", "MADE_CLAUDE_SPOOL=<spool>"]
 removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
@@ -928,7 +928,7 @@ log:
 const GOLDEN_PLUGIN_NO_SPOOL: &str = r#"== shell
 program: <platform shell>
 args: []
-set: ["CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made", "OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>"]
+set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>", "CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made"]
 removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
@@ -996,7 +996,7 @@ log:
 const GOLDEN_RETRY_PLUGIN_AND_SPOOL: &str = r#"== shell
 program: <platform shell>
 args: []
-set: ["CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made", "MADE_CLAUDE_SPOOL=<spool>", "OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>"]
+set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>", "CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made", "MADE_CLAUDE_SPOOL=<spool>"]
 removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:

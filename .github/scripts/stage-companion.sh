@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Stage one companion and the allowlisted plugin files the Stage stream sends.
 # Usage: stage-companion.sh <target> <companion-binary> <hook-binary>
-# <claude-hook-binary> <out>.
-# Names match made_app::remote_session::STAGE_FILES (14 artifacts). The
+# <claude-hook-binary> <antigravity-hook-binary> <out>.
+# Names match made_app::remote_session::STAGE_FILES (18 artifacts). The
 # grok-made package, including the native session-status hook built for the
 # same target, comes from stage-grok-plugin.sh; the claude-code-made package,
 # including the native session-event hook built for the same target, comes
@@ -18,7 +18,8 @@ target="${1:?target required}"
 binary="${2:?binary required}"
 hook="${3:?hook binary required}"
 claude_hook="${4:?claude hook binary required}"
-out="${5:?output directory required}"
+antigravity_hook="${5:?antigravity hook binary required}"
+out="${6:?output directory required}"
 
 case "$target" in
   x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;;
@@ -43,6 +44,10 @@ files=(
   plugins/claude-code-made/README.md
   plugins/claude-code-made/hooks/hooks.json
   plugins/claude-code-made/bin/made-claude-status
+  plugins/antigravity-made/plugin.json
+  plugins/antigravity-made/README.md
+  plugins/antigravity-made/hooks.json
+  plugins/antigravity-made/bin/made-antigravity-status
 )
 
 max_bytes=$((128 * 1024 * 1024))
@@ -61,6 +66,7 @@ cp "$root/plugins/opencode-made/src/integration.ts" "$out/plugins/opencode-made/
 # for this target, never a script.
 bash "$root/.github/scripts/stage-grok-plugin.sh" "$target" "$hook" "$out/plugins/grok-made"
 bash "$root/.github/scripts/stage-claude-plugin.sh" "$target" "$claude_hook" "$out/plugins/claude-code-made"
+bash "$root/.github/scripts/stage-antigravity-plugin.sh" "$target" "$antigravity_hook" "$out/plugins/antigravity-made"
 
 linkage_kind="${LINKAGE_KIND:?LINKAGE_KIND required}"
 case "$linkage_kind" in

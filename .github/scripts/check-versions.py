@@ -31,6 +31,7 @@ PACKAGE = "plugins/opencode-made/package.json"
 LOCK = "plugins/opencode-made/package-lock.json"
 PROTOCOL = "plugins/opencode-made/src/protocol.ts"
 GROK = "plugins/grok-made/plugin.json"
+ANTIGRAVITY = "plugins/antigravity-made/plugin.json"
 DEV_VERSION = "0.0.0-dev"
 
 
@@ -75,6 +76,7 @@ def sites(root: Path) -> list[tuple[str, str | None]]:
         (f'{LOCK} (packages[""].version)', lock.get("packages", {}).get("", {}).get("version")),
         (f"{PROTOCOL} (PLUGIN_VERSION)", protocol_version(root)),
         (GROK, json_file(root, GROK).get("version")),
+        (ANTIGRAVITY, json_file(root, ANTIGRAVITY).get("version")),
     ]
 
 

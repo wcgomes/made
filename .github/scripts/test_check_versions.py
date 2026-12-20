@@ -24,6 +24,7 @@ def write_fixture(root: Path, version: str = "0.2.0", **overrides: str) -> None:
 
     (root / "plugins/opencode-made/src").mkdir(parents=True)
     (root / "plugins/grok-made").mkdir(parents=True)
+    (root / "plugins/antigravity-made").mkdir(parents=True)
     (root / "Cargo.toml").write_text(
         '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "%s"\nedition = "2021"\n'
         '\n[dependencies]\nversion = "9.9.9"\n' % pick("cargo")
@@ -47,6 +48,9 @@ def write_fixture(root: Path, version: str = "0.2.0", **overrides: str) -> None:
     )
     (root / "plugins/grok-made/plugin.json").write_text(
         json.dumps({"name": "grok-made", "version": pick("grok")}, indent=2)
+    )
+    (root / "plugins/antigravity-made/plugin.json").write_text(
+        json.dumps({"name": "antigravity-made", "version": pick("antigravity")}, indent=2)
     )
 
 
@@ -98,7 +102,7 @@ class CheckVersionsTest(unittest.TestCase):
     def test_hand_edit_of_only_the_workspace_fails_for_every_site(self) -> None:
         write_fixture(self.root, version="0.1.0", cargo="0.2.0")
         problems = check_versions.check(self.root)
-        self.assertEqual(len(problems), 5, problems)
+        self.assertEqual(len(problems), 6, problems)
         for problem in problems:
             self.assertIn("version 0.1.0 differs from the workspace version 0.2.0", problem)
 

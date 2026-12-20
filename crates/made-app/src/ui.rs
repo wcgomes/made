@@ -9854,7 +9854,7 @@ mod tests {
     fn a_remote_claude_tab_shows_owned_session_dots_and_the_local_tooltip_title() {
         use crate::integrations::claude_code::follow::{ClaudeActivity, ClaudeTab};
         use made_remote::protocol::{ClaudeActivity as Remote, ClaudeSessionInfo, RemotePath};
-        use made_terminal::{ProtocolEvent, ProtocolState};
+        use made_terminal::{ProtocolApp, ProtocolEvent, ProtocolState};
 
         let session = |id: &str, recency, activity, title: &str| ClaudeSessionInfo {
             session_id: id.to_owned(),
@@ -9883,7 +9883,9 @@ mod tests {
         // A live protocol status applies to the latest session, and the tab's
         // own remote terminal title leads the tooltip.
         tab.note_protocol(ProtocolEvent::Status {
+            app: ProtocolApp::ClaudeCode,
             state: ProtocolState::Working,
+            title: None,
         });
         assert_eq!(tab.dots(), vec![ClaudeActivity::Busy, ClaudeActivity::Busy]);
         assert_eq!(tab.tooltip_title(Some("Remote title")), "Remote title");

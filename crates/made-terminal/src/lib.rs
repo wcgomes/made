@@ -45,8 +45,8 @@ pub use transport::{LocalPtyTransport, TerminalTransport, TransportStatus};
 
 pub use emulation::{
     CellAttributes, CellSnapshot, CursorShape, CursorSnapshot, DamageLine, LineSnapshot,
-    ProtocolEvent, ProtocolState, QueriedColor, TerminalColor, TerminalCore, TerminalDamage,
-    TerminalSize, TerminalSnapshot,
+    ProtocolApp, ProtocolEvent, ProtocolState, QueriedColor, TerminalColor, TerminalCore,
+    TerminalDamage, TerminalSize, TerminalSnapshot,
 };
 pub use input::{
     InputEncoder, InputModes, Key, Modifiers, MouseButton, MouseEvent, MouseEventKind, MouseMode,

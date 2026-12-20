@@ -893,7 +893,10 @@ fn the_fake_lists_are_valid_and_the_product_list_has_no_fake() {
     for list in [WITH_FAKE, WITH_ABOVE, WITHOUT_CLAUDE, TWO_FAKES, PRODUCT] {
         assert_eq!(validate(list), Ok(()));
     }
-    assert_eq!(keys(PRODUCT), ["opencode", "grok", "claude-code"]);
+    assert_eq!(
+        keys(PRODUCT),
+        ["antigravity", "claude-code", "grok", "opencode"]
+    );
     assert!(PRODUCT.iter().all(|entry| *entry != FAKE_ENTRY));
 }
 
@@ -1520,7 +1523,7 @@ fn menu_and_launch_output_is_exactly_the_lists_entries() {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
-    for program in ["opencode", "grok", "claude", "made-fake-agent"] {
+    for program in ["agy", "opencode", "grok", "claude", "made-fake-agent"] {
         executable(&temp.path().join(program), "#!/bin/sh\n");
     }
     let bin = std::env::join_paths([temp.path()]).unwrap();
@@ -1653,8 +1656,9 @@ fn rows_about_report_and_markers_are_exactly_the_lists_entries() {
         fields,
         [
             "version",
-            "opencode_plugin",
+            "antigravity",
             "grok_status",
+            "opencode_plugin",
             "companions",
             "askpass",
             "updates",

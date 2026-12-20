@@ -4515,7 +4515,7 @@ fn background_tui_detection_adopts_the_isolated_opencode() {
     headless.pump_until(|model| model.compatible_tuis().contains(&OPENCODE));
     let detected = headless.model.compatible_tuis();
     assert!(
-        detected == [OPENCODE] || detected == [OPENCODE, GROK],
+        detected == [OPENCODE] || detected == [GROK, OPENCODE],
         "the background worker must adopt catalog order from the isolated PATH: {detected:?}"
     );
 }
@@ -7478,7 +7478,7 @@ fn diagnostics_expose_workspace_shell_and_inactive_integration() {
     let root = fixture_workspace(temp.path(), "diagnostics", "main.rs");
     let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
     let id = open_workspace(&mut model, &root);
-    let mut headless = Headless::new(model, 1280.0, 800.0);
+    let mut headless = Headless::new(model, 1280.0, 960.0);
     wait_explorer_ready(&mut headless, id);
     let token = bridge_token(headless.model.workspace(id).unwrap());
     headless.render();
@@ -9735,7 +9735,7 @@ fn detection_does_not_launch_grok_or_block_shell_startup() {
         TerminalTarget::Shell,
         "detection must not replace a shell tab with Grok"
     );
-    headless.pump_until(|model| model.compatible_tuis() == [OPENCODE, GROK].as_slice());
+    headless.pump_until(|model| model.compatible_tuis() == [GROK, OPENCODE].as_slice());
     let deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < deadline {
         headless.model.logic(&headless.ctx);
@@ -10516,7 +10516,7 @@ fn assert_catalog_menu_unchanged(headless: &mut Headless) {
     let opencode = headless.response(launch_item("opencode")).rect;
     let grok = headless.response(launch_item("grok")).rect;
     assert!(
-        terminal.left() < opencode.left() && opencode.left() < grok.left(),
+        terminal.left() < grok.left() && grok.left() < opencode.left(),
         "launch bar order changed"
     );
     let opencode_labels: Vec<String> = hit_texts(&output, "OpenCode")
@@ -11569,7 +11569,12 @@ fn plus_opens_the_screen_directly_in_every_detection_and_server_combination() {
                 .map(|button| button.kind.label())
                 .collect();
             let expected: Vec<&str> = std::iter::once("Terminal")
-                .chain(tuis.iter().map(|tui| tui.descriptor().label))
+                .chain(
+                    made_app::integrations::PRODUCT
+                        .iter()
+                        .filter(|tui| tuis.contains(tui))
+                        .map(|tui| tui.descriptor().label),
+                )
                 .collect();
             assert_eq!(labels, expected);
             assert_eq!(
@@ -12178,9 +12183,9 @@ fn launch_buttons_share_one_quiet_style() {
         let output = headless.render();
         let kinds = [
             LaunchKind::Terminal,
-            LaunchKind::Tui(OPENCODE),
-            LaunchKind::Tui(GROK),
             LaunchKind::Tui(CLAUDE_CODE),
+            LaunchKind::Tui(GROK),
+            LaunchKind::Tui(OPENCODE),
         ];
         let rects: Vec<egui::Rect> = kinds
             .iter()
@@ -12295,7 +12300,7 @@ fn launch_buttons_share_one_quiet_style() {
         headless.render();
         assert_eq!(
             headless.ctx.memory(|memory| memory.focused()),
-            Some(launch_id(LaunchKind::Tui(OPENCODE)))
+            Some(launch_id(LaunchKind::Tui(CLAUDE_CODE)))
         );
         // Cmd/Ctrl+Enter activates Terminal for the effective launch path.
         headless.press_key_with_modifiers(egui::Key::Enter, egui::Modifiers::COMMAND);
@@ -13749,8 +13754,8 @@ fn claude_code_diagnostics_row_stays_hidden_until_revealed() {
     let grok = after.find("Grok Build is not on PATH.").expect("grok row");
     let claude = after.find("Claude Code is not running.").unwrap();
     assert!(
-        grok < claude,
-        "the Claude Code row follows the Grok Build row"
+        claude < grok,
+        "the Claude Code row precedes the Grok Build row in alphabetical order"
     );
 }
 

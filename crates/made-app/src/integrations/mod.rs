@@ -33,6 +33,8 @@ use crate::terminal_view::TerminalPane;
 use crate::tui::TerminalTarget;
 
 #[doc(hidden)]
+pub mod antigravity;
+#[doc(hidden)]
 pub mod claude_code;
 #[doc(hidden)]
 pub mod grok;
@@ -47,6 +49,9 @@ pub type IntegrationRef = &'static dyn Integration;
 /// A list of integrations in catalog order.
 pub type IntegrationList = &'static [IntegrationRef];
 
+/// Antigravity CLI.
+pub const ANTIGRAVITY: IntegrationRef = &antigravity::Antigravity;
+
 /// OpenCode v2.
 pub const OPENCODE: IntegrationRef = &opencode::OpenCode;
 
@@ -56,9 +61,9 @@ pub const GROK: IntegrationRef = &grok::Grok;
 /// Claude Code.
 pub const CLAUDE_CODE: IntegrationRef = &claude_code::ClaudeCode;
 
-/// The product's integrations, in catalog (menu) order. The only place the
-/// product names them. Precedence is the declared rank, not this order.
-pub const PRODUCT: IntegrationList = &[OPENCODE, GROK, CLAUDE_CODE];
+/// The product's integrations, in alphabetical catalog (menu) order. The only
+/// place the product names them. Precedence is the declared rank, not this order.
+pub const PRODUCT: IntegrationList = &[ANTIGRAVITY, CLAUDE_CODE, GROK, OPENCODE];
 
 /// Precedence of an integration. A lower rank wins. Ranks leave gaps so an
 /// integration can be inserted between two others without renumbering.

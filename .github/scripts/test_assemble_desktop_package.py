@@ -133,7 +133,7 @@ class AssembleDesktopPackageTest(unittest.TestCase):
         self.assert_refuses("made-open missing")
 
     def test_each_companion_set_carries_fourteen_artifacts_and_the_target_claude_hook(self) -> None:
-        self.assertEqual(len(assemble.FILES), 14)
+        self.assertEqual(len(assemble.FILES), 18)
         for name in CLAUDE_FILES:
             self.assertIn(name, assemble.FILES)
         self.run_assembly()

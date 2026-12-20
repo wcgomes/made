@@ -787,7 +787,11 @@ fn with_two_sessions_the_most_recently_active_one_supplies_the_directory() {
 // ---- presence -------------------------------------------------------------
 
 fn status(state: ProtocolState) -> ProtocolEvent {
-    ProtocolEvent::Status { state }
+    ProtocolEvent::Status {
+        app: made_terminal::ProtocolApp::ClaudeCode,
+        state,
+        title: None,
+    }
 }
 
 #[test]
@@ -836,11 +840,13 @@ fn protocol_only_presence_ends_on_clear_child_exit_or_the_shell_prompt() {
         tab
     };
     let mut cleared = live();
-    cleared.note_protocol(ProtocolEvent::Clear { bare: false });
+    cleared.note_protocol(ProtocolEvent::Clear {
+        app: Some(made_terminal::ProtocolApp::ClaudeCode),
+    });
     assert!(!cleared.present());
 
     let mut bare = live();
-    bare.note_protocol(ProtocolEvent::Clear { bare: true });
+    bare.note_protocol(ProtocolEvent::Clear { app: None });
     assert!(!bare.present(), "a bare clear ends a live status");
 
     let mut exited = live();
@@ -853,7 +859,7 @@ fn protocol_only_presence_ends_on_clear_child_exit_or_the_shell_prompt() {
 
     // A bare clear with no live status is ignored and cannot invent presence.
     let mut idle = ClaudeTab::new(ROOT, false);
-    idle.note_protocol(ProtocolEvent::Clear { bare: true });
+    idle.note_protocol(ProtocolEvent::Clear { app: None });
     assert!(!idle.present());
 
     // A prompt report does not end a live owned session.
@@ -872,7 +878,9 @@ fn a_direct_tab_stays_present_while_its_child_runs() {
     let mut tab = ClaudeTab::new(ROOT, true);
     tab.set_child_running(true);
     tab.note_protocol(status(ProtocolState::Working));
-    tab.note_protocol(ProtocolEvent::Clear { bare: false });
+    tab.note_protocol(ProtocolEvent::Clear {
+        app: Some(made_terminal::ProtocolApp::ClaudeCode),
+    });
     assert!(tab.present(), "the running child still makes it present");
     tab.set_child_running(false);
     assert!(!tab.present());
@@ -923,7 +931,9 @@ fn dot_status_prefers_protocol_then_hook_then_idle() {
     assert_eq!(tab.dots()[1], ClaudeActivity::Attention);
     tab.note_protocol(status(ProtocolState::Error));
     assert_eq!(tab.dots()[1], ClaudeActivity::Attention);
-    tab.note_protocol(ProtocolEvent::Clear { bare: false });
+    tab.note_protocol(ProtocolEvent::Clear {
+        app: Some(made_terminal::ProtocolApp::ClaudeCode),
+    });
     assert_eq!(
         tab.dots()[1],
         ClaudeActivity::Busy,

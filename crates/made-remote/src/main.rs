@@ -4,7 +4,7 @@
 use made_bridge::{config, config_guard::ConfigSnapshot, remote_rpc::RpcConnection};
 use made_platform::{Environment, PathsInputs, Platform, PlatformFamily, PtyRequest};
 use made_remote::{
-    claude,
+    antigravity, claude,
     filesystem::{native, remote, Filesystem},
     git::GitRunner,
     git_branch::WriteControl,
@@ -171,9 +171,10 @@ fn run() -> io::Result<()> {
         // Explicit only: the desktop's automatic install invokes this mode
         // after staging; watchers and launches never do.
         Some("--install-grok-plugin") => install_mode(),
+        Some("--install-antigravity-plugin") => install_antigravity_mode(),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "expected --probe, --stdio, --supervisor, --child, --stage or --install-grok-plugin",
+            "expected --probe, --stdio, --supervisor, --child, --stage, --install-grok-plugin or --install-antigravity-plugin",
         )),
     }
 }
@@ -850,6 +851,12 @@ fn daemon() -> io::Result<()> {
             let program = grok::detect_grok(&environment).ok_or_else(fail)?;
             (program, vec![OsString::from("dashboard")])
         }
+        // Direct Antigravity CLI launch: detected absolute `agy` with no
+        // arguments, no shell first, no bridge, and no injected plugin env.
+        LaunchTarget::Antigravity => {
+            let program = antigravity::detect_antigravity(&environment).ok_or_else(fail)?;
+            (program, Vec::new())
+        }
         // Direct Claude Code launch: the detected absolute claude with no
         // arguments, no shell first and no bridge. Its environment gets only
         // the staged Claude Code plugin entry and spool binding below.
@@ -872,7 +879,10 @@ fn daemon() -> io::Result<()> {
     // Failure of optional plugin composition leaves terminal/fs available.
     // Grok and Claude Code use no bridge, no plugin environment and no composed
     // config, so those launches skip integration ownership entirely.
-    let integration = if matches!(target, LaunchTarget::Grok | LaunchTarget::Claude) {
+    let integration = if matches!(
+        target,
+        LaunchTarget::Grok | LaunchTarget::Claude | LaunchTarget::Antigravity
+    ) {
         None
     } else {
         Integration::start(
@@ -959,6 +969,31 @@ fn child(state: &Path) -> io::Result<()> {
 /// invokes it after the companion is staged or verified; nothing else does.
 /// stdout carries exactly one bounded honest JSON report line; the process
 /// exits non-zero on failure.
+fn install_antigravity_mode() -> io::Result<()> {
+    let environment = Environment::current();
+    let staged = std::env::current_exe().ok().and_then(|exe| {
+        exe.parent()
+            .map(|directory| directory.join("plugins/antigravity-made"))
+    });
+    let home = environment
+        .get("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let report = antigravity::install_antigravity_plugin(antigravity::InstallInputs {
+        agy: antigravity::detect_antigravity(&environment),
+        home,
+        staged,
+        data_dir: paths().ok().map(|paths| paths.data_dir),
+        budget: antigravity::INSTALL_BUDGET,
+    });
+    println!("{}", report.line());
+    if report.failed() {
+        Err(fail())
+    } else {
+        Ok(())
+    }
+}
+
 fn install_mode() -> io::Result<()> {
     let environment = Environment::current();
     let staged = std::env::current_exe().ok().and_then(|exe| {
@@ -1024,6 +1059,7 @@ fn all_artifacts() -> Vec<&'static str> {
         .copied()
         .chain(grok::GROK_ARTIFACTS.iter().copied())
         .chain(CLAUDE_ARTIFACTS.iter().copied())
+        .chain(antigravity::ANTIGRAVITY_ARTIFACTS.iter().copied())
         .collect()
 }
 /// Fixed marker shared with the platform stage script and its classifier.
@@ -1051,6 +1087,7 @@ fn executable_artifact(name: &str) -> bool {
         "made-remote"
             | "plugins/grok-made/hooks/bin/made-grok-status"
             | "plugins/claude-code-made/bin/made-claude-status"
+            | "plugins/antigravity-made/bin/made-antigravity-status"
     )
 }
 
@@ -1690,6 +1727,10 @@ mod tests {
                 "plugins/claude-code-made/README.md",
                 "plugins/claude-code-made/hooks/hooks.json",
                 "plugins/claude-code-made/bin/made-claude-status",
+                "plugins/antigravity-made/plugin.json",
+                "plugins/antigravity-made/README.md",
+                "plugins/antigravity-made/hooks.json",
+                "plugins/antigravity-made/bin/made-antigravity-status",
             ],
             "the legacy --stage manifest must accept exactly the fixed \
              platform/app staging list"

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/made-antigravity-hook",
     "crates/made-app",
     "crates/made-bridge",
     "crates/made-claude-hook",

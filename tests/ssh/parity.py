@@ -1859,6 +1859,25 @@ def host_data_root(h):
 
 
 NATIVE_HOOK_ARTIFACT = 'plugins/grok-made/hooks/bin/made-grok-status'
+ANTIGRAVITY_HOOK_ARTIFACT = 'plugins/antigravity-made/bin/made-antigravity-status'
+
+
+def native_antigravity_hook_path(companion):
+    """The native Antigravity CLI hook the host target ships, found beside the
+    companion's own staged package (the CI artifact) or in a local cargo build."""
+    companion = pathlib.Path(companion)
+    candidates = [
+        companion.parent / ANTIGRAVITY_HOOK_ARTIFACT,
+        companion.parent / 'made-antigravity-status',
+    ]
+    candidates += [REPO_ROOT / 'target' / profile / 'made-antigravity-status'
+                   for profile in ('release', 'debug')]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.R_OK) and candidate.stat().st_size > 0:
+            return candidate
+    raise PrerequisiteError(
+        'no native made-antigravity-status hook beside the companion or in target/; build one '
+        'with `cargo build -p made-antigravity-hook`. A missing hook is unrun, not a pass')
 
 
 def native_hook_path(companion):
@@ -1887,6 +1906,8 @@ def staged_artifact_bytes(companion):
             source = native_hook_path(companion)
         elif name == CLAUDE_HOOK_ARTIFACT:
             source = native_claude_hook_path(companion)
+        elif name == ANTIGRAVITY_HOOK_ARTIFACT:
+            source = native_antigravity_hook_path(companion)
         else:
             source = REPO_ROOT / name
         files[name] = source.read_bytes()
@@ -2046,7 +2067,8 @@ def grok_update_in_place(h, fx, workspace, mutation=False):
             if not path.is_file() or path.read_bytes() != files_b[name]:
                 raise AssertionError(f'the approved update left the wrong bytes for {name}')
             expected_mode = (0o700 if name in ('made-remote', NATIVE_HOOK_ARTIFACT,
-                                               CLAUDE_HOOK_ARTIFACT) else 0o600)
+                                               CLAUDE_HOOK_ARTIFACT,
+                                               ANTIGRAVITY_HOOK_ARTIFACT) else 0o600)
             if path.stat().st_mode & 0o777 != expected_mode:
                 raise AssertionError(
                     f'{name} has mode {path.stat().st_mode & 0o777:o}, not '
@@ -5535,11 +5557,132 @@ def run_editing_scenarios(harness, fixture, workspace, only):
 
 
 
+def run_antigravity_scenarios(harness, companion, workspace):
+    """Loopback SSH scenarios using a fixture `agy` binary and the real staged
+    `made-antigravity-status` hook (SSH-14)."""
+    import shutil
+    from pathlib import Path
+    companion = Path(companion)
+    passed = 0
+    failed = 0
+
+    def check(name, fn):
+        nonlocal passed, failed
+        try:
+            fn()
+            print(f'PASS antigravity/{name}')
+            passed += 1
+        except Exception as error:
+            print(f'FAIL antigravity/{name}: {error}')
+            failed += 1
+
+    stage_root = harness.root / 'agy-stage'
+    bin_dir = stage_root / 'plugins' / 'antigravity-made' / 'bin'
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    repo_root = Path(__file__).resolve().parents[2]
+    hook_bin = companion.parent / 'made-antigravity-status'
+    if not hook_bin.is_file():
+        raise PrerequisiteError(f'missing built hook beside companion: {hook_bin}')
+    shutil.copy2(repo_root / 'plugins/antigravity-made/plugin.json',
+                 stage_root / 'plugins/antigravity-made/plugin.json')
+    shutil.copy2(repo_root / 'plugins/antigravity-made/hooks.json',
+                 stage_root / 'plugins/antigravity-made/hooks.json')
+    shutil.copy2(hook_bin, bin_dir / 'made-antigravity-status')
+    os.chmod(bin_dir / 'made-antigravity-status', 0o755)
+    shutil.copy2(companion, stage_root / 'made-remote')
+    os.chmod(stage_root / 'made-remote', 0o755)
+
+    fake_home = harness.root / 'agy-home'
+    local_bin = fake_home / '.local' / 'bin'
+    local_bin.mkdir(parents=True, exist_ok=True)
+    agy_fixture = local_bin / 'agy'
+    install_log = harness.root / 'agy-install.log'
+    agy_fixture.write_text(f"""#!/bin/sh
+if [ "$1" = plugin ] && [ "$2" = install ]; then
+  printf 'install:%s\\n' "$3" >> '{install_log}'
+  dest="$HOME/.gemini/config/plugins/antigravity-made"
+  rm -rf "$dest"
+  mkdir -p "$(dirname "$dest")"
+  cp -R "$3" "$dest"
+  exit 0
+fi
+exit 0
+""")
+    os.chmod(agy_fixture, 0o755)
+
+    base_env = os.environ.copy()
+    base_env['HOME'] = str(fake_home)
+    base_env['PATH'] = '/usr/bin:/bin'
+
+    def scenario_detect_local_bin():
+        out = subprocess.check_output(
+            ['/bin/sh', '-c',
+             'agy=$(command -v agy || :); '
+             'test -n "$agy" || { test -x "$HOME/.local/bin/agy" && agy="$HOME/.local/bin/agy" || :; }; '
+             'printf "%s\\n" "$agy"'],
+            env=base_env, text=True).strip()
+        assert out == str(agy_fixture), f'expected {agy_fixture}, got {out!r}'
+
+    def scenario_install_idempotent():
+        data_dir = harness.root / 'agy-data'
+        env = base_env.copy()
+        env['XDG_DATA_HOME'] = str(data_dir)
+        r1 = subprocess.run([str(stage_root / 'made-remote'), '--install-antigravity-plugin'],
+                            env=env, capture_output=True, text=True, check=False)
+        assert r1.returncode == 0, (r1.stdout, r1.stderr)
+        first = json.loads(r1.stdout.strip())
+        assert first['outcome'] == 'installed', first
+        r2 = subprocess.run([str(stage_root / 'made-remote'), '--install-antigravity-plugin'],
+                            env=env, capture_output=True, text=True, check=False)
+        assert r2.returncode == 0, (r2.stdout, r2.stderr)
+        second = json.loads(r2.stdout.strip())
+        assert second['outcome'] == 'skipped', second
+        assert len(install_log.read_text().splitlines()) == 1
+
+    def scenario_hook_privacy():
+        data_dir = harness.root / 'agy-hook-data'
+        env = base_env.copy()
+        env['XDG_DATA_HOME'] = str(data_dir)
+        if platform.system() == 'Darwin':
+            log_path = fake_home / 'Library/Application Support/Made/antigravity/status.jsonl'
+        else:
+            log_path = data_dir / 'made/antigravity/status.jsonl'
+        if log_path.exists():
+            log_path.unlink()
+        marker = 'MADE-AGY-PRIVACY-9c1d'
+        payload = json.dumps({
+            'hookEventName': 'PreInvocation',
+            'conversationId': 'conv-parity-1',
+            'rootConversationId': 'conv-parity-1',
+            'cwd': str(workspace),
+            'workspacePaths': [str(workspace)],
+            'lastUserInput': marker,
+            'transcriptPath': f'/tmp/{marker}.jsonl',
+        })
+        r = subprocess.run([str(bin_dir / 'made-antigravity-status')],
+                           input=payload, env=env, capture_output=True, text=True, check=False)
+        assert r.returncode == 0 and r.stdout == '' and r.stderr == '', (r.returncode, r.stdout, r.stderr)
+        raw = log_path.read_text()
+        assert marker not in raw, 'privacy marker leaked into hook log'
+        rec = json.loads(raw.strip().splitlines()[-1])
+        assert rec['conversation_id'] == 'conv-parity-1'
+        assert rec['status'] == 'working'
+        assert rec['cwd'] == str(workspace)
+        assert rec['pids'], 'expected non-empty process ancestry'
+
+    check('detect-local-bin', scenario_detect_local_bin)
+    check('install-idempotent', scenario_install_idempotent)
+    check('hook-privacy', scenario_hook_privacy)
+    print(f'SUMMARY antigravity/antigravity-parity: {passed} passed, {failed} failed')
+    return 0 if failed == 0 else 1
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('mode', choices=(
         'inspect', 'ssh-smoke', 'capabilities', 'survival', 'container-survival',
-        'grok-parity', 'grok-first-fail', 'claude-parity', 'editing-parity'))
+        'grok-parity', 'grok-first-fail', 'claude-parity', 'editing-parity',
+        'antigravity-parity'))
     parser.add_argument('--frontend', help='explicit companion remote frontend/bootstrap command')
     parser.add_argument('--companion', help='Linux aarch64 companion binary to upload')
     parser.add_argument('--fingerprint', help='out-of-band verified SHA256 host-key fingerprint')
@@ -5584,6 +5727,12 @@ def main():
             fixture = ClaudeFixture(harness.root, companion)
             print(f'command: loopback claude parity with companion {companion}')
             return run_claude_scenarios(harness, fixture, workspace, only)
+    if args.mode == 'antigravity-parity':
+        companion = resolve_host_companion(args.host_companion)
+        with Harness() as harness:
+            workspace = fixtures(harness.root)
+            print(f'command: loopback antigravity parity with companion {companion}')
+            return run_antigravity_scenarios(harness, companion, workspace)
     if args.mode in ('capabilities', 'survival') and not args.frontend:
         raise PrerequisiteError('--frontend required: companion CLI/bootstrap is not frozen')
     with Harness() as harness:

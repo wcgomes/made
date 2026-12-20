@@ -1,0 +1,25 @@
+[package]
+name = "made-antigravity-hook"
+description = "Native Antigravity CLI session-status hook for the antigravity-made plugin"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+# Explicit binary: autobins stays off so only the shipped hook executable is built.
+autobins = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "made-antigravity-status"
+path = "src/main.rs"
+
+[dependencies]
+made-hook-common = { path = "../made-hook-common" }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

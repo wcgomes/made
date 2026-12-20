@@ -38,6 +38,10 @@ struct ClaudeRuntime {
     applied_directory: Option<PathBuf>,
     /// Directory the coordinator rejected, retried on the liveness tick.
     rejected_directory: Option<PathBuf>,
+    /// Per-tab OSC 7501 fan-out cursor.
+    protocol_cursor: u64,
+    /// Per-tab OSC 7 prompt report count.
+    cwd_reports_seen: u64,
 }
 
 /// A launch prepared for a target that loads the plugin, until the terminal
@@ -349,6 +353,8 @@ impl TabState for ClaudeTabState {
             present_since: None,
             applied_directory: None,
             rejected_directory: None,
+            protocol_cursor: 0,
+            cwd_reports_seen: 0,
         });
     }
 
@@ -371,6 +377,8 @@ impl TabState for ClaudeTabState {
                 present_since: None,
                 applied_directory: None,
                 rejected_directory: None,
+                protocol_cursor: 0,
+                cwd_reports_seen: 0,
             });
         }
         let Some(runtime) = self.runtime.as_mut() else {
@@ -382,10 +390,11 @@ impl TabState for ClaudeTabState {
         if let Some(pid) = terminal.pid() {
             runtime.tab.set_root(pid);
         }
-        let prompt_reported = terminal.take_cwd_report();
-        runtime
-            .tab
-            .apply_terminal_reports(terminal.take_protocol_events(), prompt_reported);
+        let prompt_reported = terminal.cwd_report_since(&mut runtime.cwd_reports_seen);
+        runtime.tab.apply_terminal_reports(
+            terminal.protocol_events_since(&mut runtime.protocol_cursor),
+            prompt_reported,
+        );
         runtime.tab.set_child_running(terminal.is_running());
         // One process map serves every ancestry and liveness check of this
         // poll. It is built only when a check needs it, and records stay
@@ -576,6 +585,8 @@ mod tests {
                 present_since: None,
                 applied_directory: None,
                 rejected_directory: None,
+                protocol_cursor: 0,
+                cwd_reports_seen: 0,
             }),
             launching: None,
             reported: None,

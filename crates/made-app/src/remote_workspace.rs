@@ -13,14 +13,15 @@ use made_remote::{
     git_diff::{parse_diff, DiffSide, GitDiffRead},
     git_sync::{SyncOp, SyncOutcome},
     protocol::{
-        decode_structured, Capabilities, Chunk, ClaudeListingResult, ClaudeSessionSnapshot,
-        DeleteWire, DiffState, DirectoryEntry, DiscardItems, DiscardVerb, ErrorCode, FileFailure,
-        FileOpReply, FileOpWire, FileVersionWire, GitRead, GrokEventKind, GrokSessionEvent,
-        GrokSessionInfo, GrokSessionSnapshot, Identity, LinkAnswer, LinkBytes, MediaState,
-        Operation, OwningRoot, PreviewKind, ProtocolError, RemotePath, ReplyProgress, SaveFailure,
-        SaveWire, SyncState, WireEnvelope, WriteState, CLOSE_TIMEOUT, MAX_BRANCH_WIRE_BYTES,
-        MAX_CHUNK_BYTES, MAX_DIR_WATCHES, MAX_IN_FLIGHT, MAX_QUEUED_CHUNKS, MAX_TREE_DEPTH,
-        MAX_TREE_ROWS, MAX_WIRE_TEXT_BYTES, RPC_BOUND, RPC_TIMEOUT, WRITE_POLL_INTERVAL,
+        decode_structured, AntigravitySessionSnapshot, Capabilities, Chunk, ClaudeListingResult,
+        ClaudeSessionSnapshot, DeleteWire, DiffState, DirectoryEntry, DiscardItems, DiscardVerb,
+        ErrorCode, FileFailure, FileOpReply, FileOpWire, FileVersionWire, GitRead, GrokEventKind,
+        GrokSessionEvent, GrokSessionInfo, GrokSessionSnapshot, Identity, LinkAnswer, LinkBytes,
+        MediaState, Operation, OwningRoot, PreviewKind, ProtocolError, RemotePath, ReplyProgress,
+        SaveFailure, SaveWire, SyncState, WireEnvelope, WriteState, CLOSE_TIMEOUT,
+        MAX_BRANCH_WIRE_BYTES, MAX_CHUNK_BYTES, MAX_DIR_WATCHES, MAX_IN_FLIGHT, MAX_QUEUED_CHUNKS,
+        MAX_TREE_DEPTH, MAX_TREE_ROWS, MAX_WIRE_TEXT_BYTES, RPC_BOUND, RPC_TIMEOUT,
+        WRITE_POLL_INTERVAL,
     },
     sanitize::sanitize_display,
 };
@@ -141,6 +142,8 @@ pub struct WorkspaceProjection {
     pub grok: Option<GrokSessionSnapshot>,
     /// Owned remote Claude Code sessions, relayed by the companion.
     pub claude: Option<ClaudeSessionSnapshot>,
+    /// Owned remote Antigravity CLI sessions, relayed by the companion (SSH-14).
+    pub antigravity: Option<AntigravitySessionSnapshot>,
     pub mode: ExplorerMode,
     pub cleanup_unconfirmed: bool,
     /// The delete dialog being decided or confirmed.
@@ -885,6 +888,7 @@ pub struct RemoteWorkspace {
     grok_root: Option<RemotePath>,
     /// Monotonic Claude Code snapshot revision within the transport epoch.
     claude_revision: u64,
+    antigravity_revision: u64,
     /// The listings' own monotonic revision within the transport epoch, so a
     /// listing drained after a newer snapshot reply still applies.
     claude_listing_revision: u64,
@@ -1029,6 +1033,7 @@ impl RemoteWorkspace {
                 focus: None,
                 grok: None,
                 claude: None,
+                antigravity: None,
                 mode: ExplorerMode::Files,
                 cleanup_unconfirmed: false,
                 delete: None,
@@ -1098,6 +1103,7 @@ impl RemoteWorkspace {
             grok_newest: None,
             grok_root: None,
             claude_revision: 0,
+            antigravity_revision: 0,
             claude_listing_revision: 0,
             claude_listing: None,
             claude_root: None,
@@ -2899,6 +2905,47 @@ impl RemoteWorkspace {
         Ok(())
     }
 
+    /// Accept a relayed Antigravity CLI snapshot or event (SSH-14).
+    pub fn accept_antigravity(&mut self, frame: WireEnvelope) -> Result<(), ProtocolError> {
+        if self.connection != ConnectionState::Connected
+            || frame.identity.authority != self.identity.authority
+            || !frame.identity.tab.authenticates(&self.identity.tab)
+            || frame.identity.epoch != self.identity.epoch
+        {
+            return Err(ProtocolError::Identity);
+        }
+        frame.validate()?;
+        let revision = match &frame.operation {
+            Operation::AntigravitySnapshot { snapshot }
+            | Operation::AntigravityEvent { snapshot } => snapshot.revision,
+            _ => return Err(ProtocolError::UnexpectedResponse),
+        };
+        if revision < self.antigravity_revision {
+            return Err(ProtocolError::Identity);
+        }
+        if revision == self.antigravity_revision {
+            return Ok(());
+        }
+        self.antigravity_revision = revision;
+        match frame.operation {
+            Operation::AntigravitySnapshot { snapshot }
+            | Operation::AntigravityEvent { snapshot } => {
+                self.projection.antigravity = Some(snapshot);
+            }
+            _ => {}
+        }
+        self.projection.revision = self.projection.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Whether the staged Antigravity CLI package is available for this tab.
+    pub fn antigravity_hooks_available(&self) -> Option<bool> {
+        self.projection
+            .antigravity
+            .as_ref()
+            .map(|snapshot| snapshot.hooks_available)
+    }
+
     /// The latest fresh agent-view listing, handed out once.
     pub fn take_claude_listing(&mut self) -> Option<ClaudeListingResult> {
         self.claude_listing.take()
@@ -2949,6 +2996,8 @@ impl RemoteWorkspace {
     fn clear_claude(&mut self) {
         self.projection.claude = None;
         self.claude_revision = 0;
+        self.projection.antigravity = None;
+        self.antigravity_revision = 0;
         self.claude_listing_revision = 0;
         self.claude_listing = None;
         self.claude_root = None;
@@ -5599,6 +5648,9 @@ pub fn remote_launch_target(kind: LaunchKind, authority: AuthorityId) -> Termina
         }
         LaunchKind::Tui(tui) if tui == crate::integrations::CLAUDE_CODE => {
             TerminalTarget::RemoteClaude { authority }
+        }
+        LaunchKind::Tui(tui) if tui == crate::integrations::ANTIGRAVITY => {
+            TerminalTarget::RemoteAntigravity { authority }
         }
         LaunchKind::Terminal | LaunchKind::Tui(_) => TerminalTarget::RemoteShell { authority },
     }

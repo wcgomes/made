@@ -20,6 +20,7 @@
 //!   module is still private. The import is the expected public path once
 //!   platform registers it (task 3.1). No `cfg(target_os)` is added here.
 use crate::{
+    antigravity::AntigravityTracker,
     claude::{self, ClaudeSpool, ClaudeTracker, ListingWorker},
     clipboard::Uploads,
     discard_server::{Begin, Discards, WorkPoint, WorkProbe, WriteGate},
@@ -850,6 +851,8 @@ fn is_data(operation: &Operation) -> bool {
             | Operation::DiffResult { .. }
             | Operation::BranchListResult { .. }
             | Operation::DiscardPart { .. }
+            | Operation::AntigravitySnapshot { .. }
+            | Operation::AntigravityEvent { .. }
             | Operation::ClaudeSnapshot { .. }
             | Operation::ClaudeEvent { .. }
             | Operation::ClaudeListing { .. }
@@ -988,6 +991,7 @@ pub fn generation_exempt(operation: &Operation) -> bool {
             | Operation::SessionState
             | Operation::Focus { .. }
             | Operation::GrokState
+            | Operation::AntigravityState
             | Operation::ClaudeState
             | Operation::ClaudeTrigger
             | Operation::UploadBegin { .. }
@@ -1046,6 +1050,9 @@ pub struct Supervisor {
     /// The current attachment asked for Claude Code state. Pushes start only
     /// then, so a client that never asks never receives them.
     claude_subscribed: bool,
+    antigravity: AntigravityTracker,
+    antigravity_state_pending: Option<WireEnvelope>,
+    antigravity_subscribed: bool,
     lease: Lease,
     attachment: Option<Attachment>,
     attached_once: bool,
@@ -1357,6 +1364,19 @@ impl Supervisor {
             )),
         );
         claude_tracker.set_wake(bell.waker());
+        let antigravity_log = Some(data.join("antigravity/status.jsonl"));
+        let antigravity_hooks = std::env::current_exe().ok().is_some_and(|exe| {
+            exe.parent().is_some_and(|dir| {
+                dir.join("plugins/antigravity-made/bin/made-antigravity-status")
+                    .is_file()
+            })
+        });
+        let mut antigravity_tracker = AntigravityTracker::new(
+            session.pid().unwrap_or(0),
+            antigravity_log,
+            antigravity_hooks,
+        );
+        antigravity_tracker.set_wake(bell.waker());
         let writes = WriteGate::default();
         Ok(Self {
             identity: first.identity.clone(),
@@ -1380,6 +1400,9 @@ impl Supervisor {
             _claude_spool: claude_spool,
             claude_state_pending: None,
             claude_subscribed: false,
+            antigravity: antigravity_tracker,
+            antigravity_state_pending: None,
+            antigravity_subscribed: false,
             lease: Lease::new(Instant::now()),
             attachment: None,
             attached_once: false,
@@ -1561,6 +1584,9 @@ impl Supervisor {
         self.claude.reset_attachment();
         self.claude_state_pending = None;
         self.claude_subscribed = false;
+        self.antigravity.reset_attachment();
+        self.antigravity_state_pending = None;
+        self.antigravity_subscribed = false;
         // The new attachment's resnapshot already holds what the tail carries,
         // and it has not learned that the child ended.
         self.relay_tail.clear();
@@ -2184,6 +2210,18 @@ impl Supervisor {
                 .ok_or(ErrorCode::Unavailable)?
                 .state()?,
             GrokState => self.grok.state(),
+            AntigravityState => {
+                self.antigravity_subscribed = true;
+                if !self
+                    .attachment
+                    .as_ref()
+                    .is_some_and(|attachment| attachment.snapshot_closed)
+                {
+                    self.antigravity_state_pending = Some(request.clone());
+                    return Ok(vec![]);
+                }
+                self.antigravity.state()
+            }
             ClaudeState => {
                 self.claude_subscribed = true;
                 // Answered only after the completing resnapshot frame.
@@ -2673,6 +2711,25 @@ impl Supervisor {
             // and carries a newer revision than any of them.
             if let Some(request) = self.claude_state_pending.take() {
                 let state = self.claude.state();
+                self.reply(&request, state);
+            }
+        }
+        let agy_deliver = self.antigravity_subscribed
+            && self
+                .attachment
+                .as_ref()
+                .is_some_and(|attachment| attachment.snapshot_closed);
+        let agy_pushes = self.antigravity.tick(Instant::now(), agy_deliver);
+        if agy_deliver {
+            if let Some(attachment) = &self.attachment {
+                let identity = attachment.identity.clone();
+                let request = attachment.request;
+                for operation in agy_pushes {
+                    self.enqueue(WireEnvelope::new(identity.clone(), request, operation));
+                }
+            }
+            if let Some(request) = self.antigravity_state_pending.take() {
+                let state = self.antigravity.state();
                 self.reply(&request, state);
             }
         }

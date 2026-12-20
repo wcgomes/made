@@ -21,6 +21,7 @@ SOURCE_SITES = {
     "plugins/opencode-made/src/protocol.ts",
     "plugins/opencode-made/README.md",
     "plugins/grok-made/plugin.json",
+    "plugins/antigravity-made/plugin.json",
 }
 
 

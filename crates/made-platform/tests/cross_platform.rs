@@ -158,12 +158,13 @@ fn workspace_has_one_app_crate_and_one_ui_source_tree() {
     assert_eq!(
         binaries,
         vec![
+            "made-antigravity-hook".to_owned(),
             "made-app".to_owned(),
             "made-claude-hook".to_owned(),
             "made-grok-hook".to_owned(),
             "made-remote".to_owned()
         ],
-        "made-app is the only graphical application; made-remote, made-grok-hook and made-claude-hook are the only extra headless binaries"
+        "made-app is the only graphical application; made-remote, made-grok-hook, made-claude-hook and made-antigravity-hook are the only extra headless binaries"
     );
 
     for crate_dir in &crates {
@@ -232,6 +233,7 @@ fn platform_specific_code_lives_only_in_made_platform() {
     let hook_dirs = [
         root.join("crates/made-grok-hook"),
         root.join("crates/made-claude-hook"),
+        root.join("crates/made-antigravity-hook"),
         root.join("crates/made-hook-common"),
     ];
 

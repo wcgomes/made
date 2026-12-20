@@ -790,19 +790,19 @@ Diagnostics logs MUST be bounded and retained as one active log plus one previou
 
 ### Requirement: V1 Scope Boundary
 
-Made MUST support OpenCode v2, the Grok Build session follow defined by `specs/grok-session-follow.md`, and the Claude Code integration defined by `specs/claude-code-session-follow.md`. The `+` menu MUST be where OpenCode, Grok and Claude Code are offered, each only when it is detected on PATH. Made MUST NOT integrate with any other agent TUI. Made MUST NOT require remote, SSH, or WSL-hosted OpenCode, Grok or Claude Code. Made MUST NOT provide an AI or chat UI that replaces any of these TUIs. Made MUST NOT create, remove, merge, or orchestrate worktrees. Made MUST NOT require a separate OpenCode, Grok or Claude Code server process.
+Made MUST support Antigravity CLI (`specs/antigravity-cli-session-follow.md`), Claude Code (`specs/claude-code-session-follow.md`), Grok Build (`specs/grok-session-follow.md`), and OpenCode v2. The `+` menu MUST be where Antigravity CLI, Claude Code, Grok Build, and OpenCode are offered, each only when it is detected on PATH. Made MUST NOT integrate with any other agent TUI. Made MUST NOT require remote, SSH, or WSL-hosted Antigravity CLI, Claude Code, Grok, or OpenCode. Made MUST NOT provide an AI or chat UI that replaces any of these TUIs. Made MUST NOT create, remove, merge, or orchestrate worktrees. Made MUST NOT require a separate Antigravity CLI, Claude Code, Grok, or OpenCode server process.
 
 #### Scenario: Unsupported agent not offered
 
 - Given the `+` menu
 - When the user looks for agent integrations
-- Then OpenCode, Grok and Claude Code are the only agent rows the menu can offer, and Codex, ACP, and any other agent integration are not presented
+- Then Antigravity CLI, Claude Code, Grok Build, and OpenCode are the only agent rows the menu can offer, and Codex, ACP, and any other agent integration are not presented
 
 #### Scenario: No replacement chat UI
 
 - Given the Made interface
 - When the user looks for an AI or chat surface
-- Then no AI or chat UI replaces the OpenCode, Grok or Claude Code TUI
+- Then no AI or chat UI replaces the Antigravity CLI, Claude Code, Grok Build, or OpenCode TUI
 
 #### Scenario: Worktree lifecycle remains outside Made
 
@@ -812,7 +812,7 @@ Made MUST support OpenCode v2, the Grok Build session follow defined by `specs/g
 
 #### Scenario: Direct launch
 
-- Given a user wants to use OpenCode, Grok or Claude Code with Made
+- Given a user wants to use Antigravity CLI, Claude Code, Grok, or OpenCode with Made
 - When they run that command directly in the Made terminal
 - Then follow works without Made starting a separate server or attach process, and the `+` menu does not replace that direct launch
 

@@ -1901,11 +1901,18 @@ mod copied_report_characterization {
         }
     }
 
-    /// The copied report around the two secondary rows.
-    fn report(grok: (&str, &str), claude: (&str, &str)) -> String {
+    fn report_all(agy: (&str, &str), grok: (&str, &str), claude: (&str, &str)) -> String {
         format!(
-            "{PREFIX}grok status: {}\ngrok: {}\nclaude status: {}\nclaude: {}\n{SUFFIX}",
-            grok.0, grok.1, claude.0, claude.1
+            "{PREFIX}antigravity status: {}\nantigravity: {}\nclaude status: {}\nclaude: {}\ngrok status: {}\ngrok: {}\n{SUFFIX}",
+            agy.0, agy.1, claude.0, claude.1, grok.0, grok.1
+        )
+    }
+
+    fn report(grok: (&str, &str), claude: (&str, &str)) -> String {
+        report_all(
+            ("inactive", "Antigravity CLI is not on PATH."),
+            grok,
+            claude,
         )
     }
 
@@ -2217,6 +2224,19 @@ recent log:\n";
             return;
         }
         let mut out = String::new();
+        // Before detection finishes: all rows are checking.
+        let (model, _root) = model_with_workspace(Detection::Pending);
+        let actual = model_report(&model);
+        let expected = report_all(
+            ("inactive", "Checking for Antigravity CLI."),
+            ("inactive", "Checking for Grok Build."),
+            ("inactive", "Checking for Claude Code."),
+        );
+        if actual != expected {
+            out.push_str(&format!("pending:\n{actual}\n"));
+        }
+        drop(model);
+
         let mut check = |name: &str, model: &AppModel, grok: (&str, &str), claude: (&str, &str)| {
             let actual = model_report(model);
             let expected = report(grok, claude);
@@ -2224,16 +2244,6 @@ recent log:\n";
                 out.push_str(&format!("{name}:\n{actual}\n"));
             }
         };
-
-        // Before detection finishes: both rows are checking.
-        let (model, _root) = model_with_workspace(Detection::Pending);
-        check(
-            "pending",
-            &model,
-            ("inactive", "Checking for Grok Build."),
-            ("inactive", "Checking for Claude Code."),
-        );
-        drop(model);
 
         // After detection found nothing.
         let (model, _root) = model_with_workspace(Detection::Nothing);
@@ -2489,7 +2499,7 @@ fn remote_tabs_without_opencode_never_mention_opencode() {
 fn about_headline_summarizes_every_integration_row() {
     use made_app::diagnostics::DiagnosticsPill;
     use made_app::integrations::RowReport;
-    use made_app::integrations::{CLAUDE_CODE, GROK, OPENCODE, PRODUCT};
+    use made_app::integrations::{CLAUDE_CODE, OPENCODE, PRODUCT};
     use made_app::ui::{about_integrations, AboutPill, NO_PROGRAM_INTEGRATION};
 
     let diagnostics = Diagnostics::new("/tmp/made.log");
@@ -2510,11 +2520,16 @@ fn about_headline_summarizes_every_integration_row() {
     let entries: Vec<_> = about.rows.iter().filter_map(|row| row.entry).collect();
     assert_eq!(
         entries.len(),
-        3,
-        "OpenCode, Grok Build and Claude Code rows"
+        4,
+        "OpenCode primary plus Antigravity CLI, Claude Code and Grok Build rows"
     );
-    assert_eq!(entries[0].descriptor().key, OPENCODE.descriptor().key);
-    assert_eq!(about.rows[0].sentence, "OpenCode is not running.");
+    assert_eq!(
+        entries[0].descriptor().key,
+        made_app::integrations::ANTIGRAVITY.descriptor().key
+    );
+    assert_eq!(entries[3].descriptor().key, OPENCODE.descriptor().key);
+    assert_eq!(about.rows[0].sentence, "Antigravity CLI is not on PATH.");
+    assert_eq!(about.rows[3].sentence, "OpenCode is not running.");
 
     // A local Claude Code tab: its row heads the card, never OpenCode's.
     view.set_row(
@@ -2548,8 +2563,8 @@ fn about_headline_summarizes_every_integration_row() {
         RowReport::new(DiagnosticsPill::Degraded, "Claude Code hooks failed."),
     );
     let about = about_integrations(&view, PRODUCT, Some(CLAUDE_CODE));
-    assert_eq!(about.headline.sentence, "Grok Build hooks failed.");
-    assert_eq!(about.headline.entry, Some(GROK));
+    assert_eq!(about.headline.sentence, "Claude Code hooks failed.");
+    assert_eq!(about.headline.entry, Some(CLAUDE_CODE));
 
     // A program that is merely absent is not actionable unless it is the
     // tab's active program; it stays in the list.

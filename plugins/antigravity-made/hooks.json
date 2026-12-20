@@ -1,0 +1,62 @@
+{
+  "made-status": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "${extensionPath}/bin/made-antigravity-status",
+        "timeout": 5,
+        "async": true
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "${extensionPath}/bin/made-antigravity-status",
+        "timeout": 5,
+        "async": true
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "${extensionPath}/bin/made-antigravity-status",
+        "timeout": 5,
+        "async": true
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${extensionPath}/bin/made-antigravity-status",
+            "timeout": 5,
+            "async": true
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${extensionPath}/bin/made-antigravity-status",
+            "timeout": 5,
+            "async": true
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "${extensionPath}/bin/made-antigravity-status",
+        "timeout": 5,
+        "async": true
+      }
+    ]
+  }
+}

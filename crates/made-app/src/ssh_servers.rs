@@ -164,6 +164,9 @@ pub struct ServerRegistry<S> {
     /// companion `Capabilities` has no such field, so it lives beside the probe
     /// state and is dropped with it.
     claude: std::collections::HashSet<AuthorityId>,
+    /// Servers whose own finished probe found `agy` on remote PATH or in
+    /// `$HOME/.local/bin/agy`.
+    antigravity: std::collections::HashSet<AuthorityId>,
     next_attempt: u64,
 }
 /// One field of the Open workspace add/edit host form.
@@ -434,6 +437,7 @@ impl<S: ServerStorage> ServerRegistry<S> {
             servers,
             probes: HashMap::new(),
             claude: std::collections::HashSet::new(),
+            antigravity: std::collections::HashSet::new(),
             next_attempt: 1,
         })
     }
@@ -605,6 +609,7 @@ impl<S: ServerStorage> ServerRegistry<S> {
     }
     fn invalidate_probe(&mut self, id: AuthorityId) -> Option<ProbeTicket> {
         self.claude.remove(&id);
+        self.antigravity.remove(&id);
         match self.probes.remove(&id) {
             Some(ProbeState::Running(ticket)) => Some(ticket),
             _ => None,
@@ -677,6 +682,11 @@ impl<S: ServerStorage> ServerRegistry<S> {
     pub fn can_launch_claude(&self, id: AuthorityId) -> bool {
         self.claude.contains(&id) && matches!(self.probes.get(&id), Some(ProbeState::Complete(_)))
     }
+    /// Whether this server's own probe detected `agy`.
+    pub fn can_launch_antigravity(&self, id: AuthorityId) -> bool {
+        self.antigravity.contains(&id)
+            && matches!(self.probes.get(&id), Some(ProbeState::Complete(_)))
+    }
     /// Whether this server can start `target`: Terminal SSH whenever the
     /// record exists, a TUI only when this server's own probe detected it.
     /// Local targets are never offered here.
@@ -687,6 +697,7 @@ impl<S: ServerStorage> ServerRegistry<S> {
             T::RemoteOpenCode { authority } => self.can_launch_opencode(authority),
             T::RemoteGrok { authority } => self.can_launch_grok(authority),
             T::RemoteClaude { authority } => self.can_launch_claude(authority),
+            T::RemoteAntigravity { authority } => self.can_launch_antigravity(authority),
             T::Shell | T::Tui(_) => false,
         }
     }
@@ -697,6 +708,14 @@ impl<S: ServerStorage> ServerRegistry<S> {
             self.claude.insert(id);
         } else {
             self.claude.remove(&id);
+        }
+    }
+    /// Record the `agy` line of a finished probe for one server.
+    pub fn record_antigravity_detection(&mut self, id: AuthorityId, detected: bool) {
+        if detected {
+            self.antigravity.insert(id);
+        } else {
+            self.antigravity.remove(&id);
         }
     }
     /// Record a finished probe outcome for one server without any SSH attempt.
@@ -717,6 +736,7 @@ impl<S: ServerStorage> ServerRegistry<S> {
             .map_err(|_| RegistryError::InvalidMetadata)?;
         }
         self.claude.remove(&id);
+        self.antigravity.remove(&id);
         self.probes.insert(
             id,
             match result {
@@ -813,6 +833,7 @@ pub fn parse_probe_output(bytes: &[u8]) -> Result<Capabilities, ErrorCode> {
 pub struct ProbeReport {
     pub capabilities: Capabilities,
     pub claude: bool,
+    pub antigravity: bool,
 }
 
 /// Parse the fixed probe including the line after grok: the absolute `claude`
@@ -829,6 +850,8 @@ pub fn parse_probe_report(bytes: &[u8]) -> Result<ProbeReport, ErrorCode> {
     let opencode = lines.next().unwrap_or("").trim();
     let grok = lines.next().unwrap_or("").trim();
     let claude = lines.next().unwrap_or("").trim();
+    // Legacy 6-line probe replies omit `agy` and parse cleanly as absent.
+    let antigravity = lines.next().unwrap_or("").trim();
     if os.chars().any(char::is_control) || arch.chars().any(char::is_control) {
         return Err(ErrorCode::InvalidRequest);
     }
@@ -850,6 +873,7 @@ pub fn parse_probe_report(bytes: &[u8]) -> Result<ProbeReport, ErrorCode> {
             ..Capabilities::new(target, "probe")
         },
         claude: detected(claude),
+        antigravity: detected(antigravity),
     })
 }
 
@@ -1664,6 +1688,37 @@ pub fn spawn_grok_install(
     version: String,
     target: String,
 ) -> GrokInstallAttempt {
+    spawn_plugin_install(
+        made_platform::ssh::SshCommand::GrokPluginInstall,
+        "made-ssh-grok-install",
+        metadata,
+        version,
+        target,
+    )
+}
+
+/// Start the automatic Antigravity CLI plugin install on a worker (SSH-14).
+pub fn spawn_antigravity_install(
+    metadata: ServerMetadata,
+    version: String,
+    target: String,
+) -> GrokInstallAttempt {
+    spawn_plugin_install(
+        made_platform::ssh::SshCommand::AntigravityPluginInstall,
+        "made-ssh-antigravity-install",
+        metadata,
+        version,
+        target,
+    )
+}
+
+fn spawn_plugin_install(
+    command: made_platform::ssh::SshCommand,
+    thread_name: &'static str,
+    metadata: ServerMetadata,
+    version: String,
+    target: String,
+) -> GrokInstallAttempt {
     // Started from a click inside a frame: that frame's window.
     let wake = crate::wake::ambient();
     let (prompt_tx, prompts) = std::sync::mpsc::sync_channel(4);
@@ -1672,10 +1727,11 @@ pub fn spawn_grok_install(
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_cancel = std::sync::Arc::clone(&cancel);
     let _ = std::thread::Builder::new()
-        .name("made-ssh-grok-install".to_owned())
+        .name(thread_name.to_owned())
         .spawn(move || {
             let prompt_tx = PromptSender::new(prompt_tx, wake.clone());
-            let result = run_grok_install(
+            let result = run_plugin_install(
+                command,
                 &metadata,
                 &version,
                 &target,
@@ -1696,7 +1752,8 @@ pub fn spawn_grok_install(
 
 const GROK_INSTALL_TIMEOUT_SECONDS: u64 = 300;
 
-fn run_grok_install(
+fn run_plugin_install(
+    command: made_platform::ssh::SshCommand,
     metadata: &ServerMetadata,
     version: &str,
     target: &str,
@@ -1707,7 +1764,7 @@ fn run_grok_install(
     let body = grok_install_body(version, target);
     let mut process = spawn_ssh(
         metadata,
-        made_platform::ssh::SshCommand::GrokPluginInstall,
+        command,
         Some(std::time::Duration::from_secs(GROK_INSTALL_TIMEOUT_SECONDS)),
     )?;
     // The body is two short lines; SshProcess::write accepts one bounded chunk.
