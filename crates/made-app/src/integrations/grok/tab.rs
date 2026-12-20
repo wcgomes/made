@@ -85,9 +85,13 @@ impl GrokTabState {
         living_target || confirmed
     }
 
-    /// Status dots for Grok sessions open in this terminal.
+    /// Status dots for Grok sessions confirmed open in this terminal.
     pub(crate) fn tab_activities(&self) -> Vec<SessionActivity> {
-        let mut sessions = self.sessions.clone();
+        let mut sessions: Vec<&GrokLiveSession> = self
+            .sessions
+            .iter()
+            .filter(|session| !session.opened_at.is_empty())
+            .collect();
         sessions.sort_by(|left, right| left.opened_at.cmp(&right.opened_at));
         sessions
             .into_iter()
@@ -154,6 +158,19 @@ impl GrokTabState {
                 if was_provisional {
                     self.release_provisional_move(io);
                 }
+                continue;
+            }
+            let already_known = self
+                .sessions
+                .iter()
+                .any(|session| session.id == event.session_id);
+            // The hook log is global. Ignore non-moving events (such as `Stop`)
+            // for sessions not yet confirmed in inventory and not already owned
+            // by this tab, so a stray line never creates a phantom session.
+            if ownership == super::follow::SessionOwnership::Unknown
+                && !moves_explorer
+                && !already_known
+            {
                 continue;
             }
             self.closed.remove(&event.session_id);
@@ -420,5 +437,30 @@ mod tests {
         // Idempotent.
         state.teardown();
         assert!(state.tab_activities().is_empty());
+    }
+
+    #[test]
+    fn unconfirmed_hook_session_does_not_brand_a_shell_tab() {
+        let mut state = GrokTabState::new();
+        state.sessions.push(GrokLiveSession {
+            id: "s".to_owned(),
+            cwd: PathBuf::from("/w"),
+            opened_at: String::new(),
+            activity: SessionActivity::Idle,
+            touched: Instant::now(),
+        });
+        let session_map = crate::session_map::SessionMap::default();
+        let ctx = PresentationCtx {
+            remote: false,
+            target: TerminalTarget::Shell,
+            terminal_running: true,
+            terminal_title: None,
+            connected: false,
+            session_map: &session_map,
+        };
+        assert!(
+            state.presentation(&ctx).is_none(),
+            "a hook row without inventory confirmation must not brand a shell tab as Grok Build"
+        );
     }
 }
