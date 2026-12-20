@@ -49,6 +49,9 @@ jobs:
       - name: Run the native Claude Code hook tests
         run: cargo test -p made-claude-hook --locked
 
+      - name: Run the native Antigravity CLI hook tests
+        run: cargo test -p made-antigravity-hook --locked
+
       - name: Install Node.js 24
         uses: actions/setup-node@v7
         with:
