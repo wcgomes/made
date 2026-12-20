@@ -30,7 +30,7 @@ fn run() {
     let Some(status) = status_of(&event) else {
         return;
     };
-    let Some(path) = log_path(std::env::var_os("GROK_HOME"), std::env::home_dir()) else {
+    let Some(path) = log_path(std::env::var_os("GROK_HOME"), env_home()) else {
         return;
     };
     let seconds = SystemTime::now()
@@ -51,6 +51,19 @@ fn run() {
     {
         let _ = log.write_all(line.as_bytes());
     }
+}
+
+/// Read the user's home directory from environment variables only, without
+/// falling back to the OS account database (`getpwuid`), so callers running
+/// with a cleared environment (such as isolated tests) never write to the
+/// real `~/.grok` directory.
+fn env_home() -> Option<std::path::PathBuf> {
+    let primary = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let fallback = if cfg!(windows) { "HOME" } else { "USERPROFILE" };
+    std::env::var_os(primary)
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os(fallback).filter(|value| !value.is_empty()))
+        .map(std::path::PathBuf::from)
 }
 
 #[cfg(unix)]

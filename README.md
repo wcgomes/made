@@ -6,12 +6,12 @@
 
 <p align="center"><strong>Minimal Agentic Development Environment</strong></p>
 
-Made is a native desktop workspace for working with coding agents in the terminal. Each tab opens a real shell and a file explorer straight away, on your machine or on an SSH server. Start OpenCode v2, Claude Code or Grok Build in a tab and Made follows the session: the explorer moves to the agent's working directory or worktree, and the tab shows the session's title and live status. If no agent is installed, Made works as a fast terminal with an explorer.
+Made is a native desktop workspace for working with coding agents in the terminal. Each tab opens a real shell and a file explorer straight away, on your machine or on an SSH server. Session follow, explorer directory syncing, tab titles and live status work natively with Antigravity CLI, Claude Code, Grok Build and OpenCode v2 — and you can run any other CLI agent normally in a terminal tab. If no agent is installed, Made works as a fast terminal with an explorer.
 
 ## Why Made
 
 - **Terminal first, agents optional.** Each tab is a shell and an explorer. Made never installs, probes or waits for an agent, and never starts one on its own.
-- **Follows the agent you already use.** OpenCode v2, Claude Code and Grok Build are integrated, with no lock-in. The explorer follows the active session's directory, including a worktree. The tab label shows the session title, and dots show whether each session is busy, idle or waiting for you.
+- **Built for any terminal agent, with native follow for popular CLIs.** Session follow, worktree/directory syncing, tab titles and live status dots work out of the box with Antigravity CLI, Claude Code, Grok Build and OpenCode v2, with no lock-in. Any other CLI agent runs normally inside a shell tab.
 - **One screen to open any workspace.** Pick Local or an SSH host, paste a path or browse to it, see the repository's worktrees and their pending changes, then launch a Terminal or any detected agent directly in that folder or worktree.
 - **SSH works like local.** Remote browsing, git and worktree views, terminals and agent TUIs work the same as on your machine. Remote sessions survive a dropped connection and reattach.
 - **Careful with your repositories.** Made never saves a file or writes to git on its own. The only git writes are the branch switch, create and delete you start in the branch list, Undo on changed files, and the fetch, pull, push and publish you start in the Repos view. Automatic fetch runs only in repositories where you turn it on. Delete and Undo ask first, and nothing is forced except deleting an unmerged branch, which asks twice. Opening a repository never runs commands defined by that repository, and git hooks never run.
@@ -29,7 +29,7 @@ Made is a native desktop workspace for working with coding agents in the termina
 - A host bar lists Local first, then your saved SSH hosts with their connection state and the agents detected on each. You add, edit, test and remove hosts from the same bar.
 - Folder navigation uses an expandable folder tree and an editable address bar. Paste an absolute path and press Enter to jump to it.
 - A git indicator and a Worktrees list (main worktree first) show change counts split into conflicted, staged, modified and untracked.
-- Launch buttons appear in a fixed order: Terminal first, then each detected agent (OpenCode, Grok Build, Claude Code). Cmd/Ctrl+Enter launches a Terminal.
+- Launch buttons appear in a fixed order: Terminal first, then each detected agent (Antigravity CLI, Claude Code, Grok Build, OpenCode). Cmd/Ctrl+Enter launches a Terminal.
 
 **SSH remote workspaces**
 - Made uses your installed OpenSSH, including your aliases, config, ProxyJump, keys or agent, and password or MFA prompts. Made never stores or logs credentials.
@@ -55,7 +55,7 @@ Made is a native desktop workspace for working with coding agents in the termina
 
 ## Install
 
-Download Made from the [latest GitHub Release](https://github.com/wcgomes/made/releases/latest). Nothing else needs to be installed first; OpenCode, Grok Build, Claude Code, OpenSSH and git stay optional. Made installs for your user account only and never needs administrator rights.
+Download Made from the [latest GitHub Release](https://github.com/wcgomes/made/releases/latest). Nothing else needs to be installed first; Antigravity CLI, Claude Code, Grok Build, OpenCode, OpenSSH and git stay optional. Made installs for your user account only and never needs administrator rights.
 
 | System | Download |
 |---|---|
@@ -83,9 +83,9 @@ Maintainers: the release procedure is in [`wiki/operations/release-ci.md`](wiki/
 
 - **Rust stable** via `rustup`.
 - **Linux x64 on X11 or Wayland**, **macOS arm64**, or **Windows x64**.
-- **OpenCode v2** is optional. Install the native distribution for your OS if you want OpenCode session follow. Made never launches it automatically; when `opencode` is on `PATH`, the Open workspace screen offers it as a launch button.
-- **Grok Build**, **Claude Code**, **OpenSSH** and **git** are optional. The Open workspace screen shows a launch button for each agent it finds on the selected host; OpenSSH is needed only for SSH workspaces.
-- **Node.js 24** is only needed for the OpenCode plugin tests; the Grok and Claude Code hooks are native and need no interpreter.
+- **Antigravity CLI**, **Claude Code**, **Grok Build** and **OpenCode v2** are optional. When any of `agy`, `claude`, `grok` or `opencode` is on `PATH`, the Open workspace screen offers it as a launch button and Made enables session follow automatically. Made never launches an agent on its own, and any other CLI agent can be used normally in a terminal tab.
+- **OpenSSH** and **git** are optional; OpenSSH is needed only for SSH workspaces.
+- **Node.js 24** is only needed for the OpenCode plugin tests; the Antigravity CLI, Claude Code and Grok Build hooks are native and need no interpreter.
 
 ### Platform setup
 
@@ -161,7 +161,7 @@ MADE_NATIVE_BACKDROP=off cargo run -p made-app
 
 On PowerShell, set `$env:MADE_NATIVE_BACKDROP="off"` before launching.
 
-For agent session follow, start `opencode`, `claude` or `grok` inside a tab, or launch it from the Open workspace screen when it is on `PATH`.
+For session follow, start `agy`, `claude`, `grok` or `opencode` inside a tab, or launch it from the Open workspace screen when it is on `PATH`. Any other coding agent runs normally in a terminal tab.
 
 ### Test
 
@@ -192,6 +192,7 @@ The file editor is a plain text editor: no LSP. Made does not stage, commit, sta
 
 - [Made wiki](wiki/index.md)
 - [Core product spec](specs/opencode-session-follow.md)
+- [Antigravity CLI session follow spec](specs/antigravity-cli-session-follow.md)
 - [UI/UX spec](specs/made-ui-ux.md)
 - [Agent integration architecture](specs/agent-integration-architecture.md)
 - [SSH remote workspaces spec](specs/ssh-remote-workspaces.md)
