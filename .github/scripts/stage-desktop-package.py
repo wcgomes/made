@@ -155,6 +155,21 @@ def stage(args: argparse.Namespace, root: Path = ROOT) -> Path:
         fail(f"native Claude Code hook missing or empty: {claude_hook}")
     if os.name != "nt" and not claude_hook.stat().st_mode & stat.S_IXUSR:
         fail(f"native Claude Code hook is not executable: {claude_hook}")
+    if args.antigravity_hook is not None:
+        subprocess.run(
+            [bash, str(root / ".github/scripts/stage-antigravity-plugin.sh"), args.target,
+             str(args.antigravity_hook), str(out / "plugins/antigravity-made")],
+            check=True,
+        )
+        agy = out / "plugins/antigravity-made"
+        agy_hook = agy / "bin" / f"made-antigravity-status{exe}"
+        for required in ("plugin.json", "README.md", "hooks.json"):
+            if not (agy / required).is_file():
+                fail(f"plugins/antigravity-made/{required} was not staged")
+        if not agy_hook.is_file() or agy_hook.stat().st_size <= 0:
+            fail(f"native Antigravity CLI hook missing or empty: {agy_hook}")
+        if os.name != "nt" and not agy_hook.stat().st_mode & stat.S_IXUSR:
+            fail(f"native Antigravity CLI hook is not executable: {agy_hook}")
     if (out / "plugin").exists():
         fail("stage contains the obsolete plugin/ path")
 
@@ -173,6 +188,7 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--hook", type=Path, required=True)
     parser.add_argument("--claude-hook", type=Path, required=True)
+    parser.add_argument("--antigravity-hook", type=Path, default=None)
     parser.add_argument("--stage", type=Path, required=True)
     return parser.parse_args(argv)
 

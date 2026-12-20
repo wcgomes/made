@@ -859,7 +859,7 @@ mod tests {
 
     #[test]
     fn the_attached_background_directory_falls_back_when_the_title_changes() {
-        use made_terminal::{ProtocolEvent, ProtocolState};
+        use made_terminal::{ProtocolApp, ProtocolEvent, ProtocolState};
         let pid = 4202;
         let alive = |candidate: u32| (candidate == pid).then_some(1);
         let mut tab = ClaudeTab::new(pid, true);
@@ -885,7 +885,9 @@ mod tests {
 
         // Once trusted, the title counts as changed.
         tab.note_protocol(ProtocolEvent::Status {
+            app: ProtocolApp::ClaudeCode,
             state: ProtocolState::Working,
+            title: None,
         });
         assert!(tab.apply_attached_title(Some(&entries), Some("✳ Spec task")));
         assert_eq!(tab.directory().as_deref(), Some("/work/spec"));
@@ -897,7 +899,7 @@ mod tests {
 
     #[test]
     fn an_attached_selection_outlives_its_listing_until_the_title_changes() {
-        use made_terminal::{ProtocolEvent, ProtocolState};
+        use made_terminal::{ProtocolApp, ProtocolEvent, ProtocolState};
         let pid = 4202;
         let alive = |candidate: u32| (candidate == pid).then_some(1);
         let mut tab = ClaudeTab::new(pid, true);
@@ -913,7 +915,9 @@ mod tests {
             alive,
         );
         tab.note_protocol(ProtocolEvent::Status {
+            app: ProtocolApp::ClaudeCode,
             state: ProtocolState::Working,
+            title: None,
         });
         let entries = vec![
             interactive(pid, "/work/host"),
@@ -935,11 +939,15 @@ mod tests {
 
         // A protocol clear drops the selection; once the status is live
         // again the title counts as changed, so a burst lists it again.
-        tab.note_protocol(ProtocolEvent::Clear { bare: false });
+        tab.note_protocol(ProtocolEvent::Clear {
+            app: Some(ProtocolApp::ClaudeCode),
+        });
         assert!(!tab.apply_attached_title(None, Some("✳ Spec task")));
         assert_eq!(tab.directory().as_deref(), Some("/work/host"));
         tab.note_protocol(ProtocolEvent::Status {
+            app: ProtocolApp::ClaudeCode,
             state: ProtocolState::Idle,
+            title: None,
         });
         assert!(tab.apply_attached_title(None, Some("✳ Spec task")));
         assert_eq!(tab.directory().as_deref(), Some("/work/host"));

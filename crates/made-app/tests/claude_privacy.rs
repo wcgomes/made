@@ -100,7 +100,9 @@ fn window_title_only_selects_a_listed_background_session_by_name() {
     .expect("record");
     tab.ingest(vec![record], tree);
     tab.note_protocol(ProtocolEvent::Status {
+        app: made_terminal::ProtocolApp::ClaudeCode,
         state: ProtocolState::Working,
+        title: None,
     });
     // The owned session's process and one background session, as a
     // `claude agents --json` snapshot lists them.

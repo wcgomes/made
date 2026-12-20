@@ -223,6 +223,10 @@ pub struct TerminalPane {
     cwd_changed_at: Option<Instant>,
     /// OSC 7 report count already handed to [`TerminalPane::take_cwd_report`].
     cwd_reports_seen: u64,
+    /// Shared OSC 7501 event buffer so multiple integrations can observe
+    /// every event via independent cursors without starving each other.
+    protocol_log: std::collections::VecDeque<(u64, made_terminal::ProtocolEvent)>,
+    protocol_seq: u64,
     /// Whether user input containing a line break was written since the last
     /// [`TerminalPane::take_input_submitted`].
     input_submitted: bool,
@@ -348,6 +352,8 @@ impl TerminalPane {
             recent_typed_text: String::new(),
             cwd_changed_at: None,
             cwd_reports_seen: 0,
+            protocol_log: std::collections::VecDeque::new(),
+            protocol_seq: 0,
             input_submitted: false,
             pending_input: PendingInput::default(),
             input_notice: None,
@@ -423,6 +429,8 @@ impl TerminalPane {
             recent_typed_text: String::new(),
             cwd_changed_at: None,
             cwd_reports_seen: 0,
+            protocol_log: std::collections::VecDeque::new(),
+            protocol_seq: 0,
             input_submitted: false,
             pending_input: PendingInput::default(),
             input_notice: None,
@@ -635,9 +643,48 @@ impl TerminalPane {
         std::mem::take(&mut self.input_submitted)
     }
 
+    /// Whether an OSC 7 report arrived since the caller's `seen` count.
+    pub fn cwd_report_since(&self, seen: &mut u64) -> bool {
+        let count = self.core.cwd_report_count();
+        std::mem::replace(seen, count) != count
+    }
+
     /// Take the Program Status Protocol events received since the last call.
     pub fn take_protocol_events(&mut self) -> Vec<made_terminal::ProtocolEvent> {
         self.core.take_protocol_events()
+    }
+
+    /// Drain new Program Status Protocol events from the core into the shared
+    /// bounded ring and return every event after `cursor`, advancing `cursor`.
+    pub fn protocol_events_since(
+        &mut self,
+        cursor: &mut u64,
+    ) -> Vec<made_terminal::ProtocolEvent> {
+        for event in self.core.take_protocol_events() {
+            self.protocol_seq = self.protocol_seq.saturating_add(1);
+            if self.protocol_log.len() >= 256 {
+                self.protocol_log.pop_front();
+            }
+            self.protocol_log.push_back((self.protocol_seq, event));
+        }
+        if *cursor > self.protocol_seq {
+            *cursor = 0;
+        }
+        let events = self
+            .protocol_log
+            .iter()
+            .filter(|(seq, _)| *seq > *cursor)
+            .map(|(_, event)| event.clone())
+            .collect();
+        *cursor = self.protocol_seq;
+        events
+    }
+
+    /// Drop buffered OSC 7501 events so a reset tab integration (for example
+    /// after a remote transport disconnect) never replays pre-loss status.
+    /// Keeps `protocol_seq` monotonic so surviving cursors stay ahead.
+    pub fn clear_protocol_log(&mut self) {
+        self.protocol_log.clear();
     }
 
     /// Shell cwd support and fallback reason for Diagnostics.

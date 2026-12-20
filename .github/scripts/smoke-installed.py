@@ -135,6 +135,10 @@ def check_layout(exe_dir: Path, install_root: Path) -> None:
     claude = install_root / "plugins/claude-code-made"
     for relative in (".claude-plugin/plugin.json", "README.md", "hooks/hooks.json", f"bin/{claude_hook_name}"):
         check((claude / relative).is_file(), f"plugins/claude-code-made/{relative} resolves from the install root")
+    agy_hook_name = "made-antigravity-status.exe" if os.name == "nt" else "made-antigravity-status"
+    agy = install_root / "plugins/antigravity-made"
+    for relative in ("plugin.json", "README.md", "hooks.json", f"bin/{agy_hook_name}"):
+        check((agy / relative).is_file(), f"plugins/antigravity-made/{relative} resolves from the install root")
     check((install_root / "LICENSE").is_file(), "LICENSE is installed")
     check((exe_dir / askpass).is_file(), "made-askpass sits beside made-app")
     check((exe_dir / open_url).is_file(), "made-open sits beside made-app")
@@ -144,15 +148,16 @@ def check_layout(exe_dir: Path, install_root: Path) -> None:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         for target in TARGETS:
             records = manifest["targets"][target]["files"]
-            check(len(records) == 14, f"{target} lists the 14-artifact companion set")
+            check(len(records) == 18, f"{target} lists the 18-artifact companion set")
             for record in records:
                 path = exe_dir / "remote" / target / record["name"]
                 check(path.is_file() and sha256(path) == record["sha256"], f"{target}/{record['name']} matches the manifest")
     if os.name != "nt":
-        executables = [exe_dir / "made-app", exe_dir / askpass, exe_dir / open_url, grok / "hooks/bin" / hook, claude / "bin" / claude_hook_name]
+        executables = [exe_dir / "made-app", exe_dir / askpass, exe_dir / open_url, grok / "hooks/bin" / hook, claude / "bin" / claude_hook_name, agy / "bin" / agy_hook_name]
         executables += [exe_dir / "remote" / t / "made-remote" for t in TARGETS]
         executables += [exe_dir / "remote" / t / "plugins/grok-made/hooks/bin/made-grok-status" for t in TARGETS]
         executables += [exe_dir / "remote" / t / "plugins/claude-code-made/bin/made-claude-status" for t in TARGETS]
+        executables += [exe_dir / "remote" / t / "plugins/antigravity-made/bin/made-antigravity-status" for t in TARGETS]
         for path in executables:
             check(path.is_file() and bool(path.stat().st_mode & stat.S_IXUSR), f"{path.name} in {path.parent.name} is executable")
 

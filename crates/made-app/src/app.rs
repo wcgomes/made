@@ -413,6 +413,13 @@ pub struct AppModel {
     /// How many automatic installs were started per authority, observable by
     /// tests that assert the trigger without an SSH server.
     remote_grok_install_requests: Vec<(made_remote::protocol::AuthorityId, u32)>,
+    /// Automatic remote Antigravity CLI plugin installs (SSH-14).
+    remote_antigravity_installs: Vec<(made_remote::protocol::AuthorityId, RemoteGrokInstallState)>,
+    remote_antigravity_install_attempts: Vec<(
+        made_remote::protocol::AuthorityId,
+        crate::ssh_servers::GrokInstallAttempt,
+        crate::credential_cache::AttemptSecret,
+    )>,
     // END remote-path
     /// The integrations this model was built with, in catalog order.
     integrations: IntegrationList,
@@ -595,6 +602,8 @@ impl AppModel {
             remote_grok_install_attempts: Vec::new(),
             remote_grok_provisioned: Vec::new(),
             remote_grok_install_requests: Vec::new(),
+            remote_antigravity_installs: Vec::new(),
+            remote_antigravity_install_attempts: Vec::new(),
             // END remote-path
             terminal_target: TerminalTarget::Shell,
             smoke,
@@ -971,6 +980,21 @@ impl AppModel {
         if let Some(target) = target {
             self.start_remote_grok_install(id, target);
         }
+        let agy_target = match self.ssh.as_ref().map(|registry| registry.probe_state(id)) {
+            Ok(crate::ssh_servers::ProbeState::Complete(capabilities))
+                if self.ssh.as_ref().is_ok_and(|r| r.can_launch_antigravity(id)) =>
+            {
+                Some(match capabilities.target {
+                    made_remote::protocol::RemoteTarget::LinuxX64 => "x86_64-unknown-linux-gnu",
+                    made_remote::protocol::RemoteTarget::LinuxArm64 => "aarch64-unknown-linux-gnu",
+                    made_remote::protocol::RemoteTarget::MacosArm64 => "aarch64-apple-darwin",
+                })
+            }
+            _ => None,
+        };
+        if let Some(target) = agy_target {
+            self.start_remote_antigravity_install(id, target);
+        }
     }
 
     /// Start the official Grok plugin install for one server on a worker, as
@@ -979,6 +1003,59 @@ impl AppModel {
     /// already authorized the private companion, and a server whose consent
     /// was refused or whose update is unapproved never reaches this. The
     /// remote side is idempotent and failure is recorded, not retried here.
+    fn start_remote_antigravity_install(
+        &mut self,
+        id: made_remote::protocol::AuthorityId,
+        target: &str,
+    ) {
+        if self
+            .remote_antigravity_install_attempts
+            .iter()
+            .any(|(key, ..)| *key == id)
+        {
+            return;
+        }
+        let Some(metadata) = self
+            .ssh
+            .as_ref()
+            .ok()
+            .and_then(|registry| registry.snapshot(id).ok())
+            .map(|snapshot| snapshot.server().metadata().clone())
+        else {
+            return;
+        };
+        if !matches!(
+            self.remote_antigravity_installs
+                .iter()
+                .find(|(key, _)| *key == id)
+                .map(|(_, s)| *s),
+            Some(RemoteGrokInstallState::Succeeded)
+        ) {
+            if let Some((_, slot)) = self
+                .remote_antigravity_installs
+                .iter_mut()
+                .find(|(key, _)| *key == id)
+            {
+                *slot = RemoteGrokInstallState::Running;
+            } else {
+                self.remote_antigravity_installs
+                    .push((id, RemoteGrokInstallState::Running));
+            }
+        }
+        let secret = crate::credential_cache::AttemptSecret::new(
+            crate::credential_cache::CacheKey::new(id, &metadata),
+        );
+        self.remote_antigravity_install_attempts.push((
+            id,
+            crate::ssh_servers::spawn_antigravity_install(
+                metadata,
+                crate::APP_VERSION.to_owned(),
+                target.to_owned(),
+            ),
+            secret,
+        ));
+    }
+
     fn start_remote_grok_install(&mut self, id: made_remote::protocol::AuthorityId, target: &str) {
         if self
             .remote_grok_install_attempts
@@ -1067,6 +1144,84 @@ impl AppModel {
     /// Attempts are per-authority and independent: one finishing, prompting,
     /// or failing never touches another server's attempt or recorded outcome.
     /// The outcome is reported only through the Grok diagnostics row.
+    fn poll_remote_antigravity_install(&mut self) {
+        let mut interactive = Vec::new();
+        for (authority, attempt, secret) in &mut self.remote_antigravity_install_attempts {
+            let Some(prompt) = attempt.poll_prompt() else {
+                continue;
+            };
+            if let Some(answer) = secret.on_prompt(&prompt) {
+                attempt.answer(prompt.id, Some(answer));
+            } else {
+                attempt.cancel();
+                interactive.push(*authority);
+            }
+        }
+        let mut finished = Vec::new();
+        self.remote_antigravity_install_attempts
+            .retain_mut(|(authority, attempt, secret)| {
+                if interactive.contains(authority) {
+                    secret.failed(None);
+                    return false;
+                }
+                match attempt.poll() {
+                    Some(result) => {
+                        match &result {
+                            Ok(_) => secret.authenticated(),
+                            Err(error) => secret.failed(Some(error.class)),
+                        }
+                        finished.push((*authority, result));
+                        false
+                    }
+                    None => true,
+                }
+            });
+        for authority in interactive {
+            self.record_remote_antigravity_install(
+                authority,
+                RemoteGrokInstallState::Failed {
+                    reason: Some("needs-interactive-auth"),
+                },
+            );
+        }
+        for (authority, result) in finished {
+            let state = match result {
+                Ok(report) => match report.outcome {
+                    crate::ssh_servers::GrokInstallOutcome::Installed
+                    | crate::ssh_servers::GrokInstallOutcome::Skipped => {
+                        RemoteGrokInstallState::Succeeded
+                    }
+                    crate::ssh_servers::GrokInstallOutcome::Failed => {
+                        RemoteGrokInstallState::Failed {
+                            reason: report.reason.as_deref().and_then(known_install_reason),
+                        }
+                    }
+                },
+                Err(error) => RemoteGrokInstallState::Failed {
+                    reason: Some(install_error_reason(error.class)),
+                },
+            };
+            self.record_remote_antigravity_install(authority, state);
+        }
+    }
+
+    fn record_remote_antigravity_install(
+        &mut self,
+        authority: made_remote::protocol::AuthorityId,
+        state: RemoteGrokInstallState,
+    ) {
+        if let Some((_, slot)) = self
+            .remote_antigravity_installs
+            .iter_mut()
+            .find(|(key, _)| *key == authority)
+        {
+            *slot = state;
+        } else {
+            self.remote_antigravity_installs.push((authority, state));
+        }
+        self.push_integration_diagnostics();
+    }
+
     fn poll_remote_grok_install(&mut self) {
         // A background install never asks the user anything and never takes
         // the SSH card slot: a cached server password answers its own login,
@@ -1405,6 +1560,8 @@ impl AppModel {
             {
                 workbench.set_remote_grok_detection(capabilities.grok);
                 workbench.set_remote_claude_detection(Some(registry.can_launch_claude(id)));
+                workbench
+                    .set_remote_antigravity_detection(Some(registry.can_launch_antigravity(id)));
             }
         }
         let source = self.launch.source();
@@ -1468,6 +1625,8 @@ impl AppModel {
             {
                 workbench.set_remote_grok_detection(capabilities.grok);
                 workbench.set_remote_claude_detection(Some(registry.can_launch_claude(id)));
+                workbench
+                    .set_remote_antigravity_detection(Some(registry.can_launch_antigravity(id)));
             }
         }
         let source = self.launch.source();
@@ -1602,6 +1761,7 @@ impl AppModel {
                 let finished = registry.finish_probe(ticket, stored).is_ok();
                 if let (true, Ok(report)) = (finished, &result) {
                     registry.record_claude_detection(ticket.authority, report.claude);
+                    registry.record_antigravity_detection(ticket.authority, report.antigravity);
                 }
             }
             self.ssh_host_key_changed = matches!(
@@ -2320,6 +2480,7 @@ impl AppModel {
         self.poll_ssh_probe();
         // BEGIN remote-path (AIA-02)
         self.poll_remote_grok_install();
+        self.poll_remote_antigravity_install();
         // END remote-path
         self.poll_remote_closes();
         self.persist_remote_consent();
@@ -6336,6 +6497,7 @@ mod tests {
                 ..capabilities()
             },
             claude: false,
+            antigravity: false,
         }
     }
 
@@ -7929,6 +8091,7 @@ mod tests {
             .send(Ok(ProbeReport {
                 capabilities: capabilities(),
                 claude: false,
+                antigravity: false,
             }))
             .unwrap();
         fixture.model.poll_ssh_probe();
@@ -8028,6 +8191,7 @@ mod tests {
             .send(Ok(ProbeReport {
                 capabilities: capabilities(),
                 claude: false,
+                antigravity: false,
             }))
             .unwrap();
         fixture.model.poll_ssh_probe();
@@ -8287,6 +8451,7 @@ mod tests {
             .send(Ok(ProbeReport {
                 capabilities: capabilities(),
                 claude: false,
+                antigravity: false,
             }))
             .unwrap();
         fixture.model.poll_ssh_probe();
@@ -8322,6 +8487,7 @@ mod tests {
             .send(Ok(ProbeReport {
                 capabilities: capabilities(),
                 claude: false,
+                antigravity: false,
             }))
             .unwrap();
         fixture.model.poll_ssh_probe();
@@ -8404,6 +8570,7 @@ mod tests {
             .send(Ok(ProbeReport {
                 capabilities: capabilities(),
                 claude: false,
+                antigravity: false,
             }))
             .unwrap();
         fixture.model.poll_ssh_probe();

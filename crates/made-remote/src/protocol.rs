@@ -301,6 +301,7 @@ pub enum LaunchTarget {
     OpenCode,
     Grok,
     Claude,
+    Antigravity,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EntryKind {
@@ -538,6 +539,59 @@ pub struct GrokSessionEvent {
 pub const MAX_CLAUDE_BACKGROUND: usize = 16;
 /// Longest relayed Claude Code title or background name, in characters.
 pub const MAX_CLAUDE_TITLE_CHARS: usize = 120;
+
+/// Dot status of one owned remote Antigravity CLI session (SSH-14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AntigravityActivity {
+    Idle,
+    Busy,
+    Attention,
+}
+
+/// One live Antigravity CLI session owned by the tab's managed process tree.
+/// Metadata only: no prompt, message, tool, or transcript field exists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravitySessionInfo {
+    pub session_id: String,
+    pub pid: u32,
+    #[serde(default)]
+    pub cwd: Option<RemotePath>,
+    pub activity: AntigravityActivity,
+    pub recency: u64,
+    #[serde(default)]
+    pub nested: bool,
+}
+
+/// Snapshot of a remote tab's owned Antigravity CLI sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravitySessionSnapshot {
+    pub revision: u64,
+    pub hooks_available: bool,
+    pub sessions: Vec<AntigravitySessionInfo>,
+}
+
+impl AntigravitySessionSnapshot {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.revision == 0 || self.sessions.len() > made_bridge::state::MAX_SESSIONS {
+            return Err(ProtocolError::Malformed);
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.sessions.len());
+        for session in &self.sessions {
+            if !bounded_session_id(&session.session_id)
+                || !seen.insert(session.session_id.as_str())
+                || session.pid == 0
+            {
+                return Err(ProtocolError::Malformed);
+            }
+            if let Some(cwd) = &session.cwd {
+                cwd.to_utf8()?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Dot status of one owned remote Claude Code session, derived on the server
 /// from its hook records; the same three states as the local dots.
@@ -980,6 +1034,16 @@ pub enum Operation {
     },
     GrokEvent {
         event: GrokSessionEvent,
+    },
+    /// Request the tab's owned remote Antigravity CLI state (SSH-14).
+    AntigravityState,
+    /// Reply to `AntigravityState`.
+    AntigravitySnapshot {
+        snapshot: AntigravitySessionSnapshot,
+    },
+    /// Unsolicited owned-session state change under the attach request id.
+    AntigravityEvent {
+        snapshot: AntigravitySessionSnapshot,
     },
     /// Request the tab's owned remote Claude Code state.
     ClaudeState,
@@ -1666,6 +1730,9 @@ impl Operation {
                     return Err(ProtocolError::Malformed);
                 }
             }
+            Self::AntigravitySnapshot { snapshot } | Self::AntigravityEvent { snapshot } => {
+                snapshot.validate()?
+            }
             Self::ClaudeSnapshot { snapshot } | Self::ClaudeEvent { snapshot } => {
                 snapshot.validate()?
             }
@@ -1845,6 +1912,7 @@ impl WireEnvelope {
             | SessionState
             | Focus { .. }
             | GrokState
+            | AntigravityState
             | ClaudeState
             | ClaudeTrigger
             | TerminalInput { .. }
@@ -1889,6 +1957,7 @@ impl WireEnvelope {
             | (StartShell { .. }, ShellStarted { .. })
             | (SessionState, SessionSnapshot { .. })
             | (GrokState, GrokSnapshot { .. })
+            | (AntigravityState, AntigravitySnapshot { .. })
             | (ClaudeState, ClaudeSnapshot { .. }) => true,
             (
                 RootValidate { path: a },
@@ -2131,6 +2200,7 @@ impl ReplyProgress {
                 | SessionState
                 | Focus { .. }
                 | GrokState
+                | AntigravityState
                 | ClaudeState
                 | ClaudeTrigger
                 | TerminalInput { .. }

@@ -507,7 +507,7 @@ fn reason_codes_and_scope_are_enumerated() {
             .iter()
             .map(|integration| integration.descriptor().scope_id)
             .collect::<Vec<_>>(),
-        ["opencode-v2", "grok-build", "claude-code"]
+        ["antigravity-cli", "claude-code", "grok-build", "opencode-v2"]
     );
     const { assert!(!V1_SCOPE.chat_ui) };
     const { assert!(!V1_SCOPE.worktree_management) };

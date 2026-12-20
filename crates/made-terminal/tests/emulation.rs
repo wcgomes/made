@@ -344,7 +344,7 @@ fn encoded_test_uri_path(path: &std::path::Path) -> String {
 
 mod protocol {
     use super::terminal;
-    use made_terminal::{ProtocolEvent, ProtocolState, TerminalCore};
+    use made_terminal::{ProtocolApp, ProtocolEvent, ProtocolState, TerminalCore};
 
     const PROBE_REPLY: &[u8] = b"\x1b]7501;?\x07";
 
@@ -359,7 +359,19 @@ mod protocol {
     }
 
     fn status(state: ProtocolState) -> ProtocolEvent {
-        ProtocolEvent::Status { state }
+        ProtocolEvent::Status {
+            app: ProtocolApp::ClaudeCode,
+            state,
+            title: None,
+        }
+    }
+
+    fn agy_status(state: ProtocolState, title: Option<&str>) -> ProtocolEvent {
+        ProtocolEvent::Status {
+            app: ProtocolApp::Antigravity,
+            state,
+            title: title.map(str::to_owned),
+        }
     }
 
     fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -447,12 +459,98 @@ mod protocol {
     fn clear_events_distinguish_app_scoped_from_bare() {
         assert_eq!(
             events(b"\x1b]7501;state=clear:app=claude-code\x07"),
-            vec![ProtocolEvent::Clear { bare: false }]
+            vec![ProtocolEvent::Clear {
+                app: Some(ProtocolApp::ClaudeCode)
+            }]
+        );
+        assert_eq!(
+            events(b"\x1b]7501;state=clear:app=antigravity\x07"),
+            vec![ProtocolEvent::Clear {
+                app: Some(ProtocolApp::Antigravity)
+            }]
         );
         assert_eq!(
             events(b"\x1b]7501;state=clear\x07"),
-            vec![ProtocolEvent::Clear { bare: true }]
+            vec![ProtocolEvent::Clear { app: None }]
         );
+    }
+
+    #[test]
+    fn antigravity_states_title_and_msg_handling() {
+        // Real capture from agy 1.6.1.
+        assert_eq!(
+            events(b"\x1b]7501;state=blocked:kind=auth:app=antigravity:msg=U2lnbiBpbiByZXF1aXJlZA==\x07"),
+            vec![agy_status(ProtocolState::Blocked, None)]
+        );
+        assert_eq!(
+            events(b"\x1b]7501;state=working:app=antigravity:title=UmVwbHlpbmcgV2l0aCBPbmx5IE9r\x07"),
+            vec![agy_status(
+                ProtocolState::Working,
+                Some("Replying With Only Ok")
+            )]
+        );
+        assert_eq!(
+            events(b"\x1b]7501;state=done:app=antigravity:title=UmVwbHlpbmcgV2l0aCBPbmx5IE9r:msg=b2s=\x07"),
+            vec![agy_status(
+                ProtocolState::Done,
+                Some("Replying With Only Ok")
+            )]
+        );
+        // Invalid Base64 title drops title without dropping state.
+        assert_eq!(
+            events(b"\x1b]7501;state=working:app=antigravity:title=!!!\x07"),
+            vec![agy_status(ProtocolState::Working, None)]
+        );
+        // Claude Code continues to ignore title.
+        assert_eq!(
+            events(b"\x1b]7501;state=working:app=claude-code:title=UmVwbHlpbmcgV2l0aCBPbmx5IE9r\x07"),
+            vec![status(ProtocolState::Working)]
+        );
+        // Sub-task rows with id= are ignored for antigravity too.
+        assert!(events(b"\x1b]7501;state=working:app=antigravity:id=s1:title=YWJj\x07").is_empty());
+    }
+
+    #[test]
+    fn antigravity_title_is_sanitized_and_bounded_to_120_chars() {
+        fn b64(bytes: &[u8]) -> String {
+            const ALPHA: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0];
+                let b1 = *chunk.get(1).unwrap_or(&0);
+                let b2 = *chunk.get(2).unwrap_or(&0);
+                out.push(ALPHA[(b0 >> 2) as usize] as char);
+                out.push(ALPHA[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(ALPHA[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+                if chunk.len() > 2 {
+                    out.push(ALPHA[(b2 & 0x3f) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+            out
+        }
+        let dirty = format!("Hi\n\u{202E}there\t{}", "é".repeat(150));
+        let seq = format!("\x1b]7501;state=idle:app=antigravity:title={}\x07", b64(dirty.as_bytes()));
+        let got = events(seq.as_bytes());
+        assert_eq!(got.len(), 1);
+        match &got[0] {
+            ProtocolEvent::Status {
+                app: ProtocolApp::Antigravity,
+                state: ProtocolState::Idle,
+                title: Some(title),
+            } => {
+                assert!(!title.contains('\n') && !title.contains('\t') && !title.contains('\u{202E}'));
+                assert_eq!(title.chars().count(), 120);
+                assert!(title.starts_with("Hi there "));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 
     #[test]
@@ -586,9 +684,9 @@ mod protocol {
                 status(ProtocolState::Working),
                 status(ProtocolState::Idle),
                 status(ProtocolState::Working),
-                ProtocolEvent::Clear { bare: true },
-                ProtocolEvent::Clear { bare: true },
-                ProtocolEvent::Clear { bare: true },
+                ProtocolEvent::Clear { app: None },
+                ProtocolEvent::Clear { app: None },
+                ProtocolEvent::Clear { app: None },
             ]
         );
         assert_eq!(find(&out, PROBE_REPLY), Some(0));

@@ -406,7 +406,7 @@ fn terminal_first_then_detected_tuis_in_catalog_order() {
     model.set_detected(HostId::Local, vec![CLAUDE_CODE, GROK, OPENCODE]);
     assert_eq!(
         kinds(&model),
-        vec!["Terminal", "OpenCode", "Grok Build", "Claude Code"]
+        vec!["Terminal", "Claude Code", "Grok Build", "OpenCode"]
     );
     model.set_detected(HostId::Local, vec![CLAUDE_CODE]);
     assert_eq!(kinds(&model), vec!["Terminal", "Claude Code"]);
@@ -432,7 +432,7 @@ fn detection_of_one_host_is_never_shown_on_another() {
     model.select_host(HostId::Ssh(B));
     assert_eq!(kinds(&model), vec!["Terminal"]);
     model.select_host(HostId::Local);
-    assert_eq!(kinds(&model), vec!["Terminal", "OpenCode", "Claude Code"]);
+    assert_eq!(kinds(&model), vec!["Terminal", "Claude Code", "OpenCode"]);
 }
 
 #[test]

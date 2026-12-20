@@ -234,11 +234,12 @@ fn probe_reports_grok_with_metadata_only_path_lookup_and_never_looks_up_python3(
     );
     assert_eq!(lines[3], "", "the fixture has no opencode");
     assert_eq!(lines[4], format!("{}/grok", bin.display()));
-    // Claude Code is the last probe line: python3 sits on the same PATH and is
-    // never looked up, reported or executed.
-    assert_eq!(lines.len(), 7, "{lines:?}");
+    // Claude Code is line 5, Antigravity CLI is line 6 (trailing empty line 7):
+    // python3 sits on the same PATH and is never looked up, reported or executed.
+    assert_eq!(lines.len(), 8, "{lines:?}");
     assert_eq!(lines[5], "");
     assert_eq!(lines[6], "");
+    assert_eq!(lines[7], "");
     assert!(
         !SshCommand::Probe.script().contains("python3"),
         "the fixed probe must not mention python3"
@@ -384,9 +385,10 @@ fn probe_reports_claude_as_one_more_metadata_only_path_line() {
         bin.display(),
         tools.display()
     )));
-    assert_eq!(lines.len(), 7, "{lines:?}");
+    assert_eq!(lines.len(), 8, "{lines:?}");
     assert_eq!(lines[4], format!("{}/grok", bin.display()));
     assert_eq!(lines[5], format!("{}/claude", bin.display()));
+    assert_eq!(lines[6], "");
     assert!(
         !executed.exists(),
         "detection must never spawn claude or check a version"
@@ -533,7 +535,7 @@ fn staging_fixed_script_checks_hashes_and_only_writes_owned_private_files() {
     std::fs::write(&grok_config, b"existing = true\n").unwrap();
     let hash = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
     let mut input = staging_header(true, "1.0", target).unwrap();
-    for _ in 0..14 {
+    for _ in 0..18 {
         input.extend_from_slice(format!("1\n{hash}\nx").as_bytes());
     }
     let mut child = Command::new("/bin/sh")
@@ -666,7 +668,7 @@ mod fixed_staging {
         process::{Child, Command, Output, Stdio},
     };
 
-    pub const ARTIFACTS: [&str; 14] = [
+    pub const ARTIFACTS: [&str; 18] = [
         "made-remote",
         "plugins/opencode-made/package.json",
         "plugins/opencode-made/tui.ts",
@@ -681,6 +683,10 @@ mod fixed_staging {
         "plugins/claude-code-made/README.md",
         "plugins/claude-code-made/hooks/hooks.json",
         "plugins/claude-code-made/bin/made-claude-status",
+        "plugins/antigravity-made/plugin.json",
+        "plugins/antigravity-made/README.md",
+        "plugins/antigravity-made/hooks.json",
+        "plugins/antigravity-made/bin/made-antigravity-status",
     ];
     pub const UPDATE_REQUIRED: &str = "MADE-STAGE-UPDATE-REQUIRED";
     pub const RECOVERY_REQUIRED: &str = "MADE-STAGE-RECOVERY-REQUIRED";

@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-use made_terminal::{ProtocolEvent, ProtocolState};
+use made_terminal::{ProtocolApp, ProtocolEvent, ProtocolState};
 
 use super::agents::{background_cwd_for_name, cwd_for_pid, normalize_title, AgentCwd};
 use crate::integrations::shared::process_ancestry::process_belongs_to_with;
@@ -1078,13 +1078,21 @@ impl ClaudeTab {
         match event {
             // The capability probe is not presence and is not tracked.
             ProtocolEvent::Probe => {}
-            ProtocolEvent::Status { state } => {
+            ProtocolEvent::Status {
+                app: ProtocolApp::ClaudeCode,
+                state,
+                ..
+            } => {
                 self.status_seen = true;
                 self.protocol = Some(state.into());
             }
+            ProtocolEvent::Status { .. } => {}
             // A bare clear is only meaningful while a status is live, and ends
             // it exactly as a clear carrying the app does.
-            ProtocolEvent::Clear { .. } => self.protocol = None,
+            ProtocolEvent::Clear {
+                app: None | Some(ProtocolApp::ClaudeCode),
+            } => self.protocol = None,
+            ProtocolEvent::Clear { .. } => {}
         }
     }
 

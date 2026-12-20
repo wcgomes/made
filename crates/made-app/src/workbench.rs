@@ -291,6 +291,9 @@ struct RemoteTab {
     /// Whether the remote launch target is Claude Code: the first frame opens
     /// the companion's direct `LaunchTarget::Claude`.
     claude: bool,
+    /// Whether the remote launch target is Antigravity CLI: the first frame
+    /// opens the companion's direct `LaunchTarget::Antigravity`.
+    antigravity: bool,
     // END remote-path
     /// Sanitized target triple for the update card. The version is the shipped
     /// app version; no path or hash is stored here.
@@ -313,6 +316,9 @@ struct RemoteTab {
     /// operations, from its `Capabilities.helper_version`; `None` until the
     /// reply. An older supervisor is never sent them.
     claude_supported: Option<bool>,
+    /// Whether the current attach's supervisor decodes Antigravity CLI
+    /// operations (`Capabilities.helper_version`).
+    antigravity_supported: Option<bool>,
     /// Whether the current attach's supervisor decodes `StartShell`, from its
     /// `Capabilities.start_shell`; `None` until the reply. A supervisor that
     /// predates the request treats it as a fatal decode error, so it is never
@@ -320,6 +326,8 @@ struct RemoteTab {
     start_shell: Option<bool>,
     /// Pending `ClaudeState` request of the current attach.
     claude_state_request: Option<u64>,
+    /// Pending `AntigravityState` request of the current attach.
+    antigravity_state_request: Option<u64>,
     // END remote-path
     probe: Option<crate::ssh_servers::ProbeAttempt>,
     stage: Option<crate::ssh_servers::StageAttempt>,
@@ -497,6 +505,12 @@ fn ask_capabilities_again(remote: &mut RemoteTab, client: &made_remote::client::
 /// A development build carries the placeholder `0.0.0-dev`, which orders below
 /// every release and says nothing about which operations it decodes, so it
 /// only trusts a supervisor whose version is exactly its own.
+/// Whether an older companion supervisor decodes Antigravity CLI operations
+/// (identical rule to [`claude_ops_supported`]).
+fn antigravity_ops_supported(helper: &str) -> bool {
+    claude_ops_supported_by(APP_VERSION, helper)
+}
+
 fn claude_ops_supported(helper: &str) -> bool {
     claude_ops_supported_by(APP_VERSION, helper)
 }
@@ -532,6 +546,15 @@ fn arm_claude_state(
                 .ok()
         })
         .flatten();
+    let agy_supported = antigravity_ops_supported(helper);
+    remote.antigravity_supported = Some(agy_supported);
+    remote.antigravity_state_request = agy_supported
+        .then(|| {
+            client
+                .request(made_remote::protocol::Operation::AntigravityState, None)
+                .ok()
+        })
+        .flatten();
 }
 
 /// A client reset drops the pending `ClaudeState`, whose reply the server
@@ -543,6 +566,20 @@ fn rearm_claude_state(remote: &mut RemoteTab, client: &made_remote::client::Remo
             .request(made_remote::protocol::Operation::ClaudeState, None)
             .ok();
     }
+    if remote.antigravity_state_request.is_some() {
+        remote.antigravity_state_request = client
+            .request(made_remote::protocol::Operation::AntigravityState, None)
+            .ok();
+    }
+}
+
+fn antigravity_snapshot_is_live(operation: &made_remote::protocol::Operation) -> bool {
+    use made_remote::protocol::Operation;
+    matches!(
+        operation,
+        Operation::AntigravitySnapshot { snapshot } | Operation::AntigravityEvent { snapshot }
+            if !snapshot.sessions.is_empty()
+    )
 }
 
 /// Whether a relayed Claude Code snapshot or event holds a live owned session.
@@ -641,6 +678,7 @@ impl RemoteTab {
             opencode: false,
             grok: false,
             claude: false,
+            antigravity: false,
             // END remote-path
             update_target: None,
             update_approved: false,
@@ -651,8 +689,10 @@ impl RemoteTab {
             companion_opencode: None,
             capabilities_request: None,
             claude_supported: None,
+            antigravity_supported: None,
             start_shell: None,
             claude_state_request: None,
+            antigravity_state_request: None,
             // END remote-path
             probe: None,
             stage: None,
@@ -1228,6 +1268,7 @@ impl Workbench {
         remote.opencode = matches!(target, TerminalTarget::RemoteOpenCode { .. });
         remote.grok = matches!(target, TerminalTarget::RemoteGrok { .. });
         remote.claude = matches!(target, TerminalTarget::RemoteClaude { .. });
+        remote.antigravity = matches!(target, TerminalTarget::RemoteAntigravity { .. });
         remote.grok_detected = false;
         // END remote-path
         remote.probe = Some(crate::ssh_servers::spawn_probe(
@@ -1280,6 +1321,7 @@ impl Workbench {
             opencode: matches!(target, TerminalTarget::RemoteOpenCode { .. }),
             grok: matches!(target, TerminalTarget::RemoteGrok { .. }),
             claude: matches!(target, TerminalTarget::RemoteClaude { .. }),
+            antigravity: matches!(target, TerminalTarget::RemoteAntigravity { .. }),
             // END remote-path
             update_target: None,
             update_approved: false,
@@ -1290,8 +1332,10 @@ impl Workbench {
             companion_opencode: None,
             capabilities_request: None,
             claude_supported: None,
+            antigravity_supported: None,
             start_shell: None,
             claude_state_request: None,
+            antigravity_state_request: None,
             // END remote-path
             probe: None,
             stage: None,
@@ -2064,6 +2108,18 @@ impl Workbench {
         if let Some(state) =
             crate::integrations::claude_code::tab_state_mut(self.integrations, &mut self.tab_states)
         {
+            state.set_remote_detection(detected);
+        }
+    }
+
+    pub fn set_remote_antigravity_detection(&mut self, detected: Option<bool>) {
+        if self.remote.is_none() {
+            return;
+        }
+        if let Some(state) = crate::integrations::antigravity::tab_state_mut(
+            self.integrations,
+            &mut self.tab_states,
+        ) {
             state.set_remote_detection(detected);
         }
     }
@@ -5835,6 +5891,8 @@ impl Workbench {
             made_remote::protocol::LaunchTarget::Grok
         } else if remote.claude {
             made_remote::protocol::LaunchTarget::Claude
+        } else if remote.antigravity {
+            made_remote::protocol::LaunchTarget::Antigravity
         } else {
             made_remote::protocol::LaunchTarget::Shell
         };
@@ -5976,6 +6034,7 @@ impl Workbench {
                                     TerminalTarget::RemoteOpenCode { .. }
                                         | TerminalTarget::RemoteGrok { .. }
                                         | TerminalTarget::RemoteClaude { .. }
+                                        | TerminalTarget::RemoteAntigravity { .. }
                                 );
                             arm_claude_state(remote, &client, &capabilities.helper_version);
                         }
@@ -5988,6 +6047,19 @@ impl Workbench {
                         let live = claude_snapshot_is_live(&reply.operation);
                         if remote.workspace.accept_claude(reply).is_ok() {
                             note_attach_snapshot(self.integrations, &mut self.tab_states, live);
+                        }
+                        continue;
+                    }
+                    if remote.antigravity_state_request == Some(reply.request_id) {
+                        remote.antigravity_state_request = None;
+                        let live = antigravity_snapshot_is_live(&reply.operation);
+                        if remote.workspace.accept_antigravity(reply).is_ok() {
+                            if let Some(state) = crate::integrations::antigravity::tab_state_mut(
+                                self.integrations,
+                                &mut self.tab_states,
+                            ) {
+                                state.set_remote_live_at_attach(live);
+                            }
                         }
                         continue;
                     }
@@ -6169,6 +6241,20 @@ impl Workbench {
                         }
                         continue;
                     }
+                    if matches!(
+                        reply.operation,
+                        made_remote::protocol::Operation::AntigravityEvent { .. }
+                    ) {
+                        if remote.workspace.accept_antigravity(reply).is_ok() {
+                            if let Some(state) = crate::integrations::antigravity::tab_state_mut(
+                                self.integrations,
+                                &mut self.tab_states,
+                            ) {
+                                state.note_remote_hook_event(Instant::now());
+                            }
+                        }
+                        continue;
+                    }
                     // END remote-path
                     if let Some(workspace_id) = remote.id_map.remove(&reply.request_id) {
                         let mut reply = reply;
@@ -6321,8 +6407,58 @@ impl Workbench {
         self.sync_remote_sessions();
         // BEGIN remote-path (AIA-02)
         self.sync_remote_claude();
+        self.sync_remote_antigravity();
         // END remote-path
     }
+
+    // BEGIN remote-path (AIA-02)
+    /// Hand owned remote Antigravity CLI state to the tab state (SSH-14).
+    fn sync_remote_antigravity(&mut self) {
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        let Some(state) = crate::integrations::antigravity::tab_state_mut(
+            self.integrations,
+            &mut self.tab_states,
+        ) else {
+            return;
+        };
+        let hooks = match remote.antigravity_supported {
+            Some(false) => Some(false),
+            _ => remote.workspace.antigravity_hooks_available(),
+        };
+        state.set_remote_hooks(hooks);
+        if let Some(snapshot) = remote.workspace.projection().antigravity.as_ref() {
+            let sessions = snapshot
+                .sessions
+                .iter()
+                .map(|s| {
+                    let activity = match s.activity {
+                        made_remote::protocol::AntigravityActivity::Idle => {
+                            crate::integrations::antigravity::follow::AgyActivity::Idle
+                        }
+                        made_remote::protocol::AntigravityActivity::Busy => {
+                            crate::integrations::antigravity::follow::AgyActivity::Busy
+                        }
+                        made_remote::protocol::AntigravityActivity::Attention => {
+                            crate::integrations::antigravity::follow::AgyActivity::Attention
+                        }
+                    };
+                    crate::integrations::antigravity::follow::OwnedSession {
+                        conversation_id: s.session_id.clone(),
+                        root_conversation_id: s.session_id.clone(),
+                        anchor_pid: s.pid,
+                        cwd: s.cwd.as_ref().and_then(|p| p.to_utf8().ok()).map(PathBuf::from),
+                        activity,
+                        recency: s.recency,
+                        nested: s.nested,
+                    }
+                })
+                .collect();
+            state.apply_remote_sessions(sessions);
+        }
+    }
+    // END remote-path
 
     // BEGIN remote-path (AIA-02)
     /// Hand the remote workspace's owned Claude Code state to the tab, send
@@ -6418,7 +6554,12 @@ impl Workbench {
     /// that was on its way says it was not pasted, whichever way the loss
     /// came; a tab that reconnects silently says nothing else.
     fn release_lost_transport(&mut self) {
-        // Remote Claude Code status and title do not outlive the transport.
+        // Remote Claude Code and Antigravity status and title do not outlive
+        // the transport; clear the shared OSC 7501 buffer first so recreated
+        // tab states do not replay pre-disconnect status on the next poll.
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.clear_protocol_log();
+        }
         self.teardown_tab_states();
         let uploading = self
             .remote
@@ -6441,6 +6582,8 @@ impl Workbench {
             // BEGIN remote-path (AIA-02)
             remote.claude_supported = None;
             remote.claude_state_request = None;
+            remote.antigravity_supported = None;
+            remote.antigravity_state_request = None;
             remote.start_shell = None;
             // END remote-path
             remote.deferred_shell_cwd = None;
@@ -26156,6 +26299,7 @@ mod tests {
             crate::ssh_servers::ProbeReport {
                 capabilities: Capabilities::new(RemoteTarget::LinuxX64, "probe"),
                 claude: false,
+                antigravity: false,
             }
         }
 

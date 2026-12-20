@@ -97,10 +97,12 @@ jobs:
             --app "target/${TARGET}/debug/made-app${EXE}" \
             --hook "target/${TARGET}/release/made-grok-status${EXE}" \
             --claude-hook "target/${TARGET}/release/made-claude-status${EXE}" \
+            --antigravity-hook "target/${TARGET}/release/made-antigravity-status${EXE}" \
             --stage "dist/made-development-${TARGET}"
           stage="dist/made-development-${TARGET}"
           test -x "$stage/plugins/grok-made/hooks/bin/made-grok-status${EXE}"
           test -x "$stage/plugins/claude-code-made/bin/made-claude-status${EXE}"
+          test -x "$stage/plugins/antigravity-made/bin/made-antigravity-status${EXE}"
           test -f "$stage/LICENSE"
 
       - name: Download Linux x64 companion

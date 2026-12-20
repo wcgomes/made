@@ -6,22 +6,38 @@
 
 use made_app::integrations::{
     validate, Descriptor, FollowKind, Integration, IntegrationList, ListError, Mark, Rank,
-    CLAUDE_CODE, GROK, OPENCODE, PRODUCT,
+    ANTIGRAVITY, CLAUDE_CODE, GROK, OPENCODE, PRODUCT,
 };
 
 #[test]
-fn product_list_holds_exactly_the_three_integrations_in_catalog_order() {
-    assert_eq!(PRODUCT.len(), 3);
-    assert_eq!(PRODUCT[0], OPENCODE);
-    assert_eq!(PRODUCT[1], GROK);
-    assert_eq!(PRODUCT[2], CLAUDE_CODE);
+fn product_list_holds_exactly_the_four_integrations_in_catalog_order() {
+    assert_eq!(PRODUCT.len(), 4);
+    assert_eq!(PRODUCT[0], ANTIGRAVITY);
+    assert_eq!(PRODUCT[1], CLAUDE_CODE);
+    assert_eq!(PRODUCT[2], GROK);
+    assert_eq!(PRODUCT[3], OPENCODE);
     let keys: Vec<_> = PRODUCT.iter().map(|row| row.descriptor().key).collect();
-    assert_eq!(keys, ["opencode", "grok", "claude-code"]);
+    assert_eq!(keys, ["antigravity", "claude-code", "grok", "opencode"]);
     assert_eq!(validate(PRODUCT), Ok(()));
 }
 
 #[test]
 fn every_descriptor_field_of_the_product_list_is_pinned() {
+    let antigravity = ANTIGRAVITY.descriptor();
+    assert_eq!(antigravity.key, "antigravity");
+    assert_eq!(antigravity.program, "agy");
+    assert_eq!(antigravity.label, "Antigravity CLI");
+    assert_eq!(antigravity.menu_item_id, "antigravity");
+    assert_eq!(antigravity.scope_id, "antigravity-cli");
+    assert_eq!(antigravity.scope_name, "Antigravity CLI");
+    assert_eq!(antigravity.root_source_id, Some("antigravity"));
+    assert!(matches!(
+        antigravity.mark,
+        Mark::Image { uri: "bytes://antigravity.svg", bytes } if !bytes.is_empty()
+    ));
+    assert_eq!(antigravity.rank, Rank(250));
+    assert!(ANTIGRAVITY.launch_args().is_empty());
+
     let opencode = OPENCODE.descriptor();
     assert_eq!(opencode.key, "opencode");
     assert_eq!(opencode.program, "opencode");
@@ -67,12 +83,16 @@ fn every_descriptor_field_of_the_product_list_is_pinned() {
 
 #[test]
 fn rank_is_independent_of_catalog_order() {
-    // Catalog order is OpenCode, Grok Build, Claude Code; precedence is
-    // OpenCode, Claude Code, Grok Build.
+    // Catalog order is alphabetical: Antigravity CLI, Claude Code, Grok Build,
+    // OpenCode; precedence is OpenCode (100), Claude Code (200), Antigravity
+    // CLI (250), Grok Build (300).
     assert!(OPENCODE.descriptor().rank < CLAUDE_CODE.descriptor().rank);
-    assert!(CLAUDE_CODE.descriptor().rank < GROK.descriptor().rank);
+    assert!(CLAUDE_CODE.descriptor().rank < ANTIGRAVITY.descriptor().rank);
+    assert!(ANTIGRAVITY.descriptor().rank < GROK.descriptor().rank);
     let position = |tui| PRODUCT.iter().position(|row| *row == tui).unwrap();
-    assert!(position(GROK) < position(CLAUDE_CODE));
+    assert!(position(ANTIGRAVITY) < position(CLAUDE_CODE));
+    assert!(position(CLAUDE_CODE) < position(GROK));
+    assert!(position(GROK) < position(OPENCODE));
 }
 
 #[test]
@@ -80,6 +100,7 @@ fn integration_references_are_equal_by_key() {
     assert_eq!(OPENCODE, OPENCODE);
     assert_ne!(OPENCODE, GROK);
     assert_ne!(GROK, CLAUDE_CODE);
+    assert_ne!(ANTIGRAVITY, CLAUDE_CODE);
 }
 
 /// A test-only integration that exists to exercise list validation.
@@ -223,18 +244,18 @@ mod neutrality {
         ("diagnostics.rs", 2),
         ("tui.rs", 7),
         ("ui.rs", 3),
-        ("workbench.rs", 25),
+        ("workbench.rs", 26),
     ];
 
     /// Lines inside remote-path regions per core file (the lines between the
     /// markers, nested regions included). Widening a region changes the
     /// count and shows in the diff of this list.
     const EXEMPT_LINE_COUNTS: &[(&str, usize)] = &[
-        ("app.rs", 745),
+        ("app.rs", 906),
         ("diagnostics.rs", 228),
-        ("tui.rs", 40),
+        ("tui.rs", 50),
         ("ui.rs", 51),
-        ("workbench.rs", 535),
+        ("workbench.rs", 670),
     ];
 
     /// Core-named items that stay outside remote-path regions, in two named
@@ -901,6 +922,6 @@ mod neutrality {
         let after = keys(PRODUCT);
         std::env::remove_var("MADE_TEST_AGENT_PROGRAM");
         assert_eq!(before, after);
-        assert_eq!(after, ["opencode", "grok", "claude-code"]);
+        assert_eq!(after, ["antigravity", "claude-code", "grok", "opencode"]);
     }
 }
