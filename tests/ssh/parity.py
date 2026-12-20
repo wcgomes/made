@@ -1859,6 +1859,25 @@ def host_data_root(h):
 
 
 NATIVE_HOOK_ARTIFACT = 'plugins/grok-made/hooks/bin/made-grok-status'
+ANTIGRAVITY_HOOK_ARTIFACT = 'plugins/antigravity-made/bin/made-antigravity-status'
+
+
+def native_antigravity_hook_path(companion):
+    """The native Antigravity CLI hook the host target ships, found beside the
+    companion's own staged package (the CI artifact) or in a local cargo build."""
+    companion = pathlib.Path(companion)
+    candidates = [
+        companion.parent / ANTIGRAVITY_HOOK_ARTIFACT,
+        companion.parent / 'made-antigravity-status',
+    ]
+    candidates += [REPO_ROOT / 'target' / profile / 'made-antigravity-status'
+                   for profile in ('release', 'debug')]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.R_OK) and candidate.stat().st_size > 0:
+            return candidate
+    raise PrerequisiteError(
+        'no native made-antigravity-status hook beside the companion or in target/; build one '
+        'with `cargo build -p made-antigravity-hook`. A missing hook is unrun, not a pass')
 
 
 def native_hook_path(companion):
@@ -1887,6 +1906,8 @@ def staged_artifact_bytes(companion):
             source = native_hook_path(companion)
         elif name == CLAUDE_HOOK_ARTIFACT:
             source = native_claude_hook_path(companion)
+        elif name == ANTIGRAVITY_HOOK_ARTIFACT:
+            source = native_antigravity_hook_path(companion)
         else:
             source = REPO_ROOT / name
         files[name] = source.read_bytes()
