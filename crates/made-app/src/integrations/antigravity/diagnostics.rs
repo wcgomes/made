@@ -63,16 +63,14 @@ pub(crate) fn diagnostics_row(inputs: &AntigravityDiagnosticsInputs<'_>) -> RowR
     let awaiting_status = inputs.live_at_attach
         && inputs.live_session
         && !inputs.protocol_observed
-        && inputs.hook_event_age.is_none_or(|age| age < ANTIGRAVITY_GRACE);
+        && inputs
+            .hook_event_age
+            .is_none_or(|age| age < ANTIGRAVITY_GRACE);
     let waiting = !inputs.live_session || !inputs.protocol_observed;
 
     match inputs.phase {
-        AntigravityPhase::Checking => {
-            RowReport::new(Inactive, "Checking for Antigravity CLI.")
-        }
-        AntigravityPhase::NotOnPath => {
-            RowReport::new(Inactive, "Antigravity CLI is not on PATH.")
-        }
+        AntigravityPhase::Checking => RowReport::new(Inactive, "Checking for Antigravity CLI."),
+        AntigravityPhase::NotOnPath => RowReport::new(Inactive, "Antigravity CLI is not on PATH."),
         _ if inputs.remote && inputs.remote_transport_down => {
             RowReport::new(Inactive, "Antigravity CLI remote status unavailable.")
         }
@@ -89,7 +87,9 @@ pub(crate) fn diagnostics_row(inputs: &AntigravityDiagnosticsInputs<'_>) -> RowR
             }
         }
         _ if inputs.remote && inputs.remote_install_failed_reason.is_some() => {
-            let reason = inputs.remote_install_failed_reason.unwrap_or("install-failed");
+            let reason = inputs
+                .remote_install_failed_reason
+                .unwrap_or("install-failed");
             RowReport {
                 pill: Degraded,
                 sentence: Cow::Owned(format!(
@@ -248,7 +248,10 @@ mod tests {
         let mut inp = base();
         assert_eq!(
             diagnostics_row(&inp),
-            RowReport::new(DiagnosticsPill::Ready, "Antigravity CLI session follow is ready.")
+            RowReport::new(
+                DiagnosticsPill::Ready,
+                "Antigravity CLI session follow is ready."
+            )
         );
         inp.remote = true;
         assert_eq!(

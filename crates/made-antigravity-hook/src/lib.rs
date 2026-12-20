@@ -169,7 +169,10 @@ pub fn log_path_from(
     appdata: Option<&OsStr>,
 ) -> Option<PathBuf> {
     let data_dir = if cfg!(target_os = "macos") {
-        home?.join("Library").join("Application Support").join("Made")
+        home?
+            .join("Library")
+            .join("Application Support")
+            .join("Made")
     } else if cfg!(windows) {
         let base = appdata.filter(|v| !v.is_empty()).map(PathBuf::from)?;
         if !base.is_absolute() {

@@ -115,7 +115,10 @@ fn installed_version(home: &Path) -> Option<Vec<u64>> {
 pub(crate) fn manifest_version(path: &Path) -> Option<Vec<u64>> {
     let mut file = File::open(path).ok()?;
     let mut raw = String::new();
-    file.by_ref().take(64 * 1024).read_to_string(&mut raw).ok()?;
+    file.by_ref()
+        .take(64 * 1024)
+        .read_to_string(&mut raw)
+        .ok()?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
     if parsed.get("name")?.as_str()? != PLUGIN_NAME {
         return None;
@@ -196,7 +199,11 @@ mod tests {
         let path = dir.path().join("plugin.json");
         std::fs::write(&path, r#"{"name":"other","version":"1.0.0"}"#).unwrap();
         assert!(manifest_version(&path).is_none());
-        std::fs::write(&path, r#"{"name":"antigravity-made","version":"1.2.3-rc.1"}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"name":"antigravity-made","version":"1.2.3-rc.1"}"#,
+        )
+        .unwrap();
         assert_eq!(manifest_version(&path), Some(vec![1, 2, 3]));
     }
 }

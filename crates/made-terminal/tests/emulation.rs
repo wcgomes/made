@@ -483,7 +483,9 @@ mod protocol {
             vec![agy_status(ProtocolState::Blocked, None)]
         );
         assert_eq!(
-            events(b"\x1b]7501;state=working:app=antigravity:title=UmVwbHlpbmcgV2l0aCBPbmx5IE9r\x07"),
+            events(
+                b"\x1b]7501;state=working:app=antigravity:title=UmVwbHlpbmcgV2l0aCBPbmx5IE9r\x07"
+            ),
             vec![agy_status(
                 ProtocolState::Working,
                 Some("Replying With Only Ok")
@@ -503,7 +505,9 @@ mod protocol {
         );
         // Claude Code continues to ignore title.
         assert_eq!(
-            events(b"\x1b]7501;state=working:app=claude-code:title=UmVwbHlpbmcgV2l0aCBPbmx5IE9r\x07"),
+            events(
+                b"\x1b]7501;state=working:app=claude-code:title=UmVwbHlpbmcgV2l0aCBPbmx5IE9r\x07"
+            ),
             vec![status(ProtocolState::Working)]
         );
         // Sub-task rows with id= are ignored for antigravity too.
@@ -536,7 +540,10 @@ mod protocol {
             out
         }
         let dirty = format!("Hi\n\u{202E}there\t{}", "é".repeat(150));
-        let seq = format!("\x1b]7501;state=idle:app=antigravity:title={}\x07", b64(dirty.as_bytes()));
+        let seq = format!(
+            "\x1b]7501;state=idle:app=antigravity:title={}\x07",
+            b64(dirty.as_bytes())
+        );
         let got = events(seq.as_bytes());
         assert_eq!(got.len(), 1);
         match &got[0] {
@@ -545,7 +552,9 @@ mod protocol {
                 state: ProtocolState::Idle,
                 title: Some(title),
             } => {
-                assert!(!title.contains('\n') && !title.contains('\t') && !title.contains('\u{202E}'));
+                assert!(
+                    !title.contains('\n') && !title.contains('\t') && !title.contains('\u{202E}')
+                );
                 assert_eq!(title.chars().count(), 120);
                 assert!(title.starts_with("Hi there "));
             }

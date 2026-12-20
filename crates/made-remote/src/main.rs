@@ -4,8 +4,7 @@
 use made_bridge::{config, config_guard::ConfigSnapshot, remote_rpc::RpcConnection};
 use made_platform::{Environment, PathsInputs, Platform, PlatformFamily, PtyRequest};
 use made_remote::{
-    antigravity,
-    claude,
+    antigravity, claude,
     filesystem::{native, remote, Filesystem},
     git::GitRunner,
     git_branch::WriteControl,

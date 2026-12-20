@@ -840,7 +840,9 @@ fn protocol_only_presence_ends_on_clear_child_exit_or_the_shell_prompt() {
         tab
     };
     let mut cleared = live();
-    cleared.note_protocol(ProtocolEvent::Clear { app: Some(made_terminal::ProtocolApp::ClaudeCode) });
+    cleared.note_protocol(ProtocolEvent::Clear {
+        app: Some(made_terminal::ProtocolApp::ClaudeCode),
+    });
     assert!(!cleared.present());
 
     let mut bare = live();
@@ -876,7 +878,9 @@ fn a_direct_tab_stays_present_while_its_child_runs() {
     let mut tab = ClaudeTab::new(ROOT, true);
     tab.set_child_running(true);
     tab.note_protocol(status(ProtocolState::Working));
-    tab.note_protocol(ProtocolEvent::Clear { app: Some(made_terminal::ProtocolApp::ClaudeCode) });
+    tab.note_protocol(ProtocolEvent::Clear {
+        app: Some(made_terminal::ProtocolApp::ClaudeCode),
+    });
     assert!(tab.present(), "the running child still makes it present");
     tab.set_child_running(false);
     assert!(!tab.present());
@@ -927,7 +931,9 @@ fn dot_status_prefers_protocol_then_hook_then_idle() {
     assert_eq!(tab.dots()[1], ClaudeActivity::Attention);
     tab.note_protocol(status(ProtocolState::Error));
     assert_eq!(tab.dots()[1], ClaudeActivity::Attention);
-    tab.note_protocol(ProtocolEvent::Clear { app: Some(made_terminal::ProtocolApp::ClaudeCode) });
+    tab.note_protocol(ProtocolEvent::Clear {
+        app: Some(made_terminal::ProtocolApp::ClaudeCode),
+    });
     assert_eq!(
         tab.dots()[1],
         ClaudeActivity::Busy,

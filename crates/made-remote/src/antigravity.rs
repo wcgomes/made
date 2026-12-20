@@ -373,9 +373,7 @@ impl AntigravityTracker {
                 continue;
             }
             if let Ok(record) = serde_json::from_slice::<HookRecord>(&line) {
-                if !record.conversation_id.is_empty()
-                    && record.conversation_id.len() <= 128
-                {
+                if !record.conversation_id.is_empty() && record.conversation_id.len() <= 128 {
                     out.push(record);
                 }
             }
@@ -470,23 +468,19 @@ fn descends_from(mut pid: u32, root_pid: u32, parents: &HashMap<u32, u32>) -> bo
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn detect_antigravity_checks_path_then_local_bin() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
-        let bin = home.join(".local/bin");
+        let bin = home.join(".local").join("bin");
         fs::create_dir_all(&bin).unwrap();
         let agy = bin.join("agy");
         fs::write(&agy, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let env = Environment::from_pairs([
-            ("HOME", home.to_str().unwrap()),
-            ("PATH", "/nonexistent"),
-        ]);
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+        let env =
+            Environment::from_pairs([("HOME", home.to_str().unwrap()), ("PATH", "/nonexistent")]);
         assert_eq!(detect_antigravity(&env), Some(agy));
     }
 
@@ -494,7 +488,11 @@ mod tests {
     fn manifest_version_and_dotted_compare_work() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plugin.json");
-        fs::write(&path, r#"{"name":"antigravity-made","version":"0.4.10-dev"}"#).unwrap();
+        fs::write(
+            &path,
+            r#"{"name":"antigravity-made","version":"0.4.10-dev"}"#,
+        )
+        .unwrap();
         assert_eq!(manifest_version(&path), Some(vec![0, 4, 10]));
         assert_eq!(cmp_dotted(&[0, 4, 10], &[0, 5, 0]), Ordering::Less);
         assert_eq!(cmp_dotted(&[0, 5, 0], &[0, 5, 0]), Ordering::Equal);

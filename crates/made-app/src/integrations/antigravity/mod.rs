@@ -66,10 +66,7 @@ impl Integration for Antigravity {
         DiagnosticsDecl::Row(RowDecl {
             status_key: "antigravity status",
             sentence_key: "antigravity",
-            initial: RowReport::new(
-                DiagnosticsPill::Inactive,
-                "Antigravity CLI is not on PATH.",
-            ),
+            initial: RowReport::new(DiagnosticsPill::Inactive, "Antigravity CLI is not on PATH."),
         })
     }
 }

@@ -192,10 +192,7 @@ impl TabState for AntigravityTabState {
         if let Some(path) = self.log_path.as_deref() {
             self.cursor.seek_to_end(path);
         }
-        self.tab = Some(AntigravityTab::new(
-            pid.unwrap_or(0),
-            self.launching_direct,
-        ));
+        self.tab = Some(AntigravityTab::new(pid.unwrap_or(0), self.launching_direct));
         self.launching_direct = false;
         self.present_since = None;
         self.applied_directory = None;

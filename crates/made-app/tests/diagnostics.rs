@@ -1901,11 +1901,7 @@ mod copied_report_characterization {
         }
     }
 
-    fn report_all(
-        agy: (&str, &str),
-        grok: (&str, &str),
-        claude: (&str, &str),
-    ) -> String {
+    fn report_all(agy: (&str, &str), grok: (&str, &str), claude: (&str, &str)) -> String {
         format!(
             "{PREFIX}antigravity status: {}\nantigravity: {}\nclaude status: {}\nclaude: {}\ngrok status: {}\ngrok: {}\n{SUFFIX}",
             agy.0, agy.1, claude.0, claude.1, grok.0, grok.1
@@ -2527,7 +2523,10 @@ fn about_headline_summarizes_every_integration_row() {
         4,
         "OpenCode primary plus Antigravity CLI, Claude Code and Grok Build rows"
     );
-    assert_eq!(entries[0].descriptor().key, made_app::integrations::ANTIGRAVITY.descriptor().key);
+    assert_eq!(
+        entries[0].descriptor().key,
+        made_app::integrations::ANTIGRAVITY.descriptor().key
+    );
     assert_eq!(entries[3].descriptor().key, OPENCODE.descriptor().key);
     assert_eq!(about.rows[0].sentence, "Antigravity CLI is not on PATH.");
     assert_eq!(about.rows[3].sentence, "OpenCode is not running.");

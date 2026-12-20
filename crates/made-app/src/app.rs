@@ -982,7 +982,10 @@ impl AppModel {
         }
         let agy_target = match self.ssh.as_ref().map(|registry| registry.probe_state(id)) {
             Ok(crate::ssh_servers::ProbeState::Complete(capabilities))
-                if self.ssh.as_ref().is_ok_and(|r| r.can_launch_antigravity(id)) =>
+                if self
+                    .ssh
+                    .as_ref()
+                    .is_ok_and(|r| r.can_launch_antigravity(id)) =>
             {
                 Some(match capabilities.target {
                     made_remote::protocol::RemoteTarget::LinuxX64 => "x86_64-unknown-linux-gnu",

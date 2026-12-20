@@ -138,9 +138,7 @@ fn open_lock_file(path: &Path) -> Option<File> {
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
-    (meta.is_file()
-        && meta.uid() == effective_uid()
-        && meta.permissions().mode() & 0o777 == 0o600)
+    (meta.is_file() && meta.uid() == effective_uid() && meta.permissions().mode() & 0o777 == 0o600)
         .then_some(file)
 }
 
@@ -155,9 +153,7 @@ fn open_append_private(path: &Path) -> Option<File> {
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
-    (meta.is_file()
-        && meta.uid() == effective_uid()
-        && meta.permissions().mode() & 0o777 == 0o600)
+    (meta.is_file() && meta.uid() == effective_uid() && meta.permissions().mode() & 0o777 == 0o600)
         .then_some(file)
 }
 
@@ -274,7 +270,10 @@ mod tests {
         let log = dir.path().join("antigravity").join("status.jsonl");
         append_rotated(&log, b"{\"n\":1}\n", 16);
         append_rotated(&log, b"{\"n\":2}\n", 16);
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "{\"n\":1}\n{\"n\":2}\n");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "{\"n\":1}\n{\"n\":2}\n"
+        );
         append_rotated(&log, b"{\"n\":3}\n", 16);
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "{\"n\":3}\n");
         let rotated = dir.path().join("antigravity").join("status.jsonl.1");

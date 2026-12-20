@@ -2116,10 +2116,9 @@ impl Workbench {
         if self.remote.is_none() {
             return;
         }
-        if let Some(state) = crate::integrations::antigravity::tab_state_mut(
-            self.integrations,
-            &mut self.tab_states,
-        ) {
+        if let Some(state) =
+            crate::integrations::antigravity::tab_state_mut(self.integrations, &mut self.tab_states)
+        {
             state.set_remote_detection(detected);
         }
     }
@@ -6448,7 +6447,11 @@ impl Workbench {
                         conversation_id: s.session_id.clone(),
                         root_conversation_id: s.session_id.clone(),
                         anchor_pid: s.pid,
-                        cwd: s.cwd.as_ref().and_then(|p| p.to_utf8().ok()).map(PathBuf::from),
+                        cwd: s
+                            .cwd
+                            .as_ref()
+                            .and_then(|p| p.to_utf8().ok())
+                            .map(PathBuf::from),
                         activity,
                         recency: s.recency,
                         nested: s.nested,

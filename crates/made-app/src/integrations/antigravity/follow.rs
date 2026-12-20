@@ -265,9 +265,7 @@ impl AntigravityTab {
             return;
         }
         for record in records {
-            let Some(anchor_pid) =
-                owned_anchor(&record.pids, self.root_pid, &mut parent_of)
-            else {
+            let Some(anchor_pid) = owned_anchor(&record.pids, self.root_pid, &mut parent_of) else {
                 continue;
             };
             self.seq = self.seq.saturating_add(1);
@@ -332,9 +330,7 @@ impl AntigravityTab {
     }
 
     pub(crate) fn present(&self) -> bool {
-        (self.direct && self.child_running)
-            || !self.sessions.is_empty()
-            || self.protocol.is_some()
+        (self.direct && self.child_running) || !self.sessions.is_empty() || self.protocol.is_some()
     }
 
     pub(crate) fn live_session(&self) -> bool {
@@ -370,10 +366,7 @@ impl AntigravityTab {
     /// session's lineage.
     pub(crate) fn dots(&self) -> Vec<SessionActivity> {
         if self.sessions.is_empty() {
-            return self
-                .protocol
-                .map(|p| vec![p.into()])
-                .unwrap_or_default();
+            return self.protocol.map(|p| vec![p.into()]).unwrap_or_default();
         }
         let current_root = self.latest().map(|s| s.root_conversation_id.clone());
         let mut by_root: HashMap<String, (u64, AgyActivity)> = HashMap::new();

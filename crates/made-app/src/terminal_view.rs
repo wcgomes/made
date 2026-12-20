@@ -656,10 +656,7 @@ impl TerminalPane {
 
     /// Drain new Program Status Protocol events from the core into the shared
     /// bounded ring and return every event after `cursor`, advancing `cursor`.
-    pub fn protocol_events_since(
-        &mut self,
-        cursor: &mut u64,
-    ) -> Vec<made_terminal::ProtocolEvent> {
+    pub fn protocol_events_since(&mut self, cursor: &mut u64) -> Vec<made_terminal::ProtocolEvent> {
         for event in self.core.take_protocol_events() {
             self.protocol_seq = self.protocol_seq.saturating_add(1);
             if self.protocol_log.len() >= 256 {

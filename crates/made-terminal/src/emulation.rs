@@ -1543,7 +1543,7 @@ fn decode_protocol_title(encoded: &[u8]) -> Option<String> {
 
 /// Strict RFC 4648 standard Base64 decoder (with optional trailing `=` padding).
 fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
-    if input.is_empty() || input.len() % 4 != 0 {
+    if input.is_empty() || !input.len().is_multiple_of(4) {
         return None;
     }
     let val = |b: u8| -> Option<u8> {
@@ -1557,9 +1557,9 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity((input.len() / 4) * 3);
-    let chunks = input.chunks_exact(4);
+    let (chunks, _) = input.as_chunks::<4>();
     let last_index = chunks.len() - 1;
-    for (idx, chunk) in chunks.enumerate() {
+    for (idx, chunk) in chunks.iter().enumerate() {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         let c_pad = chunk[2] == b'=';

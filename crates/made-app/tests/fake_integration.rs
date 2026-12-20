@@ -893,7 +893,10 @@ fn the_fake_lists_are_valid_and_the_product_list_has_no_fake() {
     for list in [WITH_FAKE, WITH_ABOVE, WITHOUT_CLAUDE, TWO_FAKES, PRODUCT] {
         assert_eq!(validate(list), Ok(()));
     }
-    assert_eq!(keys(PRODUCT), ["antigravity", "claude-code", "grok", "opencode"]);
+    assert_eq!(
+        keys(PRODUCT),
+        ["antigravity", "claude-code", "grok", "opencode"]
+    );
     assert!(PRODUCT.iter().all(|entry| *entry != FAKE_ENTRY));
 }
 
