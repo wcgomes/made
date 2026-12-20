@@ -2067,7 +2067,8 @@ def grok_update_in_place(h, fx, workspace, mutation=False):
             if not path.is_file() or path.read_bytes() != files_b[name]:
                 raise AssertionError(f'the approved update left the wrong bytes for {name}')
             expected_mode = (0o700 if name in ('made-remote', NATIVE_HOOK_ARTIFACT,
-                                               CLAUDE_HOOK_ARTIFACT) else 0o600)
+                                               CLAUDE_HOOK_ARTIFACT,
+                                               ANTIGRAVITY_HOOK_ARTIFACT) else 0o600)
             if path.stat().st_mode & 0o777 != expected_mode:
                 raise AssertionError(
                     f'{name} has mode {path.stat().st_mode & 0o777:o}, not '
