@@ -26,10 +26,10 @@ fn every_descriptor_field_of_the_product_list_is_pinned() {
     let antigravity = ANTIGRAVITY.descriptor();
     assert_eq!(antigravity.key, "antigravity");
     assert_eq!(antigravity.program, "agy");
-    assert_eq!(antigravity.label, "Antigravity CLI");
+    assert_eq!(antigravity.label, "Antigravity");
     assert_eq!(antigravity.menu_item_id, "antigravity");
     assert_eq!(antigravity.scope_id, "antigravity-cli");
-    assert_eq!(antigravity.scope_name, "Antigravity CLI");
+    assert_eq!(antigravity.scope_name, "Antigravity");
     assert_eq!(antigravity.root_source_id, Some("antigravity"));
     assert!(matches!(
         antigravity.mark,

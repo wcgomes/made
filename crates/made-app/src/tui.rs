@@ -107,7 +107,7 @@ impl TerminalTarget {
             Self::RemoteOpenCode { .. } => "OpenCode SSH",
             Self::RemoteGrok { .. } => "Grok SSH",
             Self::RemoteClaude { .. } => "Claude Code SSH",
-            Self::RemoteAntigravity { .. } => "Antigravity CLI SSH",
+            Self::RemoteAntigravity { .. } => "Antigravity SSH",
             // END remote-path
         }
     }
@@ -137,7 +137,7 @@ impl TerminalTarget {
             Self::RemoteOpenCode { .. } => "Reconnect OpenCode SSH".to_owned(),
             Self::RemoteGrok { .. } => "Reconnect Grok SSH".to_owned(),
             Self::RemoteClaude { .. } => "Reconnect Claude Code SSH".to_owned(),
-            Self::RemoteAntigravity { .. } => "Reconnect Antigravity CLI SSH".to_owned(),
+            Self::RemoteAntigravity { .. } => "Reconnect Antigravity SSH".to_owned(),
             // END remote-path
         }
     }

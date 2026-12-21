@@ -440,8 +440,18 @@ fn a_writable_text_file_opens_editable_with_a_disabled_save_and_no_read_only_lab
     let (_temp, _file, mut harness) = open_note(b"hello\nworld\n");
 
     let text = output_text(&harness.render());
-    for expected in ["EDITOR", "note.txt", "Save", "Refresh", "Close"] {
+    for expected in ["EDITOR", "note.txt"] {
         assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+    }
+    for action in [
+        PreviewAction::Save,
+        PreviewAction::Refresh,
+        PreviewAction::Close,
+    ] {
+        assert!(
+            harness.has_widget(harness.action_id(action)),
+            "missing icon button for {action:?}"
+        );
     }
     assert!(
         !text.contains("Copy path"),
@@ -861,8 +871,6 @@ fn the_compact_header_keeps_save_and_close_visible_with_unsaved_edits() {
         egui::Pos2::ZERO,
         egui::vec2(420.0, harness.layout.card_header_height),
     );
-    let text = output_text(&output);
-    assert!(text.contains("Save") && text.contains("Close"), "{text:?}");
     let save = harness
         .response(harness.action_id(PreviewAction::Save))
         .rect;
@@ -1114,8 +1122,16 @@ fn the_header_shows_no_age_counter_and_no_terminal_action() {
         for retired in ["updated", " ago", "Terminal"] {
             assert!(!text.contains(retired), "{retired:?} in {text:?}");
         }
-        for header in ["note.txt", "Save", "Refresh", "Close"] {
-            assert!(text.contains(header), "{header:?} in {text:?}");
+        assert!(text.contains("note.txt"), "note.txt in {text:?}");
+        for action in [
+            PreviewAction::Save,
+            PreviewAction::Refresh,
+            PreviewAction::Close,
+        ] {
+            assert!(
+                harness.has_widget(harness.action_id(action)),
+                "missing {action:?} icon"
+            );
         }
     }
 }
@@ -2239,7 +2255,133 @@ fn an_svg_is_a_preview_rendered_and_the_editor_in_source_even_when_edited() {
     let text = output_text(&harness.render());
     assert!(harness.pane.has_unsaved_edits());
     assert_eq!(header_label(&text), "PREVIEW");
-    assert!(text.contains("Save"), "Save stays in Rendered: {text:?}");
+    assert!(
+        harness.has_widget(harness.action_id(PreviewAction::Save)),
+        "Save icon stays in Rendered"
+    );
+}
+
+#[test]
+fn file_view_header_action_icons_expose_tooltips() {
+    let (_temp, _file, mut harness) = open_note(b"hello\n");
+    for (action, expected) in [
+        (PreviewAction::Refresh, "Refresh"),
+        (PreviewAction::Save, "Save"),
+        (PreviewAction::Close, "Close"),
+    ] {
+        let rect = harness.response(harness.action_id(action)).rect;
+        harness.frame(vec![egui::Event::PointerMoved(rect.center())]);
+        let mut shown = false;
+        for _ in 0..120 {
+            if output_text(&harness.render()).contains(expected) {
+                shown = true;
+                break;
+            }
+        }
+        assert!(
+            shown,
+            "hovering {action:?} icon must show tooltip {expected:?}"
+        );
+        harness.frame(vec![egui::Event::PointerMoved(egui::pos2(2.0, 590.0))]);
+        harness.render();
+    }
+}
+
+#[test]
+fn editor_context_menu_supports_select_all_copy_paste_and_undo() {
+    let (_temp, _file, mut harness) = open_note(b"hello world");
+    harness
+        .pane
+        .set_paste_source(|| Some("REPLACED_LONGER_TEXT".to_owned()));
+    let editor_id = harness.pane.editor_id();
+    let editor_rect = harness.response(editor_id).rect;
+    let at = editor_rect.center();
+    let menu_id = editor_id.with("made-editor-menu");
+
+    let right_click = |harness: &mut PaneHarness| {
+        harness.frame(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        harness.render()
+    };
+
+    // Right-click inside the focused editor to open the context menu.
+    harness.focus_editor();
+    let menu_text = output_text(&right_click(&mut harness));
+    for item in ["Cut", "Copy", "Paste", "Select All", "Undo", "Redo"] {
+        assert!(
+            menu_text.contains(item),
+            "editor context menu missing {item:?}: {menu_text:?}"
+        );
+    }
+    // Menu rows span the full menu width and disabled items are not enabled.
+    let cut_resp = harness.response(menu_id.with("cut"));
+    assert!(cut_resp.rect.width() >= 148.0, "full-width menu row");
+    assert!(!cut_resp.enabled(), "Cut is disabled without selection");
+
+    // Pressing Escape dismisses the menu without losing editor focus.
+    assert!(egui::Popup::is_id_open(&harness.ctx, menu_id));
+    harness.key(Key::Escape, Modifiers::NONE);
+    harness.render();
+    assert!(!egui::Popup::is_id_open(&harness.ctx, menu_id));
+    assert!(
+        harness.ctx.memory(|memory| memory.has_focus(editor_id)),
+        "Escape closed the menu without surrendering editor focus"
+    );
+
+    // Select All, then Copy via context menu.
+    right_click(&mut harness);
+    harness.click(menu_id.with("select-all"));
+    harness.render();
+    let after_select =
+        egui::TextEdit::load_state(&harness.ctx, editor_id).and_then(|s| s.cursor.char_range());
+    assert!(
+        after_select.is_some_and(|r| r.primary.index != r.secondary.index),
+        "Select All must select the full document, got {after_select:?}"
+    );
+
+    right_click(&mut harness);
+    harness.click(menu_id.with("copy"));
+    harness.render();
+    assert_eq!(harness.copied_text().as_deref(), Some("hello world"));
+
+    // Paste over selection, then Undo and Redo via context menu.
+    right_click(&mut harness);
+    harness.click(menu_id.with("paste"));
+    harness.settle();
+    harness.advance(2.0);
+    assert_eq!(harness.pane.editor_text(), Some("REPLACED_LONGER_TEXT"));
+    assert!(
+        harness.ctx.memory(|memory| memory.has_focus(editor_id)),
+        "Paste restores focus to the editor"
+    );
+
+    right_click(&mut harness);
+    harness.click(menu_id.with("undo"));
+    harness.settle();
+    assert_eq!(harness.pane.editor_text(), Some("hello world"));
+
+    right_click(&mut harness);
+    harness.render();
+    assert!(
+        harness.response(menu_id.with("redo")).enabled(),
+        "Redo must be enabled after Undo"
+    );
+    harness.click(menu_id.with("redo"));
+    harness.settle();
+    assert_eq!(harness.pane.editor_text(), Some("REPLACED_LONGER_TEXT"));
 }
 
 /// A highlighter that never gives up on the clock: the first parse with a

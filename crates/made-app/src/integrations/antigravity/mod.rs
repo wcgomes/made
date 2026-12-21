@@ -21,10 +21,10 @@ pub(super) struct Antigravity;
 static DESCRIPTOR: Descriptor = Descriptor {
     key: "antigravity",
     program: "agy",
-    label: "Antigravity CLI",
+    label: "Antigravity",
     menu_item_id: "antigravity",
     scope_id: "antigravity-cli",
-    scope_name: "Antigravity CLI",
+    scope_name: "Antigravity",
     root_source_id: Some("antigravity"),
     mark: Mark::Image {
         uri: "bytes://antigravity.svg",
@@ -40,7 +40,7 @@ impl Integration for Antigravity {
 
     fn follow(&self) -> FollowKind {
         FollowKind::Directory(FollowPolicy {
-            on_unusable: OnUnusable::Reject("Antigravity CLI directory is not usable"),
+            on_unusable: OnUnusable::Reject("Antigravity directory is not usable"),
             under_session_channel: WhileOutranked::Retain,
             under_higher_directory: WhileOutranked::Retain,
         })
@@ -66,7 +66,7 @@ impl Integration for Antigravity {
         DiagnosticsDecl::Row(RowDecl {
             status_key: "antigravity status",
             sentence_key: "antigravity",
-            initial: RowReport::new(DiagnosticsPill::Inactive, "Antigravity CLI is not on PATH."),
+            initial: RowReport::new(DiagnosticsPill::Inactive, "Antigravity is not on PATH."),
         })
     }
 }

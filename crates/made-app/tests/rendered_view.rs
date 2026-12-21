@@ -3542,7 +3542,10 @@ fn markdown_opens_rendered_with_a_toggle_and_the_source_edits_follow() {
     pane.harness.settle();
     assert!(pane.harness.pane.has_unsaved_edits());
     assert!(
-        painted_text(&mut pane).contains("Save"),
+        pane.harness
+            .ctx
+            .read_response(pane.harness.action_id(PreviewAction::Save))
+            .is_some(),
         "Save is available in Source"
     );
     pane.harness.pane.set_doc_mode(DocMode::Rendered);
@@ -3550,7 +3553,13 @@ fn markdown_opens_rendered_with_a_toggle_and_the_source_edits_follow() {
     assert_eq!(header_label(&mut pane), "PREVIEW", "Rendered is a preview");
     let rendered = painted_text(&mut pane);
     assert!(rendered.contains("Added heading"), "{rendered}");
-    assert!(rendered.contains("Save"), "Save is available in Rendered");
+    assert!(
+        pane.harness
+            .ctx
+            .read_response(pane.harness.action_id(PreviewAction::Save))
+            .is_some(),
+        "Save is available in Rendered"
+    );
     assert!(pane.harness.pane.has_unsaved_edits());
     assert_eq!(
         fs::read_to_string(pane.root.join("notes.md")).unwrap(),

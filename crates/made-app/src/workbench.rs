@@ -78,6 +78,11 @@ const SHELL_ROOT_REVALIDATION_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Coalesce explorer watcher bursts before reading git status again.
 const GIT_STATUS_DEBOUNCE: Duration = Duration::from_millis(200);
+/// Extra backoff before retrying a transient local `git status` failure
+/// (e.g. `.git/index.lock` held while an agent commits).
+const GIT_STATUS_RETRY_BACKOFF: Duration = Duration::from_millis(300);
+/// Maximum automatic retries for consecutive transient `git status` failures.
+const GIT_STATUS_MAX_RETRIES: u8 = 2;
 /// Longest a remote TUI's clean exit waits for its last directory report to
 /// settle the explorer root before the shell is requested in the root as it is.
 const REMOTE_SHELL_SETTLE: Duration = Duration::from_secs(2);
@@ -5384,6 +5389,18 @@ impl Workbench {
         if let Some(delay) = self.reconnect_wake(now) {
             ctx.request_repaint_after(delay);
         }
+        // When a remote `GitChanged` push arrives inside `git_gap()`,
+        // `reconcile()` defers the refresh; schedule a wake for when the gap
+        // expires so the Repositories view updates without waiting for input.
+        if self.visible {
+            if let Some(delay) = self
+                .remote
+                .as_ref()
+                .and_then(|remote| remote.workspace.next_git_reconcile_in())
+            {
+                ctx.request_repaint_after(delay.max(crate::wake::MIN_WAKE_DELAY));
+            }
+        }
         // New remote output wakes the window itself when it arrives (paced
         // while the tab is shown, coalesced while hidden), so a frame that
         // consumed output asks for no other. Only output the pump left
@@ -6311,6 +6328,19 @@ impl Workbench {
             let Some(client) = remote.client.clone() else {
                 return;
             };
+            let _ = remote.workspace.expire(Instant::now());
+            remote.workspace.poll_branch_write(Instant::now());
+            remote.workspace.poll_sync(Instant::now());
+            // Notifications are primary; the safety net only runs while the
+            // tab is shown, and `reconcile` then reloads what it marked.
+            // A hidden tab only marks what changed: it reloads on being
+            // shown, so a background tab costs the server nothing per push.
+            // Run before draining `outbox` so commands enqueued by `expire`,
+            // `reconcile`, or sync polling are dispatched in the same frame.
+            if self.visible {
+                remote.workspace.refresh_safety_net(Instant::now());
+                let _ = remote.workspace.reconcile();
+            }
             while let Some(command) = remote.workspace.next_command() {
                 if remote.workspace.connection()
                     != crate::remote_workspace::ConnectionState::Connected
@@ -6384,17 +6414,6 @@ impl Workbench {
                         break;
                     }
                 }
-            }
-            let _ = remote.workspace.expire(Instant::now());
-            remote.workspace.poll_branch_write(Instant::now());
-            remote.workspace.poll_sync(Instant::now());
-            // Notifications are primary; the safety net only runs while the
-            // tab is shown, and `reconcile` then reloads what it marked.
-            // A hidden tab only marks what changed: it reloads on being
-            // shown, so a background tab costs the server nothing per push.
-            if self.visible {
-                remote.workspace.refresh_safety_net(Instant::now());
-                let _ = remote.workspace.reconcile();
             }
             let released = remote.workspace.take_released_streams();
             if !released.is_empty() {
@@ -8363,6 +8382,7 @@ impl Workbench {
     fn note_git_fs_activity(&mut self, now: Instant) {
         if self.is_git_repo() {
             self.git_status.dirty_at = Some(now);
+            self.git_status.consecutive_failures = 0;
         }
     }
 
@@ -8456,11 +8476,25 @@ impl Workbench {
                     self.git_status.submodules = result.submodules;
                     self.git_status.failed = false;
                     self.git_status.fresh = true;
+                    self.git_status.consecutive_failures = 0;
                     self.diag
                         .log_mut()
                         .record(LogLevel::Info, format!("git status: {count} change(s)"));
                 }
-                GitStatusRead::Failed { reason } | GitStatusRead::Unavailable { reason } => {
+                GitStatusRead::Failed { reason } => {
+                    if self.git_status.snapshot.is_none() {
+                        self.git_status.failed = true;
+                    }
+                    if self.git_status.consecutive_failures < GIT_STATUS_MAX_RETRIES {
+                        self.git_status.consecutive_failures += 1;
+                        self.git_status.dirty_at = Some(Instant::now() + GIT_STATUS_RETRY_BACKOFF);
+                    }
+                    self.diag.log_mut().record(
+                        LogLevel::Warn,
+                        format!("git status unavailable; explorer continues ({reason})"),
+                    );
+                }
+                GitStatusRead::Unavailable { reason } => {
                     if self.git_status.snapshot.is_none() {
                         self.git_status.failed = true;
                     }
@@ -9373,6 +9407,7 @@ struct GitStatusRuntime {
     attempted: bool,
     dirty_at: Option<Instant>,
     request_started_at: Option<Instant>,
+    consecutive_failures: u8,
     submodules: std::collections::BTreeSet<PathBuf>,
 }
 
@@ -9388,6 +9423,7 @@ impl Default for GitStatusRuntime {
             attempted: false,
             dirty_at: None,
             request_started_at: None,
+            consecutive_failures: 0,
             submodules: std::collections::BTreeSet::new(),
         }
     }

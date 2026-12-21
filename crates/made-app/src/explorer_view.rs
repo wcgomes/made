@@ -531,6 +531,14 @@ impl WatcherInstaller {
                 while let Ok(job) = job_rx.recv() {
                     let watcher = FsWatcher::new(&job.root, job.generation)
                         .map(|mut watcher| {
+                            // Linked git worktrees and subdirectories of a git
+                            // repository keep `.git` metadata outside `job.root`.
+                            // Watch those external git dirs too so commits and
+                            // ref updates still trigger git status refreshes.
+                            let external_git = external_git_watch_targets(watcher.root());
+                            if !external_git.is_empty() {
+                                let _ = watcher.watch_paths(&external_git);
+                            }
                             // The watcher's events reach the UI through its
                             // own queue; the window wakes for each.
                             watcher.set_wake(wake.callback());
@@ -568,6 +576,30 @@ impl WatcherInstaller {
         let (_result_tx, results) = mpsc::sync_channel::<WatcherResult>(1);
         Self { jobs, results }
     }
+}
+
+/// Returns git metadata directories outside `watched_root` that should be
+/// watched alongside it (for linked worktrees and repo subdirectories).
+fn external_git_watch_targets(watched_root: &Path) -> Vec<(PathBuf, bool)> {
+    let canonical_root =
+        std::fs::canonicalize(watched_root).unwrap_or_else(|_| watched_root.to_path_buf());
+    let Some(dirs) = made_remote::git::resolve_git_dirs(&canonical_root) else {
+        return Vec::new();
+    };
+    let mut targets = Vec::new();
+    let mut push_if_external = |path: PathBuf, recursive: bool| {
+        if !path.starts_with(&canonical_root) && !targets.iter().any(|(p, _)| p == &path) {
+            targets.push((path, recursive));
+        }
+    };
+    push_if_external(dirs.git_dir.clone(), false);
+    if dirs.common_dir != dirs.git_dir {
+        push_if_external(dirs.common_dir.clone(), false);
+    }
+    if let Some(refs) = made_remote::git::refs_directory(&dirs.common_dir) {
+        push_if_external(refs, true);
+    }
+    targets
 }
 
 /// What the file worker reads for one load.
@@ -3124,9 +3156,15 @@ impl ExplorerPane {
             return;
         }
         self.fs_activity = true;
+        let in_root = |path: &Path| {
+            self.root
+                .as_deref()
+                .is_some_and(|root| path == root || path.starts_with(root))
+        };
         if let Some(diff) = self.diff.as_ref() {
             // The file behind an open diff was written: read the diff again
-            // once the writing has settled.
+            // once the writing has settled. External `.git` events refresh the
+            // diff quietly via `git status` serial changes instead.
             let path = &diff.target().path;
             if events.iter().any(|event| {
                 event.kind == WatchEventKind::Rescan
@@ -3136,7 +3174,16 @@ impl ExplorerPane {
                 self.diff_dirty_at.get_or_insert_with(Instant::now);
             }
         }
-        self.apply_tree_events(events, log);
+        let tree_events: Vec<WatchEvent> = events
+            .into_iter()
+            .filter(|event| {
+                event.kind == WatchEventKind::Rescan
+                    || (in_root(&event.path) && event.old_path.as_deref().is_none_or(in_root))
+            })
+            .collect();
+        if !tree_events.is_empty() {
+            self.apply_tree_events(tree_events, log);
+        }
     }
 
     /// Applies typed filesystem events to the tree and reloads what they touch.
@@ -5498,25 +5545,21 @@ pub(crate) fn file_view_card_ui(
         )
         .then_some(*parts.mode)
     });
-    let label_state = file_view_label_state(
-        editable,
-        media.as_deref(),
-        state.document,
-        state.loading,
-        markup_mode,
-    );
+    let label_state =
+        file_view_label_state(editable, media.as_deref(), state.document, markup_mode);
     let mut result = PreviewCardResult::default();
     let card_rect = ui.available_rect_before_wrap();
     theme::paint_card(ui.painter(), card_rect, layout, theme::BG_CARD);
 
     let focus_response = ui.interact(card_rect, ids.focus, Sense::click());
-    let pressed_here = ui.ctx().input(|input| {
-        input.pointer.any_pressed()
-            && input
-                .pointer
-                .interact_pos()
-                .is_some_and(|pos| card_rect.contains(pos))
-    });
+    let pressed_here = !egui::Popup::is_any_open(ui.ctx())
+        && ui.ctx().input(|input| {
+            input.pointer.primary_pressed()
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|pos| card_rect.contains(pos))
+        });
     if interactive && (state.focus_pending || pressed_here) {
         focus_response.request_focus();
     }
@@ -5553,54 +5596,45 @@ pub(crate) fn file_view_card_ui(
             .max_rect(content)
             .layout(egui::Layout::right_to_left(Align::Center)),
     );
-    let close_action = theme::ghost_action_with(
+    let close_action = theme::icon_action_enabled(
         &mut right,
         ids.close,
+        theme::IconGlyph::Close,
         PreviewAction::Close.label(),
         false,
         layout.button_height,
         theme::BG_HEADER,
         has_path,
     );
-    close_action
-        .response
-        .on_hover_text("Close the preview and return to the live terminal");
     if close_action.activated {
         result.surface = PreviewUiAction::Close;
     }
     if editable {
-        let save_action = right
-            .add_enabled_ui(unsaved && interactive, |ui| {
-                theme::ghost_action_with(
-                    ui,
-                    all_ids.save,
-                    PreviewAction::Save.label(),
-                    false,
-                    layout.button_height,
-                    theme::BG_HEADER,
-                    unsaved,
-                )
-            })
-            .inner;
-        save_action
-            .response
-            .on_hover_text("Save the document to its file");
+        let save_enabled = unsaved && interactive;
+        let save_action = theme::icon_action_enabled(
+            &mut right,
+            all_ids.save,
+            theme::IconGlyph::Save,
+            PreviewAction::Save.label(),
+            false,
+            layout.button_height,
+            theme::BG_HEADER,
+            save_enabled,
+        );
         if save_action.activated && unsaved {
             result.save = true;
         }
     }
-    let refresh_action = theme::ghost_action_with(
+    let has_content = state.document.is_some() || media.is_some();
+    let refresh_action = theme::refresh_icon_action(
         &mut right,
         ids.refresh,
         PreviewAction::Refresh.label(),
-        false,
         layout.button_height,
         theme::BG_HEADER,
         has_path,
+        state.loading && has_content,
     );
-    refresh_action
-        .response
-        .on_hover_text("Re-read the selected file");
     if refresh_action.activated {
         result.refresh = true;
     }
@@ -5768,7 +5802,7 @@ pub(crate) fn file_view_card_ui(
         }
     }
 
-    if state.loading && markup_mode != Some(DocMode::Rendered) {
+    if state.loading && !has_content {
         body.horizontal(|ui| {
             ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT));
             ui.label(theme::body("Loading preview…"));
@@ -5806,12 +5840,55 @@ pub(crate) fn file_view_card_ui(
                     );
                 }
                 (None, Some(document)) => match file_view_mode(document, false) {
-                    FileViewMode::ReadOnly => preview_code_ui(&mut body, document),
-                    FileViewMode::Empty => preview_empty_card(&mut body, document, layout),
-                    _ => preview_state_card(&mut body, document, layout),
+                    FileViewMode::ReadOnly => preview_code_ui(
+                        &mut body,
+                        document,
+                        &focus_response,
+                        ids.focus.with("code-menu"),
+                        has_path,
+                        interactive,
+                        &mut result,
+                    ),
+                    FileViewMode::Empty => {
+                        preview_empty_card(&mut body, document, layout);
+                        file_view_surface_context_menu(
+                            &mut body,
+                            &focus_response,
+                            body_rect,
+                            ids.focus.with("surface-menu"),
+                            None,
+                            has_path,
+                            interactive,
+                            &mut result,
+                        );
+                    }
+                    _ => {
+                        preview_state_card(&mut body, document, layout);
+                        file_view_surface_context_menu(
+                            &mut body,
+                            &focus_response,
+                            body_rect,
+                            ids.focus.with("surface-menu"),
+                            None,
+                            has_path,
+                            interactive,
+                            &mut result,
+                        );
+                    }
                 },
                 (None, None) => {}
             }
+        } else {
+            file_view_surface_context_menu(
+                &mut body,
+                &focus_response,
+                body_rect,
+                ids.focus.with("media-menu"),
+                None,
+                has_path,
+                interactive,
+                &mut result,
+            );
         }
         return result;
     }
@@ -5834,7 +5911,19 @@ pub(crate) fn file_view_card_ui(
         }
     }
     match file_view_mode(document, editor.is_some()) {
-        FileViewMode::Message => preview_state_card(&mut body, document, layout),
+        FileViewMode::Message => {
+            preview_state_card(&mut body, document, layout);
+            file_view_surface_context_menu(
+                &mut body,
+                &focus_response,
+                body_rect,
+                ids.focus.with("surface-menu"),
+                None,
+                has_path,
+                interactive,
+                &mut result,
+            );
+        }
         FileViewMode::Editable => {
             if let Some(editor) = editor {
                 let rect = body.available_rect_before_wrap();
@@ -5850,8 +5939,28 @@ pub(crate) fn file_view_card_ui(
                 );
             }
         }
-        FileViewMode::Empty => preview_empty_card(&mut body, document, layout),
-        FileViewMode::ReadOnly => preview_code_ui(&mut body, document),
+        FileViewMode::Empty => {
+            preview_empty_card(&mut body, document, layout);
+            file_view_surface_context_menu(
+                &mut body,
+                &focus_response,
+                body_rect,
+                ids.focus.with("surface-menu"),
+                None,
+                has_path,
+                interactive,
+                &mut result,
+            );
+        }
+        FileViewMode::ReadOnly => preview_code_ui(
+            &mut body,
+            document,
+            &focus_response,
+            ids.focus.with("code-menu"),
+            has_path,
+            interactive,
+            &mut result,
+        ),
     }
     result
 }
@@ -5971,7 +6080,6 @@ fn file_view_label_state(
     editing: bool,
     media: Option<&MediaView>,
     document: Option<&PreviewDocument>,
-    loading: bool,
     markup_mode: Option<DocMode>,
 ) -> FileViewState {
     match markup_mode {
@@ -5988,7 +6096,6 @@ fn file_view_label_state(
     }
     match document {
         None => FileViewState::Loading,
-        Some(_) if loading => FileViewState::Loading,
         Some(document) => match file_view_mode(document, editing) {
             FileViewMode::Editable => FileViewState::Text { editing: true },
             FileViewMode::Message => FileViewState::Message,
@@ -6643,7 +6750,94 @@ fn preview_empty_card(ui: &mut Ui, document: &PreviewDocument, _layout: &theme::
         });
 }
 
-fn preview_code_ui(ui: &mut Ui, document: &PreviewDocument) {
+#[allow(clippy::too_many_arguments)]
+fn file_view_surface_context_menu(
+    ui: &mut Ui,
+    anchor_response: &egui::Response,
+    rect: egui::Rect,
+    id: egui::Id,
+    document: Option<&PreviewDocument>,
+    has_path: bool,
+    interactive: bool,
+    result: &mut PreviewCardResult,
+) {
+    let keyboard = interactive
+        && anchor_response.has_focus()
+        && ui.ctx().input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Menu,
+                        pressed: true,
+                        ..
+                    } | egui::Event::Key {
+                        key: egui::Key::F10,
+                        pressed: true,
+                        modifiers: egui::Modifiers { shift: true, .. },
+                        ..
+                    }
+                )
+            })
+        });
+    let pointer = interactive
+        && ui.rect_contains_pointer(rect)
+        && ui.ctx().input(|input| input.pointer.secondary_clicked());
+    let popup_id = id.with("popup");
+    let from_keyboard_id = popup_id.with("keyboard");
+    if keyboard || pointer {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(from_keyboard_id, keyboard && !pointer));
+    }
+    let anchored_to_widget = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(from_keyboard_id))
+        .unwrap_or(false);
+    let popup = egui::Popup::menu(anchor_response)
+        .id(popup_id)
+        .open_memory((keyboard || pointer).then_some(egui::SetOpenCommand::Bool(true)));
+    let popup = if anchored_to_widget {
+        popup.anchor(rect)
+    } else {
+        popup.at_pointer_fixed()
+    };
+    popup.show(|ui| {
+        ui.set_min_width(148.0);
+        if let Some(doc) = document {
+            let copy_all = theme::context_menu_action(
+                ui,
+                popup_id.with("copy-all"),
+                "Copy All",
+                !doc.lines.is_empty(),
+            );
+            if copy_all.activated {
+                ui.ctx().copy_text(document_text(doc));
+                ui.close();
+            }
+        }
+        let copy_path =
+            theme::context_menu_action(ui, popup_id.with("copy-path"), "Copy Path", has_path);
+        if copy_path.activated {
+            result.copy_path = true;
+            ui.close();
+        }
+        let refresh = theme::context_menu_action(ui, popup_id.with("refresh"), "Refresh", has_path);
+        if refresh.activated {
+            result.refresh = true;
+            ui.close();
+        }
+    });
+}
+
+fn preview_code_ui(
+    ui: &mut Ui,
+    document: &PreviewDocument,
+    anchor_response: &egui::Response,
+    menu_id: egui::Id,
+    has_path: bool,
+    interactive: bool,
+    result: &mut PreviewCardResult,
+) {
     let body_rect = ui.available_rect_before_wrap();
     if body_rect.width() <= GUTTER_WIDTH || body_rect.height() <= 0.0 {
         return;
@@ -6755,6 +6949,16 @@ fn preview_code_ui(ui: &mut Ui, document: &PreviewDocument) {
             theme::TEXT_TERTIARY,
         );
     }
+    file_view_surface_context_menu(
+        ui,
+        anchor_response,
+        code_rect,
+        menu_id,
+        Some(document),
+        has_path,
+        interactive,
+        result,
+    );
 }
 
 fn preview_kind_heading(kind: PreviewKind) -> &'static str {
@@ -11274,6 +11478,8 @@ mod tests {
             )),
             ..Default::default()
         };
+        let refresh_id = egui::Id::unique("remote-preview-refresh");
+        let close_id = egui::Id::unique("remote-preview-close");
         let mut output = ctx.run_ui(raw, |ui| {
             let _ = preview_card_ui(
                 ui,
@@ -11287,25 +11493,19 @@ mod tests {
                 },
                 PreviewCardIds {
                     focus: egui::Id::unique("remote-preview-focus"),
-                    close: egui::Id::unique("remote-preview-close"),
-                    refresh: egui::Id::unique("remote-preview-refresh"),
+                    close: close_id,
+                    refresh: refresh_id,
                 },
                 &layout,
             );
         });
         output.textures_delta.clear();
         let text = output_text(&output);
-        for expected in [
-            "PREVIEW",
-            "README.md",
-            "read-only",
-            "Refresh",
-            "Close",
-            "1",
-            "PlantSuite",
-        ] {
+        for expected in ["PREVIEW", "README.md", "read-only", "1", "PlantSuite"] {
             assert!(text.contains(expected), "missing {expected:?} in {text:?}");
         }
+        assert!(ctx.read_response(refresh_id).is_some());
+        assert!(ctx.read_response(close_id).is_some());
         for retired in ["Terminal", "updated", "ago"] {
             assert!(
                 !text.contains(retired),
@@ -11317,8 +11517,8 @@ mod tests {
             "preview must not paint SSH chrome: {text:?}"
         );
     }
-    /// The document stays as it is, and after a second a mark in the thin row
-    /// says that it is being read.
+    /// Refreshing an already-loaded document spins the header Refresh icon and
+    /// never shifts body content in Rendered or Source mode.
     #[test]
     fn a_document_read_again_for_long_has_a_mark_and_nothing_moves() {
         let text = "# Title\n\nSome words.\n";
@@ -11333,7 +11533,6 @@ mod tests {
         view.set_debounce(std::time::Duration::ZERO);
         view.set_source(text, RootGeneration::INITIAL);
         let mut mode = DocMode::Rendered;
-        // Whether the mark shows at a time, and every text and where it is.
         let mut frame = |time: f64, loading: bool, mode: &mut DocMode| {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -11387,12 +11586,11 @@ mod tests {
                 }
             }
             let wake = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-            let mark = ctx.read_response(focus.with("reading"));
-            (mark.map(|mark| mark.rect), texts, wake)
+            (texts, wake)
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while !frame(0.0, false, &mut mode)
-            .1
+            .0
             .iter()
             .any(|(text, _)| text == "Title")
         {
@@ -11400,44 +11598,26 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         frame(0.1, false, &mut mode);
-        let (mark, before, _) = frame(0.2, false, &mut mode);
-        assert_eq!(mark, None);
-        // `read_response` answers for the frame just run and the one before it,
-        // so each state gets two frames.
-        for (time, shown) in [
-            (10.0, false),
-            (10.5, false),
-            (10.9, false),
-            (11.1, true),
-            (40.0, true),
-        ] {
-            frame(time, true, &mut mode);
-            let (mark, texts, wake) = frame(time + 0.01, true, &mut mode);
-            assert_eq!(mark.is_some(), shown, "at {time}");
-            assert_eq!(texts, before, "at {time}: nothing moves");
-            // Something paints it when its time comes.
-            assert!(wake <= std::time::Duration::from_secs(1), "{wake:?}");
-            if let Some(mark) = mark {
-                let info = texts.iter().find(|(text, _)| text.contains("Markdown"));
-                let info = info.expect("the info text").1;
-                assert!(
-                    mark.right() <= info.x && mark.left() >= 0.0,
-                    "{mark:?} {info:?}"
-                );
-            }
-        }
-        // It is gone when that is over, and the next time counts anew.
-        for (time, loading) in [(41.0, false), (42.0, true), (42.9, true)] {
-            frame(time, loading, &mut mode);
-            let (mark, texts, _) = frame(time + 0.01, loading, &mut mode);
-            assert_eq!((mark, &texts), (None, &before), "at {time}");
-        }
-        frame(43.1, true, &mut mode);
-        assert!(frame(43.11, true, &mut mode).0.is_some());
-        // The source has its own line for that.
+        let (before_rendered, _) = frame(0.2, false, &mut mode);
+        let (loading_rendered, wake) = frame(1.0, true, &mut mode);
+        assert_eq!(loading_rendered, before_rendered, "Rendered must not move");
+        assert!(wake <= std::time::Duration::from_secs(1), "{wake:?}");
+
         mode = DocMode::Source;
-        frame(50.0, true, &mut mode);
-        assert!(frame(50.01, true, &mut mode).0.is_none());
+        frame(2.0, false, &mut mode);
+        let (before_source, _) = frame(2.1, false, &mut mode);
+        let (loading_source, wake_source) = frame(2.5, true, &mut mode);
+        assert_eq!(loading_source, before_source, "Source must not move");
+        assert!(
+            !loading_source
+                .iter()
+                .any(|(t, _)| t.contains("Loading preview")),
+            "must not insert Loading preview row when content is shown"
+        );
+        assert!(
+            wake_source <= std::time::Duration::from_secs(1),
+            "{wake_source:?}"
+        );
     }
 
     #[test]
@@ -11952,5 +12132,60 @@ mod tests {
         assert_eq!(document.text(), "alpha\nmine");
         assert!(document.is_modified());
         assert!(pane.save_in_flight());
+    }
+
+    #[test]
+    fn external_git_watch_targets_finds_git_dirs_for_repo_subdirectory_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(temp.path()).unwrap();
+        let git_dir = repo.join(".git");
+        let refs_dir = git_dir.join("refs");
+        let subdir = repo.join("crates").join("app");
+        std::fs::create_dir_all(&refs_dir).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        assert!(
+            external_git_watch_targets(&repo).is_empty(),
+            "repo root already watches its own .git directory recursively"
+        );
+
+        let targets = external_git_watch_targets(&subdir);
+        assert!(
+            targets.contains(&(git_dir.clone(), false)),
+            "subdirectory must watch ancestor .git dir: {targets:?}"
+        );
+        assert!(
+            targets.contains(&(refs_dir.clone(), true)),
+            "subdirectory must watch ancestor .git/refs recursively: {targets:?}"
+        );
+
+        // Linked worktree: `.git` is a file pointing to `<common>/worktrees/wt`
+        // outside the worktree root.
+        let wt_git_dir = git_dir.join("worktrees").join("wt");
+        let wt_root = temp.path().join("linked-wt");
+        std::fs::create_dir_all(&wt_git_dir).unwrap();
+        std::fs::write(wt_git_dir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_git_dir.join("HEAD"), "ref: refs/heads/wt\n").unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::fs::write(
+            wt_root.join(".git"),
+            format!("gitdir: {}\n", wt_git_dir.display()),
+        )
+        .unwrap();
+
+        let wt_targets = external_git_watch_targets(&wt_root);
+        assert!(
+            wt_targets.contains(&(wt_git_dir, false)),
+            "linked worktree must watch its gitdir: {wt_targets:?}"
+        );
+        assert!(
+            wt_targets.contains(&(git_dir, false)),
+            "linked worktree must watch common gitdir: {wt_targets:?}"
+        );
+        assert!(
+            wt_targets.contains(&(refs_dir, true)),
+            "linked worktree must watch common refs recursively: {wt_targets:?}"
+        );
     }
 }

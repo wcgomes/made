@@ -47,7 +47,7 @@ fn only_opencode_grok_and_claude_code_are_offered() {
     assert_eq!(
         rows,
         [
-            ("antigravity-cli", "Antigravity CLI"),
+            ("antigravity-cli", "Antigravity"),
             ("claude-code", "Claude Code"),
             ("grok-build", "Grok Build"),
             ("opencode-v2", "OpenCode v2"),

@@ -57,9 +57,9 @@ pub(crate) struct AntigravityDiagnosticsInputs<'a> {
 /// Compute the exact Antigravity CLI diagnostics row per spec.
 pub(crate) fn diagnostics_row(inputs: &AntigravityDiagnosticsInputs<'_>) -> RowReport {
     use DiagnosticsPill::{Degraded, Inactive, Ready};
-    const HOOKS: &str = "Antigravity CLI session-status hooks are unavailable.";
+    const HOOKS: &str = "Antigravity session-status hooks are unavailable.";
     const REMOTE_DISCLOSURE: &str =
-        "Plugin hooks apply only to Antigravity CLI sessions started after the install.";
+        "Plugin hooks apply only to Antigravity sessions started after the install.";
     let awaiting_status = inputs.live_at_attach
         && inputs.live_session
         && !inputs.protocol_observed
@@ -69,21 +69,21 @@ pub(crate) fn diagnostics_row(inputs: &AntigravityDiagnosticsInputs<'_>) -> RowR
     let waiting = !inputs.live_session || !inputs.protocol_observed;
 
     match inputs.phase {
-        AntigravityPhase::Checking => RowReport::new(Inactive, "Checking for Antigravity CLI."),
-        AntigravityPhase::NotOnPath => RowReport::new(Inactive, "Antigravity CLI is not on PATH."),
+        AntigravityPhase::Checking => RowReport::new(Inactive, "Checking for Antigravity."),
+        AntigravityPhase::NotOnPath => RowReport::new(Inactive, "Antigravity is not on PATH."),
         _ if inputs.remote && inputs.remote_transport_down => {
-            RowReport::new(Inactive, "Antigravity CLI remote status unavailable.")
+            RowReport::new(Inactive, "Antigravity remote status unavailable.")
         }
         AntigravityPhase::Installing => {
             if inputs.remote {
                 RowReport {
                     pill: Inactive,
                     sentence: Cow::Owned(format!(
-                        "Installing Antigravity CLI hooks. {REMOTE_DISCLOSURE}"
+                        "Installing Antigravity hooks. {REMOTE_DISCLOSURE}"
                     )),
                 }
             } else {
-                RowReport::new(Inactive, "Installing Antigravity CLI hooks.")
+                RowReport::new(Inactive, "Installing Antigravity hooks.")
             }
         }
         _ if inputs.remote && inputs.remote_install_failed_reason.is_some() => {
@@ -93,34 +93,34 @@ pub(crate) fn diagnostics_row(inputs: &AntigravityDiagnosticsInputs<'_>) -> RowR
             RowReport {
                 pill: Degraded,
                 sentence: Cow::Owned(format!(
-                    "Antigravity CLI session-status hooks are unavailable ({reason})."
+                    "Antigravity session-status hooks are unavailable ({reason})."
                 )),
             }
         }
         AntigravityPhase::Unavailable => RowReport::new(Degraded, HOOKS),
         _ if inputs.plugin_missing => RowReport::new(Degraded, HOOKS),
-        _ if !inputs.present => RowReport::new(Inactive, "Antigravity CLI is not running."),
+        _ if !inputs.present => RowReport::new(Inactive, "Antigravity is not running."),
         _ if awaiting_status => RowReport::new(
             Inactive,
-            "Waiting for Antigravity CLI status; it appears after the next interaction.",
+            "Waiting for Antigravity status; it appears after the next interaction.",
         ),
         _ if waiting && inputs.present_for < ANTIGRAVITY_GRACE => {
-            RowReport::new(Inactive, "Antigravity CLI is starting.")
+            RowReport::new(Inactive, "Antigravity is starting.")
         }
         _ if !inputs.live_session => RowReport::new(Degraded, HOOKS),
         _ if !inputs.protocol_observed => {
-            RowReport::new(Degraded, "Antigravity CLI status protocol is unavailable.")
+            RowReport::new(Degraded, "Antigravity status protocol is unavailable.")
         }
         _ => {
             if inputs.remote {
                 RowReport {
                     pill: Ready,
                     sentence: Cow::Owned(format!(
-                        "Antigravity CLI session follow is ready. {REMOTE_DISCLOSURE}"
+                        "Antigravity session follow is ready. {REMOTE_DISCLOSURE}"
                     )),
                 }
             } else {
-                RowReport::new(Ready, "Antigravity CLI session follow is ready.")
+                RowReport::new(Ready, "Antigravity session follow is ready.")
             }
         }
     }
@@ -250,18 +250,18 @@ mod tests {
             diagnostics_row(&inp),
             RowReport::new(
                 DiagnosticsPill::Ready,
-                "Antigravity CLI session follow is ready."
+                "Antigravity session follow is ready."
             )
         );
         inp.remote = true;
         assert_eq!(
             diagnostics_row(&inp).sentence,
-            "Antigravity CLI session follow is ready. Plugin hooks apply only to Antigravity CLI sessions started after the install."
+            "Antigravity session follow is ready. Plugin hooks apply only to Antigravity sessions started after the install."
         );
         inp.phase = AntigravityPhase::Installing;
         assert_eq!(
             diagnostics_row(&inp).sentence,
-            "Installing Antigravity CLI hooks. Plugin hooks apply only to Antigravity CLI sessions started after the install."
+            "Installing Antigravity hooks. Plugin hooks apply only to Antigravity sessions started after the install."
         );
         inp.phase = AntigravityPhase::Installed;
         inp.remote_install_failed_reason = Some("timeout");
@@ -269,19 +269,19 @@ mod tests {
         assert_eq!(failed.pill, DiagnosticsPill::Degraded);
         assert_eq!(
             failed.sentence,
-            "Antigravity CLI session-status hooks are unavailable (timeout)."
+            "Antigravity session-status hooks are unavailable (timeout)."
         );
         inp.remote_install_failed_reason = None;
         inp.protocol_observed = false;
         inp.live_at_attach = true;
         assert_eq!(
             diagnostics_row(&inp).sentence,
-            "Waiting for Antigravity CLI status; it appears after the next interaction."
+            "Waiting for Antigravity status; it appears after the next interaction."
         );
         inp.hook_event_age = Some(ANTIGRAVITY_GRACE);
         assert_eq!(
             diagnostics_row(&inp).sentence,
-            "Antigravity CLI status protocol is unavailable."
+            "Antigravity status protocol is unavailable."
         );
     }
 }

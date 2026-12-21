@@ -3379,11 +3379,9 @@ fn workspace_tab_info(id: WorkspaceId, workbench: &Workbench) -> WorkspaceTabInf
     }
 }
 
-/// The tooltip of a workspace tab: a branded tab names its session and the
-/// sessions' summary and never the path; an unbranded tab with sessions shows
-/// the summary, and one without shows its path.
-fn workspace_tab_tooltip(tab: &WorkspaceTabInfo, summary: Option<&str>) -> Option<String> {
-    let content = match &tab.brand {
+/// The content line of a workspace tab's tooltip, without any SSH host prefix.
+fn workspace_tab_tooltip_content(tab: &WorkspaceTabInfo, summary: Option<&str>) -> Option<String> {
+    match &tab.brand {
         Some(TabBrand {
             title: Some(title), ..
         }) => Some(match summary {
@@ -3396,7 +3394,14 @@ fn workspace_tab_tooltip(tab: &WorkspaceTabInfo, summary: Option<&str>) -> Optio
             Some(path) => sanitize_display(path, 900),
             None => sanitize_display(&tab.path.display().to_string(), 900),
         }),
-    };
+    }
+}
+
+/// The tooltip of a workspace tab: a branded tab names its session and the
+/// sessions' summary and never the path; an unbranded tab with sessions shows
+/// the summary, and one without shows its path.
+fn workspace_tab_tooltip(tab: &WorkspaceTabInfo, summary: Option<&str>) -> Option<String> {
+    let content = workspace_tab_tooltip_content(tab, summary);
     // An SSH tab names its host first.
     match &tab.ssh {
         Some(host) => {
@@ -3411,6 +3416,61 @@ fn workspace_tab_tooltip(tab: &WorkspaceTabInfo, summary: Option<&str>) -> Optio
             })
         }
         None => content,
+    }
+}
+
+fn tooltip_bold_font(ctx: &egui::Context, size: f32) -> FontId {
+    let bold = crate::render::document_font(size, true, false);
+    if ctx.fonts(|fonts| fonts.families().contains(&bold.family)) {
+        bold
+    } else {
+        FontId::proportional(size)
+    }
+}
+
+fn append_ssh_tooltip_header(job: &mut egui::text::LayoutJob, ctx: &egui::Context, host: &TabHost) {
+    let bold = tooltip_bold_font(ctx, 12.0);
+    let regular = FontId::proportional(12.0);
+    job.append(
+        "SSH: ",
+        0.0,
+        egui::TextFormat::simple(bold.clone(), theme::ACCENT),
+    );
+    job.append(
+        &sanitize_display(&host.name, 128),
+        0.0,
+        egui::TextFormat::simple(bold, theme::TEXT_PRIMARY),
+    );
+    job.append(
+        &format!(" ({})", sanitize_display(&host.address, 300)),
+        0.0,
+        egui::TextFormat::simple(regular, theme::TEXT_TERTIARY),
+    );
+}
+
+fn workspace_tab_tooltip_job(
+    ctx: &egui::Context,
+    tab: &WorkspaceTabInfo,
+    summary: Option<&str>,
+) -> Option<egui::text::LayoutJob> {
+    let content = workspace_tab_tooltip_content(tab, summary);
+    let regular = FontId::proportional(12.0);
+    match &tab.ssh {
+        Some(host) => {
+            let mut job = egui::text::LayoutJob::default();
+            append_ssh_tooltip_header(&mut job, ctx, host);
+            if let Some(content) = content {
+                job.append(
+                    &format!("\n{content}"),
+                    0.0,
+                    egui::TextFormat::simple(regular, theme::TEXT_SECONDARY),
+                );
+            }
+            Some(job)
+        }
+        None => content.map(|content| {
+            egui::text::LayoutJob::simple(content, regular, theme::TEXT_SECONDARY, f32::INFINITY)
+        }),
     }
 }
 
@@ -5296,11 +5356,41 @@ fn keyboard_activation(ui: &Ui, response: &egui::Response) -> bool {
 
 /// The tooltip of a member icon: the member's label, its session summary, then
 /// the lines its plain tab tooltip shows, without the summary again.
-fn member_icon_tooltip(tab: &WorkspaceTabInfo, summary: Option<&str>) -> String {
-    let mut lines = vec![sanitize_display(&tab.label, 80)];
-    lines.extend(summary.map(str::to_owned));
-    lines.extend(workspace_tab_tooltip(tab, None));
-    lines.join("\n")
+fn member_icon_tooltip_job(
+    ctx: &egui::Context,
+    tab: &WorkspaceTabInfo,
+    summary: Option<&str>,
+) -> egui::text::LayoutJob {
+    let regular = FontId::proportional(12.0);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &sanitize_display(&tab.label, 80),
+        0.0,
+        egui::TextFormat::simple(regular.clone(), theme::TEXT_PRIMARY),
+    );
+    if let Some(summary) = summary {
+        job.append(
+            &format!("\n{summary}"),
+            0.0,
+            egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
+        );
+    }
+    if let Some(host) = &tab.ssh {
+        job.append(
+            "\n",
+            0.0,
+            egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
+        );
+        append_ssh_tooltip_header(&mut job, ctx, host);
+    }
+    if let Some(content) = workspace_tab_tooltip_content(tab, None) {
+        job.append(
+            &format!("\n{content}"),
+            0.0,
+            egui::TextFormat::simple(regular, theme::TEXT_SECONDARY),
+        );
+    }
+    job
 }
 
 /// One member icon of a group tab: a 24px-high target around the member's
@@ -5383,7 +5473,8 @@ fn member_icon_ui(
         }
     }
     tab_context_menu(&response, tab, Some(group), frame);
-    response.on_hover_text(member_icon_tooltip(tab, summary.as_deref()));
+    let tooltip = member_icon_tooltip_job(ui.ctx(), tab, summary.as_deref());
+    response.on_hover_text(tooltip);
 }
 
 fn paint_workspace_tab_session_dots(
@@ -5656,7 +5747,7 @@ fn workspace_tab_ui(
     ui.set_opacity(outer_opacity);
     // A branded tab omits the workspace path. With no sessions the summary is
     // empty, so the tab has no parent tooltip.
-    let tooltip = workspace_tab_tooltip(tab, session_summary.as_deref());
+    let tooltip = workspace_tab_tooltip_job(ui.ctx(), tab, session_summary.as_deref());
     let tab_response = if close_hovered {
         response
     } else if let Some(tooltip) = tooltip {
@@ -9901,6 +9992,41 @@ mod tests {
         tab.note_shell_prompt();
         assert!(!tab.present());
         assert_eq!(tab.tooltip_title(Some("Remote title")), "Claude Code");
+    }
+
+    #[test]
+    fn ssh_tab_tooltip_job_highlights_ssh_prefix_and_server_name() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let tab = WorkspaceTabInfo {
+            id: WorkspaceId(1),
+            label: "app".to_owned(),
+            path: std::path::PathBuf::from("/srv/app"),
+            remote_path: Some("/srv/app".to_owned()),
+            ssh: Some(TabHost {
+                name: "prod".to_owned(),
+                address: "deploy@prod.example.org:2222".to_owned(),
+                state: None,
+            }),
+            brand: None,
+            sessions: Vec::new(),
+            launch_kinds: Vec::new(),
+        };
+        let mut job = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            job = workspace_tab_tooltip_job(ui.ctx(), &tab, None);
+        });
+        output.textures_delta.clear();
+        let job = job.expect("ssh tooltip");
+        assert_eq!(
+            job.text,
+            "SSH: prod (deploy@prod.example.org:2222)\n/srv/app"
+        );
+        assert!(job.sections.len() >= 4);
+        assert_eq!(job.sections[0].format.color, theme::ACCENT);
+        assert_eq!(job.sections[1].format.color, theme::TEXT_PRIMARY);
+        assert_eq!(job.sections[2].format.color, theme::TEXT_TERTIARY);
+        assert_eq!(job.sections[3].format.color, theme::TEXT_SECONDARY);
     }
 
     #[test]

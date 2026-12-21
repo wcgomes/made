@@ -1180,11 +1180,16 @@ impl RenderedView {
             self.keyboard_nav = false;
         }
         self.note_press(ui, surface.contains_pointer() && params.interactive);
+        let popup_id = focus_id.with("made-rendered-menu");
+        let menu_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+        if menu_open && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            egui::Popup::close_id(ui.ctx(), popup_id);
+        }
         let focused = ui.memory(|memory| memory.has_focus(focus_id));
         // While something over the view owns the keyboard, focus left on it is
         // not held there.
         if focused {
-            let held = params.interactive;
+            let held = params.interactive && !menu_open;
             ui.memory_mut(|memory| {
                 memory.set_focus_lock_filter(
                     focus_id,
@@ -1192,7 +1197,7 @@ impl RenderedView {
                         horizontal_arrows: false,
                         vertical_arrows: held,
                         tab: held,
-                        escape: held,
+                        escape: params.interactive,
                     },
                 );
             });
@@ -1218,7 +1223,7 @@ impl RenderedView {
             return output;
         };
         self.activation = None;
-        if focused && params.interactive {
+        if focused && params.interactive && !menu_open {
             self.keyboard(ui, &content.flow, &mut output);
         }
         self.stats = RenderStats::default();
@@ -1237,6 +1242,7 @@ impl RenderedView {
             theme::paint_inside_focus_ring(ui.painter(), outer, CornerRadius::ZERO);
         }
         if params.interactive {
+            self.context_menu(ui, &surface, &content.flow);
             self.pointer(ui, outer, surface);
         }
         if let Some(target) = self.activation.take() {
@@ -1404,6 +1410,9 @@ impl RenderedView {
         }
         if activate {
             self.activation = self.focus;
+        }
+        if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::A)) {
+            self.select_all();
         }
         if self.selection.is_some() {
             let copy = ui.input_mut(|input| {
@@ -1594,6 +1603,115 @@ impl RenderedView {
             }
             (text, cell) = (inner.texts.end, inner.cells_end);
         }
+    }
+
+    fn visible_text_bounds(&self, flow: &Flow) -> Option<(TextPos, TextPos)> {
+        let mut first: Option<TextPos> = None;
+        let mut last: Option<TextPos> = None;
+        let mut row = (!flow.rows.is_empty()).then_some(0_u32);
+        while let Some(index) = row {
+            let shown = &flow.rows[index as usize];
+            let mut part = 0;
+            self.row_texts(flow, shown, &mut part, "", &mut |part, _, text| {
+                let len = text.chars().count();
+                if len > 0 {
+                    if first.is_none() {
+                        first = Some(TextPos {
+                            row: index,
+                            part,
+                            at: 0,
+                        });
+                    }
+                    last = Some(TextPos {
+                        row: index,
+                        part,
+                        at: len,
+                    });
+                }
+            });
+            row = self.next_row(flow, index);
+        }
+        match (first, last) {
+            (Some(anchor), Some(head)) if anchor != head => Some((anchor, head)),
+            _ => None,
+        }
+    }
+
+    /// Selects all visible text in the rendered document.
+    pub fn select_all(&mut self) {
+        let Some(content) = self.content.as_ref() else {
+            return;
+        };
+        if let Some((anchor, head)) = self.visible_text_bounds(&content.flow) {
+            self.selection = Some(Selection { anchor, head });
+        }
+    }
+
+    fn context_menu(&mut self, ui: &Ui, surface: &egui::Response, flow: &Flow) {
+        let keyboard = surface.has_focus()
+            && ui.ctx().input(|input| {
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Key::Menu,
+                            pressed: true,
+                            ..
+                        } | egui::Event::Key {
+                            key: Key::F10,
+                            pressed: true,
+                            modifiers: Modifiers { shift: true, .. },
+                            ..
+                        }
+                    )
+                })
+            });
+        let pointer = surface.secondary_clicked();
+        let popup_id = surface.id.with("made-rendered-menu");
+        let from_keyboard_id = popup_id.with("keyboard");
+        if keyboard || pointer {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(from_keyboard_id, keyboard && !pointer));
+        }
+        let anchored_to_widget = ui
+            .ctx()
+            .data(|data| data.get_temp::<bool>(from_keyboard_id))
+            .unwrap_or(false);
+        let popup = egui::Popup::menu(surface)
+            .id(popup_id)
+            .open_memory((keyboard || pointer).then_some(egui::SetOpenCommand::Bool(true)));
+        let popup = if anchored_to_widget {
+            popup.anchor(surface.rect)
+        } else {
+            popup.at_pointer_fixed()
+        };
+        popup.show(|ui| {
+            ui.set_min_width(148.0);
+            let selected = self.selected_text();
+            let copy =
+                theme::context_menu_action(ui, popup_id.with("copy"), "Copy", selected.is_some());
+            if copy.activated {
+                if let Some(text) = selected {
+                    ui.ctx().copy_text(text);
+                }
+                ui.ctx()
+                    .memory_mut(|memory| memory.request_focus(surface.id));
+                ui.close();
+            }
+            let has_selectable = self.visible_text_bounds(flow).is_some();
+            let select_all = theme::context_menu_action(
+                ui,
+                popup_id.with("select-all"),
+                "Select All",
+                has_selectable,
+            );
+            if select_all.activated {
+                self.select_all();
+                ui.ctx()
+                    .memory_mut(|memory| memory.request_focus(surface.id));
+                ui.close();
+            }
+        });
     }
 
     /// The selected text, as copied.
