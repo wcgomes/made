@@ -3184,6 +3184,68 @@ pub fn ssh_tab_badge_center(icon_rect: egui::Rect) -> egui::Pos2 {
     icon_rect.max - egui::vec2(3.5, 3.5)
 }
 
+/// Center of the session/agent status dot on a collapsed member icon: the
+/// top-right corner of the 16×16 leading icon, inside the 20×20 hover fill and
+/// clear of the bottom-right SSH host badge.
+pub fn member_status_dot_center(icon_rect: egui::Rect) -> egui::Pos2 {
+    egui::pos2(icon_rect.right() - 1.5, icon_rect.top() + 1.5)
+}
+
+/// Highest-priority activity across a collapsed member's sessions:
+/// `Attention` > `Busy` > `Idle`.
+fn member_icon_session_status(sessions: &[SessionActivity]) -> Option<SessionActivity> {
+    let mut best = None;
+    for activity in sessions {
+        match activity {
+            SessionActivity::Attention => return Some(SessionActivity::Attention),
+            SessionActivity::Busy => best = Some(SessionActivity::Busy),
+            SessionActivity::Idle => {
+                best.get_or_insert(SessionActivity::Idle);
+            }
+        }
+    }
+    best
+}
+
+/// Paint the summarized session/agent status dot with a cutout ring at the
+/// top-right corner of a collapsed member icon, without allocating extra width.
+fn paint_member_icon_status_dot(
+    ui: &mut Ui,
+    icon_rect: egui::Rect,
+    sessions: &[SessionActivity],
+    cutout: Color32,
+) {
+    let Some(activity) = member_icon_session_status(sessions) else {
+        return;
+    };
+    let center = member_status_dot_center(icon_rect);
+    ui.painter()
+        .circle_filled(center, WORKSPACE_TAB_STATUS_DOT_RADIUS + 1.0, cutout);
+    match activity {
+        SessionActivity::Idle => {
+            ui.painter().circle_filled(
+                center,
+                WORKSPACE_TAB_STATUS_DOT_RADIUS,
+                theme::TEXT_TERTIARY,
+            );
+        }
+        SessionActivity::Attention => {
+            ui.painter()
+                .circle_filled(center, WORKSPACE_TAB_STATUS_DOT_RADIUS, theme::WARNING);
+        }
+        SessionActivity::Busy => {
+            let [r, g, b, _] = theme::ACCENT.to_srgba_unmultiplied();
+            let alpha = workspace_busy_status_alpha(ui.input(|input| input.time));
+            ui.painter().circle_filled(
+                center,
+                WORKSPACE_TAB_STATUS_DOT_RADIUS,
+                Color32::from_rgba_unmultiplied(r, g, b, alpha),
+            );
+            ui.request_repaint();
+        }
+    }
+}
+
 /// The SSH host a workspace tab is bound to.
 struct TabHost {
     /// Saved display name.
@@ -4993,6 +5055,12 @@ fn paint_drag_ghost(
                 theme::inactive_tab_text(),
                 theme::BG_TAB_SELECTED,
             );
+            paint_member_icon_status_dot(
+                &mut ui,
+                icon_rect,
+                &face.tab.sessions,
+                theme::BG_TAB_SELECTED,
+            );
         } else {
             paint_file_tab_leading(
                 &ui,
@@ -5019,6 +5087,7 @@ fn paint_drag_ghost(
             theme::inactive_tab_text(),
             theme::BG_TAB_SELECTED,
         );
+        paint_member_icon_status_dot(&mut ui, icon_rect, &icon.sessions, theme::BG_TAB_SELECTED);
         x += face.slot;
     }
 }
@@ -5107,6 +5176,7 @@ fn paint_group_preview(
         let icon =
             egui::Rect::from_center_size(cell.center(), egui::Vec2::splat(WORKSPACE_TAB_ICON_SIZE));
         paint_tab_leading(&ui, icon, tab, theme::TEXT_PRIMARY, theme::ACCENT_TINT);
+        paint_member_icon_status_dot(&mut ui, icon, &tab.sessions, theme::ACCENT_TINT);
         x += slot;
     }
 }
@@ -5473,7 +5543,7 @@ fn coupled_companion_icon_ui(
     if hovered {
         ui.painter()
             .rect_filled(fill, CornerRadius::same(4), backdrop);
-        // The SSH badge's cutout ring stays inside the fill it matches.
+        // The badge and status-dot cutout rings stay inside the fill they match.
         ui.set_clip_rect(outer_clip.intersect(fill));
     }
     let icon_rect =
@@ -5481,6 +5551,7 @@ fn coupled_companion_icon_ui(
     let color = theme::inactive_tab_text();
     if file.focused {
         paint_tab_leading(ui, icon_rect, tab, color, backdrop);
+        paint_member_icon_status_dot(ui, icon_rect, &tab.sessions, backdrop);
         ui.set_clip_rect(outer_clip);
         let summary = sessions_summary(&tab.sessions);
         response.widget_info(|| {
@@ -5777,12 +5848,13 @@ fn member_icon_ui(
     if hovered {
         ui.painter()
             .rect_filled(fill, CornerRadius::same(4), behind);
-        // The SSH badge's cutout ring stays inside the fill it matches.
+        // The badge and status-dot cutout rings stay inside the fill they match.
         ui.set_clip_rect(outer_clip.intersect(fill));
     }
     let icon_rect =
         egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(WORKSPACE_TAB_ICON_SIZE));
     paint_tab_leading(ui, icon_rect, tab, theme::inactive_tab_text(), behind);
+    paint_member_icon_status_dot(ui, icon_rect, &tab.sessions, behind);
     ui.set_clip_rect(outer_clip);
     if response.has_focus() {
         theme::paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(4));
@@ -10899,5 +10971,284 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(frame.close_file, Some(WorkspaceId(1)));
         assert_eq!(frame.close, None);
+    }
+
+    #[test]
+    fn collapsed_member_icon_shows_top_right_status_dot_without_growing_width() {
+        assert_eq!(member_icon_session_status(&[]), None);
+        assert_eq!(
+            member_icon_session_status(&[SessionActivity::Idle]),
+            Some(SessionActivity::Idle)
+        );
+        assert_eq!(
+            member_icon_session_status(&[SessionActivity::Idle, SessionActivity::Busy]),
+            Some(SessionActivity::Busy)
+        );
+        assert_eq!(
+            member_icon_session_status(&[
+                SessionActivity::Idle,
+                SessionActivity::Busy,
+                SessionActivity::Attention,
+            ]),
+            Some(SessionActivity::Attention)
+        );
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let layout = Layout::for_window(1280.0, 800.0);
+
+        let make_tab =
+            |id: u64,
+             label: &str,
+             sessions: Vec<SessionActivity>,
+             file_member: Option<crate::workbench::FileTabMember>| {
+                WorkspaceTabInfo {
+                    id: WorkspaceId(id),
+                    label: label.to_owned(),
+                    path: std::path::PathBuf::from(format!("/{label}")),
+                    remote_path: None,
+                    ssh: None,
+                    brand: None,
+                    sessions,
+                    launch_kinds: Vec::new(),
+                    file_member,
+                }
+            };
+
+        // Multi-workspace group: collapsed member B shows Attention dot;
+        // width is identical whether B has sessions or not.
+        let mut strip_model = crate::tab_strip::TabStrip::default();
+        strip_model.open(WorkspaceId(1));
+        strip_model.open(WorkspaceId(2));
+        strip_model.group(1, 0, Some(WorkspaceId(1)));
+        let group_slot = strip_model.slots()[0].clone();
+
+        let tab_a = make_tab(1, "alpha", Vec::new(), None);
+        let tab_b_empty = make_tab(2, "b", Vec::new(), None);
+        let tab_b_attention = make_tab(
+            2,
+            "b",
+            vec![SessionActivity::Idle, SessionActivity::Attention],
+            None,
+        );
+
+        let view_empty = SlotView {
+            index: 0,
+            slot: &group_slot,
+            tab: &tab_a,
+            others: vec![&tab_b_empty],
+        };
+        let view_attention = SlotView {
+            index: 0,
+            slot: &group_slot,
+            tab: &tab_a,
+            others: vec![&tab_b_attention],
+        };
+        let plan_empty = SlotPlan::new(&view_empty, &layout, 600.0);
+        let plan_attention = SlotPlan::new(&view_attention, &layout, 600.0);
+        assert_eq!(plan_empty.width(), plan_attention.width());
+
+        let strip = StripView {
+            layout: &layout,
+            active: Some(WorkspaceId(1)),
+            drag: DragView {
+                strip: egui::Rect::NOTHING,
+                pointer: None,
+                dimmed: None,
+                origin: None,
+            },
+        };
+        let focus_cycle = [tab_slot_id(&group_slot)];
+
+        let find_circles = |out: &egui::FullOutput, cell: egui::Rect| {
+            let icon_rect = egui::Rect::from_center_size(
+                cell.center(),
+                egui::Vec2::splat(WORKSPACE_TAB_ICON_SIZE),
+            );
+            let center = member_status_dot_center(icon_rect);
+            out.shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Circle(circle) if (circle.center - center).length() < 0.05 => {
+                        Some(*circle)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // No sessions -> no status dot.
+        let mut cell_b = egui::Rect::NOTHING;
+        let mut out_empty = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut frame = StripFrame::default();
+            workspace_tab_ui(
+                ui,
+                &view_empty,
+                &plan_empty,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+            cell_b = ui
+                .ctx()
+                .read_response(group_member_icon_id(WorkspaceId(2)))
+                .expect("member B icon")
+                .rect;
+        });
+        out_empty.textures_delta.clear();
+        assert!(find_circles(&out_empty, cell_b).is_empty());
+
+        // Attention -> cutout ring + WARNING dot.
+        let mut out_att = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut frame = StripFrame::default();
+            workspace_tab_ui(
+                ui,
+                &view_attention,
+                &plan_attention,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+            cell_b = ui
+                .ctx()
+                .read_response(group_member_icon_id(WorkspaceId(2)))
+                .expect("member B icon")
+                .rect;
+        });
+        out_att.textures_delta.clear();
+        let circles = find_circles(&out_att, cell_b);
+        assert!(circles.iter().any(|c| {
+            (c.radius - (WORKSPACE_TAB_STATUS_DOT_RADIUS + 1.0)).abs() < 0.01
+                && c.fill == theme::BG_TAB_SELECTED
+        }));
+        assert!(circles.iter().any(|c| {
+            (c.radius - WORKSPACE_TAB_STATUS_DOT_RADIUS).abs() < 0.01 && c.fill == theme::WARNING
+        }));
+
+        // Busy -> ACCENT pulsing dot over BG_TAB_SELECTED cutout.
+        let tab_b_busy = make_tab(2, "b", vec![SessionActivity::Busy], None);
+        let view_busy = SlotView {
+            index: 0,
+            slot: &group_slot,
+            tab: &tab_a,
+            others: vec![&tab_b_busy],
+        };
+        let plan_busy = SlotPlan::new(&view_busy, &layout, 600.0);
+        let mut busy_alpha = 0;
+        let mut out_busy = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut frame = StripFrame::default();
+            busy_alpha = workspace_busy_status_alpha(ui.input(|i| i.time));
+            workspace_tab_ui(
+                ui,
+                &view_busy,
+                &plan_busy,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+            cell_b = ui
+                .ctx()
+                .read_response(group_member_icon_id(WorkspaceId(2)))
+                .expect("member B icon")
+                .rect;
+        });
+        out_busy.textures_delta.clear();
+        let circles = find_circles(&out_busy, cell_b);
+        assert!(circles.iter().any(|c| {
+            (c.radius - (WORKSPACE_TAB_STATUS_DOT_RADIUS + 1.0)).abs() < 0.01
+                && c.fill == theme::BG_TAB_SELECTED
+        }));
+        let [ar, ag, ab, _] = theme::ACCENT.to_srgba_unmultiplied();
+        let expected_busy = Color32::from_rgba_unmultiplied(ar, ag, ab, busy_alpha);
+        assert!(circles.iter().any(|c| {
+            (c.radius - WORKSPACE_TAB_STATUS_DOT_RADIUS).abs() < 0.01 && c.fill == expected_busy
+        }));
+        assert!(ctx.has_requested_repaint());
+
+        // Drag ghost with collapsed Busy member icon paints its status dot.
+        let ghost_drag = TabDrag {
+            source: DragSource::Slot(group_slot.key()),
+            grab: egui::Vec2::ZERO,
+            since: 0.0,
+            over: None,
+        };
+        let mut ghost_alpha = 0;
+        let mut out_ghost = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ghost_alpha = workspace_busy_status_alpha(ui.input(|i| i.time));
+            let face = GhostFace {
+                tab: &tab_a,
+                file: None,
+                icons: &view_busy.others,
+                plain: plan_busy.plain,
+                slot: plan_busy.slot,
+            };
+            paint_drag_ghost(
+                ui.ctx(),
+                &layout,
+                &face,
+                &ghost_drag,
+                egui::pos2(40.0, 20.0),
+                false,
+            );
+        });
+        out_ghost.textures_delta.clear();
+        let expected_ghost_busy = Color32::from_rgba_unmultiplied(ar, ag, ab, ghost_alpha);
+        assert!(out_ghost.shapes.iter().any(|clipped| matches!(
+            &clipped.shape,
+            egui::Shape::Circle(c)
+                if (c.radius - WORKSPACE_TAB_STATUS_DOT_RADIUS).abs() < 0.01
+                    && c.fill == expected_ghost_busy
+        )));
+
+        // Coupled companion TUI icon while a file is focused -> Idle dot.
+        let single_slot = Slot::Single(WorkspaceId(3));
+        let tab_file = make_tab(
+            3,
+            "gamma",
+            vec![SessionActivity::Idle],
+            Some(crate::workbench::FileTabMember {
+                label: "main.rs".to_owned(),
+                path: "/gamma/main.rs".to_owned(),
+                mode: "EDITOR",
+                is_diff: false,
+                dirty: false,
+                focused: true,
+            }),
+        );
+        let view_file = SlotView {
+            index: 0,
+            slot: &single_slot,
+            tab: &tab_file,
+            others: Vec::new(),
+        };
+        let plan_file = SlotPlan::new(&view_file, &layout, 600.0);
+        let file_cycle = [tab_slot_id(&single_slot)];
+        let mut cell_tui = egui::Rect::NOTHING;
+        let mut out_file = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut frame = StripFrame::default();
+            workspace_tab_ui(
+                ui,
+                &view_file,
+                &plan_file,
+                &strip,
+                (&file_cycle, 0),
+                &mut frame,
+            );
+            cell_tui = ui
+                .ctx()
+                .read_response(tab_terminal_member_icon_id(WorkspaceId(3)))
+                .expect("companion TUI icon")
+                .rect;
+        });
+        out_file.textures_delta.clear();
+        let circles = find_circles(&out_file, cell_tui);
+        assert!(circles.iter().any(|c| {
+            (c.radius - (WORKSPACE_TAB_STATUS_DOT_RADIUS + 1.0)).abs() < 0.01
+                && c.fill == theme::BG_CLEAR_SOLID
+        }));
+        assert!(circles.iter().any(|c| {
+            (c.radius - WORKSPACE_TAB_STATUS_DOT_RADIUS).abs() < 0.01
+                && c.fill == theme::TEXT_TERTIARY
+        }));
     }
 }
