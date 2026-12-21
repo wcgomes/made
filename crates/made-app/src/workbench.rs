@@ -55,7 +55,7 @@ use crate::wake::AppWake;
 use crate::workspace::{fallback_terminal_cwd, LaunchPlan, WorkspaceError};
 use crate::worktree::{
     BranchOps, DiscardKind, DiscardOps, DiscardQuestion, DiscardReply, GitDiffReads, GitGate,
-    GitRunner, GitStatusRead, GitStatusSnapshot, MetadataStatus, WorktreeMetadata,
+    GitRunner, GitStatusRead, GitStatusSnapshot, MetadataStatus, SyncInfo, WorktreeMetadata,
     DISCARD_PENDING_AFTER,
 };
 use crate::{APP_NAME, APP_VERSION};
@@ -75,6 +75,66 @@ const NOTICE_TTL: Duration = Duration::from_secs(8);
 /// deliberately much slower than terminal pumping: a deleted/renamed directory
 /// does not need 60 Hz polling to be reported honestly.
 const SHELL_ROOT_REVALIDATION_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Builds the local `REPOS` header, preferring the branch from `sync` when the
+/// caller determined that the latest `git status` sync snapshot is newer than
+/// `worktree.metadata`.
+fn local_git_header(metadata: Option<&WorktreeMetadata>, sync: Option<&SyncInfo>) -> GitHeader {
+    let show_icon = metadata.is_some_and(|metadata| metadata.is_known() && metadata.is_worktree);
+    let (branch, detached) = match sync {
+        Some(sync) => (sync.branch.clone(), sync.branch.is_none()),
+        None => (
+            metadata.and_then(|metadata| metadata.branch.clone()),
+            metadata.is_some_and(|metadata| metadata.detached),
+        ),
+    };
+    let commit_abbrev = detached
+        .then(|| metadata.and_then(|metadata| metadata.commit_abbrev.clone()))
+        .flatten();
+    let commit_subject = detached
+        .then(|| metadata.and_then(|metadata| metadata.commit_subject.clone()))
+        .flatten();
+    GitHeader {
+        show_icon,
+        branch,
+        detached,
+        commit_abbrev,
+        commit_subject,
+        is_linked_worktree: metadata.is_some_and(|metadata| metadata.is_linked_worktree),
+        directory_name: metadata.and_then(|metadata| metadata.directory_name.clone()),
+    }
+}
+
+/// Returns `true` when `worktree.metadata` is behind the latest `git status`
+/// sync snapshot or is on detached HEAD (where commit abbrev/subject may move).
+/// Normalizes `rev-parse --abbrev-ref HEAD`'s `"heads/<name>"` prefix so a tag
+/// sharing a branch's name does not trigger redundant metadata reloads.
+fn worktree_needs_refresh(metadata: Option<&WorktreeMetadata>, sync: Option<&SyncInfo>) -> bool {
+    let Some(metadata) = metadata else {
+        return false;
+    };
+    if metadata.detached {
+        return true;
+    }
+    let Some(sync) = sync else {
+        return false;
+    };
+    let meta_branch = metadata
+        .branch
+        .as_deref()
+        .map(|branch| branch.strip_prefix("heads/").unwrap_or(branch));
+    meta_branch != sync.branch.as_deref() || metadata.detached != sync.branch.is_none()
+}
+
+/// Whether the latest ready `git status` sync snapshot was started more
+/// recently than the last completed `worktree.metadata` read.
+fn sync_is_newer(ready_at: Option<Instant>, completed_at: Option<Instant>) -> bool {
+    match (ready_at, completed_at) {
+        (Some(ready), Some(completed)) => ready > completed,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
 
 /// Coalesce explorer watcher bursts before reading git status again.
 const GIT_STATUS_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -1088,6 +1148,11 @@ pub struct Workbench {
     pub(crate) worktree: WorktreeState,
     worktree_worker: WorktreeWorker,
     pending_worktree: PendingWorktreeRequest,
+    /// When the last applied `worktree.metadata` read was submitted.
+    worktree_completed_at: Option<Instant>,
+    /// A newer `git status` snapshot asked for a worktree refresh while one was
+    /// already in flight; re-request once that read completes.
+    worktree_refresh_pending: bool,
     git_status_worker: GitStatusWorker,
     pending_git_status: PendingGitStatusRequest,
     git_status: GitStatusRuntime,
@@ -1520,6 +1585,8 @@ impl Workbench {
             worktree: WorktreeState::default(),
             worktree_worker: WorktreeWorker::start(wake.clone()),
             pending_worktree: PendingWorktreeRequest::default(),
+            worktree_completed_at: None,
+            worktree_refresh_pending: false,
             git_status_worker: GitStatusWorker::start(wake.clone()),
             pending_git_status: PendingGitStatusRequest::default(),
             git_status: GitStatusRuntime::default(),
@@ -8510,6 +8577,8 @@ impl Workbench {
     fn request_worktree(&mut self, root: PathBuf, generation: RootGeneration) {
         if self.worktree.generation != generation {
             self.worktree.metadata = None;
+            self.worktree_completed_at = None;
+            self.worktree_refresh_pending = false;
         }
         self.worktree.generation = generation;
         self.worktree.loading = true;
@@ -8541,6 +8610,10 @@ impl Workbench {
             self.worktree.generation = result.generation;
             self.worktree.loading = false;
             self.worktree.metadata = Some(result.metadata.clone());
+            self.worktree_completed_at = Some(
+                self.worktree_completed_at
+                    .map_or(result.started_at, |prev| prev.max(result.started_at)),
+            );
             changed = true;
             let status = result.metadata.status;
             match status {
@@ -8562,6 +8635,17 @@ impl Workbench {
                         "git metadata unavailable; explorer continues as a plain folder",
                     );
                 }
+            }
+        }
+        if changed && !self.worktree.loading && std::mem::take(&mut self.worktree_refresh_pending) {
+            if let Some(root) = self
+                .explorer
+                .as_ref()
+                .and_then(ExplorerPane::root)
+                .map(Path::to_path_buf)
+            {
+                let generation = self.worktree.generation;
+                self.request_worktree(root, generation);
             }
         }
         changed
@@ -8657,6 +8741,7 @@ impl Workbench {
 
     fn poll_git_status(&mut self) -> bool {
         let mut changed = false;
+        let mut refresh_worktree = false;
         while let Some(result) = self.git_status_worker.try_recv() {
             if result.generation != self.worktree.generation || !self.is_git_repo() {
                 continue;
@@ -8667,6 +8752,11 @@ impl Workbench {
             match result.read {
                 GitStatusRead::Ready(snapshot) => {
                     let count: usize = snapshot.groups.iter().map(|group| group.rows.len()).sum();
+                    refresh_worktree |= worktree_needs_refresh(
+                        self.worktree.metadata.as_ref(),
+                        snapshot.sync.as_ref(),
+                    );
+                    self.git_status.ready_started_at = self.git_status.request_started_at;
                     self.git_status.snapshot = Some(snapshot);
                     self.git_status.submodules = result.submodules;
                     self.git_status.failed = false;
@@ -8708,6 +8798,19 @@ impl Workbench {
                 self.git_status.dirty_at = None;
             }
         }
+        if refresh_worktree {
+            if self.worktree.loading {
+                self.worktree_refresh_pending = true;
+            } else if let Some(root) = self
+                .explorer
+                .as_ref()
+                .and_then(ExplorerPane::root)
+                .map(Path::to_path_buf)
+            {
+                let generation = self.worktree.generation;
+                self.request_worktree(root, generation);
+            }
+        }
         changed
     }
 
@@ -8742,17 +8845,15 @@ impl Workbench {
             return;
         };
         let metadata = self.worktree.metadata.as_ref();
-        let show_icon =
-            metadata.is_some_and(|metadata| metadata.is_known() && metadata.is_worktree);
-        let header = GitHeader {
-            show_icon,
-            branch: metadata.and_then(|metadata| metadata.branch.clone()),
-            detached: metadata.is_some_and(|metadata| metadata.detached),
-            commit_abbrev: metadata.and_then(|metadata| metadata.commit_abbrev.clone()),
-            commit_subject: metadata.and_then(|metadata| metadata.commit_subject.clone()),
-            is_linked_worktree: metadata.is_some_and(|metadata| metadata.is_linked_worktree),
-            directory_name: metadata.and_then(|metadata| metadata.directory_name.clone()),
-        };
+        let sync = sync_is_newer(self.git_status.ready_started_at, self.worktree_completed_at)
+            .then(|| {
+                self.git_status
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.sync.as_ref())
+            })
+            .flatten();
+        let header = local_git_header(metadata, sync);
         let loading = self.git_status.loading && self.git_status.snapshot.is_none();
         explorer.set_submodules(self.git_status.submodules.clone());
         explorer.apply_git_chrome(ExplorerGitChrome {
@@ -9579,9 +9680,11 @@ impl PendingWorktreeRequest {
 struct WorktreeRequest {
     root: PathBuf,
     generation: RootGeneration,
+    started_at: Instant,
 }
 struct WorktreeResult {
     generation: RootGeneration,
+    started_at: Instant,
     metadata: WorktreeMetadata,
 }
 
@@ -9602,6 +9705,7 @@ struct GitStatusRuntime {
     attempted: bool,
     dirty_at: Option<Instant>,
     request_started_at: Option<Instant>,
+    ready_started_at: Option<Instant>,
     consecutive_failures: u8,
     submodules: std::collections::BTreeSet<PathBuf>,
 }
@@ -9618,6 +9722,7 @@ impl Default for GitStatusRuntime {
             attempted: false,
             dirty_at: None,
             request_started_at: None,
+            ready_started_at: None,
             consecutive_failures: 0,
             submodules: std::collections::BTreeSet::new(),
         }
@@ -9763,6 +9868,7 @@ impl WorktreeWorker {
                     if result_tx
                         .send(WorktreeResult {
                             generation: job.generation,
+                            started_at: job.started_at,
                             metadata,
                         })
                         .is_err()
@@ -9778,7 +9884,11 @@ impl WorktreeWorker {
 
     fn request(&self, root: PathBuf, generation: RootGeneration) -> bool {
         self.jobs
-            .try_send(WorktreeRequest { root, generation })
+            .try_send(WorktreeRequest {
+                root,
+                generation,
+                started_at: Instant::now(),
+            })
             .is_ok()
     }
 
@@ -11050,6 +11160,8 @@ mod tests {
             worktree: WorktreeState::default(),
             worktree_worker: WorktreeWorker::start(AppWake::new()),
             pending_worktree: PendingWorktreeRequest::default(),
+            worktree_completed_at: None,
+            worktree_refresh_pending: false,
             git_status_worker: GitStatusWorker::start(AppWake::new()),
             pending_git_status: PendingGitStatusRequest::default(),
             git_status: GitStatusRuntime::default(),
@@ -26896,6 +27008,220 @@ mod tests {
             workbench.answer_remote_file_prompt(crate::unsaved::Choice::DontSave);
             assert!(workbench.file_tab_member().is_none());
             assert_eq!(workbench.left_surface(), LeftSurface::Terminal);
+        }
+    }
+
+    mod local_git_header_sync {
+        use super::*;
+
+        #[test]
+        fn local_git_header_prefers_sync_branch_and_handles_edge_cases() {
+            // Unknown / missing metadata never enables the icon or triggers refresh.
+            assert!(!local_git_header(None, None).show_icon);
+            assert!(!worktree_needs_refresh(None, None));
+            let unknown = WorktreeMetadata::unknown("not a repo");
+            assert!(!local_git_header(Some(&unknown), None).show_icon);
+
+            let metadata = WorktreeMetadata {
+                status: MetadataStatus::Known,
+                is_worktree: true,
+                branch: Some("main".to_owned()),
+                detached: false,
+                commit_abbrev: None,
+                commit_subject: None,
+                ..WorktreeMetadata::unknown("")
+            };
+            let switched = SyncInfo {
+                branch: Some("fix/ux-tweaks".to_owned()),
+                ..Default::default()
+            };
+            let header = local_git_header(Some(&metadata), Some(&switched));
+            assert!(header.show_icon);
+            assert_eq!(header.branch.as_deref(), Some("fix/ux-tweaks"));
+            assert!(!header.detached);
+            assert!(header.commit_abbrev.is_none());
+            assert!(header.commit_subject.is_none());
+            assert!(worktree_needs_refresh(Some(&metadata), Some(&switched)));
+
+            // Tag colliding with branch name: `"heads/main"` vs `"main"`.
+            let colliding = WorktreeMetadata {
+                branch: Some("heads/main".to_owned()),
+                ..metadata.clone()
+            };
+            let matching = SyncInfo {
+                branch: Some("main".to_owned()),
+                ..Default::default()
+            };
+            assert!(!worktree_needs_refresh(Some(&colliding), Some(&matching)));
+
+            // Attached -> detached clears branch and sets detached flag.
+            let detached_sync = SyncInfo {
+                branch: None,
+                ..Default::default()
+            };
+            let detached_header = local_git_header(Some(&metadata), Some(&detached_sync));
+            assert_eq!(detached_header.branch, None);
+            assert!(detached_header.detached);
+            assert!(worktree_needs_refresh(
+                Some(&metadata),
+                Some(&detached_sync)
+            ));
+
+            // Detached -> attached clears commit abbrev/subject.
+            let detached_metadata = WorktreeMetadata {
+                detached: true,
+                branch: None,
+                commit_abbrev: Some("abc1234".to_owned()),
+                commit_subject: Some("detached commit".to_owned()),
+                ..metadata.clone()
+            };
+            let reattached = local_git_header(Some(&detached_metadata), Some(&matching));
+            assert_eq!(reattached.branch.as_deref(), Some("main"));
+            assert!(!reattached.detached);
+            assert!(reattached.commit_abbrev.is_none());
+            assert!(reattached.commit_subject.is_none());
+            assert!(worktree_needs_refresh(
+                Some(&detached_metadata),
+                Some(&matching)
+            ));
+
+            // Missing sync falls back to metadata.
+            let fallback = local_git_header(Some(&metadata), None);
+            assert_eq!(fallback.branch.as_deref(), Some("main"));
+            assert!(!fallback.detached);
+            assert!(!worktree_needs_refresh(Some(&metadata), None));
+            assert!(!worktree_needs_refresh(Some(&metadata), Some(&matching)));
+            assert!(worktree_needs_refresh(
+                Some(&detached_metadata),
+                Some(&detached_sync)
+            ));
+        }
+
+        #[test]
+        fn sync_is_newer_orders_status_and_worktree_reads() {
+            let t1 = Instant::now();
+            let t2 = t1 + Duration::from_millis(10);
+            assert!(!sync_is_newer(None, None));
+            assert!(!sync_is_newer(None, Some(t1)));
+            assert!(sync_is_newer(Some(t1), None));
+            assert!(
+                sync_is_newer(Some(t2), Some(t1)),
+                "newer git status overrides older worktree metadata"
+            );
+            assert!(
+                !sync_is_newer(Some(t1), Some(t2)),
+                "older git status never masks newer worktree metadata"
+            );
+        }
+
+        #[test]
+        fn poll_git_status_queues_pending_worktree_refresh_when_loading() {
+            if crate::isolated_home::isolated("workbench::tests::local_git_header_sync::poll_git_status_queues_pending_worktree_refresh_when_loading") {
+                return;
+            }
+            let (status_tx, status_rx) = mpsc::sync_channel(4);
+            let (wt_jobs_tx, _wt_jobs_rx) = mpsc::sync_channel(4);
+            let (wt_res_tx, wt_res_rx) = mpsc::sync_channel(4);
+            let (unused_jobs_tx, _unused_jobs_rx) = mpsc::sync_channel(4);
+            let t1 = Instant::now();
+            let t2 = t1 + Duration::from_millis(10);
+            let t3 = t2 + Duration::from_millis(10);
+
+            let mut workbench = idle_workbench(TerminalTarget::Shell, None);
+            workbench.git_status_worker = GitStatusWorker {
+                jobs: unused_jobs_tx,
+                results: status_rx,
+            };
+            workbench.worktree_worker = WorktreeWorker {
+                jobs: wt_jobs_tx,
+                results: wt_res_rx,
+            };
+            let generation = workbench.worktree.generation;
+            workbench.worktree.loading = true;
+            workbench.worktree.metadata = Some(WorktreeMetadata {
+                status: MetadataStatus::Known,
+                is_worktree: true,
+                branch: Some("main".to_owned()),
+                detached: false,
+                ..WorktreeMetadata::unknown("")
+            });
+            workbench.git_status.request_started_at = Some(t2);
+            status_tx
+                .send(GitStatusResult {
+                    generation,
+                    read: GitStatusRead::Ready(GitStatusSnapshot {
+                        groups: Vec::new(),
+                        folders: std::collections::BTreeMap::new(),
+                        sync: Some(SyncInfo {
+                            branch: Some("fix/ux-tweaks".to_owned()),
+                            ..Default::default()
+                        }),
+                    }),
+                    submodules: std::collections::BTreeSet::new(),
+                })
+                .unwrap();
+
+            assert!(workbench.poll_git_status());
+            assert!(
+                workbench.worktree_refresh_pending,
+                "refresh must not be dropped when a worktree read is already in flight"
+            );
+            assert!(sync_is_newer(
+                workbench.git_status.ready_started_at,
+                workbench.worktree_completed_at,
+            ));
+
+            // Overlapping reads: Job #1 started at t1 (< t2) finishes first,
+            // keeping `sync` preferred; Job #2 started at t3 (> t2) finishes
+            // second and updates `worktree_completed_at` monotonically to t3,
+            // never wiping it to `None`.
+            wt_res_tx
+                .send(WorktreeResult {
+                    generation,
+                    started_at: t1,
+                    metadata: WorktreeMetadata {
+                        status: MetadataStatus::Known,
+                        is_worktree: true,
+                        branch: Some("main".to_owned()),
+                        detached: false,
+                        ..WorktreeMetadata::unknown("")
+                    },
+                })
+                .unwrap();
+            assert!(workbench.poll_worktree());
+            assert_eq!(workbench.worktree_completed_at, Some(t1));
+            assert!(
+                sync_is_newer(
+                    workbench.git_status.ready_started_at,
+                    workbench.worktree_completed_at,
+                ),
+                "older worktree result must not mask newer git status sync"
+            );
+
+            // Second overlapping read (started after git status at t3).
+            wt_res_tx
+                .send(WorktreeResult {
+                    generation,
+                    started_at: t3,
+                    metadata: WorktreeMetadata {
+                        status: MetadataStatus::Known,
+                        is_worktree: true,
+                        branch: Some("feature".to_owned()),
+                        detached: false,
+                        ..WorktreeMetadata::unknown("")
+                    },
+                })
+                .unwrap();
+            assert!(workbench.poll_worktree());
+            assert_eq!(workbench.worktree_completed_at, Some(t3));
+            assert!(
+                !sync_is_newer(
+                    workbench.git_status.ready_started_at,
+                    workbench.worktree_completed_at,
+                ),
+                "fresher overlapping worktree result must win over older git status sync"
+            );
+            assert!(!workbench.worktree_refresh_pending);
         }
     }
 }
