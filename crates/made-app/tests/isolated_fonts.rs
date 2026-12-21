@@ -23,6 +23,7 @@ fn font_request(format: u8, font: &[u8]) -> Vec<u8> {
     request.extend(800_u32.to_le_bytes());
     request.extend(1.0_f32.to_le_bytes());
     request.extend(4096_u32.to_le_bytes());
+    request.push(0); // Mode::SingleShot (protocol v3)
     request.extend((font.len() as u64).to_le_bytes());
     request.extend(font);
     request
