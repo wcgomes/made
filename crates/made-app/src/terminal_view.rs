@@ -216,6 +216,10 @@ pub struct TerminalPane {
     presses_here: u8,
     /// A press opened a link; its release is not the program's either.
     link_press: bool,
+    /// Fractional wheel travel waiting to reach a whole scrollback line.
+    local_scroll_remainder: f32,
+    /// Fractional wheel travel waiting to reach one reported wheel step.
+    report_scroll_remainder: f32,
     ime: ImeComposition,
     ime_preedit: String,
     input_echo: Option<InputEcho>,
@@ -346,6 +350,8 @@ impl TerminalPane {
             mouse_button_down: None,
             presses_here: 0,
             link_press: false,
+            local_scroll_remainder: 0.0,
+            report_scroll_remainder: 0.0,
             ime: ImeComposition::new(),
             ime_preedit: String::new(),
             input_echo: None,
@@ -423,6 +429,8 @@ impl TerminalPane {
             mouse_button_down: None,
             presses_here: 0,
             link_press: false,
+            local_scroll_remainder: 0.0,
+            report_scroll_remainder: 0.0,
             ime: ImeComposition::new(),
             ime_preedit: String::new(),
             input_echo: None,
@@ -2080,6 +2088,8 @@ impl TerminalPane {
                 Event::WindowFocused(false) => {
                     self.presses_here = 0;
                     self.link_press = false;
+                    self.local_scroll_remainder = 0.0;
+                    self.report_scroll_remainder = 0.0;
                 }
                 Event::PointerButton {
                     pos,
@@ -2189,7 +2199,10 @@ impl TerminalPane {
                     }
                 }
                 Event::MouseWheel {
-                    delta, modifiers, ..
+                    unit,
+                    delta,
+                    modifiers,
+                    ..
                 } => {
                     let hover = ctx.input(|input| input.pointer.hover_pos());
                     let point = hover.and_then(cell_at);
@@ -2197,32 +2210,49 @@ impl TerminalPane {
                         continue;
                     }
                     if local_scroll_requested(mouse_mode, modifiers.shift) {
-                        if delta.y != 0.0 {
+                        let lines = accumulate_wheel_steps(
+                            &mut self.local_scroll_remainder,
+                            unit,
+                            delta.y,
+                            cell_metrics.height,
+                            LOCAL_SCROLL_LINES_PER_NOTCH,
+                            core_size.rows as f32,
+                        );
+                        if lines != 0 {
                             self.selection = None;
                             self.core.clear_selection();
-                            let mut lines = (delta.y * 3.0).round() as i32;
-                            if lines == 0 {
-                                lines = delta.y.signum() as i32;
-                            }
                             self.core.scroll(lines);
                         }
                     } else if forward_mouse_report(mouse_mode, modifiers.shift) {
-                        let button = if delta.y > 0.0 {
-                            MouseButton::WheelUp
-                        } else {
-                            MouseButton::WheelDown
-                        };
-                        let point = point.unwrap_or(CellPoint::new(0, 0));
-                        let count = delta.y.abs().ceil().clamp(1.0, 8.0) as usize;
-                        for _ in 0..count {
-                            let encoded = self.encoder.encode_mouse(MouseEvent {
-                                kind: MouseEventKind::Press,
-                                button,
-                                row: point.row as u16,
-                                col: point.col as u16,
-                                modifiers: pointer_modifiers(modifiers),
-                            });
-                            self.write(&encoded, log);
+                        let steps = accumulate_wheel_steps(
+                            &mut self.report_scroll_remainder,
+                            unit,
+                            delta.y,
+                            cell_metrics.height * MOUSE_REPORT_CELLS_PER_STEP,
+                            1.0,
+                            core_size.rows as f32 / LOCAL_SCROLL_LINES_PER_NOTCH,
+                        );
+                        if steps != 0 {
+                            let button = if steps > 0 {
+                                MouseButton::WheelUp
+                            } else {
+                                MouseButton::WheelDown
+                            };
+                            let point = point.unwrap_or(CellPoint::new(0, 0));
+                            let count = steps
+                                .unsigned_abs()
+                                .min(MAX_MOUSE_REPORT_WHEEL_STEPS as u32)
+                                as usize;
+                            for _ in 0..count {
+                                let encoded = self.encoder.encode_mouse(MouseEvent {
+                                    kind: MouseEventKind::Press,
+                                    button,
+                                    row: point.row as u16,
+                                    col: point.col as u16,
+                                    modifiers: pointer_modifiers(modifiers),
+                                });
+                                self.write(&encoded, log);
+                            }
                         }
                     }
                 }
@@ -2647,6 +2677,46 @@ fn scrollbar_thumb_width(track_width: f32, bar_hot: bool) -> f32 {
     } else {
         (track_width * 0.65).max(4.0)
     }
+}
+
+/// Lines scrolled per discrete mouse-wheel notch in local scrollback.
+const LOCAL_SCROLL_LINES_PER_NOTCH: f32 = 3.0;
+/// Cell heights of point-unit travel needed for one forwarded mouse-wheel
+/// report to a TUI. Most TUIs scroll 3 lines per wheel report, so two cell
+/// heights per report keeps trackpad scrolling controllable.
+const MOUSE_REPORT_CELLS_PER_STEP: f32 = 2.0;
+/// Maximum forwarded mouse-wheel reports per event.
+const MAX_MOUSE_REPORT_WHEEL_STEPS: usize = 8;
+
+/// Converts one vertical wheel event into whole scroll steps while keeping
+/// fractional travel in `remainder` so smooth trackpad motion neither jumps
+/// nor stalls. Reversing direction clears the previous remainder immediately.
+fn accumulate_wheel_steps(
+    remainder: &mut f32,
+    unit: egui::MouseWheelUnit,
+    delta_y: f32,
+    points_per_step: f32,
+    steps_per_line: f32,
+    steps_per_page: f32,
+) -> i32 {
+    if !delta_y.is_finite() || delta_y == 0.0 {
+        return 0;
+    }
+    let delta_steps = match unit {
+        egui::MouseWheelUnit::Point => delta_y / points_per_step.max(1.0),
+        egui::MouseWheelUnit::Line => delta_y * steps_per_line,
+        egui::MouseWheelUnit::Page => delta_y * steps_per_page.max(1.0),
+    };
+    if !delta_steps.is_finite() || delta_steps == 0.0 {
+        return 0;
+    }
+    if *remainder != 0.0 && remainder.signum() != delta_steps.signum() {
+        *remainder = 0.0;
+    }
+    *remainder += delta_steps;
+    let whole = remainder.trunc();
+    *remainder -= whole;
+    whole as i32
 }
 
 fn forward_mouse_report(mouse_mode: MouseMode, shift: bool) -> bool {
@@ -3601,6 +3671,174 @@ mod tests {
         assert!(forward_mouse_report(MouseMode::Motion, false));
         assert!(!forward_mouse_report(MouseMode::Motion, true));
         assert!(!forward_mouse_report(MouseMode::Off, false));
+    }
+
+    #[test]
+    fn wheel_scroll_scales_point_units_and_accumulates_fractional_travel() {
+        let cell_height = 18.0;
+
+        // Point-unit trackpad travel in local scrollback moves 1 line per cell
+        // height and accumulates small sub-line events instead of jumping.
+        let mut local = 0.0;
+        assert_eq!(
+            accumulate_wheel_steps(
+                &mut local,
+                egui::MouseWheelUnit::Point,
+                6.0,
+                cell_height,
+                LOCAL_SCROLL_LINES_PER_NOTCH,
+                36.0,
+            ),
+            0
+        );
+        assert_eq!(
+            accumulate_wheel_steps(
+                &mut local,
+                egui::MouseWheelUnit::Point,
+                6.0,
+                cell_height,
+                LOCAL_SCROLL_LINES_PER_NOTCH,
+                36.0,
+            ),
+            0
+        );
+        assert_eq!(
+            accumulate_wheel_steps(
+                &mut local,
+                egui::MouseWheelUnit::Point,
+                6.0,
+                cell_height,
+                LOCAL_SCROLL_LINES_PER_NOTCH,
+                36.0,
+            ),
+            1
+        );
+
+        // Reversing direction discards stale positive remainder immediately.
+        assert_eq!(
+            accumulate_wheel_steps(
+                &mut local,
+                egui::MouseWheelUnit::Point,
+                12.0,
+                cell_height,
+                LOCAL_SCROLL_LINES_PER_NOTCH,
+                36.0,
+            ),
+            0
+        );
+        assert_eq!(
+            accumulate_wheel_steps(
+                &mut local,
+                egui::MouseWheelUnit::Point,
+                -18.0,
+                cell_height,
+                LOCAL_SCROLL_LINES_PER_NOTCH,
+                36.0,
+            ),
+            -1
+        );
+
+        // Discrete mouse wheel notches still move 3 lines in local scrollback
+        // and 1 step in mouse-reporting TUIs.
+        let mut discrete = 0.0;
+        assert_eq!(
+            accumulate_wheel_steps(
+                &mut discrete,
+                egui::MouseWheelUnit::Line,
+                1.0,
+                cell_height,
+                LOCAL_SCROLL_LINES_PER_NOTCH,
+                36.0,
+            ),
+            3
+        );
+
+        // Mouse-reporting TUIs require two cell heights per trackpad step.
+        let mut report = 0.0;
+        assert_eq!(
+            accumulate_wheel_steps(
+                &mut report,
+                egui::MouseWheelUnit::Point,
+                20.0,
+                cell_height * MOUSE_REPORT_CELLS_PER_STEP,
+                1.0,
+                12.0,
+            ),
+            0
+        );
+        assert_eq!(
+            accumulate_wheel_steps(
+                &mut report,
+                egui::MouseWheelUnit::Point,
+                20.0,
+                cell_height * MOUSE_REPORT_CELLS_PER_STEP,
+                1.0,
+                12.0,
+            ),
+            1
+        );
+
+        // Page units scale by viewport rows, negative fractional deltas
+        // accumulate downward, and non-finite / overflow deltas never poison
+        // the remainder with NaN.
+        let mut page = 0.0;
+        assert_eq!(
+            accumulate_wheel_steps(
+                &mut page,
+                egui::MouseWheelUnit::Page,
+                -1.0,
+                cell_height,
+                LOCAL_SCROLL_LINES_PER_NOTCH,
+                24.0,
+            ),
+            -24
+        );
+        let mut neg = 0.0;
+        assert_eq!(
+            accumulate_wheel_steps(
+                &mut neg,
+                egui::MouseWheelUnit::Point,
+                -10.0,
+                cell_height,
+                LOCAL_SCROLL_LINES_PER_NOTCH,
+                24.0,
+            ),
+            0
+        );
+        assert_eq!(
+            accumulate_wheel_steps(
+                &mut neg,
+                egui::MouseWheelUnit::Point,
+                -10.0,
+                cell_height,
+                LOCAL_SCROLL_LINES_PER_NOTCH,
+                24.0,
+            ),
+            -1
+        );
+        assert_eq!(
+            accumulate_wheel_steps(
+                &mut neg,
+                egui::MouseWheelUnit::Line,
+                f32::MAX,
+                cell_height,
+                LOCAL_SCROLL_LINES_PER_NOTCH,
+                24.0,
+            ),
+            0
+        );
+        assert_eq!(
+            accumulate_wheel_steps(
+                &mut neg,
+                egui::MouseWheelUnit::Point,
+                f32::NAN,
+                cell_height,
+                LOCAL_SCROLL_LINES_PER_NOTCH,
+                24.0,
+            ),
+            0
+        );
+        assert!(neg.is_finite());
     }
 
     #[test]

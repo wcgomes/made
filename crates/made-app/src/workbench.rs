@@ -55,7 +55,7 @@ use crate::wake::AppWake;
 use crate::workspace::{fallback_terminal_cwd, LaunchPlan, WorkspaceError};
 use crate::worktree::{
     BranchOps, DiscardKind, DiscardOps, DiscardQuestion, DiscardReply, GitDiffReads, GitGate,
-    GitRunner, GitStatusRead, GitStatusSnapshot, MetadataStatus, WorktreeMetadata,
+    GitRunner, GitStatusRead, GitStatusSnapshot, MetadataStatus, SyncInfo, WorktreeMetadata,
     DISCARD_PENDING_AFTER,
 };
 use crate::{APP_NAME, APP_VERSION};
@@ -76,8 +76,73 @@ const NOTICE_TTL: Duration = Duration::from_secs(8);
 /// does not need 60 Hz polling to be reported honestly.
 const SHELL_ROOT_REVALIDATION_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Builds the local `REPOS` header, preferring the branch from `sync` when the
+/// caller determined that the latest `git status` sync snapshot is newer than
+/// `worktree.metadata`.
+fn local_git_header(metadata: Option<&WorktreeMetadata>, sync: Option<&SyncInfo>) -> GitHeader {
+    let show_icon = metadata.is_some_and(|metadata| metadata.is_known() && metadata.is_worktree);
+    let (branch, detached) = match sync {
+        Some(sync) => (sync.branch.clone(), sync.branch.is_none()),
+        None => (
+            metadata.and_then(|metadata| metadata.branch.clone()),
+            metadata.is_some_and(|metadata| metadata.detached),
+        ),
+    };
+    let commit_abbrev = detached
+        .then(|| metadata.and_then(|metadata| metadata.commit_abbrev.clone()))
+        .flatten();
+    let commit_subject = detached
+        .then(|| metadata.and_then(|metadata| metadata.commit_subject.clone()))
+        .flatten();
+    GitHeader {
+        show_icon,
+        branch,
+        detached,
+        commit_abbrev,
+        commit_subject,
+        is_linked_worktree: metadata.is_some_and(|metadata| metadata.is_linked_worktree),
+        directory_name: metadata.and_then(|metadata| metadata.directory_name.clone()),
+    }
+}
+
+/// Returns `true` when `worktree.metadata` is behind the latest `git status`
+/// sync snapshot or is on detached HEAD (where commit abbrev/subject may move).
+/// Normalizes `rev-parse --abbrev-ref HEAD`'s `"heads/<name>"` prefix so a tag
+/// sharing a branch's name does not trigger redundant metadata reloads.
+fn worktree_needs_refresh(metadata: Option<&WorktreeMetadata>, sync: Option<&SyncInfo>) -> bool {
+    let Some(metadata) = metadata else {
+        return false;
+    };
+    if metadata.detached {
+        return true;
+    }
+    let Some(sync) = sync else {
+        return false;
+    };
+    let meta_branch = metadata
+        .branch
+        .as_deref()
+        .map(|branch| branch.strip_prefix("heads/").unwrap_or(branch));
+    meta_branch != sync.branch.as_deref() || metadata.detached != sync.branch.is_none()
+}
+
+/// Whether the latest ready `git status` sync snapshot was started more
+/// recently than the last completed `worktree.metadata` read.
+fn sync_is_newer(ready_at: Option<Instant>, completed_at: Option<Instant>) -> bool {
+    match (ready_at, completed_at) {
+        (Some(ready), Some(completed)) => ready > completed,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
 /// Coalesce explorer watcher bursts before reading git status again.
 const GIT_STATUS_DEBOUNCE: Duration = Duration::from_millis(200);
+/// Extra backoff before retrying a transient local `git status` failure
+/// (e.g. `.git/index.lock` held while an agent commits).
+const GIT_STATUS_RETRY_BACKOFF: Duration = Duration::from_millis(300);
+/// Maximum automatic retries for consecutive transient `git status` failures.
+const GIT_STATUS_MAX_RETRIES: u8 = 2;
 /// Longest a remote TUI's clean exit waits for its last directory report to
 /// settle the explorer root before the shell is requested in the root as it is.
 const REMOTE_SHELL_SETTLE: Duration = Duration::from_secs(2);
@@ -207,6 +272,39 @@ impl RuntimeInstrumentation {
 pub enum LeftSurface {
     Terminal,
     Preview,
+}
+
+/// Summary of an open file or git diff, independent of whether it is currently
+/// focused or hidden behind the terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTabSummary {
+    /// Basename shown in the tab label and tooltip title.
+    pub label: String,
+    /// Full display path shown in the tooltip.
+    pub path: String,
+    /// Mode label (`"EDITOR"`, `"PREVIEW"`, or `"DIFF"`).
+    pub mode: &'static str,
+    /// Whether this entry is a git change diff rather than a file view.
+    pub is_diff: bool,
+    /// Whether the open document has unsaved edits.
+    pub dirty: bool,
+}
+
+/// Coupled file or diff member presented inside its owning workspace's tab slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTabMember {
+    /// Basename shown in the tab label and tooltip title.
+    pub label: String,
+    /// Full display path shown in the tooltip.
+    pub path: String,
+    /// Mode label (`"EDITOR"`, `"PREVIEW"`, or `"DIFF"`).
+    pub mode: &'static str,
+    /// Whether this entry is a git change diff rather than a file view.
+    pub is_diff: bool,
+    /// Whether the open document has unsaved edits.
+    pub dirty: bool,
+    /// Whether the file/diff is currently focused (`LeftSurface::Preview`).
+    pub focused: bool,
 }
 
 /// Worktree metadata state for the header and diagnostics.
@@ -1050,6 +1148,11 @@ pub struct Workbench {
     pub(crate) worktree: WorktreeState,
     worktree_worker: WorktreeWorker,
     pending_worktree: PendingWorktreeRequest,
+    /// When the last applied `worktree.metadata` read was submitted.
+    worktree_completed_at: Option<Instant>,
+    /// A newer `git status` snapshot asked for a worktree refresh while one was
+    /// already in flight; re-request once that read completes.
+    worktree_refresh_pending: bool,
     git_status_worker: GitStatusWorker,
     pending_git_status: PendingGitStatusRequest,
     git_status: GitStatusRuntime,
@@ -1482,6 +1585,8 @@ impl Workbench {
             worktree: WorktreeState::default(),
             worktree_worker: WorktreeWorker::start(wake.clone()),
             pending_worktree: PendingWorktreeRequest::default(),
+            worktree_completed_at: None,
+            worktree_refresh_pending: false,
             git_status_worker: GitStatusWorker::start(wake.clone()),
             pending_git_status: PendingGitStatusRequest::default(),
             git_status: GitStatusRuntime::default(),
@@ -2438,6 +2543,121 @@ impl Workbench {
         if let Some(terminal) = self.terminal.as_mut() {
             terminal.set_visible(self.visible && surface == LeftSurface::Terminal);
         }
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.set_preview_hidden(surface != LeftSurface::Preview);
+        }
+    }
+
+    /// Coupled file or git diff member for this workspace's tab slot, when a
+    /// file or diff is currently open (whether focused or hidden behind the
+    /// terminal).
+    pub fn file_tab_member(&self) -> Option<FileTabMember> {
+        let summary = if let Some(explorer) = self.explorer.as_ref() {
+            explorer.file_tab_summary()?
+        } else if let Some(diff) = self.remote_diff.as_ref() {
+            let path = &diff.view.target().path;
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            FileTabSummary {
+                label,
+                path: path.display().to_string(),
+                mode: "DIFF",
+                is_diff: true,
+                dirty: false,
+            }
+        } else if let Some(file) = self.remote_file.as_ref() {
+            let path = file.display_path();
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            FileTabSummary {
+                label,
+                path: path.display().to_string(),
+                mode: file.header_mode_label(),
+                is_diff: false,
+                dirty: file.is_dirty(),
+            }
+        } else if self.remote_has_preview() {
+            let path = self
+                .remote
+                .as_ref()
+                .and_then(|r| r.workspace.open_file_path())
+                .map(|p| p.to_utf8().unwrap_or("<non-utf8>").to_owned())?;
+            let label = std::path::Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone());
+            FileTabSummary {
+                label,
+                path,
+                mode: "PREVIEW",
+                is_diff: false,
+                dirty: false,
+            }
+        } else {
+            return None;
+        };
+        Some(FileTabMember {
+            label: summary.label,
+            path: summary.path,
+            mode: summary.mode,
+            is_diff: summary.is_diff,
+            dirty: summary.dirty,
+            focused: self.left_surface == LeftSurface::Preview,
+        })
+    }
+
+    /// Switch the left surface back to the live terminal without closing the
+    /// open file or diff view.
+    pub fn show_terminal_surface(&mut self) {
+        self.set_left_surface(LeftSurface::Terminal);
+    }
+
+    /// Switch the left surface to the workspace's open file or diff view
+    /// without reloading it. When `focus` is true (pointer activation), moves
+    /// keyboard focus into the file view; when false (Enter/Space on the tab
+    /// icon), leaves keyboard focus on the tab strip.
+    pub fn show_file_surface(&mut self, focus: bool) {
+        if self.file_tab_member().is_none() {
+            return;
+        }
+        self.set_left_surface(LeftSurface::Preview);
+        if focus {
+            if let Some(explorer) = self.explorer.as_mut() {
+                explorer.focus_preview();
+            } else if self.is_remote() {
+                self.remote_preview_focus_pending = true;
+            }
+        }
+    }
+
+    /// Ask to close this workspace's open file or diff view. Clean views close
+    /// immediately and return to the terminal; dirty documents open the
+    /// workspace's unsaved-changes dialog and focus the file view so the dialog
+    /// is visible.
+    pub fn request_close_file_view(&mut self) {
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.request_close_preview();
+            if explorer.take_close_ready() {
+                self.close_preview();
+            } else {
+                self.set_left_surface(LeftSurface::Preview);
+            }
+        } else if self.remote_diff.is_some() {
+            self.close_preview();
+        } else if let Some(file) = self.remote_file.as_mut() {
+            let outcome = file.request(crate::unsaved::Intent::Close);
+            if self.drive_remote_file(outcome) {
+                self.close_preview();
+            } else {
+                self.set_left_surface(LeftSurface::Preview);
+            }
+        } else if self.remote_has_preview() {
+            self.close_preview();
+        }
     }
     /// Return from preview to the same live terminal with fresh focus. Closing
     /// clears the loaded preview: it reopens only by selecting the file in the
@@ -2493,6 +2713,12 @@ impl Workbench {
     /// own unsaved-changes dialog opens; [`Self::take_close_tab_ready`] reports
     /// when the tab may close.
     pub fn request_close_tab(&mut self) {
+        if self.has_unsaved_edits() {
+            // Bring a hidden dirty file forward so the unsaved-changes dialog
+            // and any save conflict/failure notice render over the file view
+            // card without leaking input to the terminal.
+            self.set_left_surface(LeftSurface::Preview);
+        }
         if let Some(explorer) = self.explorer.as_mut() {
             explorer.request_close_tab();
         } else if let Some(file) = self.remote_file.as_mut() {
@@ -4280,9 +4506,14 @@ impl Workbench {
 
     /// The user answered the unsaved-changes dialog of the remote file.
     pub(crate) fn answer_remote_file_prompt(&mut self, choice: crate::unsaved::Choice) {
-        if let Some(file) = self.remote_file.as_mut() {
+        let close = if let Some(file) = self.remote_file.as_mut() {
             let outcome = file.choose(choice);
-            self.drive_remote_file(outcome);
+            self.drive_remote_file(outcome)
+        } else {
+            false
+        };
+        if close {
+            self.close_preview();
         }
     }
 
@@ -4956,8 +5187,12 @@ impl Workbench {
                 _ => {}
             }
         }
+        let mut close = false;
         for outcome in outcomes {
-            self.drive_remote_file(outcome);
+            close |= self.drive_remote_file(outcome);
+        }
+        if close {
+            self.close_preview();
         }
         for code in failed_links {
             self.remote_link_failed(code);
@@ -5203,6 +5438,17 @@ impl Workbench {
         for target in open_changes {
             // A file with unsaved edits is replaced only after the user chose.
             let display = self.remote_diff_target(&target);
+            if self.left_surface != LeftSurface::Preview
+                && self
+                    .remote_diff
+                    .as_ref()
+                    .is_some_and(|diff| diff.view.target().request == display.request)
+            {
+                // Re-selecting the already-open hidden diff restores it
+                // without reloading from the server.
+                open_preview = true;
+                continue;
+            }
             self.remote_pending_diff = Some(target);
             let outcome = match self.remote_file.as_mut() {
                 Some(file) if file.is_dirty() => file.request_diff(display),
@@ -5222,6 +5468,7 @@ impl Workbench {
     /// being replaced keeps its unsaved edits until the user chooses; the
     /// dialog opens on this file view. Whether there is a file view.
     fn open_remote_files(&mut self, files: Vec<RemoteOpenAs>) -> bool {
+        let hidden = self.left_surface != LeftSurface::Preview;
         let mut open_preview = false;
         for open in files {
             let path = open.path.clone();
@@ -5231,6 +5478,14 @@ impl Workbench {
                 .is_some_and(|file| file.path() == &path);
             let outcome = match self.remote_file.as_mut() {
                 Some(file) if !same => file.request_open(path),
+                Some(file) if hidden && self.remote_diff.is_none() => {
+                    // Re-selecting the already-open hidden file restores it
+                    // with scroll, cursor, and mode intact without reloading.
+                    if open.mode == crate::rendered_view::DocMode::Source {
+                        file.set_doc_mode(open.mode);
+                    }
+                    crate::remote_file_view::Outcome::None
+                }
                 Some(file) if file.is_dirty() => {
                     if open.mode == crate::rendered_view::DocMode::Source {
                         file.set_doc_mode(open.mode);
@@ -5383,6 +5638,18 @@ impl Workbench {
         // marks; the attempt's own threads wake the window when they finish.
         if let Some(delay) = self.reconnect_wake(now) {
             ctx.request_repaint_after(delay);
+        }
+        // When a remote `GitChanged` push arrives inside `git_gap()`,
+        // `reconcile()` defers the refresh; schedule a wake for when the gap
+        // expires so the Repositories view updates without waiting for input.
+        if self.visible {
+            if let Some(delay) = self
+                .remote
+                .as_ref()
+                .and_then(|remote| remote.workspace.next_git_reconcile_in())
+            {
+                ctx.request_repaint_after(delay.max(crate::wake::MIN_WAKE_DELAY));
+            }
         }
         // New remote output wakes the window itself when it arrives (paced
         // while the tab is shown, coalesced while hidden), so a frame that
@@ -6311,6 +6578,16 @@ impl Workbench {
             let Some(client) = remote.client.clone() else {
                 return;
             };
+            // Notifications are primary; the safety net only runs while the
+            // tab is shown, and `reconcile` then reloads what it marked.
+            // A hidden tab only marks what changed: it reloads on being
+            // shown, so a background tab costs the server nothing per push.
+            // Run before draining `outbox` so git refreshes enqueued by
+            // `reconcile` are dispatched in the same frame.
+            if self.visible {
+                remote.workspace.refresh_safety_net(Instant::now());
+                let _ = remote.workspace.reconcile();
+            }
             while let Some(command) = remote.workspace.next_command() {
                 if remote.workspace.connection()
                     != crate::remote_workspace::ConnectionState::Connected
@@ -6388,14 +6665,6 @@ impl Workbench {
             let _ = remote.workspace.expire(Instant::now());
             remote.workspace.poll_branch_write(Instant::now());
             remote.workspace.poll_sync(Instant::now());
-            // Notifications are primary; the safety net only runs while the
-            // tab is shown, and `reconcile` then reloads what it marked.
-            // A hidden tab only marks what changed: it reloads on being
-            // shown, so a background tab costs the server nothing per push.
-            if self.visible {
-                remote.workspace.refresh_safety_net(Instant::now());
-                let _ = remote.workspace.reconcile();
-            }
             let released = remote.workspace.take_released_streams();
             if !released.is_empty() {
                 remote
@@ -7642,6 +7911,16 @@ impl Workbench {
         if fs_activity {
             self.note_git_fs_activity(now);
         }
+        if self.left_surface != LeftSurface::Preview
+            && self
+                .explorer
+                .as_mut()
+                .is_some_and(ExplorerPane::take_close_ready)
+        {
+            // A hidden file was deleted or finished closing after its prompt
+            // was answered; clear its companion icon without leaving it stale.
+            self.close_preview();
+        }
 
         self.poll_shell_root_revalidation(now);
         self.sync_shell_root_watch();
@@ -8215,6 +8494,7 @@ impl Workbench {
             let mut explorer = local_explorer(&root, generation, self.wake.clone());
             if let Some(retained) = retained {
                 explorer.adopt_retained(retained);
+                explorer.set_preview_hidden(self.left_surface != LeftSurface::Preview);
             }
             explorer.mark_root_unavailable(detail);
             self.explorer = Some(explorer);
@@ -8279,6 +8559,7 @@ impl Workbench {
         *explorer = local_explorer(&root, generation, wake);
         if let Some(retained) = retained {
             explorer.adopt_retained(retained);
+            explorer.set_preview_hidden(self.left_surface != LeftSurface::Preview);
         }
         explorer.begin_switch_measurement();
         self.diag.log_mut().record(
@@ -8296,6 +8577,8 @@ impl Workbench {
     fn request_worktree(&mut self, root: PathBuf, generation: RootGeneration) {
         if self.worktree.generation != generation {
             self.worktree.metadata = None;
+            self.worktree_completed_at = None;
+            self.worktree_refresh_pending = false;
         }
         self.worktree.generation = generation;
         self.worktree.loading = true;
@@ -8327,6 +8610,10 @@ impl Workbench {
             self.worktree.generation = result.generation;
             self.worktree.loading = false;
             self.worktree.metadata = Some(result.metadata.clone());
+            self.worktree_completed_at = Some(
+                self.worktree_completed_at
+                    .map_or(result.started_at, |prev| prev.max(result.started_at)),
+            );
             changed = true;
             let status = result.metadata.status;
             match status {
@@ -8350,6 +8637,17 @@ impl Workbench {
                 }
             }
         }
+        if changed && !self.worktree.loading && std::mem::take(&mut self.worktree_refresh_pending) {
+            if let Some(root) = self
+                .explorer
+                .as_ref()
+                .and_then(ExplorerPane::root)
+                .map(Path::to_path_buf)
+            {
+                let generation = self.worktree.generation;
+                self.request_worktree(root, generation);
+            }
+        }
         changed
     }
 
@@ -8363,6 +8661,7 @@ impl Workbench {
     fn note_git_fs_activity(&mut self, now: Instant) {
         if self.is_git_repo() {
             self.git_status.dirty_at = Some(now);
+            self.git_status.consecutive_failures = 0;
         }
     }
 
@@ -8442,6 +8741,7 @@ impl Workbench {
 
     fn poll_git_status(&mut self) -> bool {
         let mut changed = false;
+        let mut refresh_worktree = false;
         while let Some(result) = self.git_status_worker.try_recv() {
             if result.generation != self.worktree.generation || !self.is_git_repo() {
                 continue;
@@ -8452,15 +8752,34 @@ impl Workbench {
             match result.read {
                 GitStatusRead::Ready(snapshot) => {
                     let count: usize = snapshot.groups.iter().map(|group| group.rows.len()).sum();
+                    refresh_worktree |= worktree_needs_refresh(
+                        self.worktree.metadata.as_ref(),
+                        snapshot.sync.as_ref(),
+                    );
+                    self.git_status.ready_started_at = self.git_status.request_started_at;
                     self.git_status.snapshot = Some(snapshot);
                     self.git_status.submodules = result.submodules;
                     self.git_status.failed = false;
                     self.git_status.fresh = true;
+                    self.git_status.consecutive_failures = 0;
                     self.diag
                         .log_mut()
                         .record(LogLevel::Info, format!("git status: {count} change(s)"));
                 }
-                GitStatusRead::Failed { reason } | GitStatusRead::Unavailable { reason } => {
+                GitStatusRead::Failed { reason } => {
+                    if self.git_status.snapshot.is_none() {
+                        self.git_status.failed = true;
+                    }
+                    if self.git_status.consecutive_failures < GIT_STATUS_MAX_RETRIES {
+                        self.git_status.consecutive_failures += 1;
+                        self.git_status.dirty_at = Some(Instant::now() + GIT_STATUS_RETRY_BACKOFF);
+                    }
+                    self.diag.log_mut().record(
+                        LogLevel::Warn,
+                        format!("git status unavailable; explorer continues ({reason})"),
+                    );
+                }
+                GitStatusRead::Unavailable { reason } => {
                     if self.git_status.snapshot.is_none() {
                         self.git_status.failed = true;
                     }
@@ -8477,6 +8796,19 @@ impl Workbench {
             });
             if !watch_after_request {
                 self.git_status.dirty_at = None;
+            }
+        }
+        if refresh_worktree {
+            if self.worktree.loading {
+                self.worktree_refresh_pending = true;
+            } else if let Some(root) = self
+                .explorer
+                .as_ref()
+                .and_then(ExplorerPane::root)
+                .map(Path::to_path_buf)
+            {
+                let generation = self.worktree.generation;
+                self.request_worktree(root, generation);
             }
         }
         changed
@@ -8513,17 +8845,15 @@ impl Workbench {
             return;
         };
         let metadata = self.worktree.metadata.as_ref();
-        let show_icon =
-            metadata.is_some_and(|metadata| metadata.is_known() && metadata.is_worktree);
-        let header = GitHeader {
-            show_icon,
-            branch: metadata.and_then(|metadata| metadata.branch.clone()),
-            detached: metadata.is_some_and(|metadata| metadata.detached),
-            commit_abbrev: metadata.and_then(|metadata| metadata.commit_abbrev.clone()),
-            commit_subject: metadata.and_then(|metadata| metadata.commit_subject.clone()),
-            is_linked_worktree: metadata.is_some_and(|metadata| metadata.is_linked_worktree),
-            directory_name: metadata.and_then(|metadata| metadata.directory_name.clone()),
-        };
+        let sync = sync_is_newer(self.git_status.ready_started_at, self.worktree_completed_at)
+            .then(|| {
+                self.git_status
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.sync.as_ref())
+            })
+            .flatten();
+        let header = local_git_header(metadata, sync);
         let loading = self.git_status.loading && self.git_status.snapshot.is_none();
         explorer.set_submodules(self.git_status.submodules.clone());
         explorer.apply_git_chrome(ExplorerGitChrome {
@@ -9350,9 +9680,11 @@ impl PendingWorktreeRequest {
 struct WorktreeRequest {
     root: PathBuf,
     generation: RootGeneration,
+    started_at: Instant,
 }
 struct WorktreeResult {
     generation: RootGeneration,
+    started_at: Instant,
     metadata: WorktreeMetadata,
 }
 
@@ -9373,6 +9705,8 @@ struct GitStatusRuntime {
     attempted: bool,
     dirty_at: Option<Instant>,
     request_started_at: Option<Instant>,
+    ready_started_at: Option<Instant>,
+    consecutive_failures: u8,
     submodules: std::collections::BTreeSet<PathBuf>,
 }
 
@@ -9388,6 +9722,8 @@ impl Default for GitStatusRuntime {
             attempted: false,
             dirty_at: None,
             request_started_at: None,
+            ready_started_at: None,
+            consecutive_failures: 0,
             submodules: std::collections::BTreeSet::new(),
         }
     }
@@ -9532,6 +9868,7 @@ impl WorktreeWorker {
                     if result_tx
                         .send(WorktreeResult {
                             generation: job.generation,
+                            started_at: job.started_at,
                             metadata,
                         })
                         .is_err()
@@ -9547,7 +9884,11 @@ impl WorktreeWorker {
 
     fn request(&self, root: PathBuf, generation: RootGeneration) -> bool {
         self.jobs
-            .try_send(WorktreeRequest { root, generation })
+            .try_send(WorktreeRequest {
+                root,
+                generation,
+                started_at: Instant::now(),
+            })
             .is_ok()
     }
 
@@ -10819,6 +11160,8 @@ mod tests {
             worktree: WorktreeState::default(),
             worktree_worker: WorktreeWorker::start(AppWake::new()),
             pending_worktree: PendingWorktreeRequest::default(),
+            worktree_completed_at: None,
+            worktree_refresh_pending: false,
             git_status_worker: GitStatusWorker::start(AppWake::new()),
             pending_git_status: PendingGitStatusRequest::default(),
             git_status: GitStatusRuntime::default(),
@@ -19293,6 +19636,24 @@ mod tests {
                     self.click(rect.center());
                 }
 
+                fn action_id(&self, name: &str) -> egui::Id {
+                    egui::Id::unique(("made-remote-preview", self.bench.workbench.pane_id()))
+                        .with(("preview-action", name))
+                }
+
+                fn has_action(&self, name: &str) -> bool {
+                    self.ctx.read_response(self.action_id(name)).is_some()
+                }
+
+                fn click_action(&mut self, name: &str) {
+                    let rect = self
+                        .ctx
+                        .read_response(self.action_id(name))
+                        .unwrap_or_else(|| panic!("no action {name}"))
+                        .rect;
+                    self.click(rect.center());
+                }
+
                 fn key(&mut self, key: egui::Key) {
                     self.press(key, egui::Modifiers::NONE);
                 }
@@ -19364,9 +19725,10 @@ mod tests {
                     docs.open(name);
                     assert_eq!(docs.file().doc_mode(), Some(DocMode::Rendered));
                     let text = docs.text();
-                    for label in ["PREVIEW", "Rendered", "Source", heading, "Save"] {
+                    for label in ["PREVIEW", "Rendered", "Source", heading] {
                         assert!(text.contains(label), "{label}: {text}");
                     }
+                    assert!(docs.has_action("Save"), "missing Save icon");
                     assert!(!text.contains("EDITOR") && !text.contains("evil"), "{text}");
                     docs.click_text("Source");
                     docs.rest();
@@ -19433,7 +19795,7 @@ mod tests {
                 assert_eq!(docs.file().doc_mode(), Some(DocMode::Rendered));
                 let text = docs.text();
                 assert!(text.contains("Added") && text.contains("PREVIEW"), "{text}");
-                assert!(text.contains("Save"));
+                assert!(docs.has_action("Save"), "missing Save icon");
                 assert!(
                     docs.ctx
                         .read_response(
@@ -19483,7 +19845,7 @@ mod tests {
                     .answer_remote_file_prompt(crate::unsaved::Choice::Cancel);
                 docs.rest();
                 assert!(docs.path().ends_with("notes.md") && docs.file().is_dirty());
-                docs.click_text("Close");
+                docs.click_action("Close");
                 docs.rest();
                 assert!(docs.bench.workbench.remote_file_prompt_view().is_some());
                 docs.bench
@@ -20136,9 +20498,10 @@ mod tests {
                 docs.edit("\n# Added\n");
                 docs.bench.workbench.fail_remote_transport();
                 docs.rest();
-                for kept in ["Heading", "Added", "PREVIEW", "Save"] {
+                for kept in ["Heading", "Added", "PREVIEW"] {
                     assert!(docs.text().contains(kept), "{kept}: {}", docs.text());
                 }
+                assert!(docs.has_action("Save"), "missing Save icon");
                 reattach(&mut docs);
                 docs.until("the file again", |docs| {
                     docs.workspace()
@@ -20453,7 +20816,7 @@ mod tests {
                 assert!(!docs.text().contains(NEEDS_UPDATED_HELPER));
                 // Refresh reads what failed again.
                 docs.images.insert("gone.png".to_owned(), png(5));
-                docs.click_text("Refresh");
+                docs.click_action("Refresh");
                 docs.until("the image", |docs| {
                     let view = docs.file().rendered_view().unwrap();
                     view.images().unwrap().retained_sizes() == [[7, 7], [9, 9], [5, 5]]
@@ -26586,6 +26949,299 @@ mod tests {
             assert!(shown(&workbench), "the old tab asks instead");
             assert_eq!(script.answer(), None);
             crate::credential_cache::forget_server(authority);
+        }
+
+        #[test]
+        fn coupled_remote_file_member_swaps_mode_and_closes_after_dont_save() {
+            if crate::isolated_home::isolated("workbench::tests::tab_ssh_passwords::coupled_remote_file_member_swaps_mode_and_closes_after_dont_save") {
+                return;
+            }
+            let (mut workbench, _script, _) = probing();
+            let path = made_remote::protocol::RemotePath::new("/project/guide.md").unwrap();
+            let mut file = crate::remote_file_view::RemoteFileView::new(path);
+            let bytes = b"# Title\n";
+            let version = made_remote::protocol::FileVersionWire::from_version(
+                &made_explorer::save::FileVersion::of_contents(bytes, None),
+            );
+            file.apply_document(
+                made_remote::protocol::PreviewKind::Text,
+                Some(version),
+                true,
+                "# Title\n",
+            );
+            workbench.remote_file = Some(file);
+            workbench.set_left_surface(LeftSurface::Preview);
+
+            // Rendered markdown reports PREVIEW; Source reports EDITOR.
+            let member = workbench.file_tab_member().expect("remote file member");
+            assert_eq!(member.label, "guide.md");
+            assert_eq!(member.mode, "PREVIEW");
+            assert!(member.focused);
+            workbench
+                .remote_file
+                .as_mut()
+                .unwrap()
+                .set_doc_mode(crate::rendered_view::DocMode::Source);
+            assert_eq!(workbench.file_tab_member().unwrap().mode, "EDITOR");
+
+            // Switching to terminal hides the file member without closing it.
+            workbench.show_terminal_surface();
+            assert_eq!(workbench.left_surface(), LeftSurface::Terminal);
+            let hidden = workbench
+                .file_tab_member()
+                .expect("still open while hidden");
+            assert!(!hidden.focused);
+
+            // Switching back restores the file surface.
+            workbench.show_file_surface(true);
+            assert_eq!(workbench.left_surface(), LeftSurface::Preview);
+            assert!(workbench.file_tab_member().unwrap().focused);
+
+            // Dirty edit + request_close_tab while hidden brings Preview forward
+            // and opens the unsaved prompt; Don't Save closes the file and
+            // returns to the terminal.
+            let editor = workbench
+                .remote_file
+                .as_mut()
+                .unwrap()
+                .editor_mut()
+                .unwrap();
+            editor.document_mut().text_mut().push('x');
+            editor.note_document_changed();
+            assert!(workbench.has_unsaved_edits());
+            workbench.show_terminal_surface();
+            workbench.request_close_tab();
+            assert_eq!(
+                workbench.left_surface(),
+                LeftSurface::Preview,
+                "closing a workspace with a dirty hidden file brings the file forward"
+            );
+            assert!(workbench.remote_file_prompt_view().is_some());
+            workbench.answer_remote_file_prompt(crate::unsaved::Choice::Cancel);
+            assert!(workbench.file_tab_member().is_some());
+
+            // Request closing just the file view and confirm Don't Save.
+            workbench.show_terminal_surface();
+            workbench.request_close_file_view();
+            assert_eq!(workbench.left_surface(), LeftSurface::Preview);
+            assert!(workbench.remote_file_prompt_view().is_some());
+            workbench.answer_remote_file_prompt(crate::unsaved::Choice::DontSave);
+            assert!(workbench.file_tab_member().is_none());
+            assert_eq!(workbench.left_surface(), LeftSurface::Terminal);
+        }
+    }
+
+    mod local_git_header_sync {
+        use super::*;
+
+        #[test]
+        fn local_git_header_prefers_sync_branch_and_handles_edge_cases() {
+            // Unknown / missing metadata never enables the icon or triggers refresh.
+            assert!(!local_git_header(None, None).show_icon);
+            assert!(!worktree_needs_refresh(None, None));
+            let unknown = WorktreeMetadata::unknown("not a repo");
+            assert!(!local_git_header(Some(&unknown), None).show_icon);
+
+            let metadata = WorktreeMetadata {
+                status: MetadataStatus::Known,
+                is_worktree: true,
+                branch: Some("main".to_owned()),
+                detached: false,
+                commit_abbrev: None,
+                commit_subject: None,
+                ..WorktreeMetadata::unknown("")
+            };
+            let switched = SyncInfo {
+                branch: Some("fix/ux-tweaks".to_owned()),
+                ..Default::default()
+            };
+            let header = local_git_header(Some(&metadata), Some(&switched));
+            assert!(header.show_icon);
+            assert_eq!(header.branch.as_deref(), Some("fix/ux-tweaks"));
+            assert!(!header.detached);
+            assert!(header.commit_abbrev.is_none());
+            assert!(header.commit_subject.is_none());
+            assert!(worktree_needs_refresh(Some(&metadata), Some(&switched)));
+
+            // Tag colliding with branch name: `"heads/main"` vs `"main"`.
+            let colliding = WorktreeMetadata {
+                branch: Some("heads/main".to_owned()),
+                ..metadata.clone()
+            };
+            let matching = SyncInfo {
+                branch: Some("main".to_owned()),
+                ..Default::default()
+            };
+            assert!(!worktree_needs_refresh(Some(&colliding), Some(&matching)));
+
+            // Attached -> detached clears branch and sets detached flag.
+            let detached_sync = SyncInfo {
+                branch: None,
+                ..Default::default()
+            };
+            let detached_header = local_git_header(Some(&metadata), Some(&detached_sync));
+            assert_eq!(detached_header.branch, None);
+            assert!(detached_header.detached);
+            assert!(worktree_needs_refresh(
+                Some(&metadata),
+                Some(&detached_sync)
+            ));
+
+            // Detached -> attached clears commit abbrev/subject.
+            let detached_metadata = WorktreeMetadata {
+                detached: true,
+                branch: None,
+                commit_abbrev: Some("abc1234".to_owned()),
+                commit_subject: Some("detached commit".to_owned()),
+                ..metadata.clone()
+            };
+            let reattached = local_git_header(Some(&detached_metadata), Some(&matching));
+            assert_eq!(reattached.branch.as_deref(), Some("main"));
+            assert!(!reattached.detached);
+            assert!(reattached.commit_abbrev.is_none());
+            assert!(reattached.commit_subject.is_none());
+            assert!(worktree_needs_refresh(
+                Some(&detached_metadata),
+                Some(&matching)
+            ));
+
+            // Missing sync falls back to metadata.
+            let fallback = local_git_header(Some(&metadata), None);
+            assert_eq!(fallback.branch.as_deref(), Some("main"));
+            assert!(!fallback.detached);
+            assert!(!worktree_needs_refresh(Some(&metadata), None));
+            assert!(!worktree_needs_refresh(Some(&metadata), Some(&matching)));
+            assert!(worktree_needs_refresh(
+                Some(&detached_metadata),
+                Some(&detached_sync)
+            ));
+        }
+
+        #[test]
+        fn sync_is_newer_orders_status_and_worktree_reads() {
+            let t1 = Instant::now();
+            let t2 = t1 + Duration::from_millis(10);
+            assert!(!sync_is_newer(None, None));
+            assert!(!sync_is_newer(None, Some(t1)));
+            assert!(sync_is_newer(Some(t1), None));
+            assert!(
+                sync_is_newer(Some(t2), Some(t1)),
+                "newer git status overrides older worktree metadata"
+            );
+            assert!(
+                !sync_is_newer(Some(t1), Some(t2)),
+                "older git status never masks newer worktree metadata"
+            );
+        }
+
+        #[test]
+        fn poll_git_status_queues_pending_worktree_refresh_when_loading() {
+            if crate::isolated_home::isolated("workbench::tests::local_git_header_sync::poll_git_status_queues_pending_worktree_refresh_when_loading") {
+                return;
+            }
+            let (status_tx, status_rx) = mpsc::sync_channel(4);
+            let (wt_jobs_tx, _wt_jobs_rx) = mpsc::sync_channel(4);
+            let (wt_res_tx, wt_res_rx) = mpsc::sync_channel(4);
+            let (unused_jobs_tx, _unused_jobs_rx) = mpsc::sync_channel(4);
+            let t1 = Instant::now();
+            let t2 = t1 + Duration::from_millis(10);
+            let t3 = t2 + Duration::from_millis(10);
+
+            let mut workbench = idle_workbench(TerminalTarget::Shell, None);
+            workbench.git_status_worker = GitStatusWorker {
+                jobs: unused_jobs_tx,
+                results: status_rx,
+            };
+            workbench.worktree_worker = WorktreeWorker {
+                jobs: wt_jobs_tx,
+                results: wt_res_rx,
+            };
+            let generation = workbench.worktree.generation;
+            workbench.worktree.loading = true;
+            workbench.worktree.metadata = Some(WorktreeMetadata {
+                status: MetadataStatus::Known,
+                is_worktree: true,
+                branch: Some("main".to_owned()),
+                detached: false,
+                ..WorktreeMetadata::unknown("")
+            });
+            workbench.git_status.request_started_at = Some(t2);
+            status_tx
+                .send(GitStatusResult {
+                    generation,
+                    read: GitStatusRead::Ready(GitStatusSnapshot {
+                        groups: Vec::new(),
+                        folders: std::collections::BTreeMap::new(),
+                        sync: Some(SyncInfo {
+                            branch: Some("fix/ux-tweaks".to_owned()),
+                            ..Default::default()
+                        }),
+                    }),
+                    submodules: std::collections::BTreeSet::new(),
+                })
+                .unwrap();
+
+            assert!(workbench.poll_git_status());
+            assert!(
+                workbench.worktree_refresh_pending,
+                "refresh must not be dropped when a worktree read is already in flight"
+            );
+            assert!(sync_is_newer(
+                workbench.git_status.ready_started_at,
+                workbench.worktree_completed_at,
+            ));
+
+            // Overlapping reads: Job #1 started at t1 (< t2) finishes first,
+            // keeping `sync` preferred; Job #2 started at t3 (> t2) finishes
+            // second and updates `worktree_completed_at` monotonically to t3,
+            // never wiping it to `None`.
+            wt_res_tx
+                .send(WorktreeResult {
+                    generation,
+                    started_at: t1,
+                    metadata: WorktreeMetadata {
+                        status: MetadataStatus::Known,
+                        is_worktree: true,
+                        branch: Some("main".to_owned()),
+                        detached: false,
+                        ..WorktreeMetadata::unknown("")
+                    },
+                })
+                .unwrap();
+            assert!(workbench.poll_worktree());
+            assert_eq!(workbench.worktree_completed_at, Some(t1));
+            assert!(
+                sync_is_newer(
+                    workbench.git_status.ready_started_at,
+                    workbench.worktree_completed_at,
+                ),
+                "older worktree result must not mask newer git status sync"
+            );
+
+            // Second overlapping read (started after git status at t3).
+            wt_res_tx
+                .send(WorktreeResult {
+                    generation,
+                    started_at: t3,
+                    metadata: WorktreeMetadata {
+                        status: MetadataStatus::Known,
+                        is_worktree: true,
+                        branch: Some("feature".to_owned()),
+                        detached: false,
+                        ..WorktreeMetadata::unknown("")
+                    },
+                })
+                .unwrap();
+            assert!(workbench.poll_worktree());
+            assert_eq!(workbench.worktree_completed_at, Some(t3));
+            assert!(
+                !sync_is_newer(
+                    workbench.git_status.ready_started_at,
+                    workbench.worktree_completed_at,
+                ),
+                "fresher overlapping worktree result must win over older git status sync"
+            );
+            assert!(!workbench.worktree_refresh_pending);
         }
     }
 }

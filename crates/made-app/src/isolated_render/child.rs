@@ -9,19 +9,25 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::epaint::text::{FontData, FontDefinitions, Fonts, LayoutJob};
 use eframe::egui::{Color32, FontFamily, FontId, Vec2, Visuals};
-use made_explorer::media::decode::{decode, Decoded, DecodedFont, MediaOutcome};
+use made_explorer::media::decode::{
+    decode, Decoded, DecodedFont, MediaOutcome, RepeatCount, DEFAULT_FRAME_DELAY_MS,
+};
 use made_explorer::media::{FontFormat, MediaFile, MediaKind, MAX_IMAGE_SIDE};
 use resvg::{tiny_skia, usvg};
 
 use super::{
-    hello, read_request, write_answer, Answer, Ask, Request, Status, FONT_MAX_BYTES, FONT_MAX_SIDE,
-    LIMITS,
+    hello, read_request, svg_anim, write_answer, Answer, Ask, Request, Status, FONT_MAX_BYTES,
+    FONT_MAX_SIDE, LIMITS, SVG_ANIM_MAX_BYTES, SVG_ANIM_MAX_FRAMES, SVG_ANIM_VIEW_MAX_SIDE,
 };
 use crate::media_view::font_samples;
 use crate::theme;
+
+/// Wall-clock budget for rendering multiple frames of a declaratively animated SVG.
+const SVG_ANIM_TIME_BUDGET: Duration = Duration::from_millis(2500);
 
 /// Runs the drawing process and ends it.
 pub fn run() -> ! {
@@ -42,7 +48,7 @@ fn draw(request: Request) -> Result<Answer, Status> {
             scale,
             side,
         } => draw_font(bytes, format, width, scale, side),
-        Ask::Image(_) | Ask::View { .. } => draw_svg(&bytes, &ask),
+        Ask::Image { .. } | Ask::View { .. } => draw_svg(&bytes, &ask),
     }
 }
 
@@ -105,7 +111,8 @@ fn isolated_options() -> usvg::Options<'static> {
 
 fn draw_svg(bytes: &[u8], ask: &Ask) -> Result<Answer, Status> {
     let text = std::str::from_utf8(bytes).map_err(|_| Status::NotParsed)?;
-    let tree = usvg::Tree::from_str(text, &isolated_options()).map_err(|_| Status::NotParsed)?;
+    let opts = isolated_options();
+    let tree = usvg::Tree::from_str(text, &opts).map_err(|_| Status::NotParsed)?;
     let drawn = Vec2::new(tree.size().width(), tree.size().height());
     let natural = drawn.ceil();
     if !(natural.x >= 1.0 && natural.y >= 1.0 && natural.x.is_finite() && natural.y.is_finite()) {
@@ -115,27 +122,126 @@ fn draw_svg(bytes: &[u8], ask: &Ask) -> Result<Answer, Status> {
     let limit = MAX_IMAGE_SIDE as f32;
     let natural = natural * (limit / natural.x).min(limit / natural.y).min(1.0);
     let natural = natural.max(Vec2::splat(1.0));
-    let size = match ask {
-        Ask::Image(wanted) => wanted.pixels(natural, true),
+    let plan = svg_anim::analyze(text);
+
+    let (size, max_anim_bytes) = match ask {
+        Ask::Image {
+            wanted,
+            max_anim_bytes,
+        } => (
+            wanted.pixels(natural, true),
+            (*max_anim_bytes).min(SVG_ANIM_MAX_BYTES),
+        ),
         Ask::View { side } => {
-            let side = *side as f32;
-            let scale = (side / natural.x).min(side / natural.y).min(1.0);
-            [natural.x, natural.y].map(|own| (own * scale).ceil().clamp(1.0, side) as u32)
+            let max_side = if plan.is_some() {
+                (*side).min(SVG_ANIM_VIEW_MAX_SIDE)
+            } else {
+                *side
+            } as f32;
+            let scale = (max_side / natural.x).min(max_side / natural.y).min(1.0);
+            (
+                [natural.x, natural.y].map(|own| (own * scale).ceil().clamp(1.0, max_side) as u32),
+                SVG_ANIM_MAX_BYTES,
+            )
         }
         Ask::Font { .. } => return Err(Status::Corrupt),
     };
-    let mut pixmap = tiny_skia::Pixmap::new(size[0], size[1]).ok_or(Status::NoSize)?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(size[0] as f32 / drawn.x, size[1] as f32 / drawn.y),
-        &mut pixmap.as_mut(),
-    );
+
+    let render_tree = |t: &usvg::Tree| -> Result<Vec<u8>, Status> {
+        let mut pixmap = tiny_skia::Pixmap::new(size[0], size[1]).ok_or(Status::NoSize)?;
+        resvg::render(
+            t,
+            tiny_skia::Transform::from_scale(size[0] as f32 / drawn.x, size[1] as f32 / drawn.y),
+            &mut pixmap.as_mut(),
+        );
+        Ok(pixmap.take())
+    };
+
+    let Some(plan) = plan else {
+        let pixels = render_tree(&tree)?;
+        return Ok(Answer {
+            natural,
+            size,
+            family: None,
+            style: None,
+            repeat: RepeatCount::Finite(1),
+            frames: vec![(DEFAULT_FRAME_DELAY_MS, pixels)],
+        });
+    };
+
+    let frame_bytes = u64::from(size[0])
+        .saturating_mul(u64::from(size[1]))
+        .saturating_mul(4);
+    let max_frames = max_anim_bytes
+        .checked_div(frame_bytes)
+        .map_or(1, |n| n.min(u64::from(SVG_ANIM_MAX_FRAMES)) as usize);
+    if max_frames < 2 {
+        let pixels = render_tree(&tree)?;
+        return Ok(Answer {
+            natural,
+            size,
+            family: None,
+            style: None,
+            repeat: RepeatCount::Finite(1),
+            frames: vec![(DEFAULT_FRAME_DELAY_MS, pixels)],
+        });
+    }
+
+    let started = Instant::now();
+    let frame0_xml = plan.render_at(0.0);
+    let frame0_pixels = match frame0_xml
+        .as_deref()
+        .and_then(|xml| usvg::Tree::from_str(xml, &opts).ok())
+    {
+        Some(t0) => render_tree(&t0)?,
+        None => render_tree(&tree)?,
+    };
+    let frame0_cost = started.elapsed().max(Duration::from_millis(1));
+    let time_cap_frames =
+        (SVG_ANIM_TIME_BUDGET.as_nanos() / frame0_cost.as_nanos()).max(1) as usize;
+    let target_frames = max_frames.min(time_cap_frames);
+    if target_frames < 2 {
+        return Ok(Answer {
+            natural,
+            size,
+            family: None,
+            style: None,
+            repeat: RepeatCount::Finite(1),
+            frames: vec![(DEFAULT_FRAME_DELAY_MS, frame0_pixels)],
+        });
+    }
+
+    let samples = plan.sample_times(target_frames);
+    let mut frames = Vec::with_capacity(samples.len());
+    frames.push((samples[0].1, frame0_pixels));
+    for &(time_s, delay_ms) in &samples[1..] {
+        if started.elapsed() >= SVG_ANIM_TIME_BUDGET {
+            break;
+        }
+        let Some(xml) = plan.render_at(time_s) else {
+            break;
+        };
+        let Ok(ftree) = usvg::Tree::from_str(&xml, &opts) else {
+            break;
+        };
+        let Ok(pixels) = render_tree(&ftree) else {
+            break;
+        };
+        frames.push((delay_ms, pixels));
+    }
+
+    let repeat = if frames.len() <= 1 {
+        RepeatCount::Finite(1)
+    } else {
+        plan.repeat()
+    };
     Ok(Answer {
         natural,
         size,
         family: None,
         style: None,
-        pixels: pixmap.take(),
+        repeat,
+        frames,
     })
 }
 
@@ -213,7 +319,8 @@ fn draw_font(
         size: [width, height],
         family: font.family,
         style: font.style,
-        pixels: canvas.pixels(height),
+        repeat: RepeatCount::Finite(1),
+        frames: vec![(DEFAULT_FRAME_DELAY_MS, canvas.pixels(height))],
     })
 }
 

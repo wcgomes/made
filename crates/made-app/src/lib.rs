@@ -9,6 +9,7 @@
 //! controller, worktree metadata, integration status, diagnostics, metrics, and
 //! runtime/scope guards. The egui shell composes these APIs.
 
+pub(crate) mod animation;
 pub mod app;
 pub mod branch_switcher;
 mod cell_glyphs;

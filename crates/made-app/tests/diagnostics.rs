@@ -1909,11 +1909,7 @@ mod copied_report_characterization {
     }
 
     fn report(grok: (&str, &str), claude: (&str, &str)) -> String {
-        report_all(
-            ("inactive", "Antigravity CLI is not on PATH."),
-            grok,
-            claude,
-        )
+        report_all(("inactive", "Antigravity is not on PATH."), grok, claude)
     }
 
     const PREFIX: &str = "Made diagnostics\n\
@@ -2228,7 +2224,7 @@ recent log:\n";
         let (model, _root) = model_with_workspace(Detection::Pending);
         let actual = model_report(&model);
         let expected = report_all(
-            ("inactive", "Checking for Antigravity CLI."),
+            ("inactive", "Checking for Antigravity."),
             ("inactive", "Checking for Grok Build."),
             ("inactive", "Checking for Claude Code."),
         );
@@ -2528,7 +2524,7 @@ fn about_headline_summarizes_every_integration_row() {
         made_app::integrations::ANTIGRAVITY.descriptor().key
     );
     assert_eq!(entries[3].descriptor().key, OPENCODE.descriptor().key);
-    assert_eq!(about.rows[0].sentence, "Antigravity CLI is not on PATH.");
+    assert_eq!(about.rows[0].sentence, "Antigravity is not on PATH.");
     assert_eq!(about.rows[3].sentence, "OpenCode is not running.");
 
     // A local Claude Code tab: its row heads the card, never OpenCode's.

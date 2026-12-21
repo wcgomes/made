@@ -161,6 +161,19 @@ pub struct EditorView {
     cache: Option<GalleyCache>,
     /// A fresh document starts with a fresh cursor, undo history and scroll.
     reset_pending: bool,
+    /// Deferred editor action triggered from the context menu so `TextEdit`
+    /// executes it through its native input, selection, and undoer pipeline.
+    pending_action: Option<EditorMenuAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorMenuAction {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    Undo,
+    Redo,
 }
 
 impl std::fmt::Debug for EditorView {
@@ -197,6 +210,7 @@ impl EditorView {
             in_flight: None,
             cache: None,
             reset_pending: true,
+            pending_action: None,
         }
     }
 
@@ -315,12 +329,55 @@ impl EditorView {
             ));
             egui::TextEdit::store_state(&ctx, params.id, state);
         }
+        let popup_id = params.id.with("made-editor-menu");
+        let menu_open = egui::Popup::is_id_open(&ctx, popup_id);
+        let pending_action = self.pending_action.take();
+        if let Some(action) = pending_action {
+            ctx.memory_mut(|memory| memory.request_focus(params.id));
+            let event = match action {
+                EditorMenuAction::Cut => Some(Event::Cut),
+                EditorMenuAction::Copy => Some(Event::Copy),
+                EditorMenuAction::Paste => (params.paste)().map(|raw| Event::Paste(lf(&raw))),
+                EditorMenuAction::SelectAll => Some(Event::Key {
+                    key: Key::A,
+                    physical_key: Some(Key::A),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }),
+                EditorMenuAction::Undo => Some(Event::Key {
+                    key: Key::Z,
+                    physical_key: Some(Key::Z),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }),
+                EditorMenuAction::Redo => Some(Event::Key {
+                    key: Key::Z,
+                    physical_key: Some(Key::Z),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+                }),
+            };
+            if let Some(event) = event {
+                ctx.input_mut(|input| input.events.push(event));
+            }
+        }
         let focused = params.interactive && ctx.memory(|memory| memory.has_focus(params.id));
-        if focused {
+        if focused && !menu_open {
             prepare_events(&ctx, params.paste);
         }
-        let escape =
-            focused && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+        let mut escape = false;
+        if (menu_open || focused)
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            if menu_open {
+                egui::Popup::close_id(&ctx, popup_id);
+            } else {
+                escape = true;
+            }
+        }
 
         let body = params.rect;
         if body.width() <= GUTTER_WIDTH || body.height() <= 0.0 {
@@ -346,10 +403,25 @@ impl EditorView {
             layout_galley(ui, buffer.as_str(), highlight, plain, cache)
         };
         let filter = EventFilter {
-            horizontal_arrows: true,
-            vertical_arrows: true,
-            tab: true,
+            horizontal_arrows: !menu_open,
+            vertical_arrows: !menu_open,
+            tab: !menu_open,
             escape: true,
+        };
+        let preserve_selection = pending_action.is_none()
+            && (menu_open
+                || ctx.input(|input| {
+                    input.pointer.secondary_pressed()
+                        || input.pointer.secondary_released()
+                        || input.pointer.secondary_clicked()
+                }));
+        let (preserved_selection, preserved_undoer) = if preserve_selection {
+            let state = egui::TextEdit::load_state(&ctx, params.id);
+            let selection = state.as_ref().and_then(|state| state.cursor.char_range());
+            let undoer = state.map(|state| state.undoer().clone());
+            (selection, undoer)
+        } else {
+            (None, None)
         };
         let scroll = ScrollArea::both()
             .id_salt(params.id.with("scroll"))
@@ -370,7 +442,37 @@ impl EditorView {
                 (edit, viewport.min.y)
             });
         let (edit, painted_offset) = scroll.inner;
+        let primary_clicked_editor = edit
+            .response
+            .response
+            .clicked_by(egui::PointerButton::Primary);
+        let restore_range = (!primary_clicked_editor)
+            .then_some(preserved_selection)
+            .flatten();
+        let restore_undoer = (!primary_clicked_editor)
+            .then_some(preserved_undoer)
+            .flatten();
+        if restore_range.is_some() || restore_undoer.is_some() {
+            if let Some(mut state) = egui::TextEdit::load_state(&ctx, params.id) {
+                if let Some(range) = restore_range {
+                    state.cursor.set_char_range(Some(range));
+                }
+                if let Some(undoer) = restore_undoer {
+                    state.set_undoer(undoer);
+                }
+                egui::TextEdit::store_state(&ctx, params.id, state);
+            }
+        }
         let changed = edit.response.response.changed();
+        if params.interactive {
+            self.context_menu(
+                &ctx,
+                &edit.response.response,
+                restore_range.or(edit.cursor_range),
+                &edit.galley,
+                params,
+            );
+        }
         if changed {
             self.modified = self.document.is_modified();
             self.touch();
@@ -412,6 +514,96 @@ impl EditorView {
             );
         }
         EditorOutput { changed }
+    }
+
+    fn context_menu(
+        &mut self,
+        ctx: &egui::Context,
+        response: &egui::Response,
+        cursor_range: Option<egui::text::CCursorRange>,
+        galley: &egui::Galley,
+        params: &EditorParams<'_>,
+    ) {
+        let keyboard = response.has_focus()
+            && ctx.input(|input| {
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::Key {
+                            key: Key::Menu,
+                            pressed: true,
+                            ..
+                        } | Event::Key {
+                            key: Key::F10,
+                            pressed: true,
+                            modifiers: Modifiers { shift: true, .. },
+                            ..
+                        }
+                    )
+                })
+            });
+        let pointer = response.secondary_clicked();
+        let popup_id = params.id.with("made-editor-menu");
+        let from_keyboard_id = popup_id.with("keyboard");
+        if keyboard || pointer {
+            ctx.data_mut(|data| data.insert_temp(from_keyboard_id, keyboard && !pointer));
+        }
+        let anchored_to_widget = ctx
+            .data(|data| data.get_temp::<bool>(from_keyboard_id))
+            .unwrap_or(false);
+        let popup = egui::Popup::menu(response)
+            .id(popup_id)
+            .open_memory((keyboard || pointer).then_some(egui::SetOpenCommand::Bool(true)));
+        let popup = if anchored_to_widget {
+            popup.anchor(response.rect)
+        } else {
+            popup.at_pointer_fixed()
+        };
+
+        popup.show(|ui| {
+            ui.set_min_width(148.0);
+            let state = egui::TextEdit::load_state(ctx, params.id).unwrap_or_default();
+            let text = self.document.text();
+            let cursor_range = state
+                .cursor
+                .char_range()
+                .or(cursor_range)
+                .or_else(|| state.cursor.range(galley))
+                .unwrap_or_else(|| egui::text::CCursorRange::one(galley.begin()));
+            let current_undo_state = (cursor_range, text.to_owned());
+            let has_selection = state
+                .cursor
+                .char_range()
+                .is_some_and(|range| range.primary.index != range.secondary.index);
+            let has_text = !text.is_empty();
+            let has_undo = state.undoer().has_undo(&current_undo_state);
+            let has_redo = state.undoer().has_redo(&current_undo_state);
+
+            let mut trigger =
+                |ui: &mut Ui, key: &str, label: &str, enabled: bool, action: EditorMenuAction| {
+                    if theme::context_menu_action(ui, popup_id.with(key), label, enabled).activated
+                    {
+                        self.pending_action = Some(action);
+                        ctx.memory_mut(|memory| memory.request_focus(params.id));
+                        ctx.request_repaint();
+                        ui.close();
+                    }
+                };
+
+            trigger(ui, "cut", "Cut", has_selection, EditorMenuAction::Cut);
+            trigger(ui, "copy", "Copy", has_selection, EditorMenuAction::Copy);
+            trigger(ui, "paste", "Paste", true, EditorMenuAction::Paste);
+            trigger(
+                ui,
+                "select-all",
+                "Select All",
+                has_text,
+                EditorMenuAction::SelectAll,
+            );
+            ui.separator();
+            trigger(ui, "undo", "Undo", has_undo, EditorMenuAction::Undo);
+            trigger(ui, "redo", "Redo", has_redo, EditorMenuAction::Redo);
+        });
     }
 }
 

@@ -185,7 +185,7 @@ fn another_version_is_a_replaced_program_and_is_sent_nothing() {
     if in_child("another_version_is_a_replaced_program_and_is_sent_nothing") {
         return;
     }
-    assert_replaced("\\001\\000\\000\\000", "9.9.9");
+    assert_replaced("\\002\\000\\000\\000", "9.9.9");
 }
 
 #[test]
@@ -538,6 +538,7 @@ fn only_the_drawing_process_names_the_renderers() {
             "tiny_skia",
             "ttf_parser",
             "wuff",
+            "roxmltree",
             "Decoded::Font(",
         ] {
             if code.contains(name) {
@@ -549,5 +550,12 @@ fn only_the_drawing_process_names_the_renderers() {
     found.sort();
     found.retain(|(file, _)| file != "isolated_render/child.rs");
     // A task hands fonts over undecoded, and the view says so for any other.
-    assert_eq!(found, [("media_view.rs".to_owned(), "Decoded::Font(")]);
+    // `roxmltree` is used solely inside the drawing process's declarative SVG animator.
+    assert_eq!(
+        found,
+        [
+            ("isolated_render/svg_anim.rs".to_owned(), "roxmltree"),
+            ("media_view.rs".to_owned(), "Decoded::Font("),
+        ]
+    );
 }

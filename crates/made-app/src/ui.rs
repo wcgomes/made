@@ -3175,11 +3175,75 @@ struct WorkspaceTabInfo {
     sessions: Vec<SessionActivity>,
     /// What the tab's context menu can open in the tab's folder.
     launch_kinds: Vec<crate::open_workspace::LaunchKind>,
+    /// Open file or git diff coupled to this workspace, when any.
+    file_member: Option<crate::workbench::FileTabMember>,
 }
 
 /// Center of the SSH host badge: the bottom-right of the leading icon slot.
 pub fn ssh_tab_badge_center(icon_rect: egui::Rect) -> egui::Pos2 {
     icon_rect.max - egui::vec2(3.5, 3.5)
+}
+
+/// Center of the session/agent status dot on a collapsed member icon: the
+/// top-right corner of the 16×16 leading icon, inside the 20×20 hover fill and
+/// clear of the bottom-right SSH host badge.
+pub fn member_status_dot_center(icon_rect: egui::Rect) -> egui::Pos2 {
+    egui::pos2(icon_rect.right() - 1.5, icon_rect.top() + 1.5)
+}
+
+/// Highest-priority activity across a collapsed member's sessions:
+/// `Attention` > `Busy` > `Idle`.
+fn member_icon_session_status(sessions: &[SessionActivity]) -> Option<SessionActivity> {
+    let mut best = None;
+    for activity in sessions {
+        match activity {
+            SessionActivity::Attention => return Some(SessionActivity::Attention),
+            SessionActivity::Busy => best = Some(SessionActivity::Busy),
+            SessionActivity::Idle => {
+                best.get_or_insert(SessionActivity::Idle);
+            }
+        }
+    }
+    best
+}
+
+/// Paint the summarized session/agent status dot with a cutout ring at the
+/// top-right corner of a collapsed member icon, without allocating extra width.
+fn paint_member_icon_status_dot(
+    ui: &mut Ui,
+    icon_rect: egui::Rect,
+    sessions: &[SessionActivity],
+    cutout: Color32,
+) {
+    let Some(activity) = member_icon_session_status(sessions) else {
+        return;
+    };
+    let center = member_status_dot_center(icon_rect);
+    ui.painter()
+        .circle_filled(center, WORKSPACE_TAB_STATUS_DOT_RADIUS + 1.0, cutout);
+    match activity {
+        SessionActivity::Idle => {
+            ui.painter().circle_filled(
+                center,
+                WORKSPACE_TAB_STATUS_DOT_RADIUS,
+                theme::TEXT_TERTIARY,
+            );
+        }
+        SessionActivity::Attention => {
+            ui.painter()
+                .circle_filled(center, WORKSPACE_TAB_STATUS_DOT_RADIUS, theme::WARNING);
+        }
+        SessionActivity::Busy => {
+            let [r, g, b, _] = theme::ACCENT.to_srgba_unmultiplied();
+            let alpha = workspace_busy_status_alpha(ui.input(|input| input.time));
+            ui.painter().circle_filled(
+                center,
+                WORKSPACE_TAB_STATUS_DOT_RADIUS,
+                Color32::from_rgba_unmultiplied(r, g, b, alpha),
+            );
+            ui.request_repaint();
+        }
+    }
 }
 
 /// The SSH host a workspace tab is bound to.
@@ -3376,14 +3440,13 @@ fn workspace_tab_info(id: WorkspaceId, workbench: &Workbench) -> WorkspaceTabInf
         brand,
         sessions,
         launch_kinds: Vec::new(),
+        file_member: workbench.file_tab_member(),
     }
 }
 
-/// The tooltip of a workspace tab: a branded tab names its session and the
-/// sessions' summary and never the path; an unbranded tab with sessions shows
-/// the summary, and one without shows its path.
-fn workspace_tab_tooltip(tab: &WorkspaceTabInfo, summary: Option<&str>) -> Option<String> {
-    let content = match &tab.brand {
+/// The content line of a workspace tab's tooltip, without any SSH host prefix.
+fn workspace_tab_tooltip_content(tab: &WorkspaceTabInfo, summary: Option<&str>) -> Option<String> {
+    match &tab.brand {
         Some(TabBrand {
             title: Some(title), ..
         }) => Some(match summary {
@@ -3396,7 +3459,14 @@ fn workspace_tab_tooltip(tab: &WorkspaceTabInfo, summary: Option<&str>) -> Optio
             Some(path) => sanitize_display(path, 900),
             None => sanitize_display(&tab.path.display().to_string(), 900),
         }),
-    };
+    }
+}
+
+/// The tooltip of a workspace tab: a branded tab names its session and the
+/// sessions' summary and never the path; an unbranded tab with sessions shows
+/// the summary, and one without shows its path.
+fn workspace_tab_tooltip(tab: &WorkspaceTabInfo, summary: Option<&str>) -> Option<String> {
+    let content = workspace_tab_tooltip_content(tab, summary);
     // An SSH tab names its host first.
     match &tab.ssh {
         Some(host) => {
@@ -3411,6 +3481,61 @@ fn workspace_tab_tooltip(tab: &WorkspaceTabInfo, summary: Option<&str>) -> Optio
             })
         }
         None => content,
+    }
+}
+
+fn tooltip_bold_font(ctx: &egui::Context, size: f32) -> FontId {
+    let bold = crate::render::document_font(size, true, false);
+    if ctx.fonts(|fonts| fonts.families().contains(&bold.family)) {
+        bold
+    } else {
+        FontId::proportional(size)
+    }
+}
+
+fn append_ssh_tooltip_header(job: &mut egui::text::LayoutJob, ctx: &egui::Context, host: &TabHost) {
+    let bold = tooltip_bold_font(ctx, 12.0);
+    let regular = FontId::proportional(12.0);
+    job.append(
+        "SSH: ",
+        0.0,
+        egui::TextFormat::simple(bold.clone(), theme::ACCENT),
+    );
+    job.append(
+        &sanitize_display(&host.name, 128),
+        0.0,
+        egui::TextFormat::simple(bold, theme::TEXT_PRIMARY),
+    );
+    job.append(
+        &format!(" ({})", sanitize_display(&host.address, 300)),
+        0.0,
+        egui::TextFormat::simple(regular, theme::TEXT_TERTIARY),
+    );
+}
+
+fn workspace_tab_tooltip_job(
+    ctx: &egui::Context,
+    tab: &WorkspaceTabInfo,
+    summary: Option<&str>,
+) -> Option<egui::text::LayoutJob> {
+    let content = workspace_tab_tooltip_content(tab, summary);
+    let regular = FontId::proportional(12.0);
+    match &tab.ssh {
+        Some(host) => {
+            let mut job = egui::text::LayoutJob::default();
+            append_ssh_tooltip_header(&mut job, ctx, host);
+            if let Some(content) = content {
+                job.append(
+                    &format!("\n{content}"),
+                    0.0,
+                    egui::TextFormat::simple(regular, theme::TEXT_SECONDARY),
+                );
+            }
+            Some(job)
+        }
+        None => content.map(|content| {
+            egui::text::LayoutJob::simple(content, regular, theme::TEXT_SECONDARY, f32::INFINITY)
+        }),
     }
 }
 
@@ -3952,9 +4077,10 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
             let slot_widths =
                 |plans: &[SlotPlan]| -> Vec<f32> { plans.iter().map(SlotPlan::width).collect() };
             let icons_hidden = |plans: &[SlotPlan], visible: &[usize]| {
-                visible
-                    .iter()
-                    .any(|index| plans[*index].shown < views[*index].others.len())
+                visible.iter().any(|index| {
+                    let companion = usize::from(views[*index].tab.file_member.is_some());
+                    plans[*index].shown < companion + views[*index].others.len()
+                })
             };
             let trigger_room = OVERFLOW_TRIGGER_WIDTH + control_gap;
             let limit = tabs_available - control_gap - plus_extent;
@@ -4040,15 +4166,22 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
                     DragSource::Slot(key) => views
                         .iter()
                         .position(|view| view.slot.key() == key)
-                        .map(|index| GhostFace {
-                            tab: views[index].tab,
-                            icons: &views[index].others[..plans[index].shown],
-                            plain: plans[index].plain,
-                            slot: plans[index].slot,
+                        .map(|index| {
+                            let view = &views[index];
+                            let plan = &plans[index];
+                            let file = view.tab.file_member.as_ref().filter(|_| plan.shown > 0);
+                            GhostFace {
+                                tab: view.tab,
+                                file,
+                                icons: &view.others[..other_icons_shown(view, plan)],
+                                plain: plan.plain,
+                                slot: plan.slot,
+                            }
                         }),
                     DragSource::Member(id) => {
                         tabs.iter().find(|tab| tab.id == id).map(|tab| GhostFace {
                             tab,
+                            file: None,
                             icons: &[],
                             plain: workspace_tab_width(&tab.label, &layout, tab.sessions.len()),
                             slot: GROUP_ICON_EXTENT,
@@ -4152,6 +4285,40 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
     }
     if let Some(id) = frame.activate {
         model.switch_workspace(id);
+    }
+    if let Some((id, from_keyboard)) = frame.show_terminal {
+        model.switch_workspace(id);
+        if let Some(workbench) = model.workspace_mut(id) {
+            workbench.show_terminal_surface();
+            if !from_keyboard {
+                workbench.request_terminal_focus(ui.ctx());
+            }
+        }
+    }
+    if let Some((id, from_keyboard)) = frame.show_file {
+        model.switch_workspace(id);
+        if let Some(workbench) = model.workspace_mut(id) {
+            workbench.show_file_surface(!from_keyboard);
+        }
+    }
+    if let Some(id) = frame.close_file {
+        let mut focus_terminal = false;
+        let mut bring_forward = false;
+        if let Some(workbench) = model.workspace_mut(id) {
+            workbench.request_close_file_view();
+            if workbench.file_tab_member().is_some() {
+                bring_forward = true;
+            } else if workbench.left_surface() == LeftSurface::Terminal {
+                focus_terminal = true;
+            }
+        }
+        if bring_forward {
+            model.switch_workspace(id);
+        } else if focus_terminal {
+            if let Some(workbench) = model.workspace_mut(id) {
+                workbench.request_terminal_focus(ui.ctx());
+            }
+        }
     }
     if let Some((id, kind)) = frame.launch {
         if let Err(error) = model.launch_from_tab(id, kind) {
@@ -4292,6 +4459,17 @@ pub fn group_member_icon_id(id: WorkspaceId) -> egui::Id {
     egui::Id::unique(("made-group-member", id.get()))
 }
 
+/// Stable id of a workspace's coupled file/diff member icon inside its tab slot.
+pub fn tab_file_member_icon_id(id: WorkspaceId) -> egui::Id {
+    egui::Id::unique(("made-tab-file-member", id.get()))
+}
+
+/// Stable id of a workspace's coupled terminal/TUI member icon while its file
+/// or diff member is focused in the tab slot.
+pub fn tab_terminal_member_icon_id(id: WorkspaceId) -> egui::Id {
+    egui::Id::unique(("made-tab-terminal-member", id.get()))
+}
+
 /// Stable id of the context menu item that removes a member from its group.
 pub fn tab_menu_remove_id() -> egui::Id {
     egui::Id::unique("made-tab-menu-remove")
@@ -4348,17 +4526,29 @@ struct SlotPlan {
 impl SlotPlan {
     /// `limit` is the widest a group tab may be.
     fn new(view: &SlotView, layout: &Layout, limit: f32) -> Self {
-        // The focused portion fits the widest member, so a swap never changes
-        // the group's width or its icon cells.
+        // The focused portion fits the widest member (including a coupled file
+        // or diff member), so a swap never changes the slot's width or shifts
+        // its icon cells.
         let members = || std::iter::once(view.tab).chain(view.others.iter().copied());
+        let companion_count = usize::from(view.tab.file_member.is_some());
+        let file_width = view
+            .tab
+            .file_member
+            .as_ref()
+            .map_or(0.0, |file| workspace_tab_width(&file.label, layout, 0));
+        let file_min_width = view
+            .tab
+            .file_member
+            .as_ref()
+            .map_or(0.0, |_| workspace_tab_min_width(layout, 0));
         let (plain, slot, shown) = group_icon_plan(
-            view.others.len(),
+            companion_count + view.others.len(),
             members()
                 .map(|tab| workspace_tab_width(&tab.label, layout, tab.sessions.len()))
-                .fold(0.0, f32::max),
+                .fold(file_width, f32::max),
             members()
                 .map(|tab| workspace_tab_min_width(layout, tab.sessions.len()))
-                .fold(0.0, f32::max),
+                .fold(file_min_width, f32::max),
             limit,
             layout.tab_height,
         );
@@ -4383,6 +4573,13 @@ impl SlotPlan {
     fn width(&self) -> f32 {
         self.plain + self.icon_extent()
     }
+}
+
+/// How many workspace member icons (excluding a coupled file/diff companion)
+/// fit inside `plan`.
+fn other_icons_shown(view: &SlotView, plan: &SlotPlan) -> usize {
+    let companion = usize::from(view.tab.file_member.is_some() && plan.shown > 0);
+    plan.shown.saturating_sub(companion).min(view.others.len())
 }
 
 /// Space after the last member icon target: the fill behind an icon is
@@ -4439,6 +4636,9 @@ fn group_icon_plan(
 struct StripFrame {
     activate: Option<WorkspaceId>,
     close: Option<WorkspaceId>,
+    show_terminal: Option<(WorkspaceId, bool)>,
+    show_file: Option<(WorkspaceId, bool)>,
+    close_file: Option<WorkspaceId>,
     remove_from_group: Option<WorkspaceId>,
     ungroup: Option<GroupId>,
     launch: Option<(WorkspaceId, crate::open_workspace::LaunchKind)>,
@@ -4747,6 +4947,7 @@ fn paint_insertion_bar(ctx: &egui::Context, geometry: &StripGeometry, before: us
 /// and for a whole group its member icons after it.
 struct GhostFace<'a> {
     tab: &'a WorkspaceTabInfo,
+    file: Option<&'a crate::workbench::FileTabMember>,
     icons: &'a [&'a WorkspaceTabInfo],
     plain: f32,
     slot: f32,
@@ -4779,7 +4980,12 @@ fn paint_drag_ghost(
         egui::emath::easing::quadratic_in(progress)
     };
     let size = egui::vec2(
-        face.plain + icon_extent(face.slot, face.icons.len(), layout.tab_height),
+        face.plain
+            + icon_extent(
+                face.slot,
+                usize::from(face.file.is_some()) + face.icons.len(),
+                layout.tab_height,
+            ),
         layout.tab_height,
     );
     let mut rect = egui::Rect::from_min_size(pointer - grab, size);
@@ -4811,16 +5017,62 @@ fn paint_drag_ghost(
         UiBuilder::new().layer_id(layer).max_rect(rect),
     );
     let plain = egui::Rect::from_min_size(rect.min, egui::vec2(face.plain, rect.height()));
-    paint_tab_leading(
-        &ui,
-        tab_icon_rect(plain),
-        face.tab,
-        theme::TEXT_PRIMARY,
-        theme::BG_TAB_SELECTED,
-    );
-    paint_tab_label(&ui, plain, face.tab, true, theme::TEXT_PRIMARY);
-    paint_workspace_tab_session_dots(&mut ui, plain, &face.tab.sessions, 1.0);
+    let file_focused = face.file.is_some_and(|file| file.focused);
+    if let Some(file) = face.file.filter(|file| file.focused) {
+        paint_file_tab_leading(
+            &ui,
+            tab_icon_rect(plain),
+            file,
+            face.tab.ssh.as_ref(),
+            theme::TEXT_PRIMARY,
+            theme::BG_TAB_SELECTED,
+        );
+        paint_tab_label_text(&ui, plain, &file.label, 0, true, theme::TEXT_PRIMARY);
+    } else {
+        paint_tab_leading(
+            &ui,
+            tab_icon_rect(plain),
+            face.tab,
+            theme::TEXT_PRIMARY,
+            theme::BG_TAB_SELECTED,
+        );
+        paint_tab_label(&ui, plain, face.tab, true, theme::TEXT_PRIMARY);
+        paint_workspace_tab_session_dots(&mut ui, plain, &face.tab.sessions, 1.0);
+    }
     let mut x = plain.right();
+    if let Some(file) = face.file {
+        let cell = egui::Rect::from_min_size(
+            egui::pos2(x, rect.center().y - GROUP_ICON_EXTENT / 2.0),
+            egui::vec2(face.slot, GROUP_ICON_EXTENT),
+        );
+        let icon_rect =
+            egui::Rect::from_center_size(cell.center(), egui::Vec2::splat(WORKSPACE_TAB_ICON_SIZE));
+        if file_focused {
+            paint_tab_leading(
+                &ui,
+                icon_rect,
+                face.tab,
+                theme::inactive_tab_text(),
+                theme::BG_TAB_SELECTED,
+            );
+            paint_member_icon_status_dot(
+                &mut ui,
+                icon_rect,
+                &face.tab.sessions,
+                theme::BG_TAB_SELECTED,
+            );
+        } else {
+            paint_file_tab_leading(
+                &ui,
+                icon_rect,
+                file,
+                face.tab.ssh.as_ref(),
+                theme::inactive_tab_text(),
+                theme::BG_TAB_SELECTED,
+            );
+        }
+        x += face.slot;
+    }
     for icon in face.icons {
         let cell = egui::Rect::from_min_size(
             egui::pos2(x, rect.center().y - GROUP_ICON_EXTENT / 2.0),
@@ -4835,6 +5087,7 @@ fn paint_drag_ghost(
             theme::inactive_tab_text(),
             theme::BG_TAB_SELECTED,
         );
+        paint_member_icon_status_dot(&mut ui, icon_rect, &icon.sessions, theme::BG_TAB_SELECTED);
         x += face.slot;
     }
 }
@@ -4923,6 +5176,7 @@ fn paint_group_preview(
         let icon =
             egui::Rect::from_center_size(cell.center(), egui::Vec2::splat(WORKSPACE_TAB_ICON_SIZE));
         paint_tab_leading(&ui, icon, tab, theme::TEXT_PRIMARY, theme::ACCENT_TINT);
+        paint_member_icon_status_dot(&mut ui, icon, &tab.sessions, theme::ACCENT_TINT);
         x += slot;
     }
 }
@@ -4959,7 +5213,13 @@ fn track_group_focus(ctx: &egui::Context) {
 /// the group tab. A pointer click leaves the focus where a
 /// plain tab click does, on the terminal, and does not call this.
 fn keep_group_focus(ctx: &egui::Context, group: GroupId) {
-    ctx.data_mut(|data| data.insert_temp(group_refocus_id(), group_tab_id(group)));
+    keep_slot_focus(ctx, group_tab_id(group));
+}
+
+/// Keep keyboard focus on `slot_id` across the focus reset triggered by a
+/// workspace/surface swap.
+fn keep_slot_focus(ctx: &egui::Context, slot_id: egui::Id) {
+    ctx.data_mut(|data| data.insert_temp(group_refocus_id(), slot_id));
 }
 
 /// The context menu of a tab or group member icon, opened by secondary click,
@@ -4971,6 +5231,16 @@ fn tab_context_menu(
     response: &egui::Response,
     tab: &WorkspaceTabInfo,
     group: Option<GroupId>,
+    frame: &mut StripFrame,
+) {
+    tab_context_menu_with(response, tab, group, true, frame);
+}
+
+fn tab_context_menu_with(
+    response: &egui::Response,
+    tab: &WorkspaceTabInfo,
+    group: Option<GroupId>,
+    allow_remove: bool,
     frame: &mut StripFrame,
 ) {
     if tab.launch_kinds.is_empty() && group.is_none() {
@@ -5017,18 +5287,31 @@ fn tab_context_menu(
     popup.show(|ui| {
         ui.set_min_width(148.0);
         if let Some(group) = group {
-            for (id, label, chosen) in [
-                (tab_menu_remove_id(), "Remove from group", 0),
-                (tab_menu_ungroup_id(), "Ungroup", 1),
-            ] {
-                let item = theme::ghost_action(ui, id, label, false, 26.0, theme::BG_CARD);
+            if allow_remove {
+                let item = theme::ghost_action(
+                    ui,
+                    tab_menu_remove_id(),
+                    "Remove from group",
+                    false,
+                    26.0,
+                    theme::BG_CARD,
+                );
                 if item.activated {
-                    match chosen {
-                        0 => frame.remove_from_group = Some(tab.id),
-                        _ => frame.ungroup = Some(group),
-                    }
+                    frame.remove_from_group = Some(tab.id);
                     ui.close();
                 }
+            }
+            let item = theme::ghost_action(
+                ui,
+                tab_menu_ungroup_id(),
+                "Ungroup",
+                false,
+                26.0,
+                theme::BG_CARD,
+            );
+            if item.activated {
+                frame.ungroup = Some(group);
+                ui.close();
             }
         }
         let caption = (!tab.launch_kinds.is_empty())
@@ -5105,11 +5388,46 @@ fn tab_icon_rect(plain: egui::Rect) -> egui::Rect {
     )
 }
 
-/// Paint a tab's label inside its plain portion, ellipsized to its width.
-fn paint_tab_label(
+/// Paint a coupled file or diff member's leading icon (Material Icon Theme file
+/// icon or diff glyph) plus the owning workspace's SSH host badge when remote.
+fn paint_file_tab_leading(
+    ui: &Ui,
+    icon_rect: egui::Rect,
+    file: &crate::workbench::FileTabMember,
+    ssh: Option<&TabHost>,
+    color: Color32,
+    cutout: Color32,
+) {
+    if file.is_diff {
+        theme::paint_icon(
+            ui.painter(),
+            icon_rect,
+            theme::IconGlyph::SourceControl,
+            color,
+        );
+    } else if let Some(icon) =
+        crate::explorer_icons::resolve(&file.label, made_explorer::tree::EntryKind::File, false)
+    {
+        egui::Image::from_bytes(icon.uri(), icon.bytes()).paint_at(ui, icon_rect);
+    } else {
+        theme::paint_icon(ui.painter(), icon_rect, theme::IconGlyph::Folders, color);
+    }
+    if let Some(host) = ssh {
+        ui.painter().extend(theme::ssh_tab_badge_shapes(
+            ssh_tab_badge_center(icon_rect),
+            host.state,
+            cutout,
+            color,
+        ));
+    }
+}
+
+/// Paint a tab's label text inside its plain portion with explicit session-dot count.
+fn paint_tab_label_text(
     ui: &Ui,
     plain: egui::Rect,
-    tab: &WorkspaceTabInfo,
+    label: &str,
+    session_count: usize,
     active: bool,
     color: Color32,
 ) {
@@ -5118,8 +5436,8 @@ fn paint_tab_label(
     } else {
         theme::TAB_FONT_SIZE
     });
-    let label_width = workspace_tab_label_width(plain.width(), tab.sessions.len());
-    let job = theme::ellipsized_job(sanitize_display(&tab.label, 80), font, color, label_width);
+    let label_width = workspace_tab_label_width(plain.width(), session_count);
+    let job = theme::ellipsized_job(sanitize_display(label, 80), font, color, label_width);
     let galley = ui.painter().layout_job(job);
     ui.painter().galley(
         egui::pos2(
@@ -5129,6 +5447,167 @@ fn paint_tab_label(
         galley,
         color,
     );
+}
+
+/// Styled tooltip for a coupled file or diff member (both focused tab and
+/// unfocused companion icon).
+fn file_member_tooltip_job(
+    ctx: &egui::Context,
+    file: &crate::workbench::FileTabMember,
+    ssh: Option<&TabHost>,
+) -> egui::text::LayoutJob {
+    let regular = FontId::proportional(12.0);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &sanitize_display(&file.label, 80),
+        0.0,
+        egui::TextFormat::simple(regular.clone(), theme::TEXT_PRIMARY),
+    );
+    let status = if file.dirty {
+        format!("\n{} · Unsaved changes", file.mode)
+    } else {
+        format!("\n{}", file.mode)
+    };
+    job.append(
+        &status,
+        0.0,
+        egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
+    );
+    if let Some(host) = ssh {
+        job.append(
+            "\n",
+            0.0,
+            egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
+        );
+        append_ssh_tooltip_header(&mut job, ctx, host);
+    }
+    job.append(
+        &format!("\n{}", sanitize_display(&file.path, 220)),
+        0.0,
+        egui::TextFormat::simple(regular, theme::TEXT_SECONDARY),
+    );
+    job
+}
+
+/// Accessible name for a coupled file or diff member.
+fn file_member_accessible_name(
+    file: &crate::workbench::FileTabMember,
+    ssh: Option<&TabHost>,
+) -> String {
+    let mut name = format!("{} ({})", sanitize_display(&file.label, 80), file.mode);
+    if file.dirty {
+        name.push_str(", Unsaved changes");
+    }
+    if let Some(host) = ssh {
+        name.push_str(" on SSH host ");
+        name.push_str(&sanitize_display(&host.name, 80));
+    }
+    name
+}
+
+/// Paint and interact with a workspace's coupled companion icon (either its
+/// terminal/TUI while its file/diff is focused, or its file/diff while its
+/// terminal/TUI is focused). Non-draggable so it cannot be extracted.
+#[allow(clippy::too_many_arguments)]
+fn coupled_companion_icon_ui(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    tab: &WorkspaceTabInfo,
+    file: &crate::workbench::FileTabMember,
+    group: Option<GroupId>,
+    slot_id: egui::Id,
+    cutout: Color32,
+    frame: &mut StripFrame,
+) {
+    let id = if file.focused {
+        tab_terminal_member_icon_id(tab.id)
+    } else {
+        tab_file_member_icon_id(tab.id)
+    };
+    // Sense click + drag so pressing on the icon never hands a drag to the
+    // parent tab, while ignoring drag starts so coupled members cannot be
+    // extracted.
+    let response = ui.interact(rect, id, Sense::click_and_drag());
+    let hovered = response.hovered();
+    let focused = response.has_focus();
+    let backdrop = if hovered {
+        member_icon_backdrop(cutout)
+    } else {
+        cutout
+    };
+    let fill = egui::Rect::from_center_size(
+        rect.center(),
+        egui::Vec2::splat(rect.width().min(MEMBER_ICON_FILL)),
+    );
+    let outer_clip = ui.clip_rect();
+    if hovered {
+        ui.painter()
+            .rect_filled(fill, CornerRadius::same(4), backdrop);
+        // The badge and status-dot cutout rings stay inside the fill they match.
+        ui.set_clip_rect(outer_clip.intersect(fill));
+    }
+    let icon_rect =
+        egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(WORKSPACE_TAB_ICON_SIZE));
+    let color = theme::inactive_tab_text();
+    if file.focused {
+        paint_tab_leading(ui, icon_rect, tab, color, backdrop);
+        paint_member_icon_status_dot(ui, icon_rect, &tab.sessions, backdrop);
+        ui.set_clip_rect(outer_clip);
+        let summary = sessions_summary(&tab.sessions);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                workspace_tab_name(tab, summary.as_deref()),
+            )
+        });
+        let tooltip = member_icon_tooltip_job(ui.ctx(), tab, summary.as_deref());
+        let response = response.on_hover_text(tooltip);
+        tab_context_menu(&response, tab, group, frame);
+        let keyboard = keyboard_activation(ui, &response);
+        if response.clicked() || keyboard {
+            frame.show_terminal = Some((tab.id, keyboard));
+            if keyboard {
+                keep_slot_focus(ui.ctx(), slot_id);
+            }
+        }
+    } else {
+        paint_file_tab_leading(ui, icon_rect, file, tab.ssh.as_ref(), color, backdrop);
+        ui.set_clip_rect(outer_clip);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                file_member_accessible_name(file, tab.ssh.as_ref()),
+            )
+        });
+        let tooltip = file_member_tooltip_job(ui.ctx(), file, tab.ssh.as_ref());
+        let response = response.on_hover_text(tooltip);
+        // Coupled file/diff icon offers `Open in current path` only (never
+        // `Remove from group` or `Ungroup`).
+        tab_context_menu_with(&response, tab, None, false, frame);
+        let keyboard = keyboard_activation(ui, &response);
+        if response.clicked() || keyboard {
+            frame.show_file = Some((tab.id, keyboard));
+            if keyboard {
+                keep_slot_focus(ui.ctx(), slot_id);
+            }
+        }
+    }
+    if focused {
+        theme::paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(4));
+    }
+}
+
+/// Paint a tab's label inside its plain portion, ellipsized to its width.
+fn paint_tab_label(
+    ui: &Ui,
+    plain: egui::Rect,
+    tab: &WorkspaceTabInfo,
+    active: bool,
+    color: Color32,
+) {
+    paint_tab_label_text(ui, plain, &tab.label, tab.sessions.len(), active, color);
 }
 
 /// Run `paint` with its opacity multiplied by `factor`.
@@ -5296,11 +5775,41 @@ fn keyboard_activation(ui: &Ui, response: &egui::Response) -> bool {
 
 /// The tooltip of a member icon: the member's label, its session summary, then
 /// the lines its plain tab tooltip shows, without the summary again.
-fn member_icon_tooltip(tab: &WorkspaceTabInfo, summary: Option<&str>) -> String {
-    let mut lines = vec![sanitize_display(&tab.label, 80)];
-    lines.extend(summary.map(str::to_owned));
-    lines.extend(workspace_tab_tooltip(tab, None));
-    lines.join("\n")
+fn member_icon_tooltip_job(
+    ctx: &egui::Context,
+    tab: &WorkspaceTabInfo,
+    summary: Option<&str>,
+) -> egui::text::LayoutJob {
+    let regular = FontId::proportional(12.0);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &sanitize_display(&tab.label, 80),
+        0.0,
+        egui::TextFormat::simple(regular.clone(), theme::TEXT_PRIMARY),
+    );
+    if let Some(summary) = summary {
+        job.append(
+            &format!("\n{summary}"),
+            0.0,
+            egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
+        );
+    }
+    if let Some(host) = &tab.ssh {
+        job.append(
+            "\n",
+            0.0,
+            egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
+        );
+        append_ssh_tooltip_header(&mut job, ctx, host);
+    }
+    if let Some(content) = workspace_tab_tooltip_content(tab, None) {
+        job.append(
+            &format!("\n{content}"),
+            0.0,
+            egui::TextFormat::simple(regular, theme::TEXT_SECONDARY),
+        );
+    }
+    job
 }
 
 /// One member icon of a group tab: a 24px-high target around the member's
@@ -5339,12 +5848,13 @@ fn member_icon_ui(
     if hovered {
         ui.painter()
             .rect_filled(fill, CornerRadius::same(4), behind);
-        // The SSH badge's cutout ring stays inside the fill it matches.
+        // The badge and status-dot cutout rings stay inside the fill they match.
         ui.set_clip_rect(outer_clip.intersect(fill));
     }
     let icon_rect =
         egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(WORKSPACE_TAB_ICON_SIZE));
     paint_tab_leading(ui, icon_rect, tab, theme::inactive_tab_text(), behind);
+    paint_member_icon_status_dot(ui, icon_rect, &tab.sessions, behind);
     ui.set_clip_rect(outer_clip);
     if response.has_focus() {
         theme::paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(4));
@@ -5383,7 +5893,8 @@ fn member_icon_ui(
         }
     }
     tab_context_menu(&response, tab, Some(group), frame);
-    response.on_hover_text(member_icon_tooltip(tab, summary.as_deref()));
+    let tooltip = member_icon_tooltip_job(ui.ctx(), tab, summary.as_deref());
+    response.on_hover_text(tooltip);
 }
 
 fn paint_workspace_tab_session_dots(
@@ -5464,7 +5975,9 @@ fn workspace_tab_ui(
         Slot::Single(_) => None,
     };
     let active = *active == Some(tab.id);
-    let icons = &view.others[..plan.shown];
+    let file_member = tab.file_member.as_ref();
+    let file_focused = file_member.is_some_and(|file| file.focused);
+    let icons = &view.others[..other_icons_shown(view, plan)];
     let width = plan.width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, layout.tab_height), Sense::hover());
     // The focused member paints and acts as its plain tab in the leading
@@ -5485,13 +5998,18 @@ fn workspace_tab_ui(
         egui::pos2(plain.right() - 13.0, plain.center().y),
         egui::vec2(24.0, layout.tab_height.max(24.0)),
     );
+    let close_label = match file_member.filter(|file| file.focused) {
+        Some(file) if file.is_diff => "Close diff",
+        Some(_) => "Close file",
+        None => "Close workspace",
+    };
     let close_response = ui
         .interact(
             close_rect,
             tab_slot_close_id(view.slot),
             Sense::click_and_drag(),
         )
-        .on_hover_text("Close workspace");
+        .on_hover_text(close_label);
     if response.drag_started_by(egui::PointerButton::Primary) {
         let press = ui
             .input(|input| input.pointer.press_origin())
@@ -5540,13 +6058,13 @@ fn workspace_tab_ui(
     );
     let session_summary = sessions_summary(&tab.sessions);
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::Tab,
-            true,
-            active,
-            workspace_tab_name(tab, session_summary.as_deref()),
-        )
+        let name = match file_member.filter(|file| file.focused) {
+            Some(file) => file_member_accessible_name(file, tab.ssh.as_ref()),
+            None => workspace_tab_name(tab, session_summary.as_deref()),
+        };
+        egui::WidgetInfo::selected(egui::Role::Tab, true, active, name)
     });
+    close_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, close_label));
     let color = if active || hovered {
         theme::TEXT_PRIMARY
     } else {
@@ -5572,8 +6090,12 @@ fn workspace_tab_ui(
             let old = view.others.iter().find(|other| other.id == swap.old)?;
             Some((*old, swap.progress))
         });
-    match swap {
-        Some((old, progress)) => {
+    match (file_member.filter(|file| file.focused), swap) {
+        (Some(file), _) => {
+            paint_file_tab_leading(ui, icon_rect, file, tab.ssh.as_ref(), color, cutout);
+            paint_tab_label_text(ui, plain, &file.label, 0, active, color);
+        }
+        (None, Some((old, progress))) => {
             with_opacity(ui, 1.0 - progress, |ui| {
                 paint_tab_leading(ui, icon_rect, old, color, cutout);
                 paint_tab_label(ui, plain, old, active, color);
@@ -5582,13 +6104,13 @@ fn workspace_tab_ui(
                 paint_tab_label(ui, plain, tab, active, color)
             });
         }
-        None => {
+        (None, None) => {
             paint_tab_leading(ui, icon_rect, tab, color, cutout);
             paint_tab_label(ui, plain, tab, active, color);
         }
     }
     let dots_fade = 1.0 - close_reveal;
-    if dots_fade > 0.0 {
+    if !file_focused && dots_fade > 0.0 {
         paint_workspace_tab_session_dots(ui, plain, &tab.sessions, dots_fade);
     }
     if close_reveal > 0.0 {
@@ -5605,7 +6127,7 @@ fn workspace_tab_ui(
             fade_color(close_color, close_reveal),
         );
     }
-    if let Some(group) = group {
+    if plan.shown > 0 {
         let mut x = plain.right();
         let cell = |x: f32| {
             egui::Rect::from_min_size(
@@ -5615,36 +6137,51 @@ fn workspace_tab_ui(
         };
         // A short hairline tells the open tab from the icons of the others. It
         // lies in the open tab's last point, clear of a hovered icon's fill.
-        if !icons.is_empty() {
-            ui.painter().rect_filled(
-                egui::Rect::from_center_size(
-                    egui::pos2(plain.right() - 0.5, plain.center().y),
-                    egui::vec2(1.0, GROUP_SEPARATOR_HEIGHT),
-                ),
-                CornerRadius::ZERO,
-                group_separator_color(cutout),
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(
+                egui::pos2(plain.right() - 0.5, plain.center().y),
+                egui::vec2(1.0, GROUP_SEPARATOR_HEIGHT),
+            ),
+            CornerRadius::ZERO,
+            group_separator_color(cutout),
+        );
+        if let Some(file) = file_member {
+            coupled_companion_icon_ui(
+                ui,
+                cell(x),
+                tab,
+                file,
+                group,
+                tab_slot_id(view.slot),
+                cutout,
+                frame,
             );
-        }
-        let mut from = None;
-        for icon in icons {
-            let rect = cell(x);
-            if swap.is_some_and(|(old, _)| old.id == icon.id) {
-                from = Some(rect.center());
-            }
-            let fade = swap
-                .filter(|(old, _)| old.id == icon.id)
-                .map_or(1.0, |(_, progress)| progress);
-            member_icon_ui(ui, rect, icon, group, (cutout, fade), strip, frame);
             x += plan.slot;
         }
-        // The activated member's icon slides from where it was to the leading
-        // slot, over the fading ones.
-        if let Some((_, progress)) = swap {
-            let from = from.unwrap_or(egui::pos2(plain.right(), plain.center().y));
-            let center = from.lerp(icon_rect.center(), progress);
-            let slide = egui::Rect::from_center_size(center, icon_rect.size());
-            let tone = theme::inactive_tab_text().lerp_to_gamma(color, progress);
-            paint_tab_leading(ui, slide, tab, tone, cutout);
+        if let Some(group) = group {
+            let mut from = None;
+            for icon in icons {
+                let rect = cell(x);
+                if swap.is_some_and(|(old, _)| old.id == icon.id) {
+                    from = Some(rect.center());
+                }
+                let fade = swap
+                    .filter(|(old, _)| old.id == icon.id)
+                    .map_or(1.0, |(_, progress)| progress);
+                member_icon_ui(ui, rect, icon, group, (cutout, fade), strip, frame);
+                x += plan.slot;
+            }
+            // The activated member's icon slides from where it was to the leading
+            // slot, over the fading ones.
+            if !file_focused {
+                if let Some((_, progress)) = swap {
+                    let from = from.unwrap_or(egui::pos2(plain.right(), plain.center().y));
+                    let center = from.lerp(icon_rect.center(), progress);
+                    let slide = egui::Rect::from_center_size(center, icon_rect.size());
+                    let tone = theme::inactive_tab_text().lerp_to_gamma(color, progress);
+                    paint_tab_leading(ui, slide, tab, tone, cutout);
+                }
+            }
         }
     }
     if response.has_focus() {
@@ -5656,7 +6193,10 @@ fn workspace_tab_ui(
     ui.set_opacity(outer_opacity);
     // A branded tab omits the workspace path. With no sessions the summary is
     // empty, so the tab has no parent tooltip.
-    let tooltip = workspace_tab_tooltip(tab, session_summary.as_deref());
+    let tooltip = match file_member.filter(|file| file.focused) {
+        Some(file) => Some(file_member_tooltip_job(ui.ctx(), file, tab.ssh.as_ref())),
+        None => workspace_tab_tooltip_job(ui.ctx(), tab, session_summary.as_deref()),
+    };
     let tab_response = if close_hovered {
         response
     } else if let Some(tooltip) = tooltip {
@@ -5664,7 +6204,7 @@ fn workspace_tab_ui(
     } else {
         response
     };
-    tab_context_menu(&tab_response, tab, group, frame);
+    tab_context_menu_with(&tab_response, tab, group, !file_focused, frame);
     let keyboard = keyboard_activation(ui, &tab_response);
     let close_keyboard = keyboard_activation(ui, &close_response);
     if tab_response.has_focus()
@@ -5672,7 +6212,11 @@ fn workspace_tab_ui(
             input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace)
         })
     {
-        frame.close = Some(tab.id);
+        if file_focused {
+            frame.close_file = Some(tab.id);
+        } else {
+            frame.close = Some(tab.id);
+        }
         return rect;
     }
     if tab_response.has_focus() {
@@ -5692,7 +6236,11 @@ fn workspace_tab_ui(
         frame.activate = Some(tab.id);
     }
     if close_response.clicked() || close_keyboard {
-        frame.close = Some(tab.id);
+        if file_focused {
+            frame.close_file = Some(tab.id);
+        } else {
+            frame.close = Some(tab.id);
+        }
     }
     rect
 }
@@ -6108,34 +6656,43 @@ impl Workbench {
                         show_preview = false;
                     }
                 }
-                if show_preview {
-                    // The unsaved-changes dialog belongs to this workspace: it
-                    // covers its file view only.
-                    let card = ui.max_rect();
-                    let prompt = explorer
-                        .as_ref()
-                        .and_then(ExplorerPane::prompt_view)
-                        .or_else(|| self.remote_file_prompt_view());
-                    if let Some(prompt) = &prompt {
-                        if let Some(choice) =
-                            file_prompt_ui(ui, card, layout, prompt, self.pane_id())
-                        {
-                            if let Some(pane) = explorer.as_mut() {
-                                pane.answer_prompt(choice);
-                            } else {
-                                self.answer_remote_file_prompt(choice);
+                let card = ui.max_rect();
+                let prompt = explorer
+                    .as_ref()
+                    .and_then(ExplorerPane::prompt_view)
+                    .or_else(|| self.remote_file_prompt_view());
+                if !show_preview {
+                    // While a file prompt is drawn over the terminal, exclude
+                    // pointer hits so clicks on the dialog/scrim never leak.
+                    self.terminal_card(ui, layout, prompt.is_some());
+                }
+                if let Some(prompt) = &prompt {
+                    if let Some(choice) = file_prompt_ui(ui, card, layout, prompt, self.pane_id()) {
+                        if let Some(pane) = explorer.as_mut() {
+                            pane.answer_prompt(choice);
+                            if !show_preview && pane.take_close_ready() {
+                                self.close_preview();
+                            } else if !show_preview && choice == crate::unsaved::Choice::Save {
+                                self.set_left_surface(LeftSurface::Preview);
+                            }
+                        } else {
+                            self.answer_remote_file_prompt(choice);
+                            if !show_preview
+                                && choice == crate::unsaved::Choice::Save
+                                && self.file_tab_member().is_some()
+                            {
+                                self.set_left_surface(LeftSurface::Preview);
                             }
                         }
                     }
+                }
+                if show_preview {
                     if prompt.is_some() {
                         // One dialog at a time: the link card waits.
                         self.hide_document_card();
                     } else {
                         self.document_url_card_ui(ui, (card, pane_rect), layout, explorer.as_mut());
                     }
-                }
-                if !show_preview {
-                    self.terminal_card(ui, layout);
                 }
             });
         // The Undo all dialog belongs to this workspace and covers all of it:
@@ -6282,7 +6839,7 @@ impl Workbench {
         }
     }
 
-    fn terminal_card(&mut self, ui: &mut Ui, layout: &Layout) {
+    fn terminal_card(&mut self, ui: &mut Ui, layout: &Layout, file_prompt_open: bool) {
         let card_rect = ui.available_rect_before_wrap();
         ui.ctx()
             .data_mut(|data| data.insert_temp(terminal_hit_rect_id(), card_rect));
@@ -6371,7 +6928,9 @@ impl Workbench {
         let terminal_error = self.terminal_error.clone();
         let mut terminal = self.terminal.take();
         if let Some(terminal) = terminal.as_mut() {
-            terminal.set_pointer_exclusion(url_card.as_ref().map(|_| body_rect));
+            terminal.set_pointer_exclusion(
+                (url_card.is_some() || file_prompt_open).then_some(body_rect),
+            );
         }
         let mut output = TerminalUiOutput::default();
         if self.is_remote()
@@ -9904,10 +10463,792 @@ mod tests {
     }
 
     #[test]
+    fn ssh_tab_tooltip_job_highlights_ssh_prefix_and_server_name() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let tab = WorkspaceTabInfo {
+            id: WorkspaceId(1),
+            label: "app".to_owned(),
+            path: std::path::PathBuf::from("/srv/app"),
+            remote_path: Some("/srv/app".to_owned()),
+            ssh: Some(TabHost {
+                name: "prod".to_owned(),
+                address: "deploy@prod.example.org:2222".to_owned(),
+                state: None,
+            }),
+            brand: None,
+            sessions: Vec::new(),
+            launch_kinds: Vec::new(),
+            file_member: None,
+        };
+        let mut job = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            job = workspace_tab_tooltip_job(ui.ctx(), &tab, None);
+        });
+        output.textures_delta.clear();
+        let job = job.expect("ssh tooltip");
+        assert_eq!(
+            job.text,
+            "SSH: prod (deploy@prod.example.org:2222)\n/srv/app"
+        );
+        assert!(job.sections.len() >= 4);
+        assert_eq!(job.sections[0].format.color, theme::ACCENT);
+        assert_eq!(job.sections[1].format.color, theme::TEXT_PRIMARY);
+        assert_eq!(job.sections[2].format.color, theme::TEXT_TERTIARY);
+        assert_eq!(job.sections[3].format.color, theme::TEXT_SECONDARY);
+    }
+
+    #[test]
     fn compact_tab_width_and_picker_label_stay_within_targets() {
         let layout = Layout::for_window(720.0, 480.0);
         let row = row(0, true);
         assert!((112.0..=184.0).contains(&tab_width(&row, &layout)));
         assert_eq!(theme::format_bytes(4_300), "4.2 KB");
+    }
+
+    #[test]
+    fn coupled_file_member_keeps_slot_width_invariant_and_routes_actions() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let layout = Layout::for_window(1280.0, 800.0);
+        let slot = Slot::Single(WorkspaceId(1));
+
+        let make_tab = |focused: bool, is_diff: bool, dirty: bool| WorkspaceTabInfo {
+            id: WorkspaceId(1),
+            label: "made".to_owned(),
+            path: std::path::PathBuf::from("/repo/made"),
+            remote_path: None,
+            ssh: None,
+            brand: None,
+            sessions: Vec::new(),
+            launch_kinds: Vec::new(),
+            file_member: Some(crate::workbench::FileTabMember {
+                label: "README.md".to_owned(),
+                path: "/repo/made/README.md".to_owned(),
+                mode: if is_diff { "DIFF" } else { "EDITOR" },
+                is_diff,
+                dirty,
+                focused,
+            }),
+        };
+
+        let file_focused_tab = make_tab(true, false, true);
+        let terminal_focused_tab = make_tab(false, false, true);
+
+        let view_file = SlotView {
+            index: 0,
+            slot: &slot,
+            tab: &file_focused_tab,
+            others: Vec::new(),
+        };
+        let view_term = SlotView {
+            index: 0,
+            slot: &slot,
+            tab: &terminal_focused_tab,
+            others: Vec::new(),
+        };
+        let plan_file = SlotPlan::new(&view_file, &layout, 600.0);
+        let plan_term = SlotPlan::new(&view_term, &layout, 600.0);
+        assert_eq!(
+            plan_file.width(),
+            plan_term.width(),
+            "swapping between file and terminal must not change tab width"
+        );
+        assert_eq!(plan_file.shown, 1, "terminal companion icon is shown");
+        assert_eq!(plan_term.shown, 1, "file companion icon is shown");
+
+        // Tooltip and accessible name for file and diff members.
+        let mut tooltip = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            tooltip = Some(file_member_tooltip_job(
+                ui.ctx(),
+                file_focused_tab.file_member.as_ref().unwrap(),
+                None,
+            ));
+        });
+        output.textures_delta.clear();
+        let tooltip = tooltip.unwrap();
+        assert!(tooltip.text.contains("README.md"));
+        assert!(tooltip.text.contains("EDITOR · Unsaved changes"));
+        assert!(tooltip.text.contains("/repo/made/README.md"));
+
+        let diff_tab = make_tab(true, true, false);
+        assert_eq!(
+            file_member_accessible_name(diff_tab.file_member.as_ref().unwrap(), None),
+            "README.md (DIFF)"
+        );
+
+        // Render with file focused and click the terminal companion icon ->
+        // emits `show_terminal` without starting any drag.
+        let strip = StripView {
+            layout: &layout,
+            active: Some(WorkspaceId(1)),
+            drag: DragView {
+                strip: egui::Rect::NOTHING,
+                pointer: None,
+                dimmed: None,
+                origin: None,
+            },
+        };
+        let focus_cycle = [tab_slot_id(&slot)];
+        let mut term_icon_rect = egui::Rect::NOTHING;
+        let mut close_rect = egui::Rect::NOTHING;
+        let mut frame = StripFrame::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            workspace_tab_ui(
+                ui,
+                &view_file,
+                &plan_file,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+            term_icon_rect = ui
+                .ctx()
+                .read_response(tab_terminal_member_icon_id(WorkspaceId(1)))
+                .expect("terminal companion icon")
+                .rect;
+            close_rect = ui
+                .ctx()
+                .read_response(tab_slot_close_id(&slot))
+                .expect("close button")
+                .rect;
+        });
+        out.textures_delta.clear();
+
+        // Click terminal companion icon.
+        let click_input = |pos: egui::Pos2, pressed: bool| egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut frame = StripFrame::default();
+        let mut out = ctx.run_ui(click_input(term_icon_rect.center(), true), |ui| {
+            workspace_tab_ui(
+                ui,
+                &view_file,
+                &plan_file,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+        });
+        out.textures_delta.clear();
+        let mut frame = StripFrame::default();
+        let mut out = ctx.run_ui(click_input(term_icon_rect.center(), false), |ui| {
+            workspace_tab_ui(
+                ui,
+                &view_file,
+                &plan_file,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(frame.show_terminal, Some((WorkspaceId(1), false)));
+        assert!(frame.drag_started.is_none());
+
+        // Click close `×` while file is focused -> emits `close_file`, not `close`.
+        let mut frame = StripFrame::default();
+        let mut out = ctx.run_ui(click_input(close_rect.center(), true), |ui| {
+            workspace_tab_ui(
+                ui,
+                &view_file,
+                &plan_file,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+        });
+        out.textures_delta.clear();
+        let mut frame = StripFrame::default();
+        let mut out = ctx.run_ui(click_input(close_rect.center(), false), |ui| {
+            workspace_tab_ui(
+                ui,
+                &view_file,
+                &plan_file,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(frame.close_file, Some(WorkspaceId(1)));
+        assert_eq!(frame.close, None);
+
+        // Render with terminal focused and click file companion icon ->
+        // emits `show_file` and never starts a drag.
+        let mut file_icon_rect = egui::Rect::NOTHING;
+        let mut frame = StripFrame::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            workspace_tab_ui(
+                ui,
+                &view_term,
+                &plan_term,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+            file_icon_rect = ui
+                .ctx()
+                .read_response(tab_file_member_icon_id(WorkspaceId(1)))
+                .expect("file companion icon")
+                .rect;
+        });
+        out.textures_delta.clear();
+
+        let mut frame = StripFrame::default();
+        let mut out = ctx.run_ui(click_input(file_icon_rect.center(), true), |ui| {
+            workspace_tab_ui(
+                ui,
+                &view_term,
+                &plan_term,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+        });
+        out.textures_delta.clear();
+        let mut frame = StripFrame::default();
+        let mut out = ctx.run_ui(click_input(file_icon_rect.center(), false), |ui| {
+            workspace_tab_ui(
+                ui,
+                &view_term,
+                &plan_term,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(frame.show_file, Some((WorkspaceId(1), false)));
+        assert!(frame.drag_started.is_none());
+    }
+
+    #[test]
+    fn coupled_file_member_drag_ghost_group_order_and_keyboard_refocus() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let layout = Layout::for_window(1280.0, 800.0);
+
+        let a_file = crate::workbench::FileTabMember {
+            label: "lib.rs".to_owned(),
+            path: "/repo/lib.rs".to_owned(),
+            mode: "EDITOR",
+            is_diff: false,
+            dirty: false,
+            focused: true,
+        };
+        let tab_a = WorkspaceTabInfo {
+            id: WorkspaceId(1),
+            label: "alpha".to_owned(),
+            path: std::path::PathBuf::from("/repo"),
+            remote_path: None,
+            ssh: None,
+            brand: None,
+            sessions: Vec::new(),
+            launch_kinds: Vec::new(),
+            file_member: Some(a_file.clone()),
+        };
+        let tab_b = WorkspaceTabInfo {
+            id: WorkspaceId(2),
+            label: "beta".to_owned(),
+            path: std::path::PathBuf::from("/beta"),
+            remote_path: None,
+            ssh: None,
+            brand: None,
+            sessions: Vec::new(),
+            launch_kinds: Vec::new(),
+            file_member: None,
+        };
+
+        // 1. Plain tab with open file: `other_icons_shown` is 0, never panics.
+        let plain_slot = Slot::Single(WorkspaceId(1));
+        let plain_view = SlotView {
+            index: 0,
+            slot: &plain_slot,
+            tab: &tab_a,
+            others: Vec::new(),
+        };
+        let plain_plan = SlotPlan::new(&plain_view, &layout, 600.0);
+        assert_eq!(plain_plan.shown, 1);
+        assert_eq!(other_icons_shown(&plain_view, &plain_plan), 0);
+
+        // 2. Multi-workspace group (A, B) with A having open file: companion
+        //    icon sits first after hairline, ahead of B's icon.
+        let mut strip_model = crate::tab_strip::TabStrip::default();
+        strip_model.open(WorkspaceId(1));
+        strip_model.open(WorkspaceId(2));
+        strip_model.group(1, 0, Some(WorkspaceId(1)));
+        let group_slot = strip_model.slots()[0].clone();
+        let group_view = SlotView {
+            index: 0,
+            slot: &group_slot,
+            tab: &tab_a,
+            others: vec![&tab_b],
+        };
+        let group_plan = SlotPlan::new(&group_view, &layout, 600.0);
+        assert_eq!(group_plan.shown, 2);
+        assert_eq!(other_icons_shown(&group_view, &group_plan), 1);
+
+        // Space pressure dropping B's icon must still report hidden icons.
+        let tight_plan = SlotPlan::new(
+            &group_view,
+            &layout,
+            workspace_tab_min_width(&layout, 0) + 24.0,
+        );
+        assert!(tight_plan.shown < 1 + group_view.others.len());
+
+        // Paint drag ghost with both file-focused and terminal-focused faces.
+        let drag = TabDrag {
+            source: DragSource::Slot(group_slot.key()),
+            grab: egui::Vec2::ZERO,
+            since: 0.0,
+            over: None,
+        };
+        let strip = StripView {
+            layout: &layout,
+            active: Some(WorkspaceId(1)),
+            drag: DragView {
+                strip: egui::Rect::NOTHING,
+                pointer: None,
+                dimmed: None,
+                origin: None,
+            },
+        };
+        let focus_cycle = [tab_slot_id(&group_slot)];
+        let mut comp_rect = egui::Rect::NOTHING;
+        let mut b_rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut frame = StripFrame::default();
+            workspace_tab_ui(
+                ui,
+                &group_view,
+                &group_plan,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+            comp_rect = ui
+                .ctx()
+                .read_response(tab_terminal_member_icon_id(WorkspaceId(1)))
+                .expect("companion icon")
+                .rect;
+            b_rect = ui
+                .ctx()
+                .read_response(group_member_icon_id(WorkspaceId(2)))
+                .expect("member B icon")
+                .rect;
+            let face = GhostFace {
+                tab: &tab_a,
+                file: Some(&a_file),
+                icons: &group_view.others[..other_icons_shown(&group_view, &group_plan)],
+                plain: group_plan.plain,
+                slot: group_plan.slot,
+            };
+            paint_drag_ghost(
+                ui.ctx(),
+                &layout,
+                &face,
+                &drag,
+                egui::pos2(80.0, 20.0),
+                false,
+            );
+        });
+        out.textures_delta.clear();
+        assert!(
+            comp_rect.right() <= b_rect.left() + 0.01,
+            "coupled companion icon must sit ahead of other grouped workspace icons"
+        );
+
+        // 3. Dragging the coupled companion icon > 20px never starts a drag.
+        let drag_events = |pos: egui::Pos2, pressed: bool| egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut frame = StripFrame::default();
+        let mut out = ctx.run_ui(drag_events(comp_rect.center(), true), |ui| {
+            workspace_tab_ui(
+                ui,
+                &group_view,
+                &group_plan,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+        });
+        out.textures_delta.clear();
+        let mut frame = StripFrame::default();
+        let mut out = ctx.run_ui(
+            drag_events(comp_rect.center() + egui::vec2(30.0, 0.0), false),
+            |ui| {
+                workspace_tab_ui(
+                    ui,
+                    &group_view,
+                    &group_plan,
+                    &strip,
+                    (&focus_cycle, 0),
+                    &mut frame,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            frame.drag_started.is_none(),
+            "coupled companion icon must not be extractable by drag"
+        );
+
+        // 4. Enter on the coupled companion icon stores `slot_id` in
+        //    `group_refocus_id()` so focus survives `apply_focus_reset`.
+        ctx.memory_mut(|m| m.request_focus(tab_terminal_member_icon_id(WorkspaceId(1))));
+        let enter = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut frame = StripFrame::default();
+        let mut out = ctx.run_ui(enter, |ui| {
+            workspace_tab_ui(
+                ui,
+                &group_view,
+                &group_plan,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(frame.show_terminal, Some((WorkspaceId(1), true)));
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<egui::Id>(group_refocus_id())),
+            Some(tab_slot_id(&group_slot))
+        );
+
+        // 5. Delete on the focused file tab emits `close_file`, not `close`.
+        ctx.memory_mut(|m| m.request_focus(tab_slot_id(&group_slot)));
+        let del = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut frame = StripFrame::default();
+        let mut out = ctx.run_ui(del, |ui| {
+            workspace_tab_ui(
+                ui,
+                &group_view,
+                &group_plan,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(frame.close_file, Some(WorkspaceId(1)));
+        assert_eq!(frame.close, None);
+    }
+
+    #[test]
+    fn collapsed_member_icon_shows_top_right_status_dot_without_growing_width() {
+        assert_eq!(member_icon_session_status(&[]), None);
+        assert_eq!(
+            member_icon_session_status(&[SessionActivity::Idle]),
+            Some(SessionActivity::Idle)
+        );
+        assert_eq!(
+            member_icon_session_status(&[SessionActivity::Idle, SessionActivity::Busy]),
+            Some(SessionActivity::Busy)
+        );
+        assert_eq!(
+            member_icon_session_status(&[
+                SessionActivity::Idle,
+                SessionActivity::Busy,
+                SessionActivity::Attention,
+            ]),
+            Some(SessionActivity::Attention)
+        );
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let layout = Layout::for_window(1280.0, 800.0);
+
+        let make_tab =
+            |id: u64,
+             label: &str,
+             sessions: Vec<SessionActivity>,
+             file_member: Option<crate::workbench::FileTabMember>| {
+                WorkspaceTabInfo {
+                    id: WorkspaceId(id),
+                    label: label.to_owned(),
+                    path: std::path::PathBuf::from(format!("/{label}")),
+                    remote_path: None,
+                    ssh: None,
+                    brand: None,
+                    sessions,
+                    launch_kinds: Vec::new(),
+                    file_member,
+                }
+            };
+
+        // Multi-workspace group: collapsed member B shows Attention dot;
+        // width is identical whether B has sessions or not.
+        let mut strip_model = crate::tab_strip::TabStrip::default();
+        strip_model.open(WorkspaceId(1));
+        strip_model.open(WorkspaceId(2));
+        strip_model.group(1, 0, Some(WorkspaceId(1)));
+        let group_slot = strip_model.slots()[0].clone();
+
+        let tab_a = make_tab(1, "alpha", Vec::new(), None);
+        let tab_b_empty = make_tab(2, "b", Vec::new(), None);
+        let tab_b_attention = make_tab(
+            2,
+            "b",
+            vec![SessionActivity::Idle, SessionActivity::Attention],
+            None,
+        );
+
+        let view_empty = SlotView {
+            index: 0,
+            slot: &group_slot,
+            tab: &tab_a,
+            others: vec![&tab_b_empty],
+        };
+        let view_attention = SlotView {
+            index: 0,
+            slot: &group_slot,
+            tab: &tab_a,
+            others: vec![&tab_b_attention],
+        };
+        let plan_empty = SlotPlan::new(&view_empty, &layout, 600.0);
+        let plan_attention = SlotPlan::new(&view_attention, &layout, 600.0);
+        assert_eq!(plan_empty.width(), plan_attention.width());
+
+        let strip = StripView {
+            layout: &layout,
+            active: Some(WorkspaceId(1)),
+            drag: DragView {
+                strip: egui::Rect::NOTHING,
+                pointer: None,
+                dimmed: None,
+                origin: None,
+            },
+        };
+        let focus_cycle = [tab_slot_id(&group_slot)];
+
+        let find_circles = |out: &egui::FullOutput, cell: egui::Rect| {
+            let icon_rect = egui::Rect::from_center_size(
+                cell.center(),
+                egui::Vec2::splat(WORKSPACE_TAB_ICON_SIZE),
+            );
+            let center = member_status_dot_center(icon_rect);
+            out.shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Circle(circle) if (circle.center - center).length() < 0.05 => {
+                        Some(*circle)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // No sessions -> no status dot.
+        let mut cell_b = egui::Rect::NOTHING;
+        let mut out_empty = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut frame = StripFrame::default();
+            workspace_tab_ui(
+                ui,
+                &view_empty,
+                &plan_empty,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+            cell_b = ui
+                .ctx()
+                .read_response(group_member_icon_id(WorkspaceId(2)))
+                .expect("member B icon")
+                .rect;
+        });
+        out_empty.textures_delta.clear();
+        assert!(find_circles(&out_empty, cell_b).is_empty());
+
+        // Attention -> cutout ring + WARNING dot.
+        let mut out_att = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut frame = StripFrame::default();
+            workspace_tab_ui(
+                ui,
+                &view_attention,
+                &plan_attention,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+            cell_b = ui
+                .ctx()
+                .read_response(group_member_icon_id(WorkspaceId(2)))
+                .expect("member B icon")
+                .rect;
+        });
+        out_att.textures_delta.clear();
+        let circles = find_circles(&out_att, cell_b);
+        assert!(circles.iter().any(|c| {
+            (c.radius - (WORKSPACE_TAB_STATUS_DOT_RADIUS + 1.0)).abs() < 0.01
+                && c.fill == theme::BG_TAB_SELECTED
+        }));
+        assert!(circles.iter().any(|c| {
+            (c.radius - WORKSPACE_TAB_STATUS_DOT_RADIUS).abs() < 0.01 && c.fill == theme::WARNING
+        }));
+
+        // Busy -> ACCENT pulsing dot over BG_TAB_SELECTED cutout.
+        let tab_b_busy = make_tab(2, "b", vec![SessionActivity::Busy], None);
+        let view_busy = SlotView {
+            index: 0,
+            slot: &group_slot,
+            tab: &tab_a,
+            others: vec![&tab_b_busy],
+        };
+        let plan_busy = SlotPlan::new(&view_busy, &layout, 600.0);
+        let mut busy_alpha = 0;
+        let mut out_busy = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut frame = StripFrame::default();
+            busy_alpha = workspace_busy_status_alpha(ui.input(|i| i.time));
+            workspace_tab_ui(
+                ui,
+                &view_busy,
+                &plan_busy,
+                &strip,
+                (&focus_cycle, 0),
+                &mut frame,
+            );
+            cell_b = ui
+                .ctx()
+                .read_response(group_member_icon_id(WorkspaceId(2)))
+                .expect("member B icon")
+                .rect;
+        });
+        out_busy.textures_delta.clear();
+        let circles = find_circles(&out_busy, cell_b);
+        assert!(circles.iter().any(|c| {
+            (c.radius - (WORKSPACE_TAB_STATUS_DOT_RADIUS + 1.0)).abs() < 0.01
+                && c.fill == theme::BG_TAB_SELECTED
+        }));
+        let [ar, ag, ab, _] = theme::ACCENT.to_srgba_unmultiplied();
+        let expected_busy = Color32::from_rgba_unmultiplied(ar, ag, ab, busy_alpha);
+        assert!(circles.iter().any(|c| {
+            (c.radius - WORKSPACE_TAB_STATUS_DOT_RADIUS).abs() < 0.01 && c.fill == expected_busy
+        }));
+        assert!(ctx.has_requested_repaint());
+
+        // Drag ghost with collapsed Busy member icon paints its status dot.
+        let ghost_drag = TabDrag {
+            source: DragSource::Slot(group_slot.key()),
+            grab: egui::Vec2::ZERO,
+            since: 0.0,
+            over: None,
+        };
+        let mut ghost_alpha = 0;
+        let mut out_ghost = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ghost_alpha = workspace_busy_status_alpha(ui.input(|i| i.time));
+            let face = GhostFace {
+                tab: &tab_a,
+                file: None,
+                icons: &view_busy.others,
+                plain: plan_busy.plain,
+                slot: plan_busy.slot,
+            };
+            paint_drag_ghost(
+                ui.ctx(),
+                &layout,
+                &face,
+                &ghost_drag,
+                egui::pos2(40.0, 20.0),
+                false,
+            );
+        });
+        out_ghost.textures_delta.clear();
+        let expected_ghost_busy = Color32::from_rgba_unmultiplied(ar, ag, ab, ghost_alpha);
+        assert!(out_ghost.shapes.iter().any(|clipped| matches!(
+            &clipped.shape,
+            egui::Shape::Circle(c)
+                if (c.radius - WORKSPACE_TAB_STATUS_DOT_RADIUS).abs() < 0.01
+                    && c.fill == expected_ghost_busy
+        )));
+
+        // Coupled companion TUI icon while a file is focused -> Idle dot.
+        let single_slot = Slot::Single(WorkspaceId(3));
+        let tab_file = make_tab(
+            3,
+            "gamma",
+            vec![SessionActivity::Idle],
+            Some(crate::workbench::FileTabMember {
+                label: "main.rs".to_owned(),
+                path: "/gamma/main.rs".to_owned(),
+                mode: "EDITOR",
+                is_diff: false,
+                dirty: false,
+                focused: true,
+            }),
+        );
+        let view_file = SlotView {
+            index: 0,
+            slot: &single_slot,
+            tab: &tab_file,
+            others: Vec::new(),
+        };
+        let plan_file = SlotPlan::new(&view_file, &layout, 600.0);
+        let file_cycle = [tab_slot_id(&single_slot)];
+        let mut cell_tui = egui::Rect::NOTHING;
+        let mut out_file = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut frame = StripFrame::default();
+            workspace_tab_ui(
+                ui,
+                &view_file,
+                &plan_file,
+                &strip,
+                (&file_cycle, 0),
+                &mut frame,
+            );
+            cell_tui = ui
+                .ctx()
+                .read_response(tab_terminal_member_icon_id(WorkspaceId(3)))
+                .expect("companion TUI icon")
+                .rect;
+        });
+        out_file.textures_delta.clear();
+        let circles = find_circles(&out_file, cell_tui);
+        assert!(circles.iter().any(|c| {
+            (c.radius - (WORKSPACE_TAB_STATUS_DOT_RADIUS + 1.0)).abs() < 0.01
+                && c.fill == theme::BG_CLEAR_SOLID
+        }));
+        assert!(circles.iter().any(|c| {
+            (c.radius - WORKSPACE_TAB_STATUS_DOT_RADIUS).abs() < 0.01
+                && c.fill == theme::TEXT_TERTIARY
+        }));
     }
 }

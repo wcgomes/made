@@ -36,18 +36,23 @@ use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureId, TextureO
 use made_explorer::markup::links::{
     byte_target, resolve_file, FileRef, LinkTarget, Resolution, TargetKind,
 };
-use made_explorer::media::decode::{decode, Decoded as DecodedMedia, FailureKind, MediaOutcome};
+use made_explorer::media::decode::{
+    decode, Decoded as DecodedMedia, FailureKind, MediaOutcome, RepeatCount,
+};
 use made_explorer::media::{ImageFormat, MediaFile, MediaKind, MAX_IMAGE_SIDE, MEDIA_SIZE_LIMIT};
 use made_explorer::paths::PathGuard;
 use made_platform::image_fetch::{self, FetchError, Fetched, MAX_BODY_BYTES};
 use sha2::{Digest, Sha256};
 
+use crate::animation::{AnimationFrame, AnimationPlayer};
 use crate::isolated_render::{self, Ask, DrawError, Wanted};
 
 /// Images loaded for one document.
 pub const IMAGES_PER_DOCUMENT: usize = 256;
 /// Decoded image memory of one document, in bytes.
 pub const DECODED_PER_DOCUMENT: u64 = 256 * MIB;
+/// Maximum retained pixel memory for one animated image in a document.
+pub const DOCUMENT_ANIMATION_MAX_BYTES: u64 = 32 * MIB;
 /// Bytes downloaded for one document.
 pub const DOWNLOADED_PER_DOCUMENT: u64 = 64 * MIB;
 /// Longest side of a retained image, in pixels.
@@ -525,8 +530,21 @@ struct Reserved {
 
 impl Reserved {
     /// Reserves the pixels of an image of `size`, unless they are too many.
+    #[cfg(test)]
     fn pixels(owner: &Arc<Owner>, size: [u32; 2]) -> Result<Self, Miss> {
-        let bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
+        Self::animation_pixels(owner, size, 1)
+    }
+
+    /// Reserves the pixels of `frames` frames of `size`, unless they exceed the
+    /// document's decoded memory budget.
+    fn animation_pixels(owner: &Arc<Owner>, size: [u32; 2], frames: usize) -> Result<Self, Miss> {
+        let per_frame = u64::from(size[0])
+            .checked_mul(u64::from(size[1]))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(Miss::Budget)?;
+        let bytes = per_frame
+            .checked_mul(frames.max(1) as u64)
+            .ok_or(Miss::Budget)?;
         let mut budget = owner.budget();
         let total = budget.decoded.saturating_add(bytes);
         if total > DECODED_PER_DOCUMENT {
@@ -568,6 +586,9 @@ impl From<ImageFailure> for Miss {
 /// An image ready to be uploaded.
 struct Decoded {
     image: ColorImage,
+    delay_ms: u32,
+    extra_frames: Vec<(ColorImage, u32)>,
+    repeat: RepeatCount,
     natural: Vec2,
     vector: bool,
     reserved: Reserved,
@@ -1046,23 +1067,63 @@ impl ImageService {
 
 // ── Decoding ────────────────────────────────────────────────────────────────
 
+/// Reserves up to `frame_count` frames for an animation, degrading down to a
+/// single frame when remaining document budget shrinks concurrently.
+fn reserve_animation_frames(
+    owner: &Arc<Owner>,
+    size: [u32; 2],
+    frame_count: usize,
+) -> Option<(usize, Reserved)> {
+    let frame_bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
+    let mut count = frame_count.max(1);
+    loop {
+        match Reserved::animation_pixels(owner, size, count) {
+            Ok(res) => return Some((count, res)),
+            Err(_) if count > 1 => {
+                let remaining = DECODED_PER_DOCUMENT.saturating_sub(owner.budget().decoded);
+                let fit = remaining.checked_div(frame_bytes).unwrap_or(1) as usize;
+                count = fit.min(count - 1).max(1);
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Has an SVG drawn, by a process of its own.
 fn decode_svg(job: &Job, bytes: Arc<Vec<u8>>) -> Result<Decoded, Miss> {
-    if !job.owner.budget().may_draw() {
-        return Err(Miss::Budget);
-    }
+    let max_anim_bytes = {
+        let budget = job.owner.budget();
+        if !budget.may_draw() {
+            return Err(Miss::Budget);
+        }
+        DECODED_PER_DOCUMENT
+            .saturating_sub(budget.decoded)
+            .min(DOCUMENT_ANIMATION_MAX_BYTES)
+    };
     let reserved = Arc::new(Mutex::new(None));
     let accept = {
         let (owner, reserved) = (Arc::clone(&job.owner), Arc::clone(&reserved));
-        Box::new(move |size| {
-            *locked(&reserved) = Reserved::pixels(&owner, size).ok();
-            locked(&reserved).is_some()
+        Box::new(move |size, frame_count: u32| {
+            let Some((count, res)) = reserve_animation_frames(&owner, size, frame_count as usize)
+            else {
+                return 0;
+            };
+            *locked(&reserved) = Some(res);
+            count as u32
         })
     };
     job.drawing.store(true, Ordering::Relaxed);
     let stop = || job.cancelled().then_some(DrawError::Cancelled);
     let begun = Instant::now();
-    let drawn = isolated_render::draw(Ask::Image(job.wanted), bytes, accept, &stop);
+    let drawn = isolated_render::draw(
+        Ask::Image {
+            wanted: job.wanted,
+            max_anim_bytes,
+        },
+        bytes,
+        accept,
+        &stop,
+    );
     let spent = match &drawn.result {
         // Nothing was drawn, or it ended for what the user did.
         Err(DrawError::Unavailable | DrawError::Replaced) => Duration::ZERO,
@@ -1088,6 +1149,9 @@ fn decode_svg(job: &Job, bytes: Arc<Vec<u8>>) -> Result<Decoded, Miss> {
     match (drawn.result, reserved) {
         (Ok(picture), Some(reserved)) => Ok(Decoded {
             image: picture.image,
+            delay_ms: picture.delay_ms,
+            extra_frames: picture.extra_frames,
+            repeat: picture.repeat,
             natural: picture.natural,
             vector: true,
             reserved,
@@ -1130,10 +1194,43 @@ fn decode_raster(job: &Job, format: ImageFormat, bytes: Arc<Vec<u8>>) -> Result<
     }
     let natural = Vec2::new(image.width as f32, image.height as f32);
     let size = job.wanted.pixels(natural, false);
-    let reserved = Reserved::pixels(&job.owner, size)?;
+    let frame_bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
+    let max_frames = DOCUMENT_ANIMATION_MAX_BYTES
+        .checked_div(frame_bytes)
+        .map_or(1, |n| n.max(1) as usize);
+    let desired = image.frame_count().min(max_frames).max(1);
+    let (reserved, retained_count) = {
+        let mut count = desired;
+        loop {
+            match Reserved::animation_pixels(&job.owner, size, count) {
+                Ok(reserved) => break (reserved, count),
+                Err(_) if count > 1 => {
+                    // Gracefully degrade to fewer frames (down to frame 0) without
+                    // failing or marking the image withheld.
+                    let remaining = DECODED_PER_DOCUMENT.saturating_sub(job.owner.budget().decoded);
+                    let fit = remaining.checked_div(frame_bytes).unwrap_or(1) as usize;
+                    count = fit.min(count - 1).max(1);
+                }
+                Err(miss) => return Err(miss),
+            }
+        }
+    };
+    let target_dims = size.map(|side| side as usize);
     let pixels = shrink(&image.rgba, [image.width, image.height], size);
+    let mut extra_frames = Vec::with_capacity(retained_count.saturating_sub(1));
+    for extra in image
+        .extra_frames
+        .iter()
+        .take(retained_count.saturating_sub(1))
+    {
+        let extra_pixels = shrink(&extra.rgba, [image.width, image.height], size);
+        extra_frames.push((ColorImage::new(target_dims, extra_pixels), extra.delay_ms));
+    }
     Ok(Decoded {
-        image: ColorImage::new(size.map(|side| side as usize), pixels),
+        image: ColorImage::new(target_dims, pixels),
+        delay_ms: image.delay_ms,
+        extra_frames,
+        repeat: image.repeat,
         natural,
         vector: false,
         reserved,
@@ -1215,6 +1312,7 @@ pub(crate) enum Look {
 struct Shown {
     texture: TextureHandle,
     size: [u32; 2],
+    animation: Option<AnimationPlayer>,
     reserved: Reserved,
 }
 
@@ -1581,13 +1679,15 @@ impl DocumentImages {
                 // Nobody waits for it any more.
                 continue;
             };
-            let bytes = decoded.reserved.bytes as usize;
-            if self.uploaded.0 > 0 && self.uploaded.1 + bytes > UPLOAD_PER_FRAME {
+            let frame0_bytes = decoded.image.size[0]
+                .saturating_mul(decoded.image.size[1])
+                .saturating_mul(4);
+            if self.uploaded.0 > 0 && self.uploaded.1 + frame0_bytes > UPLOAD_PER_FRAME {
                 self.uploads.push_front((request, decoded));
                 ctx.request_repaint();
                 break;
             }
-            self.uploaded = (self.uploaded.0 + 1, self.uploaded.1 + bytes);
+            self.uploaded = (self.uploaded.0 + 1, self.uploaded.1 + frame0_bytes);
             let entry = &mut self.entries[index];
             entry.request = None;
             if !matches!(entry.state, State::Ready(_)) || entry.natural != decoded.natural {
@@ -1597,13 +1697,26 @@ impl DocumentImages {
             entry.again = Again::Kept;
             entry.natural = decoded.natural;
             entry.vector = decoded.vector;
+            let size = decoded.image.size.map(|side| side as u32);
+            let (first_image, animation) = if decoded.extra_frames.is_empty() {
+                (Arc::new(decoded.image), None)
+            } else {
+                let first = Arc::new(decoded.image);
+                let mut frames = Vec::with_capacity(1 + decoded.extra_frames.len());
+                frames.push(AnimationFrame::new(Arc::clone(&first), decoded.delay_ms));
+                for (img, delay_ms) in decoded.extra_frames {
+                    frames.push(AnimationFrame::new(Arc::new(img), delay_ms));
+                }
+                (first, Some(AnimationPlayer::new(frames, decoded.repeat)))
+            };
             entry.state = State::Ready(Shown {
-                size: decoded.image.size.map(|side| side as u32),
+                size,
                 texture: ctx.load_texture(
                     "made-document-image",
-                    decoded.image,
+                    first_image,
                     TextureOptions::LINEAR,
                 ),
+                animation,
                 reserved: decoded.reserved,
             });
         }
@@ -1731,6 +1844,62 @@ impl DocumentImages {
             Some(State::Idle | State::Waiting) => Look::Waiting,
             // No entry: a source that is refused or beyond the limit.
             Some(State::Failed(_) | State::Withheld) | None => Look::Broken,
+        }
+    }
+
+    /// Returns the painted look of image `index`, advancing its animation when
+    /// it is visible. Call only for slots that intersect the clip rect.
+    pub(crate) fn paint_look(&mut self, ctx: &egui::Context, index: u32, now: Instant) -> Look {
+        match self
+            .entries
+            .get_mut(index as usize)
+            .map(|entry| &mut entry.state)
+        {
+            Some(State::Ready(shown)) => {
+                if let Some(player) = &mut shown.animation {
+                    player.advance(ctx, now, &mut shown.texture);
+                }
+                Look::Ready(shown.texture.id())
+            }
+            Some(State::Idle | State::Waiting) => Look::Waiting,
+            Some(State::Failed(_) | State::Withheld) | None => Look::Broken,
+        }
+    }
+
+    /// `true` when loaded image `index` has more than one retained frame.
+    #[must_use]
+    pub fn is_image_animated(&self, index: usize) -> bool {
+        matches!(
+            self.entries.get(index).map(|entry| &entry.state),
+            Some(State::Ready(shown)) if shown.animation.is_some()
+        )
+    }
+
+    /// Current frame index of loaded image `index`, or `None` if not ready.
+    #[must_use]
+    pub fn image_frame_index(&self, index: usize) -> Option<usize> {
+        match self.entries.get(index).map(|entry| &entry.state) {
+            Some(State::Ready(shown)) => Some(
+                shown
+                    .animation
+                    .as_ref()
+                    .map_or(0, AnimationPlayer::current_frame),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Number of retained frames of loaded image `index`, or `None` if not ready.
+    #[must_use]
+    pub fn image_frame_count(&self, index: usize) -> Option<usize> {
+        match self.entries.get(index).map(|entry| &entry.state) {
+            Some(State::Ready(shown)) => Some(
+                shown
+                    .animation
+                    .as_ref()
+                    .map_or(1, AnimationPlayer::frame_count),
+            ),
+            _ => None,
         }
     }
 
@@ -1987,5 +2156,27 @@ mod tests {
         assert_eq!(pixels, [2048, 3]);
         let pixels = wanted(room(Some(16384.0), Some(16384.0))).pixels(natural, true);
         assert_eq!(pixels, [2048, 2048]);
+    }
+
+    #[test]
+    fn svg_frame_reservation_degrades_instead_of_refusing_when_budget_shrinks() {
+        let owner = owner();
+        let size = [100_u32, 100];
+        let frame_bytes = 100_u64 * 100 * 4;
+        // Leave room for exactly 2 frames.
+        owner.budget().decoded = DECODED_PER_DOCUMENT - 2 * frame_bytes;
+        let (accepted, res) =
+            reserve_animation_frames(&owner, size, 6).expect("degrades to 2 frames");
+        assert_eq!(accepted, 2);
+        drop(res);
+        // Leave room for only 1 frame (static fallback).
+        owner.budget().decoded = DECODED_PER_DOCUMENT - frame_bytes;
+        let (accepted, res) =
+            reserve_animation_frames(&owner, size, 6).expect("degrades to frame 0");
+        assert_eq!(accepted, 1);
+        drop(res);
+        // No room left at all -> returns None.
+        owner.budget().decoded = DECODED_PER_DOCUMENT;
+        assert!(reserve_animation_frames(&owner, size, 6).is_none());
     }
 }

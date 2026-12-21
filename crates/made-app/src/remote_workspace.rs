@@ -4628,6 +4628,33 @@ impl RemoteWorkspace {
         })
     }
 
+    /// Time remaining until a stale Git projection can be refreshed by
+    /// [`Self::reconcile`], when `git_gap` is the only thing holding it back.
+    pub fn next_git_reconcile_in(&self) -> Option<std::time::Duration> {
+        if self.connection != ConnectionState::Connected || self.close_state != CloseState::Open {
+            return None;
+        }
+        if !self
+            .projection
+            .git
+            .iter()
+            .any(|git| git.freshness == Freshness::Stale)
+        {
+            return None;
+        }
+        // When in-flight or outbox capacity is full, replies already in flight
+        // will wake the window once slots free up; do not spin on a timer.
+        if self.pending.len() + 8 > IN_FLIGHT_BUDGET || self.outbox.len() + 8 > MAX_QUEUED_CHUNKS {
+            return None;
+        }
+        let remaining = self
+            .git_started
+            .map_or(std::time::Duration::ZERO, |started| {
+                self.git_gap().saturating_sub(started.elapsed())
+            });
+        Some(remaining)
+    }
+
     /// Git reads that finished while a change was pending are stale as a set.
     fn settle_git_dirty(&mut self) {
         if !self.git_timed
@@ -6868,5 +6895,41 @@ mod tests {
         // Paused for a prompt, the open request has no deadline.
         blocked.browse_mut().pause_open_timeout(true);
         assert_eq!(blocked.next_deadline(), None);
+    }
+
+    #[test]
+    fn next_git_reconcile_in_reports_remaining_gap_when_git_is_stale() {
+        let identity = Identity {
+            authority: AuthorityId::random().unwrap(),
+            tab: made_remote::protocol::TabCapability::random().unwrap(),
+            epoch: 1,
+            generation: 1,
+        };
+        let mut ws = RemoteWorkspace::new(identity, RemotePath::new("/repo").unwrap()).unwrap();
+        ws.connection = ConnectionState::Connected;
+        ws.projection.git_root_known = true;
+        ws.projection.git.push(GitProjection {
+            command: GitRead::Status,
+            data: Vec::new(),
+            freshness: Freshness::Current,
+        });
+        ws.git_started = Some(Instant::now());
+
+        assert_eq!(ws.next_git_reconcile_in(), None);
+
+        ws.stale_git();
+        let remaining = ws
+            .next_git_reconcile_in()
+            .expect("stale git inside git_gap must schedule a wake");
+        assert!(remaining <= GIT_REFRESH_GAP);
+
+        // If `git_gap` already elapsed between `reconcile()` and the wake
+        // check, we must still schedule an immediate wake instead of returning None.
+        ws.git_started = Instant::now().checked_sub(GIT_REFRESH_GAP * 2);
+        assert_eq!(ws.next_git_reconcile_in(), Some(Duration::ZERO));
+
+        // Disconnected workspaces must not schedule a wake.
+        ws.connection = ConnectionState::Disconnected;
+        assert_eq!(ws.next_git_reconcile_in(), None);
     }
 }

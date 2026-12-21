@@ -986,19 +986,6 @@ pub fn paint_card_border(ui: &Ui, rect: egui::Rect, layout: &Layout) {
     );
 }
 
-fn paint_glass_highlight(painter: &egui::Painter, rect: egui::Rect, radius: u8) {
-    let inset = radius as f32 + 1.0;
-    let y = rect.top() + 1.0;
-    painter.rect_filled(
-        egui::Rect::from_min_max(
-            egui::pos2(rect.left() + inset, y),
-            egui::pos2(rect.right() - inset, y + 1.0),
-        ),
-        0.0,
-        GLASS_HIGHLIGHT,
-    );
-}
-
 /// Explorer card fill: native tint when the backdrop is actually applied,
 /// otherwise the darker fallback glass.
 pub fn explorer_card_glass(native_backdrop_applied: bool) -> Color32 {
@@ -1050,7 +1037,7 @@ pub fn paint_glass_card(
     );
 }
 
-/// Paint the Explorer header with the glass tone and top highlight.
+/// Paint the Explorer header with the glass tone.
 pub fn paint_glass_card_header(
     ui: &Ui,
     rect: egui::Rect,
@@ -1075,7 +1062,6 @@ pub fn paint_glass_card_header(
         radius,
         fill,
     );
-    paint_glass_highlight(ui.painter(), rect, layout.card_radius);
     ui.painter().line_segment(
         [
             egui::pos2(rect.left(), rect.bottom() - 0.5),
@@ -1325,6 +1311,10 @@ pub enum IconGlyph {
     Up,
     /// Circular arrow: re-read the folder tree.
     Refresh,
+    /// Floppy disk outline: save the current document.
+    Save,
+    /// Two overlapping rounded sheets: copy text to the clipboard.
+    Copy,
     /// Three dots: the `Host actions` menu of an SSH host.
     More,
     /// Bin with a lid: delete the row it sits on.
@@ -1411,6 +1401,64 @@ pub fn icon_action(
             selected,
             height,
             gap,
+            enabled: true,
+            spinning: false,
+            rings: None,
+            carets: SyncCarets::default(),
+        },
+    )
+}
+
+/// Icon-only ghost action with an explicit enabled state.
+#[allow(clippy::too_many_arguments)]
+pub fn icon_action_enabled(
+    ui: &mut Ui,
+    id: egui::Id,
+    glyph: IconGlyph,
+    label: &str,
+    selected: bool,
+    height: f32,
+    gap: Color32,
+    enabled: bool,
+) -> ActionResponse {
+    icon_action_with(
+        ui,
+        id,
+        IconActionOptions {
+            glyph,
+            label,
+            selected,
+            height,
+            gap,
+            enabled,
+            spinning: false,
+            rings: None,
+            carets: SyncCarets::default(),
+        },
+    )
+}
+
+/// Icon-only refresh action that spins smoothly while `spinning` is true.
+pub fn refresh_icon_action(
+    ui: &mut Ui,
+    id: egui::Id,
+    label: &str,
+    height: f32,
+    gap: Color32,
+    enabled: bool,
+    spinning: bool,
+) -> ActionResponse {
+    icon_action_with(
+        ui,
+        id,
+        IconActionOptions {
+            glyph: IconGlyph::Refresh,
+            label,
+            selected: false,
+            height,
+            gap,
+            enabled,
+            spinning,
             rings: None,
             carets: SyncCarets::default(),
         },
@@ -1438,6 +1486,8 @@ pub fn source_control_action(
             selected,
             height,
             gap,
+            enabled: true,
+            spinning: false,
             rings: Some(marks.rings),
             carets: marks.carets,
         },
@@ -1450,6 +1500,8 @@ struct IconActionOptions<'a> {
     selected: bool,
     height: f32,
     gap: Color32,
+    enabled: bool,
+    spinning: bool,
     rings: Option<SourceControlRings>,
     carets: SyncCarets,
 }
@@ -1461,14 +1513,20 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         selected,
         height,
         gap,
+        enabled,
+        spinning,
         rings,
         carets,
     } = options;
     let extent = icon_action_extent(height);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(extent, extent), egui::Sense::hover());
-    let mut response = ui.interact(rect, id, egui::Sense::click());
-    let hovered = response.hovered();
-    let fill = if selected {
+    let mut response = ui
+        .add_enabled_ui(enabled, |ui| ui.interact(rect, id, egui::Sense::click()))
+        .inner;
+    let hovered = enabled && response.hovered();
+    let fill = if !enabled {
+        Color32::TRANSPARENT
+    } else if selected {
         BG_SELECTED
     } else if hovered {
         BG_HOVER
@@ -1476,26 +1534,39 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-    let color = if selected || hovered {
+    let color = if !enabled {
+        TEXT_DISABLED
+    } else if selected || hovered {
         TEXT_PRIMARY
     } else {
         inactive_icon_color()
     };
-    paint_icon_with(ui.painter(), rect, glyph, color, rings, hovered, selected);
+    if spinning && matches!(glyph, IconGlyph::Refresh) {
+        ui.ctx().request_repaint();
+        const SPIN_SECONDS: f64 = 0.9;
+        let phase = ui.input(|input| input.time) % SPIN_SECONDS;
+        let angle = (phase / SPIN_SECONDS) as f32 * std::f32::consts::TAU;
+        paint_refresh_glyph(ui.painter(), rect.center(), 24.0, angle, color);
+    } else {
+        paint_icon_with(ui.painter(), rect, glyph, color, rings, hovered, selected);
+    }
     paint_sync_carets(ui.painter(), rect, carets);
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    if response.has_focus() {
+    if enabled && response.has_focus() {
         paint_focus_ring(ui, rect, CornerRadius::same(6), gap);
     }
-    let keyboard = response.has_focus()
+    let keyboard = enabled
+        && response.has_focus()
         && ui.input(|input| {
             input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
         });
-    let activated = response.clicked() || keyboard;
-    response = response.on_hover_text(label.to_owned());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let activated = enabled && (response.clicked() || keyboard);
+    response = response
+        .on_hover_text(label.to_owned())
+        .on_disabled_hover_text(label.to_owned());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     ActionResponse {
         response,
         activated,
@@ -1770,6 +1841,44 @@ fn paint_icon_with(
             line(vec![point(-4.0, -1.0), point(0.0, -5.0), point(4.0, -1.0)]);
         }
         IconGlyph::Refresh => paint_refresh_glyph(painter, center, 24.0, 0.0, color),
+        IconGlyph::Save => {
+            // Floppy-disk outline with a chamfered top-right corner, top label
+            // shutter, and bottom write area, matching the 14px glyph box.
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    point(-5.5, -5.5),
+                    point(2.5, -5.5),
+                    point(5.5, -2.5),
+                    point(5.5, 5.5),
+                    point(-5.5, 5.5),
+                ],
+                stroke,
+            ));
+            line(vec![
+                point(-2.75, -5.5),
+                point(-2.75, -1.75),
+                point(1.75, -1.75),
+                point(1.75, -5.5),
+            ]);
+            line(vec![
+                point(-3.0, 5.5),
+                point(-3.0, 1.25),
+                point(3.0, 1.25),
+                point(3.0, 5.5),
+            ]);
+        }
+        IconGlyph::Copy => {
+            // Front sheet with a back sheet peeking out at top-right.
+            let front = egui::Rect::from_min_max(point(-4.5, -1.5), point(2.5, 5.5));
+            painter.rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Middle);
+            line(vec![
+                point(-1.5, -1.5),
+                point(-1.5, -4.5),
+                point(4.5, -4.5),
+                point(4.5, 1.5),
+                point(2.5, 1.5),
+            ]);
+        }
         IconGlyph::More => {
             for x in [-4.0, 0.0, 4.0] {
                 painter.circle_filled(point(x, 0.0), 1.2, color);
@@ -1888,6 +1997,63 @@ pub fn ghost_action(
     gap: Color32,
 ) -> ActionResponse {
     ghost_action_with(ui, id, label, selected, height, gap, true)
+}
+
+/// Full-width menu row action for context menus.
+///
+/// Allocates the full available width (at least 148pt), left-aligns the label,
+/// and disables interaction when `enabled` is `false` so disabled items are
+/// skipped by Tab navigation.
+pub fn context_menu_action(
+    ui: &mut Ui,
+    id: egui::Id,
+    label: &str,
+    enabled: bool,
+) -> ActionResponse {
+    let width = ui.available_width().max(148.0);
+    let height = 26.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let response = ui
+        .add_enabled_ui(enabled, |ui| ui.interact(rect, id, egui::Sense::click()))
+        .inner;
+    let hovered = enabled && response.hovered();
+    let fill = if hovered {
+        BG_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    let color = if !enabled {
+        TEXT_DISABLED
+    } else if hovered {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    let font = FontId::proportional(11.5);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
+    ui.painter().galley(
+        egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if enabled && response.has_focus() {
+        paint_focus_ring(ui, rect, CornerRadius::same(6), BG_CARD);
+    }
+    let keyboard = enabled
+        && response.has_focus()
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+        });
+    let activated = enabled && (response.clicked() || keyboard);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    ActionResponse {
+        response,
+        activated,
+    }
 }
 
 /// Ghost action with an explicit enabled state.

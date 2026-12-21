@@ -6218,8 +6218,36 @@ fn file_preview_roundtrip_keeps_the_live_terminal_and_blocks_hidden_input() {
         !text.contains("read-only"),
         "a writable file shows no read-only label: {text}"
     );
-    assert!(text.contains("Save"), "{text}");
-    assert!(text.contains("Close"));
+    assert!(
+        headless
+            .ctx
+            .read_response(
+                headless
+                    .model
+                    .workspace(id)
+                    .unwrap()
+                    .explorer()
+                    .unwrap()
+                    .preview_action_id(PreviewAction::Save)
+            )
+            .is_some(),
+        "Save icon must be present"
+    );
+    assert!(
+        headless
+            .ctx
+            .read_response(
+                headless
+                    .model
+                    .workspace(id)
+                    .unwrap()
+                    .explorer()
+                    .unwrap()
+                    .preview_action_id(PreviewAction::Close)
+            )
+            .is_some(),
+        "Close icon must be present"
+    );
     let workbench = headless.model.workspace(id).unwrap();
     let pid = workbench.terminal().unwrap().pid();
     let before_output = workbench.terminal().unwrap().output_bytes();
@@ -6375,13 +6403,6 @@ fn file_preview_roundtrip_keeps_the_live_terminal_and_blocks_hidden_input() {
         "reopening a file must give the preview explicit focus"
     );
     let text = output_text(&headless.render());
-    assert!(text.contains("Close"), "{text}");
-    for retired in ["updated", " ago"] {
-        assert!(
-            !text.contains(retired),
-            "preview header must not paint {retired:?}: {text}"
-        );
-    }
     let close_id = headless
         .model
         .workspace(id)
@@ -6389,6 +6410,16 @@ fn file_preview_roundtrip_keeps_the_live_terminal_and_blocks_hidden_input() {
         .explorer()
         .unwrap()
         .preview_action_id(PreviewAction::Close);
+    assert!(
+        headless.ctx.read_response(close_id).is_some(),
+        "Close icon must be present"
+    );
+    for retired in ["updated", " ago"] {
+        assert!(
+            !text.contains(retired),
+            "preview header must not paint {retired:?}: {text}"
+        );
+    }
     headless.click(close_id);
     assert_eq!(
         headless.model.workspace(id).unwrap().left_surface(),
@@ -7146,9 +7177,16 @@ fn preview_fills_the_entire_left_pane_without_an_extra_row() {
             "{width}x{height} cards {left_card:?} {explorer_card:?} must sit 4px from the window edges"
         );
         let text = output_text(&output);
+        let close_id = headless
+            .model
+            .workspace(id)
+            .unwrap()
+            .explorer()
+            .unwrap()
+            .preview_action_id(PreviewAction::Close);
         assert!(
-            text.contains("Close"),
-            "preview header must provide the close action: {text}"
+            headless.ctx.read_response(close_id).is_some(),
+            "preview header must provide the close action"
         );
         assert!(
             !text.contains("updated"),
@@ -12513,10 +12551,8 @@ fn open_workspace_card_grows_with_the_window_as_conditional_glass() {
                 "a soft shadow under the card"
             );
             assert!(
-                rects_with_fill(&output, made_app::theme::GLASS_HIGHLIGHT)
-                    .iter()
-                    .any(|line| line.height() <= 1.0 && (line.top() - card.top() - 1.0).abs() < 0.5),
-                "a 1px top highlight"
+                rects_with_fill(&output, made_app::theme::GLASS_HIGHLIGHT).is_empty(),
+                "glass card header must not paint a top inner highlight"
             );
             assert!(
                 rects_with_fill(&output, made_app::theme::BG_HEADER_GLASS)

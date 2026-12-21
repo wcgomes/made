@@ -94,6 +94,9 @@ const TABLE_COLUMNS_ALL: u32 = 16;
 const CODE_PAD: f32 = 10.0;
 const CODE_SIZE: f32 = 12.5;
 const CODE_LINE: f32 = CODE_SIZE * 1.45;
+const CODE_COPY_SIZE: f32 = 24.0;
+const CODE_COPY_INSET: f32 = 6.0;
+const CODE_COPY_FEEDBACK: Duration = Duration::from_millis(1500);
 /// Characters of a code line laid out as one piece; a longer line is laid out
 /// where it is visible only.
 const CODE_PIECE: usize = 128;
@@ -222,6 +225,7 @@ pub enum HitKind {
     Footnote,
     FootnoteBack,
     Summary,
+    CopyCode,
 }
 
 /// A clickable area painted in the last frame.
@@ -587,6 +591,8 @@ pub struct RenderedView {
     /// How many cells what is painted is in.
     cell_depth: usize,
     selection: Option<Selection>,
+    dragging_selection: bool,
+    copy_hovered: bool,
     focus: Option<u32>,
     keyboard_nav: bool,
     /// The view was focused by a press, which shows no focus ring.
@@ -600,6 +606,10 @@ pub struct RenderedView {
     column: Rect,
     viewport_height: f32,
     activation: Option<u32>,
+    /// Code block currently showing the brief "Copied" check confirmation.
+    copied_code: Option<(u32, u64, Instant)>,
+    /// Raw code block text to write to the clipboard this frame.
+    pending_copy: Option<String>,
     stats: RenderStats,
     /// Rows laid out in the last frame.
     laid_rows: HashSet<u32>,
@@ -686,6 +696,8 @@ impl RenderedView {
             cells: Vec::new(),
             cell_depth: 0,
             selection: None,
+            dragging_selection: false,
+            copy_hovered: false,
             focus: None,
             keyboard_nav: false,
             pointer_focus: false,
@@ -698,6 +710,8 @@ impl RenderedView {
             column: Rect::NOTHING,
             viewport_height: 0.0,
             activation: None,
+            copied_code: None,
+            pending_copy: None,
             stats: RenderStats::default(),
             laid_rows: HashSet::new(),
             images: None,
@@ -761,6 +775,12 @@ impl RenderedView {
     #[must_use]
     pub fn focus_id(&self) -> egui::Id {
         self.id.with("focus")
+    }
+
+    /// The widget id exposing the accessible name of a code block copy button.
+    #[must_use]
+    pub fn code_copy_widget_id(&self, code: u32) -> egui::Id {
+        self.id.with(("code-copy", code))
     }
 
     /// The key of the newest source: a parse result is applied only if it
@@ -981,6 +1001,8 @@ impl RenderedView {
         self.laid_rows.clear();
         self.focus = None;
         self.reveal = None;
+        self.dragging_selection = false;
+        self.copy_hovered = false;
     }
 
     /// The row at the top of the viewport and where it starts in it, unless
@@ -1153,6 +1175,11 @@ impl RenderedView {
             ui.ctx()
                 .request_repaint_after(due.saturating_duration_since(Instant::now()));
         }
+        if let Some((_, _, at)) = self.copied_code {
+            if at.elapsed() >= CODE_COPY_FEEDBACK {
+                self.copied_code = None;
+            }
+        }
         let mut outer = ui.available_rect_before_wrap();
         ui.painter().rect_filled(outer, 0.0, theme::BG_CARD);
         self.poll_images(ui);
@@ -1180,11 +1207,16 @@ impl RenderedView {
             self.keyboard_nav = false;
         }
         self.note_press(ui, surface.contains_pointer() && params.interactive);
+        let popup_id = focus_id.with("made-rendered-menu");
+        let menu_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+        if menu_open && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            egui::Popup::close_id(ui.ctx(), popup_id);
+        }
         let focused = ui.memory(|memory| memory.has_focus(focus_id));
         // While something over the view owns the keyboard, focus left on it is
         // not held there.
         if focused {
-            let held = params.interactive;
+            let held = params.interactive && !menu_open;
             ui.memory_mut(|memory| {
                 memory.set_focus_lock_filter(
                     focus_id,
@@ -1192,7 +1224,7 @@ impl RenderedView {
                         horizontal_arrows: false,
                         vertical_arrows: held,
                         tab: held,
-                        escape: held,
+                        escape: params.interactive,
                     },
                 );
             });
@@ -1218,7 +1250,7 @@ impl RenderedView {
             return output;
         };
         self.activation = None;
-        if focused && params.interactive {
+        if focused && params.interactive && !menu_open {
             self.keyboard(ui, &content.flow, &mut output);
         }
         self.stats = RenderStats::default();
@@ -1227,6 +1259,7 @@ impl RenderedView {
         self.cells.clear();
         self.painted_images.clear();
         self.highlight_wanted.clear();
+        self.copy_hovered = false;
         self.paint_document(ui, &content.flow, outer);
         if let Some(images) = &mut self.images {
             images.reconcile(ui.ctx());
@@ -1237,6 +1270,7 @@ impl RenderedView {
             theme::paint_inside_focus_ring(ui.painter(), outer, CornerRadius::ZERO);
         }
         if params.interactive {
+            self.context_menu(ui, &surface, &content.flow);
             self.pointer(ui, outer, surface);
         }
         if let Some(target) = self.activation.take() {
@@ -1244,6 +1278,9 @@ impl RenderedView {
                 self.activate(&content, target, &mut output);
                 ui.ctx().request_repaint();
             }
+        }
+        if let Some(text) = self.pending_copy.take() {
+            ui.ctx().copy_text(text);
         }
         output
     }
@@ -1328,6 +1365,12 @@ impl RenderedView {
                     self.scroll_to_row(flow, reference.row);
                 }
             }
+            Action::CopyCode(code) => {
+                if let Some(info) = flow.codes.get(*code as usize) {
+                    self.pending_copy = Some(flow.code_text(info).to_owned());
+                    self.copied_code = Some((*code, info.hash, Instant::now()));
+                }
+            }
             Action::Link(target) => match &target.kind {
                 TargetKind::Fragment(name) => {
                     self.scroll_to_anchor(name);
@@ -1405,6 +1448,9 @@ impl RenderedView {
         if activate {
             self.activation = self.focus;
         }
+        if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::A)) {
+            self.select_all();
+        }
         if self.selection.is_some() {
             let copy = ui.input_mut(|input| {
                 let before = input.events.len();
@@ -1481,19 +1527,31 @@ impl RenderedView {
 
     fn pointer(&mut self, ui: &Ui, outer: Rect, surface: egui::Response) {
         let pointer = ui.input(|input| input.pointer.interact_pos());
+        let surface_hovered = surface.hovered() || self.copy_hovered;
         let under = pointer
-            .filter(|_| surface.hovered())
+            .filter(|_| surface_hovered)
             .and_then(|pos| self.hits.iter().rposition(|hit| hit.visible.contains(pos)));
         if surface.drag_started_by(egui::PointerButton::Primary) {
             let origin = ui.input(|input| input.pointer.press_origin());
-            self.selection = origin
-                .and_then(|pos| self.text_at(pos))
-                .map(|at| Selection {
-                    anchor: at,
-                    head: at,
-                });
+            let on_copy = origin.is_some_and(|pos| {
+                self.hits
+                    .iter()
+                    .any(|hit| hit.kind == HitKind::CopyCode && hit.visible.contains(pos))
+            });
+            self.dragging_selection = !on_copy;
+            if self.dragging_selection {
+                self.selection = origin
+                    .and_then(|pos| self.text_at(pos))
+                    .map(|at| Selection {
+                        anchor: at,
+                        head: at,
+                    });
+            }
         }
         if surface.dragged_by(egui::PointerButton::Primary) {
+            if !self.dragging_selection {
+                return;
+            }
             if let (Some(pos), true) = (pointer, self.selection.is_some()) {
                 if let (Some(head), Some(selection)) = (self.text_at(pos), &mut self.selection) {
                     selection.head = head;
@@ -1513,9 +1571,9 @@ impl RenderedView {
             ui.ctx().set_cursor_icon(CursorIcon::Text);
             return;
         }
+        self.dragging_selection = false;
         // Not `clicked`, which Enter and Space set too while the view is focused.
         if surface.clicked_by(egui::PointerButton::Primary) {
-            self.selection = None;
             // The document may have changed since the press: what is there now
             // is not what was meant, unless it is the same.
             let pressed = self.pressed.take();
@@ -1525,10 +1583,16 @@ impl RenderedView {
                 pressed.is_some_and(|(kind, raw)| (*kind, raw) == (hit.kind, &hit.raw))
             };
             if let Some(hit) = under.filter(same) {
-                let target = self.hits[hit].target;
+                let hit = &self.hits[hit];
+                if hit.kind != HitKind::CopyCode {
+                    self.selection = None;
+                }
+                let target = hit.target;
                 self.activation = Some(target);
                 self.focus = Some(target);
                 self.keyboard_nav = false;
+            } else {
+                self.selection = None;
             }
         }
         if let Some(hit) = under {
@@ -1594,6 +1658,115 @@ impl RenderedView {
             }
             (text, cell) = (inner.texts.end, inner.cells_end);
         }
+    }
+
+    fn visible_text_bounds(&self, flow: &Flow) -> Option<(TextPos, TextPos)> {
+        let mut first: Option<TextPos> = None;
+        let mut last: Option<TextPos> = None;
+        let mut row = (!flow.rows.is_empty()).then_some(0_u32);
+        while let Some(index) = row {
+            let shown = &flow.rows[index as usize];
+            let mut part = 0;
+            self.row_texts(flow, shown, &mut part, "", &mut |part, _, text| {
+                let len = text.chars().count();
+                if len > 0 {
+                    if first.is_none() {
+                        first = Some(TextPos {
+                            row: index,
+                            part,
+                            at: 0,
+                        });
+                    }
+                    last = Some(TextPos {
+                        row: index,
+                        part,
+                        at: len,
+                    });
+                }
+            });
+            row = self.next_row(flow, index);
+        }
+        match (first, last) {
+            (Some(anchor), Some(head)) if anchor != head => Some((anchor, head)),
+            _ => None,
+        }
+    }
+
+    /// Selects all visible text in the rendered document.
+    pub fn select_all(&mut self) {
+        let Some(content) = self.content.as_ref() else {
+            return;
+        };
+        if let Some((anchor, head)) = self.visible_text_bounds(&content.flow) {
+            self.selection = Some(Selection { anchor, head });
+        }
+    }
+
+    fn context_menu(&mut self, ui: &Ui, surface: &egui::Response, flow: &Flow) {
+        let keyboard = surface.has_focus()
+            && ui.ctx().input(|input| {
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Key::Menu,
+                            pressed: true,
+                            ..
+                        } | egui::Event::Key {
+                            key: Key::F10,
+                            pressed: true,
+                            modifiers: Modifiers { shift: true, .. },
+                            ..
+                        }
+                    )
+                })
+            });
+        let pointer = surface.secondary_clicked();
+        let popup_id = surface.id.with("made-rendered-menu");
+        let from_keyboard_id = popup_id.with("keyboard");
+        if keyboard || pointer {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(from_keyboard_id, keyboard && !pointer));
+        }
+        let anchored_to_widget = ui
+            .ctx()
+            .data(|data| data.get_temp::<bool>(from_keyboard_id))
+            .unwrap_or(false);
+        let popup = egui::Popup::menu(surface)
+            .id(popup_id)
+            .open_memory((keyboard || pointer).then_some(egui::SetOpenCommand::Bool(true)));
+        let popup = if anchored_to_widget {
+            popup.anchor(surface.rect)
+        } else {
+            popup.at_pointer_fixed()
+        };
+        popup.show(|ui| {
+            ui.set_min_width(148.0);
+            let selected = self.selected_text();
+            let copy =
+                theme::context_menu_action(ui, popup_id.with("copy"), "Copy", selected.is_some());
+            if copy.activated {
+                if let Some(text) = selected {
+                    ui.ctx().copy_text(text);
+                }
+                ui.ctx()
+                    .memory_mut(|memory| memory.request_focus(surface.id));
+                ui.close();
+            }
+            let has_selectable = self.visible_text_bounds(flow).is_some();
+            let select_all = theme::context_menu_action(
+                ui,
+                popup_id.with("select-all"),
+                "Select All",
+                has_selectable,
+            );
+            if select_all.activated {
+                self.select_all();
+                ui.ctx()
+                    .memory_mut(|memory| memory.request_focus(surface.id));
+                ui.close();
+            }
+        });
     }
 
     /// The selected text, as copied.
@@ -2941,6 +3114,9 @@ impl RenderedView {
                     }
                 }
             }
+            if let Kind::Code { code, .. } = first.row.kind {
+                self.paint_code_copy_button(ui, flow, group, inner, code);
+            }
             index = end;
         }
     }
@@ -3047,6 +3223,101 @@ impl RenderedView {
         );
         let target = flow.details[placed.row.summary as usize].target;
         self.hit(ui, flow, rect, target);
+    }
+
+    /// Paints the icon-only copy control pinned to the visible top-right of
+    /// a non-empty code block.
+    fn paint_code_copy_button(
+        &mut self,
+        ui: &mut Ui,
+        flow: &Flow,
+        group: &[Placed],
+        inner: Area,
+        code: u32,
+    ) {
+        let info = &flow.codes[code as usize];
+        if info.copy_target == NONE {
+            return;
+        }
+        let (Some(head), Some(tail)) = (group.first(), group.last()) else {
+            return;
+        };
+        let clip = ui.clip_rect();
+        let block_top = inner.top + head.y;
+        let block_bottom = inner.top + tail.y + tail.height - tail.lane;
+        let size = CODE_COPY_SIZE.min((inner.width - 4.0).max(16.0));
+        let min_y = block_top + CODE_COPY_INSET;
+        let max_y = (block_bottom - CODE_COPY_INSET - size).max(min_y);
+        let y = (clip.top() + CODE_COPY_INSET).clamp(min_y, max_y);
+        let x = inner.left + inner.width - CODE_COPY_INSET - size;
+        let rect = Rect::from_min_size(Pos2::new(x, y), egui::vec2(size, size));
+        if !rect.intersects(clip) {
+            return;
+        }
+        let hovered = ui
+            .input(|input| input.pointer.hover_pos())
+            .is_some_and(|pos| rect.contains(pos) && clip.contains(pos));
+        let copied = match self.copied_code {
+            Some((copied_index, copied_hash, at))
+                if copied_index == code && copied_hash == info.hash =>
+            {
+                let elapsed = at.elapsed();
+                if elapsed < CODE_COPY_FEEDBACK {
+                    ui.ctx().request_repaint_after(
+                        CODE_COPY_FEEDBACK
+                            .saturating_sub(elapsed)
+                            .max(Duration::from_millis(16)),
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        let fill = if hovered {
+            theme::BG_HOVER
+        } else {
+            theme::BG_ELEVATED
+        };
+        let stroke_color = if hovered {
+            theme::BORDER_CONTROL
+        } else {
+            theme::BORDER
+        };
+        let icon_color = if copied {
+            theme::ACCENT
+        } else if hovered {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(4),
+            fill,
+            Stroke::new(1.0, stroke_color),
+            StrokeKind::Inside,
+        );
+        let glyph = if copied {
+            theme::IconGlyph::Check
+        } else {
+            theme::IconGlyph::Copy
+        };
+        theme::paint_icon(painter, rect, glyph, icon_color);
+        let label = if copied { "Copied" } else { "Copy code" };
+        let a11y = ui.interact(rect, self.code_copy_widget_id(code), Sense::hover());
+        a11y.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        if a11y.hovered() {
+            self.copy_hovered = true;
+        }
+        self.hit(ui, flow, rect, info.copy_target);
+        if copied {
+            if let Some(hit) = self.next_hits.last_mut() {
+                hit.tooltip = "Copied".into();
+            }
+        }
     }
 
     /// Registers a clickable area and draws its focus ring.
@@ -3440,8 +3711,8 @@ impl RenderedView {
     }
 
     fn paint_slot(&mut self, ui: &Ui, rect: Rect, slot: &Slot) {
-        let look = match &self.images {
-            Some(images) => match images.look(slot.image) {
+        let look = match &mut self.images {
+            Some(images) => match images.paint_look(ui.ctx(), slot.image, Instant::now()) {
                 Look::Ready(texture) => ImageLook::Shown(texture),
                 Look::Broken => ImageLook::Broken,
                 Look::Waiting => ImageLook::Waiting,
