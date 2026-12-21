@@ -50,6 +50,9 @@ egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
 # `raster-images` only lets an SVG use images embedded as data. The version
 # matches the one `egui_extras` already links.
 resvg = { version = "0.45", default-features = false, features = ["raster-images", "text"] }
+# Declarative SVG animation analysis (SMIL and CSS @keyframes) runs strictly
+# inside the isolated drawing child process. Version matches `usvg 0.45.1`.
+roxmltree = "0.20"
 
 [build-dependencies]
 embed-resource = "3"

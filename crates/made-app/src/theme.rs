@@ -1313,6 +1313,8 @@ pub enum IconGlyph {
     Refresh,
     /// Floppy disk outline: save the current document.
     Save,
+    /// Two overlapping rounded sheets: copy text to the clipboard.
+    Copy,
     /// Three dots: the `Host actions` menu of an SSH host.
     More,
     /// Bin with a lid: delete the row it sits on.
@@ -1863,6 +1865,18 @@ fn paint_icon_with(
                 point(-3.0, 1.25),
                 point(3.0, 1.25),
                 point(3.0, 5.5),
+            ]);
+        }
+        IconGlyph::Copy => {
+            // Front sheet with a back sheet peeking out at top-right.
+            let front = egui::Rect::from_min_max(point(-4.5, -1.5), point(2.5, 5.5));
+            painter.rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Middle);
+            line(vec![
+                point(-1.5, -1.5),
+                point(-1.5, -4.5),
+                point(4.5, -4.5),
+                point(4.5, 1.5),
+                point(2.5, 1.5),
             ]);
         }
         IconGlyph::More => {

@@ -147,6 +147,7 @@ struct Bench {
     width: f32,
     height: f32,
     time: f64,
+    last_repaint_delay: Duration,
     texts: Vec<(String, Rect)>,
     lines: usize,
     meshes: Vec<(TextureId, Rect)>,
@@ -181,6 +182,7 @@ impl Bench {
             width: 900.0,
             height: 700.0,
             time: 0.0,
+            last_repaint_delay: Duration::MAX,
             texts: Vec::new(),
             lines: 0,
             meshes: Vec::new(),
@@ -207,6 +209,12 @@ impl Bench {
         let mut output = self.ctx.run_ui(raw, |ui| {
             self.view.ui(ui, &RenderedParams::default());
         });
+        self.last_repaint_delay = output
+            .viewport_output
+            .values()
+            .map(|vp| vp.repaint_delay)
+            .min()
+            .unwrap_or(Duration::MAX);
         for (id, deltas) in output.textures_delta.set.drain() {
             for delta in deltas {
                 let egui::ImageData::Color(image) = delta.image;
@@ -2517,4 +2525,198 @@ fn the_readme_shows_its_local_icon_centered_at_128_pixels() {
     assert!(close(rect.center().x, bench.view.content_rect().center().x));
     assert_eq!(bench.pixels(texture).size, [128, 128], "not its 512 pixels");
     assert!(bench.text_rect("MADE").top() > rect.bottom());
+}
+
+#[test]
+fn animated_gif_and_webp_play_in_rendered_markdown_and_html_and_count_against_budget() {
+    let media_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../made-explorer/tests/fixtures/media");
+    let root = root();
+    for name in ["animated.gif", "animated.webp"] {
+        fs::copy(media_dir.join(name), root.path().join(name)).unwrap();
+    }
+    let (service, _) = offline();
+    let md = "![g](animated.gif) ![w](animated.webp)\n";
+    let mut bench = Bench::open(&service, root.path(), "anim.md", md);
+    assert!(bench.images().is_image_animated(0));
+    assert!(bench.images().is_image_animated(1));
+    assert_eq!(bench.images().image_frame_count(0), Some(3));
+    assert_eq!(bench.images().image_frame_count(1), Some(3));
+    // Budget accounts for ALL retained frames: 2 images * 3 frames * 16 * 16 * 4 = 6144 bytes.
+    assert_eq!(bench.images().stats().decoded_bytes, 2 * 3 * 16 * 16 * 4);
+    let before_tex = bench.shown().iter().map(|(_, id)| *id).collect::<Vec<_>>();
+    std::thread::sleep(Duration::from_millis(130));
+    bench.frame();
+    let after_tex = bench.shown().iter().map(|(_, id)| *id).collect::<Vec<_>>();
+    assert_eq!(before_tex, after_tex, "same TextureId updated in place");
+    assert!(bench.images().image_frame_index(0).unwrap() >= 1);
+    assert!(bench.images().image_frame_index(1).unwrap() >= 1);
+
+    // HTML document with <img> also animates.
+    let html = "<html><body><img src=\"animated.gif\" alt=\"g\"></body></html>";
+    let mut html_bench = Bench::unpainted(&service, root.path(), "anim.html", html);
+    html_bench.view =
+        made_app::rendered_view::RenderedView::new(made_app::rendered_view::MarkupKind::Html);
+    html_bench.view.set_debounce(Duration::ZERO);
+    html_bench.view.set_source(html, RootGeneration::INITIAL);
+    let guard = made_explorer::paths::PathGuard::new(root.path()).unwrap();
+    html_bench.view.set_images(DocumentImages::new(
+        service.clone(),
+        made_app::rendered_images::root_reader(guard, root.path().join("anim.html")),
+    ));
+    html_bench.settle();
+    assert!(html_bench.images().is_image_animated(0));
+    std::thread::sleep(Duration::from_millis(130));
+    html_bench.frame();
+    assert!(html_bench.images().image_frame_index(0).unwrap() >= 1);
+}
+
+#[test]
+fn offscreen_animated_gif_does_not_advance_or_schedule_repaints() {
+    let media_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../made-explorer/tests/fixtures/media");
+    let root = root();
+    fs::copy(
+        media_dir.join("animated.gif"),
+        root.path().join("animated.gif"),
+    )
+    .unwrap();
+    let (service, _) = offline();
+    let mut source = String::from("![g](animated.gif)\n\n");
+    for i in 0..80 {
+        source.push_str(&format!(
+            "Paragraph number {i} pushing image out of view.\n\n"
+        ));
+    }
+    let mut bench = Bench::open(&service, root.path(), "scroll.md", &source);
+    assert!(bench.images().is_image_animated(0));
+    // Scroll far down so the image leaves the viewport.
+    let center = bench.view.content_rect().center();
+    for _ in 0..8 {
+        bench.frame_with(vec![egui::Event::PointerMoved(center), wheel(500.0)]);
+    }
+    bench.frame();
+    assert!(
+        bench.shown().is_empty(),
+        "image must be scrolled out of view before checking idle"
+    );
+    // Let egui's scrollbar fade animation settle so we verify zero ongoing repaints.
+    for _ in 0..40 {
+        bench.time += 0.1;
+        bench.frame();
+        if bench.last_repaint_delay == Duration::MAX {
+            break;
+        }
+    }
+    assert_eq!(
+        bench.last_repaint_delay,
+        Duration::MAX,
+        "off-screen animated image must not schedule repaints"
+    );
+    let frame_when_scrolled = bench.images().image_frame_index(0).unwrap();
+    std::thread::sleep(Duration::from_millis(180));
+    bench.frame();
+    assert_eq!(
+        bench.images().image_frame_index(0).unwrap(),
+        frame_when_scrolled,
+        "off-screen animated image must not advance"
+    );
+    assert_eq!(
+        bench.last_repaint_delay,
+        Duration::MAX,
+        "off-screen animated image must remain idle after frame delay elapses"
+    );
+}
+
+#[test]
+fn oversized_animated_svg_degrades_within_per_image_cap_without_withheld_note() {
+    set_program(env!("CARGO_BIN_EXE_made-app").into());
+    let root = root();
+    // 1024x1024 = 4 MiB per frame. A 10s SVG would want 90 frames (360 MiB),
+    // far over DOCUMENT_ANIMATION_MAX_BYTES (32 MiB), so it must cap to <= 8
+    // frames without marking the document limited.
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+        <rect x="0" y="0" width="200" height="200" fill="#2563eb">
+            <animate attributeName="x" from="0" to="800" dur="10s" repeatCount="indefinite"/>
+        </rect>
+    </svg>"##;
+    fs::write(root.path().join("big-anim.svg"), svg).unwrap();
+    let (service, _) = offline();
+    let md = "<img src=\"big-anim.svg\" width=\"1024\" height=\"1024\">\n";
+    let mut bench = Bench::unpainted(&service, root.path(), "big.md", md);
+    (bench.width, bench.height) = (1200.0, 1200.0);
+    bench.settle();
+    assert!(!bench.images().is_limited());
+    let stats = bench.images().stats();
+    assert!(
+        stats.decoded_bytes <= made_app::rendered_images::DOCUMENT_ANIMATION_MAX_BYTES,
+        "decoded_bytes {} exceeded 32 MiB cap",
+        stats.decoded_bytes
+    );
+    let frames = bench.images().image_frame_count(0).expect("image ready");
+    let (_, tex) = bench.shown()[0];
+    let dims = bench.pixels(tex).size;
+    let frame_bytes = u64::from(dims[0] as u32) * u64::from(dims[1] as u32) * 4;
+    let max_expected =
+        (made_app::rendered_images::DOCUMENT_ANIMATION_MAX_BYTES / frame_bytes) as usize;
+    assert!(
+        frames <= max_expected && frames < 90,
+        "expected <= {max_expected} frames at {frame_bytes} bytes/frame ({dims:?}), got {frames}"
+    );
+}
+
+#[test]
+fn animated_svg_plays_in_rendered_markdown_and_html() {
+    set_program(env!("CARGO_BIN_EXE_made-app").into());
+    let root = root();
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
+        <rect x="0" y="0" width="16" height="16" fill="#e11d48">
+            <animate attributeName="x" from="0" to="24" dur="0.4s" repeatCount="indefinite"/>
+        </rect>
+    </svg>"##;
+    fs::write(root.path().join("spinner.svg"), svg).unwrap();
+    let (service, _) = offline();
+    let mut bench = Bench::open(&service, root.path(), "doc.md", "![s](spinner.svg)\n");
+    assert!(bench.images().is_image_animated(0));
+    assert!(bench.images().image_frame_count(0).unwrap() >= 2);
+    let expected_bytes = bench.images().image_frame_count(0).unwrap() as u64 * 40 * 40 * 4;
+    assert_eq!(bench.images().stats().decoded_bytes, expected_bytes);
+    std::thread::sleep(Duration::from_millis(120));
+    bench.frame();
+    assert!(bench.images().image_frame_index(0).unwrap() >= 1);
+
+    // HTML <img> also animates the SVG.
+    let html = "<html><body><img src=\"spinner.svg\" alt=\"s\"></body></html>";
+    let mut html_bench = Bench::open(&service, root.path(), "doc.html", html);
+    assert!(html_bench.images().is_image_animated(0));
+    assert!(html_bench.images().image_frame_count(0).unwrap() >= 2);
+    std::thread::sleep(Duration::from_millis(120));
+    html_bench.frame();
+    assert!(html_bench.images().image_frame_index(0).unwrap() >= 1);
+}
+
+#[test]
+fn animated_svg_alpha_color_renders_across_frames() {
+    set_program(env!("CARGO_BIN_EXE_made-app").into());
+    let root = root();
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20">
+        <rect x="0" y="0" width="20" height="20" fill="transparent">
+            <animate attributeName="fill" from="transparent" to="#ff0000" dur="0.4s" repeatCount="indefinite"/>
+        </rect>
+    </svg>"##;
+    fs::write(root.path().join("fade.svg"), svg).unwrap();
+    let (service, _) = offline();
+    let mut bench = Bench::open(&service, root.path(), "fade.md", "![f](fade.svg)\n");
+    assert!(bench.images().is_image_animated(0));
+    let (_, tex0) = bench.shown()[0];
+    let px0 = bench.pixels(tex0).pixels[0];
+    assert_eq!(px0.a(), 0, "frame 0 should be transparent: {px0:?}");
+    std::thread::sleep(Duration::from_millis(200));
+    bench.frame();
+    let (_, tex1) = bench.shown()[0];
+    let px1 = bench.pixels(tex1).pixels[0];
+    assert!(
+        px1.a() > 0 && px1.r() > 0,
+        "later frame should render non-zero interpolated alpha: {px1:?}"
+    );
 }

@@ -257,7 +257,8 @@ mod decode {
     use std::time::{Duration, Instant};
 
     use made_explorer::media::decode::{
-        decode, load_and_decode, Decoded, FailureKind, MediaOutcome, MediaTask,
+        decode, load_and_decode, Decoded, FailureKind, MediaOutcome, MediaTask, RepeatCount,
+        DEFAULT_FRAME_DELAY_MS, MAX_ANIMATION_FRAMES, MAX_ANIMATION_PIXEL_BYTES,
     };
     use made_explorer::media::{ImageFormat, MediaFile, MediaKind, MediaLoad};
 
@@ -364,6 +365,244 @@ mod decode {
         assert_eq!(&image.rgba[0..4], &[255, 255, 255, 255]);
         let below_corner = (8 * 16 + 8) * 4;
         assert!(image.rgba[below_corner + 2] > 150, "first frame is blue");
+    }
+
+    fn synthetic_gif(frames: usize, delay_cs: u16, loop_count: Option<u16>) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GIF89a");
+        out.extend_from_slice(&1_u16.to_le_bytes()); // width
+        out.extend_from_slice(&1_u16.to_le_bytes()); // height
+        out.push(0x80); // GCT flag, 2-color table
+        out.push(0); // bg index
+        out.push(0); // pixel aspect
+                     // GCT: color 0 = red, color 1 = green
+        out.extend_from_slice(&[255, 0, 0, 0, 255, 0]);
+        if let Some(loops) = loop_count {
+            out.extend_from_slice(&[0x21, 0xFF, 0x0B]);
+            out.extend_from_slice(b"NETSCAPE2.0");
+            out.extend_from_slice(&[0x03, 0x01]);
+            out.extend_from_slice(&loops.to_le_bytes());
+            out.push(0x00);
+        }
+        for i in 0..frames {
+            // GCE
+            out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00]);
+            out.extend_from_slice(&delay_cs.to_le_bytes());
+            out.extend_from_slice(&[0x00, 0x00]);
+            // Image descriptor: 1x1 at (0,0)
+            out.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
+            // LZW min code size = 2, 1 data sub-block encoding a single pixel (0 or 1)
+            let code_byte = if i % 2 == 0 { 0x44 } else { 0x4C };
+            out.extend_from_slice(&[0x02, 0x02, code_byte, 0x01, 0x00]);
+        }
+        out.push(0x3B);
+        out
+    }
+
+    #[test]
+    fn animated_gif_and_webp_decode_multiple_distinct_frames() {
+        for name in ["animated.gif", "animated.webp"] {
+            let MediaOutcome::Ready(item) = outcome(name) else {
+                panic!("{name} must decode");
+            };
+            let Decoded::Image(image) = item.content else {
+                panic!("image expected");
+            };
+            assert!(image.is_animated(), "{name} should be animated");
+            assert_eq!(image.frame_count(), 3, "{name} frame count");
+            assert_eq!(image.repeat, RepeatCount::Infinite, "{name} repeat");
+            assert_eq!(image.delay_ms, 100, "{name} delay");
+            assert_ne!(
+                image.rgba, image.extra_frames[1].rgba,
+                "{name} frames must differ"
+            );
+        }
+    }
+
+    #[test]
+    fn gif_delay_normalization_loop_counts_truncation_and_frame_cap() {
+        // Sub-20ms delay normalizes to 100ms; loop=2 means 3 total plays.
+        let bytes = synthetic_gif(3, 1, Some(2)); // 1 cs = 10 ms -> 100 ms
+        let MediaOutcome::Ready(item) = decode(MediaFile {
+            path: PathBuf::from("fast.gif"),
+            kind: MediaKind::Image(ImageFormat::Gif),
+            size: bytes.len() as u64,
+            bytes: bytes.clone(),
+        }) else {
+            panic!("synthetic gif must decode");
+        };
+        let Decoded::Image(image) = item.content else {
+            panic!("image expected");
+        };
+        assert_eq!(image.frame_count(), 3);
+        assert_eq!(image.delay_ms, DEFAULT_FRAME_DELAY_MS);
+        assert_eq!(image.extra_frames[0].delay_ms, DEFAULT_FRAME_DELAY_MS);
+        assert_eq!(image.repeat, RepeatCount::Finite(3));
+
+        // Truncated trailing frame keeps earlier valid frames cleanly.
+        let truncated = &bytes[..bytes.len() - 6];
+        let MediaOutcome::Ready(item) = decode(MediaFile {
+            path: PathBuf::from("trunc.gif"),
+            kind: MediaKind::Image(ImageFormat::Gif),
+            size: truncated.len() as u64,
+            bytes: truncated.to_vec(),
+        }) else {
+            panic!("truncated trailing frame must keep valid prefix");
+        };
+        let Decoded::Image(image) = item.content else {
+            panic!("image expected");
+        };
+        assert!(
+            image.frame_count() >= 2,
+            "kept prefix: {}",
+            image.frame_count()
+        );
+
+        // Frame count caps at MAX_ANIMATION_FRAMES.
+        let many = synthetic_gif(MAX_ANIMATION_FRAMES + 20, 5, Some(0));
+        let MediaOutcome::Ready(item) = decode(MediaFile {
+            path: PathBuf::from("many.gif"),
+            kind: MediaKind::Image(ImageFormat::Gif),
+            size: many.len() as u64,
+            bytes: many,
+        }) else {
+            panic!("high-frame gif must decode within cap");
+        };
+        let Decoded::Image(image) = item.content else {
+            panic!("image expected");
+        };
+        assert_eq!(image.frame_count(), MAX_ANIMATION_FRAMES);
+        assert_eq!(image.repeat, RepeatCount::Infinite);
+
+        // No NETSCAPE extension -> Finite(1).
+        let once = synthetic_gif(2, 5, None);
+        let MediaOutcome::Ready(item) = decode(MediaFile {
+            path: PathBuf::from("once.gif"),
+            kind: MediaKind::Image(ImageFormat::Gif),
+            size: once.len() as u64,
+            bytes: once,
+        }) else {
+            panic!("no-loop gif must decode");
+        };
+        let Decoded::Image(image) = item.content else {
+            panic!("image expected");
+        };
+        assert_eq!(image.repeat, RepeatCount::Finite(1));
+    }
+
+    fn lzw_solid_subblocks(pixel: u8, count: usize) -> Vec<u8> {
+        let mut bits_buf = 0_u64;
+        let mut bits_len = 0_u32;
+        let mut stream = Vec::new();
+        let mut emit = |code: u16, width: u32| {
+            bits_buf |= u64::from(code) << bits_len;
+            bits_len += width;
+            while bits_len >= 8 {
+                stream.push((bits_buf & 0xFF) as u8);
+                bits_buf >>= 8;
+                bits_len -= 8;
+            }
+        };
+        let mut rem = count;
+        let mut width = 3_u32;
+        let mut next = 6_u16;
+        let mut run_len = 1_usize;
+        emit(4, width); // CLEAR
+        if rem > 0 {
+            emit(u16::from(pixel), width);
+            rem -= 1;
+        }
+        while rem > 0 {
+            let next_len = run_len + 1;
+            if rem < next_len {
+                let code = if rem == 1 {
+                    u16::from(pixel)
+                } else {
+                    4 + rem as u16
+                };
+                emit(code, width);
+                break;
+            }
+            emit(next, width);
+            rem -= next_len;
+            run_len = next_len;
+            next += 1;
+            if next == (1_u16 << width) && width < 12 {
+                width += 1;
+            } else if next == 4095 {
+                emit(4, width); // CLEAR
+                width = 3;
+                next = 6;
+                run_len = 1;
+                if rem > 0 {
+                    emit(u16::from(pixel), width);
+                    rem -= 1;
+                }
+            }
+        }
+        emit(5, width); // EOI
+        if bits_len > 0 {
+            stream.push((bits_buf & 0xFF) as u8);
+        }
+        let mut out = vec![0x02]; // LZW min code size = 2
+        for chunk in stream.chunks(255) {
+            out.push(chunk.len() as u8);
+            out.extend_from_slice(chunk);
+        }
+        out.push(0x00);
+        out
+    }
+
+    fn synthetic_large_gif(width: u16, height: u16, frames: usize) -> Vec<u8> {
+        let pixels = usize::from(width) * usize::from(height);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GIF89a");
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.extend_from_slice(&[0x80, 0, 0]); // GCT flag, 2-color table
+        out.extend_from_slice(&[255, 0, 0, 0, 255, 0]);
+        out.extend_from_slice(&[0x21, 0xFF, 0x0B]);
+        out.extend_from_slice(b"NETSCAPE2.0");
+        out.extend_from_slice(&[0x03, 0x01, 0x00, 0x00, 0x00]);
+        for i in 0..frames {
+            out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 10, 0, 0, 0]);
+            out.extend_from_slice(&[0x2C, 0, 0, 0, 0]);
+            out.extend_from_slice(&width.to_le_bytes());
+            out.extend_from_slice(&height.to_le_bytes());
+            out.push(0);
+            out.extend(lzw_solid_subblocks((i % 2) as u8, pixels));
+        }
+        out.push(0x3B);
+        out
+    }
+
+    #[test]
+    fn gif_animation_caps_frames_at_max_animation_pixel_bytes() {
+        // 2048x2048x4 = 16 MiB per frame; 10 frames = 160 MiB > 128 MiB cap.
+        let bytes = synthetic_large_gif(2048, 2048, 10);
+        let MediaOutcome::Ready(item) = decode(MediaFile {
+            path: PathBuf::from("large-anim.gif"),
+            kind: MediaKind::Image(ImageFormat::Gif),
+            size: bytes.len() as u64,
+            bytes,
+        }) else {
+            panic!("large animated gif must decode within pixel-byte cap");
+        };
+        let Decoded::Image(image) = item.content else {
+            panic!("image expected");
+        };
+        let frame_bytes = u64::from(image.width) * u64::from(image.height) * 4;
+        let total_bytes = frame_bytes * image.frame_count() as u64;
+        assert_eq!(
+            image.frame_count(),
+            8,
+            "expected exact cap of 8 frames at 16 MiB/frame, got {}",
+            image.frame_count()
+        );
+        assert!(
+            total_bytes <= MAX_ANIMATION_PIXEL_BYTES,
+            "{total_bytes} exceeded {MAX_ANIMATION_PIXEL_BYTES}"
+        );
     }
 
     #[test]

@@ -2137,6 +2137,7 @@ dependencies = [
  "made-remote",
  "made-terminal",
  "resvg",
+ "roxmltree 0.20.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",

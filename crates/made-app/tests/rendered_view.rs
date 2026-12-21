@@ -5132,3 +5132,272 @@ fn a_document_link_card_that_a_dialog_covered_is_armed_anew() {
 fn no_time_limit() -> Highlighter {
     Highlighter::new().with_time_limit(Duration::MAX)
 }
+
+// ── Code block copy button ──────────────────────────────────────────────────
+
+#[test]
+fn code_blocks_show_copy_button_copy_raw_text_and_omit_empty() {
+    let wide_line = format!("let value = \"{}\";", "x".repeat(220));
+    let mut tall = wide_line.clone();
+    for i in 0..50 {
+        tall.push_str(&format!("\nline_{i}();"));
+    }
+    let source = format!(
+        "Intro text for selection.\n\n```rust\n{tall}\n```\n\n```rust\n{tall}\n```\n\n```\n```\n\n<pre><code>html_line_1();\nhtml_line_2();</code></pre>\n"
+    );
+    let mut bench = Bench::new(MarkupKind::Markdown, &source, 640.0, 320.0);
+
+    bench.ctx.enable_accesskit();
+    let a11y_output = bench.frame(Vec::new());
+    let a11y_label = |out: &egui::FullOutput, id: egui::Id| -> (egui::Role, Option<String>) {
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let (_, node) = update
+            .nodes
+            .iter()
+            .find(|(nid, _)| *nid == id.accesskit_id())
+            .unwrap_or_else(|| panic!("no accesskit node for {id:?}"));
+        (node.role(), node.label().map(str::to_owned))
+    };
+    assert_eq!(
+        a11y_label(&a11y_output, bench.view.code_copy_widget_id(0)),
+        (egui::Role::Button, Some("Copy code".to_owned()))
+    );
+
+    // Three non-empty code blocks; empty fenced block has no copy target.
+    let copy_focusables: Vec<_> = bench
+        .view
+        .focusables()
+        .into_iter()
+        .filter(|(kind, _)| *kind == HitKind::CopyCode)
+        .collect();
+    assert_eq!(copy_focusables.len(), 3, "{copy_focusables:?}");
+
+    let first_hit = bench
+        .view
+        .hits()
+        .iter()
+        .find(|hit| hit.kind == HitKind::CopyCode && hit.raw.starts_with("copy-code:0:"))
+        .expect("first code block copy hit")
+        .clone();
+    assert!(first_hit.rect.width() >= 24.0 && first_hit.rect.height() >= 24.0);
+    assert_eq!(&*first_hit.tooltip, "Copy code");
+
+    // Select intro text first, then click the copy button: selection stays intact.
+    let intro_rect = bench.text("Intro text").rect;
+    bench.drag(
+        Pos2::new(intro_rect.left() + 2.0, intro_rect.center().y),
+        Pos2::new(intro_rect.left() + 42.0, intro_rect.center().y),
+    );
+    let before_selection = bench.view.selected_text().expect("intro selected");
+
+    let click_pos = first_hit.rect.center();
+    bench.frame(vec![egui::Event::PointerMoved(click_pos)]);
+    bench.frame(vec![pointer_button(click_pos, true)]);
+    let out = bench.frame(vec![pointer_button(click_pos, false)]);
+    let copied_frame = bench.frame(Vec::new());
+    let got_clip = copied(&out);
+    assert_eq!(
+        got_clip.as_deref(),
+        Some(tall.as_str()),
+        "copies exact raw code text"
+    );
+    assert_eq!(
+        a11y_label(&copied_frame, bench.view.code_copy_widget_id(0)),
+        (egui::Role::Button, Some("Copied".to_owned()))
+    );
+    assert_eq!(
+        bench.view.selected_text().as_deref(),
+        Some(before_selection.as_str()),
+        "clicking copy button must not clear existing text selection"
+    );
+
+    // Only the clicked block (not its identical duplicate) switches to "Copied".
+    let hits_after = bench.view.hits();
+    let first_after = hits_after
+        .iter()
+        .find(|hit| hit.kind == HitKind::CopyCode && hit.raw.starts_with("copy-code:0:"))
+        .unwrap();
+    assert_eq!(&*first_after.tooltip, "Copied");
+    // While "Copied" is active, a timed repaint is scheduled (~1.5s).
+    assert!(copied_frame
+        .viewport_output
+        .values()
+        .any(|vp| vp.repaint_delay < Duration::from_secs(2)));
+
+    // Scroll vertically into the middle of the tall block and horizontally inside it.
+    let copy_y_before = first_after.rect.top();
+    let block_center = Pos2::new(bench.content_rect().center().x, 200.0);
+    bench.frame(vec![
+        egui::Event::PointerMoved(block_center),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-120.0, -180.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        },
+    ]);
+    bench.frame(Vec::new());
+    let pinned = bench
+        .view
+        .hits()
+        .iter()
+        .find(|hit| hit.kind == HitKind::CopyCode && hit.raw.starts_with("copy-code:0:"))
+        .expect("copy button stays reachable while vertically and horizontally scrolled");
+    assert!(pinned.rect.top() >= 0.0 && pinned.rect.bottom() <= 320.0);
+    assert!(
+        pinned.rect.right() <= bench.content_rect().right() + 0.5,
+        "copy button stays pinned to right edge of visible area"
+    );
+    let _ = copy_y_before;
+
+    // Duplicate block (copy-code:1) must become visible and still say "Copy code".
+    let mut dup_tooltip = None;
+    for _ in 0..8 {
+        bench.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -400.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        }]);
+        bench.frame(Vec::new());
+        if let Some(dup) = bench
+            .view
+            .hits()
+            .iter()
+            .find(|hit| hit.kind == HitKind::CopyCode && hit.raw.starts_with("copy-code:1:"))
+        {
+            dup_tooltip = Some(dup.tooltip.clone());
+            break;
+        }
+    }
+    assert_eq!(
+        dup_tooltip.as_deref(),
+        Some("Copy code"),
+        "identical duplicate block must not share confirmation state"
+    );
+
+    // Keyboard activation via Tab + Space on the HTML <pre><code> block.
+    // Focus is currently on copy-code:0, so two Tabs advance to copy-code:2.
+    bench.key(Key::Tab);
+    bench.key(Key::Tab);
+    let space_out = bench.frame(vec![egui::Event::Key {
+        key: Key::Space,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    bench.frame(vec![egui::Event::Key {
+        key: Key::Space,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    bench.frame(Vec::new());
+    assert_eq!(
+        copied(&space_out).as_deref(),
+        Some("html_line_1();\nhtml_line_2();")
+    );
+
+    // After the confirmation window passes, it reverts to "Copy code" with no ongoing repaint.
+    std::thread::sleep(Duration::from_millis(1600));
+    let mut reached_idle = false;
+    for _ in 0..40 {
+        bench.time += 0.1;
+        let out = bench.frame(Vec::new());
+        if out
+            .viewport_output
+            .values()
+            .all(|vp| vp.repaint_delay == Duration::MAX)
+        {
+            reached_idle = true;
+            break;
+        }
+    }
+    assert!(reached_idle, "view did not reach idle after Copied expired");
+    let settled = bench.frame(Vec::new());
+    let html_reverted = bench
+        .view
+        .hits()
+        .iter()
+        .find(|hit| hit.kind == HitKind::CopyCode && hit.raw.starts_with("copy-code:3:"))
+        .expect("html code block copy hit visible");
+    assert_eq!(&*html_reverted.tooltip, "Copy code");
+    let delays: Vec<_> = settled
+        .viewport_output
+        .values()
+        .map(|vp| vp.repaint_delay)
+        .collect();
+    assert!(
+        delays.iter().all(|d| *d == Duration::MAX),
+        "no idle repaint after Copied confirmation expires: {delays:?}"
+    );
+}
+
+#[test]
+fn code_block_copy_does_not_start_selection_drag() {
+    let source = "Intro line for selection.\n\n```txt\nhello world\n```\n";
+    let mut bench = Bench::markdown(source);
+    let copy_hit = bench
+        .view
+        .hits()
+        .iter()
+        .find(|hit| hit.kind == HitKind::CopyCode)
+        .expect("copy hit")
+        .clone();
+    bench.drag(
+        copy_hit.rect.center(),
+        Pos2::new(copy_hit.rect.left() - 80.0, copy_hit.rect.center().y),
+    );
+    assert_eq!(bench.view.selected_text(), None);
+
+    // Dragging from the copy button while text is already selected must keep
+    // the existing selection unchanged.
+    let intro_rect = bench.text("Intro line").rect;
+    bench.drag(
+        Pos2::new(intro_rect.left() + 2.0, intro_rect.center().y),
+        Pos2::new(intro_rect.left() + 50.0, intro_rect.center().y),
+    );
+    let selected = bench.view.selected_text().expect("intro selected");
+    bench.drag(
+        copy_hit.rect.center(),
+        Pos2::new(copy_hit.rect.left() - 100.0, intro_rect.center().y),
+    );
+    assert_eq!(
+        bench.view.selected_text().as_deref(),
+        Some(selected.as_str()),
+        "dragging from copy button must not corrupt existing selection"
+    );
+}
+
+#[test]
+fn code_block_copy_ignores_release_after_content_changes() {
+    let mut bench = Bench::markdown("```txt\noriginal\n```\n");
+    let first_hit = bench
+        .view
+        .hits()
+        .iter()
+        .find(|hit| hit.kind == HitKind::CopyCode)
+        .expect("copy hit")
+        .clone();
+    let pos = first_hit.rect.center();
+    bench.frame(vec![egui::Event::PointerMoved(pos)]);
+    bench.frame(vec![pointer_button(pos, true)]);
+    bench
+        .view
+        .set_source("```txt\nreplaced\n```\n", RootGeneration::INITIAL);
+    bench.settle();
+    let out = bench.frame(vec![pointer_button(pos, false)]);
+    assert_eq!(
+        copied(&out),
+        None,
+        "must not copy replaced block on stale release"
+    );
+}

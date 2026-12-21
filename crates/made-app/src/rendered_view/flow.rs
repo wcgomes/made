@@ -199,6 +199,8 @@ pub(super) enum Action {
     /// Back to a reference of a footnote: number and occurrence.
     FootnoteBack(usize, usize),
     Toggle(u32),
+    /// Copies the raw text of code block `index`.
+    CopyCode(u32),
 }
 
 /// Something Tab reaches: a link, a footnote reference or a summary.
@@ -245,6 +247,8 @@ pub(super) struct Code {
     pub(super) rough: Option<(u32, u32)>,
     /// Identifies its language and text.
     pub(super) hash: u64,
+    /// Target that copies the block's raw text, or [`NONE`] when empty.
+    pub(super) copy_target: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -912,13 +916,29 @@ impl Builder {
         let end_line = self.flow.code_lines.len() as u32;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (language, text).hash(&mut hasher);
+        let hash = hasher.finish();
+        let owner = self.owner();
+        let copy_target = if text.is_empty() {
+            NONE
+        } else {
+            let target = self.target(
+                Action::CopyCode(code),
+                HitKind::CopyCode,
+                format!("copy-code:{code}:{hash:016x}").into(),
+                "Copy code".into(),
+                place.details,
+            );
+            self.flow.targets[target as usize].row = owner;
+            target
+        };
         self.flow.codes.push(Code {
             language: language.map(str::to_owned),
             text: start..start + text.len() as u32,
             lines: first_line..end_line,
             columns: longest,
             rough,
-            hash: hasher.finish(),
+            hash,
+            copy_target,
         });
         let total = end_line - first_line;
         let mut first = 0;

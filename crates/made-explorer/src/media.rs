@@ -401,7 +401,10 @@ pub mod decode {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use image::{DynamicImage, ImageDecoder, ImageError, ImageReader, Limits};
+    use image::{
+        codecs::{gif::GifDecoder, webp::WebPDecoder},
+        AnimationDecoder, DynamicImage, ImageDecoder, ImageError, ImageReader, Limits,
+    };
 
     use super::{
         sanitize_font_name, FontFormat, ImageFormat, MediaFile, MediaKind, MediaLoad, MediaLoader,
@@ -414,6 +417,62 @@ pub mod decode {
     /// Largest WOFF 1 table data accepted before decompressing, in bytes.
     const MAX_WOFF1_SFNT_BYTES: u32 = 64 * 1024 * 1024;
 
+    /// Maximum number of frames retained for one animated image.
+    pub const MAX_ANIMATION_FRAMES: usize = 300;
+
+    /// Maximum total decoded pixel data retained across all frames of one animated image.
+    pub const MAX_ANIMATION_PIXEL_BYTES: u64 = MAX_IMAGE_PIXEL_BYTES;
+
+    /// Delays strictly below this threshold (in milliseconds) normalize to
+    /// [`DEFAULT_FRAME_DELAY_MS`], matching browser behavior.
+    pub const MIN_FRAME_DELAY_MS: u32 = 20;
+
+    /// Fallback delay (in milliseconds) for zero or sub-[`MIN_FRAME_DELAY_MS`] frame delays.
+    pub const DEFAULT_FRAME_DELAY_MS: u32 = 100;
+
+    /// Upper bound on a single frame delay, in milliseconds.
+    pub const MAX_FRAME_DELAY_MS: u32 = 60_000;
+
+    /// Normalizes a frame delay to safe browser-compatible bounds.
+    #[must_use]
+    pub const fn normalize_frame_delay_ms(delay_ms: u32) -> u32 {
+        if delay_ms < MIN_FRAME_DELAY_MS {
+            DEFAULT_FRAME_DELAY_MS
+        } else if delay_ms > MAX_FRAME_DELAY_MS {
+            MAX_FRAME_DELAY_MS
+        } else {
+            delay_ms
+        }
+    }
+
+    /// How many times an animation plays.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum RepeatCount {
+        /// Loop indefinitely while visible.
+        #[default]
+        Infinite,
+        /// Play `n` times total (`n >= 1`) and stop on the final frame.
+        Finite(u32),
+    }
+
+    /// One additional frame of an animated image, as straight RGBA8 pixels.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct DecodedFrame {
+        /// `width * height * 4` bytes of straight RGBA8 data.
+        pub rgba: Vec<u8>,
+        /// Normalized frame duration in milliseconds.
+        pub delay_ms: u32,
+    }
+
+    impl std::fmt::Debug for DecodedFrame {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("DecodedFrame")
+                .field("delay_ms", &self.delay_ms)
+                .field("bytes", &self.rgba.len())
+                .finish()
+        }
+    }
+
     /// A decoded raster image as straight RGBA8 pixels.
     #[derive(Clone, PartialEq, Eq)]
     pub struct DecodedImage {
@@ -423,8 +482,28 @@ pub mod decode {
         pub width: u32,
         /// Height in pixels.
         pub height: u32,
-        /// `width * height * 4` bytes of RGBA8 data.
+        /// `width * height * 4` bytes of RGBA8 data (frame 0).
         pub rgba: Vec<u8>,
+        /// Normalized duration of frame 0 in milliseconds (used when animated).
+        pub delay_ms: u32,
+        /// Frames `1..` of an animated image. Empty for static images.
+        pub extra_frames: Vec<DecodedFrame>,
+        /// Loop behavior when animated.
+        pub repeat: RepeatCount,
+    }
+
+    impl DecodedImage {
+        /// `true` when the decoded image contains at least two frames.
+        #[must_use]
+        pub fn is_animated(&self) -> bool {
+            !self.extra_frames.is_empty()
+        }
+
+        /// Total number of decoded frames (at least 1).
+        #[must_use]
+        pub fn frame_count(&self) -> usize {
+            1 + self.extra_frames.len()
+        }
     }
 
     impl std::fmt::Debug for DecodedImage {
@@ -433,6 +512,8 @@ pub mod decode {
                 .field("format", &self.format)
                 .field("width", &self.width)
                 .field("height", &self.height)
+                .field("frames", &self.frame_count())
+                .field("repeat", &self.repeat)
                 .finish_non_exhaustive()
         }
     }
@@ -750,8 +831,15 @@ pub mod decode {
         limits.max_image_height = Some(MAX_IMAGE_SIDE);
         limits.max_alloc = Some(MAX_IMAGE_PIXEL_BYTES);
         decoder
-            .set_limits(limits)
+            .set_limits(limits.clone())
             .map_err(|error| image_error(&error, label, size))?;
+
+        // Animated GIF and WebP decode multiple frames within explicit caps.
+        if matches!(expected, ImageFormat::Gif | ImageFormat::Webp) {
+            if let Some(animated) = decode_animated_image(bytes, expected, width, height, limits) {
+                return Ok(animated);
+            }
+        }
 
         // The decoders yield the first frame of an animated file and the
         // largest entry of an ICO.
@@ -763,7 +851,186 @@ pub mod decode {
             width,
             height,
             rgba: image.into_rgba8().into_raw(),
+            delay_ms: DEFAULT_FRAME_DELAY_MS,
+            extra_frames: Vec::new(),
+            repeat: RepeatCount::Finite(1),
         })
+    }
+
+    fn frame_delay_ms(frame: &image::Frame) -> u32 {
+        let (numer, denom) = frame.delay().numer_denom_ms();
+        if denom == 0 {
+            return DEFAULT_FRAME_DELAY_MS;
+        }
+        normalize_frame_delay_ms(numer / denom)
+    }
+
+    fn collect_frames<'a>(
+        frames: image::Frames<'a>,
+        format: ImageFormat,
+        width: u32,
+        height: u32,
+        repeat: RepeatCount,
+    ) -> Option<DecodedImage> {
+        let frame_bytes = u64::from(width) * u64::from(height) * 4;
+        if frame_bytes == 0 || frame_bytes > MAX_ANIMATION_PIXEL_BYTES {
+            return None;
+        }
+        let max_by_bytes = (MAX_ANIMATION_PIXEL_BYTES / frame_bytes) as usize;
+        let max_frames = MAX_ANIMATION_FRAMES.min(max_by_bytes).max(1);
+        let mut iter = frames;
+        let first = iter.next()?.ok()?;
+        let first_buf = first.buffer();
+        if first_buf.width() != width || first_buf.height() != height {
+            return None;
+        }
+        let first_delay = frame_delay_ms(&first);
+        let first_rgba = first_buf.as_raw().clone();
+        let mut total_bytes = frame_bytes;
+        let mut extra_frames = Vec::new();
+        while 1 + extra_frames.len() < max_frames {
+            let Some(next) = iter.next() else {
+                break;
+            };
+            // A truncated trailing frame stops cleanly and keeps earlier valid frames.
+            let Ok(frame) = next else {
+                break;
+            };
+            let buf = frame.buffer();
+            if buf.width() != width || buf.height() != height {
+                break;
+            }
+            let Some(next_total) = total_bytes.checked_add(frame_bytes) else {
+                break;
+            };
+            if next_total > MAX_ANIMATION_PIXEL_BYTES {
+                break;
+            }
+            total_bytes = next_total;
+            extra_frames.push(DecodedFrame {
+                rgba: buf.as_raw().clone(),
+                delay_ms: frame_delay_ms(&frame),
+            });
+        }
+        if extra_frames.is_empty() {
+            return None;
+        }
+        Some(DecodedImage {
+            format,
+            width,
+            height,
+            rgba: first_rgba,
+            delay_ms: first_delay,
+            extra_frames,
+            repeat,
+        })
+    }
+
+    fn decode_animated_image(
+        bytes: &[u8],
+        format: ImageFormat,
+        width: u32,
+        height: u32,
+        limits: Limits,
+    ) -> Option<DecodedImage> {
+        match format {
+            ImageFormat::Gif => {
+                let mut decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
+                decoder.set_limits(limits).ok()?;
+                let repeat = parse_gif_repeat_count(bytes);
+                collect_frames(decoder.into_frames(), format, width, height, repeat)
+            }
+            ImageFormat::Webp => {
+                let mut decoder = WebPDecoder::new(Cursor::new(bytes)).ok()?;
+                if !decoder.has_animation() {
+                    return None;
+                }
+                decoder.set_limits(limits).ok()?;
+                let repeat = match decoder.loop_count() {
+                    image::metadata::LoopCount::Infinite => RepeatCount::Infinite,
+                    image::metadata::LoopCount::Finite(n) => RepeatCount::Finite(n.get()),
+                };
+                collect_frames(decoder.into_frames(), format, width, height, repeat)
+            }
+            _ => None,
+        }
+    }
+
+    /// Parses the optional NETSCAPE2.0 / ANIMEXTS1.0 loop extension from a GIF.
+    /// Returns `Infinite` for loop count 0, `Finite(n + 1)` total plays for
+    /// loop count `n > 0`, and `Finite(1)` when no extension block is present.
+    fn parse_gif_repeat_count(bytes: &[u8]) -> RepeatCount {
+        parse_gif_repeat_count_inner(bytes).unwrap_or(RepeatCount::Finite(1))
+    }
+
+    fn parse_gif_repeat_count_inner(bytes: &[u8]) -> Option<RepeatCount> {
+        if bytes.len() < 13 || (!bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a")) {
+            return Some(RepeatCount::Finite(1));
+        }
+        let packed = bytes[10];
+        let mut pos: usize = 13;
+        if packed & 0x80 != 0 {
+            let gct_len = 3usize << ((packed & 0x07) + 1);
+            pos = pos.checked_add(gct_len)?;
+        }
+        while pos < bytes.len() {
+            match bytes[pos] {
+                0x3B => break, // Trailer
+                0x21 => {
+                    // Extension introducer
+                    let label = *bytes.get(pos + 1)?;
+                    pos += 2;
+                    if label == 0xFF {
+                        let block_size = *bytes.get(pos)? as usize;
+                        let app_id = bytes.get(pos + 1..pos + 1 + block_size);
+                        pos = pos.checked_add(1 + block_size)?;
+                        if matches!(app_id, Some(b"NETSCAPE2.0" | b"ANIMEXTS1.0")) {
+                            let sub_len = *bytes.get(pos)? as usize;
+                            if sub_len >= 3 && bytes.get(pos + 1) == Some(&1) {
+                                let lo = *bytes.get(pos + 2)?;
+                                let hi = *bytes.get(pos + 3)?;
+                                let count = u16::from_le_bytes([lo, hi]);
+                                return Some(if count == 0 {
+                                    RepeatCount::Infinite
+                                } else {
+                                    RepeatCount::Finite(u32::from(count).saturating_add(1))
+                                });
+                            }
+                        }
+                    }
+                    // Skip sub-blocks until 0-length terminator.
+                    while pos < bytes.len() {
+                        let len = bytes[pos] as usize;
+                        pos += 1;
+                        if len == 0 {
+                            break;
+                        }
+                        pos = pos.checked_add(len)?;
+                    }
+                }
+                0x2C => {
+                    // Image descriptor
+                    let lct_packed = *bytes.get(pos + 9)?;
+                    pos += 10;
+                    if lct_packed & 0x80 != 0 {
+                        let lct_len = 3usize << ((lct_packed & 0x07) + 1);
+                        pos = pos.saturating_add(lct_len);
+                    }
+                    // LZW minimum code size
+                    pos = pos.checked_add(1)?;
+                    while pos < bytes.len() {
+                        let len = bytes[pos] as usize;
+                        pos += 1;
+                        if len == 0 {
+                            break;
+                        }
+                        pos = pos.checked_add(len)?;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Some(RepeatCount::Finite(1))
     }
 
     fn image_error(error: &ImageError, label: &str, size: u64) -> DecodeError {

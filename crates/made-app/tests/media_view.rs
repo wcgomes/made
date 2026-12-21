@@ -1551,3 +1551,153 @@ fn a_font_the_server_sent_is_drawn_like_a_local_one() {
     assert_eq!(view.font().unwrap().title(), "Made Sample Regular");
     assert!(view.font().unwrap().sample_size().is_some());
 }
+
+#[test]
+fn animated_gif_and_webp_advance_frames_in_media_view_and_schedule_repaint() {
+    for name in ["animated.gif", "animated.webp"] {
+        let mut view = open(name);
+        let ctx = egui::Context::default();
+        let mut output0 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            view.ui(ui);
+        });
+        output0.textures_delta.clear();
+        let img = view.image().expect("image loaded");
+        assert!(img.is_animated(), "{name}");
+        assert_eq!(img.frame_count(), 3, "{name}");
+        assert_eq!(img.current_frame(), 0, "{name}");
+        assert!(
+            output0
+                .viewport_output
+                .values()
+                .any(|vp| vp.repaint_delay <= Duration::from_millis(120)),
+            "{name} should schedule repaint while visible"
+        );
+        std::thread::sleep(Duration::from_millis(130));
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            view.ui(ui);
+        });
+        out1.textures_delta.clear();
+        assert!(
+            view.image().unwrap().current_frame() >= 1,
+            "{name} should advance frame after delay"
+        );
+    }
+}
+
+#[test]
+fn finite_repeat_gif_stops_without_scheduling_further_repaints() {
+    let dir = tempfile::tempdir().unwrap();
+    // 2-frame 1x1 GIF, delay = 20ms (2 cs), no NETSCAPE extension -> Finite(1).
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"GIF89a");
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&[0x80, 0, 0, 255, 0, 0, 0, 255, 0]);
+    for i in 0..2 {
+        bytes.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 2, 0, 0, 0]);
+        bytes.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
+        bytes.extend_from_slice(&[0x02, 0x02, if i == 0 { 0x44 } else { 0x4C }, 0x01, 0x00]);
+    }
+    bytes.push(0x3B);
+    fs::write(dir.path().join("once.gif"), &bytes).unwrap();
+    let mut view = open_in(dir.path(), "once.gif");
+    let ctx = egui::Context::default();
+    let mut first_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        view.ui(ui);
+    });
+    first_out.textures_delta.clear();
+    assert!(view.image().unwrap().is_animated());
+    std::thread::sleep(Duration::from_millis(80));
+    let mut finish_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        view.ui(ui);
+    });
+    finish_out.textures_delta.clear();
+    let img = view.image().unwrap();
+    assert!(img.is_animation_finished(), "finite(1) should finish");
+    assert_eq!(img.current_frame(), 1, "stops on last frame");
+    // Warm past egui's initial pass repaint and verify steady finished state schedules no repaint.
+    let mut done = ctx.run_ui(egui::RawInput::default(), |ui| {
+        view.ui(ui);
+    });
+    done.textures_delta.clear();
+    assert!(
+        done.viewport_output
+            .values()
+            .all(|vp| vp.repaint_delay == Duration::MAX),
+        "no repaint scheduled after finite repeat completes: {:?}",
+        done.viewport_output
+            .values()
+            .map(|vp| vp.repaint_delay)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn animated_smil_and_css_svgs_play_in_rendered_mode_and_stop_in_source_mode() {
+    drawing();
+    let smil_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+        <rect x="0" y="0" width="20" height="20" fill="#ff0000">
+            <animate attributeName="x" from="0" to="28" dur="0.4s" repeatCount="indefinite"/>
+        </rect>
+    </svg>"##;
+    let css_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+        <style>
+            @keyframes pulse { from { opacity: 0.2; } to { opacity: 1; } }
+            rect { animation: pulse 0.4s linear infinite alternate; }
+        </style>
+        <rect width="48" height="48" fill="#00aa44"/>
+    </svg>"##;
+    let script_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+        <script>setInterval(() => {}, 16);</script>
+        <rect width="48" height="48" fill="#0044ff"/>
+    </svg>"##;
+
+    for (label, source, expect_animated) in [
+        ("smil", smil_svg, true),
+        ("css", css_svg, true),
+        ("script-only", script_svg, false),
+    ] {
+        let (_dir, mut view) = view_of(source);
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while view.svg().unwrap().frame_count().is_none() {
+            assert!(Instant::now() < deadline, "{label} did not render");
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                view.ui(ui);
+            });
+            out.textures_delta.clear();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let svg = view.svg().unwrap();
+        assert_eq!(svg.is_animated(), expect_animated, "{label}");
+        if expect_animated {
+            assert!(svg.frame_count().unwrap() >= 2, "{label} frame count");
+            std::thread::sleep(Duration::from_millis(120));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                view.ui(ui);
+            });
+            out.textures_delta.clear();
+            assert!(
+                view.svg().unwrap().current_frame().unwrap() >= 1,
+                "{label} should advance frame"
+            );
+            // Switching to Source stops animation repaint scheduling.
+            view.svg_mut().unwrap().set_mode(SvgMode::Source);
+            let mut src_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                view.ui(ui);
+            });
+            src_out.textures_delta.clear();
+            let mut src_idle = ctx.run_ui(egui::RawInput::default(), |ui| {
+                view.ui(ui);
+            });
+            src_idle.textures_delta.clear();
+            assert!(
+                src_idle
+                    .viewport_output
+                    .values()
+                    .all(|vp| vp.repaint_delay == Duration::MAX),
+                "{label} Source mode must not schedule animation repaints"
+            );
+        }
+    }
+}

@@ -26,12 +26,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions, Vec2};
 use made_explorer::media::decode::{
-    Decoded, FailureKind, FontFile, MediaFailure, MediaItem, MediaOutcome, MediaTask,
+    Decoded, FailureKind, FontFile, MediaFailure, MediaItem, MediaOutcome, MediaTask, RepeatCount,
 };
 use made_explorer::media::{
     FontFormat, ImageFormat, MediaFile, MediaKind, MediaLoader, MEDIA_SIZE_LIMIT,
 };
 
+use crate::animation::{AnimationFrame, AnimationPlayer};
 use crate::isolated_render::{Ask, DrawError, Picture, ViewDrawing, FONT_MAX_SIDE, SVG_MAX_SIDE};
 use crate::theme;
 
@@ -113,7 +114,7 @@ pub fn reduce_for_texture(
     (out, out_width, out_height)
 }
 
-/// A rendered SVG as premultiplied RGBA8 pixels.
+/// A rendered SVG as premultiplied RGBA8 pixels (with optional animation frames).
 #[derive(Clone, PartialEq)]
 pub struct SvgImage {
     /// Width of the bitmap in pixels.
@@ -125,6 +126,9 @@ pub struct SvgImage {
     /// The SVG's own height in user units, before any reduction to the render bound.
     pub natural_height: u32,
     pixels: Arc<ColorImage>,
+    delay_ms: u32,
+    extra_frames: Vec<(Arc<ColorImage>, u32)>,
+    repeat: RepeatCount,
 }
 
 impl SvgImage {
@@ -132,6 +136,18 @@ impl SvgImage {
     #[must_use]
     pub fn rgba(&self) -> &[u8] {
         self.pixels.as_raw()
+    }
+
+    /// `true` when the SVG produced more than one animation frame.
+    #[must_use]
+    pub fn is_animated(&self) -> bool {
+        !self.extra_frames.is_empty()
+    }
+
+    /// Number of rendered frames (at least 1).
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        1 + self.extra_frames.len()
     }
 }
 
@@ -196,6 +212,7 @@ pub struct SvgContent {
     rendered: Option<(u64, Result<SvgImage, String>)>,
     /// The drawing of one revision, until it is done.
     drawing: Option<(u64, ViewDrawing)>,
+    animation: Option<AnimationPlayer>,
     texture: Option<(u64, TextureHandle)>,
     /// How many times the source was rasterized.
     renders: u64,
@@ -221,6 +238,7 @@ impl SvgContent {
             revision: 0,
             rendered: None,
             drawing: None,
+            animation: None,
             texture: None,
             renders: 0,
         }
@@ -313,23 +331,74 @@ impl SvgContent {
 
     fn accept(&mut self, result: Result<Picture, DrawError>) {
         self.drawing = None;
-        let drawn = match result {
+        let (drawn, animation) = match result {
             Err(DrawError::Lapsed | DrawError::Cancelled) => return,
-            Err(error) => Err(svg_message(error)),
+            Err(error) => (Err(svg_message(error)), None),
             Ok(picture) => {
                 let [width, height] = picture.image.size.map(|side| side as u32);
-                Ok(SvgImage {
-                    width,
-                    height,
-                    natural_width: picture.natural.x as u32,
-                    natural_height: picture.natural.y as u32,
-                    // Shared with the texture: nothing is copied here.
-                    pixels: Arc::new(picture.image),
-                })
+                let first = Arc::new(picture.image);
+                let extra_frames: Vec<(Arc<ColorImage>, u32)> = picture
+                    .extra_frames
+                    .into_iter()
+                    .map(|(img, d)| (Arc::new(img), d))
+                    .collect();
+                let animation = if extra_frames.is_empty() {
+                    None
+                } else {
+                    let mut frames = Vec::with_capacity(1 + extra_frames.len());
+                    frames.push(AnimationFrame::new(Arc::clone(&first), picture.delay_ms));
+                    for (img, delay_ms) in &extra_frames {
+                        frames.push(AnimationFrame::new(Arc::clone(img), *delay_ms));
+                    }
+                    Some(AnimationPlayer::new(frames, picture.repeat))
+                };
+                (
+                    Ok(SvgImage {
+                        width,
+                        height,
+                        natural_width: picture.natural.x as u32,
+                        natural_height: picture.natural.y as u32,
+                        // Shared with the texture: nothing is copied here.
+                        pixels: first,
+                        delay_ms: picture.delay_ms,
+                        extra_frames,
+                        repeat: picture.repeat,
+                    }),
+                    animation,
+                )
             }
         };
         self.rendered = Some((self.revision, drawn));
+        self.animation = animation;
         self.texture = None;
+    }
+
+    /// `true` when the rendered SVG has multiple animation frames.
+    #[must_use]
+    pub const fn is_animated(&self) -> bool {
+        self.animation.is_some()
+    }
+
+    /// Number of rendered frames for the current revision, or `None` if not drawn.
+    #[must_use]
+    pub fn frame_count(&self) -> Option<usize> {
+        match &self.rendered {
+            Some((revision, Ok(image))) if *revision == self.revision => Some(image.frame_count()),
+            _ => None,
+        }
+    }
+
+    /// Current displayed frame index for the rendered SVG, or `None` if not drawn.
+    #[must_use]
+    pub fn current_frame(&self) -> Option<usize> {
+        match &self.rendered {
+            Some((revision, Ok(_))) if *revision == self.revision => Some(
+                self.animation
+                    .as_ref()
+                    .map_or(0, AnimationPlayer::current_frame),
+            ),
+            _ => None,
+        }
     }
 
     /// Renders the current source, reusing the last rendering while the source
@@ -383,6 +452,7 @@ pub struct ImageContent {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+    animation: Option<AnimationPlayer>,
     texture: Option<TextureHandle>,
 }
 
@@ -392,6 +462,7 @@ impl std::fmt::Debug for ImageContent {
             .field("format", &self.format)
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("frames", &self.frame_count())
             .finish_non_exhaustive()
     }
 }
@@ -413,6 +484,36 @@ impl ImageContent {
     #[must_use]
     pub const fn height(&self) -> u32 {
         self.height
+    }
+
+    /// `true` when the image has more than one frame.
+    #[must_use]
+    pub const fn is_animated(&self) -> bool {
+        self.animation.is_some()
+    }
+
+    /// Total number of retained frames (at least 1).
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        self.animation
+            .as_ref()
+            .map_or(1, AnimationPlayer::frame_count)
+    }
+
+    /// Zero-based index of the currently displayed frame.
+    #[must_use]
+    pub fn current_frame(&self) -> usize {
+        self.animation
+            .as_ref()
+            .map_or(0, AnimationPlayer::current_frame)
+    }
+
+    /// `true` when an animated image finished its finite repeat count.
+    #[must_use]
+    pub fn is_animation_finished(&self) -> bool {
+        self.animation
+            .as_ref()
+            .is_some_and(AnimationPlayer::is_finished)
     }
 
     /// The size to draw at in `available` points.
@@ -882,13 +983,46 @@ impl MediaView {
         } = item;
         self.size = Some(size);
         self.content = match content {
-            Decoded::Image(image) => Content::Image(ImageContent {
-                format: image.format,
-                width: image.width,
-                height: image.height,
-                rgba: image.rgba,
-                texture: None,
-            }),
+            Decoded::Image(image) => {
+                let animation = if image.is_animated() {
+                    let mut frames = Vec::with_capacity(image.frame_count());
+                    let (rgba0, w0, h0) = reduce_for_texture(
+                        &image.rgba,
+                        image.width,
+                        image.height,
+                        TEXTURE_MAX_SIDE,
+                    );
+                    let color0 = Arc::new(ColorImage::from_rgba_unmultiplied(
+                        [w0 as usize, h0 as usize],
+                        &rgba0,
+                    ));
+                    frames.push(AnimationFrame::new(color0, image.delay_ms));
+                    for extra in &image.extra_frames {
+                        let (rgba, w, h) = reduce_for_texture(
+                            &extra.rgba,
+                            image.width,
+                            image.height,
+                            TEXTURE_MAX_SIDE,
+                        );
+                        let color = Arc::new(ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize],
+                            &rgba,
+                        ));
+                        frames.push(AnimationFrame::new(color, extra.delay_ms));
+                    }
+                    Some(AnimationPlayer::new(frames, image.repeat))
+                } else {
+                    None
+                };
+                Content::Image(ImageContent {
+                    format: image.format,
+                    width: image.width,
+                    height: image.height,
+                    rgba: image.rgba,
+                    animation,
+                    texture: None,
+                })
+            }
             Decoded::Svg(svg) => {
                 let previous_mode = match &self.content {
                     Content::Svg(old) => old.mode,
@@ -1140,7 +1274,10 @@ impl MediaView {
             }
             None => return false,
         };
-        if let Some((_, texture)) = &svg.texture {
+        if let Some((_, texture)) = &mut svg.texture {
+            if let Some(player) = &mut svg.animation {
+                player.advance(&ctx, Instant::now(), texture);
+            }
             centered_texture(ui, texture, natural);
         }
         false
@@ -1172,15 +1309,25 @@ fn centered_texture(ui: &mut egui::Ui, texture: &TextureHandle, natural: (f32, f
 
 fn image_ui(ui: &mut egui::Ui, image: &mut ImageContent) {
     if image.texture.is_none() {
-        let (rgba, width, height) =
-            reduce_for_texture(&image.rgba, image.width, image.height, TEXTURE_MAX_SIDE);
-        let color = ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+        let color = if let Some(player) = &image.animation {
+            player.first_image()
+        } else {
+            let (rgba, width, height) =
+                reduce_for_texture(&image.rgba, image.width, image.height, TEXTURE_MAX_SIDE);
+            Arc::new(ColorImage::from_rgba_unmultiplied(
+                [width as usize, height as usize],
+                &rgba,
+            ))
+        };
         image.texture = Some(
             ui.ctx()
                 .load_texture("media-image", color, TextureOptions::LINEAR),
         );
     }
-    if let Some(texture) = &image.texture {
+    if let Some(texture) = &mut image.texture {
+        if let Some(player) = &mut image.animation {
+            player.advance(ui.ctx(), Instant::now(), texture);
+        }
         centered_texture(ui, texture, (image.width as f32, image.height as f32));
     }
 }

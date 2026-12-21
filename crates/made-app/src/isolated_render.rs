@@ -21,6 +21,7 @@
 //! holds it, painting renews it, and a drawing that is not renewed is ended.
 
 pub mod child;
+mod svg_anim;
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -31,6 +32,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, ColorImage, Vec2, ViewportId};
+use made_explorer::media::decode::{normalize_frame_delay_ms, RepeatCount, DEFAULT_FRAME_DELAY_MS};
 use made_explorer::media::{sanitize_font_name, FontFormat, MAX_IMAGE_SIDE, MEDIA_SIZE_LIMIT};
 use made_platform::render_child::{Limits, RenderChild, EXIT_FATAL, EXIT_MEMORY, EXIT_TIME};
 
@@ -40,6 +42,12 @@ use crate::rendered_images::{shown_size, Room, DISPLAY_MAX_SIDE};
 pub const CHILD_ARGUMENT: &str = "--render-child";
 /// Longest side of the picture of an SVG, in pixels.
 pub const SVG_MAX_SIDE: u32 = DISPLAY_MAX_SIDE;
+/// Longest side of a multi-frame animated SVG in a file view, in pixels.
+pub const SVG_ANIM_VIEW_MAX_SIDE: u32 = 1024;
+/// Maximum number of sampled frames accepted for an animated SVG.
+pub const SVG_ANIM_MAX_FRAMES: u32 = 90;
+/// Maximum total pixel bytes across all frames of an animated SVG (32 MiB).
+pub const SVG_ANIM_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// Longest side of the picture of a font sample, in pixels.
 pub const FONT_MAX_SIDE: u32 = 4096;
 /// Bytes of the picture of a font sample.
@@ -47,7 +55,7 @@ pub const FONT_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Raised with every change of what is sent: development builds share one
 /// version.
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 const MAGIC: [u8; 4] = *b"MDRW";
 const VERSION_BYTES: usize = 32;
 const HELLO_BYTES: usize = MAGIC.len() + 4 + VERSION_BYTES;
@@ -159,8 +167,8 @@ impl Wanted {
 /// What is drawn, and at which size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Ask {
-    /// An SVG image of a document.
-    Image(Wanted),
+    /// An SVG image of a document, with the byte cap allowed for animation frames.
+    Image { wanted: Wanted, max_anim_bytes: u64 },
     /// An SVG file view, with its longest side in pixels.
     View { side: u32 },
     /// The sample of a font, as wide as `width` pixels at `scale`, with no
@@ -179,7 +187,10 @@ impl Ask {
         let float = |out: &mut Vec<u8>, value: f32| out.extend(value.to_le_bytes());
         let number = |out: &mut Vec<u8>, value: u32| out.extend(value.to_le_bytes());
         match self {
-            Self::Image(wanted) => {
+            Self::Image {
+                wanted,
+                max_anim_bytes,
+            } => {
                 out.push(1);
                 for side in [wanted.room.width, wanted.room.height] {
                     out.push(u8::from(side.is_some()));
@@ -189,6 +200,7 @@ impl Ask {
                 float(out, wanted.pixels_per_point);
                 number(out, wanted.least[0]);
                 number(out, wanted.least[1]);
+                out.extend(max_anim_bytes.to_le_bytes());
             }
             Self::View { side } => {
                 out.push(2);
@@ -224,15 +236,18 @@ impl Ask {
                 };
                 let (width, height) = (side()?, side()?);
                 let available = float(input)?;
-                Self::Image(Wanted {
-                    room: Room {
-                        width,
-                        height,
-                        available,
+                Self::Image {
+                    wanted: Wanted {
+                        room: Room {
+                            width,
+                            height,
+                            available,
+                        },
+                        pixels_per_point: float(input)?,
+                        least: [number(input)?, number(input)?],
                     },
-                    pixels_per_point: float(input)?,
-                    least: [number(input)?, number(input)?],
-                })
+                    max_anim_bytes: u64::from_le_bytes(array(input)?),
+                }
             }
             2 => Self::View {
                 side: number(input)?,
@@ -263,7 +278,7 @@ impl Ask {
         }
         let [width, height] = size;
         match self {
-            Self::Image(wanted) => size == wanted.pixels(natural, true),
+            Self::Image { wanted, .. } => size == wanted.pixels(natural, true),
             Self::View { side } => {
                 let side = (*side).min(SVG_MAX_SIDE);
                 width <= side && height <= side
@@ -335,14 +350,16 @@ enum Status {
     Corrupt = 3,
 }
 
-/// A picture, as the drawing process writes it.
+/// A picture (or bounded frame sequence for an animated SVG), as the drawing
+/// process writes it.
 struct Answer {
     natural: Vec2,
     size: [u32; 2],
     family: Option<String>,
     style: Option<String>,
-    /// Premultiplied RGBA.
-    pixels: Vec<u8>,
+    repeat: RepeatCount,
+    /// `(delay_ms, premultiplied RGBA)` frames. Always non-empty.
+    frames: Vec<(u32, Vec<u8>)>,
 }
 
 fn write_answer(output: &mut dyn Write, answer: Result<Answer, Status>) -> io::Result<()> {
@@ -368,8 +385,19 @@ fn write_answer(output: &mut dyn Write, answer: Result<Answer, Status>) -> io::R
         head.extend((name.len() as u16).to_le_bytes());
         head.extend(name.as_bytes());
     }
+    match answer.repeat {
+        RepeatCount::Infinite => head.push(0),
+        RepeatCount::Finite(n) => {
+            head.push(1);
+            head.extend(n.max(1).to_le_bytes());
+        }
+    }
+    head.extend((answer.frames.len() as u32).to_le_bytes());
     output.write_all(&head)?;
-    output.write_all(&answer.pixels)?;
+    for (delay_ms, pixels) in answer.frames {
+        output.write_all(&delay_ms.to_le_bytes())?;
+        output.write_all(&pixels)?;
+    }
     output.flush()
 }
 
@@ -401,20 +429,25 @@ pub(crate) enum DrawError {
     Lapsed,
 }
 
-/// A picture.
+/// A picture (with optional extra frames for a declaratively animated SVG).
 pub(crate) struct Picture {
     pub(crate) natural: Vec2,
     pub(crate) image: ColorImage,
+    pub(crate) delay_ms: u32,
+    pub(crate) extra_frames: Vec<(ColorImage, u32)>,
+    pub(crate) repeat: RepeatCount,
     /// The names of a font, sanitized.
     pub(crate) family: Option<String>,
     pub(crate) style: Option<String>,
 }
 
-/// Says whether a picture of a size is taken, before its pixels are read.
-pub(crate) type Accept = Box<dyn FnOnce([u32; 2]) -> bool + Send>;
+/// Says how many frames of a picture of `(size, frame_count)` are taken,
+/// before its pixels are read. `0` refuses the picture; `1..=frame_count`
+/// reads and keeps that many frames.
+pub(crate) type Accept = Box<dyn FnOnce([u32; 2], u32) -> u32 + Send>;
 
 /// Reads one answer to `ask`. Nothing is allocated for a picture that was not
-/// asked for, and no more is read than its size has.
+/// asked for, and no more is read than its size and frame count have.
 fn read_answer(input: &mut dyn Read, ask: &Ask, accept: Accept) -> Result<Picture, DrawError> {
     let status = match byte(input) {
         Ok(status) => status,
@@ -448,26 +481,96 @@ fn read_answer(input: &mut dyn Read, ask: &Ask, accept: Accept) -> Result<Pictur
         Ok(sanitize_font_name(&name))
     };
     let (family, style) = (name()?, name()?);
+    let repeat = match byte(input).map_err(invalid)? {
+        0 => RepeatCount::Infinite,
+        1 => {
+            let count = number(input).map_err(invalid)?;
+            if count == 0 {
+                return Err(DrawError::Invalid);
+            }
+            RepeatCount::Finite(count)
+        }
+        _ => return Err(DrawError::Invalid),
+    };
+    let frame_count = number(input).map_err(invalid)?;
     if !ask.accepts(natural, size) {
         return Err(DrawError::Invalid);
     }
-    if !accept(size) {
+    match ask {
+        Ask::Font { .. } if frame_count != 1 => return Err(DrawError::Invalid),
+        Ask::View { .. } => {
+            if frame_count == 0 || frame_count > SVG_ANIM_MAX_FRAMES {
+                return Err(DrawError::Invalid);
+            }
+            if frame_count > 1
+                && (size[0] > SVG_ANIM_VIEW_MAX_SIDE || size[1] > SVG_ANIM_VIEW_MAX_SIDE)
+            {
+                return Err(DrawError::Invalid);
+            }
+        }
+        Ask::Image { .. } if frame_count == 0 || frame_count > SVG_ANIM_MAX_FRAMES => {
+            return Err(DrawError::Invalid);
+        }
+        _ => {}
+    }
+    if frame_count > 1 {
+        let per_frame = u64::from(size[0])
+            .checked_mul(u64::from(size[1]))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(DrawError::Invalid)?;
+        let total = per_frame
+            .checked_mul(u64::from(frame_count))
+            .ok_or(DrawError::Invalid)?;
+        if total > SVG_ANIM_MAX_BYTES {
+            return Err(DrawError::Invalid);
+        }
+        if let Ask::Image { max_anim_bytes, .. } = ask {
+            if total > *max_anim_bytes {
+                return Err(DrawError::Invalid);
+            }
+        }
+    }
+    let accepted = accept(size, frame_count).min(frame_count);
+    if accepted == 0 {
         return Err(DrawError::Refused);
     }
+    let repeat = if accepted == 1 {
+        RepeatCount::Finite(1)
+    } else {
+        repeat
+    };
     let [width, height] = size.map(|side| side as usize);
-    let mut pixels = Vec::with_capacity(width * height);
-    let mut row = vec![0; width * 4];
-    for _ in 0..height {
-        input.read_exact(&mut row).map_err(invalid)?;
-        let (row, _) = row.as_chunks::<4>();
-        pixels.extend(
-            row.iter()
-                .map(|[r, g, b, a]| Color32::from_rgba_premultiplied(*r, *g, *b, *a)),
-        );
+    let mut read_frame = || -> Result<(u32, ColorImage), DrawError> {
+        let raw_delay = number(input).map_err(invalid)?;
+        let delay_ms = if accepted > 1 {
+            normalize_frame_delay_ms(raw_delay)
+        } else {
+            DEFAULT_FRAME_DELAY_MS
+        };
+        let mut pixels = Vec::with_capacity(width * height);
+        let mut row = vec![0; width * 4];
+        for _ in 0..height {
+            input.read_exact(&mut row).map_err(invalid)?;
+            let (row, _) = row.as_chunks::<4>();
+            pixels.extend(
+                row.iter()
+                    .map(|[r, g, b, a]| Color32::from_rgba_premultiplied(*r, *g, *b, *a)),
+            );
+        }
+        Ok((delay_ms, ColorImage::new([width, height], pixels)))
+    };
+    let (delay_ms, image) = read_frame()?;
+    let mut extra_frames = Vec::with_capacity(accepted.saturating_sub(1) as usize);
+    for _ in 1..accepted {
+        let (d, img) = read_frame()?;
+        extra_frames.push((img, d));
     }
     Ok(Picture {
         natural,
-        image: ColorImage::new([width, height], pixels),
+        image,
+        delay_ms,
+        extra_frames,
+        repeat,
         family,
         style,
     })
@@ -711,7 +814,7 @@ impl ViewDrawing {
             .spawn(move || {
                 let stop = || state.stop();
                 let drawn = take_slot(&stop)
-                    .and_then(|_held| draw(ask, bytes, Box::new(|_| true), &stop).result);
+                    .and_then(|_held| draw(ask, bytes, Box::new(|_, frames| frames), &stop).result);
                 // The view may be gone.
                 drop(sender.send(drawn));
                 // The window it was painted in shows the picture.
@@ -768,19 +871,33 @@ mod tests {
     };
 
     fn image() -> Ask {
-        Ask::Image(Wanted {
-            room: Room {
-                width: Some(40.0),
-                height: None,
-                available: 800.0,
+        Ask::Image {
+            wanted: Wanted {
+                room: Room {
+                    width: Some(40.0),
+                    height: None,
+                    available: 800.0,
+                },
+                pixels_per_point: 2.0,
+                least: [1, 1],
             },
-            pixels_per_point: 2.0,
-            least: [1, 1],
-        })
+            max_anim_bytes: SVG_ANIM_MAX_BYTES,
+        }
     }
 
-    /// The head of an answer, by its fields.
+    /// The head of an answer, by its fields, for a single-frame infinite answer.
     fn head(natural: [f32; 2], size: [u32; 2], names: [&[u8]; 2]) -> Vec<u8> {
+        head_frames(natural, size, names, 0, None, 1)
+    }
+
+    fn head_frames(
+        natural: [f32; 2],
+        size: [u32; 2],
+        names: [&[u8]; 2],
+        repeat_tag: u8,
+        repeat_count: Option<u32>,
+        frame_count: u32,
+    ) -> Vec<u8> {
         let mut head = vec![0];
         for side in natural {
             head.extend(side.to_le_bytes());
@@ -792,17 +909,22 @@ mod tests {
             head.extend((name.len() as u16).to_le_bytes());
             head.extend(name);
         }
+        head.push(repeat_tag);
+        if let Some(n) = repeat_count {
+            head.extend(n.to_le_bytes());
+        }
+        head.extend(frame_count.to_le_bytes());
         head
     }
 
     fn read(ask: &Ask, bytes: &[u8]) -> Result<Picture, DrawError> {
-        read_answer(&mut &bytes[..], ask, Box::new(|_| true))
+        read_answer(&mut &bytes[..], ask, Box::new(|_, frames| frames))
     }
 
     /// An answer whose pixels never come and that must not be accepted.
     fn refused(ask: &Ask, natural: [f32; 2], size: [u32; 2]) -> bool {
         let head = head(natural, size, [b"", b""]);
-        let accept = Box::new(|_| panic!("accepted before it was checked"));
+        let accept = Box::new(|_, _| panic!("accepted before it was checked"));
         matches!(
             read_answer(&mut &head[..], ask, accept),
             Err(DrawError::Invalid)
@@ -847,10 +969,11 @@ mod tests {
     #[test]
     fn a_whole_picture_is_read_and_nothing_after_it() {
         let mut bytes = head([20.0, 10.0], [80, 40], [b"", b""]);
+        bytes.extend(100_u32.to_le_bytes());
         bytes.extend([9; 80 * 40 * 4]);
         bytes.extend([1; 100]);
         let mut rest = &bytes[..];
-        let picture = read_answer(&mut rest, &image(), Box::new(|_| true)).unwrap();
+        let picture = read_answer(&mut rest, &image(), Box::new(|_, frames| frames)).unwrap();
         assert_eq!(picture.image.size, [80, 40]);
         assert_eq!(picture.natural, Vec2::new(20.0, 10.0));
         assert_eq!(rest.len(), 100);
@@ -859,6 +982,7 @@ mod tests {
     #[test]
     fn a_cut_or_empty_answer_and_any_other_status_is_a_failure() {
         let mut whole = head([1.0, 1.0], [2, 2], [b"Family", b"Style"]);
+        whole.extend(100_u32.to_le_bytes());
         whole.extend([7; 16]);
         assert!(read(&VIEW, &whole).is_ok());
         assert_eq!(read(&VIEW, &[]).err(), Some(DrawError::Stopped));
@@ -883,14 +1007,126 @@ mod tests {
     #[test]
     fn a_refused_picture_is_not_read() {
         let bytes = head([1.0, 1.0], [2, 2], [b"", b""]);
-        let answer = read_answer(&mut &bytes[..], &VIEW, Box::new(|size| size == [3, 3]));
+        let answer = read_answer(
+            &mut &bytes[..],
+            &VIEW,
+            Box::new(|size, frames| if size == [3, 3] { frames } else { 0 }),
+        );
         assert_eq!(answer.err(), Some(DrawError::Refused));
+    }
+
+    #[test]
+    fn a_partially_accepted_animation_reads_only_accepted_frames() {
+        let mut bytes = head_frames([1.0, 1.0], [1, 1], [b"", b""], 0, None, 4);
+        // Only frame 0 pixels follow; frames 1..4 are never read.
+        bytes.extend(80_u32.to_le_bytes());
+        bytes.extend([10, 20, 30, 255]);
+        let pic = read_answer(&mut &bytes[..], &VIEW, Box::new(|_, _| 1))
+            .expect("partial accept reads only frame 0");
+        assert!(pic.extra_frames.is_empty());
+        assert_eq!(pic.repeat, RepeatCount::Finite(1));
+        assert_eq!(pic.delay_ms, DEFAULT_FRAME_DELAY_MS);
+    }
+
+    #[test]
+    fn forged_multiframe_and_repeat_answers_are_refused_before_allocating() {
+        let reject = |ask: &Ask, header: Vec<u8>| {
+            let accept = Box::new(|_, _| panic!("accepted before validation"));
+            assert_eq!(
+                read_answer(&mut &header[..], ask, accept).err(),
+                Some(DrawError::Invalid)
+            );
+        };
+        // frame_count == 0
+        reject(
+            &VIEW,
+            head_frames([10.0, 10.0], [10, 10], [b"", b""], 0, None, 0),
+        );
+        // frame_count > SVG_ANIM_MAX_FRAMES
+        reject(
+            &VIEW,
+            head_frames(
+                [10.0, 10.0],
+                [10, 10],
+                [b"", b""],
+                0,
+                None,
+                SVG_ANIM_MAX_FRAMES + 1,
+            ),
+        );
+        // Font with frame_count > 1
+        reject(
+            &FONT,
+            head_frames([10.0, 10.0], [10, 10], [b"", b""], 0, None, 2),
+        );
+        // Multi-frame Ask::View side > SVG_ANIM_VIEW_MAX_SIDE (1024)
+        reject(
+            &Ask::View { side: SVG_MAX_SIDE },
+            head_frames([1025.0, 10.0], [1025, 10], [b"", b""], 0, None, 2),
+        );
+        // Invalid repeat tag
+        reject(
+            &VIEW,
+            head_frames([10.0, 10.0], [10, 10], [b"", b""], 9, None, 1),
+        );
+        // Finite(0)
+        reject(
+            &VIEW,
+            head_frames([10.0, 10.0], [10, 10], [b"", b""], 1, Some(0), 1),
+        );
+        // Over caller max_anim_bytes for Ask::Image when frame_count > 1
+        let capped = Ask::Image {
+            wanted: Wanted {
+                room: Room {
+                    width: Some(40.0),
+                    height: None,
+                    available: 800.0,
+                },
+                pixels_per_point: 2.0,
+                least: [1, 1],
+            },
+            max_anim_bytes: 1024,
+        };
+        reject(
+            &capped,
+            head_frames([20.0, 10.0], [80, 40], [b"", b""], 0, None, 2),
+        );
+        // Static 1-frame answer succeeds even when max_anim_bytes == 0.
+        let zero_cap = Ask::Image {
+            wanted: Wanted {
+                room: Room {
+                    width: Some(1.0),
+                    height: Some(1.0),
+                    available: 800.0,
+                },
+                pixels_per_point: 1.0,
+                least: [1, 1],
+            },
+            max_anim_bytes: 0,
+        };
+        let mut ok_static = head_frames([1.0, 1.0], [1, 1], [b"", b""], 1, Some(1), 1);
+        ok_static.extend(0_u32.to_le_bytes());
+        ok_static.extend([1, 2, 3, 4]);
+        let pic = read(&zero_cap, &ok_static).expect("static 1-frame ignores max_anim_bytes");
+        assert!(pic.extra_frames.is_empty());
+        assert_eq!(pic.repeat, RepeatCount::Finite(1));
+        // Multi-frame answer normalizes sub-20ms delays to 100ms.
+        let mut anim = head_frames([1.0, 1.0], [1, 1], [b"", b""], 0, None, 2);
+        anim.extend(5_u32.to_le_bytes());
+        anim.extend([255, 0, 0, 255]);
+        anim.extend(10_u32.to_le_bytes());
+        anim.extend([0, 255, 0, 255]);
+        let pic = read(&VIEW, &anim).expect("valid animated answer");
+        assert_eq!(pic.delay_ms, DEFAULT_FRAME_DELAY_MS);
+        assert_eq!(pic.extra_frames.len(), 1);
+        assert_eq!(pic.extra_frames[0].1, DEFAULT_FRAME_DELAY_MS);
     }
 
     #[test]
     fn names_are_bounded_text_and_sanitized_again() {
         let named = |family: &[u8], style: &[u8]| {
             let mut bytes = head([1.0, 1.0], [1, 1], [family, style]);
+            bytes.extend(100_u32.to_le_bytes());
             bytes.extend([0; 4]);
             read(&FONT, &bytes)
         };
@@ -926,7 +1162,8 @@ mod tests {
             size: [1, 1],
             family: Some("\u{e9}".repeat(400)),
             style: None,
-            pixels: vec![1, 2, 3, 4],
+            repeat: RepeatCount::Finite(1),
+            frames: vec![(DEFAULT_FRAME_DELAY_MS, vec![1, 2, 3, 4])],
         };
         let mut sent = Vec::new();
         write_answer(&mut sent, Ok(answer)).unwrap();
@@ -984,7 +1221,7 @@ mod tests {
         let drawn = draw(
             VIEW,
             Arc::new(b"<svg/>".to_vec()),
-            Box::new(|_| true),
+            Box::new(|_, frames| frames),
             &|| None,
         );
         assert_eq!(drawn.result.err(), Some(DrawError::Unavailable));
