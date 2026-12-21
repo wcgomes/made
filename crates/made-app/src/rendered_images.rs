@@ -45,7 +45,7 @@ use made_platform::image_fetch::{self, FetchError, Fetched, MAX_BODY_BYTES};
 use sha2::{Digest, Sha256};
 
 use crate::animation::{AnimationFrame, AnimationPlayer};
-use crate::isolated_render::{self, Ask, DrawError, Wanted};
+use crate::isolated_render::{self, Ask, DrawError, SvgStream, Wanted};
 
 /// Images loaded for one document.
 pub const IMAGES_PER_DOCUMENT: usize = 256;
@@ -588,6 +588,7 @@ struct Decoded {
     image: ColorImage,
     delay_ms: u32,
     extra_frames: Vec<(ColorImage, u32)>,
+    stream: Option<SvgStream>,
     repeat: RepeatCount,
     natural: Vec2,
     vector: bool,
@@ -1103,9 +1104,8 @@ fn decode_svg(job: &Job, bytes: Arc<Vec<u8>>) -> Result<Decoded, Miss> {
     let reserved = Arc::new(Mutex::new(None));
     let accept = {
         let (owner, reserved) = (Arc::clone(&job.owner), Arc::clone(&reserved));
-        Box::new(move |size, frame_count: u32| {
-            let Some((count, res)) = reserve_animation_frames(&owner, size, frame_count as usize)
-            else {
+        Box::new(move |size, _frame_count: u32| {
+            let Some((count, res)) = reserve_animation_frames(&owner, size, 1) else {
                 return 0;
             };
             *locked(&reserved) = Some(res);
@@ -1115,13 +1115,14 @@ fn decode_svg(job: &Job, bytes: Arc<Vec<u8>>) -> Result<Decoded, Miss> {
     job.drawing.store(true, Ordering::Relaxed);
     let stop = || job.cancelled().then_some(DrawError::Cancelled);
     let begun = Instant::now();
-    let drawn = isolated_render::draw(
+    let drawn = isolated_render::draw_stream(
         Ask::Image {
             wanted: job.wanted,
             max_anim_bytes,
         },
         bytes,
         accept,
+        Some(&job.ctx),
         &stop,
     );
     let spent = match &drawn.result {
@@ -1150,7 +1151,8 @@ fn decode_svg(job: &Job, bytes: Arc<Vec<u8>>) -> Result<Decoded, Miss> {
         (Ok(picture), Some(reserved)) => Ok(Decoded {
             image: picture.image,
             delay_ms: picture.delay_ms,
-            extra_frames: picture.extra_frames,
+            extra_frames: Vec::new(),
+            stream: picture.stream,
             repeat: picture.repeat,
             natural: picture.natural,
             vector: true,
@@ -1230,6 +1232,7 @@ fn decode_raster(job: &Job, format: ImageFormat, bytes: Arc<Vec<u8>>) -> Result<
         image: ColorImage::new(target_dims, pixels),
         delay_ms: image.delay_ms,
         extra_frames,
+        stream: None,
         repeat: image.repeat,
         natural,
         vector: false,
@@ -1313,6 +1316,7 @@ struct Shown {
     texture: TextureHandle,
     size: [u32; 2],
     animation: Option<AnimationPlayer>,
+    stream: Option<SvgStream>,
     reserved: Reserved,
 }
 
@@ -1717,6 +1721,7 @@ impl DocumentImages {
                     TextureOptions::LINEAR,
                 ),
                 animation,
+                stream: decoded.stream,
                 reserved: decoded.reserved,
             });
         }
@@ -1858,6 +1863,8 @@ impl DocumentImages {
             Some(State::Ready(shown)) => {
                 if let Some(player) = &mut shown.animation {
                     player.advance(ctx, now, &mut shown.texture);
+                } else if let Some(stream) = &mut shown.stream {
+                    stream.tick(ctx, &mut shown.texture);
                 }
                 Look::Ready(shown.texture.id())
             }
@@ -1866,12 +1873,12 @@ impl DocumentImages {
         }
     }
 
-    /// `true` when loaded image `index` has more than one retained frame.
+    /// `true` when loaded image `index` is animated (multi-frame raster or streaming SVG).
     #[must_use]
     pub fn is_image_animated(&self, index: usize) -> bool {
         matches!(
             self.entries.get(index).map(|entry| &entry.state),
-            Some(State::Ready(shown)) if shown.animation.is_some()
+            Some(State::Ready(shown)) if shown.animation.is_some() || shown.stream.is_some()
         )
     }
 
@@ -1879,12 +1886,13 @@ impl DocumentImages {
     #[must_use]
     pub fn image_frame_index(&self, index: usize) -> Option<usize> {
         match self.entries.get(index).map(|entry| &entry.state) {
-            Some(State::Ready(shown)) => Some(
-                shown
-                    .animation
-                    .as_ref()
-                    .map_or(0, AnimationPlayer::current_frame),
-            ),
+            Some(State::Ready(shown)) => Some(if let Some(player) = &shown.animation {
+                player.current_frame()
+            } else if let Some(stream) = &shown.stream {
+                stream.current_frame()
+            } else {
+                0
+            }),
             _ => None,
         }
     }
@@ -1893,12 +1901,13 @@ impl DocumentImages {
     #[must_use]
     pub fn image_frame_count(&self, index: usize) -> Option<usize> {
         match self.entries.get(index).map(|entry| &entry.state) {
-            Some(State::Ready(shown)) => Some(
-                shown
-                    .animation
-                    .as_ref()
-                    .map_or(1, AnimationPlayer::frame_count),
-            ),
+            Some(State::Ready(shown)) => Some(if let Some(player) = &shown.animation {
+                player.frame_count()
+            } else if shown.stream.is_some() {
+                2
+            } else {
+                1
+            }),
             _ => None,
         }
     }

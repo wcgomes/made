@@ -254,6 +254,151 @@ pub fn serve<R: Send + 'static>(
     })
 }
 
+/// Seals this process, says `hello`, reads one request with `read`, and runs
+/// `run` with a command channel fed by stdin so a single isolated process can
+/// stream bounded frames for one animated document.
+///
+/// The watchdog enforces `limits.request` before the first request arrives,
+/// `limits.draw` for each frame while `heartbeat` reports active work, `idle`
+/// while waiting between frame commands, and `limits.memory` continuously.
+/// Nothing but the main thread may run yet.
+pub fn serve_stream<R, C>(
+    hello: &[u8],
+    limits: Limits,
+    idle: Duration,
+    read_request: impl FnOnce(&mut dyn Read) -> Option<R> + Send + 'static,
+    read_command: impl Fn(&mut dyn Read) -> Option<C> + Send + 'static,
+    run: impl FnOnce(R, &mpsc::Receiver<C>, &StreamGuard, &mut dyn Write) -> io::Result<()>
+        + Send
+        + 'static,
+) -> !
+where
+    R: Send + 'static,
+    C: Send + 'static,
+{
+    if !seal(limits.memory) || backend::held().is_none() {
+        exit_now(EXIT_FAILED);
+    }
+    let epoch = Instant::now();
+    let guard = StreamGuard::new(epoch);
+    let watchdog_guard = guard.clone();
+    let (req_tx, req_rx) = mpsc::channel();
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let watchdog = std::thread::Builder::new()
+        .name("made-render-watchdog".to_owned())
+        .spawn(move || {
+            let started = Instant::now();
+            loop {
+                look(limits.memory, 0);
+                let (state, since_ns) = watchdog_guard.load();
+                let elapsed = if state == STREAM_WAITING_REQUEST {
+                    started.elapsed()
+                } else {
+                    let now_ns = u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    Duration::from_nanos(now_ns.saturating_sub(since_ns))
+                };
+                let limit = match state {
+                    STREAM_WAITING_REQUEST => limits.request,
+                    STREAM_DRAWING => limits.draw,
+                    _ => idle,
+                };
+                if elapsed >= limit {
+                    exit_now(EXIT_TIME);
+                }
+                std::thread::sleep(held_poll());
+            }
+        });
+    let said = {
+        let mut output = io::stdout().lock();
+        output.write_all(hello).and_then(|()| output.flush())
+    };
+    let input_guard = guard.clone();
+    let input = std::thread::Builder::new()
+        .name("made-render-input".to_owned())
+        .spawn(move || {
+            let mut input = io::stdin().lock();
+            let Some(request) = read_request(&mut input) else {
+                exit_now(EXIT_INPUT);
+            };
+            input_guard.enter(STREAM_DRAWING);
+            if req_tx.send(request).is_err() {
+                exit_now(EXIT_INPUT);
+            }
+            while let Some(command) = read_command(&mut input) {
+                if cmd_tx.send(command).is_err() {
+                    exit_now(0);
+                }
+            }
+            // Input ended or closed cleanly: parent is done with this child.
+            exit_now(EXIT_INPUT);
+        });
+    if said.is_err() || watchdog.is_err() || input.is_err() {
+        exit_now(EXIT_FAILED);
+    }
+    let Ok(request) = req_rx.recv() else {
+        exit_now(EXIT_INPUT);
+    };
+    let run_guard = guard;
+    let drawn = std::thread::Builder::new()
+        .name("made-render-draw".to_owned())
+        .stack_size(limits.stack)
+        .spawn(move || {
+            let mut output = io::stdout().lock();
+            run(request, &cmd_rx, &run_guard, &mut output).and_then(|()| output.flush())
+        })
+        .map(std::thread::JoinHandle::join);
+    exit_now(match drawn {
+        Ok(Ok(Ok(()))) => 0,
+        _ => EXIT_FAILED,
+    })
+}
+
+const STREAM_WAITING_REQUEST: usize = 0;
+const STREAM_DRAWING: usize = 1;
+const STREAM_IDLE: usize = 2;
+
+/// Watchdog phase token passed to [`serve_stream`] callbacks so each rendered
+/// frame gets its own time budget while idle sessions still terminate promptly.
+#[derive(Clone)]
+pub struct StreamGuard {
+    epoch: Instant,
+    state: std::sync::Arc<(AtomicUsize, std::sync::atomic::AtomicU64)>,
+}
+
+impl StreamGuard {
+    fn new(epoch: Instant) -> Self {
+        Self {
+            epoch,
+            state: std::sync::Arc::new((
+                AtomicUsize::new(STREAM_WAITING_REQUEST),
+                std::sync::atomic::AtomicU64::new(0),
+            )),
+        }
+    }
+
+    fn enter(&self, state: usize) {
+        let now_ns = u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.state.1.store(now_ns, Ordering::Relaxed);
+        self.state.0.store(state, Ordering::Release);
+    }
+
+    fn load(&self) -> (usize, u64) {
+        let state = self.state.0.load(Ordering::Acquire);
+        let since = self.state.1.load(Ordering::Relaxed);
+        (state, since)
+    }
+
+    /// Marks the start of drawing one frame (resets the per-frame watchdog).
+    pub fn begin_frame(&self) {
+        self.enter(STREAM_DRAWING);
+    }
+
+    /// Marks the session idle while waiting for the next frame command.
+    pub fn end_frame(&self) {
+        self.enter(STREAM_IDLE);
+    }
+}
+
 /// Closes what this process was not meant to have, makes a crash a plain exit
 /// and arms the memory limit. Returns `false` when any of it cannot be done.
 #[must_use]

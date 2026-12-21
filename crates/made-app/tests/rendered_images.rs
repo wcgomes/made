@@ -2632,9 +2632,9 @@ fn offscreen_animated_gif_does_not_advance_or_schedule_repaints() {
 fn oversized_animated_svg_degrades_within_per_image_cap_without_withheld_note() {
     set_program(env!("CARGO_BIN_EXE_made-app").into());
     let root = root();
-    // 1024x1024 = 4 MiB per frame. A 10s SVG would want 90 frames (360 MiB),
-    // far over DOCUMENT_ANIMATION_MAX_BYTES (32 MiB), so it must cap to <= 8
-    // frames without marking the document limited.
+    // Under Protocol v3 streaming, only the single displayed frame is retained
+    // in decoded memory regardless of animation length, without marking the
+    // document limited.
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
         <rect x="0" y="0" width="200" height="200" fill="#2563eb">
             <animate attributeName="x" from="0" to="800" dur="10s" repeatCount="indefinite"/>
@@ -2653,15 +2653,14 @@ fn oversized_animated_svg_degrades_within_per_image_cap_without_withheld_note() 
         "decoded_bytes {} exceeded 32 MiB cap",
         stats.decoded_bytes
     );
-    let frames = bench.images().image_frame_count(0).expect("image ready");
+    assert!(bench.images().image_frame_count(0).is_some());
     let (_, tex) = bench.shown()[0];
     let dims = bench.pixels(tex).size;
     let frame_bytes = u64::from(dims[0] as u32) * u64::from(dims[1] as u32) * 4;
-    let max_expected =
-        (made_app::rendered_images::DOCUMENT_ANIMATION_MAX_BYTES / frame_bytes) as usize;
-    assert!(
-        frames <= max_expected && frames < 90,
-        "expected <= {max_expected} frames at {frame_bytes} bytes/frame ({dims:?}), got {frames}"
+    assert_eq!(
+        stats.decoded_bytes, frame_bytes,
+        "streaming SVG should retain only one displayed frame ({frame_bytes} bytes), got {}",
+        stats.decoded_bytes
     );
 }
 
@@ -2678,9 +2677,8 @@ fn animated_svg_plays_in_rendered_markdown_and_html() {
     let (service, _) = offline();
     let mut bench = Bench::open(&service, root.path(), "doc.md", "![s](spinner.svg)\n");
     assert!(bench.images().is_image_animated(0));
-    assert!(bench.images().image_frame_count(0).unwrap() >= 2);
-    let expected_bytes = bench.images().image_frame_count(0).unwrap() as u64 * 40 * 40 * 4;
-    assert_eq!(bench.images().stats().decoded_bytes, expected_bytes);
+    // Streaming SVG retains only the single displayed frame in decoded memory.
+    assert_eq!(bench.images().stats().decoded_bytes, 40 * 40 * 4);
     std::thread::sleep(Duration::from_millis(120));
     bench.frame();
     assert!(bench.images().image_frame_index(0).unwrap() >= 1);

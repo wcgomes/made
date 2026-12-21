@@ -8,8 +8,9 @@
 //! it, and its text is drawn with the bundled faces only.
 
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use eframe::egui::epaint::text::{FontData, FontDefinitions, Fonts, LayoutJob};
 use eframe::egui::{Color32, FontFamily, FontId, Vec2, Visuals};
@@ -17,38 +18,46 @@ use made_explorer::media::decode::{
     decode, Decoded, DecodedFont, MediaOutcome, RepeatCount, DEFAULT_FRAME_DELAY_MS,
 };
 use made_explorer::media::{FontFormat, MediaFile, MediaKind, MAX_IMAGE_SIDE};
+use made_platform::render_child::StreamGuard;
 use resvg::{tiny_skia, usvg};
 
 use super::{
-    hello, read_request, svg_anim, write_answer, Answer, Ask, Request, Status, FONT_MAX_BYTES,
-    FONT_MAX_SIDE, LIMITS, SVG_ANIM_MAX_BYTES, SVG_ANIM_MAX_FRAMES, SVG_ANIM_VIEW_MAX_SIDE,
+    hello, read_request, read_stream_command, svg_anim, write_answer, write_stream_frame, Answer,
+    Ask, Mode, Request, Status, StreamCommand, FONT_MAX_BYTES, FONT_MAX_SIDE, LIMITS,
+    STREAM_CHILD_IDLE,
 };
 use crate::media_view::font_samples;
 use crate::theme;
 
-/// Wall-clock budget for rendering multiple frames of a declaratively animated SVG.
-const SVG_ANIM_TIME_BUDGET: Duration = Duration::from_millis(2500);
-
 /// Runs the drawing process and ends it.
 pub fn run() -> ! {
-    made_platform::render_child::serve(
+    made_platform::render_child::serve_stream(
         &hello(),
         LIMITS,
+        STREAM_CHILD_IDLE,
         |input| read_request(input).ok(),
-        |request, output| write_answer(output, draw(request)),
+        read_stream_command,
+        |request, commands, guard, output| draw_session(request, commands, guard, output),
     )
 }
 
-fn draw(request: Request) -> Result<Answer, Status> {
-    let Request { ask, bytes } = request;
+fn draw_session(
+    request: Request,
+    commands: &Receiver<StreamCommand>,
+    guard: &StreamGuard,
+    output: &mut dyn Write,
+) -> std::io::Result<()> {
+    let Request { ask, mode, bytes } = request;
     match ask {
         Ask::Font {
             format,
             width,
             scale,
             side,
-        } => draw_font(bytes, format, width, scale, side),
-        Ask::Image { .. } | Ask::View { .. } => draw_svg(&bytes, &ask),
+        } => write_answer(output, draw_font(bytes, format, width, scale, side)),
+        Ask::Image { .. } | Ask::View { .. } => {
+            draw_svg_session(&bytes, &ask, mode, commands, guard, output)
+        }
     }
 }
 
@@ -56,6 +65,8 @@ fn draw(request: Request) -> Result<Answer, Status> {
 
 /// Family of the bundled SVG text faces.
 const SVG_FONT_FAMILY: &str = "DejaVu Sans";
+/// Family of the bundled SVG monospace face (already embedded for the terminal).
+const SVG_MONO_FONT_FAMILY: &str = "DejaVu Sans Mono";
 
 /// The font database of SVG text: the embedded DejaVu faces and nothing else.
 /// `usvg` is built without `system-fonts` and `memmap-fonts`, so its database
@@ -66,12 +77,14 @@ fn svg_fonts() -> usvg::fontdb::Database {
     for (_, bytes) in crate::render::SVG_FONT_FACES {
         database.load_font_data(bytes.to_vec());
     }
-    // Every generic family the SVG can name draws with the bundled face.
+    // Reuse the already-bundled monospace face so `monospace` SVGs align cleanly.
+    database.load_font_data(crate::render::TERMINAL_FACES[0].1.to_vec());
+    // Generic families draw strictly with the bundled faces.
     database.set_serif_family(SVG_FONT_FAMILY);
     database.set_sans_serif_family(SVG_FONT_FAMILY);
     database.set_cursive_family(SVG_FONT_FAMILY);
     database.set_fantasy_family(SVG_FONT_FAMILY);
-    database.set_monospace_family(SVG_FONT_FAMILY);
+    database.set_monospace_family(SVG_MONO_FONT_FAMILY);
     database
 }
 
@@ -109,140 +122,134 @@ fn isolated_options() -> usvg::Options<'static> {
     }
 }
 
-fn draw_svg(bytes: &[u8], ask: &Ask) -> Result<Answer, Status> {
-    let text = std::str::from_utf8(bytes).map_err(|_| Status::NotParsed)?;
+fn draw_svg_session(
+    bytes: &[u8],
+    ask: &Ask,
+    mode: Mode,
+    commands: &Receiver<StreamCommand>,
+    guard: &StreamGuard,
+    output: &mut dyn Write,
+) -> std::io::Result<()> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return write_answer(output, Err(Status::NotParsed));
+    };
     let opts = isolated_options();
-    let tree = usvg::Tree::from_str(text, &opts).map_err(|_| Status::NotParsed)?;
+    let Ok(tree) = usvg::Tree::from_str(text, &opts) else {
+        return write_answer(output, Err(Status::NotParsed));
+    };
     let drawn = Vec2::new(tree.size().width(), tree.size().height());
     let natural = drawn.ceil();
     if !(natural.x >= 1.0 && natural.y >= 1.0 && natural.x.is_finite() && natural.y.is_finite()) {
-        return Err(Status::NoSize);
+        return write_answer(output, Err(Status::NoSize));
     }
     // Larger than any image is taken to be, it keeps its aspect.
     let limit = MAX_IMAGE_SIDE as f32;
     let natural = natural * (limit / natural.x).min(limit / natural.y).min(1.0);
     let natural = natural.max(Vec2::splat(1.0));
-    let plan = svg_anim::analyze(text);
-
-    let (size, max_anim_bytes) = match ask {
-        Ask::Image {
-            wanted,
-            max_anim_bytes,
-        } => (
-            wanted.pixels(natural, true),
-            (*max_anim_bytes).min(SVG_ANIM_MAX_BYTES),
-        ),
+    let size = match ask {
+        Ask::Image { wanted, .. } => wanted.pixels(natural, true),
         Ask::View { side } => {
-            let max_side = if plan.is_some() {
-                (*side).min(SVG_ANIM_VIEW_MAX_SIDE)
-            } else {
-                *side
-            } as f32;
+            let max_side = *side as f32;
             let scale = (max_side / natural.x).min(max_side / natural.y).min(1.0);
-            (
-                [natural.x, natural.y].map(|own| (own * scale).ceil().clamp(1.0, max_side) as u32),
-                SVG_ANIM_MAX_BYTES,
-            )
+            [natural.x, natural.y].map(|own| (own * scale).ceil().clamp(1.0, max_side) as u32)
         }
-        Ask::Font { .. } => return Err(Status::Corrupt),
+        Ask::Font { .. } => return write_answer(output, Err(Status::Corrupt)),
     };
-
-    let render_tree = |t: &usvg::Tree| -> Result<Vec<u8>, Status> {
-        let mut pixmap = tiny_skia::Pixmap::new(size[0], size[1]).ok_or(Status::NoSize)?;
-        resvg::render(
-            t,
-            tiny_skia::Transform::from_scale(size[0] as f32 / drawn.x, size[1] as f32 / drawn.y),
-            &mut pixmap.as_mut(),
-        );
-        Ok(pixmap.take())
+    let Some(mut pixmap) = tiny_skia::Pixmap::new(size[0], size[1]) else {
+        return write_answer(output, Err(Status::NoSize));
     };
+    let transform =
+        tiny_skia::Transform::from_scale(size[0] as f32 / drawn.x, size[1] as f32 / drawn.y);
 
+    let plan = svg_anim::analyze(text);
     let Some(plan) = plan else {
-        let pixels = render_tree(&tree)?;
-        return Ok(Answer {
-            natural,
-            size,
-            family: None,
-            style: None,
-            repeat: RepeatCount::Finite(1),
-            frames: vec![(DEFAULT_FRAME_DELAY_MS, pixels)],
-        });
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        return write_answer(
+            output,
+            Ok(Answer {
+                natural,
+                size,
+                family: None,
+                style: None,
+                repeat: RepeatCount::Finite(1),
+                duration_s: 0.0,
+                animated: false,
+                next_delay_ms: DEFAULT_FRAME_DELAY_MS,
+                pixels: pixmap.take(),
+            }),
+        );
     };
 
-    let frame_bytes = u64::from(size[0])
-        .saturating_mul(u64::from(size[1]))
-        .saturating_mul(4);
-    let max_frames = max_anim_bytes
-        .checked_div(frame_bytes)
-        .map_or(1, |n| n.min(u64::from(SVG_ANIM_MAX_FRAMES)) as usize);
-    if max_frames < 2 {
-        let pixels = render_tree(&tree)?;
-        return Ok(Answer {
-            natural,
-            size,
-            family: None,
-            style: None,
-            repeat: RepeatCount::Finite(1),
-            frames: vec![(DEFAULT_FRAME_DELAY_MS, pixels)],
-        });
-    }
-
-    let started = Instant::now();
-    let frame0_xml = plan.render_at(0.0);
-    let frame0_pixels = match frame0_xml
-        .as_deref()
-        .and_then(|xml| usvg::Tree::from_str(xml, &opts).ok())
-    {
-        Some(t0) => render_tree(&t0)?,
-        None => render_tree(&tree)?,
+    let Some(doc) = svg_anim::parse_svg_doc(text) else {
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        return write_answer(
+            output,
+            Ok(Answer {
+                natural,
+                size,
+                family: None,
+                style: None,
+                repeat: RepeatCount::Finite(1),
+                duration_s: 0.0,
+                animated: false,
+                next_delay_ms: DEFAULT_FRAME_DELAY_MS,
+                pixels: pixmap.take(),
+            }),
+        );
     };
-    let frame0_cost = started.elapsed().max(Duration::from_millis(1));
-    let time_cap_frames =
-        (SVG_ANIM_TIME_BUDGET.as_nanos() / frame0_cost.as_nanos()).max(1) as usize;
-    let target_frames = max_frames.min(time_cap_frames);
-    if target_frames < 2 {
-        return Ok(Answer {
-            natural,
-            size,
-            family: None,
-            style: None,
-            repeat: RepeatCount::Finite(1),
-            frames: vec![(DEFAULT_FRAME_DELAY_MS, frame0_pixels)],
-        });
-    }
 
-    let samples = plan.sample_times(target_frames);
-    let mut frames = Vec::with_capacity(samples.len());
-    frames.push((samples[0].1, frame0_pixels));
-    for &(time_s, delay_ms) in &samples[1..] {
-        if started.elapsed() >= SVG_ANIM_TIME_BUDGET {
-            break;
-        }
-        let Some(xml) = plan.render_at(time_s) else {
-            break;
-        };
-        let Ok(ftree) = usvg::Tree::from_str(&xml, &opts) else {
-            break;
-        };
-        let Ok(pixels) = render_tree(&ftree) else {
-            break;
-        };
-        frames.push((delay_ms, pixels));
-    }
-
-    let repeat = if frames.len() <= 1 {
-        RepeatCount::Finite(1)
+    let mut xml_buf = String::with_capacity(text.len() + 256);
+    plan.render_at_doc(&doc, 0.0, &mut xml_buf);
+    if let Ok(t0) = usvg::Tree::from_str(&xml_buf, &opts) {
+        resvg::render(&t0, transform, &mut pixmap.as_mut());
     } else {
-        plan.repeat()
-    };
-    Ok(Answer {
-        natural,
-        size,
-        family: None,
-        style: None,
-        repeat,
-        frames,
-    })
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+    }
+    let next_delay_ms =
+        (plan.next_change_delay_s(0.0, svg_anim::STREAM_CONTINUOUS_STEP_S) * 1000.0).round() as u32;
+    let stream_open = mode == Mode::Stream;
+    write_answer(
+        output,
+        Ok(Answer {
+            natural,
+            size,
+            family: None,
+            style: None,
+            repeat: plan.repeat(),
+            duration_s: plan.duration_s(),
+            animated: stream_open,
+            next_delay_ms: next_delay_ms.clamp(16, 1000),
+            pixels: pixmap.data().to_vec(),
+        }),
+    )?;
+    if !stream_open {
+        return Ok(());
+    }
+
+    guard.end_frame();
+    while let Ok(cmd) = commands.recv() {
+        match cmd {
+            StreamCommand::Close => return Ok(()),
+            StreamCommand::Frame { time_s } => {
+                guard.begin_frame();
+                let clamped = time_s.clamp(0.0, plan.duration_s());
+                plan.render_at_doc(&doc, clamped, &mut xml_buf);
+                pixmap.fill(tiny_skia::Color::TRANSPARENT);
+                if let Ok(frame_tree) = usvg::Tree::from_str(&xml_buf, &opts) {
+                    resvg::render(&frame_tree, transform, &mut pixmap.as_mut());
+                } else {
+                    resvg::render(&tree, transform, &mut pixmap.as_mut());
+                }
+                let next_ms = (plan
+                    .next_change_delay_s(clamped, svg_anim::STREAM_CONTINUOUS_STEP_S)
+                    * 1000.0)
+                    .round() as u32;
+                write_stream_frame(output, next_ms.clamp(16, 1000), pixmap.data())?;
+                guard.end_frame();
+            }
+        }
+    }
+    Ok(())
 }
 
 // ── Fonts ───────────────────────────────────────────────────────────────────
@@ -320,7 +327,10 @@ fn draw_font(
         family: font.family,
         style: font.style,
         repeat: RepeatCount::Finite(1),
-        frames: vec![(DEFAULT_FRAME_DELAY_MS, canvas.pixels(height))],
+        duration_s: 0.0,
+        animated: false,
+        next_delay_ms: DEFAULT_FRAME_DELAY_MS,
+        pixels: canvas.pixels(height),
     })
 }
 

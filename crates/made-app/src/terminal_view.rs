@@ -1632,6 +1632,8 @@ impl TerminalPane {
         self.mouse_button_down = None;
         self.presses_here = 0;
         self.link_press = false;
+        self.local_scroll_remainder = 0.0;
+        self.report_scroll_remainder = 0.0;
         self.focused = false;
         self.ime.reset();
         self.ime_preedit.clear();
@@ -2682,9 +2684,9 @@ fn scrollbar_thumb_width(track_width: f32, bar_hot: bool) -> f32 {
 /// Lines scrolled per discrete mouse-wheel notch in local scrollback.
 const LOCAL_SCROLL_LINES_PER_NOTCH: f32 = 3.0;
 /// Cell heights of point-unit travel needed for one forwarded mouse-wheel
-/// report to a TUI. Most TUIs scroll 3 lines per wheel report, so two cell
-/// heights per report keeps trackpad scrolling controllable.
-const MOUSE_REPORT_CELLS_PER_STEP: f32 = 2.0;
+/// report to a TUI. Matching one cell height per report keeps trackpad
+/// scrolling fluid and responsive without bursting multiple reports per event.
+const MOUSE_REPORT_CELLS_PER_STEP: f32 = 1.0;
 /// Maximum forwarded mouse-wheel reports per event.
 const MAX_MOUSE_REPORT_WHEEL_STEPS: usize = 8;
 
@@ -3753,13 +3755,13 @@ mod tests {
             3
         );
 
-        // Mouse-reporting TUIs require two cell heights per trackpad step.
+        // Mouse-reporting TUIs emit one trackpad step per cell height.
         let mut report = 0.0;
         assert_eq!(
             accumulate_wheel_steps(
                 &mut report,
                 egui::MouseWheelUnit::Point,
-                20.0,
+                9.0,
                 cell_height * MOUSE_REPORT_CELLS_PER_STEP,
                 1.0,
                 12.0,
@@ -3770,7 +3772,7 @@ mod tests {
             accumulate_wheel_steps(
                 &mut report,
                 egui::MouseWheelUnit::Point,
-                20.0,
+                9.0,
                 cell_height * MOUSE_REPORT_CELLS_PER_STEP,
                 1.0,
                 12.0,

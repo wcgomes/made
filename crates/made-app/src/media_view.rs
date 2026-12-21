@@ -26,14 +26,16 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions, Vec2};
 use made_explorer::media::decode::{
-    Decoded, FailureKind, FontFile, MediaFailure, MediaItem, MediaOutcome, MediaTask, RepeatCount,
+    Decoded, FailureKind, FontFile, MediaFailure, MediaItem, MediaOutcome, MediaTask,
 };
 use made_explorer::media::{
     FontFormat, ImageFormat, MediaFile, MediaKind, MediaLoader, MEDIA_SIZE_LIMIT,
 };
 
 use crate::animation::{AnimationFrame, AnimationPlayer};
-use crate::isolated_render::{Ask, DrawError, Picture, ViewDrawing, FONT_MAX_SIDE, SVG_MAX_SIDE};
+use crate::isolated_render::{
+    Ask, DrawError, Picture, SvgStream, ViewDrawing, FONT_MAX_SIDE, SVG_MAX_SIDE,
+};
 use crate::theme;
 
 /// Longest side of the bitmap an SVG is rendered to, in pixels.
@@ -114,7 +116,7 @@ pub fn reduce_for_texture(
     (out, out_width, out_height)
 }
 
-/// A rendered SVG as premultiplied RGBA8 pixels (with optional animation frames).
+/// A rendered SVG as premultiplied RGBA8 pixels (with optional animation flag).
 #[derive(Clone, PartialEq)]
 pub struct SvgImage {
     /// Width of the bitmap in pixels.
@@ -126,9 +128,7 @@ pub struct SvgImage {
     /// The SVG's own height in user units, before any reduction to the render bound.
     pub natural_height: u32,
     pixels: Arc<ColorImage>,
-    delay_ms: u32,
-    extra_frames: Vec<(Arc<ColorImage>, u32)>,
-    repeat: RepeatCount,
+    animated: bool,
 }
 
 impl SvgImage {
@@ -138,16 +138,20 @@ impl SvgImage {
         self.pixels.as_raw()
     }
 
-    /// `true` when the SVG produced more than one animation frame.
+    /// `true` when the SVG contains declarative animation.
     #[must_use]
-    pub fn is_animated(&self) -> bool {
-        !self.extra_frames.is_empty()
+    pub const fn is_animated(&self) -> bool {
+        self.animated
     }
 
     /// Number of rendered frames (at least 1).
     #[must_use]
-    pub fn frame_count(&self) -> usize {
-        1 + self.extra_frames.len()
+    pub const fn frame_count(&self) -> usize {
+        if self.animated {
+            2
+        } else {
+            1
+        }
     }
 }
 
@@ -212,7 +216,7 @@ pub struct SvgContent {
     rendered: Option<(u64, Result<SvgImage, String>)>,
     /// The drawing of one revision, until it is done.
     drawing: Option<(u64, ViewDrawing)>,
-    animation: Option<AnimationPlayer>,
+    stream: Option<SvgStream>,
     texture: Option<(u64, TextureHandle)>,
     /// How many times the source was rasterized.
     renders: u64,
@@ -238,7 +242,7 @@ impl SvgContent {
             revision: 0,
             rendered: None,
             drawing: None,
-            animation: None,
+            stream: None,
             texture: None,
             renders: 0,
         }
@@ -255,6 +259,11 @@ impl SvgContent {
     pub fn set_mode(&mut self, mode: SvgMode) {
         if mode == SvgMode::Source && !self.editable {
             return;
+        }
+        if mode == SvgMode::Source {
+            if let Some(stream) = &self.stream {
+                stream.pause();
+            }
         }
         self.mode = mode;
     }
@@ -331,27 +340,12 @@ impl SvgContent {
 
     fn accept(&mut self, result: Result<Picture, DrawError>) {
         self.drawing = None;
-        let (drawn, animation) = match result {
+        let (drawn, stream) = match result {
             Err(DrawError::Lapsed | DrawError::Cancelled) => return,
             Err(error) => (Err(svg_message(error)), None),
             Ok(picture) => {
                 let [width, height] = picture.image.size.map(|side| side as u32);
                 let first = Arc::new(picture.image);
-                let extra_frames: Vec<(Arc<ColorImage>, u32)> = picture
-                    .extra_frames
-                    .into_iter()
-                    .map(|(img, d)| (Arc::new(img), d))
-                    .collect();
-                let animation = if extra_frames.is_empty() {
-                    None
-                } else {
-                    let mut frames = Vec::with_capacity(1 + extra_frames.len());
-                    frames.push(AnimationFrame::new(Arc::clone(&first), picture.delay_ms));
-                    for (img, delay_ms) in &extra_frames {
-                        frames.push(AnimationFrame::new(Arc::clone(img), *delay_ms));
-                    }
-                    Some(AnimationPlayer::new(frames, picture.repeat))
-                };
                 (
                     Ok(SvgImage {
                         width,
@@ -360,23 +354,21 @@ impl SvgContent {
                         natural_height: picture.natural.y as u32,
                         // Shared with the texture: nothing is copied here.
                         pixels: first,
-                        delay_ms: picture.delay_ms,
-                        extra_frames,
-                        repeat: picture.repeat,
+                        animated: picture.animated,
                     }),
-                    animation,
+                    picture.stream,
                 )
             }
         };
         self.rendered = Some((self.revision, drawn));
-        self.animation = animation;
+        self.stream = stream;
         self.texture = None;
     }
 
-    /// `true` when the rendered SVG has multiple animation frames.
+    /// `true` when the rendered SVG has declarative animation.
     #[must_use]
     pub const fn is_animated(&self) -> bool {
-        self.animation.is_some()
+        self.stream.is_some()
     }
 
     /// Number of rendered frames for the current revision, or `None` if not drawn.
@@ -392,11 +384,9 @@ impl SvgContent {
     #[must_use]
     pub fn current_frame(&self) -> Option<usize> {
         match &self.rendered {
-            Some((revision, Ok(_))) if *revision == self.revision => Some(
-                self.animation
-                    .as_ref()
-                    .map_or(0, AnimationPlayer::current_frame),
-            ),
+            Some((revision, Ok(_))) if *revision == self.revision => {
+                Some(self.stream.as_ref().map_or(0, SvgStream::current_frame))
+            }
             _ => None,
         }
     }
@@ -1275,8 +1265,8 @@ impl MediaView {
             None => return false,
         };
         if let Some((_, texture)) = &mut svg.texture {
-            if let Some(player) = &mut svg.animation {
-                player.advance(&ctx, Instant::now(), texture);
+            if let Some(stream) = &mut svg.stream {
+                stream.tick(&ctx, texture);
             }
             centered_texture(ui, texture, natural);
         }

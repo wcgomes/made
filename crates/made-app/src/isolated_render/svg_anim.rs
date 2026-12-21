@@ -8,15 +8,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
-use made_explorer::media::decode::{normalize_frame_delay_ms, RepeatCount, DEFAULT_FRAME_DELAY_MS};
+use made_explorer::media::decode::RepeatCount;
+#[cfg(test)]
+use made_explorer::media::decode::{normalize_frame_delay_ms, DEFAULT_FRAME_DELAY_MS};
 use roxmltree::{Document, Node, NodeId, ParsingOptions};
 
 /// Maximum XML nodes accepted when parsing an untrusted SVG.
 const MAX_XML_NODES: u32 = 200_000;
 /// Maximum cycle duration sampled for one animation, in seconds.
-const MAX_DURATION_S: f64 = 12.0;
-/// Target sampling interval (20 FPS).
+const MAX_DURATION_S: f64 = 30.0;
+/// Target sampling interval (20 FPS) for batch fallback.
+#[cfg(test)]
 const TARGET_STEP_S: f64 = 0.05;
+/// Smallest delay returned for continuous streaming frame pacing (~30 FPS).
+pub(crate) const STREAM_CONTINUOUS_STEP_S: f64 = 1.0 / 30.0;
 /// Smallest positive duration treated as an active animation.
 const MIN_DURATION_S: f64 = 1e-3;
 /// Cap on `<style>` text parsed per document.
@@ -39,7 +44,6 @@ impl AnimationPlan {
         self.repeat
     }
 
-    #[cfg(test)]
     pub(crate) fn duration_s(&self) -> f64 {
         self.duration_s
     }
@@ -47,6 +51,7 @@ impl AnimationPlan {
     /// Computes `(time_s, delay_ms)` pairs covering the full cycle, up to
     /// `max_frames` (minimum 2). When the target 20 FPS step exceeds
     /// `max_frames`, samples are distributed evenly across `duration_s`.
+    #[cfg(test)]
     pub(crate) fn sample_times(&self, max_frames: usize) -> Vec<(f64, u32)> {
         let cap = max_frames.max(1);
         if cap < 2 {
@@ -59,21 +64,65 @@ impl AnimationPlan {
         (0..count).map(|i| (i as f64 * step_s, delay_ms)).collect()
     }
 
-    /// Serializes the SVG source evaluated at `time_s`, stripping SMIL elements
-    /// and `@keyframes` blocks while keeping namespaces, `<defs>`, text content,
+    /// Estimates how long to wait after rendering `time_s` before the next
+    /// visible frame update. Discrete-only animations sleep until the exact
+    /// next keyframe transition; continuous animations tick at
+    /// `continuous_step_s` while changing and sleep across flat hold segments.
+    pub(crate) fn next_change_delay_s(&self, time_s: f64, continuous_step_s: f64) -> f64 {
+        let min_step = 0.016_f64;
+        let max_wait = 1.0_f64;
+        let mut next_edge = f64::INFINITY;
+        let mut changing_now = false;
+
+        for anim in &self.smil_anims {
+            match anim.next_edge_s(time_s) {
+                AnimPace::Continuous => {
+                    changing_now = true;
+                }
+                AnimPace::HoldUntil(dt) => {
+                    if dt > 1e-4 {
+                        next_edge = next_edge.min(dt);
+                    }
+                }
+            }
+        }
+        for anim in &self.css_anims {
+            match anim.next_edge_s(time_s) {
+                AnimPace::Continuous => {
+                    changing_now = true;
+                }
+                AnimPace::HoldUntil(dt) => {
+                    if dt > 1e-4 {
+                        next_edge = next_edge.min(dt);
+                    }
+                }
+            }
+        }
+
+        if changing_now {
+            continuous_step_s.min(next_edge).clamp(min_step, max_wait)
+        } else if next_edge.is_finite() {
+            next_edge.clamp(min_step, max_wait)
+        } else {
+            max_wait
+        }
+    }
+
+    /// Serializes the SVG source evaluated at `time_s` into `out` using an
+    /// already-parsed `doc` matching `self.source`, stripping SMIL elements and
+    /// `@keyframes` blocks while keeping namespaces, `<defs>`, text content,
     /// and static styling intact.
-    pub(crate) fn render_at(&self, time_s: f64) -> Option<String> {
-        let doc = parse_xml(&self.source)?;
+    pub(crate) fn render_at_doc(&self, doc: &Document<'_>, time_s: f64, out: &mut String) {
         let mut attr_overrides: HashMap<NodeId, BTreeMap<String, String>> = HashMap::new();
         let mut style_overrides: HashMap<NodeId, BTreeMap<String, String>> = HashMap::new();
         let mut transform_appends: HashMap<NodeId, Vec<String>> = HashMap::new();
         let mut transform_replaces: HashMap<NodeId, String> = HashMap::new();
         let mut motion_transforms: HashMap<NodeId, String> = HashMap::new();
 
-        let id_map = collect_id_map(&doc);
+        let id_map = collect_id_map(doc);
 
         for anim in &self.smil_anims {
-            let Some(target) = resolve_smil_target(&doc, anim, &id_map) else {
+            let Some(target) = resolve_smil_target(doc, anim, &id_map) else {
                 continue;
             };
             let Some(val) = anim.eval(time_s) else {
@@ -137,12 +186,15 @@ impl AnimationPlan {
             }
         }
 
-        let mut out = String::with_capacity(self.source.len() + 256);
+        out.clear();
+        if out.capacity() < self.source.len() + 256 {
+            out.reserve(self.source.len() + 256 - out.capacity());
+        }
         let style_ranges = &self.css_keyframe_ranges;
         for child in doc.root().children() {
             write_node(
                 child,
-                &mut out,
+                out,
                 &attr_overrides,
                 &style_overrides,
                 &transform_replaces,
@@ -151,8 +203,26 @@ impl AnimationPlan {
                 style_ranges,
             );
         }
+    }
+
+    /// Serializes the SVG source evaluated at `time_s`.
+    #[cfg(test)]
+    pub(crate) fn render_at(&self, time_s: f64) -> Option<String> {
+        let doc = parse_xml(&self.source)?;
+        let mut out = String::with_capacity(self.source.len() + 256);
+        self.render_at_doc(&doc, time_s, &mut out);
         Some(out)
     }
+}
+
+/// Parses `source` with the same XML options used by [`analyze`].
+pub(crate) fn parse_svg_doc(source: &str) -> Option<Document<'_>> {
+    parse_xml(source)
+}
+
+enum AnimPace {
+    Continuous,
+    HoldUntil(f64),
 }
 
 /// Analyzes `source` for declarative SMIL or CSS animations. Returns `None` for
@@ -855,6 +925,7 @@ struct SmilAnim {
     additive_sum: bool,
     discrete: bool,
     values: Vec<String>,
+    key_points: Vec<f64>,
     key_times: Vec<f64>,
     key_splines: Vec<CubicBezier>,
 }
@@ -885,16 +956,106 @@ impl SmilAnim {
                 let raw = self.eval_transform_nums(progress);
                 format_svg_transform(kind, &raw)
             }
-            SmilKind::Motion { path, rotate } => eval_motion(path, *rotate, progress),
+            SmilKind::Motion { path, rotate } => {
+                let dist = self.eval_motion_progress(progress);
+                eval_motion(path, *rotate, dist)
+            }
         })
     }
 
+    fn eval_motion_progress(&self, progress: f64) -> f64 {
+        let count = self.key_points.len();
+        if count == 0 {
+            return progress;
+        }
+        if count == 1 {
+            return self.key_points[0].clamp(0.0, 1.0);
+        }
+        let (i0, i1, u) = self.segment_for(count, progress);
+        let a = self.key_points[i0];
+        let b = self.key_points[i1];
+        (a + (b - a) * u).clamp(0.0, 1.0)
+    }
+
+    fn next_edge_s(&self, time_s: f64) -> AnimPace {
+        let local = time_s - self.begin_s;
+        if local < 0.0 {
+            return AnimPace::HoldUntil(-local);
+        }
+        let max_active = match (self.repeat, self.repeat_dur_s) {
+            (RepeatCount::Infinite, None) => f64::INFINITY,
+            (RepeatCount::Infinite, Some(rd)) => rd,
+            (RepeatCount::Finite(n), None) => self.dur_s * f64::from(n),
+            (RepeatCount::Finite(n), Some(rd)) => (self.dur_s * f64::from(n)).min(rd),
+        };
+        if local >= max_active {
+            return AnimPace::HoldUntil(f64::INFINITY);
+        }
+        let in_cycle = local % self.dur_s;
+        let progress = in_cycle / self.dur_s;
+        let count = if matches!(self.kind, SmilKind::Motion { .. }) && !self.key_points.is_empty() {
+            self.key_points.len()
+        } else {
+            self.values.len()
+        };
+        if count <= 1 {
+            return AnimPace::HoldUntil(self.dur_s - in_cycle);
+        }
+        if self.discrete {
+            let next_p = if self.key_times.len() == count {
+                self.key_times
+                    .iter()
+                    .copied()
+                    .find(|&kt| kt > progress + 1e-6)
+                    .unwrap_or(1.0)
+            } else {
+                let idx = ((progress * count as f64).floor() as usize).min(count - 1);
+                ((idx + 1) as f64 / count as f64).min(1.0)
+            };
+            return AnimPace::HoldUntil(((next_p - progress) * self.dur_s).max(1e-3));
+        }
+        let (i0, i1, _) = self.segment_for(count, progress);
+        if i0 == i1 {
+            return AnimPace::HoldUntil(((1.0 - progress) * self.dur_s).max(1e-3));
+        }
+        let is_hold = if matches!(self.kind, SmilKind::Motion { .. }) && !self.key_points.is_empty()
+        {
+            (self.key_points[i0] - self.key_points[i1]).abs() < 1e-6
+        } else {
+            self.values.get(i0) == self.values.get(i1)
+        };
+        if is_hold {
+            let t1 = if self.key_times.len() == count {
+                self.key_times[i1]
+            } else {
+                i1 as f64 / (count - 1) as f64
+            };
+            AnimPace::HoldUntil(((t1 - progress) * self.dur_s).max(1e-3))
+        } else {
+            AnimPace::Continuous
+        }
+    }
+
     fn segment(&self, progress: f64) -> (usize, usize, f64) {
-        let count = self.values.len();
+        self.segment_for(self.values.len(), progress)
+    }
+
+    fn segment_for(&self, count: usize, progress: f64) -> (usize, usize, f64) {
         if count <= 1 {
             return (0, 0, 0.0);
         }
         if self.discrete {
+            if self.key_times.len() == count {
+                let mut idx = 0;
+                for (i, &kt) in self.key_times.iter().enumerate() {
+                    if progress + 1e-9 >= kt {
+                        idx = i;
+                    } else {
+                        break;
+                    }
+                }
+                return (idx, idx, 0.0);
+            }
             let idx = ((progress * count as f64).floor() as usize).min(count - 1);
             return (idx, idx, 0.0);
         }
@@ -903,6 +1064,9 @@ impl SmilAnim {
         } else {
             (0..count).map(|i| i as f64 / (count - 1) as f64).collect()
         };
+        if progress <= times[0] {
+            return (0, 1, 0.0);
+        }
         for i in 0..count - 1 {
             let t0 = times[i];
             let t1 = times[i + 1];
@@ -1044,6 +1208,71 @@ fn parse_motion_path(raw: &str) -> Vec<MotionSegment> {
                 for &dy in &c.nums {
                     push_line(cx, cy, cx, cy + dy);
                     cy += dy;
+                }
+            }
+            'Q' => {
+                for chunk in c.nums.as_chunks::<4>().0 {
+                    let (x0, y0) = (cx, cy);
+                    let mut px = x0;
+                    let mut py = y0;
+                    for step in 1..=16 {
+                        let t = step as f64 / 16.0;
+                        let u = 1.0 - t;
+                        let nx = u * u * x0 + 2.0 * u * t * chunk[0] + t * t * chunk[2];
+                        let ny = u * u * y0 + 2.0 * u * t * chunk[1] + t * t * chunk[3];
+                        push_line(px, py, nx, ny);
+                        px = nx;
+                        py = ny;
+                    }
+                    cx = chunk[2];
+                    cy = chunk[3];
+                }
+            }
+            'q' => {
+                for chunk in c.nums.as_chunks::<4>().0 {
+                    let (x0, y0) = (cx, cy);
+                    let (c1x, c1y) = (x0 + chunk[0], y0 + chunk[1]);
+                    let (ex, ey) = (x0 + chunk[2], y0 + chunk[3]);
+                    let mut px = x0;
+                    let mut py = y0;
+                    for step in 1..=16 {
+                        let t = step as f64 / 16.0;
+                        let u = 1.0 - t;
+                        let nx = u * u * x0 + 2.0 * u * t * c1x + t * t * ex;
+                        let ny = u * u * y0 + 2.0 * u * t * c1y + t * t * ey;
+                        push_line(px, py, nx, ny);
+                        px = nx;
+                        py = ny;
+                    }
+                    cx = ex;
+                    cy = ey;
+                }
+            }
+            'c' => {
+                for chunk in c.nums.as_chunks::<6>().0 {
+                    let (x0, y0) = (cx, cy);
+                    let (c1x, c1y) = (x0 + chunk[0], y0 + chunk[1]);
+                    let (c2x, c2y) = (x0 + chunk[2], y0 + chunk[3]);
+                    let (ex, ey) = (x0 + chunk[4], y0 + chunk[5]);
+                    let mut px = x0;
+                    let mut py = y0;
+                    for step in 1..=8 {
+                        let t = step as f64 / 8.0;
+                        let u = 1.0 - t;
+                        let nx = u * u * u * x0
+                            + 3.0 * u * u * t * c1x
+                            + 3.0 * u * t * t * c2x
+                            + t * t * t * ex;
+                        let ny = u * u * u * y0
+                            + 3.0 * u * u * t * c1y
+                            + 3.0 * u * t * t * c2y
+                            + t * t * t * ey;
+                        push_line(px, py, nx, ny);
+                        px = nx;
+                        py = ny;
+                    }
+                    cx = ex;
+                    cy = ey;
                 }
             }
             'C' => {
@@ -1203,6 +1432,15 @@ fn collect_smil_anims<'a>(
             Vec::new()
         };
 
+        let key_points = node
+            .attribute("keyPoints")
+            .map(|kp| {
+                kp.split(';')
+                    .filter_map(|s| s.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .collect()
+            })
+            .unwrap_or_default();
         let key_times = node
             .attribute("keyTimes")
             .map(|kt| {
@@ -1256,7 +1494,18 @@ fn collect_smil_anims<'a>(
                 SmilKind::Transform { kind }
             }
             "animateMotion" => {
-                let Some(raw_path) = node.attribute("path") else {
+                let path_attr = node.attribute("path").or_else(|| {
+                    let mpath = node
+                        .children()
+                        .find(|c| c.is_element() && c.tag_name().name() == "mpath")?;
+                    let target_href = mpath
+                        .attribute("href")
+                        .or_else(|| mpath.attribute(("http://www.w3.org/1999/xlink", "href")))?;
+                    let target_id = target_href.trim().strip_prefix('#')?;
+                    let path_node = doc.get_node(*id_map.get(target_id)?)?;
+                    path_node.attribute("d")
+                });
+                let Some(raw_path) = path_attr else {
                     continue;
                 };
                 let path = parse_motion_path(raw_path);
@@ -1290,6 +1539,7 @@ fn collect_smil_anims<'a>(
             additive_sum,
             discrete,
             values,
+            key_points,
             key_times,
             key_splines,
         });
@@ -1352,6 +1602,21 @@ type CssRuleList = Vec<(String, PropMap)>;
 type ParsedCss = (KeyframeTable, CssRuleList, Vec<(usize, usize)>);
 
 impl CssAnim {
+    fn next_edge_s(&self, time_s: f64) -> AnimPace {
+        let local = time_s - self.delay_s;
+        if local < 0.0 {
+            return AnimPace::HoldUntil(-local);
+        }
+        let max_active = match self.repeat {
+            RepeatCount::Infinite => f64::INFINITY,
+            RepeatCount::Finite(n) => self.dur_s * f64::from(n),
+        };
+        if local >= max_active {
+            return AnimPace::HoldUntil(f64::INFINITY);
+        }
+        AnimPace::Continuous
+    }
+
     fn eval(&self, time_s: f64) -> Option<CssEval> {
         let local = time_s - self.delay_s;
         if local < 0.0 {
@@ -2142,6 +2407,11 @@ fn write_node(
             written_attrs.insert(name);
             continue;
         }
+        // Skip presentation attributes overridden by inline style so stale
+        // attributes (e.g. `opacity="0"`) never compete with evaluated frames.
+        if styles.is_some_and(|m| m.contains_key(name)) {
+            continue;
+        }
         out.push(' ');
         out.push_str(name);
         out.push_str("=\"");
@@ -2428,5 +2698,80 @@ mod tests {
         let mid = plan.render_at(0.5).unwrap();
         assert!(start.contains("fill:rgba(0,0,0,0.000)"), "{start}");
         assert!(mid.contains("fill:rgba(128,0,0,0.500)"), "{mid}");
+    }
+
+    #[test]
+    fn discrete_keytimes_and_mpath_quadratic_keypoints_and_long_duration() {
+        // Matches agents-workspace mascot & strip patterns:
+        // - 24s cycle (not truncated at 12s)
+        // - calcMode="discrete" with keyTimes ending < 1.0
+        // - <animateMotion> using <mpath href="#..."/>, quadratic Q curve, and keyPoints
+        // - stale opacity="0" attribute overridden cleanly by inline style
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="860" height="100">
+            <path id="bolt1" d="M100 50Q200 0 300 50" fill="none"/>
+            <clipPath id="type">
+                <rect x="0" y="0" height="20" width="100">
+                    <animate attributeName="width" dur="16s" repeatCount="indefinite"
+                        calcMode="discrete" values="0;50;100;0" keyTimes="0.0;0.1;0.2;0.95"/>
+                </rect>
+            </clipPath>
+            <g id="actor" opacity="0">
+                <animate attributeName="opacity" dur="24s" repeatCount="indefinite"
+                    calcMode="discrete" values="0;1;0" keyTimes="0.0;0.6;0.8"/>
+            </g>
+            <g id="spark" opacity="0">
+                <animateMotion dur="24s" repeatCount="indefinite" calcMode="linear"
+                    keyPoints="0;0;1;1" keyTimes="0;0.25;0.5;1">
+                    <mpath href="#bolt1"/>
+                </animateMotion>
+                <animate attributeName="opacity" dur="24s" repeatCount="indefinite"
+                    calcMode="discrete" values="0;1;0" keyTimes="0;0.25;0.5"/>
+            </g>
+        </svg>"##;
+        let plan = analyze(svg).expect("plan");
+        // LCM(16s, 24s) = 48s capped at MAX_DURATION_S (30s); verify > 12s!
+        assert!(plan.duration_s() >= 24.0, "got {}", plan.duration_s());
+
+        // Discrete keyTimes: clip width is 0 at t=0, 50 at t=2s (0.125), 100 at t=8s (0.5), 0 at t=15.5s (0.96875).
+        let f_type_0 = plan.render_at(0.0).unwrap();
+        let f_type_1 = plan.render_at(2.0).unwrap();
+        let f_type_2 = plan.render_at(8.0).unwrap();
+        let f_type_3 = plan.render_at(15.5).unwrap();
+        assert!(f_type_0.contains("width=\"0\""), "{f_type_0}");
+        assert!(f_type_1.contains("width=\"50\""), "{f_type_1}");
+        assert!(f_type_2.contains("width=\"100\""), "{f_type_2}");
+        assert!(f_type_3.contains("width=\"0\""), "{f_type_3}");
+
+        // Actor opacity: 0 before 14.4s (0.6), 1 at 16s (0.667), 0 after 19.2s (0.8).
+        let f_early = plan.render_at(12.0).unwrap();
+        let f_mid = plan.render_at(16.0).unwrap();
+        let f_late = plan.render_at(21.0).unwrap();
+        assert!(f_early.contains("style=\"opacity:0\""), "{f_early}");
+        assert!(
+            f_mid.contains("style=\"opacity:1\"") && !f_mid.contains("opacity=\"0\""),
+            "stale presentation attr should not remain when overridden: {f_mid}"
+        );
+        assert!(f_late.contains("style=\"opacity:0\""), "{f_late}");
+
+        // Motion along quadratic curve with keyPoints="0;0;1;1" and keyTimes="0;0.25;0.5;1":
+        // At t=3s (0.125) still at start (100,50). At t=9s (0.375) halfway along Q(100,50;200,0;300,50) -> (200,25).
+        // At t=18s (0.75) held at end (300,50).
+        let m_start = plan.render_at(3.0).unwrap();
+        let m_mid = plan.render_at(9.0).unwrap();
+        let m_end = plan.render_at(18.0).unwrap();
+        assert!(m_start.contains("translate(100.000,50.000)"), "{m_start}");
+        assert!(m_mid.contains("translate(200.000,25"), "{m_mid}");
+        assert!(m_end.contains("translate(300.000,50.000)"), "{m_end}");
+
+        // Discrete-only plan next_change_delay_s jumps directly to the next transition.
+        let blink = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+            <rect width="10" height="10">
+                <animate attributeName="opacity" dur="1.0s" repeatCount="indefinite"
+                    calcMode="discrete" values="1;0" keyTimes="0;0.5"/>
+            </rect>
+        </svg>"#;
+        let bplan = analyze(blink).unwrap();
+        let dt = bplan.next_change_delay_s(0.1, STREAM_CONTINUOUS_STEP_S);
+        assert!((dt - 0.4).abs() < 0.02, "expected ~0.4s hold, got {dt}");
     }
 }
