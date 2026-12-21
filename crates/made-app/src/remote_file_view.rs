@@ -229,6 +229,28 @@ impl RemoteFileView {
         self.editing.is_some()
     }
 
+    /// Header mode label (`"EDITOR"` or `"PREVIEW"`) matching the file view
+    /// card's own mode logic.
+    pub fn header_mode_label(&self) -> &'static str {
+        use crate::file_view_label::{mode_label, FileViewState};
+        let editing = self.editing.is_some();
+        let state = if let Some(markup) = self.markup.as_ref() {
+            match markup.mode {
+                DocMode::Rendered => FileViewState::Rendered,
+                DocMode::Source => FileViewState::Source { editing },
+            }
+        } else if let Some(media) = self.media.as_ref() {
+            match media.svg().map(crate::media_view::SvgContent::mode) {
+                Some(crate::media_view::SvgMode::Rendered) => FileViewState::Rendered,
+                Some(crate::media_view::SvgMode::Source) => FileViewState::Source { editing },
+                None => FileViewState::Media,
+            }
+        } else {
+            FileViewState::Text { editing }
+        };
+        mode_label(state)
+    }
+
     pub fn read_only_text(&self) -> bool {
         self.read_only_text
     }
@@ -1514,5 +1536,13 @@ mod tests {
         });
         assert_eq!(doc.failures(1), [ImageFailure::NeedsHelper]);
         doc.nothing_asked();
+    }
+
+    #[test]
+    fn header_mode_label_tracks_rendered_and_source_modes() {
+        let mut doc = Rendered::new("# Heading\n");
+        assert_eq!(doc.file.header_mode_label(), "PREVIEW");
+        doc.file.set_doc_mode(DocMode::Source);
+        assert_eq!(doc.file.header_mode_label(), "EDITOR");
     }
 }

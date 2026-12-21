@@ -1355,6 +1355,9 @@ pub struct ExplorerPane {
     /// The user chose to close the workspace tab and nothing stands in the way.
     close_tab_ready: bool,
     preview_opened: bool,
+    /// Whether the open file or diff is currently hidden behind the terminal
+    /// member in the tab slot.
+    preview_hidden: bool,
     preview_focus_pending: bool,
     /// The editor had the keyboard focus at the end of the last frame.
     editor_focused: bool,
@@ -1478,6 +1481,7 @@ impl ExplorerPane {
             close_ready: false,
             close_tab_ready: false,
             preview_opened: false,
+            preview_hidden: false,
             preview_focus_pending: false,
             editor_focused: false,
             editor_focus_pending: false,
@@ -1575,6 +1579,60 @@ impl ExplorerPane {
     /// The id of the unsaved-changes dot, present only while it is painted.
     pub fn unsaved_indicator_id(&self) -> egui::Id {
         self.ui_scope.with("preview-unsaved")
+    }
+
+    /// Record whether the open file or diff is hidden behind the terminal.
+    pub fn set_preview_hidden(&mut self, hidden: bool) {
+        self.preview_hidden = hidden;
+    }
+
+    /// Ask to close the open file or diff view (prompting if unsaved edits exist).
+    pub fn request_close_preview(&mut self) {
+        self.request_intent(Intent::Close);
+    }
+
+    /// Whether a close request may close the file/diff view immediately.
+    pub fn take_close_ready(&mut self) -> bool {
+        std::mem::take(&mut self.close_ready)
+    }
+
+    /// Metadata for the currently open file or git diff, for the workspace tab
+    /// slot's coupled file member.
+    pub fn file_tab_summary(&self) -> Option<crate::workbench::FileTabSummary> {
+        if let Some(diff) = self.diff.as_ref() {
+            let path = &diff.target().path;
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            return Some(crate::workbench::FileTabSummary {
+                label,
+                path: path.display().to_string(),
+                mode: "DIFF",
+                is_diff: true,
+                dirty: false,
+            });
+        }
+        let path = self.preview.path.as_ref()?;
+        let label = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let editing = self.file.as_ref().is_some_and(|f| f.editing.is_some());
+        let media = self.file.as_ref().and_then(|f| f.media.as_ref());
+        let markup_mode = self
+            .file
+            .as_ref()
+            .and_then(|f| f.markup.as_ref().map(|m| m.mode));
+        let label_state =
+            file_view_label_state(editing, media, self.preview.document.as_ref(), markup_mode);
+        Some(crate::workbench::FileTabSummary {
+            label,
+            path: path.display().to_string(),
+            mode: mode_label(label_state),
+            is_diff: false,
+            dirty: self.has_unsaved_edits(),
+        })
     }
 
     /// Whether a file-open event is waiting to select the preview surface.
@@ -2089,6 +2147,15 @@ impl ExplorerPane {
         self.pending_anchor = None;
         self.preview_opened = true;
         self.focus_preview();
+        if self.preview_hidden
+            && self.diff.is_none()
+            && self.conflicted_open.is_none()
+            && self.preview.path.as_deref() == Some(path.as_path())
+        {
+            // Re-selecting the already-open file while it is hidden behind the
+            // terminal simply restores it with scroll, cursor, and edits intact.
+            return;
+        }
         if self.file.is_some() && self.preview.path.as_deref() == Some(path.as_path()) {
             // The same file again: reload it unless it has unsaved edits. A
             // conflicted file shows its markers.
@@ -2136,6 +2203,14 @@ impl ExplorerPane {
         };
         self.preview_opened = true;
         self.focus_preview();
+        if self.preview_hidden
+            && self
+                .diff
+                .as_ref()
+                .is_some_and(|diff| diff.target().request == target.request)
+        {
+            return;
+        }
         self.request_intent(Intent::OpenDiff(target));
     }
 
@@ -10762,10 +10837,18 @@ mod tests {
             Some(pane.preview_focus_id())
         );
         let text = output_text(&output);
-        assert!(text.contains("Close"));
-        assert!(text.contains("Refresh"));
+        assert!(ctx
+            .read_response(pane.preview_action_id(PreviewAction::Close))
+            .is_some());
+        assert!(ctx
+            .read_response(pane.preview_action_id(PreviewAction::Refresh))
+            .is_some());
         assert!(!text.contains("Copy path"));
-        assert!(text.contains("Save"), "a writable file is editable");
+        assert!(
+            ctx.read_response(pane.preview_action_id(PreviewAction::Save))
+                .is_some(),
+            "a writable file is editable"
+        );
         assert!(
             !text.contains("read-only"),
             "a writable file shows no read-only label"
@@ -10899,12 +10982,15 @@ mod tests {
         output.textures_delta.clear();
         let text = output_text(&output);
         assert!(text.contains("EDITOR"));
-        assert!(text.contains("Save"));
+        assert!(ctx
+            .read_response(pane.preview_action_id(PreviewAction::Save))
+            .is_some());
         assert!(!text.contains("read-only"));
-        assert!(text.contains("Close"));
-        assert!(text.contains("Refresh"));
         assert!(ctx
             .read_response(pane.preview_action_id(PreviewAction::Close))
+            .is_some());
+        assert!(ctx
+            .read_response(pane.preview_action_id(PreviewAction::Refresh))
             .is_some());
     }
 
@@ -12187,5 +12273,67 @@ mod tests {
             wt_targets.contains(&(refs_dir, true)),
             "linked worktree must watch common refs recursively: {wt_targets:?}"
         );
+    }
+
+    #[test]
+    fn hidden_open_file_reselect_restores_without_reloading_and_dirty_close_prompts() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut pane, _log, file) = pane_with_open_file(temp.path(), "note.txt", "hello\n");
+        let summary = pane.file_tab_summary().expect("open file summary");
+        assert_eq!(summary.label, "note.txt");
+        assert_eq!(summary.mode, "EDITOR");
+        assert!(!summary.is_diff);
+        assert!(!summary.dirty);
+
+        // Hide the file behind the terminal, edit it, and modify the file on disk.
+        type_into_editor(&mut pane, "unsaved");
+        assert!(pane.file_tab_summary().unwrap().dirty);
+        pane.set_preview_hidden(true);
+        std::fs::write(&file, "changed-on-disk\n").unwrap();
+
+        // Re-selecting the same open file restores it without reloading or prompting.
+        let serial_before = pane.file_view_serial();
+        pane.open_preview(file.clone());
+        assert!(pane.take_preview_opened());
+        assert_eq!(pane.file_view_serial(), serial_before);
+        assert!(pane.prompt_view().is_none());
+        assert_eq!(pane.editor_text(), Some("hello\nunsaved"));
+
+        // Requesting close on a dirty file opens the unsaved-edits prompt
+        // instead of closing immediately.
+        pane.request_close_preview();
+        assert!(!pane.take_close_ready());
+        assert!(pane.prompt_view().is_some());
+
+        // Choosing Don't Save makes close ready.
+        pane.answer_prompt(Choice::DontSave);
+        assert!(pane.take_close_ready());
+    }
+
+    #[test]
+    fn replacing_hidden_dirty_file_prompts_and_deleting_marks_close_ready() {
+        let temp = tempfile::tempdir().unwrap();
+        let other = temp.path().join("other.txt");
+        fs::write(&other, "other\n").unwrap();
+        let (mut pane, _log, file) = pane_with_open_file(temp.path(), "first.txt", "alpha\n");
+        type_into_editor(&mut pane, "dirty");
+        pane.set_preview_hidden(true);
+
+        // Opening another file while the hidden file is dirty prompts instead
+        // of silently dropping edits.
+        pane.open_preview(other.clone());
+        assert!(pane.prompt_view().is_some());
+        assert_eq!(pane.preview_path(), Some(file.as_path()));
+        pane.answer_prompt(Choice::DontSave);
+        assert_eq!(pane.preview_path(), Some(other.as_path()));
+
+        // Deleting a hidden open file marks `close_ready` so the owner can
+        // clear the stale companion icon.
+        let (mut pane, _log, file) = pane_with_open_file(temp.path(), "gone.txt", "bye\n");
+        let deleted = pane.file.as_ref().unwrap().unsaved.path().to_path_buf();
+        let _ = file;
+        pane.set_preview_hidden(true);
+        pane.close_document_inside(&deleted);
+        assert!(pane.take_close_ready());
     }
 }

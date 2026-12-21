@@ -214,6 +214,39 @@ pub enum LeftSurface {
     Preview,
 }
 
+/// Summary of an open file or git diff, independent of whether it is currently
+/// focused or hidden behind the terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTabSummary {
+    /// Basename shown in the tab label and tooltip title.
+    pub label: String,
+    /// Full display path shown in the tooltip.
+    pub path: String,
+    /// Mode label (`"EDITOR"`, `"PREVIEW"`, or `"DIFF"`).
+    pub mode: &'static str,
+    /// Whether this entry is a git change diff rather than a file view.
+    pub is_diff: bool,
+    /// Whether the open document has unsaved edits.
+    pub dirty: bool,
+}
+
+/// Coupled file or diff member presented inside its owning workspace's tab slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTabMember {
+    /// Basename shown in the tab label and tooltip title.
+    pub label: String,
+    /// Full display path shown in the tooltip.
+    pub path: String,
+    /// Mode label (`"EDITOR"`, `"PREVIEW"`, or `"DIFF"`).
+    pub mode: &'static str,
+    /// Whether this entry is a git change diff rather than a file view.
+    pub is_diff: bool,
+    /// Whether the open document has unsaved edits.
+    pub dirty: bool,
+    /// Whether the file/diff is currently focused (`LeftSurface::Preview`).
+    pub focused: bool,
+}
+
 /// Worktree metadata state for the header and diagnostics.
 #[derive(Debug, Clone, Default)]
 pub struct WorktreeState {
@@ -2443,6 +2476,121 @@ impl Workbench {
         if let Some(terminal) = self.terminal.as_mut() {
             terminal.set_visible(self.visible && surface == LeftSurface::Terminal);
         }
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.set_preview_hidden(surface != LeftSurface::Preview);
+        }
+    }
+
+    /// Coupled file or git diff member for this workspace's tab slot, when a
+    /// file or diff is currently open (whether focused or hidden behind the
+    /// terminal).
+    pub fn file_tab_member(&self) -> Option<FileTabMember> {
+        let summary = if let Some(explorer) = self.explorer.as_ref() {
+            explorer.file_tab_summary()?
+        } else if let Some(diff) = self.remote_diff.as_ref() {
+            let path = &diff.view.target().path;
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            FileTabSummary {
+                label,
+                path: path.display().to_string(),
+                mode: "DIFF",
+                is_diff: true,
+                dirty: false,
+            }
+        } else if let Some(file) = self.remote_file.as_ref() {
+            let path = file.display_path();
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            FileTabSummary {
+                label,
+                path: path.display().to_string(),
+                mode: file.header_mode_label(),
+                is_diff: false,
+                dirty: file.is_dirty(),
+            }
+        } else if self.remote_has_preview() {
+            let path = self
+                .remote
+                .as_ref()
+                .and_then(|r| r.workspace.open_file_path())
+                .map(|p| p.to_utf8().unwrap_or("<non-utf8>").to_owned())?;
+            let label = std::path::Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone());
+            FileTabSummary {
+                label,
+                path,
+                mode: "PREVIEW",
+                is_diff: false,
+                dirty: false,
+            }
+        } else {
+            return None;
+        };
+        Some(FileTabMember {
+            label: summary.label,
+            path: summary.path,
+            mode: summary.mode,
+            is_diff: summary.is_diff,
+            dirty: summary.dirty,
+            focused: self.left_surface == LeftSurface::Preview,
+        })
+    }
+
+    /// Switch the left surface back to the live terminal without closing the
+    /// open file or diff view.
+    pub fn show_terminal_surface(&mut self) {
+        self.set_left_surface(LeftSurface::Terminal);
+    }
+
+    /// Switch the left surface to the workspace's open file or diff view
+    /// without reloading it. When `focus` is true (pointer activation), moves
+    /// keyboard focus into the file view; when false (Enter/Space on the tab
+    /// icon), leaves keyboard focus on the tab strip.
+    pub fn show_file_surface(&mut self, focus: bool) {
+        if self.file_tab_member().is_none() {
+            return;
+        }
+        self.set_left_surface(LeftSurface::Preview);
+        if focus {
+            if let Some(explorer) = self.explorer.as_mut() {
+                explorer.focus_preview();
+            } else if self.is_remote() {
+                self.remote_preview_focus_pending = true;
+            }
+        }
+    }
+
+    /// Ask to close this workspace's open file or diff view. Clean views close
+    /// immediately and return to the terminal; dirty documents open the
+    /// workspace's unsaved-changes dialog and focus the file view so the dialog
+    /// is visible.
+    pub fn request_close_file_view(&mut self) {
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.request_close_preview();
+            if explorer.take_close_ready() {
+                self.close_preview();
+            } else {
+                self.set_left_surface(LeftSurface::Preview);
+            }
+        } else if self.remote_diff.is_some() {
+            self.close_preview();
+        } else if let Some(file) = self.remote_file.as_mut() {
+            let outcome = file.request(crate::unsaved::Intent::Close);
+            if self.drive_remote_file(outcome) {
+                self.close_preview();
+            } else {
+                self.set_left_surface(LeftSurface::Preview);
+            }
+        } else if self.remote_has_preview() {
+            self.close_preview();
+        }
     }
     /// Return from preview to the same live terminal with fresh focus. Closing
     /// clears the loaded preview: it reopens only by selecting the file in the
@@ -2498,6 +2646,12 @@ impl Workbench {
     /// own unsaved-changes dialog opens; [`Self::take_close_tab_ready`] reports
     /// when the tab may close.
     pub fn request_close_tab(&mut self) {
+        if self.has_unsaved_edits() {
+            // Bring a hidden dirty file forward so the unsaved-changes dialog
+            // and any save conflict/failure notice render over the file view
+            // card without leaking input to the terminal.
+            self.set_left_surface(LeftSurface::Preview);
+        }
         if let Some(explorer) = self.explorer.as_mut() {
             explorer.request_close_tab();
         } else if let Some(file) = self.remote_file.as_mut() {
@@ -4285,9 +4439,14 @@ impl Workbench {
 
     /// The user answered the unsaved-changes dialog of the remote file.
     pub(crate) fn answer_remote_file_prompt(&mut self, choice: crate::unsaved::Choice) {
-        if let Some(file) = self.remote_file.as_mut() {
+        let close = if let Some(file) = self.remote_file.as_mut() {
             let outcome = file.choose(choice);
-            self.drive_remote_file(outcome);
+            self.drive_remote_file(outcome)
+        } else {
+            false
+        };
+        if close {
+            self.close_preview();
         }
     }
 
@@ -4961,8 +5120,12 @@ impl Workbench {
                 _ => {}
             }
         }
+        let mut close = false;
         for outcome in outcomes {
-            self.drive_remote_file(outcome);
+            close |= self.drive_remote_file(outcome);
+        }
+        if close {
+            self.close_preview();
         }
         for code in failed_links {
             self.remote_link_failed(code);
@@ -5208,6 +5371,17 @@ impl Workbench {
         for target in open_changes {
             // A file with unsaved edits is replaced only after the user chose.
             let display = self.remote_diff_target(&target);
+            if self.left_surface != LeftSurface::Preview
+                && self
+                    .remote_diff
+                    .as_ref()
+                    .is_some_and(|diff| diff.view.target().request == display.request)
+            {
+                // Re-selecting the already-open hidden diff restores it
+                // without reloading from the server.
+                open_preview = true;
+                continue;
+            }
             self.remote_pending_diff = Some(target);
             let outcome = match self.remote_file.as_mut() {
                 Some(file) if file.is_dirty() => file.request_diff(display),
@@ -5227,6 +5401,7 @@ impl Workbench {
     /// being replaced keeps its unsaved edits until the user chooses; the
     /// dialog opens on this file view. Whether there is a file view.
     fn open_remote_files(&mut self, files: Vec<RemoteOpenAs>) -> bool {
+        let hidden = self.left_surface != LeftSurface::Preview;
         let mut open_preview = false;
         for open in files {
             let path = open.path.clone();
@@ -5236,6 +5411,14 @@ impl Workbench {
                 .is_some_and(|file| file.path() == &path);
             let outcome = match self.remote_file.as_mut() {
                 Some(file) if !same => file.request_open(path),
+                Some(file) if hidden && self.remote_diff.is_none() => {
+                    // Re-selecting the already-open hidden file restores it
+                    // with scroll, cursor, and mode intact without reloading.
+                    if open.mode == crate::rendered_view::DocMode::Source {
+                        file.set_doc_mode(open.mode);
+                    }
+                    crate::remote_file_view::Outcome::None
+                }
                 Some(file) if file.is_dirty() => {
                     if open.mode == crate::rendered_view::DocMode::Source {
                         file.set_doc_mode(open.mode);
@@ -7661,6 +7844,16 @@ impl Workbench {
         if fs_activity {
             self.note_git_fs_activity(now);
         }
+        if self.left_surface != LeftSurface::Preview
+            && self
+                .explorer
+                .as_mut()
+                .is_some_and(ExplorerPane::take_close_ready)
+        {
+            // A hidden file was deleted or finished closing after its prompt
+            // was answered; clear its companion icon without leaving it stale.
+            self.close_preview();
+        }
 
         self.poll_shell_root_revalidation(now);
         self.sync_shell_root_watch();
@@ -8234,6 +8427,7 @@ impl Workbench {
             let mut explorer = local_explorer(&root, generation, self.wake.clone());
             if let Some(retained) = retained {
                 explorer.adopt_retained(retained);
+                explorer.set_preview_hidden(self.left_surface != LeftSurface::Preview);
             }
             explorer.mark_root_unavailable(detail);
             self.explorer = Some(explorer);
@@ -8298,6 +8492,7 @@ impl Workbench {
         *explorer = local_explorer(&root, generation, wake);
         if let Some(retained) = retained {
             explorer.adopt_retained(retained);
+            explorer.set_preview_hidden(self.left_surface != LeftSurface::Preview);
         }
         explorer.begin_switch_measurement();
         self.diag.log_mut().record(
@@ -26622,6 +26817,85 @@ mod tests {
             assert!(shown(&workbench), "the old tab asks instead");
             assert_eq!(script.answer(), None);
             crate::credential_cache::forget_server(authority);
+        }
+
+        #[test]
+        fn coupled_remote_file_member_swaps_mode_and_closes_after_dont_save() {
+            if crate::isolated_home::isolated("workbench::tests::tab_ssh_passwords::coupled_remote_file_member_swaps_mode_and_closes_after_dont_save") {
+                return;
+            }
+            let (mut workbench, _script, _) = probing();
+            let path = made_remote::protocol::RemotePath::new("/project/guide.md").unwrap();
+            let mut file = crate::remote_file_view::RemoteFileView::new(path);
+            let bytes = b"# Title\n";
+            let version = made_remote::protocol::FileVersionWire::from_version(
+                &made_explorer::save::FileVersion::of_contents(bytes, None),
+            );
+            file.apply_document(
+                made_remote::protocol::PreviewKind::Text,
+                Some(version),
+                true,
+                "# Title\n",
+            );
+            workbench.remote_file = Some(file);
+            workbench.set_left_surface(LeftSurface::Preview);
+
+            // Rendered markdown reports PREVIEW; Source reports EDITOR.
+            let member = workbench.file_tab_member().expect("remote file member");
+            assert_eq!(member.label, "guide.md");
+            assert_eq!(member.mode, "PREVIEW");
+            assert!(member.focused);
+            workbench
+                .remote_file
+                .as_mut()
+                .unwrap()
+                .set_doc_mode(crate::rendered_view::DocMode::Source);
+            assert_eq!(workbench.file_tab_member().unwrap().mode, "EDITOR");
+
+            // Switching to terminal hides the file member without closing it.
+            workbench.show_terminal_surface();
+            assert_eq!(workbench.left_surface(), LeftSurface::Terminal);
+            let hidden = workbench
+                .file_tab_member()
+                .expect("still open while hidden");
+            assert!(!hidden.focused);
+
+            // Switching back restores the file surface.
+            workbench.show_file_surface(true);
+            assert_eq!(workbench.left_surface(), LeftSurface::Preview);
+            assert!(workbench.file_tab_member().unwrap().focused);
+
+            // Dirty edit + request_close_tab while hidden brings Preview forward
+            // and opens the unsaved prompt; Don't Save closes the file and
+            // returns to the terminal.
+            let editor = workbench
+                .remote_file
+                .as_mut()
+                .unwrap()
+                .editor_mut()
+                .unwrap();
+            editor.document_mut().text_mut().push('x');
+            editor.note_document_changed();
+            assert!(workbench.has_unsaved_edits());
+            workbench.show_terminal_surface();
+            workbench.request_close_tab();
+            assert_eq!(
+                workbench.left_surface(),
+                LeftSurface::Preview,
+                "closing a workspace with a dirty hidden file brings the file forward"
+            );
+            assert!(workbench.remote_file_prompt_view().is_some());
+            workbench.answer_remote_file_prompt(crate::unsaved::Choice::Cancel);
+            assert!(workbench.file_tab_member().is_some());
+
+            // Request closing just the file view and confirm Don't Save.
+            workbench.show_terminal_surface();
+            workbench.request_close_file_view();
+            assert_eq!(workbench.left_surface(), LeftSurface::Preview);
+            assert!(workbench.remote_file_prompt_view().is_some());
+            workbench.answer_remote_file_prompt(crate::unsaved::Choice::DontSave);
+            assert!(workbench.file_tab_member().is_none());
+            assert_eq!(workbench.left_surface(), LeftSurface::Terminal);
         }
     }
 }
