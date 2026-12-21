@@ -1741,10 +1741,16 @@ impl RenderedView {
             popup.at_pointer_fixed()
         };
         popup.show(|ui| {
-            ui.set_min_width(148.0);
+            let menu_width = theme::context_menu_width(ui, &["Copy", "Select All"]);
+            ui.set_width(menu_width);
             let selected = self.selected_text();
-            let copy =
-                theme::context_menu_action(ui, popup_id.with("copy"), "Copy", selected.is_some());
+            let copy = theme::context_menu_action(
+                ui,
+                popup_id.with("copy"),
+                "Copy",
+                selected.is_some(),
+                menu_width,
+            );
             if copy.activated {
                 if let Some(text) = selected {
                     ui.ctx().copy_text(text);
@@ -1759,6 +1765,7 @@ impl RenderedView {
                 popup_id.with("select-all"),
                 "Select All",
                 has_selectable,
+                menu_width,
             );
             if select_all.activated {
                 self.select_all();

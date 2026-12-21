@@ -701,7 +701,8 @@ fn the_svg_font_database_holds_only_the_embedded_faces() {
         svg_text_faces(),
         vec![
             ("DejaVu Sans".to_owned(), false),
-            ("DejaVu Sans".to_owned(), true)
+            ("DejaVu Sans".to_owned(), true),
+            ("DejaVu Sans Mono".to_owned(), false),
         ]
     );
 }
@@ -1699,5 +1700,47 @@ fn animated_smil_and_css_svgs_play_in_rendered_mode_and_stop_in_source_mode() {
                 "{label} Source mode must not schedule animation repaints"
             );
         }
+    }
+}
+
+#[test]
+fn discrete_hold_svg_longer_than_350ms_advances_without_resetting() {
+    set_program(env!("CARGO_BIN_EXE_made-app").into());
+    // Mirrors mascot-dark.svg's 0.8s discrete cursor blink (400ms hold on frame 0).
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+        <rect width="32" height="32" fill="#00ff00">
+            <animate attributeName="opacity" dur="0.8s" repeatCount="indefinite"
+                calcMode="discrete" values="1;0" keyTimes="0;0.5"/>
+        </rect>
+    </svg>"##;
+    let (_dir, mut view) = view_of(svg);
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while view.svg().unwrap().frame_count().is_none() {
+        assert!(Instant::now() < deadline, "did not render frame 0");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            view.ui(ui);
+        });
+        out.textures_delta.clear();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(view.svg().unwrap().is_animated());
+    // Wait past the 400ms discrete hold without sending intermediate UI ticks.
+    std::thread::sleep(Duration::from_millis(550));
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        view.ui(ui);
+    });
+    out.textures_delta.clear();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while view.svg().unwrap().current_frame().unwrap_or(0) < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "400ms discrete hold stalled on frame 0 instead of advancing"
+        );
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            view.ui(ui);
+        });
+        out.textures_delta.clear();
+        std::thread::sleep(Duration::from_millis(15));
     }
 }

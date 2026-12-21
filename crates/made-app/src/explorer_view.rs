@@ -5671,13 +5671,15 @@ pub(crate) fn file_view_card_ui(
             .max_rect(content)
             .layout(egui::Layout::right_to_left(Align::Center)),
     );
+    right.spacing_mut().item_spacing.x = HEADER_ICON_GAP;
+    let action_height = 24.0;
     let close_action = theme::icon_action_enabled(
         &mut right,
         ids.close,
         theme::IconGlyph::Close,
         PreviewAction::Close.label(),
         false,
-        layout.button_height,
+        action_height,
         theme::BG_HEADER,
         has_path,
     );
@@ -5692,7 +5694,7 @@ pub(crate) fn file_view_card_ui(
             theme::IconGlyph::Save,
             PreviewAction::Save.label(),
             false,
-            layout.button_height,
+            action_height,
             theme::BG_HEADER,
             save_enabled,
         );
@@ -5705,7 +5707,7 @@ pub(crate) fn file_view_card_ui(
         &mut right,
         ids.refresh,
         PreviewAction::Refresh.label(),
-        layout.button_height,
+        action_height,
         theme::BG_HEADER,
         has_path,
         state.loading && has_content,
@@ -6877,26 +6879,44 @@ fn file_view_surface_context_menu(
         popup.at_pointer_fixed()
     };
     popup.show(|ui| {
-        ui.set_min_width(148.0);
+        let labels: &[&str] = if document.is_some() {
+            &["Copy All", "Copy Path", "Refresh"]
+        } else {
+            &["Copy Path", "Refresh"]
+        };
+        let menu_width = theme::context_menu_width(ui, labels);
+        ui.set_width(menu_width);
         if let Some(doc) = document {
             let copy_all = theme::context_menu_action(
                 ui,
                 popup_id.with("copy-all"),
                 "Copy All",
                 !doc.lines.is_empty(),
+                menu_width,
             );
             if copy_all.activated {
                 ui.ctx().copy_text(document_text(doc));
                 ui.close();
             }
         }
-        let copy_path =
-            theme::context_menu_action(ui, popup_id.with("copy-path"), "Copy Path", has_path);
+        let copy_path = theme::context_menu_action(
+            ui,
+            popup_id.with("copy-path"),
+            "Copy Path",
+            has_path,
+            menu_width,
+        );
         if copy_path.activated {
             result.copy_path = true;
             ui.close();
         }
-        let refresh = theme::context_menu_action(ui, popup_id.with("refresh"), "Refresh", has_path);
+        let refresh = theme::context_menu_action(
+            ui,
+            popup_id.with("refresh"),
+            "Refresh",
+            has_path,
+            menu_width,
+        );
         if refresh.activated {
             result.refresh = true;
             ui.close();

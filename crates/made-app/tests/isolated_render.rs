@@ -185,7 +185,7 @@ fn another_version_is_a_replaced_program_and_is_sent_nothing() {
     if in_child("another_version_is_a_replaced_program_and_is_sent_nothing") {
         return;
     }
-    assert_replaced("\\002\\000\\000\\000", "9.9.9");
+    assert_replaced("\\003\\000\\000\\000", "9.9.9");
 }
 
 #[test]

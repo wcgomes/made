@@ -18,6 +18,7 @@ use raw_drawing::{draw, held};
 fn svg_request(svg: &[u8]) -> Vec<u8> {
     let mut request = vec![2];
     request.extend(2048_u32.to_le_bytes());
+    request.push(0); // Mode::SingleShot (protocol v3)
     request.extend((svg.len() as u64).to_le_bytes());
     request.extend(svg);
     request

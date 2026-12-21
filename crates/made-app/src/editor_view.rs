@@ -561,7 +561,11 @@ impl EditorView {
         };
 
         popup.show(|ui| {
-            ui.set_min_width(148.0);
+            let menu_width = theme::context_menu_width(
+                ui,
+                &["Cut", "Copy", "Paste", "Select All", "Undo", "Redo"],
+            );
+            ui.set_width(menu_width);
             let state = egui::TextEdit::load_state(ctx, params.id).unwrap_or_default();
             let text = self.document.text();
             let cursor_range = state
@@ -579,16 +583,20 @@ impl EditorView {
             let has_undo = state.undoer().has_undo(&current_undo_state);
             let has_redo = state.undoer().has_redo(&current_undo_state);
 
-            let mut trigger =
-                |ui: &mut Ui, key: &str, label: &str, enabled: bool, action: EditorMenuAction| {
-                    if theme::context_menu_action(ui, popup_id.with(key), label, enabled).activated
-                    {
-                        self.pending_action = Some(action);
-                        ctx.memory_mut(|memory| memory.request_focus(params.id));
-                        ctx.request_repaint();
-                        ui.close();
-                    }
-                };
+            let mut trigger = |ui: &mut Ui,
+                               key: &str,
+                               label: &str,
+                               enabled: bool,
+                               action: EditorMenuAction| {
+                if theme::context_menu_action(ui, popup_id.with(key), label, enabled, menu_width)
+                    .activated
+                {
+                    self.pending_action = Some(action);
+                    ctx.memory_mut(|memory| memory.request_focus(params.id));
+                    ctx.request_repaint();
+                    ui.close();
+                }
+            };
 
             trigger(ui, "cut", "Cut", has_selection, EditorMenuAction::Cut);
             trigger(ui, "copy", "Copy", has_selection, EditorMenuAction::Copy);

@@ -2264,6 +2264,18 @@ fn an_svg_is_a_preview_rendered_and_the_editor_in_source_even_when_edited() {
 #[test]
 fn file_view_header_action_icons_expose_tooltips() {
     let (_temp, _file, mut harness) = open_note(b"hello\n");
+    let refresh_rect = harness
+        .response(harness.action_id(PreviewAction::Refresh))
+        .rect;
+    let save_rect = harness
+        .response(harness.action_id(PreviewAction::Save))
+        .rect;
+    let close_rect = harness
+        .response(harness.action_id(PreviewAction::Close))
+        .rect;
+    assert_eq!(save_rect.width(), 24.0);
+    assert_eq!(save_rect.left() - refresh_rect.right(), 4.0);
+    assert_eq!(close_rect.left() - save_rect.right(), 4.0);
     for (action, expected) in [
         (PreviewAction::Refresh, "Refresh"),
         (PreviewAction::Save, "Save"),
@@ -2326,9 +2338,19 @@ fn editor_context_menu_supports_select_all_copy_paste_and_undo() {
             "editor context menu missing {item:?}: {menu_text:?}"
         );
     }
-    // Menu rows span the full menu width and disabled items are not enabled.
+    // Menu rows fit their labels snugly with uniform width and disabled items are not enabled.
     let cut_resp = harness.response(menu_id.with("cut"));
-    assert!(cut_resp.rect.width() >= 148.0, "full-width menu row");
+    let select_all_resp = harness.response(menu_id.with("select-all"));
+    assert_eq!(
+        cut_resp.rect.width(),
+        select_all_resp.rect.width(),
+        "menu rows share one uniform width"
+    );
+    assert!(
+        cut_resp.rect.width() > 40.0 && cut_resp.rect.width() <= 120.0,
+        "context menu should fit item text, got width {}",
+        cut_resp.rect.width()
+    );
     assert!(!cut_resp.enabled(), "Cut is disabled without selection");
 
     // Pressing Escape dismisses the menu without losing editor focus.

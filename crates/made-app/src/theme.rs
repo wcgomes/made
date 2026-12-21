@@ -1520,9 +1520,15 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
     } = options;
     let extent = icon_action_extent(height);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(extent, extent), egui::Sense::hover());
+    // Use `new_child` instead of `add_enabled_ui` so the disabled wrapper does
+    // not advance the parent layout cursor a second time (doubling icon gaps).
+    let mut builder = egui::UiBuilder::new().max_rect(rect);
+    if !enabled {
+        builder = builder.disabled();
+    }
     let mut response = ui
-        .add_enabled_ui(enabled, |ui| ui.interact(rect, id, egui::Sense::click()))
-        .inner;
+        .new_child(builder)
+        .interact(rect, id, egui::Sense::click());
     let hovered = enabled && response.hovered();
     let fill = if !enabled {
         Color32::TRANSPARENT
@@ -1999,18 +2005,43 @@ pub fn ghost_action(
     ghost_action_with(ui, id, label, selected, height, gap, true)
 }
 
+const CONTEXT_MENU_FONT_SIZE: f32 = 11.5;
+const CONTEXT_MENU_PAD_X: f32 = 12.0;
+
+/// Width that fits the widest label in a context menu with horizontal padding.
+pub fn context_menu_width(ui: &Ui, labels: &[&str]) -> f32 {
+    let font = FontId::proportional(CONTEXT_MENU_FONT_SIZE);
+    let widest = labels
+        .iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), TEXT_SECONDARY)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    (widest + CONTEXT_MENU_PAD_X * 2.0).ceil()
+}
+
 /// Full-width menu row action for context menus.
 ///
-/// Allocates the full available width (at least 148pt), left-aligns the label,
-/// and disables interaction when `enabled` is `false` so disabled items are
-/// skipped by Tab navigation.
+/// Allocates `menu_width` (or wider if the label needs more space), left-aligns
+/// the label, and disables interaction when `enabled` is `false` so disabled
+/// items are skipped by Tab navigation.
 pub fn context_menu_action(
     ui: &mut Ui,
     id: egui::Id,
     label: &str,
     enabled: bool,
+    menu_width: f32,
 ) -> ActionResponse {
-    let width = ui.available_width().max(148.0);
+    let font = FontId::proportional(CONTEXT_MENU_FONT_SIZE);
+    let text_width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), TEXT_SECONDARY)
+        .size()
+        .x;
+    let width = menu_width.max((text_width + CONTEXT_MENU_PAD_X * 2.0).ceil());
     let height = 26.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let response = ui
@@ -2030,10 +2061,12 @@ pub fn context_menu_action(
         TEXT_SECONDARY
     };
     ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-    let font = FontId::proportional(11.5);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
     ui.painter().galley(
-        egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
+        egui::pos2(
+            rect.left() + CONTEXT_MENU_PAD_X,
+            rect.center().y - galley.size().y / 2.0,
+        ),
         galley,
         color,
     );
