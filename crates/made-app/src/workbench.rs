@@ -6578,15 +6578,12 @@ impl Workbench {
             let Some(client) = remote.client.clone() else {
                 return;
             };
-            let _ = remote.workspace.expire(Instant::now());
-            remote.workspace.poll_branch_write(Instant::now());
-            remote.workspace.poll_sync(Instant::now());
             // Notifications are primary; the safety net only runs while the
             // tab is shown, and `reconcile` then reloads what it marked.
             // A hidden tab only marks what changed: it reloads on being
             // shown, so a background tab costs the server nothing per push.
-            // Run before draining `outbox` so commands enqueued by `expire`,
-            // `reconcile`, or sync polling are dispatched in the same frame.
+            // Run before draining `outbox` so git refreshes enqueued by
+            // `reconcile` are dispatched in the same frame.
             if self.visible {
                 remote.workspace.refresh_safety_net(Instant::now());
                 let _ = remote.workspace.reconcile();
@@ -6665,6 +6662,9 @@ impl Workbench {
                     }
                 }
             }
+            let _ = remote.workspace.expire(Instant::now());
+            remote.workspace.poll_branch_write(Instant::now());
+            remote.workspace.poll_sync(Instant::now());
             let released = remote.workspace.take_released_streams();
             if !released.is_empty() {
                 remote
@@ -19636,6 +19636,24 @@ mod tests {
                     self.click(rect.center());
                 }
 
+                fn action_id(&self, name: &str) -> egui::Id {
+                    egui::Id::unique(("made-remote-preview", self.bench.workbench.pane_id()))
+                        .with(("preview-action", name))
+                }
+
+                fn has_action(&self, name: &str) -> bool {
+                    self.ctx.read_response(self.action_id(name)).is_some()
+                }
+
+                fn click_action(&mut self, name: &str) {
+                    let rect = self
+                        .ctx
+                        .read_response(self.action_id(name))
+                        .unwrap_or_else(|| panic!("no action {name}"))
+                        .rect;
+                    self.click(rect.center());
+                }
+
                 fn key(&mut self, key: egui::Key) {
                     self.press(key, egui::Modifiers::NONE);
                 }
@@ -19707,9 +19725,10 @@ mod tests {
                     docs.open(name);
                     assert_eq!(docs.file().doc_mode(), Some(DocMode::Rendered));
                     let text = docs.text();
-                    for label in ["PREVIEW", "Rendered", "Source", heading, "Save"] {
+                    for label in ["PREVIEW", "Rendered", "Source", heading] {
                         assert!(text.contains(label), "{label}: {text}");
                     }
+                    assert!(docs.has_action("Save"), "missing Save icon");
                     assert!(!text.contains("EDITOR") && !text.contains("evil"), "{text}");
                     docs.click_text("Source");
                     docs.rest();
@@ -19776,7 +19795,7 @@ mod tests {
                 assert_eq!(docs.file().doc_mode(), Some(DocMode::Rendered));
                 let text = docs.text();
                 assert!(text.contains("Added") && text.contains("PREVIEW"), "{text}");
-                assert!(text.contains("Save"));
+                assert!(docs.has_action("Save"), "missing Save icon");
                 assert!(
                     docs.ctx
                         .read_response(
@@ -19826,7 +19845,7 @@ mod tests {
                     .answer_remote_file_prompt(crate::unsaved::Choice::Cancel);
                 docs.rest();
                 assert!(docs.path().ends_with("notes.md") && docs.file().is_dirty());
-                docs.click_text("Close");
+                docs.click_action("Close");
                 docs.rest();
                 assert!(docs.bench.workbench.remote_file_prompt_view().is_some());
                 docs.bench
@@ -20479,9 +20498,10 @@ mod tests {
                 docs.edit("\n# Added\n");
                 docs.bench.workbench.fail_remote_transport();
                 docs.rest();
-                for kept in ["Heading", "Added", "PREVIEW", "Save"] {
+                for kept in ["Heading", "Added", "PREVIEW"] {
                     assert!(docs.text().contains(kept), "{kept}: {}", docs.text());
                 }
+                assert!(docs.has_action("Save"), "missing Save icon");
                 reattach(&mut docs);
                 docs.until("the file again", |docs| {
                     docs.workspace()
@@ -20796,7 +20816,7 @@ mod tests {
                 assert!(!docs.text().contains(NEEDS_UPDATED_HELPER));
                 // Refresh reads what failed again.
                 docs.images.insert("gone.png".to_owned(), png(5));
-                docs.click_text("Refresh");
+                docs.click_action("Refresh");
                 docs.until("the image", |docs| {
                     let view = docs.file().rendered_view().unwrap();
                     view.images().unwrap().retained_sizes() == [[7, 7], [9, 9], [5, 5]]
