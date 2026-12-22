@@ -6,10 +6,12 @@
 //! from the same source.
 
 mod detached_spawn;
+mod pty_exec;
 mod pty_spawn;
 mod session_spawn;
 mod spawn;
 pub(crate) use detached_spawn::spawn_detached_child;
+pub(crate) use pty_exec::startup as pty_exec_startup;
 pub(crate) use pty_spawn::spawn_pty_child;
 pub(crate) use session_spawn::{spawn_piped_in_new_session, SessionChild};
 

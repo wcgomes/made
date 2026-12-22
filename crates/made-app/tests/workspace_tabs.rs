@@ -807,7 +807,6 @@ fn three_live_tabs_keep_independent_resources_and_close_only_the_owner() {
         configs.push(workbench.terminal().unwrap().options().env.clone());
         assert_eq!(workbench.explorer_root(), Some(path.as_path()));
         assert_eq!(workbench.left_surface(), LeftSurface::Terminal);
-        assert!(!workbench.sessions_visible());
         assert_eq!(
             workbench.integration().status(),
             made_app::IntegrationStatus::Unsupported

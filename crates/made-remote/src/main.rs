@@ -28,6 +28,9 @@ use std::{
 };
 
 fn main() {
+    // Before anything else: on macOS this process may only be the step that
+    // starts a terminal's program.
+    made_platform::pty_exec_startup();
     // URL helper mode: `BROWSER` names a `made-open` link to this executable
     // because it cannot carry a mode argument. Silent: the child prints the
     // URL itself when this exits non-zero.

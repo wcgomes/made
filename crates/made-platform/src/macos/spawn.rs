@@ -121,7 +121,7 @@ pub(super) struct PreparedSpawn {
 }
 
 impl PreparedSpawn {
-    /// Start the child with the file actions applied after `setsid()`.
+    /// Start the child with the file actions applied before `setsid()`.
     ///
     /// Like `execvp`, an image the kernel rejects with `ENOEXEC` is run once
     /// more as a `/bin/sh` script.

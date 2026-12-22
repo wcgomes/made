@@ -282,8 +282,6 @@ mod neutrality {
         ("ui.rs", &["opencode"], "opencode_pill_label", 2),
         ("ui.rs", &["opencode"], "\"OpenCode\",", 1),
         ("ui.rs", &["opencode"], ".opencode_version", 1),
-        ("ui.rs", &["opencode"], "Open OpenCode in the terminal.", 2),
-        ("ui.rs", &["opencode"], "All OpenCode sessions", 1),
         // The session-channel log lines.
         (
             "workbench.rs",

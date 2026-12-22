@@ -699,20 +699,14 @@ pub struct Layout {
     pub card_header_height: f32,
     pub header_padding_x: f32,
     pub content_padding: f32,
-    pub tab_strip_height: f32,
     pub tab_height: f32,
-    /// Session-map tabs keep their previous height when the workspace header
-    /// shrinks.
-    pub session_tab_height: f32,
     pub button_height: f32,
     pub primary_height: f32,
     pub status_pill_height: f32,
     pub right_card_width: f32,
     pub hide_preview_meta: bool,
-    pub max_tabs: usize,
     pub title_chars: usize,
     pub compact_title_chars: usize,
-    pub path_line_chars: usize,
     pub root_name_chars: usize,
 }
 
@@ -743,18 +737,14 @@ impl Layout {
             card_header_height: if compact { 30.0 } else { 34.0 },
             header_padding_x: if compact { 10.0 } else { 12.0 },
             content_padding: if compact { 10.0 } else { 12.0 },
-            tab_strip_height: if compact { 34.0 } else { 36.0 },
             tab_height: if compact { 24.0 } else { 26.0 },
-            session_tab_height: if compact { 26.0 } else { 28.0 },
             button_height: if compact { 24.0 } else { 26.0 },
             primary_height: if compact { 26.0 } else { 28.0 },
             status_pill_height: if compact { 18.0 } else { 20.0 },
             right_card_width,
             hide_preview_meta: height < 600.0,
-            max_tabs: if compact { 3 } else { 5 },
             title_chars: 28,
             compact_title_chars: 18,
-            path_line_chars: if compact { 48 } else { 96 },
             root_name_chars: if narrow_right { 14 } else { 28 },
         }
     }
@@ -843,13 +833,6 @@ pub fn terminal_surface(alternate_screen: bool) -> Color32 {
     } else {
         BG_TERMINAL_GLASS
     }
-}
-
-/// Overlay fill for terminal-owned body/chrome that sits on the terminal card.
-/// Primary screen: no fill, so the card's single glass layer shows through.
-/// Alternate screen: opaque `BG_TERMINAL` so TUI cells stay on an opaque surface.
-pub fn terminal_overlay_surface(alternate_screen: bool) -> Option<Color32> {
-    alternate_screen.then_some(BG_TERMINAL)
 }
 
 /// Terminal card frame. The terminal body is inset so its square grid fill
@@ -1313,8 +1296,6 @@ pub enum IconGlyph {
     Plus,
     /// Outlined panel with a right column: show/hide the explorer.
     PanelRight,
-    /// List rows with markers: optional OpenCode sessions.
-    SessionList,
     /// Small X: dismiss the picker or a chrome surface.
     Close,
     /// Small terminal window with a prompt chevron.
@@ -1752,12 +1733,6 @@ fn paint_icon_with(
             let panel = egui::Rect::from_center_size(center, egui::vec2(ICON_GLYPH_WIDTH, 11.0));
             painter.rect_stroke(panel, CornerRadius::same(2), stroke, StrokeKind::Middle);
             line(vec![point(2.0, -5.5), point(2.0, 5.5)]);
-        }
-        IconGlyph::SessionList => {
-            for y in [-4.5, 0.0, 4.5] {
-                painter.circle_filled(point(-5.0, y), 1.1, color);
-                line(vec![point(-2.0, y), point(7.0, y)]);
-            }
         }
         IconGlyph::Close => {
             line(vec![point(-3.5, -3.5), point(3.5, 3.5)]);
@@ -3457,8 +3432,6 @@ mod tests {
         assert_eq!(terminal_glass[3], 160);
         assert_eq!(terminal_surface(false), BG_TERMINAL_GLASS);
         assert_eq!(terminal_surface(true), BG_TERMINAL);
-        assert_eq!(terminal_overlay_surface(false), None);
-        assert_eq!(terminal_overlay_surface(true), Some(BG_TERMINAL));
         let layout = Layout::for_window(1280.0, 800.0);
         assert_eq!(terminal_frame(&layout, false).fill, BG_TERMINAL_GLASS);
         assert_eq!(terminal_frame(&layout, true).fill, BG_TERMINAL);
@@ -4013,11 +3986,8 @@ mod tests {
         assert_eq!(compact_edge.right_card_width, 288.0);
         let mid_edge = Layout::for_window(1099.0, 800.0);
         assert_eq!(mid_edge.right_card_width, 360.0);
-        assert_eq!(wide.max_tabs, 5);
         assert_eq!(wide.top_height, 26.0);
         assert_eq!(wide.tab_height, 26.0);
-        assert_eq!(wide.session_tab_height, 28.0);
-        assert_eq!(wide.tab_strip_height, 36.0);
         assert_eq!(wide.header_top(), 6.0);
         assert_eq!(wide.content_top(), 38.0);
 
@@ -4026,8 +3996,6 @@ mod tests {
         assert_eq!(compact.gutter, 4.0);
         assert_eq!(compact.top_height, 24.0);
         assert_eq!(compact.tab_height, 24.0);
-        assert_eq!(compact.session_tab_height, 26.0);
-        assert_eq!(compact.tab_strip_height, 34.0);
         assert_eq!(compact.header_top(), 5.0);
         assert_eq!(compact.content_top(), 34.0);
         assert_eq!(compact.right_card_width, 288.0);

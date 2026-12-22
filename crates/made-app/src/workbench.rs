@@ -1198,7 +1198,6 @@ pub struct Workbench {
     /// The document a pending document link card belongs to.
     document_card_serial: u64,
     explorer_width: f32,
-    sessions_visible: bool,
     /// Whether the About card is revealing its diagnostics detail.
     pub(crate) about_diagnostics_visible: bool,
     /// Increments when About opens so its reveal animation starts hidden.
@@ -1626,7 +1625,6 @@ impl Workbench {
             explorer_visible: true,
             document_card_serial: 0,
             explorer_width: EXPLORER_DEFAULT_WIDTH_WIDE,
-            sessions_visible: false,
             about_diagnostics_visible: false,
             about_open_generation: 0,
             tick_count: 0,
@@ -2479,14 +2477,6 @@ impl Workbench {
     pub fn explorer_width(&self) -> f32 {
         self.explorer_width
     }
-    /// Optional session map is initially hidden and retained per workspace.
-    pub fn sessions_visible(&self) -> bool {
-        self.sessions_visible
-    }
-    /// Change optional session map visibility.
-    pub fn set_sessions_visible(&mut self, visible: bool) {
-        self.sessions_visible = visible;
-    }
     /// Change explorer visibility without discarding its model.
     pub fn set_explorer_visible(&mut self, visible: bool) {
         if self.explorer_visible == visible {
@@ -3241,11 +3231,6 @@ impl Workbench {
         self.focus_unavailable = None;
         let update = self.focus.request(bridge, session_id.to_owned());
         self.handle_focus_update(update);
-    }
-
-    /// Dismiss the visible focus error.
-    pub fn dismiss_focus_error(&mut self) {
-        self.focus.clear_error();
     }
 
     fn handle_focus_update(&mut self, update: FocusUpdate) {
@@ -10677,7 +10662,7 @@ mod tests {
         };
         let mut updates = crate::updates::UpdatePanel::default();
         let mut out = ctx.run_ui(raw, |ui| {
-            workbench.ui(ui, &mut false, &mut false, &mut updates, false);
+            workbench.ui(ui, &mut false, &mut updates, false);
         });
         out.textures_delta.clear();
         out
@@ -11195,7 +11180,6 @@ mod tests {
             explorer_visible: false,
             document_card_serial: 0,
             explorer_width: 0.0,
-            sessions_visible: false,
             about_diagnostics_visible: false,
             about_open_generation: 0,
             tick_count: 0,
@@ -26057,13 +26041,7 @@ mod tests {
                     self.in_frame.store(true, Ordering::SeqCst);
                     let mut output = self.ctx.run_ui(raw, |ui| {
                         workbench.tick(ui.ctx());
-                        workbench.ui(
-                            ui,
-                            &mut false,
-                            &mut false,
-                            &mut UpdatePanel::default(),
-                            false,
-                        );
+                        workbench.ui(ui, &mut false, &mut UpdatePanel::default(), false);
                     });
                     self.in_frame.store(false, Ordering::SeqCst);
                     output.textures_delta.clear();

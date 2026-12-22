@@ -27,7 +27,7 @@ use crate::git_discard_view::{
 use crate::integration_status::IntegrationStatus;
 use crate::integrations::{rank_order, IntegrationList, IntegrationRef, Mark, Presentation};
 use crate::sanitize::{sanitize_copy_text, sanitize_display};
-use crate::session_map::{truncate_end, truncate_path, SessionActivity, SessionRow};
+use crate::session_map::{truncate_end, SessionActivity, SessionRow};
 use crate::tab_strip::{GroupId, Slot, SlotKey, TabMember};
 use crate::terminal_view::TerminalUiOutput;
 use crate::theme::{self, Layout};
@@ -3292,21 +3292,6 @@ struct TabBrand {
     shown: Option<String>,
 }
 
-/// Whether the session map yields to another running program: the tab is
-/// branded by an integration that does not own the session channel.
-pub(crate) fn sessions_outranked(workbench: &Workbench) -> bool {
-    tab_brand(workbench)
-        .is_some_and(|(entry, _)| entry.follow() != crate::integrations::FollowKind::SessionChannel)
-}
-
-/// `{lead} {owner} sessions`, or `{lead} sessions` without a session channel.
-fn sessions_label(lead: &str, owner: Option<&str>) -> String {
-    match owner {
-        Some(owner) => format!("{lead} {owner} sessions"),
-        None => format!("{lead} sessions"),
-    }
-}
-
 /// The first integration of the tab's list, in rank order, whose presentation
 /// brands the tab, with that presentation.
 pub(crate) fn tab_brand(workbench: &Workbench) -> Option<(IntegrationRef, Presentation)> {
@@ -3906,7 +3891,7 @@ pub fn install_ssh_field_focus(ctx: &egui::Context) {
     ctx.add_plugin(SshFieldFocusRestore);
 }
 
-/// Global workspace tabs; OpenCode sessions remain a separate optional map.
+/// Global workspace tabs.
 pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout) -> StripReport {
     let layout = Layout::for_window(ui.available_width(), ui.ctx().content_rect().height());
     model.sync_file_tab_members();
@@ -3960,17 +3945,6 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
         .collect();
     let has_workbench = model.workbench().is_some();
     let explorer_visible = model.workbench().is_some_and(Workbench::explorer_visible);
-    let sessions_visible = model.workbench().is_some_and(Workbench::sessions_visible);
-    let sessions_available = model.workbench().is_some_and(|workbench| {
-        !sessions_outranked(workbench)
-            && (sessions_visible
-                || !workbench.session_map().is_empty()
-                || workbench.integration().status().is_connected()
-                || workbench.remote_sessions_available())
-    });
-    let sessions_owner = model
-        .workbench()
-        .and_then(|workbench| crate::integrations::session_channel_label(workbench.integrations()));
     if let (Some(active), Some(workbench)) = (active, model.workbench()) {
         let target = top_workspace_action_id(active, "explorer");
         ui.ctx().data_mut(|data| {
@@ -3992,7 +3966,6 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
     let mut extents: Vec<egui::Rect> = Vec::new();
     let mut create = false;
     let mut toggle_explorer = false;
-    let mut toggle_sessions = false;
     let mut about = false;
     let mut shown_slots: Vec<usize> = Vec::new();
     let mut picked: Option<usize> = None;
@@ -4025,17 +3998,6 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
             let band = ui.max_rect();
 
             let mut right_specs: Vec<(&'static str, theme::IconGlyph, String, bool)> = Vec::new();
-            if sessions_available {
-                right_specs.push((
-                    "sessions",
-                    theme::IconGlyph::SessionList,
-                    sessions_label(
-                        if sessions_visible { "Hide" } else { "Show" },
-                        sessions_owner,
-                    ),
-                    sessions_visible,
-                ));
-            }
             if has_workbench {
                 right_specs.push((
                     "explorer",
@@ -4071,7 +4033,7 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
             right.spacing_mut().item_spacing.x = control_gap;
             for (name, glyph, label, selected) in &right_specs {
                 let id = match *name {
-                    "explorer" | "sessions" => active
+                    "explorer" => active
                         .map(|active| top_workspace_action_id(active, name))
                         .unwrap_or_else(|| top_action_id(name)),
                     _ => top_action_id(name),
@@ -4086,10 +4048,8 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
                     theme::BG_CLEAR,
                 );
                 extents.push(action.response.rect);
-                match *name {
-                    "sessions" if action.activated => toggle_sessions = true,
-                    "explorer" if action.activated => toggle_explorer = true,
-                    _ => {}
+                if *name == "explorer" && action.activated {
+                    toggle_explorer = true;
                 }
             }
 
@@ -4500,11 +4460,6 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
     if toggle_explorer {
         if let Some(workbench) = model.workbench_mut() {
             workbench.set_explorer_visible(!explorer_visible);
-        }
-    }
-    if toggle_sessions {
-        if let Some(workbench) = model.workbench_mut() {
-            workbench.set_sessions_visible(!sessions_visible);
         }
     }
     StripReport { about, extents }
@@ -6719,7 +6674,6 @@ impl Workbench {
     pub fn ui(
         &mut self,
         ui: &mut Ui,
-        show_sessions: &mut bool,
         show_about: &mut bool,
         updates: &mut UpdatePanel,
         native_backdrop_applied: bool,
@@ -6728,7 +6682,6 @@ impl Workbench {
             return;
         }
         self.record_paint();
-        *show_sessions = self.sessions_visible();
         let layout = Layout::for_window(ui.available_width(), ui.ctx().content_rect().height());
         let margin = egui::Margin {
             left: layout.gutter as i8,
@@ -6739,7 +6692,6 @@ impl Workbench {
         egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
             self.workspace_ui(ui, &layout, show_about, updates, native_backdrop_applied);
         });
-        self.set_sessions_visible(*show_sessions);
     }
 
     fn workspace_ui(
@@ -7233,7 +7185,6 @@ impl Workbench {
             .as_ref()
             .is_none_or(|terminal| terminal.alternate_screen());
         let terminal_fill = theme::terminal_surface(alternate_screen);
-        let chrome_fill = theme::terminal_overlay_surface(alternate_screen);
         let mut card_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(card_rect)
@@ -7245,59 +7196,7 @@ impl Workbench {
             CornerRadius::same(layout.card_radius),
             terminal_fill,
         );
-        let mut top = card_rect.top();
-        let focus_error = self
-            .focus
-            .last_error()
-            .map(|error| sanitize_display(&error.message, 300));
-        // The map is hidden, reserving no space, while another program runs.
-        let show_sessions = self.sessions_visible() && !sessions_outranked(self);
-
-        if show_sessions {
-            let strip_rect = egui::Rect::from_min_size(
-                egui::pos2(card_rect.left(), top),
-                egui::vec2(card_rect.width(), layout.tab_strip_height),
-            );
-            let rows = self.session_map.rows();
-            let active = self.session_map.active_session_id();
-            let selected = self.session_map.selected_session_id();
-            let state = TabStripState {
-                active,
-                selected,
-                in_flight: self.focus.is_in_flight(),
-                owner: crate::integrations::session_channel_label(self.integrations()),
-            };
-            let output = tab_strip_ui(ui, strip_rect, layout, rows, &state);
-            if let Some(session_id) = output.keyboard_selected {
-                self.session_map.select(&session_id);
-            }
-            if let Some(session_id) = output.clicked {
-                self.activate_session_tab(&session_id);
-            }
-            top += layout.tab_strip_height;
-
-            if let Some(error) = focus_error.as_deref() {
-                let error_rect = egui::Rect::from_min_size(
-                    egui::pos2(card_rect.left(), top),
-                    egui::vec2(card_rect.width(), 24.0),
-                );
-                if focus_error_strip_ui(ui, error_rect, error, layout) {
-                    self.dismiss_focus_error();
-                }
-                top += 24.0;
-            }
-
-            if let Some(row) = self.focused_tab_row() {
-                let path_rect = egui::Rect::from_min_size(
-                    egui::pos2(card_rect.left(), top),
-                    egui::vec2(card_rect.width(), if layout.compact { 20.0 } else { 22.0 }),
-                );
-                self.terminal_path_line(ui, path_rect, row, layout, chrome_fill);
-                top += path_rect.height();
-            }
-        }
-
-        let body_rect = egui::Rect::from_min_max(egui::pos2(card_rect.left(), top), card_rect.max);
+        let body_rect = card_rect;
         let mut body_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(body_rect)
@@ -7477,74 +7376,6 @@ impl Workbench {
                 }
             }
         }
-    }
-
-    fn activate_session_tab(&mut self, session_id: &str) {
-        let active = self.session_map.active_session_id().map(str::to_owned);
-        self.session_map.select(session_id);
-        if active.as_deref() != Some(session_id) {
-            self.focus_session(session_id);
-        }
-    }
-
-    fn focused_tab_row(&self) -> Option<&SessionRow> {
-        self.session_map.selected().or_else(|| {
-            self.session_map
-                .active_session_id()
-                .and_then(|id| self.session_map.row(id))
-        })
-    }
-
-    fn terminal_path_line(
-        &self,
-        ui: &mut Ui,
-        rect: egui::Rect,
-        row: &SessionRow,
-        layout: &Layout,
-        fill: Option<Color32>,
-    ) {
-        if let Some(fill) = fill {
-            ui.painter().rect_filled(rect, 0.0, fill);
-        }
-        ui.painter().line_segment(
-            [
-                egui::pos2(rect.left(), rect.bottom() - 0.5),
-                egui::pos2(rect.right(), rect.bottom() - 0.5),
-            ],
-            Stroke::new(1.0, theme::BORDER_HEADER),
-        );
-        let full = row
-            .directory
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "path unavailable".to_owned());
-        let unavailable = row.directory.is_none();
-        let tone = if unavailable {
-            theme::WARNING
-        } else {
-            theme::TEXT_TERTIARY
-        };
-        let text = if unavailable {
-            "! path unavailable".to_owned()
-        } else {
-            format!(
-                "▸ {}",
-                truncate_path(&sanitize_display(&full, 900), layout.path_line_chars)
-            )
-        };
-        ui.painter().text(
-            egui::pos2(rect.left() + layout.header_padding_x, rect.center().y),
-            Align2::LEFT_CENTER,
-            text,
-            FontId::monospace(10.5),
-            tone,
-        );
-        ui.interact(
-            rect,
-            egui::Id::unique(("made-terminal-path", self.pane_id(), &row.session_id)),
-            Sense::hover(),
-        )
-        .on_hover_text(sanitize_display(&full, 900));
     }
 
     fn toast(&mut self, ctx: &egui::Context, layout: &Layout) {
@@ -8409,404 +8240,6 @@ fn cwd_reporting_text(snapshot: &crate::diagnostics::DiagnosticsSnapshot) -> Str
     }
 }
 
-// ── Session tab strip ───────────────────────────────────────────────────────
-
-struct TabStripState<'a> {
-    active: Option<&'a str>,
-    selected: Option<&'a str>,
-    in_flight: bool,
-    /// The session-channel owner's label, which the map belongs to.
-    owner: Option<&'static str>,
-}
-
-#[derive(Debug, Default)]
-struct TabStripOutput {
-    clicked: Option<String>,
-    keyboard_selected: Option<String>,
-    #[cfg(test)]
-    overflow: bool,
-}
-
-/// Bound a tab candidate set to the configured maximum while keeping the
-/// active tab present.
-fn candidate_tab_indices(count: usize, active: Option<usize>, max: usize) -> Vec<usize> {
-    if count <= max {
-        return (0..count).collect();
-    }
-    let max = max.max(1);
-    let mut candidates: Vec<usize> = (0..max.saturating_sub(1)).collect();
-    if let Some(active) = active {
-        if !candidates.contains(&active) {
-            candidates.push(active);
-        }
-    }
-    let mut next = 0;
-    while candidates.len() < max && next < count {
-        if !candidates.contains(&next) {
-            candidates.push(next);
-        }
-        next += 1;
-    }
-    candidates.sort_unstable();
-    candidates
-}
-
-fn tab_strip_ui(
-    ui: &mut Ui,
-    strip: egui::Rect,
-    layout: &Layout,
-    rows: &[SessionRow],
-    state: &TabStripState<'_>,
-) -> TabStripOutput {
-    ui.painter().rect_filled(
-        strip,
-        CornerRadius {
-            nw: layout.card_radius,
-            ne: layout.card_radius,
-            sw: 0,
-            se: 0,
-        },
-        theme::BG_HEADER,
-    );
-    ui.painter().line_segment(
-        [
-            egui::pos2(strip.left(), strip.bottom() - 0.5),
-            egui::pos2(strip.right(), strip.bottom() - 0.5),
-        ],
-        Stroke::new(1.0, theme::BORDER_HEADER),
-    );
-
-    let strip_padding = if layout.compact { 3.0 } else { 4.0 };
-    let tabs_height = layout.session_tab_height;
-    let tabs_top = strip.top() + (layout.tab_strip_height - tabs_height) / 2.0;
-    let inflight_width = if state.in_flight { 18.0 } else { 0.0 };
-    let active_index = state
-        .active
-        .and_then(|active| rows.iter().position(|row| row.session_id == active));
-    let candidates = candidate_tab_indices(rows.len(), active_index, layout.max_tabs);
-    let candidate_widths: Vec<f32> = candidates
-        .iter()
-        .map(|index| tab_width(&rows[*index], layout))
-        .collect();
-    let overflow_width = if candidates.len() < rows.len() {
-        30.0
-    } else {
-        0.0
-    };
-    let tabs_right =
-        (strip.right() - overflow_width - inflight_width - 8.0).max(strip.left() + 40.0);
-    let tabs_available = (tabs_right - strip.left() - 2.0 * strip_padding).max(40.0);
-    let active_candidate = active_index
-        .and_then(|active| candidates.iter().position(|candidate| *candidate == active));
-    let (visible_positions, _width_overflow) = bounded_tab_indices(
-        &candidate_widths,
-        active_candidate,
-        &[],
-        tabs_available,
-        4.0,
-        None,
-    );
-    let visible: Vec<usize> = visible_positions
-        .iter()
-        .filter_map(|position| candidates.get(*position).copied())
-        .collect();
-    let overflow = visible.len() < rows.len();
-
-    if rows.is_empty() {
-        let mut empty = ui.new_child(
-            UiBuilder::new()
-                .max_rect(
-                    egui::Rect::from_min_size(
-                        egui::pos2(strip.left() + 10.0, strip.top()),
-                        egui::vec2(
-                            (tabs_right - strip.left() - 14.0).max(40.0),
-                            layout.tab_strip_height,
-                        ),
-                    )
-                    .shrink2(egui::vec2(0.0, 2.0)),
-                )
-                .layout(egui::Layout::left_to_right(Align::Center)),
-        );
-        let none = sessions_label("No", state.owner);
-        if layout.compact {
-            empty
-                .label(theme::micro(&none))
-                .on_hover_text("Open OpenCode in the terminal.");
-        } else {
-            empty.label(theme::micro(&none));
-            empty.label(theme::micro("Open OpenCode in the terminal."));
-        }
-    } else {
-        let tabs_rect = egui::Rect::from_min_max(
-            egui::pos2(strip.left() + strip_padding, tabs_top),
-            egui::pos2(tabs_right, tabs_top + tabs_height),
-        );
-        let mut tabs_ui = ui.new_child(UiBuilder::new().max_rect(tabs_rect));
-        let mut responses: Vec<(String, egui::Response)> = Vec::new();
-        let mut clicked = None;
-        tabs_ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for index in &visible {
-                let Some(row) = rows.get(*index) else {
-                    continue;
-                };
-                let tab_width = tab_width(row, layout);
-                let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(tab_width, tabs_height), Sense::click());
-                let is_active = state.active == Some(row.session_id.as_str());
-                let is_selected = state.selected == Some(row.session_id.as_str());
-                let selected = is_active || is_selected;
-                let fill = if selected {
-                    theme::BG_SELECTED
-                } else if response.hovered() {
-                    theme::BG_HOVER
-                } else {
-                    Color32::TRANSPARENT
-                };
-                if fill != Color32::TRANSPARENT {
-                    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-                }
-
-                let mut reserve = 8.0;
-                if row.busy {
-                    reserve += 14.0;
-                }
-                if row.attention {
-                    reserve += 14.0;
-                }
-                if row.unread || row.prompt_pulse > 0 {
-                    reserve += if row.unread && row.prompt_pulse == 0 {
-                        10.0
-                    } else {
-                        22.0
-                    };
-                }
-                if row.renaming {
-                    reserve += 10.0;
-                }
-                let title = sanitize_display(&row.display_title(layout.title_chars), 200);
-                let title_width = (rect.width() - 18.0 - reserve).max(16.0);
-                let color = if selected || response.hovered() {
-                    theme::TEXT_PRIMARY
-                } else {
-                    theme::inactive_tab_text()
-                };
-                let font = FontId::proportional(if selected {
-                    theme::TAB_SELECTED_FONT_SIZE
-                } else {
-                    theme::TAB_FONT_SIZE
-                });
-                let job = theme::ellipsized_job(title, font, color, title_width);
-                let galley = ui.painter().layout_job(job);
-                ui.painter().galley(
-                    egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
-                    galley,
-                    color,
-                );
-
-                let mut x = rect.right() - 8.0;
-                if row.renaming {
-                    x -= 8.0;
-                    ui.painter().text(
-                        egui::pos2(x, rect.center().y),
-                        Align2::CENTER_CENTER,
-                        "*",
-                        FontId::proportional(12.0),
-                        theme::TEXT_SECONDARY,
-                    );
-                }
-                if row.unread || row.prompt_pulse > 0 {
-                    if row.unread && row.prompt_pulse == 0 {
-                        x -= 8.0;
-                        ui.painter().circle_filled(
-                            egui::pos2(x, rect.center().y),
-                            3.0,
-                            theme::INFO,
-                        );
-                    } else {
-                        x -= 22.0;
-                        let badge = egui::Rect::from_min_size(
-                            egui::pos2(x, rect.center().y - 7.0),
-                            egui::vec2(18.0, 14.0),
-                        );
-                        ui.painter()
-                            .rect_filled(badge, CornerRadius::same(7), theme::INFO_TINT);
-                        ui.painter().text(
-                            badge.center(),
-                            Align2::CENTER_CENTER,
-                            format!("{}", row.prompt_pulse.min(99)),
-                            FontId::monospace(10.0),
-                            theme::INFO,
-                        );
-                    }
-                }
-                if row.attention {
-                    x -= 14.0;
-                    let badge = egui::Rect::from_center_size(
-                        egui::pos2(x, rect.center().y),
-                        egui::vec2(13.0, 13.0),
-                    );
-                    ui.painter()
-                        .circle_filled(badge.center(), 6.5, theme::WARNING_TINT);
-                    ui.painter().circle_stroke(
-                        badge.center(),
-                        6.5,
-                        Stroke::new(1.0, theme::WARNING),
-                    );
-                    ui.painter().text(
-                        badge.center(),
-                        Align2::CENTER_CENTER,
-                        "!",
-                        FontId::proportional(10.0),
-                        theme::WARNING,
-                    );
-                }
-                if row.busy {
-                    x -= 12.0;
-                    ui.put(
-                        egui::Rect::from_center_size(
-                            egui::pos2(x, rect.center().y),
-                            egui::vec2(10.0, 10.0),
-                        ),
-                        egui::Spinner::new().size(10.0).color(theme::ACCENT),
-                    );
-                }
-
-                if response.has_focus() {
-                    theme::paint_focus_ring(ui, rect, CornerRadius::same(6), theme::BG_HEADER);
-                }
-                let response = response.on_hover_text(format!(
-                    "{}\n{}",
-                    sanitize_display(&row.title, 240),
-                    sanitize_display(&row.display_path(240), 300)
-                ));
-                if response.clicked() {
-                    response.request_focus();
-                    clicked = Some(row.session_id.clone());
-                }
-                responses.push((row.session_id.clone(), response));
-            }
-        });
-
-        let mut output = TabStripOutput {
-            clicked,
-            #[cfg(test)]
-            overflow,
-            ..Default::default()
-        };
-
-        if let Some(index) = responses
-            .iter()
-            .position(|(_, response)| response.has_focus())
-        {
-            let events = ui.ctx().input(|input| input.events.clone());
-            for event in events {
-                if let egui::Event::Key {
-                    key, pressed: true, ..
-                } = event
-                {
-                    match key {
-                        egui::Key::Enter | egui::Key::Space => {
-                            output.clicked = Some(responses[index].0.clone());
-                        }
-                        egui::Key::ArrowLeft => {
-                            let next = (index + responses.len() - 1) % responses.len();
-                            responses[next].1.request_focus();
-                            responses[next].1.scroll_to_me(Some(Align::Center));
-                            output.keyboard_selected = Some(responses[next].0.clone());
-                        }
-                        egui::Key::ArrowRight => {
-                            let next = (index + 1) % responses.len();
-                            responses[next].1.request_focus();
-                            responses[next].1.scroll_to_me(Some(Align::Center));
-                            output.keyboard_selected = Some(responses[next].0.clone());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        if state.in_flight {
-            let spinner_rect = egui::Rect::from_center_size(
-                egui::pos2(strip.right() - overflow_width - 10.0, strip.center().y),
-                egui::vec2(12.0, 12.0),
-            );
-            ui.put(
-                spinner_rect,
-                egui::Spinner::new().size(10.0).color(theme::ACCENT),
-            );
-        }
-
-        if overflow {
-            let overflow_rect = egui::Rect::from_center_size(
-                egui::pos2(strip.right() - 16.0, strip.center().y),
-                egui::vec2(28.0, layout.button_height.max(24.0)),
-            );
-            let mut menu_ui = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(overflow_rect)
-                    .layout(egui::Layout::left_to_right(Align::Center)),
-            );
-            let action = theme::ghost_action(
-                &mut menu_ui,
-                ui.scope_id().with("made-session-overflow"),
-                "…",
-                false,
-                layout.button_height,
-                theme::BG_HEADER,
-            );
-            let response = action.response;
-            egui::Popup::menu(&response).show(|ui| {
-                ui.set_max_width(420.0);
-                for row in rows {
-                    let is_active = state.active == Some(row.session_id.as_str());
-                    let title = sanitize_display(&row.display_title(64), 64);
-                    if ui.selectable_label(is_active, title).clicked() {
-                        output.clicked = Some(row.session_id.clone());
-                        ui.close();
-                    }
-                    ui.label(theme::mono(
-                        sanitize_display(&row.display_path(120), 140),
-                        10.0,
-                        theme::TEXT_TERTIARY,
-                    ));
-                }
-            });
-            response.on_hover_text("All OpenCode sessions");
-        }
-
-        return output;
-    }
-
-    TabStripOutput {
-        #[cfg(test)]
-        overflow,
-        ..Default::default()
-    }
-}
-
-fn tab_width(row: &SessionRow, layout: &Layout) -> f32 {
-    let mut width = row.display_title(layout.title_chars).chars().count() as f32 * 6.2 + 42.0;
-    if row.busy {
-        width += 14.0;
-    }
-    if row.attention {
-        width += 14.0;
-    }
-    if row.unread || row.prompt_pulse > 0 {
-        width += if row.unread && row.prompt_pulse == 0 {
-            10.0
-        } else {
-            22.0
-        };
-    }
-    if row.renaming {
-        width += 10.0;
-    }
-    width.clamp(112.0, if layout.compact { 184.0 } else { 220.0 })
-}
-
 /// Stable id of a control of a workspace's unsaved-changes dialog: `save`,
 /// `dont-save`, `cancel`, or the `scrim` behind it.
 pub fn file_prompt_action_id(pane_id: &str, action: &str) -> egui::Id {
@@ -9339,33 +8772,6 @@ fn url_dialog_ui(
     action
 }
 
-fn focus_error_strip_ui(ui: &mut Ui, rect: egui::Rect, error: &str, layout: &Layout) -> bool {
-    ui.painter().rect_filled(rect, 0.0, theme::ERROR_TINT);
-    ui.painter().rect_filled(
-        egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
-        CornerRadius::same(2),
-        theme::ERROR,
-    );
-    let mut dismissed = false;
-    let mut row = ui.new_child(
-        UiBuilder::new()
-            .max_rect(rect.shrink2(egui::vec2(layout.header_padding_x, 0.0)))
-            .layout(egui::Layout::left_to_right(Align::Center)),
-    );
-    let text = format!("! Focus failed — {}", sanitize_display(error, 260));
-    row.label(
-        RichText::new(truncate_end(&text, if layout.compact { 46 } else { 120 }))
-            .font(FontId::proportional(10.5))
-            .color(theme::ERROR),
-    );
-    row.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-        if theme::ghost_button(ui, "Dismiss", false, layout.button_height).clicked() {
-            dismissed = true;
-        }
-    });
-    dismissed
-}
-
 fn paint_header(ui: &Ui, rect: egui::Rect, layout: &Layout, top_rounded: bool) {
     let radius = if top_rounded {
         CornerRadius {
@@ -9884,7 +9290,6 @@ mod tests {
     use crate::integrations::claude_code::workspace_claude_branded;
     use crate::integrations::grok::workspace_grok_branded;
     use crate::integrations::{GROK, OPENCODE};
-    use crate::session_map::SessionRow;
     use crate::tui::TerminalTarget;
     use std::ffi::OsString;
     use std::sync::MutexGuard;
@@ -10040,21 +9445,6 @@ mod tests {
         }
     }
 
-    fn row(index: usize, active: bool) -> SessionRow {
-        SessionRow {
-            session_id: format!("s{index}"),
-            title: format!("Session {index}"),
-            directory: Some(std::path::PathBuf::from(format!("/tmp/workspace-{index}"))),
-            subpath: None,
-            active,
-            busy: index == 1,
-            attention: index == 2,
-            unread: index == 3,
-            prompt_pulse: if index == 3 { 2 } else { 0 },
-            renaming: index == 4,
-        }
-    }
-
     fn text_rect(output: &egui::FullOutput, needle: &str) -> Option<egui::Rect> {
         fn visit(shape: &egui::Shape, needle: &str, best: &mut Option<egui::Rect>) {
             match shape {
@@ -10101,101 +9491,6 @@ mod tests {
         assert_eq!(unread_label(true, 3).as_deref(), Some("unread×3"));
         assert_eq!(unread_label(false, 2).as_deref(), Some("unread×2"));
         assert_eq!(unread_label(false, 0), None);
-    }
-
-    #[test]
-    fn tab_strip_uses_selected_background_without_underline_or_marker_circles() {
-        let ctx = egui::Context::default();
-        theme::install(&ctx);
-        let layout = Layout::for_window(720.0, 480.0);
-        let mut rows: Vec<SessionRow> = (0..6).map(|index| row(index, index == 0)).collect();
-        // Keep the unread and attention badges inside the compact candidate set.
-        rows[1].busy = false;
-        rows[1].unread = true;
-        rows[1].prompt_pulse = 2;
-        rows[1].attention = false;
-        rows[2].unread = false;
-        rows[2].prompt_pulse = 0;
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(720.0, 480.0),
-            )),
-            ..Default::default()
-        };
-        let mut strip_output = None;
-        let mut output = ctx.run_ui(raw, |ui| {
-            let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(520.0, layout.tab_strip_height), Sense::hover());
-            let state = TabStripState {
-                active: Some("s0"),
-                selected: Some("s1"),
-                in_flight: true,
-                owner: None,
-            };
-            strip_output = Some(tab_strip_ui(ui, rect, &layout, &rows, &state));
-        });
-        let strip_output = strip_output.expect("strip rendered");
-        let accent_circle = output.shapes.iter().any(|clipped| match &clipped.shape {
-            egui::Shape::Circle(circle) => circle.fill == theme::ACCENT && circle.radius <= 4.0,
-            _ => false,
-        });
-        let accent_underline = output.shapes.iter().any(|clipped| match &clipped.shape {
-            egui::Shape::Rect(rect_shape) => {
-                rect_shape.fill == theme::ACCENT
-                    && rect_shape.rect.height() <= 3.0
-                    && rect_shape.rect.width() > 20.0
-            }
-            _ => false,
-        });
-        let selected_fill = output.shapes.iter().any(|clipped| match &clipped.shape {
-            egui::Shape::Rect(rect_shape) => {
-                rect_shape.fill == theme::BG_SELECTED
-                    && (rect_shape.rect.height() - layout.session_tab_height).abs() < 1.0
-            }
-            _ => false,
-        });
-        let active_text = text_rect(&output, "Session 0").expect("active tab text");
-        let selected_text = text_rect(&output, "Session 1").expect("selected tab text");
-        let fills = fill_rects(&output);
-        output.textures_delta.clear();
-        assert!(!output.shapes.is_empty());
-        assert!(
-            strip_output.overflow,
-            "six tabs must offer the overflow menu"
-        );
-        assert!(
-            !accent_circle,
-            "session tabs must not paint active/hollow marker circles"
-        );
-        assert!(
-            !accent_underline,
-            "selected session tab must not paint an underline"
-        );
-        assert!(
-            selected_fill,
-            "selected session tab must use the BG_SELECTED fill"
-        );
-        for (name, text) in [("active", active_text), ("selected", selected_text)] {
-            assert!(
-                fills.iter().any(|(rect, fill)| {
-                    *fill == theme::BG_SELECTED && rect.contains_rect(text)
-                }),
-                "{name} session tab must use the BG_SELECTED fill"
-            );
-        }
-        let attention_badge = output.shapes.iter().any(|clipped| match &clipped.shape {
-            egui::Shape::Circle(circle) => {
-                circle.fill == theme::WARNING_TINT && circle.radius >= 6.0
-            }
-            _ => false,
-        });
-        let unread_badge = output.shapes.iter().any(|clipped| match &clipped.shape {
-            egui::Shape::Rect(rect_shape) => rect_shape.fill == theme::INFO_TINT,
-            _ => false,
-        });
-        assert!(attention_badge, "attention badge must survive tab polish");
-        assert!(unread_badge, "unread badge must survive tab polish");
     }
 
     #[test]
@@ -10439,13 +9734,6 @@ mod tests {
             bounded_tab_indices(&widths, Some(0), &[], 420.0, 4.0, Some(28.0));
         assert!(!overflow);
         assert_eq!(visible, vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn candidate_tabs_prefer_the_active_tab_at_the_limit() {
-        let candidates = candidate_tab_indices(9, Some(8), 3);
-        assert_eq!(candidates.len(), 3);
-        assert!(candidates.contains(&8));
     }
 
     #[test]
@@ -10970,14 +10258,6 @@ mod tests {
         assert_eq!(job.sections[1].format.color, theme::TEXT_PRIMARY);
         assert_eq!(job.sections[2].format.color, theme::TEXT_TERTIARY);
         assert_eq!(job.sections[3].format.color, theme::TEXT_SECONDARY);
-    }
-
-    #[test]
-    fn compact_tab_width_and_picker_label_stay_within_targets() {
-        let layout = Layout::for_window(720.0, 480.0);
-        let row = row(0, true);
-        assert!((112.0..=184.0).contains(&tab_width(&row, &layout)));
-        assert_eq!(theme::format_bytes(4_300), "4.2 KB");
     }
 
     #[test]
