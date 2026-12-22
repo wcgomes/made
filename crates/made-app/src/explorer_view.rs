@@ -401,7 +401,11 @@ fn relative_luminance(color: [u8; 3]) -> f32 {
 
 /// Search the visible rows for a path.
 fn row_index(rows: &[TreeRow], path: &Path) -> Option<usize> {
-    rows.iter().position(|row| row.path == path)
+    // Row paths are nearly always spelled like `path`, and comparing the
+    // spelling is much cheaper than comparing the components of every row.
+    rows.iter()
+        .position(|row| row.path.as_os_str() == path.as_os_str())
+        .or_else(|| rows.iter().position(|row| row.path == path))
 }
 
 struct TreeJob {
@@ -2095,13 +2099,14 @@ impl ExplorerPane {
             return;
         };
         tree.select(path).ok();
-        let mut found = false;
+        // A folder's error row has the folder's own path: both are selected.
+        let selected = row_index(&self.rows, path).map(|index| self.rows[index].path.clone());
         for visible in &mut self.rows {
-            let selected = visible.path == path;
-            visible.selected = selected;
-            found |= selected;
+            visible.selected = selected
+                .as_ref()
+                .is_some_and(|selected| visible.path.as_os_str() == selected.as_os_str());
         }
-        if !found {
+        if selected.is_none() {
             // The path is not in the current flattened view (for example a
             // parent revealed by collapsing a subtree). Fall back to a single
             // rebuild rather than leaving a stale selected flag.
@@ -5628,6 +5633,7 @@ pub(crate) fn file_view_card_ui(
 
     let focus_response = ui.interact(card_rect, ids.focus, Sense::click());
     let pressed_here = !egui::Popup::is_any_open(ui.ctx())
+        && !crate::ui::overflow_list_shown(ui.ctx())
         && ui.ctx().input(|input| {
             input.pointer.primary_pressed()
                 && input
@@ -6344,7 +6350,7 @@ fn paint_unsaved_dot(ui: &mut Ui, id: egui::Id) {
 pub const UNSAVED_CHANGES_LABEL: &str = "Unsaved changes";
 
 /// Empty space between the folders target and the source-control target.
-const HEADER_ICON_GAP: f32 = 4.0;
+pub(crate) const HEADER_ICON_GAP: f32 = 4.0;
 
 /// Width reserved at the header's right edge for the view icons, the gap
 /// between them, and the gap before them. Otherwise nothing.
@@ -11161,6 +11167,32 @@ mod tests {
             );
             assert_eq!(pane.preview_path(), Some(expected_file.as_path()));
         }
+    }
+
+    #[test]
+    fn rows_that_share_a_path_are_selected_together() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(temp.path().join(name), "x").unwrap();
+        }
+        let mut pane = ExplorerPane::new(temp.path(), RootGeneration::INITIAL);
+        let mut log = DiagnosticLog::new();
+        wait_for_root(&mut pane, &mut log);
+        assert_eq!(pane.visible_row_count(), 3);
+        // As the error row of an unreadable folder has the folder's path.
+        pane.rows[1].path = pane.rows[0].path.clone();
+        let flags = |pane: &ExplorerPane| -> Vec<bool> {
+            pane.rows.iter().map(|row| row.selected).collect()
+        };
+        let (shared, other) = (pane.rows[0].path.clone(), pane.rows[2].path.clone());
+        pane.apply_selection_path(&shared);
+        assert_eq!(flags(&pane), [true, true, false]);
+        pane.apply_selection_path(&other);
+        assert_eq!(flags(&pane), [false, false, true]);
+        // The same path, spelled in another way.
+        pane.apply_selection_path(&shared.parent().unwrap().join("./a.txt"));
+        assert!(!pane.rows_dirty);
+        assert_eq!(flags(&pane), [true, true, false]);
     }
 
     #[test]

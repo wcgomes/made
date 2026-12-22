@@ -4188,8 +4188,8 @@ fn header_places_tabs_left_and_wordmark_before_icons() {
 }
 
 #[test]
-fn header_plus_precedes_overflow_and_both_stay_reachable() {
-    if isolated("header_plus_precedes_overflow_and_both_stay_reachable") {
+fn header_overflow_precedes_plus_and_both_stay_reachable() {
+    if isolated("header_overflow_precedes_plus_and_both_stay_reachable") {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -4231,12 +4231,13 @@ fn header_plus_precedes_overflow_and_both_stay_reachable() {
         "the active workspace tab must remain visible under overflow"
     );
     assert!(
-        plus.right() <= overflow.left() + 0.5,
-        "the plus must precede the overflow trigger: plus {plus:?}, overflow {overflow:?}"
+        tab_rect(&headless, active).right() <= overflow.left() + 0.5
+            && overflow.right() <= plus.left() + 0.5,
+        "the overflow trigger sits between the tabs and the plus: plus {plus:?}, overflow {overflow:?}"
     );
     assert!(
-        overflow.right() <= wordmark.left() - gap + 0.75,
-        "overflow trigger must leave the wordmark breathing gap: overflow {overflow:?}, wordmark {wordmark:?}, gap {gap}"
+        plus.right() <= wordmark.left() - gap + 0.75,
+        "the plus must leave the wordmark breathing gap: plus {plus:?}, wordmark {wordmark:?}, gap {gap}"
     );
     let first_visible = ids
         .iter()
@@ -14641,11 +14642,13 @@ fn long_tab_labels_clamp_to_the_new_maxima_and_overflow() {
                 "{width}px: a long label clamps at {max}: {rect:?}"
             );
         }
-        let text = output_text(&output);
-        assert!(
-            text.contains('…'),
-            "{width}px: the label ellipsizes: {text}"
-        );
+        let elided = output.shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => {
+                text.galley.elided && text.galley.job.text.contains("a-very-long-folder-name")
+            }
+            _ => false,
+        });
+        assert!(elided, "{width}px: the label ellipsizes");
         assert!(
             headless
                 .ctx
@@ -15203,28 +15206,6 @@ fn text_alphas(output: &egui::FullOutput, needle: &str, max_y: f32) -> Vec<u8> {
     found
 }
 
-/// The rectangles of text shapes whose whole text is `text`, below `min_y`.
-fn exact_text_rects(output: &egui::FullOutput, text: &str, min_y: f32) -> Vec<egui::Rect> {
-    fn visit(shape: &egui::Shape, text: &str, min_y: f32, rects: &mut Vec<egui::Rect>) {
-        match shape {
-            egui::Shape::Text(shape) if shape.galley.job.text == text && shape.pos.y > min_y => {
-                rects.push(egui::Rect::from_min_size(shape.pos, shape.galley.size()));
-            }
-            egui::Shape::Vec(shapes) => {
-                for shape in shapes {
-                    visit(shape, text, min_y, rects);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut rects = Vec::new();
-    for clipped in &output.shapes {
-        visit(&clipped.shape, text, min_y, &mut rects);
-    }
-    rects
-}
-
 fn tab_widths(headless: &Headless, ids: &[WorkspaceId]) -> Vec<f32> {
     ids.iter()
         .map(|id| tab_rect(headless, *id).width())
@@ -15683,23 +15664,25 @@ fn tab_groups_hidden_tabs_are_reached_through_visible_neighbors() {
             .collect()
     };
     let overflow_order = |headless: &mut Headless, ids: &[WorkspaceId]| -> Vec<usize> {
+        let shown = visible(headless, ids);
         headless.focus(top_action_id("workspace-overflow"));
         headless.press_key(egui::Key::Enter);
-        let output = headless.render();
-        // The popup paints after the panels: its row is the last occurrence.
-        let mut rows: Vec<(f32, usize)> = (0..ids.len())
-            .filter_map(|index| {
-                exact_text_rects(
-                    &output,
-                    &format!("workspace-with-a-long-name-{index}"),
-                    f32::MIN,
-                )
-                .last()
-                .map(|rect| (rect.top(), index))
-            })
+        headless.render();
+        headless.render();
+        let mut rows: Vec<(f32, usize)> = visible(headless, ids)
+            .into_iter()
+            .filter(|index| !shown.contains(index))
+            .map(|index| (tab_rect(headless, ids[index]).top(), index))
             .collect();
         rows.sort_by(|left, right| left.0.total_cmp(&right.0));
         rows.into_iter().map(|(_, index)| index).collect()
+    };
+    let hidden_of = |order: &[usize], shown: &[usize]| -> Vec<usize> {
+        order
+            .iter()
+            .copied()
+            .filter(|index| !shown.contains(index))
+            .collect()
     };
 
     // The active tab is last: tabs hidden between two visible ones, and a
@@ -15730,7 +15713,12 @@ fn tab_groups_hidden_tabs_are_reached_through_visible_neighbors() {
         })
         .collect();
     assert_eq!(order, expected, "before the right-hand visible tab");
-    assert_eq!(overflow_order(&mut headless, &ids), expected);
+    let shown = visible(&headless, &ids);
+    assert_eq!(
+        overflow_order(&mut headless, &ids),
+        hidden_of(&expected, &shown),
+        "the list shows the hidden tabs in the new order"
+    );
     drop(headless);
 
     // The active tab is second: hidden tabs follow the last visible one, and
@@ -15756,7 +15744,12 @@ fn tab_groups_hidden_tabs_are_reached_through_visible_neighbors() {
         })
         .collect();
     assert_eq!(order, expected, "after the last visible tab");
-    assert_eq!(overflow_order(&mut headless, &ids), expected);
+    let shown = visible(&headless, &ids);
+    assert_eq!(
+        overflow_order(&mut headless, &ids),
+        hidden_of(&expected, &shown),
+        "the list shows the hidden tabs in the new order"
+    );
 }
 
 // ── Tab groups: group tabs (tab_groups_*) ───────────────────────────────────
@@ -16635,7 +16628,10 @@ fn tab_groups_space_pressure_shrinks_portion_then_icons_then_drops_icons() {
             "{width}: {union:?} vs {plus:?}"
         );
         if let Some(overflow) = overflow {
-            assert!(plus.right() <= overflow.left() + 0.5, "{width}");
+            assert!(
+                union.right() <= overflow.left() + 0.5 && overflow.right() <= plus.left() + 0.5,
+                "{width}"
+            );
         }
         let slot = icons.first().map_or(24.0, |icon| icon.width());
         let phase = if icons.len() < 8 {
@@ -16679,16 +16675,16 @@ fn tab_slot_width(headless: &Headless) -> f32 {
         .width()
 }
 
-/// Spec `The overflow list reaches every workspace`.
+/// Workspaces `workspace-with-a-long-name-N` at 1280×800, the first selected,
+/// with the overflow list open.
 #[cfg(unix)]
-#[test]
-fn tab_groups_the_overflow_list_reaches_every_workspace() {
-    if isolated("tab_groups_the_overflow_list_reaches_every_workspace") {
-        return;
-    }
+fn overflow_list_open(
+    count: usize,
+    group: std::ops::Range<usize>,
+) -> (tempfile::TempDir, Headless, Vec<WorkspaceId>) {
     let temp = tempfile::tempdir().unwrap();
     let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
-    let ids: Vec<WorkspaceId> = (0..7)
+    let ids: Vec<WorkspaceId> = (0..count)
         .map(|index| {
             let root = fixture_workspace(
                 temp.path(),
@@ -16698,50 +16694,385 @@ fn tab_groups_the_overflow_list_reaches_every_workspace() {
             open_workspace(&mut model, &root)
         })
         .collect();
-    group_all(&mut model, &[ids[4], ids[5], ids[6]]);
-    let mut headless = Headless::new(model, 720.0, 480.0);
+    if !group.is_empty() {
+        group_all(&mut model, &ids[group]);
+    }
+    assert!(model.switch_workspace(ids[0]));
+    let mut headless = Headless::new(model, 1280.0, 800.0);
     headless.render();
     headless.render();
+    open_overflow_list(&mut headless);
+    (temp, headless, ids)
+}
+
+#[cfg(unix)]
+fn open_overflow_list(headless: &mut Headless) {
     headless.focus(top_action_id("workspace-overflow"));
     headless.press_key(egui::Key::Enter);
+    headless.render();
+    // Past the list's fade-in.
+    headless.frame_after(1.0, Vec::new());
+    headless.render();
+}
+
+/// The model slots shown in the strip and in the open overflow list, each in
+/// screen order.
+#[cfg(unix)]
+fn shown_and_listed(headless: &Headless) -> (Vec<usize>, Vec<usize>) {
+    let mut shown = Vec::new();
+    let mut listed = Vec::new();
+    for (index, slot) in headless.model.tab_slots().iter().enumerate() {
+        if let Some(response) = headless.ctx.read_response(tab_slot_id(slot)) {
+            let rect = response.rect;
+            if rect.bottom() < 38.0 {
+                shown.push((rect.left(), index));
+            } else {
+                listed.push((rect.top(), index));
+            }
+        }
+    }
+    let sorted = |mut slots: Vec<(f32, usize)>| {
+        slots.sort_by(|left, right| left.0.total_cmp(&right.0));
+        slots.into_iter().map(|(_, index)| index).collect()
+    };
+    (sorted(shown), sorted(listed))
+}
+
+/// Spec `The overflow list shows the hidden tabs as tabs`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_the_overflow_list_shows_the_hidden_tabs_as_tabs() {
+    if isolated("tab_groups_the_overflow_list_shows_the_hidden_tabs_as_tabs") {
+        return;
+    }
+    let (_temp, mut headless, ids) = overflow_list_open(7, 4..7);
+    let (shown, listed) = shown_and_listed(&headless);
+    assert!(!shown.is_empty() && !listed.is_empty());
+    assert_eq!(
+        [shown.clone(), listed.clone()].concat(),
+        [0, 1, 2, 3, 4],
+        "every tab once: the strip's, then the hidden ones in strip order"
+    );
+    // Rows are tabs: same height and idle fill, one width, group icons in it.
+    let height = tab_rect(&headless, ids[0]).height();
     let output = headless.render();
-    // The popup paints after the panels: its row is the last occurrence.
-    let mut rows: Vec<(f32, f32, usize)> = (0..ids.len())
-        .filter_map(|index| {
-            exact_text_rects(
-                &output,
-                &format!("workspace-with-a-long-name-{index}"),
-                f32::MIN,
-            )
-            .last()
-            .map(|rect| (rect.top(), rect.left(), index))
+    let rows: Vec<egui::Rect> = listed
+        .iter()
+        .map(|index| {
+            let body = headless
+                .response(tab_slot_id(&headless.model.tab_slots()[*index]))
+                .rect;
+            let painted = painted_tab_rect(&output, body);
+            assert!((painted.height() - height).abs() < 0.01);
+            painted
         })
         .collect();
-    rows.sort_by(|left, right| left.0.total_cmp(&right.0));
-    assert_eq!(
-        rows.iter().map(|row| row.2).collect::<Vec<_>>(),
-        [0, 1, 2, 3, 4, 5, 6],
-        "every workspace once, in strip order"
-    );
-    let plain_left = rows[0].1;
-    for row in &rows[4..] {
-        assert!(row.1 > plain_left + 8.0, "members are indented: {row:?}");
+    assert!(rows
+        .iter()
+        .all(|row| (row.width() - rows[0].width()).abs() < 0.01));
+    let idle = rects_with_fill(&output, made_app::theme::BG_TAB_IDLE);
+    let group = *rows.last().unwrap();
+    assert!(idle.contains(&group), "{group:?} in {idle:?}");
+    for id in &ids[5..7] {
+        assert!(group.contains_rect(headless.response(group_member_icon_id(*id)).rect));
     }
-    assert!(rows[..4].iter().all(|row| (row.1 - plain_left).abs() < 0.5));
 
-    // A row selects its workspace, focusing it in its group.
-    let row = *exact_text_rects(&output, "workspace-with-a-long-name-5", f32::MIN)
-        .last()
-        .unwrap();
-    let position = row.center();
-    headless.render_events(vec![egui::Event::PointerMoved(position)]);
-    headless.render_events(vec![pointer_button(position, true)]);
-    headless.render_events(vec![pointer_button(position, false)]);
-    assert_eq!(headless.model.active_workspace_id(), Some(ids[5]));
+    // Closing a row closes its workspace only and leaves the list open.
+    let close = headless.response(workspace_tab_close_id(ids[3])).rect;
+    headless.press_at(close.center());
+    headless.release_at(close.center());
+    headless.render();
+    headless.render();
+    assert!(headless.model.workspace(ids[3]).is_none());
+    assert_eq!(headless.model.active_workspace_id(), Some(ids[0]));
+    let (_, listed) = shown_and_listed(&headless);
+    assert!(!listed.is_empty(), "the list stays open");
+
+    // A secondary click opens the row's context menu over the open list.
+    let icon = headless
+        .response(group_member_icon_id(ids[6]))
+        .rect
+        .center();
+    headless.render_events(vec![egui::Event::PointerMoved(icon)]);
+    for pressed in [true, false] {
+        headless.render_events(vec![egui::Event::PointerButton {
+            pos: icon,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    headless.render();
+    headless.click(made_app::ui::tab_menu_remove_id());
     assert_eq!(
-        group_focus(&headless.model, headless.model.tab_slots().len() - 1),
-        ids[5]
+        slot_members(&headless.model).last().unwrap(),
+        &vec![ids[6]],
+        "removed from its group"
     );
+}
+
+/// Spec `Selecting a hidden tab exchanges it with the last visible tab`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_selecting_a_hidden_tab_exchanges_it_with_the_last_visible_tab() {
+    if isolated("tab_groups_selecting_a_hidden_tab_exchanges_it_with_the_last_visible_tab") {
+        return;
+    }
+    let (_temp, mut headless, ids) = overflow_list_open(7, 4..7);
+    let (shown, listed) = shown_and_listed(&headless);
+    let (last, picked) = (*shown.last().unwrap(), *listed.last().unwrap());
+    let mut expected = slot_members(&headless.model);
+    expected.swap(last, picked);
+    // Focusing the group's second member exchanges it with the first one.
+    expected[last].swap(0, 1);
+    headless.click(group_member_icon_id(ids[5]));
+    headless.render();
+    headless.render();
+    assert_eq!(headless.model.active_workspace_id(), Some(ids[5]));
+    assert_eq!(slot_members(&headless.model), expected);
+    let (now, listed) = shown_and_listed(&headless);
+    assert!(listed.is_empty(), "selecting closes the list");
+    assert_eq!(now, shown, "the other visible tabs stay");
+    // Selecting another visible tab does not send the picked one back.
+    assert!(shown.len() > 1, "{shown:?}");
+    headless.click(workspace_tab_id(ids[0]));
+    headless.render();
+    headless.render();
+    assert_eq!(headless.model.active_workspace_id(), Some(ids[0]));
+    assert_eq!(shown_and_listed(&headless).0, now);
+}
+
+/// The selected tab shows in the strip even when its workspace also has a file
+/// tab there: the picked terminal tab, not the file tab, is the active one.
+#[cfg(unix)]
+#[test]
+fn tab_groups_a_picked_terminal_tab_shows_beside_its_file_tab() {
+    if isolated("tab_groups_a_picked_terminal_tab_shows_beside_its_file_tab") {
+        return;
+    }
+    let (_temp, mut headless, ids) = overflow_list_open(7, 0..0);
+    // The list may lie over the explorer.
+    headless.escape_down();
+    wait_explorer_ready(&mut headless, ids[0]);
+    let row = headless
+        .model
+        .workspace(ids[0])
+        .unwrap()
+        .explorer()
+        .unwrap()
+        .row_widget_id(0);
+    headless.click(row);
+    headless.render();
+    headless.render();
+    let (file, terminal) = (TabMember::File(ids[0]), TabMember::Workspace(ids[0]));
+    // The file tab first and the last tab shown, then the terminal tab dragged
+    // to the end of the list.
+    assert!(headless.model.extract_tab_member(file, 0));
+    assert!(headless.model.switch_workspace(ids[6]));
+    headless.render();
+    headless.render();
+    assert!(headless.model.switch_tab_member(file));
+    headless.render();
+    headless.render();
+    open_overflow_list(&mut headless);
+    let end = tab_rect(&headless, ids[5]);
+    let end = egui::pos2(end.center().x, end.top() + end.height() * 0.9);
+    headless.drag_to(workspace_tab_id(ids[0]), end);
+    headless.render();
+    let (shown, listed) = shown_and_listed(&headless);
+    assert!(
+        shown.starts_with(&[0]) && shown.ends_with(&[7]),
+        "{shown:?}"
+    );
+    assert!(listed.contains(&6), "{listed:?}");
+    headless.click(workspace_tab_id(ids[0]));
+    headless.render();
+    headless.render();
+    assert_eq!(headless.model.active_member(), Some(terminal));
+    assert_eq!(headless.model.tab_slots()[7], Slot::Single(terminal));
+    assert_eq!(shown_and_listed(&headless).0.last(), Some(&7));
+}
+
+/// Spec `Workspace Tab Overflow List`: closing, keyboard and scrolling.
+#[cfg(unix)]
+#[test]
+fn tab_groups_the_overflow_list_closes_scrolls_and_takes_the_keyboard() {
+    if isolated("tab_groups_the_overflow_list_closes_scrolls_and_takes_the_keyboard") {
+        return;
+    }
+    let (_temp, mut headless, ids) = overflow_list_open(8, 0..0);
+    let listed = |headless: &Headless| shown_and_listed(headless).1;
+    assert!(!listed(&headless).is_empty());
+    headless.escape_down();
+    headless.render();
+    headless.render();
+    assert!(listed(&headless).is_empty(), "Escape closes the list");
+
+    open_overflow_list(&mut headless);
+    assert!(!listed(&headless).is_empty());
+    let outside = egui::pos2(300.0, 600.0);
+    headless.press_at(outside);
+    headless.release_at(outside);
+    headless.render();
+    headless.render();
+    assert!(listed(&headless).is_empty(), "a click outside closes it");
+
+    open_overflow_list(&mut headless);
+    headless.focus(workspace_tab_id(ids[7]));
+    headless.press_key(egui::Key::Enter);
+    headless.render();
+    headless.render();
+    assert_eq!(headless.model.active_workspace_id(), Some(ids[7]));
+    assert!(listed(&headless).is_empty(), "Enter on a row selects it");
+
+    // Shorter than its rows, the list scrolls to the last one.
+    headless.height = 180.0;
+    headless.render();
+    open_overflow_list(&mut headless);
+    let last = *listed(&headless).last().unwrap();
+    let id = tab_slot_id(&headless.model.tab_slots()[last]);
+    assert!(headless.response(id).rect.bottom() > 180.0);
+    let first = listed(&headless)[0];
+    let over = headless
+        .response(tab_slot_id(&headless.model.tab_slots()[first]))
+        .rect
+        .center();
+    headless.render_events(vec![egui::Event::PointerMoved(over)]);
+    headless.render_events(vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -1000.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    for _ in 0..30 {
+        headless.frame_after(1.0 / 60.0, Vec::new());
+    }
+    assert!(headless.response(id).rect.bottom() <= 180.0);
+}
+
+/// Spec `Dragging between the strip and the overflow list`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_drags_between_the_strip_and_the_overflow_list() {
+    if isolated("tab_groups_drags_between_the_strip_and_the_overflow_list") {
+        return;
+    }
+    let (_temp, mut headless, ids) = overflow_list_open(8, 0..0);
+    let order = |headless: &Headless| -> Vec<usize> {
+        slot_members(&headless.model)
+            .iter()
+            .map(|members| ids.iter().position(|id| *id == members[0]).unwrap())
+            .collect()
+    };
+    let height_share = |rect: egui::Rect, share: f32| {
+        egui::pos2(rect.center().x, rect.top() + rect.height() * share)
+    };
+    // From the list to right after the first tab: shown there, unselected.
+    let to = at_share(tab_rect(&headless, ids[0]), 0.9);
+    headless.drag_to(workspace_tab_id(ids[7]), to);
+    headless.render();
+    assert_eq!(order(&headless), [0, 7, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(headless.model.active_workspace_id(), Some(ids[0]));
+    let (shown, listed) = shown_and_listed(&headless);
+    assert!(shown.contains(&1), "the dropped tab shows: {shown:?}");
+    assert!(!listed.is_empty(), "the list stays open");
+
+    // Over the center of a row: the whole row is tinted as a group target.
+    let start = tab_rect(&headless, ids[6]).center();
+    let over = tab_rect(&headless, ids[4]);
+    headless.press_at(start);
+    let during = headless.pointer_to(start, over.center());
+    assert!(
+        rects_with_fill(&during, made_app::theme::ACCENT_TINT).contains(&over),
+        "the row under the pointer is the group target"
+    );
+    headless.escape_down();
+    headless.release_at(over.center());
+    headless.render();
+    headless.render();
+
+    // Within the list, with a bar across the rows.
+    let start = tab_rect(&headless, ids[6]).center();
+    let to = height_share(tab_rect(&headless, ids[4]), 0.1);
+    headless.press_at(start);
+    let during = headless.pointer_to(start, to);
+    assert!(
+        rects_with_fill(&during, made_app::theme::ACCENT)
+            .iter()
+            .any(|rect| (rect.height() - 2.0).abs() < 0.01 && rect.width() > 80.0),
+        "a horizontal insertion bar"
+    );
+    headless.release_at(to);
+    headless.render();
+    headless.render();
+    assert_eq!(order(&headless), [0, 7, 1, 2, 3, 6, 4, 5]);
+
+    // From the strip into the list.
+    let to = height_share(tab_rect(&headless, ids[5]), 0.9);
+    headless.drag_to(workspace_tab_id(ids[7]), to);
+    headless.render();
+    assert_eq!(order(&headless), [0, 1, 2, 3, 6, 4, 5, 7]);
+    let (_, listed) = shown_and_listed(&headless);
+    assert_eq!(listed.last(), Some(&7), "hidden at the end of the list");
+
+    // Onto the center of a row: grouped, still hidden.
+    let to = tab_rect(&headless, ids[5]).center();
+    headless.drag_to(workspace_tab_id(ids[7]), to);
+    headless.render();
+    assert_eq!(slot_members(&headless.model)[6], [ids[5], ids[7]]);
+    assert_eq!(shown_and_listed(&headless).1.last(), Some(&6));
+
+    // Escape cancels the drag and keeps the list open.
+    let before = slot_members(&headless.model);
+    let start = tab_rect(&headless, ids[4]).center();
+    let to = at_share(tab_rect(&headless, ids[0]), 0.9);
+    headless.press_at(start);
+    headless.pointer_to(start, to);
+    headless.escape_down();
+    headless.release_at(to);
+    headless.render();
+    assert_eq!(slot_members(&headless.model), before);
+    assert!(!shown_and_listed(&headless).1.is_empty());
+}
+
+/// Spec `A group too wide for its icons lists the members without one`.
+#[cfg(unix)]
+#[test]
+fn tab_groups_members_without_an_icon_are_rows_of_the_overflow_list() {
+    if isolated("tab_groups_members_without_an_icon_are_rows_of_the_overflow_list") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(720.0, 480.0, 9);
+    group_all(&mut headless.model, &ids);
+    headless.width = 420.0;
+    headless.render();
+    headless.render();
+    let missing: Vec<WorkspaceId> = ids[1..]
+        .iter()
+        .copied()
+        .filter(|id| {
+            headless
+                .ctx
+                .read_response(group_member_icon_id(*id))
+                .is_none()
+        })
+        .collect();
+    assert!(!missing.is_empty());
+    headless.click(top_action_id("workspace-overflow"));
+    headless.render();
+    headless.render();
+    for id in &ids {
+        assert_eq!(
+            headless.ctx.read_response(workspace_tab_id(*id)).is_some(),
+            missing.contains(id),
+            "only the members without an icon have a row"
+        );
+    }
+    headless.click(workspace_tab_id(missing[0]));
+    headless.render();
+    assert_eq!(headless.model.active_workspace_id(), Some(missing[0]));
+    assert_eq!(group_focus(&headless.model, 0), missing[0]);
 }
 
 /// Spec `New tabs open ungrouped and groups are not persisted`.

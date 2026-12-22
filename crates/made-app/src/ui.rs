@@ -27,7 +27,7 @@ use crate::git_discard_view::{
 use crate::integration_status::IntegrationStatus;
 use crate::integrations::{rank_order, IntegrationList, IntegrationRef, Mark, Presentation};
 use crate::sanitize::{sanitize_copy_text, sanitize_display};
-use crate::session_map::{truncate_end, truncate_path, SessionActivity, SessionRow};
+use crate::session_map::{truncate_end, SessionActivity, SessionRow};
 use crate::tab_strip::{GroupId, Slot, SlotKey, TabMember};
 use crate::terminal_view::TerminalUiOutput;
 use crate::theme::{self, Layout};
@@ -2751,7 +2751,11 @@ fn screen_keyboard(model: &AppModel, ui: &mut Ui, command: &mut Option<ScreenCom
             continue;
         }
         if key == egui::Key::Escape {
-            if address_escape || text_focused || egui::Popup::is_any_open(&ctx) {
+            if address_escape
+                || text_focused
+                || egui::Popup::is_any_open(&ctx)
+                || overflow_list_shown(&ctx)
+            {
                 continue;
             }
             if let Some(dismiss) = focused
@@ -3110,12 +3114,14 @@ fn workspace_tab_name(tab: &WorkspaceTabInfo, summary: Option<&str>) -> String {
 
 /// Choose bounded visible tab indices while keeping the active tab visible.
 ///
-/// `trailing_width` reserves a mandatory control immediately after the last
-/// visible tab (the header's Open folder `+`). When the tabs still overflow,
-/// the overflow trigger's width is reserved after it as well.
+/// `trailing_width` reserves a mandatory control after the tabs (the header's
+/// Open folder `+`). When the tabs still overflow, the overflow trigger's width
+/// is reserved before it as well. After the active tab the `preferred` ones are
+/// fitted first, in their order, and then the others left to right.
 fn bounded_tab_indices(
     widths: &[f32],
     active: Option<usize>,
+    preferred: &[usize],
     available: f32,
     gap: f32,
     trailing_width: Option<f32>,
@@ -3141,19 +3147,25 @@ fn bounded_tab_indices(
         visible.push(active);
         used = widths[active];
     }
-    for (index, width) in widths.iter().enumerate() {
-        if Some(index) == active {
+    for index in preferred.iter().copied().chain(0..widths.len()) {
+        if visible.contains(&index) {
             continue;
         }
+        let Some(width) = widths.get(index) else {
+            continue;
+        };
         let extra = if visible.is_empty() {
             *width
         } else {
             *width + gap
         };
-        if used + extra <= budget {
-            visible.push(index);
-            used += extra;
+        // Stop at the first that does not fit: a narrower one after it would
+        // take its place out of order.
+        if used + extra > budget {
+            break;
         }
+        visible.push(index);
+        used += extra;
     }
     if visible.is_empty() {
         visible.push(active.unwrap_or(0));
@@ -3183,6 +3195,18 @@ struct WorkspaceTabInfo {
 /// Center of the SSH host badge: the bottom-right of the leading icon slot.
 pub fn ssh_tab_badge_center(icon_rect: egui::Rect) -> egui::Pos2 {
     icon_rect.max - egui::vec2(3.5, 3.5)
+}
+
+/// Center of the git badge on a diff's file icon: the bottom-right corner, or
+/// the top-right one when the SSH host badge takes that.
+pub fn git_tab_badge_center(icon_rect: egui::Rect, ssh: bool) -> egui::Pos2 {
+    let badge = ssh_tab_badge_center(icon_rect);
+    if ssh {
+        // High enough that the SSH badge's disc does not cut its glyph.
+        egui::pos2(badge.x, icon_rect.top() + 2.2)
+    } else {
+        badge
+    }
 }
 
 /// Center of the session/agent status dot on a collapsed member icon: the
@@ -3915,6 +3939,7 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
                 slot,
                 tab,
                 others,
+                member_of: None,
             })
         })
         .collect();
@@ -3942,6 +3967,8 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
     let mut create = false;
     let mut toggle_explorer = false;
     let mut about = false;
+    let mut shown_slots: Vec<usize> = Vec::new();
+    let mut picked: Option<usize> = None;
 
     let panel_height = layout.content_top();
     egui::Panel::top("made-workspaces")
@@ -4060,11 +4087,16 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
                     content.bottom(),
                 ),
             );
-            let active_index = active.and_then(|active| {
-                views
-                    .iter()
-                    .position(|view| view.slot.contains_workspace(active))
-            });
+            // The selected tab: its workspace may have a file tab elsewhere.
+            let active_index = active_member
+                .and_then(|member| views.iter().position(|view| view.slot.contains(member)));
+            // The tabs shown last frame stay shown while they fit, so selecting
+            // one of them never exchanges the others with the overflow list.
+            let mut preferred: Vec<usize> = Vec::new();
+            for member in shown_members(ui.ctx()) {
+                let index = views.iter().position(|view| view.slot.contains(member));
+                preferred.extend(index.filter(|index| !preferred.contains(index)));
+            }
             let plus_extent = theme::icon_action_extent(layout.tab_height);
             let tabs_available = tabs_rect.width().max(0.0);
             // A group tab shrinks until it fits beside the `+`, and beside the
@@ -4089,6 +4121,7 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
             let (mut visible, mut overflow) = bounded_tab_indices(
                 &slot_widths(&plans),
                 active_index,
+                &preferred,
                 tabs_available,
                 control_gap,
                 Some(plus_extent),
@@ -4098,6 +4131,7 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
                 (visible, overflow) = bounded_tab_indices(
                     &slot_widths(&plans),
                     active_index,
+                    &preferred,
                     tabs_available,
                     control_gap,
                     Some(plus_extent),
@@ -4108,6 +4142,7 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
                     (visible, _) = bounded_tab_indices(
                         &slot_widths(&plans),
                         active_index,
+                        &preferred,
                         tabs_available - trigger_room,
                         control_gap,
                         Some(plus_extent),
@@ -4118,12 +4153,22 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
             // The strip's rectangle for drops: the tab area over the whole
             // header band, the `+` and the overflow trigger included.
             let strip = egui::Rect::from_x_y_ranges(tabs_rect.x_range(), band.y_range());
+            let pointer = live_drag.and_then(|_| ui.input(|input| input.pointer.latest_pos()));
+            // The open overflow list takes the pointer over the strip.
+            let list_rect = ui
+                .ctx()
+                .read_response(overflow_list_id())
+                .map(|response| response.rect);
+            let over_list = pointer
+                .zip(list_rect)
+                .is_some_and(|(pointer, rect)| rect.contains(pointer));
             let strip_view = StripView {
                 layout: &layout,
                 active_member,
                 drag: DragView {
-                    strip,
-                    pointer: live_drag.and_then(|_| ui.input(|input| input.pointer.latest_pos())),
+                    area: strip,
+                    rows: false,
+                    pointer: pointer.filter(|_| !over_list),
                     dimmed: live_drag.map(|drag| drag.source),
                     origin: live_drag.and_then(|drag| drag_origin(&slots, drag.source)),
                 },
@@ -4152,17 +4197,83 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
                 slot_rects.push((view.index, rect));
                 extents.push(rect);
             }
-            if let (Some(drag), Some(pointer)) = (live_drag, strip_view.drag.pointer) {
+            let mut list = None;
+            if overflow {
+                let was_open = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<bool>(overflow_open_id()))
+                    .unwrap_or(false);
+                let overflow_action = theme::icon_action(
+                    &mut tab_strip,
+                    top_action_id("workspace-overflow"),
+                    theme::IconGlyph::ChevronDown,
+                    "More tabs",
+                    was_open,
+                    layout.tab_height,
+                    theme::BG_CLEAR,
+                );
+                let overflow_response = overflow_action.response;
+                extents.push(overflow_response.rect);
+                let mut open = was_open != overflow_action.activated;
+                let hidden = HiddenTabs {
+                    views: &views,
+                    plans: &plans,
+                    visible: &visible,
+                };
+                let list_view = StripView {
+                    layout: &layout,
+                    active_member,
+                    drag: DragView {
+                        area: list_rect.unwrap_or(egui::Rect::NOTHING),
+                        rows: true,
+                        pointer,
+                        dimmed: strip_view.drag.dimmed,
+                        origin: strip_view.drag.origin,
+                    },
+                };
+                (list, picked) = overflow_list(
+                    &overflow_response,
+                    &mut open,
+                    &hidden,
+                    &list_view,
+                    control_gap,
+                    &mut frame,
+                );
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(overflow_open_id(), open));
+            } else {
+                ui.ctx()
+                    .data_mut(|data| data.remove::<bool>(overflow_open_id()));
+            }
+            let open_folder = theme::icon_action(
+                &mut tab_strip,
+                top_action_id("open-folder"),
+                theme::IconGlyph::Plus,
+                "Open workspace",
+                false,
+                layout.tab_height,
+                theme::BG_CLEAR,
+            );
+            extents.push(open_folder.response.rect);
+            if open_folder.activated {
+                create = true;
+            }
+            shown_slots = visible.iter().map(|index| views[*index].index).collect();
+            let strip_geometry = StripGeometry {
+                strip,
+                header,
+                gap: control_gap,
+                slots: slot_rects,
+                list,
+            };
+            if let (Some(drag), Some(pointer)) = (live_drag, pointer) {
                 // Over another tab's center, releasing groups: the ghost moves
                 // below that tab and a preview of the result shows on it.
-                let target = strip_view
+                let aim = strip_view
                     .drag
                     .origin
-                    .map(|origin| drop_aim(Some(pointer), strip, &slot_rects, origin).0)
-                    .and_then(|outcome| match outcome {
-                        DropOutcome::Group { target } => Some(target),
-                        _ => None,
-                    });
+                    .map(|origin| drag_aim(Some(pointer), &strip_geometry, origin))
+                    .filter(|aim| matches!(aim.outcome, DropOutcome::Group { .. }));
                 let face = match drag.source {
                     DragSource::Slot(key) => views
                         .iter()
@@ -4193,10 +4304,10 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
                         }),
                 };
                 if let Some(face) = face {
-                    paint_drag_ghost(ui.ctx(), &layout, &face, &drag, pointer, target.is_some());
+                    paint_drag_ghost(ui.ctx(), &layout, &face, &drag, pointer, aim.is_some());
                 }
-                let target_slot = target.and_then(|index| {
-                    let rect = slot_rects.iter().find(|(slot, _)| *slot == index)?.1;
+                let target_slot = aim.and_then(|aim| {
+                    let (index, rect) = aim.over?;
                     Some((slots.get(index)?.key(), rect))
                 });
                 let progress = group_preview_progress(ui.ctx(), target_slot.map(|(key, _)| key));
@@ -4223,75 +4334,43 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
                     paint_group_preview(ui.ctx(), rect, &moving, progress);
                 }
             }
-            geometry = Some(StripGeometry {
-                strip,
-                header,
-                gap: control_gap,
-                slots: slot_rects,
-            });
-            let open_folder = theme::icon_action(
-                &mut tab_strip,
-                top_action_id("open-folder"),
-                theme::IconGlyph::Plus,
-                "Open workspace",
-                false,
-                layout.tab_height,
-                theme::BG_CLEAR,
-            );
-            extents.push(open_folder.response.rect);
-            if open_folder.activated {
-                create = true;
-            }
-            if overflow {
-                let overflow_action = theme::ghost_action(
-                    &mut tab_strip,
-                    top_action_id("workspace-overflow"),
-                    "…",
-                    false,
-                    layout.button_height,
-                    theme::BG_CLEAR,
-                );
-                let overflow_response = overflow_action.response;
-                extents.push(overflow_response.rect);
-                egui::Popup::menu(&overflow_response).show(|ui| {
-                    ui.set_max_width(420.0);
-                    for view in &views {
-                        let grouped = matches!(view.slot, Slot::Group { .. });
-                        for member in view.slot.members() {
-                            let Some(tab) = tabs.iter().find(|tab| tab.id == member.workspace())
-                            else {
-                                continue;
-                            };
-                            let current = active_member == Some(*member);
-                            let row = |ui: &mut Ui, frame: &mut StripFrame| match member {
-                                TabMember::Workspace(_) => overflow_row(ui, tab, current, frame),
-                                TabMember::File(_) => overflow_file_row(ui, tab, current, frame),
-                            };
-                            if grouped {
-                                ui.indent(
-                                    (
-                                        "made-overflow-member",
-                                        member.workspace().get(),
-                                        member.is_file(),
-                                    ),
-                                    |ui| row(ui, &mut frame),
-                                );
-                            } else {
-                                row(ui, &mut frame);
-                            }
-                        }
-                    }
-                });
-                overflow_response.on_hover_text("All workspaces");
-            }
+            geometry = Some(strip_geometry);
         });
 
     if create {
         model.begin_new_workspace();
     }
+    // The members of the tabs the strip shows, which keep their place there.
+    let mut shown: Vec<TabMember> = shown_slots
+        .iter()
+        .flat_map(|index| slots[*index].members().iter().copied())
+        .collect();
     if let Some(geometry) = &geometry {
-        drive_tab_drag(model, ui.ctx(), geometry, &frame);
+        if let Some((source, in_list)) = drive_tab_drag(model, ui.ctx(), geometry, &frame) {
+            let moved: Vec<TabMember> = match source {
+                DragSource::Member(member) => vec![member],
+                DragSource::Slot(key) => slots
+                    .iter()
+                    .find(|slot| slot.key() == key)
+                    .map(|slot| slot.members().to_vec())
+                    .unwrap_or_default(),
+            };
+            shown.retain(|member| !moved.contains(member));
+            // A tab dropped on the strip is shown there, whatever it displaces.
+            if !in_list {
+                shown.splice(0..0, moved);
+            }
+        }
     }
+    // A tab selected in the overflow list and the last visible tab change
+    // places.
+    if let (Some(picked), Some(last)) = (picked, shown_slots.last().copied()) {
+        if model.swap_tabs(last, picked) {
+            shown.retain(|member| !slots[last].contains(*member));
+        }
+    }
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(shown_members_id(), shown));
     if let Some(member) = frame.remove_from_group {
         model.remove_from_group(member);
     }
@@ -4394,64 +4473,154 @@ pub struct StripReport {
     pub extents: Vec<egui::Rect>,
 }
 
-/// One row pair of the overflow list for a file member: the file's basename
-/// and its path with Close file.
-fn overflow_file_row(ui: &mut Ui, tab: &WorkspaceTabInfo, active: bool, frame: &mut StripFrame) {
-    let Some(file) = tab.file_member.as_ref() else {
-        return;
-    };
-    if ui
-        .selectable_label(active, sanitize_display(&file.label, 80))
-        .clicked()
-    {
-        frame.activate_member = Some((TabMember::File(tab.id), false));
-        ui.close();
-    }
-    ui.horizontal(|ui| {
-        let path_text = match &tab.ssh {
-            Some(host) => format!("SSH: {} · {}", host.name, file.path),
-            None => file.path.clone(),
-        };
-        ui.label(theme::mono(
-            truncate_path(&sanitize_display(&path_text, 900), 72),
-            10.0,
-            theme::TEXT_TERTIARY,
-        ));
-        if ui.small_button("Close").clicked() {
-            frame.close_file = Some(tab.id);
-            ui.close();
-        }
-    });
+fn shown_members_id() -> egui::Id {
+    egui::Id::unique("made-strip-shown")
 }
 
-/// One row pair of the overflow list: the workspace and its path with Close.
-fn overflow_row(ui: &mut Ui, tab: &WorkspaceTabInfo, active: bool, frame: &mut StripFrame) {
-    if ui
-        .selectable_label(active, sanitize_display(&tab.label, 80))
-        .clicked()
-    {
-        frame.activate_member = Some((TabMember::Workspace(tab.id), false));
-        ui.close();
-    }
-    ui.horizontal(|ui| {
-        let path_text = tab
-            .remote_path
-            .clone()
-            .unwrap_or_else(|| tab.path.display().to_string());
-        let path_text = match &tab.ssh {
-            Some(host) => format!("SSH: {} · {path_text}", host.name),
-            None => path_text,
+/// The members of the tabs the strip showed last frame, first to keep first.
+fn shown_members(ctx: &egui::Context) -> Vec<TabMember> {
+    ctx.data(|data| data.get_temp(shown_members_id()))
+        .unwrap_or_default()
+}
+
+fn overflow_list_id() -> egui::Id {
+    egui::Id::unique("made-overflow-list")
+}
+
+fn overflow_open_id() -> egui::Id {
+    egui::Id::unique("made-overflow-open")
+}
+
+/// Whether the overflow list is on screen. It keeps its own open state, not
+/// egui's single popup slot, so a row's context menu can open over it.
+pub(crate) fn overflow_list_shown(ctx: &egui::Context) -> bool {
+    ctx.read_response(overflow_list_id()).is_some()
+}
+
+/// Widest row of the overflow list.
+const OVERFLOW_LIST_MAX_WIDTH: f32 = 420.0;
+
+/// What the strip laid out, to tell what is left for the overflow list.
+struct HiddenTabs<'a> {
+    views: &'a [SlotView<'a>],
+    plans: &'a [SlotPlan],
+    /// Indices of the views the strip shows.
+    visible: &'a [usize],
+}
+
+/// The overflow list: every tab the strip does not show, in strip order,
+/// painted and acting as the same tab, one per row at one width. A group too
+/// wide for all its icons lists the members without one as rows of their own.
+/// Returns the rows for drops and the slot whose row was activated, which the
+/// strip must bring in.
+fn overflow_list(
+    trigger: &egui::Response,
+    open: &mut bool,
+    hidden: &HiddenTabs,
+    list: &StripView,
+    gap: f32,
+    frame: &mut StripFrame,
+) -> (Option<ListGeometry>, Option<usize>) {
+    let layout = list.layout;
+    let screen = trigger.ctx.content_rect();
+    let popup_frame = egui::Frame::popup(&trigger.ctx.global_style()).fill(theme::BG_CLEAR_SOLID);
+    let limit = (screen.width() - 2.0 * layout.gutter - popup_frame.total_margin().sum().x)
+        .min(OVERFLOW_LIST_MAX_WIDTH);
+    // One row per hidden slot, and the members no icon shows after it.
+    let mut rows: Vec<(usize, Option<Slot>)> = Vec::new();
+    for (index, view) in hidden.views.iter().enumerate() {
+        let shown = if hidden.visible.contains(&index) {
+            hidden.plans[index].shown
+        } else {
+            rows.push((index, None));
+            SlotPlan::new(view, layout, limit).shown
         };
-        ui.label(theme::mono(
-            truncate_path(&sanitize_display(&path_text, 900), 72),
-            10.0,
-            theme::TEXT_TERTIARY,
-        ));
-        if ui.small_button("Close").clicked() {
-            frame.close = Some(tab.id);
-            ui.close();
-        }
+        rows.extend(
+            view.others
+                .iter()
+                .skip(shown)
+                .map(|(member, _)| (index, Some(Slot::Single(*member)))),
+        );
+    }
+    let mut rows: Vec<(bool, SlotView, SlotPlan)> = rows
+        .iter()
+        .filter_map(|(index, member)| {
+            let view = &hidden.views[*index];
+            let row = match member {
+                None => SlotView {
+                    others: view.others.clone(),
+                    ..*view
+                },
+                Some(slot) => SlotView {
+                    index: view.index,
+                    slot,
+                    tab: view
+                        .others
+                        .iter()
+                        .find(|(member, _)| *member == slot.focused())?
+                        .1,
+                    others: Vec::new(),
+                    member_of: match view.slot {
+                        Slot::Group { id, .. } => Some(*id),
+                        Slot::Single(_) => None,
+                    },
+                },
+            };
+            let plan = SlotPlan::new(&row, layout, limit);
+            Some((!hidden.visible.contains(index), row, plan))
+        })
+        .collect();
+    let width = rows
+        .iter()
+        .map(|(_, _, plan)| plan.width())
+        .fold(0.0, f32::max);
+    for (_, _, plan) in &mut rows {
+        plan.plain += width - plan.width();
+    }
+    let focus_cycle: Vec<egui::Id> = rows
+        .iter()
+        .map(|(_, view, _)| tab_slot_id(view.slot))
+        .collect();
+    let max_height = screen.bottom()
+        - trigger.rect.bottom()
+        - layout.gutter
+        - popup_frame.total_margin().sum().y;
+    let mut picked = None;
+    let mut rects = Vec::new();
+    let shown = egui::Popup::menu(trigger)
+        .id(overflow_list_id())
+        .open_bool(open)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .layout(egui::Layout::top_down(Align::Min))
+        .frame(popup_frame)
+        .show(|ui| {
+            egui::ScrollArea::vertical()
+                .max_height(max_height)
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = gap;
+                    for (position, (hidden_slot, view, plan)) in rows.iter().enumerate() {
+                        let before = frame.activates();
+                        let rect =
+                            workspace_tab_ui(ui, view, plan, list, (&focus_cycle, position), frame);
+                        rects.push(ListRow {
+                            index: view.index,
+                            rect,
+                            member: view.member_of.is_some(),
+                        });
+                        if frame.activates() && !before {
+                            picked = hidden_slot.then_some(view.index);
+                            ui.close();
+                        }
+                    }
+                });
+        });
+    let geometry = shown.map(|shown| ListGeometry {
+        rect: shown.response.rect,
+        gap,
+        rows: rects,
     });
+    (geometry, picked)
 }
 
 // ── Tab drag, groups and their widgets ─────────────────────────────────────
@@ -4571,6 +4740,8 @@ struct SlotView<'a> {
     tab: &'a WorkspaceTabInfo,
     /// The other members in member order, each with its workspace's info.
     others: Vec<(TabMember, &'a WorkspaceTabInfo)>,
+    /// The group a row of the overflow list takes its one member from.
+    member_of: Option<GroupId>,
 }
 
 impl SlotView<'_> {
@@ -4723,6 +4894,13 @@ struct StripFrame {
     drag_stopped: Option<DragSource>,
 }
 
+impl StripFrame {
+    /// Whether a tab or a member icon was activated.
+    fn activates(&self) -> bool {
+        self.activate.is_some() || self.activate_member.is_some()
+    }
+}
+
 /// A drag that just started: what it moves and where the pointer holds the
 /// ghost, relative to the ghost's top-left corner.
 #[derive(Debug, Clone, Copy)]
@@ -4832,7 +5010,10 @@ struct StripView<'a> {
 
 /// The drag facts every tab of a frame needs to paint itself.
 struct DragView {
-    strip: egui::Rect,
+    /// Where the pointer aims at these tabs: the strip, or the overflow list.
+    area: egui::Rect,
+    /// The tabs are rows of the overflow list, not side by side.
+    rows: bool,
     pointer: Option<egui::Pos2>,
     dimmed: Option<DragSource>,
     origin: Option<DragOrigin>,
@@ -4845,6 +5026,24 @@ struct StripGeometry {
     gap: f32,
     /// Visible slots, left to right: model slot index and rectangle.
     slots: Vec<(usize, egui::Rect)>,
+    /// The overflow list, while it is open.
+    list: Option<ListGeometry>,
+}
+
+/// The overflow list's geometry of one frame.
+struct ListGeometry {
+    rect: egui::Rect,
+    gap: f32,
+    rows: Vec<ListRow>,
+}
+
+/// One row of the overflow list.
+struct ListRow {
+    /// Model index of its slot.
+    index: usize,
+    rect: egui::Rect,
+    /// It shows one member of the group at `index`, not the whole slot.
+    member: bool,
 }
 
 /// What releasing the dragged tab here would do.
@@ -4868,14 +5067,26 @@ enum DropZone {
     After,
 }
 
-fn drop_zone(rect: egui::Rect, x: f32) -> DropZone {
-    let edge = rect.width() * DROP_EDGE_SHARE;
-    if x < rect.left() + edge {
+fn drop_zone(range: egui::Rangef, at: f32) -> DropZone {
+    let edge = range.span() * DROP_EDGE_SHARE;
+    if at < range.min + edge {
         DropZone::Before
-    } else if x > rect.right() - edge {
+    } else if at > range.max - edge {
         DropZone::After
     } else {
         DropZone::Center
+    }
+}
+
+/// What a zone of the slot at `index` means for a drag from `origin`.
+fn zone_outcome(zone: DropZone, index: usize, origin: DragOrigin) -> DropOutcome {
+    let own = index == origin.slot;
+    match zone {
+        _ if own && !origin.member => DropOutcome::None,
+        DropZone::Before => DropOutcome::Reorder { before: index },
+        DropZone::After => DropOutcome::Reorder { before: index + 1 },
+        DropZone::Center if own => DropOutcome::None,
+        DropZone::Center => DropOutcome::Group { target: index },
     }
 }
 
@@ -4901,14 +5112,7 @@ fn drop_aim(
         .iter()
         .find(|(_, rect)| rect.x_range().contains(pointer.x))
     {
-        let own = *index == origin.slot;
-        let outcome = match drop_zone(*rect, pointer.x) {
-            _ if own && !origin.member => DropOutcome::None,
-            DropZone::Before => DropOutcome::Reorder { before: *index },
-            DropZone::After => DropOutcome::Reorder { before: index + 1 },
-            DropZone::Center if own => DropOutcome::None,
-            DropZone::Center => DropOutcome::Group { target: *index },
-        };
+        let outcome = zone_outcome(drop_zone(rect.x_range(), pointer.x), *index, origin);
         return (outcome, Some(*index));
     }
     // A gap before, between or after the visible tabs: always relative to a
@@ -4920,27 +5124,85 @@ fn drop_aim(
     (DropOutcome::Reorder { before }, None)
 }
 
-/// Whether the pointer is over the central zone of `rect`, the tab at
-/// `index`, so releasing groups the dragged tab with it.
-fn drag_group_target(drag: &DragView, index: usize, rect: egui::Rect) -> bool {
+/// Where a drag aims: the outcome, the slot under the pointer with its
+/// rectangle, and whether that is in the overflow list.
+#[derive(Clone, Copy)]
+struct DragAim {
+    outcome: DropOutcome,
+    over: Option<(usize, egui::Rect)>,
+    in_list: bool,
+}
+
+/// The aim over the strip or, when the pointer is over it, the open overflow
+/// list. A list row has the zones of a tab, top to bottom; the row of a single
+/// group member is all center.
+fn drag_aim(pointer: Option<egui::Pos2>, geometry: &StripGeometry, origin: DragOrigin) -> DragAim {
+    let list = geometry
+        .list
+        .as_ref()
+        .zip(pointer)
+        .filter(|(list, pointer)| list.rect.contains(*pointer));
+    let Some((list, pointer)) = list else {
+        let (outcome, over) = drop_aim(pointer, geometry.strip, &geometry.slots, origin);
+        return DragAim {
+            outcome,
+            over: over.and_then(|index| {
+                let slot = geometry.slots.iter().find(|(slot, _)| *slot == index);
+                slot.copied()
+            }),
+            in_list: false,
+        };
+    };
+    let under = list
+        .rows
+        .iter()
+        .find(|row| row.rect.y_range().contains(pointer.y));
+    let outcome = match under {
+        Some(row) if row.member => zone_outcome(DropZone::Center, row.index, origin),
+        Some(row) => zone_outcome(drop_zone(row.rect.y_range(), pointer.y), row.index, origin),
+        // A gap, or the list's edge: relative to the row below, else the last.
+        None => list
+            .rows
+            .iter()
+            .find(|row| pointer.y < row.rect.top())
+            .map(|row| row.index)
+            .or_else(|| list.rows.last().map(|row| row.index + 1))
+            .map_or(DropOutcome::None, |before| DropOutcome::Reorder { before }),
+    };
+    DragAim {
+        outcome,
+        over: under.map(|row| (row.index, row.rect)),
+        in_list: true,
+    }
+}
+
+/// Whether the pointer is over the central zone of `rect`, the tab of `view`,
+/// so releasing groups the dragged tab with it.
+fn drag_group_target(drag: &DragView, view: &SlotView, rect: egui::Rect) -> bool {
     let (Some(pointer), Some(origin)) = (drag.pointer, drag.origin) else {
         return false;
     };
-    origin.slot != index
-        && drag.strip.contains(pointer)
-        && rect.x_range().contains(pointer.x)
-        && drop_zone(rect, pointer.x) == DropZone::Center
+    let (range, at) = if drag.rows {
+        (rect.y_range(), pointer.y)
+    } else {
+        (rect.x_range(), pointer.x)
+    };
+    origin.slot != view.index
+        && drag.area.contains(pointer)
+        && range.contains(at)
+        && (view.member_of.is_some() || drop_zone(range, at) == DropZone::Center)
 }
 
 /// Drive the drag of one frame: start it, follow the pointer, paint the
 /// insertion bar, and on release apply the outcome through the model, which
-/// changes the strip model only.
+/// changes the strip model only. Returns what a release moved, and whether it
+/// landed in the overflow list.
 fn drive_tab_drag(
     model: &mut AppModel,
     ctx: &egui::Context,
     geometry: &StripGeometry,
     frame: &StripFrame,
-) {
+) -> Option<(DragSource, bool)> {
     if let Some(DragStart { source, grab }) = frame.drag_started {
         let since = ctx.input(|input| input.time);
         ctx.data_mut(|data| {
@@ -4955,51 +5217,83 @@ fn drive_tab_drag(
             );
         });
     }
-    let Some(mut state) = ctx.data(|data| data.get_temp::<TabDrag>(tab_drag_id())) else {
-        return;
-    };
+    let mut state = ctx.data(|data| data.get_temp::<TabDrag>(tab_drag_id()))?;
     let Some(origin) = drag_origin(model.tab_slots(), state.source) else {
         end_tab_drag(ctx, true);
-        return;
+        return None;
     };
     let pointer = ctx.input(|input| input.pointer.latest_pos());
-    let (outcome, over) = drop_aim(pointer, geometry.strip, &geometry.slots, origin);
-    state.over = over
-        .and_then(|index| model.tab_slots().get(index))
+    let aim = drag_aim(pointer, geometry, origin);
+    state.over = aim
+        .over
+        .and_then(|(index, _)| model.tab_slots().get(index))
         .map(Slot::key);
     ctx.data_mut(|data| data.insert_temp(tab_drag_id(), state));
     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    let mut moved = false;
     if frame.drag_stopped == Some(state.source) {
-        match (state.source, outcome) {
-            (_, DropOutcome::None) => {}
+        moved = match (state.source, aim.outcome) {
+            (_, DropOutcome::None) => false,
             (DragSource::Slot(_), DropOutcome::Reorder { before }) => {
-                model.reorder_tab(origin.slot, before);
+                model.reorder_tab(origin.slot, before)
             }
             (DragSource::Slot(_), DropOutcome::Group { target }) => {
-                model.group_tabs(origin.slot, target);
+                model.group_tabs(origin.slot, target)
             }
             (DragSource::Member(member), DropOutcome::Reorder { before }) => {
-                model.extract_tab_member(member, before);
+                model.extract_tab_member(member, before)
             }
             (DragSource::Member(member), DropOutcome::Group { target }) => {
-                model.join_tab_group(member, target);
+                model.join_tab_group(member, target)
             }
-        }
+        };
     } else {
-        match outcome {
-            DropOutcome::Reorder { before } => paint_insertion_bar(ctx, geometry, before),
-            DropOutcome::Group { target } => paint_group_target(ctx, geometry, target),
+        match aim.outcome {
+            DropOutcome::Reorder { before } => {
+                paint_insertion_bar(ctx, geometry, before, aim.in_list)
+            }
+            DropOutcome::Group { .. } => {
+                if let Some((_, rect)) = aim.over {
+                    paint_group_target(ctx, rect);
+                }
+            }
             DropOutcome::None => {}
         }
     }
     if !ctx.input(|input| input.pointer.primary_down()) {
         end_tab_drag(ctx, false);
     }
+    moved.then_some((state.source, aim.in_list))
 }
 
 /// The 2px `ACCENT` insertion bar at the boundary before slot `before`, or
 /// after the last visible slot before it when `before` is hidden or the end.
-fn paint_insertion_bar(ctx: &egui::Context, geometry: &StripGeometry, before: usize) {
+/// In the overflow list the bar lies across the rows.
+fn paint_insertion_bar(
+    ctx: &egui::Context,
+    geometry: &StripGeometry,
+    before: usize,
+    in_list: bool,
+) {
+    if let Some(list) = geometry.list.as_ref().filter(|_| in_list) {
+        let above = list.rows.iter().find(|row| row.index == before);
+        let y = match above {
+            Some(row) => row.rect.top() - list.gap / 2.0,
+            None => match list.rows.iter().rev().find(|row| row.index < before) {
+                Some(row) => row.rect.bottom() + list.gap / 2.0,
+                None => return,
+            },
+        };
+        let Some(row) = list.rows.first() else {
+            return;
+        };
+        ctx.layer_painter(drag_layer()).rect_filled(
+            egui::Rect::from_x_y_ranges(row.rect.x_range(), (y - 1.0)..=(y + 1.0)),
+            CornerRadius::ZERO,
+            theme::ACCENT,
+        );
+        return;
+    }
     let x = match geometry.slots.iter().find(|(index, _)| *index == before) {
         Some((_, rect)) => rect.left() - geometry.gap / 2.0,
         None => match geometry
@@ -5109,6 +5403,8 @@ fn paint_drag_ghost(
         face.plain + icon_extent(face.slot, face.icons.len(), layout.tab_height),
         layout.tab_height,
     );
+    // A row of the overflow list may be wider than the tab it lifts.
+    let grab = egui::vec2(grab.x.min(size.x), grab.y);
     let mut rect = egui::Rect::from_min_size(pointer - grab, size);
     if below {
         rect = rect.translate(egui::vec2(0.0, size.y + GHOST_BELOW_GAP));
@@ -5266,12 +5562,9 @@ fn paint_group_preview(
 /// The `ACCENT` outline of the tab that releasing would group with. It sits in
 /// the drag layer, above the ghost, so the target stays unmistakable where the
 /// ghost covers it; the tab's own `ACCENT_TINT` fill lies beneath.
-fn paint_group_target(ctx: &egui::Context, geometry: &StripGeometry, target: usize) {
-    let Some((_, rect)) = geometry.slots.iter().find(|(index, _)| *index == target) else {
-        return;
-    };
+fn paint_group_target(ctx: &egui::Context, rect: egui::Rect) {
     ctx.layer_painter(drag_layer()).rect_stroke(
-        *rect,
+        rect,
         CornerRadius::same(6),
         Stroke::new(2.0, theme::ACCENT),
         StrokeKind::Inside,
@@ -5452,8 +5745,9 @@ fn tab_icon_rect(plain: egui::Rect) -> egui::Rect {
     )
 }
 
-/// Paint a coupled file or diff member's leading icon (Material Icon Theme file
-/// icon or diff glyph) plus the owning workspace's SSH host badge when remote.
+/// Paint a coupled file or diff member's leading icon: its Material Icon Theme
+/// file icon, a git badge for a diff, and the owning workspace's SSH host badge
+/// when remote.
 fn paint_file_tab_leading(
     ui: &Ui,
     icon_rect: egui::Rect,
@@ -5462,19 +5756,19 @@ fn paint_file_tab_leading(
     color: Color32,
     cutout: Color32,
 ) {
-    if file.is_diff {
-        theme::paint_icon(
-            ui.painter(),
-            icon_rect,
-            theme::IconGlyph::SourceControl,
-            color,
-        );
-    } else if let Some(icon) =
+    if let Some(icon) =
         crate::explorer_icons::resolve(&file.label, made_explorer::tree::EntryKind::File, false)
     {
         egui::Image::from_bytes(icon.uri(), icon.bytes()).paint_at(ui, icon_rect);
     } else {
         theme::paint_icon(ui.painter(), icon_rect, theme::IconGlyph::Folders, color);
+    }
+    if file.is_diff {
+        ui.painter().extend(theme::git_tab_badge_shapes(
+            git_tab_badge_center(icon_rect, ssh.is_some()),
+            cutout,
+            color,
+        ));
     }
     if let Some(host) = ssh {
         ui.painter().extend(theme::ssh_tab_badge_shapes(
@@ -6014,7 +6308,10 @@ fn workspace_tab_ui(
         rect.min,
         egui::pos2(rect.right() - plan.icon_extent(), rect.bottom()),
     );
-    let source = DragSource::Slot(view.slot.key());
+    let source = match view.member_of {
+        Some(_) => DragSource::Member(focused_member),
+        None => DragSource::Slot(view.slot.key()),
+    };
     let outer_opacity = ui.opacity();
     if drag.dimmed == Some(source) {
         ui.set_opacity(0.5);
@@ -6062,7 +6359,7 @@ fn workspace_tab_ui(
         WORKSPACE_TAB_CLOSE_FADE_TIME,
         egui::emath::easing::quadratic_out,
     );
-    let group_target = drag_group_target(drag, view.index, rect);
+    let group_target = drag_group_target(drag, view, rect);
     let fill = if group_target {
         theme::ACCENT_TINT
     } else if active {
@@ -6223,7 +6520,13 @@ fn workspace_tab_ui(
     } else {
         response
     };
-    tab_context_menu(&tab_response, tab, focused_member, group, frame);
+    tab_context_menu(
+        &tab_response,
+        tab,
+        focused_member,
+        view.member_of.or(group),
+        frame,
+    );
     let keyboard = keyboard_activation(ui, &tab_response);
     let close_keyboard = keyboard_activation(ui, &close_response);
     if tab_response.has_focus()
@@ -9317,18 +9620,104 @@ mod tests {
     #[test]
     fn bounded_tabs_keep_the_active_tab_and_offer_overflow() {
         let widths = vec![120.0, 120.0, 120.0, 120.0];
-        let (visible, overflow) = bounded_tab_indices(&widths, Some(0), 380.0, 4.0, None);
+        let (visible, overflow) = bounded_tab_indices(&widths, Some(0), &[], 380.0, 4.0, None);
         assert!(overflow);
         assert!(visible.contains(&0));
         assert!(visible.len() < widths.len());
 
-        let (visible, overflow) = bounded_tab_indices(&widths, Some(3), 380.0, 4.0, None);
+        let (visible, overflow) = bounded_tab_indices(&widths, Some(3), &[], 380.0, 4.0, None);
         assert!(overflow);
         assert!(visible.contains(&3), "active tab must stay visible");
 
-        let (visible, overflow) = bounded_tab_indices(&widths, Some(3), 1_000.0, 4.0, None);
+        let (visible, overflow) = bounded_tab_indices(&widths, Some(3), &[], 1_000.0, 4.0, None);
         assert!(!overflow);
         assert_eq!(visible, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn bounded_tabs_keep_the_preferred_tabs_before_the_others() {
+        let widths = vec![100.0; 6];
+        // Room for three: the active tab, then the preferred ones in order.
+        let fit = |active, preferred: &[usize]| {
+            bounded_tab_indices(&widths, active, preferred, 350.0, 4.0, None).0
+        };
+        assert_eq!(fit(Some(0), &[]), [0, 1, 2]);
+        assert_eq!(fit(Some(0), &[0, 1, 5]), [0, 1, 5]);
+        assert_eq!(fit(Some(4), &[0, 1, 5]), [0, 1, 4]);
+        assert_eq!(fit(Some(0), &[5]), [0, 1, 5]);
+    }
+
+    #[test]
+    fn bounded_tabs_of_mixed_widths_leave_from_the_right() {
+        // 410 for the tabs beside the overflow trigger and its gap.
+        let fit = |widths: &[f32], preferred: &[usize], budget: f32| {
+            let available = budget + OVERFLOW_TRIGGER_WIDTH + 4.0;
+            bounded_tab_indices(widths, Some(0), preferred, available, 4.0, None).0
+        };
+        // A narrower window: the last tab leaves, not a wide one before it.
+        assert_eq!(fit(&[100.0, 200.0, 100.0], &[0, 1, 2], 210.0), [0]);
+        // A tab dragged past the hidden ones is not brought back for its size.
+        let widths = [100.0, 200.0, 200.0, 200.0, 100.0];
+        assert_eq!(fit(&widths, &[0, 1], 410.0), [0, 1]);
+        // Nor is the tab a wide selected one was exchanged with.
+        let picked = bounded_tab_indices(
+            &[100.0, 200.0, 200.0, 100.0],
+            Some(2),
+            &[2, 0, 1],
+            410.0 + OVERFLOW_TRIGGER_WIDTH + 4.0,
+            4.0,
+            None,
+        );
+        assert_eq!(picked.0, [0, 2]);
+    }
+
+    #[test]
+    fn drag_aim_reads_the_overflow_list_top_to_bottom() {
+        use egui::{pos2, Rect};
+        let row = |index, top: f32, member| ListRow {
+            index,
+            rect: Rect::from_min_max(pos2(300.0, top), pos2(500.0, top + 40.0)),
+            member,
+        };
+        // Slot 0 is a visible group with one member listed; 2 and 3 hidden.
+        let geometry = StripGeometry {
+            strip: Rect::from_min_max(pos2(0.0, 0.0), pos2(500.0, 38.0)),
+            header: Rect::from_min_max(pos2(0.0, 6.0), pos2(500.0, 32.0)),
+            gap: 4.0,
+            slots: vec![(0, Rect::from_min_max(pos2(0.0, 6.0), pos2(400.0, 32.0)))],
+            list: Some(ListGeometry {
+                rect: Rect::from_min_max(pos2(290.0, 30.0), pos2(510.0, 200.0)),
+                gap: 4.0,
+                rows: vec![
+                    row(0, 40.0, true),
+                    row(2, 84.0, false),
+                    row(3, 128.0, false),
+                ],
+            }),
+        };
+        let aim = |y: f32, slot, member| {
+            let aim = drag_aim(Some(pos2(350.0, y)), &geometry, DragOrigin { slot, member });
+            (aim.outcome, aim.in_list)
+        };
+        let reorder = |before| (DropOutcome::Reorder { before }, true);
+        assert_eq!(
+            aim(20.0, 2, false),
+            (DropOutcome::Reorder { before: 1 }, false)
+        );
+        assert_eq!(
+            aim(45.0, 2, false),
+            (DropOutcome::Group { target: 0 }, true)
+        );
+        assert_eq!(aim(45.0, 0, true), (DropOutcome::None, true));
+        assert_eq!(aim(86.0, 0, false), reorder(2));
+        assert_eq!(
+            aim(104.0, 0, false),
+            (DropOutcome::Group { target: 2 }, true)
+        );
+        assert_eq!(aim(104.0, 2, false), (DropOutcome::None, true));
+        assert_eq!(aim(122.0, 0, false), reorder(3));
+        assert_eq!(aim(126.0, 0, false), reorder(3));
+        assert_eq!(aim(190.0, 0, false), reorder(4));
     }
 
     #[test]
@@ -9336,11 +9725,13 @@ mod tests {
         let widths = vec![120.0, 120.0, 120.0];
         // 3 tabs + gaps leave no room for the trailing plus: overflow is required
         // and the plus width/gap must still be reserved from the tab budget.
-        let (visible, overflow) = bounded_tab_indices(&widths, Some(0), 380.0, 4.0, Some(28.0));
+        let (visible, overflow) =
+            bounded_tab_indices(&widths, Some(0), &[], 380.0, 4.0, Some(28.0));
         assert!(overflow);
         assert_eq!(visible, vec![0, 1]);
         // 3 tabs + gaps + plus fits without an overflow trigger.
-        let (visible, overflow) = bounded_tab_indices(&widths, Some(0), 420.0, 4.0, Some(28.0));
+        let (visible, overflow) =
+            bounded_tab_indices(&widths, Some(0), &[], 420.0, 4.0, Some(28.0));
         assert!(!overflow);
         assert_eq!(visible, vec![0, 1, 2]);
     }
@@ -9870,6 +10261,47 @@ mod tests {
     }
 
     #[test]
+    fn a_diff_keeps_its_file_icon_under_a_git_badge_beside_the_ssh_one() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        let icon = egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::Vec2::splat(16.0));
+        let cutout = Color32::from_rgb(1, 2, 3);
+        let host = TabHost {
+            name: "dev".to_owned(),
+            address: "dev:22".to_owned(),
+            state: None,
+        };
+        // The centers of the badges' cutout discs.
+        let badges = |is_diff: bool, ssh: Option<&TabHost>| -> Vec<egui::Pos2> {
+            let file = crate::workbench::FileTabMember {
+                label: "main.rs".to_owned(),
+                path: "/repo/main.rs".to_owned(),
+                mode: "DIFF",
+                is_diff,
+                dirty: false,
+            };
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint_file_tab_leading(ui, icon, &file, ssh, theme::TEXT_PRIMARY, cutout);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Circle(circle) if circle.fill == cutout => Some(circle.center),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (top, bottom) = (egui::pos2(52.5, 42.2), egui::pos2(52.5, 52.5));
+        assert!(badges(false, None).is_empty());
+        assert_eq!(badges(true, None), [bottom]);
+        assert_eq!(badges(false, Some(&host)), [bottom]);
+        assert_eq!(badges(true, Some(&host)), [top, bottom]);
+    }
+
+    #[test]
     fn file_member_keeps_slot_width_invariant_and_routes_actions() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
@@ -9904,6 +10336,7 @@ mod tests {
         assert!(strip_model.ensure_file_member(WorkspaceId(1)));
         let slot_file = strip_model.slots()[0].clone();
         let view_file = SlotView {
+            member_of: None,
             index: 0,
             slot: &slot_file,
             tab: &file_focused_tab,
@@ -9912,6 +10345,7 @@ mod tests {
         assert!(strip_model.focus(TabMember::Workspace(WorkspaceId(1))));
         let slot_term = strip_model.slots()[0].clone();
         let view_term = SlotView {
+            member_of: None,
             index: 0,
             slot: &slot_term,
             tab: &terminal_focused_tab,
@@ -9954,7 +10388,8 @@ mod tests {
             layout: &layout,
             active_member: Some(TabMember::File(WorkspaceId(1))),
             drag: DragView {
-                strip: egui::Rect::NOTHING,
+                area: egui::Rect::NOTHING,
+                rows: false,
                 pointer: None,
                 dimmed: None,
                 origin: None,
@@ -10152,6 +10587,7 @@ mod tests {
         assert!(plain_model.ensure_file_member(WorkspaceId(1)));
         let plain_slot = plain_model.slots()[0].clone();
         let plain_view = SlotView {
+            member_of: None,
             index: 0,
             slot: &plain_slot,
             tab: &tab_a,
@@ -10172,6 +10608,7 @@ mod tests {
         let group_slot = strip_model.slots()[0].clone();
         assert_eq!(group_slot.focused(), TabMember::File(WorkspaceId(1)));
         let group_view = SlotView {
+            member_of: None,
             index: 0,
             slot: &group_slot,
             tab: &tab_a,
@@ -10203,7 +10640,8 @@ mod tests {
             layout: &layout,
             active_member: Some(TabMember::File(WorkspaceId(1))),
             drag: DragView {
-                strip: egui::Rect::NOTHING,
+                area: egui::Rect::NOTHING,
+                rows: false,
                 pointer: None,
                 dimmed: None,
                 origin: None,
@@ -10445,12 +10883,14 @@ mod tests {
         );
 
         let view_empty = SlotView {
+            member_of: None,
             index: 0,
             slot: &group_slot,
             tab: &tab_a,
             others: vec![(TabMember::Workspace(WorkspaceId(2)), &tab_b_empty)],
         };
         let view_attention = SlotView {
+            member_of: None,
             index: 0,
             slot: &group_slot,
             tab: &tab_a,
@@ -10464,7 +10904,8 @@ mod tests {
             layout: &layout,
             active_member: Some(TabMember::Workspace(WorkspaceId(1))),
             drag: DragView {
-                strip: egui::Rect::NOTHING,
+                area: egui::Rect::NOTHING,
+                rows: false,
                 pointer: None,
                 dimmed: None,
                 origin: None,
@@ -10540,6 +10981,7 @@ mod tests {
         // Busy -> ACCENT pulsing dot over BG_TAB_SELECTED cutout.
         let tab_b_busy = make_tab(2, "b", vec![SessionActivity::Busy], None);
         let view_busy = SlotView {
+            member_of: None,
             index: 0,
             slot: &group_slot,
             tab: &tab_a,
@@ -10633,6 +11075,7 @@ mod tests {
             }),
         );
         let view_file = SlotView {
+            member_of: None,
             index: 0,
             slot: &single_slot,
             tab: &tab_file,
