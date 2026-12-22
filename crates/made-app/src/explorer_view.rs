@@ -11170,7 +11170,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_flags_match_a_rebuild_when_rows_share_a_path() {
+    fn rows_that_share_a_path_are_selected_together() {
         let temp = tempfile::tempdir().unwrap();
         for name in ["a.txt", "b.txt", "c.txt"] {
             fs::write(temp.path().join(name), "x").unwrap();
