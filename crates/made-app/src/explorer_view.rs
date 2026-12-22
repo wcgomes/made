@@ -5628,6 +5628,7 @@ pub(crate) fn file_view_card_ui(
 
     let focus_response = ui.interact(card_rect, ids.focus, Sense::click());
     let pressed_here = !egui::Popup::is_any_open(ui.ctx())
+        && !crate::ui::overflow_list_shown(ui.ctx())
         && ui.ctx().input(|input| {
             input.pointer.primary_pressed()
                 && input

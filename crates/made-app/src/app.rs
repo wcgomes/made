@@ -718,6 +718,12 @@ impl AppModel {
         self.tab_strip.reorder(slot, before)
     }
 
+    /// Exchange the tabs at two positions. Presentation only, like
+    /// [`Self::reorder_tab`].
+    pub fn swap_tabs(&mut self, a: usize, b: usize) -> bool {
+        self.tab_strip.swap(a, b)
+    }
+
     /// The selected member: the active workspace's file member while its
     /// file surface shows, else its terminal member.
     pub fn active_member(&self) -> Option<TabMember> {
