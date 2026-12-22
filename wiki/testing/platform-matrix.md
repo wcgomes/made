@@ -64,7 +64,7 @@ Full release acceptance stays blocked until both run and results are recorded.
 - macOS arm64 full native UX pass.
 - Windows x64 native/ConPTY, including Acrylic (focus-loss appearance, resize/drag smoothness; DWM shows a solid fallback when inactive, with Transparency effects off, or in energy saver, while status stays `applied=true`), Job Object cleanup, and native OpenCode.
 - Real zsh/fish/PowerShell cwd runs.
-- Live real-OpenCode switching, worktree removal/indicator, and native session-map focus.
+- Live real-OpenCode switching and worktree removal/indicator.
 - Native IME/clipboard/mouse/paste/title/focus (macOS clipboard image paste user-confirmed 2026-11-01; Linux and Windows not yet tested; no known defect).
 - Hardware-GPU pacing/reference input latency.
 - Packaged artifact launch on real machines: release CI launches the installed layout only through `--smoke-test` on hosted runners; fresh-machine installs, Fedora, Wayland and click-through remain `UNVERIFIED` per the [release record](../records/20261106-v0-1-0-release.md).

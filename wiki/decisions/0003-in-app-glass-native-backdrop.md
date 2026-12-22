@@ -18,7 +18,7 @@ Use an always-present **in-app glass approximation** on the Explorer, and treat 
 - `MADE_NATIVE_BACKDROP=auto` attempts; `off` skips. Unsupported platforms/failures return `InAppGlass` with `applied=false` and an honest reason.
 - Window clear alpha is 215 normally, 135 only when the native effect was actually applied; the solid fallback remains `#0A0B0E`.
 - `TRANSLUCENT_WINDOW=false` is the opaque kill switch.
-- The terminal card paints `BG_TERMINAL_GLASS` (160) on the primary screen and opaque `BG_TERMINAL` (255) on the VT alternate screen (`ALT_SCREEN`, used by OpenCode/vim/less). It is the sole primary terminal glass layer; body/path-line/file-slot chrome add no second translucent fill, and the optional session strip/header stays opaque `BG_HEADER`. Preview, picker, diagnostics, tooltips, and toast stay opaque.
+- The terminal card paints `BG_TERMINAL_GLASS` (160) on the primary screen and opaque `BG_TERMINAL` (255) on the VT alternate screen (`ALT_SCREEN`, used by OpenCode/vim/less). It is the sole primary terminal glass layer; body/file-slot chrome adds no second translucent fill. Preview, picker, diagnostics, tooltips, and toast stay opaque.
 
 ## Consequences
 
