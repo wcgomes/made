@@ -21004,7 +21004,10 @@ mod tests {
                     deleted: false,
                 });
                 docs.rest();
-                docs.click_text("Open file");
+                let open = egui::Id::unique(("made-remote-diff", docs.bench.workbench.pane_id()))
+                    .with(("diff-action", "Open file"));
+                let at = docs.ctx.read_response(open).unwrap().rect.center();
+                docs.click(at);
                 docs.shown("other.md");
                 assert_eq!(docs.file().doc_mode(), Some(DocMode::Rendered));
             }

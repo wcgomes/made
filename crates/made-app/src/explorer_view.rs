@@ -6345,7 +6345,7 @@ fn paint_unsaved_dot(ui: &mut Ui, id: egui::Id) {
 pub const UNSAVED_CHANGES_LABEL: &str = "Unsaved changes";
 
 /// Empty space between the folders target and the source-control target.
-const HEADER_ICON_GAP: f32 = 4.0;
+pub(crate) const HEADER_ICON_GAP: f32 = 4.0;
 
 /// Width reserved at the header's right edge for the view icons, the gap
 /// between them, and the gap before them. Otherwise nothing.

@@ -1315,6 +1315,12 @@ pub enum IconGlyph {
     Save,
     /// Two overlapping rounded sheets: copy text to the clipboard.
     Copy,
+    /// Panel with lines of text: the diff in one column.
+    DiffUnified,
+    /// Panel split in two columns: the diff side by side.
+    DiffSideBySide,
+    /// Sheet with a folded corner: open the file itself.
+    OpenFile,
     /// Three dots: the `Host actions` menu of an SSH host.
     More,
     /// Bin with a lid: delete the row it sits on.
@@ -1883,6 +1889,40 @@ fn paint_icon_with(
                 point(4.5, -4.5),
                 point(4.5, 1.5),
                 point(2.5, 1.5),
+            ]);
+        }
+        IconGlyph::DiffUnified => {
+            let panel = egui::Rect::from_center_size(center, egui::vec2(ICON_GLYPH_WIDTH, 11.0));
+            painter.rect_stroke(panel, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            for y in [-1.75, 1.75] {
+                line(vec![point(-3.75, y), point(3.75, y)]);
+            }
+        }
+        IconGlyph::DiffSideBySide => {
+            let panel = egui::Rect::from_center_size(center, egui::vec2(ICON_GLYPH_WIDTH, 11.0));
+            painter.rect_stroke(panel, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            line(vec![point(0.0, -5.5), point(0.0, 5.5)]);
+            // Text in both columns tells it from `PanelRight`.
+            for y in [-1.75, 1.75] {
+                line(vec![point(-4.5, y), point(-2.25, y)]);
+                line(vec![point(2.25, y), point(4.5, y)]);
+            }
+        }
+        IconGlyph::OpenFile => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    point(-4.5, -5.75),
+                    point(1.0, -5.75),
+                    point(4.5, -2.25),
+                    point(4.5, 5.75),
+                    point(-4.5, 5.75),
+                ],
+                stroke,
+            ));
+            line(vec![
+                point(1.0, -5.75),
+                point(1.0, -2.25),
+                point(4.5, -2.25),
             ]);
         }
         IconGlyph::More => {
