@@ -1,0 +1,7 @@
+# Codex
+
+A session switch and a turn can arrive independently. In a disposable Codex CLI 0.179.0 home, choosing a saved thread with its original directory through `/resume` produced an authenticated OSC 7577 report before any prompt. The same probe with SSH environment variables produced no report. The switch worked both with the default backend selection and in standalone mode in the disposable home. See Codex's [resume reports](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/tui/src/app/terminal_resume.rs) and [terminal capability checks](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/tui/src/terminal_capabilities.rs).
+
+For a stale Explorer root, check whether the terminal received an eligible report and whether the selected session has emitted a hook attributable to this tab. Marketplace installation alone left hooks pending approval in the scratch home. A shared daemon can also break the ancestry link between a hook and the PTY. Forcing a standalone backend would change normal Codex behavior. Inferring ownership from the latest global session could move a different tab.
+
+See the [terminal reader](../../crates/made-terminal/src/resume.rs) and [shared tracker](../../crates/made-remote/src/codex.rs). The SSH loopback fixture runs a simulated CLI with the real hook. It exercises transport and ownership but cannot establish which events a particular Codex release emits.

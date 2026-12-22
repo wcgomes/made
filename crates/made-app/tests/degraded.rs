@@ -510,6 +510,7 @@ fn reason_codes_and_scope_are_enumerated() {
         [
             "antigravity-cli",
             "claude-code",
+            "codex",
             "grok-build",
             "opencode-v2"
         ]

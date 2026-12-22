@@ -22,6 +22,7 @@ SOURCE_SITES = {
     "plugins/opencode-made/README.md",
     "plugins/grok-made/plugin.json",
     "plugins/antigravity-made/plugin.json",
+    "plugins/codex-made/plugins/made-codex/plugin.json",
 }
 
 

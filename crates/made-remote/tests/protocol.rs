@@ -635,9 +635,9 @@ fn grok_launch_target_is_additive_and_major_stays_one() {
         serde_json::from_str::<LaunchTarget>(r#""Grok""#).unwrap(),
         LaunchTarget::Grok
     );
-    assert!(serde_json::from_str::<LaunchTarget>(r#""Codex""#).is_err());
+    assert!(serde_json::from_str::<LaunchTarget>(r#""FutureAgent""#).is_err());
     assert!(serde_json::from_str::<Operation>(
-        r#"{"op":"Open","data":{"directory":"/project","target":"Codex","rows":24,"cols":80}}"#
+        r#"{"op":"Open","data":{"directory":"/project","target":"FutureAgent","rows":24,"cols":80}}"#
     )
     .is_err());
     assert!(frame(Operation::Open {
@@ -894,7 +894,7 @@ fn grok_capabilities_are_backward_safe_and_session_snapshot_is_not_overloaded() 
     .unwrap();
     assert!(encoded.contains(r#""python3":false"#), "{encoded}");
     assert!(serde_json::from_str::<Capabilities>(
-        r#"{"target":"LinuxX64","tmux":false,"opencode":true,"shell_cwd":false,"helper_version":"1","codex":true}"#
+        r#"{"target":"LinuxX64","tmux":false,"opencode":true,"shell_cwd":false,"helper_version":"1","future_agent":true}"#
     )
     .is_err());
     // Grok state travels only in its own operation: the OpenCode snapshot
@@ -3672,6 +3672,7 @@ mod rendered_documents {
             shell_cwd: false,
             helper_version: "1.2.3".into(),
             grok: false,
+            codex: false,
             python3: false,
             watch_dirs: false,
             start_shell: false,
@@ -4684,4 +4685,40 @@ fn a_sync_start_is_scoped_to_the_root_generation_and_its_status_is_not() {
     assert!(confirmed_write(&manual));
     assert!(!confirmed_write(&automatic));
     assert!(!confirmed_write(&Operation::SyncStatus { sync_id: 1 }));
+}
+
+#[test]
+fn codex_state_is_additive_and_rejects_unsanitized_session_metadata() {
+    let mut legacy =
+        serde_json::to_value(Capabilities::new(RemoteTarget::MacosArm64, "1")).unwrap();
+    legacy.as_object_mut().unwrap().remove("codex");
+    assert!(
+        !serde_json::from_value::<Capabilities>(legacy)
+            .unwrap()
+            .codex
+    );
+
+    let asked = request(Operation::CodexState);
+    let mut snapshot = CodexSessionSnapshot {
+        revision: 1,
+        setup: CodexSetup::Available,
+        session: Some(CodexSessionInfo {
+            hooks_observed: true,
+            cwd: RemotePath::new(b"/workspace".to_vec()).unwrap(),
+            title: Some("Session title".into()),
+            working: true,
+        }),
+    };
+    let reply = response(
+        &asked,
+        Operation::CodexSnapshot {
+            snapshot: snapshot.clone(),
+        },
+    );
+    assert!(reply.validate_reply(&asked).is_ok());
+    assert!(reply.validate().is_ok());
+    snapshot.session.as_mut().unwrap().title = Some("invalid\ntitle".into());
+    assert!(response(&asked, Operation::CodexSnapshot { snapshot })
+        .validate()
+        .is_err());
 }

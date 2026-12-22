@@ -18,8 +18,9 @@ use made_platform::{
 };
 use made_terminal::{
     InputEncoder, Key as TerminalKey, Modifiers as TerminalModifiers, MouseButton, MouseEvent,
-    MouseEventKind, MouseMode, PtyError, PtyOptions, PtyProcess, TerminalCore, TerminalDamage,
-    TerminalSize, TerminalSnapshot, TerminalTransport,
+    MouseEventKind, MouseMode, PtyError, PtyOptions, PtyProcess, ResumeReport, ResumeToken,
+    TerminalCore, TerminalDamage, TerminalSize, TerminalSnapshot, TerminalTransport,
+    RESUME_TOKEN_ENV,
 };
 
 use crate::diagnostics::{DiagnosticLog, LogLevel};
@@ -310,6 +311,23 @@ impl std::fmt::Debug for TerminalPane {
     }
 }
 
+/// Only the explicit, pane-scoped launch value can authenticate a report.
+fn launch_resume_token(options: &PtyOptions) -> Option<ResumeToken> {
+    if options
+        .env_remove
+        .iter()
+        .any(|name| name == RESUME_TOKEN_ENV)
+    {
+        return None;
+    }
+    let (_, token) = options
+        .env
+        .iter()
+        .rev()
+        .find(|(name, _)| name == RESUME_TOKEN_ENV)?;
+    ResumeToken::from_env_value(token.to_str()?)
+}
+
 impl TerminalPane {
     /// Spawn a shell for `options` and size the terminal core to match.
     pub fn spawn(platform: &dyn Platform, options: PtyOptions) -> Result<Self, PtyError> {
@@ -318,7 +336,8 @@ impl TerminalPane {
             cols: usize::from(options.size.cols.max(2)),
         };
         let pty = PtyProcess::spawn(platform, options.clone())?;
-        let core = TerminalCore::with_size(size, SCROLLBACK_LINES);
+        let mut core = TerminalCore::with_size(size, SCROLLBACK_LINES);
+        core.set_resume_token(launch_resume_token(&options));
         let encoder = InputEncoder::new(core.input_modes());
         let mut pane = Self {
             core,
@@ -564,6 +583,11 @@ impl TerminalPane {
     pub fn with_target(mut self, target: TerminalTarget) -> Self {
         self.target = target;
         self
+    }
+
+    /// Drain authenticated session-selection reports from this pane.
+    pub(crate) fn take_resume_reports(&mut self) -> Vec<ResumeReport> {
+        self.core.take_resume_reports()
     }
 
     /// Current child process id.
@@ -1523,8 +1547,19 @@ impl TerminalPane {
         log: &mut DiagnosticLog,
     ) -> Result<(), PtyError> {
         self.terminate(log);
-        let pty = PtyProcess::spawn(platform, self.options.clone())?;
+        let mut options = self.options.clone();
+        if launch_resume_token(&options).is_some() {
+            options.env.retain(|(key, _)| key != RESUME_TOKEN_ENV);
+            if let Some(token) = ResumeToken::generate() {
+                options = options.with_env(RESUME_TOKEN_ENV, token.as_env_value());
+            } else {
+                options = options.without_env(RESUME_TOKEN_ENV);
+            }
+        }
+        let pty = PtyProcess::spawn(platform, options.clone())?;
         self.core = TerminalCore::with_size(self.core.size(), SCROLLBACK_LINES);
+        self.core.set_resume_token(launch_resume_token(&options));
+        self.options = options;
         self.replaced_core();
         self.reset_for_new_child(pty);
         self.cwd_reports_seen = 0;
@@ -1572,6 +1607,7 @@ impl TerminalPane {
         let options = options.with_size(self.options.size);
         let pty = PtyProcess::spawn(platform, options.clone())?;
         self.core.feed(LEAVE_PROGRAM_MODES);
+        self.core.set_resume_token(launch_resume_token(&options));
         self.options = options;
         self.target = target;
         self.reset_for_new_child(pty);

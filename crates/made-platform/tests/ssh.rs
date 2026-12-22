@@ -234,9 +234,9 @@ fn probe_reports_grok_with_metadata_only_path_lookup_and_never_looks_up_python3(
     );
     assert_eq!(lines[3], "", "the fixture has no opencode");
     assert_eq!(lines[4], format!("{}/grok", bin.display()));
-    // Claude Code is line 5, Antigravity CLI is line 6 (trailing empty line 7):
+    // Claude Code is line 5, Antigravity CLI is line 6 and Codex is line 7.
     // python3 sits on the same PATH and is never looked up, reported or executed.
-    assert_eq!(lines.len(), 8, "{lines:?}");
+    assert_eq!(lines.len(), 9, "{lines:?}");
     assert_eq!(lines[5], "");
     assert_eq!(lines[6], "");
     assert_eq!(lines[7], "");
@@ -351,7 +351,7 @@ fn probe_reports_claude_as_one_more_metadata_only_path_line() {
     std::fs::create_dir_all(&bin).unwrap();
     // A launched or version-checked claude would leave this marker.
     let executed = temp.path().join("claude-executed");
-    for name in ["claude", "grok"] {
+    for name in ["claude", "grok", "codex"] {
         write_executable(
             &bin.join(name),
             format!("#!/bin/sh\nprintf x >> '{}'\nexit 4\n", executed.display()),
@@ -385,9 +385,10 @@ fn probe_reports_claude_as_one_more_metadata_only_path_line() {
         bin.display(),
         tools.display()
     )));
-    assert_eq!(lines.len(), 8, "{lines:?}");
+    assert_eq!(lines.len(), 9, "{lines:?}");
     assert_eq!(lines[4], format!("{}/grok", bin.display()));
     assert_eq!(lines[5], format!("{}/claude", bin.display()));
+    assert_eq!(lines[7], format!("{}/codex", bin.display()));
     assert_eq!(lines[6], "");
     assert!(
         !executed.exists(),
@@ -535,7 +536,7 @@ fn staging_fixed_script_checks_hashes_and_only_writes_owned_private_files() {
     std::fs::write(&grok_config, b"existing = true\n").unwrap();
     let hash = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
     let mut input = staging_header(true, "1.0", target).unwrap();
-    for _ in 0..18 {
+    for _ in 0..22 {
         input.extend_from_slice(format!("1\n{hash}\nx").as_bytes());
     }
     let mut child = Command::new("/bin/sh")
@@ -668,7 +669,7 @@ mod fixed_staging {
         process::{Child, Command, Output, Stdio},
     };
 
-    pub const ARTIFACTS: [&str; 18] = [
+    pub const ARTIFACTS: [&str; 22] = [
         "made-remote",
         "plugins/opencode-made/package.json",
         "plugins/opencode-made/tui.ts",
@@ -687,6 +688,10 @@ mod fixed_staging {
         "plugins/antigravity-made/README.md",
         "plugins/antigravity-made/hooks.json",
         "plugins/antigravity-made/bin/made-antigravity-status",
+        "plugins/codex-made/.agents/plugins/marketplace.json",
+        "plugins/codex-made/plugins/made-codex/plugin.json",
+        "plugins/codex-made/plugins/made-codex/hooks/hooks.json",
+        "plugins/codex-made/plugins/made-codex/bin/made-codex-status",
     ];
     pub const UPDATE_REQUIRED: &str = "MADE-STAGE-UPDATE-REQUIRED";
     pub const RECOVERY_REQUIRED: &str = "MADE-STAGE-RECOVERY-REQUIRED";

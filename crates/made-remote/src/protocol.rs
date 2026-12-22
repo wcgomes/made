@@ -302,6 +302,7 @@ pub enum LaunchTarget {
     Grok,
     Claude,
     Antigravity,
+    Codex,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EntryKind {
@@ -359,6 +360,9 @@ pub struct Capabilities {
     /// is remote-only and never implies launch or install support.
     #[serde(default)]
     pub grok: bool,
+    /// This companion supports direct Codex launch and Codex status messages.
+    #[serde(default)]
+    pub codex: bool,
     /// Frozen within major 1, like `tmux`: always encoded false and ignored by
     /// every consumer. No interpreter is a prerequisite for any Grok tier, so
     /// it is never probed; the field stays only for wire compatibility.
@@ -430,6 +434,7 @@ impl Capabilities {
             shell_cwd: false,
             helper_version: helper_version.into(),
             grok: false,
+            codex: false,
             python3: false,
             watch_dirs: false,
             start_shell: false,
@@ -539,6 +544,51 @@ pub struct GrokSessionEvent {
 pub const MAX_CLAUDE_BACKGROUND: usize = 16;
 /// Longest relayed Claude Code title or background name, in characters.
 pub const MAX_CLAUDE_TITLE_CHARS: usize = 120;
+
+/// Availability of the Made Codex plugin on the host owning the tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CodexSetup {
+    #[default]
+    Unknown,
+    Installing,
+    Available,
+    Disabled,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexSessionInfo {
+    pub hooks_observed: bool,
+    pub cwd: RemotePath,
+    pub title: Option<String>,
+    pub working: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexSessionSnapshot {
+    pub revision: u64,
+    pub setup: CodexSetup,
+    pub session: Option<CodexSessionInfo>,
+}
+
+impl CodexSessionSnapshot {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        if self.revision == 0 {
+            return Err(ProtocolError::Malformed);
+        }
+        if let Some(session) = &self.session {
+            session.cwd.to_utf8()?;
+            if let Some(title) = &session.title {
+                if title.is_empty() || crate::sanitize::sanitize_display(title, 120) != *title {
+                    return Err(ProtocolError::Malformed);
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Dot status of one owned remote Antigravity CLI session (SSH-14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1045,6 +1095,14 @@ pub enum Operation {
     AntigravityEvent {
         snapshot: AntigravitySessionSnapshot,
     },
+    /// Request the current Codex session metadata for this tab.
+    CodexState,
+    CodexSnapshot {
+        snapshot: CodexSessionSnapshot,
+    },
+    CodexEvent {
+        snapshot: CodexSessionSnapshot,
+    },
     /// Request the tab's owned remote Claude Code state.
     ClaudeState,
     /// Reply to `ClaudeState`.
@@ -1474,7 +1532,7 @@ impl Operation {
             | Self::TerminalResize { rows, cols }
                 if *rows == 0 || *cols == 0 =>
             {
-                return Err(ProtocolError::Limit)
+                return Err(ProtocolError::Limit);
             }
             Self::Cancel { request_id: 0 }
             | Self::RootResult { generation: 0, .. }
@@ -1484,7 +1542,7 @@ impl Operation {
             | Self::UploadAbort { upload_id: 0 }
             | Self::UploadResult { upload_id: 0, .. } => return Err(ProtocolError::Identity),
             Self::UploadBegin { total, .. } if *total == 0 || *total > MAX_UPLOAD_BYTES => {
-                return Err(ProtocolError::Limit)
+                return Err(ProtocolError::Limit);
             }
             Self::UploadChunk { offset, data, .. } => {
                 if offset
@@ -1589,12 +1647,12 @@ impl Operation {
             | Self::SaveResult { save_id, .. }
                 if *save_id == 0 =>
             {
-                return Err(ProtocolError::Identity)
+                return Err(ProtocolError::Identity);
             }
             Self::FileCreate { name, .. } | Self::FileRename { name, .. }
                 if name.len() > MAX_WIRE_TEXT_BYTES =>
             {
-                return Err(ProtocolError::Limit)
+                return Err(ProtocolError::Limit);
             }
             Self::DiffResult {
                 state,
@@ -1616,10 +1674,10 @@ impl Operation {
                     .checked_add(data.0.len() as u64)
                     .is_none_or(|n| n > MAX_BRANCH_WIRE_BYTES) =>
             {
-                return Err(ProtocolError::Limit)
+                return Err(ProtocolError::Limit);
             }
             Self::BranchWriteStart { write } if !branch_write_bounded(write) => {
-                return Err(ProtocolError::Limit)
+                return Err(ProtocolError::Limit);
             }
             Self::RetainRoot { owner }
             | Self::DocumentImageRead {
@@ -1639,7 +1697,7 @@ impl Operation {
                 automatic_bound_secs,
             } => sync_start_valid(op, *automatic_bound_secs)?,
             Self::SyncProgress { state, .. } if !sync_state_bounded(state) => {
-                return Err(ProtocolError::Limit)
+                return Err(ProtocolError::Limit);
             }
             Self::BranchWriteState {
                 state: WriteState::Finished { outcome },
@@ -1688,20 +1746,20 @@ impl Operation {
                 }
             }
             Self::DiscardRead { part, .. } if *part >= MAX_DISCARD_PARTS => {
-                return Err(ProtocolError::Limit)
+                return Err(ProtocolError::Limit);
             }
             Self::DiscardState {
                 state: DiscardJobState::Finished { parts, total },
                 ..
             } if *parts == 0 || !transfer_fits(*parts, *total, MAX_DISCARD_ANSWER_BYTES) => {
-                return Err(ProtocolError::Limit)
+                return Err(ProtocolError::Limit);
             }
             Self::GitResult { offset, data, .. }
                 if offset
                     .checked_add(data.0.len() as u64)
                     .is_none_or(|n| n > MAX_GIT_BYTES) =>
             {
-                return Err(ProtocolError::Limit)
+                return Err(ProtocolError::Limit);
             }
             Self::Listed { path, entries, .. } => {
                 if entries.len() > MAX_LIST_BATCH {
@@ -1729,6 +1787,9 @@ impl Operation {
                 if !bounded_session_id(&event.session_id) {
                     return Err(ProtocolError::Malformed);
                 }
+            }
+            Self::CodexSnapshot { snapshot } | Self::CodexEvent { snapshot } => {
+                snapshot.validate()?
             }
             Self::AntigravitySnapshot { snapshot } | Self::AntigravityEvent { snapshot } => {
                 snapshot.validate()?
@@ -1913,6 +1974,7 @@ impl WireEnvelope {
             | Focus { .. }
             | GrokState
             | AntigravityState
+            | CodexState
             | ClaudeState
             | ClaudeTrigger
             | TerminalInput { .. }
@@ -1958,6 +2020,7 @@ impl WireEnvelope {
             | (SessionState, SessionSnapshot { .. })
             | (GrokState, GrokSnapshot { .. })
             | (AntigravityState, AntigravitySnapshot { .. })
+            | (CodexState, CodexSnapshot { .. })
             | (ClaudeState, ClaudeSnapshot { .. }) => true,
             (
                 RootValidate { path: a },
@@ -2201,6 +2264,7 @@ impl ReplyProgress {
                 | Focus { .. }
                 | GrokState
                 | AntigravityState
+                | CodexState
                 | ClaudeState
                 | ClaudeTrigger
                 | TerminalInput { .. }
@@ -2685,27 +2749,27 @@ impl BrowseOperation {
                     .checked_add(data.0.len() as u64)
                     .is_none_or(|n| n > MAX_GIT_BYTES) =>
             {
-                return Err(ProtocolError::Limit)
+                return Err(ProtocolError::Limit);
             }
             Self::BrowseWorktreeRemoved { outcome, .. } if !outcome.is_bounded() => {
-                return Err(ProtocolError::Limit)
+                return Err(ProtocolError::Limit);
             }
             Self::BrowseBranchListResult { offset, data, .. }
                 if offset
                     .checked_add(data.0.len() as u64)
                     .is_none_or(|n| n > MAX_BRANCH_WIRE_BYTES) =>
             {
-                return Err(ProtocolError::Limit)
+                return Err(ProtocolError::Limit);
             }
             Self::BrowseWorktreeAdd { name, base, .. }
                 if name.len() > crate::git_branch::MAX_MESSAGE_CHARS || !base.is_bounded() =>
             {
-                return Err(ProtocolError::Limit)
+                return Err(ProtocolError::Limit);
             }
             Self::BrowseWorktreeAdded { name, outcome }
                 if name.len() > crate::git_branch::MAX_MESSAGE_CHARS || !outcome.is_bounded() =>
             {
-                return Err(ProtocolError::Limit)
+                return Err(ProtocolError::Limit);
             }
             _ => {}
         }

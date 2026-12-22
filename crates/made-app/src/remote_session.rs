@@ -276,6 +276,10 @@ pub const STAGE_FILES: &[&str] = &[
     "plugins/antigravity-made/README.md",
     "plugins/antigravity-made/hooks.json",
     "plugins/antigravity-made/bin/made-antigravity-status",
+    "plugins/codex-made/.agents/plugins/marketplace.json",
+    "plugins/codex-made/plugins/made-codex/plugin.json",
+    "plugins/codex-made/plugins/made-codex/hooks/hooks.json",
+    "plugins/codex-made/plugins/made-codex/bin/made-codex-status",
 ];
 
 /// Build the Stage stdin body. Consent false is a hard refusal from the
@@ -451,7 +455,7 @@ mod tests {
             .enumerate()
             .map(|(index, _)| vec![b'a' + index as u8])
             .collect();
-        assert_eq!(files.len(), 18);
+        assert_eq!(files.len(), 22);
         for name in [
             "plugins/claude-code-made/.claude-plugin/plugin.json",
             "plugins/claude-code-made/README.md",
@@ -461,6 +465,10 @@ mod tests {
             "plugins/antigravity-made/README.md",
             "plugins/antigravity-made/hooks.json",
             "plugins/antigravity-made/bin/made-antigravity-status",
+            "plugins/codex-made/.agents/plugins/marketplace.json",
+            "plugins/codex-made/plugins/made-codex/plugin.json",
+            "plugins/codex-made/plugins/made-codex/hooks/hooks.json",
+            "plugins/codex-made/plugins/made-codex/bin/made-codex-status",
         ] {
             assert!(STAGE_FILES.contains(&name), "{name} is staged");
         }

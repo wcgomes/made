@@ -12,7 +12,7 @@ AppImage marked executable), then fails on any miss:
   a present `made-grok-status`, all three companions, askpass, updates disabled,
   `update_repo=wcgomes/made` and no test-only update seam;
 - the three `remote/<target>` trees match `remote/manifest.json` hashes, each
-  with the 14-artifact companion set and an executable staged Claude Code hook;
+  with the 22-artifact companion set and executable staged native hooks;
 - `plugins/grok-made` holds an executable `made-grok-status` and no Python file;
 - `plugins/claude-code-made` resolves from the install root with its manifest,
   hooks.json, README and an executable `made-claude-status`;
@@ -139,6 +139,13 @@ def check_layout(exe_dir: Path, install_root: Path) -> None:
     agy = install_root / "plugins/antigravity-made"
     for relative in ("plugin.json", "README.md", "hooks.json", f"bin/{agy_hook_name}"):
         check((agy / relative).is_file(), f"plugins/antigravity-made/{relative} resolves from the install root")
+    codex_hook_name = "made-codex-status.exe" if os.name == "nt" else "made-codex-status"
+    codex = install_root / "plugins/codex-made"
+    codex_package = codex / "plugins/made-codex"
+    codex_hook = codex_package / "bin" / codex_hook_name
+    check((codex / ".agents/plugins/marketplace.json").is_file(), "Codex marketplace is installed")
+    for path in (codex_package / "plugin.json", codex_package / "hooks/hooks.json", codex_hook):
+        check(path.is_file(), f"{path.relative_to(install_root).as_posix()} resolves from the install root")
     check((install_root / "LICENSE").is_file(), "LICENSE is installed")
     check((exe_dir / askpass).is_file(), "made-askpass sits beside made-app")
     check((exe_dir / open_url).is_file(), "made-open sits beside made-app")
@@ -148,16 +155,17 @@ def check_layout(exe_dir: Path, install_root: Path) -> None:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         for target in TARGETS:
             records = manifest["targets"][target]["files"]
-            check(len(records) == 18, f"{target} lists the 18-artifact companion set")
+            check(len(records) == 22, f"{target} lists the 22-artifact companion set")
             for record in records:
                 path = exe_dir / "remote" / target / record["name"]
                 check(path.is_file() and sha256(path) == record["sha256"], f"{target}/{record['name']} matches the manifest")
     if os.name != "nt":
-        executables = [exe_dir / "made-app", exe_dir / askpass, exe_dir / open_url, grok / "hooks/bin" / hook, claude / "bin" / claude_hook_name, agy / "bin" / agy_hook_name]
+        executables = [exe_dir / "made-app", exe_dir / askpass, exe_dir / open_url, grok / "hooks/bin" / hook, claude / "bin" / claude_hook_name, agy / "bin" / agy_hook_name, codex_hook]
         executables += [exe_dir / "remote" / t / "made-remote" for t in TARGETS]
         executables += [exe_dir / "remote" / t / "plugins/grok-made/hooks/bin/made-grok-status" for t in TARGETS]
         executables += [exe_dir / "remote" / t / "plugins/claude-code-made/bin/made-claude-status" for t in TARGETS]
         executables += [exe_dir / "remote" / t / "plugins/antigravity-made/bin/made-antigravity-status" for t in TARGETS]
+        executables += [exe_dir / "remote" / t / "plugins/codex-made/plugins/made-codex/bin/made-codex-status" for t in TARGETS]
         for path in executables:
             check(path.is_file() and bool(path.stat().st_mode & stat.S_IXUSR), f"{path.name} in {path.parent.name} is executable")
 

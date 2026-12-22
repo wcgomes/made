@@ -159,7 +159,7 @@ fn template(
     updates: &str,
 ) -> String {
     format!(
-        "version={} antigravity=absent grok_status={grok_status} opencode_plugin={plugin} companions={companions}/3 askpass={askpass} updates={updates} update_repo={} update_seam={}",
+        "version={} antigravity=absent codex=not-on-path grok_status={grok_status} opencode_plugin={plugin} companions={companions}/3 askpass={askpass} updates={updates} update_repo={} update_seam={}",
         made_app::APP_VERSION,
         made_platform::update::UPDATE_REPOSITORY,
         u8::from(made_platform::update::TEST_SEAM_ENABLED),
@@ -190,6 +190,7 @@ fn the_smoke_line_of_a_packaged_layout_matches_the_fixed_template() {
         [
             "version",
             "antigravity",
+            "codex",
             "grok_status",
             "opencode_plugin",
             "companions",

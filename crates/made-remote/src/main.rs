@@ -4,7 +4,7 @@
 use made_bridge::{config, config_guard::ConfigSnapshot, remote_rpc::RpcConnection};
 use made_platform::{Environment, PathsInputs, Platform, PlatformFamily, PtyRequest};
 use made_remote::{
-    antigravity, claude,
+    antigravity, claude, codex,
     filesystem::{native, remote, Filesystem},
     git::GitRunner,
     git_branch::WriteControl,
@@ -124,6 +124,7 @@ fn capabilities() -> io::Result<Capabilities> {
     Ok(Capabilities {
         opencode,
         grok,
+        codex: true,
         watch_dirs: true,
         start_shell: true,
         editing: true,
@@ -856,6 +857,10 @@ fn daemon() -> io::Result<()> {
         }
         // Direct Antigravity CLI launch: detected absolute `agy` with no
         // arguments, no shell first, no bridge, and no injected plugin env.
+        LaunchTarget::Codex => {
+            let program = codex::detect_codex(&environment).ok_or_else(fail)?;
+            (program, Vec::new())
+        }
         LaunchTarget::Antigravity => {
             let program = antigravity::detect_antigravity(&environment).ok_or_else(fail)?;
             (program, Vec::new())
@@ -884,7 +889,7 @@ fn daemon() -> io::Result<()> {
     // config, so those launches skip integration ownership entirely.
     let integration = if matches!(
         target,
-        LaunchTarget::Grok | LaunchTarget::Claude | LaunchTarget::Antigravity
+        LaunchTarget::Grok | LaunchTarget::Claude | LaunchTarget::Antigravity | LaunchTarget::Codex
     ) {
         None
     } else {
@@ -1063,6 +1068,7 @@ fn all_artifacts() -> Vec<&'static str> {
         .chain(grok::GROK_ARTIFACTS.iter().copied())
         .chain(CLAUDE_ARTIFACTS.iter().copied())
         .chain(antigravity::ANTIGRAVITY_ARTIFACTS.iter().copied())
+        .chain(codex::ARTIFACTS.iter().copied())
         .collect()
 }
 /// Fixed marker shared with the platform stage script and its classifier.
@@ -1091,6 +1097,7 @@ fn executable_artifact(name: &str) -> bool {
             | "plugins/grok-made/hooks/bin/made-grok-status"
             | "plugins/claude-code-made/bin/made-claude-status"
             | "plugins/antigravity-made/bin/made-antigravity-status"
+            | "plugins/codex-made/plugins/made-codex/bin/made-codex-status"
     )
 }
 
@@ -1734,6 +1741,10 @@ mod tests {
                 "plugins/antigravity-made/README.md",
                 "plugins/antigravity-made/hooks.json",
                 "plugins/antigravity-made/bin/made-antigravity-status",
+                "plugins/codex-made/.agents/plugins/marketplace.json",
+                "plugins/codex-made/plugins/made-codex/plugin.json",
+                "plugins/codex-made/plugins/made-codex/hooks/hooks.json",
+                "plugins/codex-made/plugins/made-codex/bin/made-codex-status",
             ],
             "the legacy --stage manifest must accept exactly the fixed \
              platform/app staging list"

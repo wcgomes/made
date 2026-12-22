@@ -1,0 +1,4 @@
+# The Codex marketplace manifest is source, even when personal .agents/ is ignored.
+!/.agents/
+!/.agents/plugins/
+!/.agents/plugins/marketplace.json

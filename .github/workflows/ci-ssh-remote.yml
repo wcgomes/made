@@ -274,11 +274,13 @@ jobs:
           # Artifact upload/download does not preserve file modes.
           chmod 755 made-remote plugins/grok-made/hooks/bin/made-grok-status \
             plugins/claude-code-made/bin/made-claude-status \
-            plugins/antigravity-made/bin/made-antigravity-status
+            plugins/antigravity-made/bin/made-antigravity-status \
+            plugins/codex-made/plugins/made-codex/bin/made-codex-status
           test -x made-remote
           test -x plugins/grok-made/hooks/bin/made-grok-status
           test -x plugins/claude-code-made/bin/made-claude-status
           test -x plugins/antigravity-made/bin/made-antigravity-status
+          test -x plugins/codex-made/plugins/made-codex/bin/made-codex-status
           # SHA256SUMS and manifest.json are produced by the same build, so the
           # manifest's target/linkage fields plus the actual ELF identity are
           # what tie the bytes to the expected glibc 2.31 x86_64 companion.
@@ -322,6 +324,15 @@ jobs:
               exit 1
               ;;
           esac
+          codex_hook_output="$(file plugins/codex-made/plugins/made-codex/bin/made-codex-status)"
+          printf '%s\n' "$codex_hook_output"
+          case "$codex_hook_output" in
+            *"ELF 64-bit LSB"*"x86-64"*) ;;
+            *)
+              echo "made-codex-status is not an x86-64 ELF: $codex_hook_output" >&2
+              exit 1
+              ;;
+          esac
           python3 - <<'PY'
           import json
           import pathlib
@@ -352,7 +363,16 @@ jobs:
           agy_path = pathlib.Path(agy_name)
           assert agy_hook['size'] == agy_path.stat().st_size, agy_hook
           assert agy_path.stat().st_mode & 0o100, oct(agy_path.stat().st_mode)
-          assert len(manifest['files']) == 18, manifest['files']
+          codex_artifacts = [
+              'plugins/codex-made/.agents/plugins/marketplace.json',
+              'plugins/codex-made/plugins/made-codex/plugin.json',
+              'plugins/codex-made/plugins/made-codex/hooks/hooks.json',
+              'plugins/codex-made/plugins/made-codex/bin/made-codex-status',
+          ]
+          assert [item['name'] for item in manifest['files'][-4:]] == codex_artifacts, manifest
+          codex_hook = manifest['files'][-1]
+          assert codex_hook['size'] == pathlib.Path(codex_hook['name']).stat().st_size, codex_hook
+          assert len(manifest['files']) == 22, manifest['files']
           PY
 
       - name: Harness contract tests
@@ -376,6 +396,12 @@ jobs:
         env:
           HOST_COMPANION: ${{ runner.temp }}/ssh-companion/made-remote
         run: python3 parity.py grok-parity --host-companion "$HOST_COMPANION"
+
+      - name: Codex parity through real companion entry points
+        working-directory: tests/ssh
+        env:
+          HOST_COMPANION: ${{ runner.temp }}/ssh-companion/made-remote
+        run: python3 parity.py codex-parity --host-companion "$HOST_COMPANION"
 
       - name: Claude Code parity through real companion entry points
         working-directory: tests/ssh

@@ -23,6 +23,7 @@ use crate::{
     antigravity::AntigravityTracker,
     claude::{self, ClaudeSpool, ClaudeTracker, ListingWorker},
     clipboard::Uploads,
+    codex,
     discard_server::{Begin, Discards, WorkPoint, WorkProbe, WriteGate},
     filesystem::{Filesystem, PendingSave, Saves, WatchOutcome},
     git::GitRunner,
@@ -38,7 +39,8 @@ use made_platform::shell_integration::{CwdReportSink, ShellLaunchPlan};
 use made_platform::PtySize;
 use made_terminal::{
     CellAttributes, CellSnapshot, CursorShape, InputModes, LineSnapshot, MouseMode, PtyEvent,
-    PtyOptions, PtyProcess, TerminalColor, TerminalCore, TerminalSize, TerminalSnapshot, Wake,
+    PtyOptions, PtyProcess, ResumeToken, TerminalColor, TerminalCore, TerminalSize,
+    TerminalSnapshot, Wake, RESUME_TOKEN_ENV,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -851,6 +853,8 @@ fn is_data(operation: &Operation) -> bool {
             | Operation::DiffResult { .. }
             | Operation::BranchListResult { .. }
             | Operation::DiscardPart { .. }
+            | Operation::CodexSnapshot { .. }
+            | Operation::CodexEvent { .. }
             | Operation::AntigravitySnapshot { .. }
             | Operation::AntigravityEvent { .. }
             | Operation::ClaudeSnapshot { .. }
@@ -1053,6 +1057,12 @@ pub struct Supervisor {
     antigravity: AntigravityTracker,
     antigravity_state_pending: Option<WireEnvelope>,
     antigravity_subscribed: bool,
+    codex: Option<codex::Tracker>,
+    codex_setup: Option<Receiver<CodexSetup>>,
+    codex_snapshot: CodexSessionSnapshot,
+    codex_state_pending: Option<WireEnvelope>,
+    codex_subscribed: bool,
+    codex_sent_revision: u64,
     lease: Lease,
     attachment: Option<Attachment>,
     attached_once: bool,
@@ -1277,6 +1287,35 @@ impl Supervisor {
         } else {
             None
         };
+        // The supervisor owns this binding. Never forward an inherited path
+        // from the SSH environment to a tab.
+        launch
+            .env
+            .retain(|(key, _)| key != codex::SPOOL_ENV && key != RESUME_TOKEN_ENV);
+        let codex_program = codex::detect_codex(&made_platform::Environment::current());
+        let codex_marketplace = companion
+            .parent()
+            .map(|path| path.join("plugins/codex-made"));
+        let mut codex_tracker = codex_program
+            .as_ref()
+            .and_then(|_| codex::Spool::new(&runtime).ok())
+            .map(|spool| codex::Tracker::new(spool, codex_program.clone()));
+        let mut resume_token = None;
+        if matches!(
+            first.operation,
+            Operation::Open {
+                target: LaunchTarget::Shell | LaunchTarget::Codex,
+                ..
+            }
+        ) {
+            if let Some(tracker) = &codex_tracker {
+                set_var(&mut launch.env, codex::SPOOL_ENV, tracker.spool_path());
+                resume_token = ResumeToken::generate();
+                if let Some(token) = &resume_token {
+                    set_var(&mut launch.env, RESUME_TOKEN_ENV, token.as_env_value());
+                }
+            }
+        }
         ensure_utf8_locale(&mut launch.env, installed_locales);
         let launch_env = launch.env.clone();
         let shell_plan = if matches!(
@@ -1310,6 +1349,7 @@ impl Supervisor {
             });
         let bell = Arc::new(Bell::default());
         let mut session = NativeSession::spawn(&made_platform::host_platform(), options)?;
+        session.vt.core.set_resume_token(resume_token);
         session.set_wake(bell.waker());
         let filesystem = filesystem.with_wake(bell.waker());
         let mut cwd_sink = cwd_sink;
@@ -1377,6 +1417,38 @@ impl Supervisor {
             antigravity_hooks,
         );
         antigravity_tracker.set_wake(bell.waker());
+        if let Some(tracker) = &mut codex_tracker {
+            tracker.set_direct(matches!(
+                first.operation,
+                Operation::Open {
+                    target: LaunchTarget::Codex,
+                    ..
+                }
+            ));
+            tracker.set_root(session.pid());
+            tracker.set_wake(bell.waker());
+        }
+        let codex_setup = codex_program
+            .zip(codex_marketplace)
+            .map(|(program, source)| {
+                let (send, receive) = mpsc::sync_channel(1);
+                let data = data.to_path_buf();
+                let wake = bell.waker();
+                thread::spawn(move || {
+                    let _ = send.send(codex::install(&program, &source, &data));
+                    wake();
+                });
+                receive
+            });
+        let codex_snapshot = CodexSessionSnapshot {
+            revision: 1,
+            setup: if codex_setup.is_some() {
+                CodexSetup::Installing
+            } else {
+                CodexSetup::Unknown
+            },
+            session: None,
+        };
         let writes = WriteGate::default();
         Ok(Self {
             identity: first.identity.clone(),
@@ -1403,6 +1475,12 @@ impl Supervisor {
             antigravity: antigravity_tracker,
             antigravity_state_pending: None,
             antigravity_subscribed: false,
+            codex: codex_tracker,
+            codex_setup,
+            codex_snapshot,
+            codex_state_pending: None,
+            codex_subscribed: false,
+            codex_sent_revision: 0,
             lease: Lease::new(Instant::now()),
             attachment: None,
             attached_once: false,
@@ -1587,6 +1665,9 @@ impl Supervisor {
         self.antigravity.reset_attachment();
         self.antigravity_state_pending = None;
         self.antigravity_subscribed = false;
+        self.codex_state_pending = None;
+        self.codex_subscribed = false;
+        self.codex_sent_revision = 0;
         // The new attachment's resnapshot already holds what the tail carries,
         // and it has not learned that the child ended.
         self.relay_tail.clear();
@@ -1954,6 +2035,7 @@ impl Supervisor {
                         .is_some_and(|plan| plan.capability().is_supported()),
                     // Honest runtime detection. tmux stays false on the wire.
                     grok: self.grok_detected,
+                    codex: true,
                     start_shell: true,
                     watch_dirs: true,
                     editing: true,
@@ -2210,6 +2292,20 @@ impl Supervisor {
                 .ok_or(ErrorCode::Unavailable)?
                 .state()?,
             GrokState => self.grok.state(),
+            CodexState => {
+                self.codex_subscribed = true;
+                if !self
+                    .attachment
+                    .as_ref()
+                    .is_some_and(|attachment| attachment.snapshot_closed)
+                {
+                    self.codex_state_pending = Some(request.clone());
+                    return Ok(vec![]);
+                }
+                CodexSnapshot {
+                    snapshot: self.codex_snapshot.clone(),
+                }
+            }
             AntigravityState => {
                 self.antigravity_subscribed = true;
                 if !self
@@ -2414,7 +2510,7 @@ impl Supervisor {
                 return Operation::BranchWriteStarted {
                     write_id: running,
                     fresh: false,
-                }
+                };
             }
         };
         let id = slot.id();
@@ -2529,6 +2625,13 @@ impl Supervisor {
                 Err(_) => env.retain(|(key, _)| key != claude::CLAUDE_SPOOL_ENV),
             }
         }
+        env.retain(|(key, _)| key != codex::SPOOL_ENV && key != RESUME_TOKEN_ENV);
+        let resume_token = self.codex.as_ref().and_then(|tracker| {
+            set_var(&mut env, codex::SPOOL_ENV, tracker.spool_path());
+            let token = ResumeToken::generate()?;
+            set_var(&mut env, RESUME_TOKEN_ENV, token.as_env_value());
+            Some(token)
+        });
         let mut request = made_platform::PtyRequest::new(program.as_os_str(), &cwd);
         request.args = args;
         request.env = env;
@@ -2575,6 +2678,11 @@ impl Supervisor {
         // Output and state of the exited child belong to it alone.
         self.grok.rebind(self.session.pid(), false);
         self.claude.rebind(self.session.pid(), false);
+        self.session.vt.core.set_resume_token(resume_token);
+        if let Some(tracker) = &mut self.codex {
+            tracker.set_direct(false);
+            tracker.set_root(self.session.pid());
+        }
         Ok(path)
     }
 
@@ -2734,6 +2842,7 @@ impl Supervisor {
             }
         }
         let more = self.observe_pty();
+        self.poll_codex(Instant::now());
         if self.attachment.is_none() {
             if let Some(integration) = &mut self.integration {
                 integration.poll();
@@ -2828,6 +2937,75 @@ impl Supervisor {
         more
     }
 
+    fn poll_codex(&mut self, now: Instant) {
+        let setup = self
+            .codex_setup
+            .as_ref()
+            .and_then(|receiver| match receiver.try_recv() {
+                Ok(setup) => Some(setup),
+                Err(TryRecvError::Disconnected) => Some(CodexSetup::Unavailable),
+                Err(TryRecvError::Empty) => None,
+            });
+        if setup.is_some() {
+            self.codex_setup = None;
+        }
+        let setup = setup.unwrap_or(self.codex_snapshot.setup);
+        let reports = self.session.vt.core.take_resume_reports();
+        let ended = self.session.has_ended();
+        let session = self.codex.as_mut().and_then(|tracker| {
+            if ended {
+                tracker.set_root(None);
+            }
+            tracker.observe_resume(reports);
+            tracker.poll(now);
+            let session = tracker.session()?;
+            Some(CodexSessionInfo {
+                hooks_observed: session.hooks_observed,
+                cwd: RemotePath::new(session.cwd.to_str()?.as_bytes()).ok()?,
+                title: session.title.clone(),
+                working: session.working,
+            })
+        });
+        if setup != self.codex_snapshot.setup || session != self.codex_snapshot.session {
+            self.codex_snapshot = CodexSessionSnapshot {
+                revision: self.codex_snapshot.revision.saturating_add(1),
+                setup,
+                session,
+            };
+        }
+        let Some(attachment) = self
+            .attachment
+            .as_ref()
+            .filter(|attachment| attachment.snapshot_closed && self.codex_subscribed)
+        else {
+            return;
+        };
+        let sent = if let Some(request) = self.codex_state_pending.take() {
+            let reply = Operation::CodexSnapshot {
+                snapshot: self.codex_snapshot.clone(),
+            };
+            let sent = self.reply(&request, reply);
+            if !sent && self.attachment.is_some() {
+                self.codex_state_pending = Some(request);
+            }
+            sent
+        } else if self.codex_sent_revision != self.codex_snapshot.revision {
+            let event = Operation::CodexEvent {
+                snapshot: self.codex_snapshot.clone(),
+            };
+            self.enqueue(WireEnvelope::new(
+                attachment.identity.clone(),
+                attachment.request,
+                event,
+            ))
+        } else {
+            false
+        };
+        if sent {
+            self.codex_sent_revision = self.codex_snapshot.revision;
+        }
+    }
+
     /// When the loop has to look again although nothing rang: the end of the
     /// lease, the redraw nudge's next step, discards and replaced watched
     /// directories that come due, a shell folder that settles, the trackers' file reads while their
@@ -2847,6 +3025,9 @@ impl Supervisor {
             .flatten();
         let trackers = [
             self.claude.next_wake(now),
+            self.codex
+                .as_ref()
+                .and_then(|tracker| tracker.next_wake(now)),
             self.grok.next_hook_wake(now),
             inventory,
         ]
@@ -3096,7 +3277,7 @@ fn write_bytes_retry(writer: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "attachment closed",
-                ))
+                ));
             }
             Ok(n) => offset += n,
             Err(error)

@@ -52,6 +52,9 @@ jobs:
       - name: Run the native Antigravity CLI hook tests
         run: cargo test -p made-antigravity-hook --locked
 
+      - name: Run the native Codex hook tests
+        run: cargo test -p made-codex-hook --locked
+
       - name: Install Node.js 24
         uses: actions/setup-node@v7
         with:

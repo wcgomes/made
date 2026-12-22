@@ -25,6 +25,7 @@ def write_fixture(root: Path, version: str = "0.2.0", **overrides: str) -> None:
     (root / "plugins/opencode-made/src").mkdir(parents=True)
     (root / "plugins/grok-made").mkdir(parents=True)
     (root / "plugins/antigravity-made").mkdir(parents=True)
+    (root / "plugins/codex-made/plugins/made-codex/plugin.json").parent.mkdir(parents=True)
     (root / "Cargo.toml").write_text(
         '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "%s"\nedition = "2021"\n'
         '\n[dependencies]\nversion = "9.9.9"\n' % pick("cargo")
@@ -51,6 +52,9 @@ def write_fixture(root: Path, version: str = "0.2.0", **overrides: str) -> None:
     )
     (root / "plugins/antigravity-made/plugin.json").write_text(
         json.dumps({"name": "antigravity-made", "version": pick("antigravity")}, indent=2)
+    )
+    (root / "plugins/codex-made/plugins/made-codex/plugin.json").write_text(
+        json.dumps({"name": "made-codex", "version": pick("codex")}, indent=2)
     )
 
 
@@ -83,6 +87,7 @@ class CheckVersionsTest(unittest.TestCase):
             "lock_root": 'plugins/opencode-made/package-lock.json (packages[""].version)',
             "protocol": "plugins/opencode-made/src/protocol.ts (PLUGIN_VERSION)",
             "grok": "plugins/grok-made/plugin.json",
+            "codex": "plugins/codex-made/plugins/made-codex/plugin.json",
         }
         for key, label in cases.items():
             with self.subTest(site=key), tempfile.TemporaryDirectory() as raw:
@@ -102,7 +107,7 @@ class CheckVersionsTest(unittest.TestCase):
     def test_hand_edit_of_only_the_workspace_fails_for_every_site(self) -> None:
         write_fixture(self.root, version="0.1.0", cargo="0.2.0")
         problems = check_versions.check(self.root)
-        self.assertEqual(len(problems), 6, problems)
+        self.assertEqual(len(problems), 7, problems)
         for problem in problems:
             self.assertIn("version 0.1.0 differs from the workspace version 0.2.0", problem)
 

@@ -779,6 +779,7 @@ fn the_follow_up_shell_environment_is_what_a_terminal_ssh_shell_gets() {
         LaunchTarget::OpenCode,
         LaunchTarget::Grok,
         LaunchTarget::Claude,
+        LaunchTarget::Codex,
     ] {
         let (mut fixture, mut stream) =
             Fixture::boot(|temp, runtime| composed(kind, temp, runtime, "exit 0"));
@@ -805,14 +806,17 @@ fn the_follow_up_shell_environment_is_what_a_terminal_ssh_shell_gets() {
                 // Per-shell values: the bridge's address and token, and the
                 // sockets and token of the tab's URL and directory reports.
                 // They must be there; they are the shell's own.
-                if matches!(
-                    key.as_str(),
-                    "OPENCODE_CLI_CONFIG_CONTENT"
-                        | "MADE_URL_TOKEN"
-                        | "MADE_URL_SOCKET"
-                        | "MADE_CWD_SOCKET"
-                        | "BROWSER"
-                ) {
+                if *key == made_remote::codex::SPOOL_ENV
+                    || *key == made_terminal::RESUME_TOKEN_ENV
+                    || matches!(
+                        key.as_str(),
+                        "OPENCODE_CLI_CONFIG_CONTENT"
+                            | "MADE_URL_TOKEN"
+                            | "MADE_URL_SOCKET"
+                            | "MADE_CWD_SOCKET"
+                            | "BROWSER"
+                    )
+                {
                     expected.contains_key(*key) != actual.contains_key(*key)
                 } else {
                     expected.get(*key) != actual.get(*key)

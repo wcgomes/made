@@ -46,6 +46,8 @@ use alacritty_terminal::vte::ansi::{
 
 use made_platform::{shell_integration::CWD_SETTLE, Clipboard, PlatformError};
 
+use crate::resume::{ResumeReport, ResumeReports, ResumeToken};
+
 /// Maximum number of bytes retained for one OSC sequence by the cwd scanner.
 const OSC_BUFFER_LIMIT: usize = 8 * 1024;
 /// Largest accepted OSC 7501 sequence body, including the `7501;` prefix.
@@ -970,6 +972,16 @@ impl TerminalCore {
         out
     }
 
+    /// Bind the parser to the credential of the terminal process just prepared.
+    pub fn set_resume_token(&mut self, token: Option<ResumeToken>) {
+        self.osc.resume.reset(token);
+    }
+
+    /// Take authenticated Codex resume metadata received since the last call.
+    pub fn take_resume_reports(&mut self) -> Vec<ResumeReport> {
+        self.osc.resume.take()
+    }
+
     /// Take the Program Status Protocol events received since the last call.
     pub fn take_protocol_events(&mut self) -> Vec<ProtocolEvent> {
         std::mem::take(&mut self.protocol_events)
@@ -1342,8 +1354,8 @@ enum OscState {
     OscEscape,
 }
 
-/// Incremental OSC 7 and OSC 7501 scanner. Runs beside the emulator; never
-/// modifies bytes.
+/// Incremental OSC metadata scanner. Runs beside the emulator and preserves
+/// the byte stream.
 ///
 /// It deliberately does not implement `Debug`: its buffer can hold terminal
 /// content, and there is no safe reason to dump it.
@@ -1357,6 +1369,7 @@ struct OscScanner {
     moving: Option<PathBuf>,
     probe: bool,
     events: Vec<ProtocolEvent>,
+    resume: ResumeReports,
 }
 
 impl OscScanner {
@@ -1381,7 +1394,7 @@ impl OscScanner {
                 }
                 OscState::Osc => match byte {
                     0x07 => {
-                        self.finish();
+                        self.finish(1);
                         self.state = OscState::Ground;
                     }
                     0x1b => self.state = OscState::OscEscape,
@@ -1389,7 +1402,7 @@ impl OscScanner {
                 },
                 OscState::OscEscape => {
                     if byte == b'\\' {
-                        self.finish();
+                        self.finish(2);
                         self.state = OscState::Ground;
                     } else if byte == b']' {
                         // `ESC ]` inside an OSC starts a new one, as in vte.
@@ -1417,7 +1430,7 @@ impl OscScanner {
         }
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, terminator_len: usize) {
         if !self.overflow {
             if let Some(path) = parse_osc7(&self.buffer) {
                 self.cwd = Some(path);
@@ -1437,6 +1450,8 @@ impl OscScanner {
                         None => {}
                     }
                 }
+            } else if let Some(payload) = self.buffer.strip_prefix(b"7577;") {
+                self.resume.observe(payload, terminator_len);
             }
         }
         self.buffer.clear();

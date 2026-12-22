@@ -676,6 +676,10 @@ impl<S: ServerStorage> ServerRegistry<S> {
     pub fn can_launch_grok(&self, id: AuthorityId) -> bool {
         matches!(self.probes.get(&id), Some(ProbeState::Complete(capabilities)) if capabilities.grok)
     }
+    /// Whether the saved server's launcher probe detected Codex.
+    pub fn can_launch_codex(&self, id: AuthorityId) -> bool {
+        matches!(self.probes.get(&id), Some(ProbeState::Complete(capabilities)) if capabilities.codex)
+    }
     /// Whether this server's own probe detected claude on its remote PATH.
     /// Detection never starts claude or installs anything, and is never shared
     /// between servers.
@@ -698,6 +702,7 @@ impl<S: ServerStorage> ServerRegistry<S> {
             T::RemoteGrok { authority } => self.can_launch_grok(authority),
             T::RemoteClaude { authority } => self.can_launch_claude(authority),
             T::RemoteAntigravity { authority } => self.can_launch_antigravity(authority),
+            T::RemoteCodex { authority } => self.can_launch_codex(authority),
             T::Shell | T::Tui(_) => false,
         }
     }
@@ -852,6 +857,7 @@ pub fn parse_probe_report(bytes: &[u8]) -> Result<ProbeReport, ErrorCode> {
     let claude = lines.next().unwrap_or("").trim();
     // Legacy 6-line probe replies omit `agy` and parse cleanly as absent.
     let antigravity = lines.next().unwrap_or("").trim();
+    let codex = lines.next().unwrap_or("").trim();
     if os.chars().any(char::is_control) || arch.chars().any(char::is_control) {
         return Err(ErrorCode::InvalidRequest);
     }
@@ -870,6 +876,7 @@ pub fn parse_probe_report(bytes: &[u8]) -> Result<ProbeReport, ErrorCode> {
         capabilities: Capabilities {
             opencode: detected(opencode),
             grok: detected(grok),
+            codex: detected(codex),
             ..Capabilities::new(target, "probe")
         },
         claude: detected(claude),

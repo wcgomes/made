@@ -142,6 +142,7 @@ jobs:
           cargo build --release --locked -p made-grok-hook --target "$TARGET"
           cargo build --release --locked -p made-claude-hook --target "$TARGET"
           cargo build --release --locked -p made-antigravity-hook --target "$TARGET"
+          cargo build --release --locked -p made-codex-hook --target "$TARGET"
           PROFILE=release bash .github/scripts/stage-askpass.sh
 
       - name: Check the Linux baseline (glibc 2.35, NEEDED allowlist)
@@ -149,7 +150,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bins=("target/$TARGET/release/made-app" "target/$TARGET/release/made-grok-status" "target/$TARGET/release/made-claude-status" "target/$TARGET/release/made-antigravity-status" "dist/ssh-askpass-$TARGET/made-askpass" "dist/ssh-askpass-$TARGET/made-open")
+          bins=("target/$TARGET/release/made-app" "target/$TARGET/release/made-grok-status" "target/$TARGET/release/made-claude-status" "target/$TARGET/release/made-antigravity-status" "target/$TARGET/release/made-codex-status" "dist/ssh-askpass-$TARGET/made-askpass" "dist/ssh-askpass-$TARGET/made-open")
           for bin in "${bins[@]}"; do bash .github/scripts/check-glibc-max.sh "$bin" 2.35; done
           "$PY" .github/scripts/check-linux-deps.py "${bins[@]}"
 
@@ -158,7 +159,7 @@ jobs:
         shell: bash
         run: |
           "$PY" .github/scripts/check-macos-minos.py "target/$TARGET/release/made-app" \
-            "target/$TARGET/release/made-grok-status" "target/$TARGET/release/made-claude-status" "target/$TARGET/release/made-antigravity-status" "dist/ssh-askpass-$TARGET/made-askpass" "dist/ssh-askpass-$TARGET/made-open"
+            "target/$TARGET/release/made-grok-status" "target/$TARGET/release/made-claude-status" "target/$TARGET/release/made-antigravity-status" "target/$TARGET/release/made-codex-status" "dist/ssh-askpass-$TARGET/made-askpass" "dist/ssh-askpass-$TARGET/made-open"
 
       - name: Check the Windows imports (static CRT)
         if: runner.os == 'Windows'
@@ -167,7 +168,7 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
           New-Item -ItemType Directory -Force -Path dist\imports | Out-Null
-          $bins = @("target\$env:TARGET\release\made-app.exe", "target\$env:TARGET\release\made-grok-status.exe", "target\$env:TARGET\release\made-claude-status.exe", "target\$env:TARGET\release\made-antigravity-status.exe", "dist\ssh-askpass-$env:TARGET\made-askpass.exe", "dist\ssh-askpass-$env:TARGET\made-open.exe")
+          $bins = @("target\$env:TARGET\release\made-app.exe", "target\$env:TARGET\release\made-grok-status.exe", "target\$env:TARGET\release\made-claude-status.exe", "target\$env:TARGET\release\made-antigravity-status.exe", "target\$env:TARGET\release\made-codex-status.exe", "dist\ssh-askpass-$env:TARGET\made-askpass.exe", "dist\ssh-askpass-$env:TARGET\made-open.exe")
           $outputs = @()
           foreach ($bin in $bins) {
             $out = "dist\imports\$([IO.Path]::GetFileName($bin)).txt"
@@ -185,6 +186,7 @@ jobs:
             --hook "target/$TARGET/release/made-grok-status$EXE" \
             --claude-hook "target/$TARGET/release/made-claude-status$EXE" \
             --antigravity-hook "target/$TARGET/release/made-antigravity-status$EXE" \
+            --codex-hook "target/$TARGET/release/made-codex-status$EXE" \
             --stage dist/stage
 
       - name: Download the companions

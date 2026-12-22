@@ -1421,3 +1421,153 @@ fn osc8_hyperlinks_are_read_per_cell() {
         "scrolled back, the link is on row 0 again"
     );
 }
+
+mod codex_resume {
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use made_terminal::{ResumeReport, ResumeToken, TerminalCore};
+    use sha2::{Digest, Sha256};
+
+    const SESSION_A: &str = "0199efd9-55cf-71dc-bdff-ad21e58cf974";
+    const SESSION_B: &str = "0199efd9-55cf-71dc-bdff-ad21e58cf975";
+
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn report(token: &ResumeToken, body: &str, terminator: &str) -> Vec<u8> {
+        let mac = Sha256::new()
+            .chain_update(body)
+            .chain_update(b":")
+            .chain_update(token.as_env_value())
+            .finalize();
+        format!("\x1b]7577;{body}:mac={mac:x}{terminator}").into_bytes()
+    }
+
+    fn set_body(pid: u32, time: u64, id: &str, cwd: &Path) -> String {
+        let exe = std::env::temp_dir().join("codex-aarch64-apple-darwin");
+        let argv = [exe.to_str().unwrap(), "resume", id]
+            .map(|arg| STANDARD.encode(arg))
+            .join(",");
+        let cwd = STANDARD.encode(cwd.to_str().unwrap());
+        format!("pid={pid}:time={time}:argv={argv}:cwd={cwd}")
+    }
+
+    #[test]
+    fn reports_saved_session_switches_in_order_without_updating_shell_cwd() {
+        let mut core = TerminalCore::new();
+        let token = ResumeToken::generate().unwrap();
+        core.set_resume_token(Some(token.clone()));
+        let first = std::env::temp_dir().join("repo a");
+        let second = std::env::temp_dir().join("repo b");
+        let time = now();
+        for chunk in report(&token, &set_body(123, time, SESSION_A, &first), "\x1b\\").chunks(2) {
+            core.feed(chunk);
+        }
+        let mut switches = report(&token, &set_body(123, time, SESSION_B, &second), "\x07");
+        switches.extend(report(
+            &token,
+            &set_body(123, time, SESSION_A, &first),
+            "\x1b\\",
+        ));
+        core.feed(&switches);
+
+        let set = |session_id: &str, cwd: PathBuf| ResumeReport::Set {
+            pid: 123,
+            session_id: session_id.into(),
+            cwd: Some(cwd),
+        };
+        assert_eq!(
+            core.take_resume_reports(),
+            vec![
+                set(SESSION_A, first.clone()),
+                set(SESSION_B, second),
+                set(SESSION_A, first)
+            ]
+        );
+        assert!(core.cwd().is_none());
+        assert!(core.take_resume_reports().is_empty());
+    }
+
+    #[test]
+    fn only_current_pane_and_fresh_ordered_reports_can_supply_metadata() {
+        let mut core = TerminalCore::new();
+        let token = ResumeToken::generate().unwrap();
+        let foreign = ResumeToken::generate().unwrap();
+        let cwd = std::env::temp_dir();
+        let time = now();
+        let current = set_body(123, time, SESSION_A, &cwd);
+        core.feed(&report(&token, &current, "\x07"));
+        assert!(core.take_resume_reports().is_empty());
+        core.set_resume_token(Some(token.clone()));
+        core.feed(&report(&foreign, &current, "\x07"));
+        core.feed(&report(
+            &token,
+            &set_body(123, time - 120, SESSION_A, &cwd),
+            "\x07",
+        ));
+        core.feed(&report(
+            &token,
+            &set_body(123, time + 120, SESSION_A, &cwd),
+            "\x07",
+        ));
+        assert!(core.take_resume_reports().is_empty());
+
+        core.feed(&report(&token, &current, "\x07"));
+        assert_eq!(core.take_resume_reports().len(), 1);
+        core.feed(&report(
+            &token,
+            &set_body(123, time - 1, SESSION_B, &cwd),
+            "\x07",
+        ));
+        assert!(core.take_resume_reports().is_empty());
+        core.feed(&report(
+            &token,
+            &format!("clear=1:time={time}:pid=123"),
+            "\x1b\\",
+        ));
+        assert_eq!(
+            core.take_resume_reports(),
+            vec![ResumeReport::Clear { pid: 123 }]
+        );
+
+        core.set_resume_token(Some(foreign));
+        core.feed(&report(&token, &current, "\x07"));
+        assert!(core.take_resume_reports().is_empty());
+        assert!(!format!("{token:?}").contains(token.as_env_value()));
+    }
+
+    #[test]
+    fn rejects_oversize_malformed_and_unrelated_reports() {
+        let mut core = TerminalCore::new();
+        let token = ResumeToken::generate().unwrap();
+        core.set_resume_token(Some(token.clone()));
+        let time = now();
+        let valid = set_body(123, time, SESSION_A, &std::env::temp_dir());
+        let long = "a".repeat(2048);
+        let other = STANDARD.encode(std::env::temp_dir().join("grok").to_str().unwrap());
+        let resume = STANDARD.encode("resume");
+        let id = STANDARD.encode(SESSION_A);
+        let invalid = [
+            format!("{valid}:extension={long}"),
+            format!("{valid}:pid=123"),
+            format!("{valid}:clear=1"),
+            format!("{valid}:need=extension"),
+            format!("{valid}:unknown=bad!"),
+            format!("pid=123:time={time}:argv={other},{resume},{id}"),
+            set_body(123, time, "not-a-uuid", &std::env::temp_dir()),
+            set_body(123, time, SESSION_A, Path::new("relative")),
+        ];
+        for body in invalid {
+            core.feed(&report(&token, &body, "\x07"));
+            assert!(core.take_resume_reports().is_empty());
+        }
+        core.feed(&report(&token, &valid, "\x07"));
+        assert_eq!(core.take_resume_reports().len(), 1);
+    }
+}

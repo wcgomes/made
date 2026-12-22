@@ -1,0 +1,20 @@
+{
+  "name": "made-local",
+  "interface": {
+    "displayName": "Made"
+  },
+  "plugins": [
+    {
+      "name": "made-codex",
+      "source": {
+        "source": "local",
+        "path": "./plugins/made-codex"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

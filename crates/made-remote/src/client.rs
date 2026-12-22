@@ -406,9 +406,9 @@ impl State {
             // Claude Code events and listings are always unsolicited pushes;
             // a ClaudeSnapshot is the reply to a pending ClaudeState and keeps
             // the generic reply queue.
-            Operation::ClaudeEvent { .. } | Operation::ClaudeListing { .. } => {
-                self.sessions.push_back(frame.clone())
-            }
+            Operation::CodexEvent { .. }
+            | Operation::ClaudeEvent { .. }
+            | Operation::ClaudeListing { .. } => self.sessions.push_back(frame.clone()),
             Operation::Error { code } => {
                 if let Some(p) = self.pending.get(&frame.request_id) {
                     match p.request.operation {
@@ -447,7 +447,9 @@ impl State {
         ) && !grok_state_reply)
             && !matches!(
                 frame.operation,
-                Operation::ClaudeEvent { .. } | Operation::ClaudeListing { .. }
+                Operation::CodexEvent { .. }
+                    | Operation::ClaudeEvent { .. }
+                    | Operation::ClaudeListing { .. }
             )
             && !self.pending.get(&frame.request_id).is_some_and(|p| {
                 matches!(
@@ -522,6 +524,7 @@ impl State {
                 | Operation::GrokEvent { .. }
                 | Operation::ClaudeEvent { .. }
                 | Operation::ClaudeListing { .. }
+                | Operation::CodexEvent { .. }
                 | Operation::OpenUrlRequest { .. }
                 | Operation::ShellCwd { .. }
         ) && self.attach_request == Some(frame.request_id);
@@ -570,6 +573,12 @@ impl State {
                     matches!(pending.request.operation, Operation::GrokState)
                 }) =>
             {
+                return self.deliver(frame);
+            }
+            Operation::CodexEvent { .. } => {
+                if !self.resnapshot_done || self.attach_request != Some(frame.request_id) {
+                    return Ok(());
+                }
                 return self.deliver(frame);
             }
             // Claude Code events and listings are never replies; they ride the

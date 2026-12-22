@@ -1901,15 +1901,25 @@ mod copied_report_characterization {
         }
     }
 
-    fn report_all(agy: (&str, &str), grok: (&str, &str), claude: (&str, &str)) -> String {
+    fn report_all(
+        agy: (&str, &str),
+        grok: (&str, &str),
+        claude: (&str, &str),
+        codex: &str,
+    ) -> String {
         format!(
-            "{PREFIX}antigravity status: {}\nantigravity: {}\nclaude status: {}\nclaude: {}\ngrok status: {}\ngrok: {}\n{SUFFIX}",
+            "{PREFIX}antigravity status: {}\nantigravity: {}\nclaude status: {}\nclaude: {}\ncodex status: inactive\ncodex: {codex}\ngrok status: {}\ngrok: {}\n{SUFFIX}",
             agy.0, agy.1, claude.0, claude.1, grok.0, grok.1
         )
     }
 
     fn report(grok: (&str, &str), claude: (&str, &str)) -> String {
-        report_all(("inactive", "Antigravity is not on PATH."), grok, claude)
+        report_all(
+            ("inactive", "Antigravity is not on PATH."),
+            grok,
+            claude,
+            "Codex is not on PATH.",
+        )
     }
 
     const PREFIX: &str = "Made diagnostics\n\
@@ -2227,6 +2237,7 @@ recent log:\n";
             ("inactive", "Checking for Antigravity."),
             ("inactive", "Checking for Grok Build."),
             ("inactive", "Checking for Claude Code."),
+            "Checking for Codex.",
         );
         if actual != expected {
             out.push_str(&format!("pending:\n{actual}\n"));
@@ -2515,17 +2526,17 @@ fn about_headline_summarizes_every_integration_row() {
     assert_eq!(about.headline.entry, None);
     let entries: Vec<_> = about.rows.iter().filter_map(|row| row.entry).collect();
     assert_eq!(
-        entries.len(),
-        4,
-        "OpenCode primary plus Antigravity CLI, Claude Code and Grok Build rows"
+        entries, PRODUCT,
+        "About entries match the integrated product catalog"
     );
     assert_eq!(
         entries[0].descriptor().key,
         made_app::integrations::ANTIGRAVITY.descriptor().key
     );
-    assert_eq!(entries[3].descriptor().key, OPENCODE.descriptor().key);
+    assert_eq!(entries[4].descriptor().key, OPENCODE.descriptor().key);
     assert_eq!(about.rows[0].sentence, "Antigravity is not on PATH.");
-    assert_eq!(about.rows[3].sentence, "OpenCode is not running.");
+    assert_eq!(about.rows[2].sentence, "Codex is not on PATH.");
+    assert_eq!(about.rows[4].sentence, "OpenCode is not running.");
 
     // A local Claude Code tab: its row heads the card, never OpenCode's.
     view.set_row(

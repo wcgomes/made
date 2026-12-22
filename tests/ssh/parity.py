@@ -1860,6 +1860,19 @@ def host_data_root(h):
 
 NATIVE_HOOK_ARTIFACT = 'plugins/grok-made/hooks/bin/made-grok-status'
 ANTIGRAVITY_HOOK_ARTIFACT = 'plugins/antigravity-made/bin/made-antigravity-status'
+CODEX_HOOK_ARTIFACT = 'plugins/codex-made/plugins/made-codex/bin/made-codex-status'
+
+
+def native_codex_hook_path(companion):
+    companion = pathlib.Path(companion)
+    candidates = [companion.parent / CODEX_HOOK_ARTIFACT, companion.parent / 'made-codex-status']
+    candidates += [REPO_ROOT / 'target' / profile / 'made-codex-status'
+                   for profile in ('release', 'debug')]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.R_OK) and candidate.stat().st_size > 0:
+            return candidate
+    raise PrerequisiteError('no made-codex-status hook; build it with cargo build -p made-codex-hook')
+
 
 
 def native_antigravity_hook_path(companion):
@@ -1908,6 +1921,8 @@ def staged_artifact_bytes(companion):
             source = native_claude_hook_path(companion)
         elif name == ANTIGRAVITY_HOOK_ARTIFACT:
             source = native_antigravity_hook_path(companion)
+        elif name == CODEX_HOOK_ARTIFACT:
+            source = native_codex_hook_path(companion)
         else:
             source = REPO_ROOT / name
         files[name] = source.read_bytes()
@@ -2068,7 +2083,8 @@ def grok_update_in_place(h, fx, workspace, mutation=False):
                 raise AssertionError(f'the approved update left the wrong bytes for {name}')
             expected_mode = (0o700 if name in ('made-remote', NATIVE_HOOK_ARTIFACT,
                                                CLAUDE_HOOK_ARTIFACT,
-                                               ANTIGRAVITY_HOOK_ARTIFACT) else 0o600)
+                                               ANTIGRAVITY_HOOK_ARTIFACT,
+                                               CODEX_HOOK_ARTIFACT) else 0o600)
             if path.stat().st_mode & 0o777 != expected_mode:
                 raise AssertionError(
                     f'{name} has mode {path.stat().st_mode & 0o777:o}, not '
@@ -5557,6 +5573,88 @@ def run_editing_scenarios(harness, fixture, workspace, only):
 
 
 
+def run_codex_scenarios(harness, companion, workspace):
+    """Exercise both launch paths and a reattach through the real SSH companion."""
+    fixture = GrokFixture(harness.root, companion)
+    fixture.reset_stage()
+    market = fixture.companion_dir / 'plugins/codex-made'
+    shutil.copytree(REPO_ROOT / 'plugins/codex-made', market)
+    hook = fixture.companion_dir / CODEX_HOOK_ARTIFACT
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(native_codex_hook_path(companion), hook)
+    hook.chmod(0o700)
+    program = fixture.scripts['grokbin'] / 'codex'
+    program.write_text("""#!/bin/sh
+case "$1" in
+    plugin) echo '{"installed":[]}' ; exit 0 ;;
+    app-server) exit 1 ;;
+esac
+test "$#" = 0 || exit 1
+echo "CODEX_READY:$$"
+while IFS= read -r event; do
+    test "$event" = exit && exit 0
+    printf '%s' "$event" | """ + shlex.quote(str(hook)) + """
+echo CODEX_DONE
+done
+""")
+    program.chmod(0o700)
+
+    def snapshot(tab, expected):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            tab.send('CodexState')
+            state = tab.wait('CodexSnapshot')['snapshot']
+            if state['session'] == expected:
+                return
+            time.sleep(0.05)
+        raise AssertionError(f'wrong Codex snapshot: {state}')
+
+    direct = shell = fresh = None
+    try:
+        direct = GrokTab(harness, fixture, workspace, target='Codex')
+        shell = GrokTab(harness, fixture, workspace, target='Shell')
+        for tab in (direct, shell):
+            if tab.error:
+                raise tab.error
+            tab.collect_terminal()
+        shell.type('codex\n')
+        for tab in (direct, shell):
+            tab.wait_terminal(r'CODEX_READY:[0-9]+')
+        for tab, path in [(direct, workspace), (shell, workspace / 'nested space')]:
+            tab.type(json.dumps(dict(session_id='fixture', hook_event_name='UserPromptSubmit',
+                                     cwd=str(path))) + '\n')
+            tab.wait_terminal("CODEX_DONE")
+            snapshot(tab, dict(cwd=list(os.fsencode(path)), working=True, title=None, hooks_observed=True))
+        direct.kill_transport()
+        fresh = GrokTab(harness, fixture, workspace, mode='Attach', identity=direct.identity,
+                        epoch=direct.identity['epoch'] + 1)
+        if fresh.error:
+            raise fresh.error
+        fresh.collect_terminal()
+        snapshot(fresh, dict(cwd=list(os.fsencode(workspace)), working=True, title=None, hooks_observed=True))
+        shell.type('exit\n')
+        snapshot(shell, None)
+        fresh.type('exit\n')
+        fresh.wait('TerminalExit')
+        directory = list(os.fsencode(workspace))
+        fresh.send('StartShell', dict(directory=directory, fallback=directory))
+        fresh.wait('ShellStarted')
+        snapshot(fresh, None)
+        fresh.type('codex\n')
+        fresh.type(json.dumps(dict(session_id='new', hook_event_name='UserPromptSubmit',
+                                   cwd=str(workspace))) + '\n')
+        snapshot(fresh, dict(cwd=directory, working=True, title=None, hooks_observed=True))
+        fresh.type('exit\n')
+        snapshot(fresh, None)
+        assert fresh.close() and shell.close()
+        print('PASS codex/direct-shell-isolation-reattach-exit')
+        return 0
+    finally:
+        close_quietly(fresh)
+        close_quietly(shell)
+        close_quietly(direct)
+
+
 def run_antigravity_scenarios(harness, companion, workspace):
     """Loopback SSH scenarios using a fixture `agy` binary and the real staged
     `made-antigravity-status` hook (SSH-14)."""
@@ -5682,7 +5780,7 @@ def main():
     parser.add_argument('mode', choices=(
         'inspect', 'ssh-smoke', 'capabilities', 'survival', 'container-survival',
         'grok-parity', 'grok-first-fail', 'claude-parity', 'editing-parity',
-        'antigravity-parity'))
+        'antigravity-parity', 'codex-parity'))
     parser.add_argument('--frontend', help='explicit companion remote frontend/bootstrap command')
     parser.add_argument('--companion', help='Linux aarch64 companion binary to upload')
     parser.add_argument('--fingerprint', help='out-of-band verified SHA256 host-key fingerprint')
@@ -5727,6 +5825,10 @@ def main():
             fixture = ClaudeFixture(harness.root, companion)
             print(f'command: loopback claude parity with companion {companion}')
             return run_claude_scenarios(harness, fixture, workspace, only)
+    if args.mode == 'codex-parity':
+        companion = resolve_host_companion(args.host_companion)
+        with Harness() as harness:
+            return run_codex_scenarios(harness, companion, fixtures(harness.root))
     if args.mode == 'antigravity-parity':
         companion = resolve_host_companion(args.host_companion)
         with Harness() as harness:

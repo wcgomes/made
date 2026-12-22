@@ -40,7 +40,9 @@
 pub mod emulation;
 pub mod input;
 pub mod pty;
+mod resume;
 pub mod transport;
+pub use resume::{ResumeReport, ResumeToken, RESUME_TOKEN_ENV};
 pub use transport::{LocalPtyTransport, TerminalTransport, TransportStatus};
 
 pub use emulation::{
