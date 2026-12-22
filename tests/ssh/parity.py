@@ -5643,6 +5643,7 @@ done
         fresh.type('codex\n')
         fresh.type(json.dumps(dict(session_id='new', hook_event_name='UserPromptSubmit',
                                    cwd=str(workspace))) + '\n')
+        fresh.wait_terminal("CODEX_DONE")
         snapshot(fresh, dict(cwd=directory, working=True, title=None, hooks_observed=True))
         fresh.type('exit\n')
         snapshot(fresh, None)
