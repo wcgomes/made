@@ -29,6 +29,12 @@ Status: shipped in v0.1.2 (PR #20). v0.1.1 lacks it: a Finder/Dock launch shows 
 - The process `PATH` is set once, before any thread starts (it mutates the environment). Detection stays a plain `PATH` lookup and PTY children inherit the corrected `PATH`.
 - Accepted cost: a Finder/Dock launch waits for the user's interactive rc files, bounded by ~3 s. Manual reproduction: [Build and Test](../operations/build-and-test.md#test-a-release-build-locally). Source: [`macos.rs`](../../crates/made-platform/src/macos.rs).
 
+## macOS controlling terminal
+
+- On macOS a PTY child is started through Made's own binary (`--pty-exec`, [`pty_exec.rs`](../../crates/made-platform/src/macos/pty_exec.rs)), which takes the controlling terminal and execs the program; `posix_spawn` alone cannot. Without it a directly launched TUI gets no `SIGWINCH` and keeps its old layout after a resize. Every binary that opens terminals must call `made_platform::pty_exec_startup` first in `main`.
+- Rejected: `fork` with `pre_exec` (libSystem's atfork handlers can trap in the child), a `/bin/sh` trampoline (it rewrites the environment), sending `SIGWINCH` by hand (no job control or `/dev/tty`), and a separate helper binary (one more artifact to package and to stage on servers).
+- Test this with a program that is not a shell: shells open the terminal again themselves and so hide a missing controlling terminal.
+
 ## Shell cwd reporting
 
 `made-platform::shell_integration` prepares a launch-local plan for supported shells. It sources the user's real startup files and appends an app-owned OSC 7 emitter without writing the user's files. The launch plan can carry environment and arguments for paths; it does not interpolate commands into the running shell. Besides the report at each prompt there is one when the shell's folder changes while a command runs (zsh `chpwd_functions`, fish `--on-variable PWD`, bash wrappers of `cd`, `pushd` and `popd` unless the user has their own). It is marked (`OSC 7;+file://…` locally, the companion's `cd-report` over SSH), counts only after `CWD_SETTLE` and is never taken for a prompt, which Claude Code presence relies on. PowerShell and cmd report at the prompt only.

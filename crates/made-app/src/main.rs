@@ -34,7 +34,10 @@ static ALLOCATOR: made_platform::render_child::BoundedAlloc =
     made_platform::render_child::BoundedAlloc;
 
 fn main() -> ExitCode {
-    // Before anything else: a drawing process takes no other step of a start.
+    // Before anything else: on macOS this process may only be the step that
+    // starts a terminal's program.
+    made_platform::pty_exec_startup();
+    // Then, before anything else: a drawing process takes no other step of a start.
     if isolated_render::is_child(std::env::args_os()) {
         isolated_render::child::run();
     }
