@@ -154,6 +154,10 @@ pub struct RecentSessions {
     selected: Option<SessionKey>,
     /// The selection moved and must be scrolled into view.
     reveal: bool,
+    /// Scroll position in rows.
+    scroll: f32,
+    /// The position changed here and the list must follow.
+    jump: bool,
 }
 
 impl std::fmt::Debug for RecentSessions {
@@ -183,6 +187,8 @@ impl RecentSessions {
             filter: String::new(),
             selected: None,
             reveal: false,
+            scroll: 0.0,
+            jump: true,
         }
     }
 
@@ -214,6 +220,7 @@ impl RecentSessions {
         self.truncated = false;
         self.failures.clear();
         self.selected = None;
+        self.scroll_to(0.0);
     }
 
     /// Read again; the present rows stay until the answer. Does nothing while
@@ -306,6 +313,8 @@ impl RecentSessions {
             .collect();
         rows.sort_by_key(|row| std::cmp::Reverse(row.updated_ms));
         rows.truncate(MAX_SESSIONS);
+        let top = self.scroll.floor();
+        let anchor = self.row(top as usize).map(|row| row.key.clone());
         self.rows = Arc::new(rows);
         self.truncated = list.truncated;
         self.failures = list
@@ -314,6 +323,12 @@ impl RecentSessions {
             .filter_map(|(program, failure)| Some((self.integration(program)?, failure)))
             .collect();
         self.refilter();
+        // A list scrolled away from its top stays on the session it was at.
+        if self.scroll > 0.0 {
+            if let Some(index) = anchor.and_then(|key| self.index_of(&key)) {
+                self.scroll_to(index as f32 + self.scroll - top);
+            }
+        }
     }
 
     fn integration(&self, program: SessionProgram) -> Option<IntegrationRef> {
@@ -424,6 +439,7 @@ impl RecentSessions {
         if self.filter != filter {
             self.filter = filter.to_owned();
             self.refilter();
+            self.scroll_to(0.0);
         }
     }
 
@@ -444,10 +460,13 @@ impl RecentSessions {
 
     /// The selected row of the filtered list.
     pub fn selection(&self) -> Option<usize> {
-        let selected = self.selected.as_ref()?;
+        self.index_of(self.selected.as_ref()?)
+    }
+
+    fn index_of(&self, key: &SessionKey) -> Option<usize> {
         self.visible
             .iter()
-            .position(|index| self.rows[*index].key == *selected)
+            .position(|index| self.rows[*index].key == *key)
     }
 
     /// Select the row at `index`, clamped to the list, and bring it into view.
@@ -474,6 +493,26 @@ impl RecentSessions {
         std::mem::take(&mut self.reveal)
             .then(|| self.selection())
             .flatten()
+    }
+
+    /// How many rows are scrolled past the top.
+    pub fn scroll_position(&self) -> f32 {
+        self.scroll
+    }
+
+    /// Record where the user scrolled to.
+    pub fn set_scroll_position(&mut self, rows: f32) {
+        self.scroll = rows;
+    }
+
+    /// The position the list must scroll to, once per change made here.
+    pub fn take_scroll_jump(&mut self) -> Option<f32> {
+        std::mem::take(&mut self.jump).then_some(self.scroll)
+    }
+
+    fn scroll_to(&mut self, rows: f32) {
+        self.scroll = rows;
+        self.jump = true;
     }
 }
 

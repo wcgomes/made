@@ -291,3 +291,44 @@ fn the_resume_check_names_what_is_missing_and_starts_nothing() {
     }
     assert!(host.starts().is_empty());
 }
+
+#[test]
+fn the_server_lists_its_sessions_and_sends_no_conversation() {
+    const MARKER: &str = "XMARKERX";
+    let host = Host::new(&["claude"]);
+    let project = host.home.join(".claude/projects/project");
+    fs::create_dir_all(&project).unwrap();
+    let message = |kind: &str| {
+        format!(
+            r#"{{"type":"{kind}","cwd":"{}","gitBranch":"main","entrypoint":"cli","timestamp":"2026-12-22T12:00:00Z","message":{{"content":"{MARKER}"}}}}"#,
+            host.work.display()
+        )
+    };
+    let title = r#"{"type":"custom-title","customTitle":"Titled"}"#;
+    fs::write(
+        project.join(format!("{SESSION}.jsonl")),
+        format!("{}\n{title}\n{}\n", message("user"), message("assistant")),
+    )
+    .unwrap();
+
+    let replies = host.browse(vec![BrowseOperation::BrowseSessions {
+        programs: vec![SessionProgram::Claude],
+    }]);
+    let mut list = Vec::new();
+    for reply in &replies {
+        if let BrowseOperation::BrowseSessionsResult { offset, data, .. } = &reply.operation {
+            assert_eq!(*offset, list.len() as u64);
+            list.extend_from_slice(data.as_bytes());
+        }
+    }
+    assert!(!String::from_utf8_lossy(&list).contains(MARKER));
+    let list: made_remote::sessions::SessionList = serde_json::from_slice(&list).unwrap();
+    assert!(list.failures.is_empty());
+    let [session] = list.records.as_slice() else {
+        panic!("one session");
+    };
+    assert_eq!(session.id, SESSION);
+    assert_eq!(session.title.as_deref(), Some("Titled"));
+    assert_eq!(session.directory, host.work.display().to_string());
+    assert!(host.starts().is_empty(), "no program was run");
+}

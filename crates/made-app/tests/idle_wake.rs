@@ -1156,3 +1156,114 @@ fn a_claude_code_cd_listing_wakes_the_window() {
         |app| followed(app, id, &target),
     );
 }
+
+// ---- the sessions side of the Open workspace screen ----
+
+const SESSION_MARKER: &str = "XMARKERX";
+
+/// Store one titled Claude Code conversation in the isolated home. All its
+/// text but the title and the first prompt's start holds the marker.
+fn store_conversation(home: &Path, id: &str, title: &str) {
+    let project = home.join(".claude/projects/project");
+    fs::create_dir_all(&project).unwrap();
+    let message = |kind: &str, content: serde_json::Value| {
+        serde_json::json!({
+            "type": kind, "cwd": home, "gitBranch": "main", "entrypoint": "cli",
+            "timestamp": "2026-12-22T12:00:00Z", "sessionId": id,
+            "message": {"role": kind, "content": content},
+        })
+    };
+    let lines = [
+        message("user", SESSION_MARKER.into()),
+        serde_json::json!({"type": "custom-title", "customTitle": title, "sessionId": id}),
+        message("assistant", SESSION_MARKER.into()),
+        message(
+            "user",
+            serde_json::json!([{"type": "tool_result", "content": SESSION_MARKER}]),
+        ),
+    ]
+    .map(|line| line.to_string());
+    fs::write(project.join(format!("{id}.jsonl")), lines.join("\n") + "\n").unwrap();
+}
+
+fn files_with_marker(root: &Path, found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() && !path.ends_with(".claude") {
+            files_with_marker(&path, found);
+        } else if kind.is_file()
+            && fs::read(&path).is_ok_and(|content| {
+                content
+                    .windows(SESSION_MARKER.len())
+                    .any(|window| window == SESSION_MARKER.as_bytes())
+            })
+        {
+            found.push(path);
+        }
+    }
+}
+
+fn shown_text(output: &egui::FullOutput) -> String {
+    fn visit(shape: &egui::Shape, text: &mut String) {
+        match shape {
+            egui::Shape::Text(shape) => text.push_str(&shape.galley.job.text),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| visit(shape, text)),
+            _ => {}
+        }
+        text.push('\n');
+    }
+    let mut text = String::new();
+    for clipped in &output.shapes {
+        visit(&clipped.shape, &mut text);
+    }
+    text
+}
+
+#[test]
+fn a_session_read_wakes_the_window_and_brings_no_conversation() {
+    if isolated_agents("a_session_read_wakes_the_window_and_brings_no_conversation") {
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    // Only `claude` is installed here.
+    for program in ["opencode", "grok"] {
+        fs::remove_file(home.join("bin").join(program)).unwrap();
+    }
+    store_conversation(&home, "first", "First title");
+    fs::write(home.join(".claude/.credentials.json"), SESSION_MARKER).unwrap();
+    let model = AppModel::from_launch(
+        WorkspaceLaunch::waiting_for_picker(),
+        AppOptions::new().with_compatible_tui_detection(),
+    );
+    let mut app = AppHarness::new(model, 1200.0, 800.0);
+    app.window_focused = Some(false);
+    let listed = |app: &AppHarness| app.model.screen_sessions().map_or(0, |list| list.len());
+    app.pump_until(|app| listed(app) == 1);
+    let shown = shown_text(&app.render());
+    assert!(shown.contains("First title"), "{shown}");
+    assert!(!shown.contains(SESSION_MARKER), "{shown}");
+
+    let mut app = idle(app);
+    // Rows and their ages ask for no frame.
+    assert_eq!(app.run_idle(Duration::from_secs(2)).frames, 0);
+    store_conversation(&home, "second", "Second title");
+    app.app.model.screen_sessions_mut().unwrap().refresh();
+    // The frame the click on Refresh would have run starts the read.
+    app.input(Vec::new());
+    assert_woken(&mut app, "session read", SPAWNED, |app| listed(app) == 2);
+
+    let mut app = app.app;
+    let shown = shown_text(&app.render());
+    assert!(shown.contains("Second title") && !shown.contains(SESSION_MARKER));
+    app.model.close_picker();
+    app.render();
+    assert!(
+        app.model.screen_sessions().is_none(),
+        "kept with the screen only"
+    );
+    app.model.shutdown();
+    let mut found = Vec::new();
+    files_with_marker(&home, &mut found);
+    assert!(found.is_empty(), "{found:?}");
+}

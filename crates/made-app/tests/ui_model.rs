@@ -12318,6 +12318,18 @@ fn rows_are_24px_with_inset_fills_and_the_chevron_follows_state() {
     );
 }
 
+/// Center of the launch bar: the card's in the compact layout, else that of
+/// the folder side, which is its left half.
+fn footer_center(width: f32) -> f32 {
+    let compact = width < 900.0;
+    let (margin, _) = made_app::ui::open_workspace_card_margins(compact);
+    if compact {
+        width / 2.0
+    } else {
+        margin + 1.0 + (width - 2.0 * margin - 2.0) / 4.0
+    }
+}
+
 #[test]
 fn launch_buttons_share_one_quiet_style() {
     if isolated("launch_buttons_share_one_quiet_style") {
@@ -12345,7 +12357,7 @@ fn launch_buttons_share_one_quiet_style() {
             "Terminal first, then catalog order: {rects:?}"
         );
         assert!(
-            ((rects[0].left() + rects[3].right()) / 2.0 - width / 2.0).abs() <= 1.0,
+            ((rects[0].left() + rects[3].right()) / 2.0 - footer_center(width)).abs() <= 1.0,
             "{width}px: buttons are centered in the footer: {rects:?}"
         );
         for (kind, rect) in kinds.iter().zip(&rects) {
@@ -12533,7 +12545,7 @@ fn launch_target_row_is_left_aligned_and_buttons_stay_centered() {
             "{width}px: buttons never wrap"
         );
         assert!(
-            ((rects[0].left() + rects[3].right()) / 2.0 - width / 2.0).abs() <= 1.0,
+            ((rects[0].left() + rects[3].right()) / 2.0 - footer_center(width)).abs() <= 1.0,
             "{width}px: buttons are centered in the footer: {rects:?}"
         );
         let label = text_rects(&output, "Launch in", height)
@@ -19973,7 +19985,7 @@ fn a_new_worktree_is_created_from_the_form_and_selected() {
     let Some(repo) = repo_alone(temp.path()) else {
         return;
     };
-    let mut headless = screen_headless(&repo, 1280.0, 800.0, &[]);
+    let mut headless = screen_headless(&repo, 1920.0, 1200.0, &[]);
     until_git(&mut headless, counts_ready);
     headless.click(picker_control_id("new-worktree"));
     headless.render();
@@ -20132,4 +20144,505 @@ fn a_linked_target_defaults_its_branch_and_a_detached_head_chooses_no_base() {
     headless.click(new_worktree_control_id("create"));
     headless.render();
     assert!(!headless.model.screen_worktree_creating());
+}
+
+// ── Recent sessions of the Open workspace screen ───────────────────────────
+
+mod recent_sessions {
+    use super::*;
+    use made_app::integrations::PRODUCT;
+    use made_app::recent_sessions_view::{
+        session_filter_id, session_list_id, session_row_height, session_row_id,
+    };
+    use made_app::ui::side_switch_id;
+    use made_remote::sessions::{
+        DirectoryState, SessionList, SessionProgram, SessionRecord, SourceFailure,
+    };
+
+    const SIZES: [(f32, f32); 4] = [
+        (1280.0, 800.0),
+        (900.0, 600.0),
+        (1920.0, 1200.0),
+        (720.0, 480.0),
+    ];
+
+    fn session(index: usize, program: SessionProgram, title: &str) -> SessionRecord {
+        SessionRecord {
+            program,
+            id: format!("session-{index}"),
+            title: Some(title.to_owned()),
+            directory: "/home/me/repos/made".to_owned(),
+            directory_state: DirectoryState::Ready,
+            branch: Some("main".to_owned()),
+            created_ms: None,
+            updated_ms: 1_000_000_000 - index as i64,
+        }
+    }
+
+    fn sessions(records: Vec<SessionRecord>) -> SessionList {
+        SessionList {
+            now_ms: 1_000_000_000,
+            home: Some("/home/me".to_owned()),
+            records,
+            truncated: false,
+            failures: Vec::new(),
+        }
+    }
+
+    fn five() -> SessionList {
+        sessions(vec![
+            session(0, SessionProgram::Claude, "Alpha"),
+            session(1, SessionProgram::Codex, "Bravo"),
+            session(2, SessionProgram::OpenCode, "Charlie"),
+            session(3, SessionProgram::Grok, "Delta"),
+            session(4, SessionProgram::Antigravity, "Echo"),
+        ])
+    }
+
+    fn screen(start: &Path, (width, height): (f32, f32), list: SessionList) -> Headless {
+        let mut headless = screen_headless(start, width, height, PRODUCT);
+        headless.model.hold_local_sessions(list);
+        headless.render();
+        headless.render();
+        headless
+    }
+
+    fn focused(headless: &Headless) -> Option<egui::Id> {
+        headless.ctx.memory(|memory| memory.focused())
+    }
+
+    fn selection(headless: &Headless) -> Option<usize> {
+        headless.model.screen_sessions().unwrap().selection()
+    }
+
+    fn card(width: f32) -> (f32, f32) {
+        let (margin, _) = made_app::ui::open_workspace_card_margins(width < 900.0);
+        (margin + 1.0, width - margin - 1.0)
+    }
+
+    #[test]
+    fn the_wide_card_is_two_equal_halves() {
+        if isolated("recent_sessions::the_wide_card_is_two_equal_halves") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        for size in [(1280.0, 800.0), (900.0, 600.0), (1920.0, 1200.0)] {
+            let mut headless = screen(temp.path(), size, five());
+            let output = headless.render();
+            let (left, right) = card(size.0);
+            let middle = (left + right) / 2.0;
+            let tree = headless.response(picker_list_id()).rect;
+            let list = headless.response(session_list_id()).rect;
+            assert!(tree.right() <= middle && middle <= list.left(), "{size:?}");
+            assert!(
+                (tree.width() - list.width()).abs() <= 1.5,
+                "{size:?}: {tree:?} {list:?}"
+            );
+            assert!(
+                (tree.top() - list.top()).abs() < 0.5,
+                "{size:?}: one header height"
+            );
+            for (index, title) in ["Alpha", "Bravo", "Charlie", "Delta", "Echo"]
+                .into_iter()
+                .enumerate()
+            {
+                let row = headless.response(session_row_id(index)).rect;
+                assert_eq!(row.height(), session_row_height(false));
+                assert!(list.contains_rect(row), "{size:?}");
+                let shown = text_in_rect(&output, row);
+                for part in [title, "now", "~/repos/made", "main"] {
+                    assert!(shown.contains(part), "{size:?} {part}: {shown}");
+                }
+            }
+            for (text, size) in all_text_sizes(&output) {
+                assert!(size >= 10.0, "{text:?} is {size}px");
+            }
+            for id in [picker_control_id("refresh-sessions"), session_filter_id()] {
+                assert!(headless.response(id).rect.right() <= right);
+            }
+            let refresh = headless
+                .response(picker_control_id("refresh-sessions"))
+                .rect;
+            assert!(refresh.width() >= 24.0 && refresh.height() >= 24.0);
+        }
+    }
+
+    #[test]
+    fn row_text_shortens_without_overlap() {
+        if isolated("recent_sessions::row_text_shortens_without_overlap") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut long = session(0, SessionProgram::Codex, &"Title ".repeat(50));
+        long.directory = format!("/home/me/{}", "folder/".repeat(28));
+        long.branch = Some(format!("branch-{}", "x".repeat(93)));
+        let mut bare = session(1, SessionProgram::Codex, "Bare");
+        bare.branch = None;
+        bare.title = None;
+        for size in SIZES {
+            let mut headless = screen(
+                temp.path(),
+                size,
+                sessions(vec![long.clone(), bare.clone()]),
+            );
+            headless.model.screen_show_sessions(true);
+            headless.render();
+            let output = headless.render();
+            let row = headless.response(session_row_id(0)).rect;
+            let inside = |needle: &str| -> egui::Rect {
+                text_rects(&output, needle, size.1)
+                    .into_iter()
+                    .find(|rect| row.contains(rect.center()))
+                    .unwrap_or_else(|| panic!("{size:?}: {needle}"))
+            };
+            let (title, age) = (inside("Title"), inside("now"));
+            let (folder, branch) = (inside("~/folder"), inside("branch-"));
+            assert!(title.right() < age.left(), "{size:?}: {title:?} {age:?}");
+            assert!(
+                folder.right() < branch.left(),
+                "{size:?}: {folder:?} {branch:?}"
+            );
+            assert!(title.bottom() <= folder.top() + 1.0, "{size:?}: two lines");
+            assert!(branch.width() <= 0.4 * row.width(), "{size:?}");
+            for part in [title, age, folder, branch] {
+                assert!(row.contains_rect(part), "{size:?}: {part:?} in {row:?}");
+            }
+            let second = text_in_rect(&output, headless.response(session_row_id(1)).rect);
+            assert!(second.contains("Untitled session"), "{second}");
+            assert!(!second.contains("main"), "{second}");
+        }
+        let mut headless = screen(temp.path(), SIZES[0], sessions(vec![long.clone()]));
+        let tooltip = output_text(&headless.hover_until_text(session_row_id(0), "Codex: "));
+        assert!(tooltip.contains(&long.directory), "{tooltip}");
+        assert!(
+            tooltip.contains(long.branch.as_deref().unwrap()),
+            "{tooltip}"
+        );
+    }
+
+    #[test]
+    fn the_filter_uses_escape_itself_and_down_goes_to_the_list() {
+        if isolated("recent_sessions::the_filter_uses_escape_itself_and_down_goes_to_the_list") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut headless = screen(temp.path(), SIZES[0], five());
+        headless.focus(session_filter_id());
+        headless.render_events(vec![egui::Event::Text("made codex".to_owned())]);
+        let output = headless.render();
+        assert_eq!(headless.model.screen_sessions().unwrap().len(), 1);
+        assert!(output_text(&output).contains("Bravo"));
+        headless.render_events(vec![egui::Event::Text("zzz".to_owned())]);
+        let shown = output_text(&headless.render());
+        assert!(
+            shown.contains("No sessions match “made codexzzz”"),
+            "{shown}"
+        );
+        headless.press_key(egui::Key::Enter);
+        headless.render();
+        assert_eq!(focused(&headless), Some(session_filter_id()));
+
+        headless.press_key(egui::Key::Escape);
+        headless.render();
+        assert_eq!(headless.model.screen_sessions().unwrap().filter(), "");
+        assert_eq!(headless.model.screen_sessions().unwrap().len(), 5);
+        assert_eq!(focused(&headless), Some(session_filter_id()));
+        headless.press_key(egui::Key::ArrowDown);
+        headless.render();
+        assert_eq!(focused(&headless), Some(session_list_id()));
+        assert_eq!(selection(&headless), Some(0));
+
+        headless.focus(session_filter_id());
+        headless.press_key(egui::Key::Escape);
+        headless.render();
+        assert_ne!(focused(&headless), Some(session_filter_id()));
+        assert!(headless.model.is_picker(), "the screen is still open");
+    }
+
+    #[test]
+    fn the_keyboard_reaches_every_session_and_opens_one() {
+        if isolated("recent_sessions::the_keyboard_reaches_every_session_and_opens_one") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let folder = fs::canonicalize(temp.path()).unwrap();
+        let mut list = sessions(
+            (0..60)
+                .map(|index| {
+                    let mut session = session(index, SessionProgram::OpenCode, "Title");
+                    session.directory = folder.display().to_string();
+                    session
+                })
+                .collect(),
+        );
+        list.truncated = true;
+        let mut headless = screen(temp.path(), SIZES[0], list);
+        headless.focus(launch_id(LaunchKind::Terminal));
+        let mut order = Vec::new();
+        for _ in 0..12 {
+            headless.press_key(egui::Key::Tab);
+            headless.render();
+            order.extend(focused(&headless));
+        }
+        let at = |id: egui::Id| order.iter().position(|other| *other == id).unwrap();
+        let stops = [
+            session_filter_id(),
+            picker_control_id("refresh-sessions"),
+            session_list_id(),
+            picker_control_id("close"),
+        ]
+        .map(at);
+        assert!(
+            stops.windows(2).all(|pair| pair[0] + 1 == pair[1]),
+            "{stops:?}"
+        );
+
+        headless.focus(session_list_id());
+        headless.render();
+        assert_eq!(selection(&headless), Some(0), "focus is always visible");
+        for (key, expected) in [
+            (egui::Key::ArrowDown, 1),
+            (egui::Key::End, 59),
+            (egui::Key::ArrowUp, 58),
+            (egui::Key::End, 59),
+            (egui::Key::Home, 0),
+            (egui::Key::PageUp, 0),
+        ] {
+            headless.press_key(key);
+            let output = headless.render();
+            assert_eq!(selection(&headless), Some(expected), "{key:?}");
+            let list = headless.response(session_list_id()).rect;
+            let row = headless.response(session_row_id(expected)).rect;
+            assert!(list.expand(0.5).contains_rect(row), "{key:?}: in view");
+            if expected == 59 {
+                assert!(output_text(&output).contains("Showing the 200 most recent sessions"));
+            }
+        }
+        headless.press_key(egui::Key::PageDown);
+        headless.render();
+        assert!(selection(&headless).unwrap() > 5);
+        assert_eq!(headless.model.workspace_count(), 0);
+        headless.press_key(egui::Key::Enter);
+        headless.pump_until(|model| model.workspace_count() == 1);
+        assert!(!headless.model.is_picker());
+    }
+
+    #[test]
+    fn a_double_click_opens_one_tab_and_a_missing_folder_none() {
+        if isolated("recent_sessions::a_double_click_opens_one_tab_and_a_missing_folder_none") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let folder = fs::canonicalize(temp.path()).unwrap();
+        let mut gone = session(0, SessionProgram::OpenCode, "Gone");
+        gone.directory_state = DirectoryState::Missing;
+        let mut ready = session(1, SessionProgram::OpenCode, "Ready");
+        ready.directory = folder.display().to_string();
+        let mut headless = screen(temp.path(), SIZES[0], sessions(vec![gone, ready]));
+        let row = headless.response(session_row_id(0)).rect;
+        let shown = text_in_rect(&headless.render(), row);
+        assert!(
+            shown.contains("Folder not found") && !shown.contains("main"),
+            "{shown}"
+        );
+        headless.click(session_row_id(0));
+        headless.press_key(egui::Key::Enter);
+        headless.render();
+        assert!(headless.model.is_picker());
+        assert!(!headless.model.start_pending());
+        assert!(headless.model.screen_visible_notices().is_empty());
+
+        let at = headless.response(session_row_id(1)).rect.center();
+        headless.render_events(vec![
+            egui::Event::PointerMoved(at),
+            pointer_button(at, true),
+            pointer_button(at, false),
+            pointer_button(at, true),
+            pointer_button(at, false),
+        ]);
+        headless.pump_until(|model| model.workspace_count() > 0);
+        for _ in 0..5 {
+            headless.render();
+        }
+        assert_eq!(headless.model.workspace_count(), 1);
+    }
+
+    #[test]
+    fn failures_are_named_only_on_the_sessions_side() {
+        if isolated("recent_sessions::failures_are_named_only_on_the_sessions_side") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut partial = five();
+        partial.failures = vec![(SessionProgram::Codex, SourceFailure::UnrecognizedFormat)];
+        let mut nothing = partial.clone();
+        nothing.records.clear();
+        for (list, rows) in [(partial, true), (nothing, false)] {
+            let mut headless = screen(temp.path(), SIZES[0], list);
+            let shown = output_text(&headless.render());
+            assert!(
+                shown.contains("Could not read sessions from Codex"),
+                "{shown}"
+            );
+            assert_eq!(shown.contains("Alpha"), rows);
+            assert!(!shown.contains("No recent sessions"), "{shown}");
+            assert!(headless.model.screen_visible_notices().is_empty());
+            let line = headless.response(picker_control_id("sessions-failed")).rect;
+            if rows {
+                let list = headless.response(session_list_id()).rect;
+                assert!(list.bottom() <= line.top(), "below the rows");
+            }
+        }
+    }
+
+    #[test]
+    fn the_compact_card_shows_one_side_at_a_time() {
+        if isolated("recent_sessions::the_compact_card_shows_one_side_at_a_time") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("child")).unwrap();
+        let mut headless = screen(temp.path(), SIZES[3], five());
+        let shown = output_text(&headless.render());
+        assert!(
+            shown.contains("child") && !shown.contains("Alpha"),
+            "{shown}"
+        );
+        let switch = headless.response(side_switch_id(true)).rect;
+        assert_eq!(switch.height(), 24.0);
+        let host = headless.response(made_app::ui::open_workspace_host_id(HostId::Local));
+        assert!(switch.bottom() <= host.rect.top(), "in the brand row");
+
+        // By keyboard: the arrow moves to the other segment, Enter shows it.
+        headless.focus(side_switch_id(false));
+        headless.press_key(egui::Key::ArrowRight);
+        headless.render();
+        assert_eq!(focused(&headless), Some(side_switch_id(true)));
+        headless.press_key(egui::Key::Enter);
+        let shown = output_text(&headless.render());
+        assert!(
+            shown.contains("Alpha") && !shown.contains("child"),
+            "{shown}"
+        );
+        headless.press_key(egui::Key::Tab);
+        headless.render();
+        assert_eq!(
+            focused(&headless),
+            Some(made_app::ui::open_workspace_host_id(HostId::Local))
+        );
+
+        // No key acts on the hidden side.
+        let folder = headless.model.screen_selection();
+        headless
+            .ctx
+            .memory_mut(|memory| memory.surrender_focus(memory.focused().unwrap()));
+        headless.press_key_with_modifiers(egui::Key::Enter, egui::Modifiers::COMMAND);
+        headless.press_key(egui::Key::ArrowDown);
+        headless.press_key(egui::Key::Backspace);
+        headless.render();
+        assert!(headless.model.is_picker() && !headless.model.start_pending());
+        assert_eq!(headless.model.screen_selection(), folder);
+
+        // The filter and the chosen side survive switching and resizing.
+        headless.focus(session_filter_id());
+        headless.render_events(vec![egui::Event::Text("codex".to_owned())]);
+        headless.click(side_switch_id(false));
+        assert!(output_text(&headless.render()).contains("child"));
+        headless.click(side_switch_id(true));
+        assert!(output_text(&headless.render()).contains("Bravo"));
+        headless.width = 1280.0;
+        headless.height = 800.0;
+        let shown = output_text(&headless.render());
+        assert!(
+            shown.contains("Bravo") && shown.contains("child"),
+            "{shown}"
+        );
+        headless.width = 720.0;
+        headless.height = 480.0;
+        let shown = output_text(&headless.render());
+        assert!(
+            shown.contains("Bravo") && !shown.contains("child"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn six_launch_buttons_fit_the_folder_side() {
+        if isolated("recent_sessions::six_launch_buttons_fit_the_folder_side") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let Some(repo) = repo_with_worktrees(temp.path()) else {
+            return;
+        };
+        for size in [
+            (1280.0, 800.0),
+            (900.0, 600.0),
+            (900.0, 480.0),
+            (1920.0, 1200.0),
+            (720.0, 480.0),
+            (480.0, 480.0),
+        ] {
+            let mut headless = screen(temp.path(), size, five());
+            let kinds: Vec<LaunchKind> = headless
+                .model
+                .open_workspace()
+                .unwrap()
+                .launch_buttons()
+                .iter()
+                .map(|button| button.kind)
+                .collect();
+            assert_eq!(kinds.len(), 6);
+            let rects = |headless: &Headless| -> Vec<egui::Rect> {
+                kinds
+                    .iter()
+                    .map(|kind| headless.response(launch_id(*kind)).rect)
+                    .collect()
+            };
+            let before = rects(&headless);
+            let (left, right) = card(size.0);
+            let right = if size.0 < 900.0 {
+                right
+            } else {
+                (left + right) / 2.0
+            };
+            for (index, rect) in before.iter().enumerate() {
+                assert!(
+                    rect.left() >= left && rect.right() <= right,
+                    "{size:?}: {rect:?}"
+                );
+                assert!(rect.width() >= 24.0 && rect.height() >= 24.0, "{size:?}");
+                assert!(rect.bottom() <= size.1, "{size:?}");
+                assert!(
+                    before[..index].iter().all(|other| !other.intersects(*rect)),
+                    "{size:?}: no overlap"
+                );
+            }
+            let lines = before
+                .iter()
+                .filter(|rect| (rect.top() - before[0].top()).abs() < 0.5)
+                .count();
+            assert!(
+                lines == 6 || lines == 3,
+                "{size:?}: one line or two halves, {lines}"
+            );
+            let tree = headless.response(picker_list_id()).rect;
+            assert!(tree.height() >= 4.0 * 24.0, "{size:?}: {tree:?}");
+
+            // The buttons keep their form in a repository and with its form open.
+            headless
+                .model
+                .screen_navigate(repo.to_str().unwrap())
+                .unwrap();
+            until_git(&mut headless, |open| open.worktrees_shown());
+            let widths = |rects: &[egui::Rect]| -> Vec<f32> {
+                rects.iter().map(|rect| rect.width()).collect()
+            };
+            assert_eq!(rects(&headless), before, "{size:?}: worktrees");
+            headless.model.screen_toggle_new_worktree();
+            headless.render();
+            headless.render();
+            assert_eq!(widths(&rects(&headless)), widths(&before), "{size:?}: form");
+        }
+    }
 }

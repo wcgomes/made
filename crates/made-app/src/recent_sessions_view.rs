@@ -1,0 +1,551 @@
+//! The sessions side of the Open workspace screen: a header with the filter
+//! and Refresh, one row per stored session, and the quiet lines under them.
+
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Sense, Stroke, Ui, UiBuilder,
+};
+use jiff::tz::TimeZone;
+
+use crate::app::AppModel;
+use crate::recent_sessions::{age_text, now_ms, RecentSessions, SessionRow};
+use crate::theme::{self, IconGlyph, Layout, MenuLeading};
+use crate::ui::{mark_leading, middle_ellipsized, picker_control_id};
+
+/// Widest the filter field grows.
+const FILTER_WIDTH: f32 = 200.0;
+/// Height of the quiet lines: the end of a cut list and the failed programs.
+const QUIET_LINE: f32 = 30.0;
+/// Space kept between the parts of a row's lines.
+const PART_GAP: f32 = 12.0;
+/// Most of a row's second line a branch takes.
+const BRANCH_SHARE: f32 = 0.4;
+/// Size of a row's second line.
+const DETAIL_SIZE: f32 = 10.5;
+
+/// The list's single focusable container.
+pub fn session_list_id() -> egui::Id {
+    egui::Id::unique("made-session-list")
+}
+
+/// The filter field.
+pub fn session_filter_id() -> egui::Id {
+    egui::Id::unique("made-session-filter")
+}
+
+/// Stable id for the row at `index` of the filtered list.
+pub fn session_row_id(index: usize) -> egui::Id {
+    egui::Id::unique(("made-session-row", index))
+}
+
+/// Height of one session row.
+pub fn session_row_height(compact: bool) -> f32 {
+    if compact {
+        40.0
+    } else {
+        44.0
+    }
+}
+
+/// What the sessions side asks of the screen.
+#[derive(Default)]
+pub(crate) struct SessionsOutput {
+    /// Open the session in this row.
+    pub open: Option<usize>,
+    /// Escape was used by the filter and must not close the screen.
+    pub escape_used: bool,
+}
+
+/// Lay the side out in `rect` below a header `header` tall. `alone` tells that
+/// the folder side is hidden, so keys nothing else has go to the list.
+pub(crate) fn sessions_side_ui(
+    model: &mut AppModel,
+    ui: &mut Ui,
+    layout: &Layout,
+    rect: egui::Rect,
+    header: f32,
+    alone: bool,
+) -> SessionsOutput {
+    let mut output = SessionsOutput::default();
+    let Some(sessions) = model.screen_sessions_mut() else {
+        return output;
+    };
+    let (head, body) = rect.split_top_bottom_at_y(rect.top() + header);
+    header_ui(sessions, ui, layout, head, &mut output);
+    ui.painter().line_segment(
+        [
+            egui::pos2(head.left(), head.bottom() - 0.5),
+            egui::pos2(head.right(), head.bottom() - 0.5),
+        ],
+        Stroke::new(1.0, theme::BORDER_HEADER),
+    );
+    let pad_x = side_padding(layout);
+    let mut list = body;
+    if let Some(text) = sessions.failure_text() {
+        // In place of the list when nothing else could be read, else at the
+        // bottom of the side.
+        let alone = sessions.is_empty() && sessions.state_text().is_none();
+        let line = if alone {
+            egui::Rect::from_min_size(body.min, egui::vec2(body.width(), QUIET_LINE))
+        } else {
+            let (above, line) = body.split_top_bottom_at_y(body.bottom() - QUIET_LINE);
+            ui.painter().line_segment(
+                [
+                    egui::pos2(line.left(), line.top() + 0.5),
+                    egui::pos2(line.right(), line.top() + 0.5),
+                ],
+                Stroke::new(1.0, theme::BORDER_HEADER),
+            );
+            list = above;
+            line
+        };
+        failure_ui(ui, line, pad_x, &text, &sessions.failure_reasons());
+        if alone {
+            return output;
+        }
+    }
+    let inset = if layout.compact { 6.0 } else { 8.0 };
+    let pad_y = if layout.compact { 2.0 } else { 4.0 };
+    let list = list.shrink2(egui::vec2(inset, pad_y));
+    if let Some(text) = sessions.state_text() {
+        theme::paint_ellipsized_centered(
+            ui.painter(),
+            rect.left() + pad_x,
+            list.top() + 14.0,
+            text.as_str(),
+            FontId::proportional(theme::BODY_SIZE),
+            theme::TEXT_SECONDARY,
+            rect.width() - 2.0 * pad_x,
+        );
+        let line = egui::Rect::from_min_size(list.min, egui::vec2(list.width(), 28.0));
+        let response = ui.interact(line, picker_control_id("sessions-state"), Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.clone()));
+    }
+    list_ui(sessions, ui, layout, list, alone, &mut output);
+    output
+}
+
+fn side_padding(layout: &Layout) -> f32 {
+    if layout.compact {
+        10.0
+    } else {
+        12.0
+    }
+}
+
+fn header_ui(
+    sessions: &mut RecentSessions,
+    ui: &mut Ui,
+    layout: &Layout,
+    rect: egui::Rect,
+    output: &mut SessionsOutput,
+) {
+    let inner = rect.shrink2(egui::vec2(side_padding(layout), 0.0));
+    let title = ui.painter().text(
+        egui::pos2(inner.left(), inner.center().y),
+        Align2::LEFT_CENTER,
+        "Recent sessions",
+        FontId::proportional(theme::BODY_SIZE),
+        theme::TEXT_PRIMARY,
+    );
+    let action = theme::icon_action_extent(layout.button_height);
+    let field_height = if layout.compact { 24.0 } else { 26.0 };
+    let field_right = inner.right() - action - 8.0;
+    let field = egui::Rect::from_min_max(
+        egui::pos2(
+            (field_right - FILTER_WIDTH).max(title.right() + PART_GAP),
+            inner.center().y - field_height / 2.0,
+        ),
+        egui::pos2(field_right, inner.center().y + field_height / 2.0),
+    );
+    filter_ui(sessions, ui, field, output);
+    let mut slot = ui.new_child(
+        UiBuilder::new()
+            .max_rect(egui::Rect::from_center_size(
+                egui::pos2(inner.right() - action / 2.0, inner.center().y),
+                egui::Vec2::splat(action),
+            ))
+            .layout(egui::Layout::left_to_right(Align::Center)),
+    );
+    let refresh = theme::icon_action(
+        &mut slot,
+        picker_control_id("refresh-sessions"),
+        IconGlyph::Refresh,
+        "Refresh sessions",
+        false,
+        layout.button_height,
+        theme::BG_CARD,
+    );
+    if refresh.activated {
+        sessions.refresh();
+    }
+}
+
+fn filter_ui(
+    sessions: &mut RecentSessions,
+    ui: &mut Ui,
+    field: egui::Rect,
+    output: &mut SessionsOutput,
+) {
+    let id = session_filter_id();
+    ui.painter()
+        .rect_filled(field, CornerRadius::same(4), theme::BG_SELECTED);
+    theme::paint_icon(
+        ui.painter(),
+        egui::Rect::from_center_size(
+            egui::pos2(field.left() + 14.0, field.center().y),
+            egui::Vec2::splat(14.0),
+        ),
+        IconGlyph::Search,
+        theme::TEXT_TERTIARY,
+    );
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(field.left() + 26.0, field.top()),
+        egui::pos2(field.right() - 8.0, field.bottom()),
+    );
+    let mut field_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+    );
+    field_ui.spacing_mut().interact_size.y = field.height();
+    let mut draft = sessions.filter().to_owned();
+    let response = egui::TextEdit::singleline(&mut draft)
+        .id(id)
+        .frame(egui::Frame::NONE)
+        .margin(egui::Margin::ZERO)
+        .align(Align2::LEFT_CENTER)
+        .font(FontId::proportional(theme::SECTION_SIZE))
+        .text_color(theme::TEXT_PRIMARY)
+        .hint_text(
+            egui::RichText::new("Filter sessions")
+                .font(FontId::proportional(theme::SECTION_SIZE))
+                .color(theme::TEXT_TERTIARY),
+        )
+        .desired_width(text_rect.width())
+        .clip_text(true)
+        .show(&mut field_ui)
+        .response
+        .response;
+    let (enter, escape) = ui.input(|input| {
+        (
+            input.key_pressed(egui::Key::Enter),
+            input.key_pressed(egui::Key::Escape),
+        )
+    });
+    if response.lost_focus() && escape {
+        output.escape_used = true;
+        if !draft.is_empty() {
+            draft.clear();
+            response.request_focus();
+        }
+    } else if response.lost_focus() && enter {
+        response.request_focus();
+    }
+    sessions.set_filter(&draft);
+    if response.has_focus() {
+        theme::paint_focus_ring(ui, field, CornerRadius::same(4), theme::BG_CARD);
+        // Taken here, or the list would move on with the same key.
+        let down =
+            ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+        if down && !sessions.is_empty() {
+            sessions.select(0);
+            ui.memory_mut(|memory| memory.request_focus(session_list_id()));
+        }
+    }
+    let response = response.on_hover_text("Filter by title, folder, branch or program");
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Filter sessions"));
+}
+
+/// The line that names the programs whose sessions could not be read.
+fn failure_ui(ui: &mut Ui, line: egui::Rect, pad_x: f32, text: &str, reasons: &str) {
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(line.left() + pad_x + 8.0, line.center().y),
+        egui::Vec2::splat(16.0),
+    );
+    theme::paint_icon(ui.painter(), icon, IconGlyph::Warning, theme::WARNING);
+    let left = icon.right() + 6.0;
+    theme::paint_ellipsized_centered(
+        ui.painter(),
+        left,
+        line.center().y,
+        text,
+        FontId::proportional(theme::META_SIZE),
+        theme::TEXT_SECONDARY,
+        line.right() - pad_x - left,
+    );
+    let response = ui.interact(line, picker_control_id("sessions-failed"), Sense::hover());
+    let label = format!("{text}\n{reasons}");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label.clone()));
+    response.on_hover_text(label);
+}
+
+fn list_ui(
+    sessions: &mut RecentSessions,
+    ui: &mut Ui,
+    layout: &Layout,
+    rect: egui::Rect,
+    alone: bool,
+    output: &mut SessionsOutput,
+) {
+    if sessions.is_empty() || rect.height() < 1.0 {
+        return;
+    }
+    let row_height = session_row_height(layout.compact);
+    let focus = session_list_id();
+    ui.memory_mut(|memory| {
+        memory.set_focus_lock_filter(
+            focus,
+            egui::EventFilter {
+                tab: false,
+                horizontal_arrows: false,
+                vertical_arrows: true,
+                escape: false,
+            },
+        );
+    });
+    let response = ui.interact(rect, focus, Sense::click());
+    if response.clicked() {
+        response.request_focus();
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::List, true, "Recent sessions"));
+    if response.has_focus() && sessions.selection().is_none() {
+        // The fill of the selected row is what shows the keyboard is here.
+        sessions.select(0);
+    }
+    if response.has_focus() || (alone && ui.memory(|memory| memory.focused().is_none())) {
+        let page = ((rect.height() / row_height) as isize - 1).max(1);
+        output.open = list_keys(sessions, ui, page);
+    }
+
+    let truncated = sessions.truncated_text();
+    let rows = sessions.len();
+    let content = rows as f32 * row_height + truncated.as_ref().map_or(0.0, |_| QUIET_LINE);
+    let mut offset = sessions
+        .take_scroll_jump()
+        .map(|position| position * row_height);
+    if let Some(row) = sessions.take_reveal() {
+        let at = offset.unwrap_or(sessions.scroll_position() * row_height);
+        let top = row as f32 * row_height;
+        // The last row brings the line under it along.
+        let bottom = if row + 1 == rows {
+            content
+        } else {
+            top + row_height
+        };
+        offset = Some(at.min(top).max(bottom - rect.height()));
+    }
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt("made-session-list")
+        .auto_shrink([false, false])
+        .max_height(rect.height());
+    if let Some(offset) = offset {
+        scroll = scroll
+            .animated(false)
+            .vertical_scroll_offset(offset.clamp(0.0, (content - rect.height()).max(0.0)));
+    }
+    let now = now_ms();
+    let zone = TimeZone::system();
+    let mut clicked = None;
+    let mut list = ui.new_child(UiBuilder::new().max_rect(rect));
+    let shown = scroll.show_viewport(&mut list, |ui, viewport| {
+        ui.set_height(content);
+        let origin = ui.max_rect().min;
+        let width = ui.available_width();
+        let first = (viewport.top() / row_height).max(0.0) as usize;
+        let last = ((viewport.bottom() / row_height).ceil().max(0.0) as usize).min(rows);
+        let selection = sessions.selection();
+        for index in first..last {
+            let Some(row) = sessions.row(index) else {
+                break;
+            };
+            let at = egui::Rect::from_min_size(
+                origin + egui::vec2(0.0, index as f32 * row_height),
+                egui::vec2(width, row_height),
+            );
+            let age = age_text(row.updated_ms, now, &zone);
+            if row_ui(ui, at, index, row, &age, selection == Some(index)) {
+                clicked = Some(index);
+            }
+        }
+        if let Some(text) = &truncated {
+            ui.painter().text(
+                origin + egui::vec2(width / 2.0, rows as f32 * row_height + QUIET_LINE / 2.0),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(theme::META_SIZE),
+                theme::TEXT_TERTIARY,
+            );
+        }
+    });
+    sessions.set_scroll_position(shown.state.clamped_offset().y / row_height);
+    if let Some(index) = clicked {
+        sessions.select(index);
+        ui.memory_mut(|memory| memory.request_focus(focus));
+        output.open = Some(index);
+    }
+}
+
+/// Move the selection with the list's keys. Returns the row Enter opens.
+fn list_keys(sessions: &mut RecentSessions, ui: &Ui, page: isize) -> Option<usize> {
+    let mut open = None;
+    let events = ui.input(|input| input.events.clone());
+    for event in events {
+        let egui::Event::Key {
+            key,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if modifiers.any() {
+            continue;
+        }
+        match key {
+            egui::Key::ArrowDown => sessions.move_selection(1),
+            egui::Key::ArrowUp => sessions.move_selection(-1),
+            egui::Key::PageDown => sessions.move_selection(page),
+            egui::Key::PageUp => sessions.move_selection(-page),
+            egui::Key::Home => sessions.select(0),
+            egui::Key::End => sessions.select(usize::MAX),
+            egui::Key::Enter if !repeat => open = sessions.selection(),
+            _ => {}
+        }
+    }
+    open
+}
+
+/// One session. Returns whether it was clicked.
+fn row_ui(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    index: usize,
+    row: &SessionRow,
+    age: &str,
+    selected: bool,
+) -> bool {
+    let response = ui.interact(rect, session_row_id(index), Sense::CLICK);
+    let problem = row.problem();
+    let hovered = response.hovered();
+    let fill = rect.shrink2(egui::vec2(4.0, 0.0));
+    let color = if selected {
+        theme::BG_SELECTED
+    } else if hovered {
+        theme::BG_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(fill, CornerRadius::same(6), color);
+
+    let mut content = ui.new_child(UiBuilder::new().max_rect(fill));
+    if problem.is_some() {
+        content.multiply_opacity(theme::LAUNCH_DISABLED_OPACITY);
+    }
+    let mark = egui::Rect::from_center_size(
+        egui::pos2(fill.left() + 18.0, fill.center().y),
+        egui::Vec2::splat(16.0),
+    );
+    if let MenuLeading::Image { uri, bytes } = mark_leading(row.tui.descriptor().mark) {
+        egui::Image::from_bytes(uri, bytes).paint_at(&content, mark);
+    }
+    let left = mark.right() + 10.0;
+    let right = fill.right() - 10.0;
+    let title_y = fill.center().y - 8.0;
+    let detail_y = fill.center().y + 9.0;
+    let age = content.painter().layout_no_wrap(
+        age.to_owned(),
+        FontId::proportional(theme::META_SIZE),
+        theme::TEXT_TERTIARY,
+    );
+    let age_left = right - age.size().x;
+    content.painter().galley(
+        egui::pos2(age_left, title_y - age.size().y / 2.0),
+        age,
+        theme::TEXT_TERTIARY,
+    );
+    theme::paint_ellipsized_centered(
+        content.painter(),
+        left,
+        title_y,
+        row.title.as_str(),
+        FontId::proportional(13.0),
+        if selected || hovered {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        },
+        (age_left - PART_GAP - left).max(1.0),
+    );
+    detail_ui(&content, left, right, detail_y, row);
+
+    if hovered && problem.is_none() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let clicked = response.clicked();
+    let description = row.description();
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            problem.is_none(),
+            selected,
+            description.clone(),
+        )
+    });
+    response.on_hover_text(description);
+    clicked
+}
+
+/// The quiet second line: the folder, then the branch or why the session
+/// cannot be opened. The folder gives way first.
+fn detail_ui(ui: &Ui, left: f32, right: f32, y: f32, row: &SessionRow) {
+    const ICON: f32 = 14.0;
+    let color = theme::TEXT_TERTIARY;
+    let folder_font = FontId::monospace(DETAIL_SIZE);
+    let width = right - left;
+    let (text, font, icon, limit) = match (row.problem(), &row.branch) {
+        (Some(problem), _) => (problem, FontId::proportional(DETAIL_SIZE), 0.0, width),
+        (None, Some(branch)) => (
+            branch.as_str(),
+            folder_font.clone(),
+            ICON,
+            width * BRANCH_SHARE - ICON,
+        ),
+        (None, None) => ("", folder_font.clone(), 0.0, 0.0),
+    };
+    let trailing = (!text.is_empty()).then(|| {
+        let natural = ui
+            .painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), color)
+            .size()
+            .x;
+        natural.ceil().min(limit)
+    });
+    let reserved = trailing.map_or(0.0, |text| PART_GAP + icon + text);
+    let folder_width = (width - reserved).max(1.0);
+    let folder = theme::paint_ellipsized_centered(
+        ui.painter(),
+        left,
+        y,
+        middle_ellipsized(ui, &row.folder, &folder_font, folder_width),
+        folder_font,
+        color,
+        folder_width,
+    );
+    let Some(trailing) = trailing else {
+        return;
+    };
+    let mut x = left + folder.size().x + PART_GAP;
+    if icon > 0.0 {
+        theme::paint_icon(
+            ui.painter(),
+            egui::Rect::from_center_size(egui::pos2(x + 5.0, y), egui::Vec2::splat(10.0)),
+            IconGlyph::Branch,
+            color,
+        );
+        x += icon;
+    }
+    theme::paint_ellipsized_centered(ui.painter(), x, y, text, font, color, trailing + 1.0);
+}

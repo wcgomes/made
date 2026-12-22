@@ -3635,6 +3635,8 @@ struct Screen {
     rows: (RowsKey, Arc<Vec<ScreenRow>>),
     picker_key: Option<(u64, u64, Option<usize>, PathBuf)>,
     sessions: RecentSessions,
+    /// The compact layout shows the sessions side instead of the folder side.
+    sessions_shown: bool,
     /// The answer of a local session read.
     session_read: Option<Receiver<SessionList>>,
     /// The session whose folder and program the server is checking.
@@ -3802,6 +3804,7 @@ impl AppModel {
                 rows: (None, Arc::new(Vec::new())),
                 picker_key: None,
                 sessions: RecentSessions::new(self.integrations),
+                sessions_shown: false,
                 session_read: None,
                 resuming: None,
             });
@@ -4701,6 +4704,20 @@ impl AppModel {
     /// The sessions side, to filter, select in or refresh it.
     pub fn screen_sessions_mut(&mut self) -> Option<&mut RecentSessions> {
         self.screen.as_mut().map(|screen| &mut screen.sessions)
+    }
+
+    /// Whether the compact layout shows the sessions side.
+    pub fn screen_sessions_shown(&self) -> bool {
+        self.screen
+            .as_ref()
+            .is_some_and(|screen| screen.sessions_shown)
+    }
+
+    /// Choose the side the compact layout shows.
+    pub fn screen_show_sessions(&mut self, shown: bool) {
+        if let Some(screen) = self.screen.as_mut() {
+            screen.sessions_shown = shown;
+        }
     }
 
     /// Open the session in row `index`: select the tab known to have it, else

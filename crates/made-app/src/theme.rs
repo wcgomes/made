@@ -1344,6 +1344,12 @@ pub enum IconGlyph {
     Maximize,
     /// Two overlapping squares: restore a maximized window.
     Restore,
+    /// Magnifier: a field that filters a list.
+    Search,
+    /// Small branch with three nodes, for a quiet line of text.
+    Branch,
+    /// Triangle with a mark: part of a list could not be read.
+    Warning,
 }
 
 /// Linked-worktree mark beside the worktree name. Not the source-control toggle.
@@ -1836,6 +1842,30 @@ fn paint_icon_with(
             painter.rect_stroke(screen, CornerRadius::same(2), stroke, StrokeKind::Middle);
             line(vec![point(0.0, 3.5), point(0.0, 5.75)]);
             line(vec![point(-3.5, 5.75), point(3.5, 5.75)]);
+        }
+        IconGlyph::Search => {
+            painter.circle_stroke(point(-1.0, -1.0), 3.25, Stroke::new(1.25, color));
+            painter.line_segment(
+                [point(1.75, 1.75), point(4.5, 4.5)],
+                Stroke::new(1.25, color),
+            );
+        }
+        IconGlyph::Branch => {
+            let thin = Stroke::new(1.0, color);
+            painter.line_segment([point(-2.5, -1.75), point(-2.5, 1.75)], thin);
+            painter.line_segment([point(-2.5, 1.0), point(1.5, 0.0)], thin);
+            for (x, y) in [(-2.5, -3.25), (-2.5, 3.25), (2.75, -1.0)] {
+                painter.circle_stroke(point(x, y), 1.0, thin);
+            }
+        }
+        IconGlyph::Warning => {
+            let thin = Stroke::new(1.25, color);
+            painter.add(egui::Shape::closed_line(
+                vec![point(0.0, -4.75), point(5.25, 4.5), point(-5.25, 4.5)],
+                thin,
+            ));
+            painter.line_segment([point(0.0, -1.5), point(0.0, 1.25)], thin);
+            painter.circle_filled(point(0.0, 2.9), 0.7, color);
         }
         IconGlyph::GitRepository => {
             // The source-control branch with hollow rings and no change tint.
@@ -2365,8 +2395,11 @@ pub fn launch_button_colors(hovered: bool, pressed: bool) -> (Color32, Color32) 
 pub const LAUNCH_DISABLED_OPACITY: f32 = 0.45;
 
 /// Width of a launch button with `label` at `height` (26 wide, 24 compact).
-pub fn launch_button_width(ui: &Ui, label: &str, height: f32) -> f32 {
+pub fn launch_button_width(ui: &Ui, label: &str, height: f32, icon_only: bool) -> f32 {
     let (left, right) = launch_button_padding(height);
+    if icon_only {
+        return left + 16.0 + left;
+    }
     let text = ui
         .painter()
         .layout_no_wrap(
@@ -2377,6 +2410,12 @@ pub fn launch_button_width(ui: &Ui, label: &str, height: f32) -> f32 {
         .size()
         .x;
     left + 16.0 + 6.0 + text + right
+}
+
+/// The label of a launch button and whether only its icon is painted.
+pub(crate) struct LaunchLabel<'a> {
+    pub text: &'a str,
+    pub icon_only: bool,
 }
 
 fn launch_button_padding(height: f32) -> (f32, f32) {
@@ -2390,17 +2429,21 @@ fn launch_button_padding(height: f32) -> (f32, f32) {
 /// One Open workspace launch button: radius 6, `height` tall, a 16px leading
 /// mark and a label, painted with [`launch_button_colors`] and the 2px gap
 /// plus 1.5px `FOCUS` ring on keyboard focus. A disabled button keeps the shape
-/// at reduced opacity and shows `tooltip` as the reason.
+/// at reduced opacity and shows `tooltip` as the reason. An `icon_only` button
+/// leaves its label to the tooltip and the accessible name.
 pub(crate) fn launch_action(
     ui: &mut Ui,
     id: egui::Id,
     leading: MenuLeading,
-    label: &str,
+    LaunchLabel {
+        text: label,
+        icon_only,
+    }: LaunchLabel<'_>,
     height: f32,
     enabled: bool,
     tooltip: &str,
 ) -> ActionResponse {
-    let width = launch_button_width(ui, label, height);
+    let width = launch_button_width(ui, label, height, icon_only);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     // A disabled button stays a Tab stop so its reason is reachable from the
     // keyboard; it never activates.
@@ -2434,17 +2477,19 @@ pub(crate) fn launch_action(
                 .paint_at(ui, icon_rect);
         }
     }
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label.to_owned(), FontId::proportional(BUTTON_SIZE), text);
-    ui.painter().galley(
-        egui::pos2(
-            icon_rect.right() + 6.0,
-            menu_label_origin_y(&galley, rect.center().y),
-        ),
-        galley,
-        text,
-    );
+    if !icon_only {
+        let galley =
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), FontId::proportional(BUTTON_SIZE), text);
+        ui.painter().galley(
+            egui::pos2(
+                icon_rect.right() + 6.0,
+                menu_label_origin_y(&galley, rect.center().y),
+            ),
+            galley,
+            text,
+        );
+    }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

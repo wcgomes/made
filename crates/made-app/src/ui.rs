@@ -242,6 +242,8 @@ enum ScreenCommand {
     Expand,
     Collapse,
     ToggleSelected,
+    ShowSessions(bool),
+    OpenSession(usize),
     SaveForm,
     CancelForm,
     Removal(bool),
@@ -252,6 +254,11 @@ enum ScreenCommand {
     DismissFailure,
     DismissNotice(crate::app::ScreenNotice),
     Close,
+}
+
+/// Set for one frame when a text field used Escape itself.
+fn field_escape_id() -> egui::Id {
+    egui::Id::unique("made-field-escape")
 }
 
 fn address_draft_id() -> egui::Id {
@@ -419,7 +426,7 @@ fn counts_summary(counts: &crate::open_workspace::CountsState) -> Option<String>
 }
 
 /// Middle-ellipsize `text` to fit `width` in `font`.
-fn middle_ellipsized(ui: &Ui, text: &str, font: &FontId, width: f32) -> String {
+pub(crate) fn middle_ellipsized(ui: &Ui, text: &str, font: &FontId, width: f32) -> String {
     let full = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT_PRIMARY)
@@ -483,6 +490,11 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
     let brand = egui::Rect::from_min_size(card.min, egui::vec2(card.width(), brand_height));
     theme::paint_glass_card_header(ui, brand, layout, native_backdrop_applied);
     theme::paint_card_border(ui, card, layout);
+    // The compact layout has room for one side; its switch comes first in the
+    // Tab order.
+    let switch = compact.then(|| side_switch_ui(model, ui, brand, &mut command));
+    let sessions_shown = !compact || model.screen_sessions_shown();
+    let folder_shown = !compact || !sessions_shown;
 
     // Host bar.
     let host_pad_y = if compact { 6.0 } else { 8.0 };
@@ -506,9 +518,6 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
     );
     body_ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
-    let (target_row, launch_gap, button_row, launch_top, launch_bottom) =
-        launch_area_metrics(compact);
-    let launch_height = launch_top + target_row + launch_gap + button_row + launch_bottom + 1.0;
     let worktrees_shown = model
         .open_workspace()
         .is_some_and(crate::open_workspace::OpenWorkspace::worktrees_shown);
@@ -522,9 +531,35 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
     let min_tree = 4.0 * OPEN_WORKSPACE_ROW_HEIGHT + 2.0 * tree_pad;
     let form_height = new_worktree_form_height(model);
     let min_rows = if form_height > 0.0 { 1.0 } else { 2.0 };
+    let side_width = if compact {
+        body.width()
+    } else {
+        (body.width() / 2.0).floor()
+    };
+    // Least height of everything above the launch bar with the worktree list
+    // and the New worktree form open, whatever is shown now.
+    let busiest = toolbar_height
+        + min_tree
+        + 1.0
+        + wt_head
+        + wt_pad
+        + NEW_WORKTREE_FORM_HEIGHT
+        + OPEN_WORKSPACE_ROW_HEIGHT
+        + 1.0;
+    let launch_form = launch_form(
+        model,
+        ui,
+        compact,
+        side_width - 2.0 * pad_x,
+        body.height() - busiest,
+    );
+    let launch_height = launch_form.height(compact);
+    let notices = screen_notices(model);
+    let notices_height = notices_height(layout, &notices);
 
-    // Transient panels above the folder area: form, removal, prompt, report.
+    // Transient panels above the sides: form, removal, prompt, report.
     let panels_budget = (body.height()
+        - notices_height
         - launch_height
         - toolbar_height
         - min_tree
@@ -543,57 +578,207 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
             screen_panels(model, ui, layout, selected_host, &mut command);
         });
 
-    toolbar_ui(
-        model,
-        &mut body_ui,
-        layout,
-        toolbar_height,
-        pad_x,
-        &mut command,
+    if !notices.is_empty() {
+        notices_ui(&mut body_ui, layout, pad_x, &notices, &mut command);
+        body_ui.add_space(NOTICE_GAP);
+        separator(ui, body_ui.cursor().top());
+    }
+
+    let sides = egui::Rect::from_min_max(
+        egui::pos2(body.left(), body_ui.cursor().top().min(body.bottom())),
+        body.max,
     );
-    let remaining = body_ui.available_height();
-    let wt_rows_space = if worktrees_shown {
-        let natural = worktree_count as f32 * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0);
-        let max = (remaining - launch_height - min_tree - 1.0 - wt_head - wt_pad - form_height)
-            .max(min_rows * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0));
-        natural
-            .min(max)
-            .min(6.0 * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0))
+    let (folder_side, sessions_side) = if compact {
+        (sides, sides)
     } else {
-        0.0
+        sides.split_left_right_at_x(sides.left() + side_width)
     };
-    let wt_height = if worktrees_shown {
-        1.0 + wt_head + wt_pad + form_height + wt_rows_space
-    } else {
-        0.0
-    };
-    let tree_height = (remaining - launch_height - wt_height).max(OPEN_WORKSPACE_ROW_HEIGHT);
-    folder_area_ui(
-        model,
-        &mut body_ui,
-        layout,
-        tree_height,
-        tree_pad,
-        &mut command,
-    );
-    if worktrees_shown {
-        worktrees_ui(
+    if folder_shown {
+        let mut side = ui.new_child(
+            UiBuilder::new()
+                .max_rect(folder_side)
+                .layout(egui::Layout::top_down(Align::Min)),
+        );
+        side.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        toolbar_ui(
             model,
-            &mut body_ui,
+            &mut side,
             layout,
-            wt_head,
-            form_height,
-            wt_rows_space,
+            toolbar_height,
+            pad_x,
             &mut command,
         );
+        let remaining = side.available_height();
+        let wt_rows_space = if worktrees_shown {
+            let natural = worktree_count as f32 * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0);
+            let max = (remaining - launch_height - min_tree - 1.0 - wt_head - wt_pad - form_height)
+                .max(min_rows * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0));
+            natural
+                .min(max)
+                .min(6.0 * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0))
+        } else {
+            0.0
+        };
+        let wt_height = if worktrees_shown {
+            1.0 + wt_head + wt_pad + form_height + wt_rows_space
+        } else {
+            0.0
+        };
+        let tree_height = (remaining - launch_height - wt_height).max(OPEN_WORKSPACE_ROW_HEIGHT);
+        folder_area_ui(
+            model,
+            &mut side,
+            layout,
+            tree_height,
+            tree_pad,
+            &mut command,
+        );
+        if worktrees_shown {
+            worktrees_ui(
+                model,
+                &mut side,
+                layout,
+                wt_head,
+                form_height,
+                wt_rows_space,
+                &mut command,
+            );
+        }
+        launch_bar_ui(model, &mut side, layout, pad_x, launch_form, &mut command);
     }
-    launch_bar_ui(model, &mut body_ui, layout, pad_x, &mut command);
+    if sessions_shown {
+        let output = crate::recent_sessions_view::sessions_side_ui(
+            model,
+            ui,
+            layout,
+            sessions_side,
+            toolbar_height,
+            !folder_shown,
+        );
+        if output.escape_used {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(field_escape_id(), true));
+        }
+        if let (None, Some(index)) = (&command, output.open) {
+            command = Some(ScreenCommand::OpenSession(index));
+        }
+    }
+    if !compact {
+        ui.painter().line_segment(
+            [
+                egui::pos2(sessions_side.left() + 0.5, sides.top()),
+                egui::pos2(sessions_side.left() + 0.5, sides.bottom()),
+            ],
+            Stroke::new(1.0, theme::BORDER_HEADER),
+        );
+    }
 
     // Brand row controls last: Close ends the Tab order.
-    brand_row_ui(ui, layout, brand, pad_x, &mut command);
+    brand_row_ui(ui, layout, brand, pad_x, switch, &mut command);
 
-    screen_keyboard(model, ui, &mut command);
+    screen_keyboard(model, ui, folder_shown, &mut command);
     apply_screen_command(model, ui, command);
+}
+
+/// Stable id for a segment of the compact layout's switch between the folder
+/// side and the sessions side.
+pub fn side_switch_id(sessions: bool) -> egui::Id {
+    egui::Id::unique(("made-side-switch", sessions))
+}
+
+/// The compact layout's switch, centered in the brand row. Returns its place.
+fn side_switch_ui(
+    model: &AppModel,
+    ui: &mut Ui,
+    brand: egui::Rect,
+    command: &mut Option<ScreenCommand>,
+) -> egui::Rect {
+    const HEIGHT: f32 = 24.0;
+    const PAD: f32 = 14.0;
+    let font = FontId::proportional(theme::BODY_SIZE);
+    let segments = [(false, "Folder"), (true, "Recent sessions")];
+    let widths = segments.map(|(_, label)| {
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), font.clone(), theme::TEXT_PRIMARY)
+            .size()
+            .x
+            .ceil()
+            + 2.0 * PAD
+    });
+    let switch = egui::Rect::from_center_size(
+        brand.center().round(),
+        egui::vec2(widths[0] + widths[1], HEIGHT),
+    );
+    let step = ui.input(|input| {
+        (
+            input.key_pressed(egui::Key::ArrowLeft),
+            input.key_pressed(egui::Key::ArrowRight),
+        )
+    });
+    for (sessions, _) in segments {
+        let toward = if sessions { step.0 } else { step.1 };
+        ui.memory_mut(|memory| {
+            if toward && memory.has_focus(side_switch_id(sessions)) {
+                memory.request_focus(side_switch_id(!sessions));
+            }
+        });
+    }
+    let shown = model.screen_sessions_shown();
+    let mut left = switch.left();
+    for ((sessions, label), width) in segments.into_iter().zip(widths) {
+        let id = side_switch_id(sessions);
+        let rect =
+            egui::Rect::from_min_size(egui::pos2(left, switch.top()), egui::vec2(width, HEIGHT));
+        left += width;
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    tab: false,
+                    horizontal_arrows: true,
+                    vertical_arrows: false,
+                    escape: false,
+                },
+            );
+        });
+        let response = ui.interact(rect, id, Sense::click());
+        let selected = shown == sessions;
+        let fill = if selected {
+            theme::BG_SELECTED
+        } else if response.hovered() {
+            theme::BG_HOVER
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            font.clone(),
+            if selected || response.hovered() {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            },
+        );
+        response
+            .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+        if response.has_focus() {
+            theme::paint_focus_ring(ui, rect, CornerRadius::same(6), theme::BG_CARD);
+        }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let keyboard = response.has_focus()
+            && ui.input(|input| {
+                input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+            });
+        if response.clicked() || keyboard {
+            *command = Some(ScreenCommand::ShowSessions(sessions));
+        }
+    }
+    switch
 }
 
 fn brand_row_ui(
@@ -601,6 +786,7 @@ fn brand_row_ui(
     layout: &Layout,
     rect: egui::Rect,
     pad_x: f32,
+    switch: Option<egui::Rect>,
     command: &mut Option<ScreenCommand>,
 ) {
     let mut row = ui.new_child(
@@ -614,13 +800,18 @@ fn brand_row_ui(
     row.spacing_mut().item_spacing.x = 8.0;
     theme::wordmark_brand(&mut row);
     row.label(theme::micro(APP_VERSION));
-    let (divider, _) = row.allocate_exact_size(egui::vec2(1.0, 14.0), Sense::hover());
-    row.painter().rect_filled(divider, 0.0, theme::BORDER);
-    row.label(
-        RichText::new("Open workspace")
-            .font(FontId::proportional(13.0))
-            .color(theme::TEXT_PRIMARY),
+    let title = row.painter().layout_no_wrap(
+        "Open workspace".to_owned(),
+        FontId::proportional(13.0),
+        theme::TEXT_PRIMARY,
     );
+    // The title gives way to the switch.
+    let title_right = row.cursor().left() + 1.0 + 8.0 + title.size().x + 12.0;
+    if switch.is_none_or(|switch| title_right <= switch.left()) {
+        let (divider, _) = row.allocate_exact_size(egui::vec2(1.0, 14.0), Sense::hover());
+        row.painter().rect_filled(divider, 0.0, theme::BORDER);
+        row.label(title);
+    }
     row.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let close = theme::icon_action(
@@ -1456,7 +1647,7 @@ fn toolbar_ui(
         draft = target.clone();
         model.screen_clear_address_error();
         bar.ctx()
-            .data_mut(|data| data.insert_temp(egui::Id::unique("made-address-escape"), true));
+            .data_mut(|data| data.insert_temp(field_escape_id(), true));
     }
     bar.ctx()
         .data_mut(|data| data.insert_temp(address_draft_id(), draft));
@@ -1492,6 +1683,138 @@ fn toolbar_ui(
     );
 }
 
+/// Space above each notice, and below the last one of the notice line.
+const NOTICE_GAP: f32 = 6.0;
+
+/// One line of the screen's notices.
+struct ScreenNoticeLine {
+    fill: Color32,
+    tone: Color32,
+    text: String,
+    dismiss: Option<NoticeDismiss>,
+}
+
+impl ScreenNoticeLine {
+    fn error(text: String, dismiss: NoticeDismiss) -> Self {
+        Self {
+            fill: theme::ERROR_TINT,
+            tone: theme::ERROR,
+            text,
+            dismiss: Some(dismiss),
+        }
+    }
+
+    /// A notice line never renders empty.
+    fn has_text(&self) -> bool {
+        !self.text.trim().is_empty()
+    }
+}
+
+/// A folder of this computer that could not be listed, which its tree tells.
+fn local_tree_notice(model: &AppModel) -> Option<(crate::app::ScreenNotice, String)> {
+    let local = model
+        .open_workspace()
+        .is_some_and(|open| open.selected_host() == crate::open_workspace::HostId::Local);
+    model
+        .screen_visible_notices()
+        .into_iter()
+        .find(|(kind, _)| local && *kind == crate::app::ScreenNotice::Tree)
+}
+
+/// The notice line above both sides: what failed on the host, in the address
+/// bar or in a launch.
+fn screen_notices(model: &mut AppModel) -> Vec<ScreenNoticeLine> {
+    let mut notices = Vec::new();
+    if let Some(failure) = model.screen_connection_failure() {
+        notices.push(ScreenNoticeLine::error(
+            sanitize_display(failure, 600),
+            NoticeDismiss::Failure,
+        ));
+    }
+    if let Some((tested, report)) = model.screen_test_report() {
+        let report = sanitize_display(report, 600);
+        let name = model
+            .screen_hosts()
+            .into_iter()
+            .find(|host| host.id == crate::open_workspace::HostId::Ssh(tested))
+            .map(|host| sanitize_display(&host.name, 128))
+            .unwrap_or_default();
+        notices.push(ScreenNoticeLine::error(
+            if name.is_empty() {
+                report
+            } else {
+                format!("{name}: {report}")
+            },
+            NoticeDismiss::Report,
+        ));
+    }
+    let in_tree = local_tree_notice(model).map(|(kind, _)| kind);
+    for (kind, text) in model.screen_visible_notices() {
+        if in_tree == Some(kind) {
+            continue;
+        }
+        let text = match kind {
+            crate::app::ScreenNotice::Address => format!(
+                "{} · Press Esc to restore {}.",
+                text,
+                sanitize_display(&picker_current_target(model).unwrap_or_default(), 300)
+            ),
+            _ => sanitize_display(&text, 600),
+        };
+        notices.push(ScreenNoticeLine::error(text, NoticeDismiss::Notice(kind)));
+    }
+    notices.retain(ScreenNoticeLine::has_text);
+    notices
+}
+
+fn notice_height(layout: &Layout) -> f32 {
+    if layout.compact {
+        26.0
+    } else {
+        30.0
+    }
+}
+
+/// Height of the notice line with its gaps; nothing without notices.
+fn notices_height(layout: &Layout, notices: &[ScreenNoticeLine]) -> f32 {
+    if notices.is_empty() {
+        0.0
+    } else {
+        notices.len() as f32 * (NOTICE_GAP + notice_height(layout)) + NOTICE_GAP
+    }
+}
+
+fn notices_ui(
+    ui: &mut Ui,
+    layout: &Layout,
+    pad_x: f32,
+    notices: &[ScreenNoticeLine],
+    command: &mut Option<ScreenCommand>,
+) {
+    for notice in notices {
+        ui.add_space(NOTICE_GAP);
+        let area = ui.available_rect_before_wrap();
+        let mut strip = ui.new_child(
+            UiBuilder::new()
+                .max_rect(area.shrink2(egui::vec2(pad_x, 0.0)))
+                .layout(egui::Layout::top_down(Align::Min)),
+        );
+        let id = notice.dismiss.map(NoticeDismiss::id);
+        if notice_strip(
+            &mut strip,
+            layout,
+            notice.fill,
+            notice.tone,
+            &notice.text,
+            &notice.text,
+            id,
+        ) {
+            *command = notice.dismiss.map(NoticeDismiss::command);
+        }
+        ui.add_space(notice_height(layout));
+    }
+}
+
 fn folder_area_ui(
     model: &mut AppModel,
     ui: &mut Ui,
@@ -1509,47 +1832,12 @@ fn folder_area_ui(
     );
     area_ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
     let pad_x = if layout.compact { 10.0 } else { 12.0 };
-    // Fill, tone, text, tooltip and the dismiss control with its command.
-    let mut notices: Vec<(Color32, Color32, String, String, Option<NoticeDismiss>)> = Vec::new();
-    let mut error = |text: String, dismiss: NoticeDismiss| {
-        notices.push((
-            theme::ERROR_TINT,
-            theme::ERROR,
-            text.clone(),
-            text,
-            Some(dismiss),
+    let mut notices = Vec::new();
+    if let Some((_, text)) = local_tree_notice(model) {
+        notices.push(ScreenNoticeLine::error(
+            sanitize_display(&text, 600),
+            NoticeDismiss::Notice(crate::app::ScreenNotice::Tree),
         ));
-    };
-    if let Some(failure) = model.screen_connection_failure() {
-        error(sanitize_display(failure, 600), NoticeDismiss::Failure);
-    }
-    if let Some((tested, report)) = model.screen_test_report() {
-        let name = model
-            .screen_hosts()
-            .into_iter()
-            .find(|host| host.id == crate::open_workspace::HostId::Ssh(tested))
-            .map(|host| sanitize_display(&host.name, 128))
-            .unwrap_or_default();
-        let report = sanitize_display(report, 600);
-        error(
-            if name.is_empty() {
-                report
-            } else {
-                format!("{name}: {report}")
-            },
-            NoticeDismiss::Report,
-        );
-    }
-    for (kind, text) in model.screen_visible_notices() {
-        let text = match kind {
-            crate::app::ScreenNotice::Address => format!(
-                "{} · Press Esc to restore {}.",
-                text,
-                sanitize_display(&picker_current_target(model).unwrap_or_default(), 300)
-            ),
-            _ => sanitize_display(&text, 600),
-        };
-        error(text, NoticeDismiss::Notice(kind));
     }
     let truncated = model.screen_truncated();
     if truncated > 0 {
@@ -1568,34 +1856,15 @@ fn folder_area_ui(
                 crate::workspace_picker::MAX_PICKER_ENTRIES
             )
         };
-        notices.push((
-            theme::WARNING_TINT,
-            theme::WARNING,
-            text.clone(),
+        notices.push(ScreenNoticeLine {
+            fill: theme::WARNING_TINT,
+            tone: theme::WARNING,
             text,
-            None,
-        ));
+            dismiss: None,
+        });
     }
-    // A notice line never renders empty.
-    notices.retain(|(_, _, text, ..)| !text.trim().is_empty());
-    for (fill, tone, text, tooltip, dismiss) in &notices {
-        area_ui.add_space(6.0);
-        let mut strip = area_ui.new_child(
-            UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(
-                    egui::pos2(area.left() + pad_x, area_ui.cursor().top()),
-                    egui::pos2(area.right() - pad_x, area.bottom()),
-                ))
-                .layout(egui::Layout::top_down(Align::Min)),
-        );
-        let id = dismiss.map(NoticeDismiss::id);
-        if notice_strip(&mut strip, layout, *fill, *tone, text, tooltip, id) {
-            if let Some(dismiss) = dismiss {
-                *command = Some(dismiss.command());
-            }
-        }
-        area_ui.add_space(strip.min_rect().height());
-    }
+    notices.retain(ScreenNoticeLine::has_text);
+    notices_ui(&mut area_ui, layout, pad_x, &notices, command);
     let list_rect = egui::Rect::from_min_max(
         egui::pos2(
             area.left() + (if layout.compact { 6.0 } else { 8.0 }),
@@ -2197,13 +2466,16 @@ fn worktrees_ui(
     }
 }
 
+/// Height of the New worktree form without a reason line.
+const NEW_WORKTREE_FORM_HEIGHT: f32 = 106.0;
+
 /// The New worktree form's height inside the Worktrees section, 0 when it is
 /// closed: a row of fields, a row with the path and the actions, and a reason
 /// line under the name when it is refused.
 fn new_worktree_form_height(model: &mut AppModel) -> f32 {
     match model.worktree_create() {
         Some(create) if create.is_open() => {
-            106.0
+            NEW_WORKTREE_FORM_HEIGHT
                 + if create.name_problem().is_some() {
                     16.0
                 } else {
@@ -2461,16 +2733,79 @@ const NEW_WORKTREE_BASE_WIDTH: f32 = 220.0;
 /// The height of the New worktree `Branch` field and `From` control.
 const NEW_WORKTREE_FIELD_HEIGHT: f32 = 26.0;
 
+/// Space between launch buttons and between their lines.
+const LAUNCH_BUTTON_GAP: f32 = 6.0;
+
+/// How the launch buttons share the footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchForm {
+    /// All on one line.
+    Line,
+    /// On two lines, with this many on the first.
+    TwoLines(usize),
+    /// On one line, the programs as icons.
+    Icons,
+}
+
+impl LaunchForm {
+    fn height(self, compact: bool) -> f32 {
+        let (target_row, gap, button_row, top, bottom) = launch_area_metrics(compact);
+        let second = match self {
+            Self::TwoLines(_) => LAUNCH_BUTTON_GAP + button_row,
+            Self::Line | Self::Icons => 0.0,
+        };
+        1.0 + top + target_row + gap + button_row + second + bottom
+    }
+
+    /// Whether the button of `kind` shows only its icon.
+    fn hides_label(self, kind: crate::open_workspace::LaunchKind) -> bool {
+        self == Self::Icons && kind != crate::open_workspace::LaunchKind::Terminal
+    }
+}
+
+/// The form for a footer `width` wide that can be `room` tall. It follows from
+/// the window and the detected programs alone, so the buttons keep it while
+/// the user browses.
+fn launch_form(model: &AppModel, ui: &Ui, compact: bool, width: f32, room: f32) -> LaunchForm {
+    let (_, _, button_row, _, _) = launch_area_metrics(compact);
+    let widths: Vec<f32> = model
+        .open_workspace()
+        .map(|open| open.launch_buttons())
+        .unwrap_or_default()
+        .iter()
+        .map(|button| theme::launch_button_width(ui, button.kind.label(), button_row, false))
+        .collect();
+    let fits = |line: &[f32]| launch_line_width(line) <= width;
+    if fits(&widths) {
+        return LaunchForm::Line;
+    }
+    let half = widths.len().div_ceil(2);
+    let first = (half..widths.len()).find(|first| fits(&widths[*first..]));
+    match first {
+        Some(first)
+            if fits(&widths[..first]) && LaunchForm::TwoLines(first).height(compact) <= room =>
+        {
+            LaunchForm::TwoLines(first)
+        }
+        _ => LaunchForm::Icons,
+    }
+}
+
+fn launch_line_width(widths: &[f32]) -> f32 {
+    widths.iter().sum::<f32>() + LAUNCH_BUTTON_GAP * widths.len().saturating_sub(1) as f32
+}
+
 fn launch_bar_ui(
     model: &mut AppModel,
     ui: &mut Ui,
     layout: &Layout,
     pad_x: f32,
+    form: LaunchForm,
     command: &mut Option<ScreenCommand>,
 ) {
     let compact = layout.compact;
-    let (target_row, gap, button_row, top, bottom) = launch_area_metrics(compact);
-    let height = 1.0 + top + target_row + gap + button_row + bottom;
+    let (target_row, gap, button_row, top, _) = launch_area_metrics(compact);
+    let height = form.height(compact);
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
     ui.painter().line_segment(
@@ -2609,30 +2944,6 @@ fn launch_bar_ui(
         }
     }
 
-    // Button row: centered in the footer, Terminal first; the path never
-    // moves it.
-    let labels: Vec<(crate::open_workspace::LaunchButton, f32)> = buttons
-        .iter()
-        .map(|button| {
-            (
-                *button,
-                theme::launch_button_width(ui, button.kind.label(), button_row),
-            )
-        })
-        .collect();
-    let total: f32 = labels.iter().map(|(_, width)| width).sum::<f32>()
-        + 6.0 * labels.len().saturating_sub(1) as f32;
-    let inner_left = rect.left() + pad_x;
-    let left = ((rect.center().x - total / 2.0).round()).max(inner_left);
-    let mut row = ui.new_child(
-        UiBuilder::new()
-            .max_rect(egui::Rect::from_min_size(
-                egui::pos2(left, target_rect.bottom() + gap),
-                egui::vec2((rect.right() - pad_x - left).max(total), button_row),
-            ))
-            .layout(egui::Layout::left_to_right(Align::Center)),
-    );
-    row.spacing_mut().item_spacing.x = 6.0;
     let ids: Vec<egui::Id> = buttons
         .iter()
         .map(|button| launch_button_id(button.kind))
@@ -2654,61 +2965,114 @@ fn launch_bar_ui(
                 .memory_mut(|memory| memory.request_focus(ids[next]));
         }
     }
-    for (button, _) in labels {
-        let id = launch_button_id(button.kind);
-        row.memory_mut(|memory| {
-            memory.set_focus_lock_filter(
-                id,
-                egui::EventFilter {
-                    tab: false,
-                    horizontal_arrows: true,
-                    vertical_arrows: false,
-                    escape: false,
-                },
-            );
-        });
-        let leading = match button.kind {
-            crate::open_workspace::LaunchKind::Terminal => {
-                theme::MenuLeading::Glyph(theme::IconGlyph::Terminal)
-            }
-            crate::open_workspace::LaunchKind::Tui(tui) => mark_leading(tui.descriptor().mark),
-        };
-        let tooltip = match (button.disabled_reason, &path) {
-            (Some(reason), _) => reason.to_owned(),
-            (None, Some(path)) => {
-                let base = format!("Open {} in {}", button.kind.label(), path);
-                if button.kind == crate::open_workspace::LaunchKind::Terminal {
-                    format!("{base} (Cmd/Ctrl+Enter)")
-                } else {
-                    base
-                }
-            }
-            (None, None) => button.kind.label().to_owned(),
-        };
-        let action = theme::launch_action(
-            &mut row,
-            id,
-            leading,
-            button.kind.label(),
-            button_row,
-            button.enabled,
-            &tooltip,
+    // Button lines: centered in the footer, Terminal first; the path never
+    // moves them.
+    let split = match form {
+        LaunchForm::TwoLines(first) => first.min(buttons.len()),
+        LaunchForm::Line | LaunchForm::Icons => buttons.len(),
+    };
+    let (first, second) = buttons.split_at(split);
+    let mut line_top = target_rect.bottom() + gap;
+    for line in [first, second] {
+        let widths: Vec<f32> = line
+            .iter()
+            .map(|button| {
+                theme::launch_button_width(
+                    ui,
+                    button.kind.label(),
+                    button_row,
+                    form.hides_label(button.kind),
+                )
+            })
+            .collect();
+        let total = launch_line_width(&widths);
+        let left = ((rect.center().x - total / 2.0).round()).max(rect.left() + pad_x);
+        let mut row = ui.new_child(
+            UiBuilder::new()
+                .max_rect(egui::Rect::from_min_size(
+                    egui::pos2(left, line_top),
+                    egui::vec2((rect.right() - pad_x - left).max(total), button_row),
+                ))
+                .layout(egui::Layout::left_to_right(Align::Center)),
         );
-        if action.activated {
-            *command = Some(ScreenCommand::Launch(button.kind));
+        row.spacing_mut().item_spacing.x = LAUNCH_BUTTON_GAP;
+        for button in line {
+            launch_button_ui(&mut row, button, form, button_row, path.as_deref(), command);
         }
+        line_top += button_row + LAUNCH_BUTTON_GAP;
     }
 }
 
-fn screen_keyboard(model: &AppModel, ui: &mut Ui, command: &mut Option<ScreenCommand>) {
+fn launch_button_ui(
+    row: &mut Ui,
+    button: &crate::open_workspace::LaunchButton,
+    form: LaunchForm,
+    height: f32,
+    path: Option<&str>,
+    command: &mut Option<ScreenCommand>,
+) {
+    let id = launch_button_id(button.kind);
+    row.memory_mut(|memory| {
+        memory.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                tab: false,
+                horizontal_arrows: true,
+                vertical_arrows: false,
+                escape: false,
+            },
+        );
+    });
+    let leading = match button.kind {
+        crate::open_workspace::LaunchKind::Terminal => {
+            theme::MenuLeading::Glyph(theme::IconGlyph::Terminal)
+        }
+        crate::open_workspace::LaunchKind::Tui(tui) => mark_leading(tui.descriptor().mark),
+    };
+    let tooltip = match (button.disabled_reason, path) {
+        (Some(reason), _) => reason.to_owned(),
+        (None, Some(path)) => {
+            let base = format!("Open {} in {}", button.kind.label(), path);
+            if button.kind == crate::open_workspace::LaunchKind::Terminal {
+                format!("{base} (Cmd/Ctrl+Enter)")
+            } else {
+                base
+            }
+        }
+        (None, None) => button.kind.label().to_owned(),
+    };
+    let action = theme::launch_action(
+        row,
+        id,
+        leading,
+        theme::LaunchLabel {
+            text: button.kind.label(),
+            icon_only: form.hides_label(button.kind),
+        },
+        height,
+        button.enabled,
+        &tooltip,
+    );
+    if action.activated {
+        *command = Some(ScreenCommand::Launch(button.kind));
+    }
+}
+
+/// Keys of the screen that no control took. While the folder side is hidden,
+/// none acts on it.
+fn screen_keyboard(
+    model: &AppModel,
+    ui: &mut Ui,
+    folder_shown: bool,
+    command: &mut Option<ScreenCommand>,
+) {
     let ctx = ui.ctx().clone();
     let focused = ctx.memory(|memory| memory.focused());
-    let address_escape = ctx.data_mut(|data| {
-        data.remove_temp::<bool>(egui::Id::unique("made-address-escape"))
-            .unwrap_or(false)
-    });
+    let field_escape =
+        ctx.data_mut(|data| data.remove_temp::<bool>(field_escape_id()).unwrap_or(false));
     let text_focused = focused.is_some_and(|id| {
         id == picker_path_id()
+            || id == crate::recent_sessions_view::session_filter_id()
             || id == ssh_field_id("screen-prompt")
             || [
                 crate::ssh_servers::HostField::Name,
@@ -2721,7 +3085,7 @@ fn screen_keyboard(model: &AppModel, ui: &mut Ui, command: &mut Option<ScreenCom
             .into_iter()
             .any(|field| host_form_field_id(field) == id)
     });
-    let tree_keys = focused.is_none() || focused == Some(picker_list_id());
+    let tree_keys = folder_shown && (focused.is_none() || focused == Some(picker_list_id()));
     // Backspace belongs to folder navigation: the tree and its Up/Refresh
     // toolbar, never the host bar, launch bar or other controls.
     let folder_keys = tree_keys
@@ -2743,7 +3107,7 @@ fn screen_keyboard(model: &AppModel, ui: &mut Ui, command: &mut Option<ScreenCom
             // launch button; a text field or another action owning this Enter
             // (Navigate, Save, a prompt or consent answer) is left alone.
             let free = command.is_none() || matches!(command, Some(ScreenCommand::Launch(_)));
-            if !text_focused && free {
+            if folder_shown && !text_focused && free {
                 *command = Some(ScreenCommand::Launch(
                     crate::open_workspace::LaunchKind::Terminal,
                 ));
@@ -2751,7 +3115,7 @@ fn screen_keyboard(model: &AppModel, ui: &mut Ui, command: &mut Option<ScreenCom
             continue;
         }
         if key == egui::Key::Escape {
-            if address_escape
+            if field_escape
                 || text_focused
                 || egui::Popup::is_any_open(&ctx)
                 || overflow_list_shown(&ctx)
@@ -2763,11 +3127,14 @@ fn screen_keyboard(model: &AppModel, ui: &mut Ui, command: &mut Option<ScreenCom
             {
                 // Escape on a dismiss control closes only its notice.
                 *command = Some(dismiss.command());
-            } else if model.screen_worktree_confirming().is_some() {
+            } else if folder_shown && model.screen_worktree_confirming().is_some() {
                 *command = Some(ScreenCommand::AnswerDeleteWorktree(false));
-            } else if model.screen_worktree_creating() && model.screen_new_worktree_open() {
+            } else if folder_shown
+                && model.screen_worktree_creating()
+                && model.screen_new_worktree_open()
+            {
                 // The form stays while git creates the worktree.
-            } else if model.screen_new_worktree_open() {
+            } else if folder_shown && model.screen_new_worktree_open() {
                 *command = Some(ScreenCommand::CloseNewWorktree);
             } else if model.screen_form().is_some() {
                 *command = Some(ScreenCommand::CancelForm);
@@ -2832,6 +3199,8 @@ fn apply_screen_command(model: &mut AppModel, ui: &Ui, command: Option<ScreenCom
         ScreenCommand::Expand => model.screen_expand(),
         ScreenCommand::Collapse => model.screen_collapse(),
         ScreenCommand::ToggleSelected => model.screen_toggle_selected(),
+        ScreenCommand::ShowSessions(shown) => model.screen_show_sessions(shown),
+        ScreenCommand::OpenSession(index) => model.screen_open_session(index),
         ScreenCommand::SaveForm => {
             model.screen_save_form();
         }
@@ -3073,7 +3442,7 @@ fn vendored_mark(name: &'static str) -> crate::explorer_icons::IconId {
 }
 
 /// The menu leading image of an integration's declared mark.
-fn mark_leading(mark: Mark) -> theme::MenuLeading {
+pub(crate) fn mark_leading(mark: Mark) -> theme::MenuLeading {
     match mark {
         Mark::Vendored(name) => {
             let icon = vendored_mark(name);
@@ -9136,7 +9505,7 @@ fn notice_strip(
     tooltip: &str,
     dismiss: Option<egui::Id>,
 ) -> bool {
-    let height = if layout.compact { 26.0 } else { 30.0 };
+    let height = notice_height(layout);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
     ui.painter().rect(
@@ -9325,7 +9694,7 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(raw, |ui| screen_keyboard(&model, ui, command));
+            let mut output = ctx.run_ui(raw, |ui| screen_keyboard(&model, ui, true, command));
             output.textures_delta.clear();
         };
         // Another action owns this Enter: it is not replaced by a launch.

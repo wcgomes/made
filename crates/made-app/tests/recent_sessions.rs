@@ -286,3 +286,32 @@ fn list_text_stays_out_of_debug_output() {
     let shown = format!("{sessions:?} {:?}", sessions.row(0).unwrap());
     assert!(!shown.contains("SECRET") && !shown.contains("/home/me"));
 }
+
+#[test]
+fn a_refresh_stays_on_the_session_the_list_was_scrolled_to() {
+    let many = |first: i64| {
+        (first..30)
+            .map(|age| record(SessionProgram::Codex, &format!("s{age}"), "Title", age + 10))
+            .collect::<Vec<_>>()
+    };
+    let mut sessions = loaded(many(2));
+    assert_eq!(
+        sessions.take_scroll_jump(),
+        Some(0.0),
+        "a new list is at its top"
+    );
+    sessions.set_scroll_position(4.5);
+    let refresh = |sessions: &mut RecentSessions, records| {
+        sessions.refresh();
+        sessions.take_read();
+        sessions.apply(Some(list(records)), NOW);
+    };
+    refresh(&mut sessions, many(0));
+    assert_eq!(sessions.take_scroll_jump(), Some(6.5), "two newer sessions");
+    sessions.set_scroll_position(0.0);
+    refresh(&mut sessions, many(-2));
+    assert_eq!(sessions.take_scroll_jump(), None, "the top stays the top");
+    sessions.set_scroll_position(3.0);
+    sessions.set_filter("title");
+    assert_eq!(sessions.take_scroll_jump(), Some(0.0));
+}
