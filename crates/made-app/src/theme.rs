@@ -1345,6 +1345,8 @@ pub enum IconGlyph {
     DiffSideBySide,
     /// Sheet with a folded corner: open the file itself.
     OpenFile,
+    /// Downward chevron: open the list of the tabs the strip has no room for.
+    ChevronDown,
     /// Three dots: the `Host actions` menu of an SSH host.
     More,
     /// Bin with a lid: delete the row it sits on.
@@ -1946,6 +1948,13 @@ fn paint_icon_with(
             line(vec![
                 point(1.0, -5.75),
                 point(1.0, -2.25),
+                point(4.5, -2.25),
+            ]);
+        }
+        IconGlyph::ChevronDown => {
+            line(vec![
+                point(-4.5, -2.25),
+                point(0.0, 2.25),
                 point(4.5, -2.25),
             ]);
         }

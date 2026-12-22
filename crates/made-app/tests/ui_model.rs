@@ -4189,8 +4189,8 @@ fn header_places_tabs_left_and_wordmark_before_icons() {
 }
 
 #[test]
-fn header_plus_precedes_overflow_and_both_stay_reachable() {
-    if isolated("header_plus_precedes_overflow_and_both_stay_reachable") {
+fn header_overflow_precedes_plus_and_both_stay_reachable() {
+    if isolated("header_overflow_precedes_plus_and_both_stay_reachable") {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -4232,12 +4232,13 @@ fn header_plus_precedes_overflow_and_both_stay_reachable() {
         "the active workspace tab must remain visible under overflow"
     );
     assert!(
-        plus.right() <= overflow.left() + 0.5,
-        "the plus must precede the overflow trigger: plus {plus:?}, overflow {overflow:?}"
+        tab_rect(&headless, active).right() <= overflow.left() + 0.5
+            && overflow.right() <= plus.left() + 0.5,
+        "the overflow trigger sits between the tabs and the plus: plus {plus:?}, overflow {overflow:?}"
     );
     assert!(
-        overflow.right() <= wordmark.left() - gap + 0.75,
-        "overflow trigger must leave the wordmark breathing gap: overflow {overflow:?}, wordmark {wordmark:?}, gap {gap}"
+        plus.right() <= wordmark.left() - gap + 0.75,
+        "the plus must leave the wordmark breathing gap: plus {plus:?}, wordmark {wordmark:?}, gap {gap}"
     );
     let first_visible = ids
         .iter()
@@ -14638,11 +14639,13 @@ fn long_tab_labels_clamp_to_the_new_maxima_and_overflow() {
                 "{width}px: a long label clamps at {max}: {rect:?}"
             );
         }
-        let text = output_text(&output);
-        assert!(
-            text.contains('…'),
-            "{width}px: the label ellipsizes: {text}"
-        );
+        let elided = output.shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => {
+                text.galley.elided && text.galley.job.text.contains("a-very-long-folder-name")
+            }
+            _ => false,
+        });
+        assert!(elided, "{width}px: the label ellipsizes");
         assert!(
             headless
                 .ctx
@@ -16622,7 +16625,10 @@ fn tab_groups_space_pressure_shrinks_portion_then_icons_then_drops_icons() {
             "{width}: {union:?} vs {plus:?}"
         );
         if let Some(overflow) = overflow {
-            assert!(plus.right() <= overflow.left() + 0.5, "{width}");
+            assert!(
+                union.right() <= overflow.left() + 0.5 && overflow.right() <= plus.left() + 0.5,
+                "{width}"
+            );
         }
         let slot = icons.first().map_or(24.0, |icon| icon.width());
         let phase = if icons.len() < 8 {

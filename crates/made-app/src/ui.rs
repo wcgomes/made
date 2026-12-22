@@ -3114,11 +3114,10 @@ fn workspace_tab_name(tab: &WorkspaceTabInfo, summary: Option<&str>) -> String {
 
 /// Choose bounded visible tab indices while keeping the active tab visible.
 ///
-/// `trailing_width` reserves a mandatory control immediately after the last
-/// visible tab (the header's Open folder `+`). When the tabs still overflow,
-/// the overflow trigger's width is reserved after it as well. After the
-/// active tab the `preferred` ones are fitted first, in their order, and then
-/// the others left to right.
+/// `trailing_width` reserves a mandatory control after the tabs (the header's
+/// Open folder `+`). When the tabs still overflow, the overflow trigger's width
+/// is reserved before it as well. After the active tab the `preferred` ones are
+/// fitted first, in their order, and then the others left to right.
 fn bounded_tab_indices(
     widths: &[f32],
     active: Option<usize>,
@@ -4238,36 +4237,24 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
                 slot_rects.push((view.index, rect));
                 extents.push(rect);
             }
-            let open_folder = theme::icon_action(
-                &mut tab_strip,
-                top_action_id("open-folder"),
-                theme::IconGlyph::Plus,
-                "Open workspace",
-                false,
-                layout.tab_height,
-                theme::BG_CLEAR,
-            );
-            extents.push(open_folder.response.rect);
-            if open_folder.activated {
-                create = true;
-            }
             let mut list = None;
             if overflow {
-                let overflow_action = theme::ghost_action(
+                let was_open = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<bool>(overflow_open_id()))
+                    .unwrap_or(false);
+                let overflow_action = theme::icon_action(
                     &mut tab_strip,
                     top_action_id("workspace-overflow"),
-                    "…",
-                    false,
-                    layout.button_height,
+                    theme::IconGlyph::ChevronDown,
+                    "More tabs",
+                    was_open,
+                    layout.tab_height,
                     theme::BG_CLEAR,
                 );
                 let overflow_response = overflow_action.response;
                 extents.push(overflow_response.rect);
-                let mut open = ui
-                    .ctx()
-                    .data(|data| data.get_temp::<bool>(overflow_open_id()))
-                    .unwrap_or(false)
-                    != overflow_action.activated;
+                let mut open = was_open != overflow_action.activated;
                 let hidden = HiddenTabs {
                     views: &views,
                     plans: &plans,
@@ -4294,10 +4281,22 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
                 );
                 ui.ctx()
                     .data_mut(|data| data.insert_temp(overflow_open_id(), open));
-                overflow_response.on_hover_text("More tabs");
             } else {
                 ui.ctx()
                     .data_mut(|data| data.remove::<bool>(overflow_open_id()));
+            }
+            let open_folder = theme::icon_action(
+                &mut tab_strip,
+                top_action_id("open-folder"),
+                theme::IconGlyph::Plus,
+                "Open workspace",
+                false,
+                layout.tab_height,
+                theme::BG_CLEAR,
+            );
+            extents.push(open_folder.response.rect);
+            if open_folder.activated {
+                create = true;
             }
             shown_slots = visible.iter().map(|index| views[*index].index).collect();
             let strip_geometry = StripGeometry {
