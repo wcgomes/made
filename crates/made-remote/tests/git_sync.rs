@@ -808,7 +808,8 @@ fn fetch_pull_and_push_write_only_what_they_may() {
         git(&work, &["hash-object", "-w", "loose"]);
         n += 1;
     }
-    fs::remove_file(work.join("loose")).unwrap();
+    // Not written when an object of the setup above is already there.
+    let _ = fs::remove_file(work.join("loose"));
     // The setup above fetched with plain git.
     let _ = fs::remove_file(work.join(".git/FETCH_HEAD"));
 
