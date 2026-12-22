@@ -297,8 +297,17 @@ fn a_changed_row_opens_a_unified_diff_with_markers_numbers_and_the_header() {
     // path and Close, and none of the file view's age counter or Terminal.
     assert!(text.contains("a.txt"), "the file name:\n{text}");
     assert!(text.contains("Working tree"), "the compared side");
-    for label in ["Unified", "Side by side", "Open file", "Copy path", "Close"] {
-        assert!(text.contains(label), "the header shows {label}:\n{text}");
+    for action in [
+        DiffAction::Unified,
+        DiffAction::SideBySide,
+        DiffAction::OpenFile,
+        DiffAction::CopyPath,
+        DiffAction::Close,
+    ] {
+        let label = action.label();
+        let rect = pane.h.response(pane.action(action)).rect;
+        assert_eq!(rect.size(), egui::vec2(24.0, 24.0), "{label} is an icon");
+        assert!(!text.contains(label), "{label} is not painted:\n{text}");
     }
     assert!(!text.contains("Terminal"), "no Terminal action");
     assert!(!text.contains(" ago"), "no age counter");
@@ -528,7 +537,8 @@ fn untracked_deleted_and_renamed_files_show_their_whole_change() {
         .rows
         .iter()
         .all(|cell| matches!(cell.kind, CellKind::Added | CellKind::Hunk)));
-    assert!(untracked.contains("Open file"));
+    let has = |pane: &GitPane, action| pane.h.ctx.read_response(pane.action(action)).is_some();
+    assert!(has(&pane, DiffAction::OpenFile));
 
     // Deleted: every line removed and no Open file.
     pane.open_row(GROUP_CHANGES, 2);
@@ -537,10 +547,10 @@ fn untracked_deleted_and_renamed_files_show_their_whole_change() {
     assert!(pane.diff().target().path.ends_with("gone.txt"));
     assert!(deleted.contains("first") && deleted.contains("second"));
     assert!(
-        !deleted.contains("Open file"),
+        !has(&pane, DiffAction::OpenFile),
         "no Open file for a deleted file"
     );
-    assert!(deleted.contains("Copy path") && deleted.contains("Close"));
+    assert!(has(&pane, DiffAction::CopyPath) && has(&pane, DiffAction::Close));
     let rows = pane.h.pane.diff_view().unwrap().hunks().unwrap().to_vec();
     let table = DiffTable::build(&rows, DiffLayout::Unified);
     assert!(table.columns[0]
@@ -1302,8 +1312,40 @@ fn the_diff_offers_no_stage_unstage_discard_or_revert_by_pointer_or_keyboard() {
 }
 
 #[test]
-fn the_compact_header_keeps_the_toggle_and_close_reachable() {
-    if isolated("the_compact_header_keeps_the_toggle_and_close_reachable") {
+fn the_header_icons_name_their_action_and_the_toggle_is_a_radio_pair() {
+    use egui::accesskit::{Role, Toggled};
+    if isolated("the_header_icons_name_their_action_and_the_toggle_is_a_radio_pair") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = mixed_repo(temp.path());
+    let mut pane = GitPane::new(&root);
+    pane.open_row(GROUP_CHANGES, 0);
+    pane.diff_ready();
+    pane.h.ctx.enable_accesskit();
+    pane.settle();
+    let update = pane.settle().platform_output.accesskit_update.unwrap();
+    for (action, role, toggled) in [
+        (DiffAction::Unified, Role::RadioButton, Some(Toggled::True)),
+        (
+            DiffAction::SideBySide,
+            Role::RadioButton,
+            Some(Toggled::False),
+        ),
+        (DiffAction::OpenFile, Role::Button, None),
+        (DiffAction::CopyPath, Role::Button, None),
+        (DiffAction::Close, Role::Button, None),
+    ] {
+        let id = pane.action(action).accesskit_id();
+        let (_, node) = update.nodes.iter().find(|(node, _)| *node == id).unwrap();
+        assert_eq!(node.label(), Some(action.label()));
+        assert_eq!((node.role(), node.toggled()), (role, toggled), "{action:?}");
+    }
+}
+
+#[test]
+fn the_compact_header_keeps_every_action_reachable() {
+    if isolated("the_compact_header_keeps_every_action_reachable") {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -1321,6 +1363,8 @@ fn the_compact_header_keeps_the_toggle_and_close_reachable() {
     for action in [
         DiffAction::Unified,
         DiffAction::SideBySide,
+        DiffAction::OpenFile,
+        DiffAction::CopyPath,
         DiffAction::Close,
     ] {
         let rect = pane.h.response(pane.action(action)).rect;

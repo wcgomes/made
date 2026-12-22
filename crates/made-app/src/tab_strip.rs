@@ -246,6 +246,15 @@ impl TabStrip {
         true
     }
 
+    /// Exchange the positions of two slots. Returns whether the order changed.
+    pub fn swap(&mut self, a: usize, b: usize) -> bool {
+        if a == b || a >= self.slots.len() || b >= self.slots.len() {
+            return false;
+        }
+        self.slots.swap(a, b);
+        true
+    }
+
     /// Merge `source` into `target`: the target's members first, then the
     /// source's, at the target's position. The result keeps the target's group
     /// id (a plain target gets a new one) and focuses `selected` when it is a
@@ -527,6 +536,16 @@ mod tests {
         assert!(!strip.reorder(0, 9));
         assert_eq!(strip.slots(), singles(&[2, 3, 1, 4]));
         assert_invariants(&strip, &[1, 2, 3, 4], None);
+    }
+
+    #[test]
+    fn tab_strip_swap_exchanges_two_slots_only() {
+        let mut strip = fixture(4);
+        assert!(strip.swap(1, 3));
+        assert_eq!(strip.slots(), singles(&[1, 4, 3, 2]));
+        assert!(!strip.swap(2, 2));
+        assert!(!strip.swap(0, 4));
+        assert_eq!(strip.slots(), singles(&[1, 4, 3, 2]));
     }
 
     #[test]

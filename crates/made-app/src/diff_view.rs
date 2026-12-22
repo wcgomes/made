@@ -24,7 +24,7 @@ use eframe::egui::{
 };
 
 use crate::editor_view::ROW_HEIGHT;
-use crate::explorer_view::{paint_card_header, tone_strip};
+use crate::explorer_view::{paint_card_header, tone_strip, HEADER_ICON_GAP};
 use crate::sanitize::{sanitize_display, sanitize_text};
 use crate::theme;
 use crate::worktree::{
@@ -101,7 +101,7 @@ pub enum DiffAction {
 }
 
 impl DiffAction {
-    /// The visible label.
+    /// The tooltip and accessible name of its icon.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Unified => "Unified",
@@ -981,13 +981,22 @@ fn message_ui(ui: &mut Ui, message: &DiffMessage) {
 fn toggle_ui(ui: &mut Ui, ids: &DiffIds, current: DiffLayout, height: f32) -> Option<DiffLayout> {
     let mut chosen = None;
     // Laid out right to left: the second state is added first.
-    for (layout, id) in [
-        (DiffLayout::SideBySide, ids.side_by_side),
-        (DiffLayout::Unified, ids.unified),
+    for (layout, id, glyph) in [
+        (
+            DiffLayout::SideBySide,
+            ids.side_by_side,
+            theme::IconGlyph::DiffSideBySide,
+        ),
+        (
+            DiffLayout::Unified,
+            ids.unified,
+            theme::IconGlyph::DiffUnified,
+        ),
     ] {
-        let action = theme::ghost_action(
+        let action = theme::icon_action(
             ui,
             id,
+            glyph,
             layout.label(),
             layout == current,
             height,
@@ -1046,62 +1055,31 @@ pub(crate) fn diff_card_ui(
             .max_rect(content)
             .layout(egui::Layout::right_to_left(Align::Center)),
     );
-    let close = theme::ghost_action(
-        &mut right,
-        ids.close,
-        DiffAction::Close.label(),
-        false,
-        layout.button_height,
-        theme::BG_HEADER,
-    );
-    close
-        .response
-        .on_hover_text("Close the diff and return to the live terminal");
-    result.close |= close.activated;
-    if layout.compact {
-        let more = theme::ghost_action(
+    right.spacing_mut().item_spacing.x = HEADER_ICON_GAP;
+    let action_height = 24.0;
+    let mut header_action = |id, glyph, action: DiffAction| {
+        theme::icon_action(
             &mut right,
-            ids.copy.with("menu"),
-            "…",
+            id,
+            glyph,
+            action.label(),
             false,
-            layout.button_height,
+            action_height,
             theme::BG_HEADER,
-        );
-        let more_response = more.response;
-        egui::Popup::menu(&more_response).show(|ui| {
-            if ui.button(DiffAction::CopyPath.label()).clicked() {
-                result.copy_path = true;
-                ui.close();
-            }
-        });
-        more_response.on_hover_text("Diff actions");
-    } else {
-        let copy = theme::ghost_action(
-            &mut right,
-            ids.copy,
-            DiffAction::CopyPath.label(),
-            false,
-            layout.button_height,
-            theme::BG_HEADER,
-        );
-        copy.response.on_hover_text("Copy the file path");
-        result.copy_path |= copy.activated;
-    }
+        )
+        .activated
+    };
+    result.close |= header_action(ids.close, theme::IconGlyph::Close, DiffAction::Close);
+    result.copy_path |= header_action(ids.copy, theme::IconGlyph::Copy, DiffAction::CopyPath);
     if view.can_open_file() {
-        let open = theme::ghost_action(
-            &mut right,
+        result.open_file |= header_action(
             ids.open_file,
-            DiffAction::OpenFile.label(),
-            false,
-            layout.button_height,
-            theme::BG_HEADER,
+            theme::IconGlyph::OpenFile,
+            DiffAction::OpenFile,
         );
-        open.response
-            .on_hover_text("Open the current file in the file view");
-        result.open_file |= open.activated;
     }
     let current = diff_layout(ui.ctx());
-    if let Some(chosen) = toggle_ui(&mut right, &ids, current, layout.button_height) {
+    if let Some(chosen) = toggle_ui(&mut right, &ids, current, action_height) {
         set_diff_layout(ui.ctx(), chosen);
     }
     let layout_now = diff_layout(ui.ctx());

@@ -2614,13 +2614,20 @@ fn offscreen_animated_gif_does_not_advance_or_schedule_repaints() {
         "off-screen animated image must not schedule repaints"
     );
     let frame_when_scrolled = bench.images().image_frame_index(0).unwrap();
-    std::thread::sleep(Duration::from_millis(180));
-    bench.frame();
-    assert_eq!(
-        bench.images().image_frame_index(0).unwrap(),
-        frame_when_scrolled,
-        "off-screen animated image must not advance"
-    );
+    // The thread that loaded the image may wake the window once, late, on a
+    // busy machine. An animation asks for a frame after every frame.
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(180));
+        bench.frame();
+        assert_eq!(
+            bench.images().image_frame_index(0).unwrap(),
+            frame_when_scrolled,
+            "off-screen animated image must not advance"
+        );
+        if bench.last_repaint_delay == Duration::MAX {
+            break;
+        }
+    }
     assert_eq!(
         bench.last_repaint_delay,
         Duration::MAX,

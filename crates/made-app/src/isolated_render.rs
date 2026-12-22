@@ -1619,17 +1619,10 @@ impl ViewState {
         if self.cancelled.load(Ordering::Relaxed) {
             return Some(DrawError::Cancelled);
         }
-        let (at, pass) = {
-            let renewal = locked(&self.renewal);
-            (renewal.at, renewal.pass.clone())
-        };
-        let unpainted = at.elapsed();
+        let (unpainted, hidden) = self.unpainted();
         if unpainted < GIVES_WAY {
             return None;
         }
-        // A window that painted nothing since has not hidden the view: it is
-        // stalled or idle, and its drawing is not done over for that.
-        let hidden = pass.is_none_or(|(ctx, pass)| pass_of(&ctx) >= pass + 2);
         let in_the_way = SLOT.waiting.load(Ordering::Relaxed) > 0;
         let over = match (hidden, in_the_way) {
             (true, true) => true,
@@ -1637,6 +1630,22 @@ impl ViewState {
             (false, false) => false,
         };
         over.then_some(DrawError::Lapsed)
+    }
+
+    /// How long the view was not painted, and whether its window painted
+    /// without it since.
+    fn unpainted(&self) -> (Duration, bool) {
+        // Held until the pass is read: a frame that renews the drawing in
+        // between would count as one that left the view out.
+        let renewal = locked(&self.renewal);
+        let unpainted = renewal.at.elapsed();
+        // A window that painted nothing since has not hidden the view: it is
+        // stalled or idle, and its drawing is not done over for that.
+        let hidden = renewal
+            .pass
+            .as_ref()
+            .is_none_or(|(ctx, pass)| pass_of(ctx) >= pass + 2);
+        (unpainted, hidden)
     }
 }
 
@@ -2075,5 +2084,38 @@ mod tests {
         );
         assert_eq!(drawn.result.err(), Some(DrawError::Unavailable));
         assert_eq!(drawn.spent, Duration::ZERO);
+    }
+
+    /// A frame that renews the drawing while its thread looks at it must not
+    /// pass for one that left the view out.
+    #[test]
+    fn a_view_painted_in_every_frame_is_never_taken_for_hidden() {
+        let ctx = egui::Context::default();
+        let (_sender, result) = mpsc::sync_channel(1);
+        let drawing = ViewDrawing {
+            state: Arc::new(ViewState {
+                cancelled: AtomicBool::new(false),
+                renewal: Mutex::new(Renewal {
+                    at: Instant::now(),
+                    pass: Some((ctx.clone(), pass_of(&ctx))),
+                }),
+            }),
+            result,
+        };
+        let state = Arc::clone(&drawing.state);
+        let looks = std::thread::spawn(move || {
+            while !state.cancelled.load(Ordering::Relaxed) {
+                if state.unpainted().1 {
+                    return false;
+                }
+            }
+            true
+        });
+        for _ in 0..5000 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| drawing.renew(Some(&ctx)));
+            output.textures_delta.clear();
+        }
+        drop(drawing);
+        assert!(looks.join().unwrap(), "taken for hidden");
     }
 }
