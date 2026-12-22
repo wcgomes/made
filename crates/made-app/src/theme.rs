@@ -643,6 +643,30 @@ pub fn ssh_tab_badge_shapes(
     shapes
 }
 
+/// Shapes of the git badge of a diff's tab: a small source-control glyph, on
+/// the same cutout disc as the SSH badge so it reads over any file icon. It is
+/// 8.4px tall: above an SSH badge no more fits in a hovered member icon.
+pub fn git_tab_badge_shapes(
+    center: egui::Pos2,
+    cutout: Color32,
+    color: Color32,
+) -> Vec<egui::Shape> {
+    let point = |x: f32, y: f32| center + egui::vec2(x, y);
+    let stroke = Stroke::new(1.0, color);
+    let ring = |x: f32, y: f32| egui::Shape::circle_stroke(point(x, y), 0.8, stroke);
+    vec![
+        egui::Shape::circle_filled(center, SSH_TAB_BADGE_RADIUS, cutout),
+        egui::Shape::line_segment([point(-2.0, -1.1), point(-2.0, 1.1)], stroke),
+        egui::Shape::line(
+            vec![point(-2.0, 0.4), point(0.8, 0.3), point(1.6, -0.3)],
+            stroke,
+        ),
+        ring(-2.0, -2.4),
+        ring(-2.0, 2.4),
+        ring(2.3, -1.4),
+    ]
+}
+
 // ── Geometry ────────────────────────────────────────────────────────────────
 
 /// Narrowest usable full-height explorer card.

@@ -3198,6 +3198,18 @@ pub fn ssh_tab_badge_center(icon_rect: egui::Rect) -> egui::Pos2 {
     icon_rect.max - egui::vec2(3.5, 3.5)
 }
 
+/// Center of the git badge on a diff's file icon: the bottom-right corner, or
+/// the top-right one when the SSH host badge takes that.
+pub fn git_tab_badge_center(icon_rect: egui::Rect, ssh: bool) -> egui::Pos2 {
+    let badge = ssh_tab_badge_center(icon_rect);
+    if ssh {
+        // High enough that the SSH badge's disc does not cut its glyph.
+        egui::pos2(badge.x, icon_rect.top() + 2.2)
+    } else {
+        badge
+    }
+}
+
 /// Center of the session/agent status dot on a collapsed member icon: the
 /// top-right corner of the 16×16 leading icon, inside the 20×20 hover fill and
 /// clear of the bottom-right SSH host badge.
@@ -5779,8 +5791,9 @@ fn tab_icon_rect(plain: egui::Rect) -> egui::Rect {
     )
 }
 
-/// Paint a coupled file or diff member's leading icon (Material Icon Theme file
-/// icon or diff glyph) plus the owning workspace's SSH host badge when remote.
+/// Paint a coupled file or diff member's leading icon: its Material Icon Theme
+/// file icon, a git badge for a diff, and the owning workspace's SSH host badge
+/// when remote.
 fn paint_file_tab_leading(
     ui: &Ui,
     icon_rect: egui::Rect,
@@ -5789,19 +5802,19 @@ fn paint_file_tab_leading(
     color: Color32,
     cutout: Color32,
 ) {
-    if file.is_diff {
-        theme::paint_icon(
-            ui.painter(),
-            icon_rect,
-            theme::IconGlyph::SourceControl,
-            color,
-        );
-    } else if let Some(icon) =
+    if let Some(icon) =
         crate::explorer_icons::resolve(&file.label, made_explorer::tree::EntryKind::File, false)
     {
         egui::Image::from_bytes(icon.uri(), icon.bytes()).paint_at(ui, icon_rect);
     } else {
         theme::paint_icon(ui.painter(), icon_rect, theme::IconGlyph::Folders, color);
+    }
+    if file.is_diff {
+        ui.painter().extend(theme::git_tab_badge_shapes(
+            git_tab_badge_center(icon_rect, ssh.is_some()),
+            cutout,
+            color,
+        ));
     }
     if let Some(host) = ssh {
         ui.painter().extend(theme::ssh_tab_badge_shapes(
@@ -10966,6 +10979,47 @@ mod tests {
         let row = row(0, true);
         assert!((112.0..=184.0).contains(&tab_width(&row, &layout)));
         assert_eq!(theme::format_bytes(4_300), "4.2 KB");
+    }
+
+    #[test]
+    fn a_diff_keeps_its_file_icon_under_a_git_badge_beside_the_ssh_one() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        let icon = egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::Vec2::splat(16.0));
+        let cutout = Color32::from_rgb(1, 2, 3);
+        let host = TabHost {
+            name: "dev".to_owned(),
+            address: "dev:22".to_owned(),
+            state: None,
+        };
+        // The centers of the badges' cutout discs.
+        let badges = |is_diff: bool, ssh: Option<&TabHost>| -> Vec<egui::Pos2> {
+            let file = crate::workbench::FileTabMember {
+                label: "main.rs".to_owned(),
+                path: "/repo/main.rs".to_owned(),
+                mode: "DIFF",
+                is_diff,
+                dirty: false,
+            };
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint_file_tab_leading(ui, icon, &file, ssh, theme::TEXT_PRIMARY, cutout);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Circle(circle) if circle.fill == cutout => Some(circle.center),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (top, bottom) = (egui::pos2(52.5, 42.2), egui::pos2(52.5, 52.5));
+        assert!(badges(false, None).is_empty());
+        assert_eq!(badges(true, None), [bottom]);
+        assert_eq!(badges(false, Some(&host)), [bottom]);
+        assert_eq!(badges(true, Some(&host)), [top, bottom]);
     }
 
     #[test]
