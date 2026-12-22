@@ -5594,7 +5594,7 @@ echo "CODEX_READY:$$"
 while IFS= read -r event; do
     test "$event" = exit && exit 0
     printf '%s' "$event" | """ + shlex.quote(str(hook)) + """
-echo CODEX_DONE
+echo CODEX_DONE:$$
 done
 """)
     program.chmod(0o700)
@@ -5623,7 +5623,7 @@ done
         for tab, path in [(direct, workspace), (shell, workspace / 'nested space')]:
             tab.type(json.dumps(dict(session_id='fixture', hook_event_name='UserPromptSubmit',
                                      cwd=str(path))) + '\n')
-            tab.wait_terminal("CODEX_DONE")
+            tab.wait_terminal(r'CODEX_DONE:[0-9]+')
             snapshot(tab, dict(cwd=list(os.fsencode(path)), working=True, title=None, hooks_observed=True))
         direct.kill_transport()
         fresh = GrokTab(harness, fixture, workspace, mode='Attach', identity=direct.identity,
@@ -5642,10 +5642,10 @@ done
         snapshot(fresh, None)
         fresh.terminal.clear()
         fresh.type('codex\n')
-        fresh.wait_terminal(r'CODEX_READY:[0-9]+')
+        codex_pid = fresh.wait_terminal(r'CODEX_READY:([0-9]+)').group(1)
         fresh.type(json.dumps(dict(session_id='new', hook_event_name='UserPromptSubmit',
                                    cwd=str(workspace))) + '\n')
-        fresh.wait_terminal("CODEX_DONE")
+        fresh.wait_terminal(r'CODEX_DONE:' + re.escape(codex_pid))
         snapshot(fresh, dict(cwd=directory, working=True, title=None, hooks_observed=True))
         fresh.type('exit\n')
         snapshot(fresh, None)
