@@ -10,7 +10,17 @@ use std::path::PathBuf;
 use crate::integrations::IntegrationRef;
 use made_platform::find_executable_on_path;
 use made_remote::protocol::AuthorityId;
+use made_remote::sessions::{resume_arguments, SessionProgram};
 use made_terminal::PtyOptions;
+
+/// A stored session a tab is opened for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeSession {
+    /// The program that owns the session.
+    pub program: SessionProgram,
+    /// Its identifier there.
+    pub id: String,
+}
 
 /// Which child process a workspace terminal starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +80,26 @@ impl TerminalTarget {
             | Self::RemoteCodex { .. } => None,
             // END remote-path
         }
+    }
+
+    /// [`Self::pty_options`] of a launch that resumes `session`: the same
+    /// program with the integration's resume arguments in place of its launch
+    /// arguments. `None` also when this target does not run that program or
+    /// the identifier must not reach a command line.
+    pub fn resume_pty_options(
+        self,
+        cwd: impl Into<PathBuf>,
+        path: &OsStr,
+        session: &ResumeSession,
+    ) -> Option<PtyOptions> {
+        let Self::Tui(tui) = self else {
+            return None;
+        };
+        if tui.session_program() != Some(session.program) {
+            return None;
+        }
+        let arguments = resume_arguments(session.program, &session.id)?;
+        Some(self.pty_options(cwd, path)?.with_args(arguments))
     }
 
     /// Whether this target belongs to a saved SSH authority.

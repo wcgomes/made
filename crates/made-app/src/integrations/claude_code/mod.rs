@@ -6,6 +6,8 @@ pub mod follow;
 pub mod launch;
 pub(crate) mod tab;
 
+use made_remote::sessions::SessionProgram;
+
 use super::{
     AppInit, AppState, Descriptor, DiagnosticsDecl, EnvPolicy, FollowKind, FollowPolicy,
     Integration, IntegrationList, Mark, OnUnusable, Rank, RowDecl, RowReport, Slots, TabInit,
@@ -39,6 +41,10 @@ static DESCRIPTOR: Descriptor = Descriptor {
 impl Integration for ClaudeCode {
     fn descriptor(&self) -> &'static Descriptor {
         &DESCRIPTOR
+    }
+
+    fn session_program(&self) -> Option<SessionProgram> {
+        Some(SessionProgram::Claude)
     }
 
     fn follow(&self) -> FollowKind {

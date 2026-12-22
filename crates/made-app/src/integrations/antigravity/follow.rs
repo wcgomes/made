@@ -349,6 +349,15 @@ impl AntigravityTab {
             .or_else(|| self.sessions.values().max_by_key(|s| s.recency))
     }
 
+    /// The identifier of [`Self::latest`].
+    pub(crate) fn latest_id(&self) -> Option<&str> {
+        let latest = self.latest()?;
+        self.sessions
+            .iter()
+            .find(|(_, session)| std::ptr::eq(*session, latest))
+            .map(|(id, _)| id.as_str())
+    }
+
     pub(crate) fn directory(&self) -> Option<&Path> {
         self.latest().and_then(|s| s.cwd.as_deref())
     }

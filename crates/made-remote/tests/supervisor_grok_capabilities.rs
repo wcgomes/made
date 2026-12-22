@@ -52,6 +52,7 @@ fn supervisor_capabilities_report_grok_found_only_in_the_user_install_dir() {
         identity.clone(),
         1,
         Operation::Open {
+            resume: None,
             directory: RemotePath::new(workspace.as_os_str().as_encoded_bytes().to_vec()).unwrap(),
             target: LaunchTarget::Shell,
             rows: 24,

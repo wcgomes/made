@@ -367,6 +367,11 @@ impl Tracker {
         }
     }
 
+    /// The identifier of the session [`Self::session`] describes.
+    pub fn session_id(&self) -> Option<&str> {
+        self.owned.as_ref().map(|owned| owned.id.as_str())
+    }
+
     pub fn session(&self) -> Option<&Session> {
         self.owned.as_ref().map(|owned| &owned.view)
     }

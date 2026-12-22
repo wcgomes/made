@@ -22,6 +22,7 @@ use made_explorer::root_switch::RootGeneration;
 use made_platform::{
     host_platform, AppPaths, LogIssue, LogIssueSeverity, Platform, PlatformFamily, PtySize,
 };
+use made_remote::sessions::SessionProgram;
 
 use crate::app::WorkspaceId;
 use crate::branch_switcher::BranchRequest;
@@ -50,7 +51,7 @@ use crate::session_follow::{SessionFollowCoordinator, SessionFollowUpdate};
 use crate::session_map::{SessionActivity, SessionMap};
 use crate::terminal_view::{TerminalPane, DEFAULT_COLS, DEFAULT_ROWS};
 use crate::theme::EXPLORER_DEFAULT_WIDTH_WIDE;
-use crate::tui::TerminalTarget;
+use crate::tui::{ResumeSession, TerminalTarget};
 use crate::wake::AppWake;
 use crate::workspace::{fallback_terminal_cwd, LaunchPlan, WorkspaceError};
 use crate::worktree::{
@@ -1126,6 +1127,8 @@ fn drop_remote_file(
 struct Origin {
     remote: Option<RemoteTab>,
     wake: AppWake,
+    /// The stored session the tab is opened for.
+    resume: Option<ResumeSession>,
 }
 
 impl Origin {
@@ -1133,6 +1136,7 @@ impl Origin {
         Self {
             remote: None,
             wake: AppWake::new(),
+            resume: None,
         }
     }
 }
@@ -1144,6 +1148,9 @@ pub struct Workbench {
     pub(crate) workspace_error: Option<WorkspaceError>,
     pub(crate) terminal_cwd: PathBuf,
     pub(crate) terminal_target: TerminalTarget,
+    /// The stored session this tab was opened for, until its program gives way
+    /// to a shell.
+    resume: Option<ResumeSession>,
     pub(crate) paths: Option<AppPaths>,
     pub(crate) config_failure: Option<String>,
     pub(crate) diag: Diagnostics,
@@ -1353,6 +1360,30 @@ impl Workbench {
         )
     }
 
+    /// [`Self::start_in`] for a tab opened for the stored session `resume`: its
+    /// program resumes it in the plan's folder and is never retried elsewhere.
+    pub(crate) fn start_resuming_in(
+        integrations: IntegrationList,
+        plan: LaunchPlan,
+        terminal_target: TerminalTarget,
+        resume: ResumeSession,
+        started_at: Instant,
+    ) -> Self {
+        let cwd = plan.terminal_cwd().to_path_buf();
+        Self::start_with(
+            integrations,
+            Some(plan),
+            None,
+            cwd,
+            terminal_target,
+            started_at,
+            Origin {
+                resume: Some(resume),
+                ..Origin::local()
+            },
+        )
+    }
+
     /// Open a remote tab without starting a host shell, bridge, or explorer.
     ///
     /// Connection continues on a worker. Failure stays on this tab.
@@ -1362,7 +1393,7 @@ impl Workbench {
         target: TerminalTarget,
         started_at: Instant,
     ) -> Result<Self, String> {
-        Self::start_remote_in(PRODUCT, snapshot, directory, target, started_at)
+        Self::start_remote_in(PRODUCT, snapshot, directory, target, None, started_at)
     }
 
     /// [`Self::start_remote`] over a given integration list instead of the
@@ -1373,6 +1404,7 @@ impl Workbench {
         snapshot: crate::ssh_servers::ServerSnapshot,
         directory: made_remote::protocol::RemotePath,
         target: TerminalTarget,
+        resume: Option<ResumeSession>,
         started_at: Instant,
     ) -> Result<Self, String> {
         let wake = AppWake::new();
@@ -1405,6 +1437,7 @@ impl Workbench {
             Origin {
                 remote: Some(remote),
                 wake,
+                resume,
             },
         ))
     }
@@ -1499,7 +1532,7 @@ impl Workbench {
             Instant::now(),
             Origin {
                 remote: Some(remote),
-                wake: AppWake::new(),
+                ..Origin::local()
             },
         )
     }
@@ -1513,7 +1546,11 @@ impl Workbench {
         started_at: Instant,
         origin: Origin,
     ) -> Self {
-        let Origin { remote, wake } = origin;
+        let Origin {
+            remote,
+            wake,
+            resume,
+        } = origin;
         let is_remote = remote.is_some();
         let remote_sync = crate::git_sync::RemoteSyncTab::new(wake.clone());
         let platform = host_platform();
@@ -1584,6 +1621,7 @@ impl Workbench {
             workspace_error,
             terminal_cwd,
             terminal_target,
+            resume,
             paths: app_paths,
             config_failure: None,
             diag,
@@ -1818,7 +1856,11 @@ impl Workbench {
         // a TUI resolves to the same executable for both.
         let path = std::env::var_os("PATH").unwrap_or_default();
         let cwd = self.terminal_cwd.clone();
-        let Some(options) = self.terminal_target.pty_options(cwd, &path) else {
+        let options = match &self.resume {
+            Some(session) => self.terminal_target.resume_pty_options(cwd, &path, session),
+            None => self.terminal_target.pty_options(cwd, &path),
+        };
+        let Some(options) = options else {
             let detail = format!(
                 "{} is not available on PATH",
                 self.terminal_target.program_label()
@@ -1859,9 +1901,10 @@ impl Workbench {
             }
             Err(first_error) => {
                 // The workspace may have disappeared between validation and
-                // spawn. Retry once in the documented safe fallback directory.
+                // spawn. Retry once in the documented safe fallback directory,
+                // except for a session, which belongs to its own folder.
                 let fallback = fallback_terminal_cwd();
-                if fallback != self.terminal_cwd {
+                if self.resume.is_none() && fallback != self.terminal_cwd {
                     if let Some(retry) = self.terminal_target.pty_options(fallback.clone(), &path) {
                         let retry =
                             launch_pty_options(&self.platform, retry, options.size, &contributions);
@@ -2017,6 +2060,7 @@ impl Workbench {
         );
         self.teardown_tab_states();
         self.terminal_target = TerminalTarget::Shell;
+        self.resume = None;
         self.terminal_cwd = cwd;
         self.last_osc7_cwd = None;
         self.integration.set_terminal_cwd(&self.terminal_cwd);
@@ -3009,6 +3053,55 @@ impl Workbench {
         self.follow
             .as_ref()
             .and_then(SessionFollowCoordinator::active_session)
+    }
+
+    /// Whether this tab is known to have session `id` of `program` open: its
+    /// live program last reported it, or the tab was opened for it and the
+    /// program still runs without having reported another.
+    pub(crate) fn has_session(&self, program: SessionProgram, id: &str) -> bool {
+        match self.reported_session(program) {
+            Some(reported) => reported == id,
+            None => {
+                self.resume
+                    .as_ref()
+                    .is_some_and(|session| session.program == program && session.id == id)
+                    && (self.terminal.as_ref().is_some_and(TerminalPane::is_running)
+                        || self.remote_connecting())
+            }
+        }
+    }
+
+    /// The session of `program` this tab's live program last reported.
+    fn reported_session(&self, program: SessionProgram) -> Option<String> {
+        let index = self
+            .integrations
+            .iter()
+            .position(|entry| entry.session_program() == Some(program))?;
+        if let Some(remote) = self.remote.as_ref() {
+            let projection = remote.workspace.projection();
+            // BEGIN remote-path (AIA-02)
+            match program {
+                SessionProgram::Grok => {
+                    return projection
+                        .grok
+                        .as_ref()?
+                        .sessions
+                        .iter()
+                        .max_by_key(|session| session.opened_at)
+                        .map(|session| session.session_id.clone())
+                }
+                SessionProgram::OpenCode => {
+                    return projection.sessions.as_ref()?.active_session_id.clone()
+                }
+                _ => {}
+            }
+            // END remote-path
+        } else if self.integrations[index].follow() == FollowKind::SessionChannel {
+            return self
+                .active_session()
+                .map(|session| session.session_id.clone());
+        }
+        self.tab_states.get(index)?.reported_session()
     }
 
     /// The pane's URL confirmation card, if one is showing.
@@ -6179,6 +6272,7 @@ impl Workbench {
             remote.session_open,
             directory,
             launch,
+            self.resume.as_ref().map(|session| session.id.clone()),
             rows,
             cols,
         );
@@ -7281,6 +7375,7 @@ impl Workbench {
         );
         self.teardown_tab_states();
         self.terminal_target = TerminalTarget::RemoteShell { authority };
+        self.resume = None;
         if let Some(remote) = self.remote.as_mut() {
             // Whichever answer told the tab, the terminal's child is a new one:
             // a reset can have discarded the `ShellStarted` that does this
@@ -11195,6 +11290,7 @@ mod tests {
             workspace_error: None,
             terminal_cwd: cwd.clone(),
             terminal_target: target,
+            resume: None,
             paths: None,
             config_failure: None,
             diag: Diagnostics::unavailable("grok running probe"),
@@ -11977,6 +12073,7 @@ mod tests {
                     crate::remote_session::SessionOpen::New,
                     root.clone(),
                     made_remote::protocol::LaunchTarget::Shell,
+                    None,
                     24,
                     80,
                 ),
@@ -12159,6 +12256,7 @@ mod tests {
                     crate::remote_session::SessionOpen::New,
                     root.clone(),
                     made_remote::protocol::LaunchTarget::Shell,
+                    None,
                     24,
                     80,
                 ),
@@ -12662,6 +12760,7 @@ mod tests {
                 let id = client
                     .request(
                         Operation::Open {
+                            resume: None,
                             directory: self.root.clone(),
                             target: LaunchTarget::Shell,
                             rows: 24,
@@ -24706,6 +24805,7 @@ mod tests {
                 bench.identity.clone(),
                 1,
                 Operation::Open {
+                    resume: None,
                     directory: root.clone(),
                     target: launch,
                     rows: 24,
@@ -25297,6 +25397,7 @@ mod tests {
                 bench.identity.clone(),
                 1,
                 Operation::Open {
+                    resume: None,
                     directory: bench.root.clone(),
                     target: LaunchTarget::Shell,
                     rows: 24,

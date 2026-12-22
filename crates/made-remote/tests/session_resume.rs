@@ -1,0 +1,293 @@
+//! Recent sessions through the real companion: listing and checking in the
+//! browse grant, and resuming in a tab. Programs are stand-in scripts and the
+//! home is a temporary directory; no real session store is opened.
+#![cfg(unix)]
+
+use made_remote::{
+    protocol::*,
+    sessions::SessionProgram,
+    supervisor::{read_envelope, write_envelope},
+};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
+};
+
+const SESSION: &str = "0b9f1f5e-1111-4222-8333-444455556666";
+
+struct Host {
+    _temp: tempfile::TempDir,
+    home: PathBuf,
+    work: PathBuf,
+}
+
+impl Host {
+    /// A home whose `PATH` has stand-ins for `programs`. Each records its
+    /// folder and arguments, one line per start, and stays open.
+    fn new(programs: &[&str]) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let work = home.join("work");
+        fs::create_dir(&work).unwrap();
+        let bin = home.join("bin");
+        fs::create_dir(&bin).unwrap();
+        for program in programs {
+            let file = bin.join(program);
+            fs::write(
+                &file,
+                "#!/bin/sh\necho \"$(pwd)|$*\" >> \"$HOME/starts\"\necho STARTED\nexec sleep 60\n",
+            )
+            .unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Self {
+            _temp: temp,
+            home,
+            work,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_made-remote"));
+        command
+            .arg("--stdio")
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("SHELL", "/bin/sh")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.home.join("bin").display()),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command
+    }
+
+    fn starts(&self) -> Vec<String> {
+        fs::read_to_string(self.home.join("starts"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Run one browse grant with `operations` after its open.
+    fn browse(&self, operations: Vec<BrowseOperation>) -> Vec<BrowseEnvelope> {
+        let identity = BrowseIdentity {
+            authority: AuthorityId([5; 16]),
+            grant: BrowseGrant::random().unwrap(),
+            epoch: 1,
+        };
+        let mut child = self.command().spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let all = [BrowseOperation::BrowseOpen]
+            .into_iter()
+            .chain(operations)
+            .chain([BrowseOperation::BrowseClose]);
+        for (index, operation) in all.enumerate() {
+            let request = BrowseEnvelope::new(identity.clone(), index as u64 + 1, operation);
+            stdin.write_all(&encode_browse(&request).unwrap()).unwrap();
+        }
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let mut decoder = BrowseFrameDecoder::new();
+        let mut rest = output.stdout.as_slice();
+        let mut replies = Vec::new();
+        while !rest.is_empty() {
+            let (used, reply) = decoder.push(rest).unwrap();
+            rest = &rest[used..];
+            replies.extend(reply);
+        }
+        replies
+    }
+}
+
+fn remote(path: &Path) -> RemotePath {
+    RemotePath::new(path.as_os_str().as_encoded_bytes().to_vec()).unwrap()
+}
+
+fn identity() -> Identity {
+    Identity {
+        authority: AuthorityId::random().unwrap(),
+        tab: TabCapability::random().unwrap(),
+        epoch: 1,
+        generation: 1,
+    }
+}
+
+/// One desktop attachment to a tab's session.
+struct Tab {
+    child: Child,
+    stdin: ChildStdin,
+    frames: Receiver<WireEnvelope>,
+}
+
+impl Tab {
+    fn start(host: &Host, identity: &Identity, first: Operation) -> Self {
+        let mut child = host.command().spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        write_envelope(&mut stdin, &WireEnvelope::new(identity.clone(), 1, first)).unwrap();
+        let (sender, frames) = mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(frame) = read_envelope(&mut stdout) {
+                if sender.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            frames,
+        }
+    }
+
+    fn until(&self, mut wanted: impl FnMut(&Operation) -> bool) {
+        let limit = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = limit.saturating_duration_since(Instant::now());
+            let frame = self.frames.recv_timeout(left).expect("a frame in time");
+            if wanted(&frame.operation) {
+                return;
+            }
+        }
+    }
+
+    fn close(mut self, identity: &Identity) {
+        write_envelope(
+            &mut self.stdin,
+            &WireEnvelope::new(identity.clone(), 99, Operation::Close),
+        )
+        .unwrap();
+        self.until(|operation| matches!(operation, Operation::Closed { .. }));
+        let _ = self.child.wait();
+    }
+}
+
+fn open(host: &Host, target: LaunchTarget) -> Operation {
+    Operation::Open {
+        directory: remote(&host.work),
+        target,
+        resume: Some(SESSION.to_owned()),
+        rows: 24,
+        cols: 80,
+    }
+}
+
+#[test]
+fn each_program_resumes_its_session_directly_in_its_folder() {
+    for (target, program, arguments) in [
+        (LaunchTarget::Claude, "claude", "--resume"),
+        (LaunchTarget::Codex, "codex", "resume"),
+        (LaunchTarget::Grok, "grok", "--resume"),
+        (LaunchTarget::OpenCode, "opencode", "--session"),
+        (LaunchTarget::Antigravity, "agy", "--conversation"),
+    ] {
+        let host = Host::new(&[program]);
+        let identity = identity();
+        let tab = Tab::start(&host, &identity, open(&host, target));
+        let mut output = Vec::new();
+        tab.until(|operation| {
+            if let Operation::TerminalOutput { data, .. } = operation {
+                output.extend_from_slice(data.as_bytes());
+            }
+            output.windows(7).any(|window| window == b"STARTED")
+        });
+        let expected = format!("{}|{arguments} {SESSION}", host.work.display());
+        // OpenCode's version is asked before it is offered.
+        let starts: Vec<_> = host
+            .starts()
+            .into_iter()
+            .filter(|line| !line.ends_with("--version"))
+            .collect();
+        assert_eq!(starts, [expected], "{program}");
+        tab.close(&identity);
+    }
+}
+
+#[test]
+fn a_reattach_keeps_the_resumed_program_and_never_starts_it_again() {
+    let host = Host::new(&["claude"]);
+    let mut identity = identity();
+    let mut first = Tab::start(&host, &identity, open(&host, LaunchTarget::Claude));
+    first.until(|_| !host.starts().is_empty());
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+
+    identity.epoch = 2;
+    let second = Tab::start(&host, &identity, Operation::Attach { rows: 24, cols: 80 });
+    second.until(|operation| matches!(operation, Operation::TerminalOutput { done: true, .. }));
+    assert_eq!(host.starts().len(), 1);
+    second.close(&identity);
+}
+
+#[test]
+fn a_resume_without_its_folder_or_program_fails_at_once_and_starts_nothing() {
+    let host = Host::new(&["claude"]);
+    let missing_program = open(&host, LaunchTarget::Codex);
+    let mut missing_folder = open(&host, LaunchTarget::Claude);
+    if let Operation::Open { directory, .. } = &mut missing_folder {
+        *directory = remote(&host.home.join("gone"));
+    }
+    for first in [missing_program, missing_folder] {
+        let started = Instant::now();
+        let mut tab = Tab::start(&host, &identity(), first);
+        assert!(!tab.child.wait().unwrap().success());
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+    assert!(host.starts().is_empty());
+}
+
+#[test]
+fn the_resume_check_names_what_is_missing_and_starts_nothing() {
+    let host = Host::new(&["claude"]);
+    let file = host.home.join("file");
+    fs::write(&file, "x").unwrap();
+    let asked = [
+        (
+            SessionProgram::Claude,
+            host.work.clone(),
+            ResumeCheck::Ready,
+        ),
+        (
+            SessionProgram::Claude,
+            host.home.join("gone"),
+            ResumeCheck::FolderMissing,
+        ),
+        (SessionProgram::Claude, file, ResumeCheck::FolderMissing),
+        (
+            SessionProgram::Codex,
+            host.work.clone(),
+            ResumeCheck::ProgramMissing,
+        ),
+    ];
+    let replies = host.browse(
+        asked
+            .iter()
+            .map(|(program, path, _)| BrowseOperation::BrowseResumeCheck {
+                program: *program,
+                path: remote(path),
+            })
+            .collect(),
+    );
+    for (index, (program, path, result)) in asked.iter().enumerate() {
+        assert_eq!(
+            replies[index + 1].operation,
+            BrowseOperation::BrowseResumeChecked {
+                program: *program,
+                path: remote(path),
+                result: *result,
+            }
+        );
+    }
+    assert!(host.starts().is_empty());
+}

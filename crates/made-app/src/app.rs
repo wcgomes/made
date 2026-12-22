@@ -24,10 +24,11 @@ use crate::integrations::{
 use crate::open_workspace::{
     ConnectionState as HostConnection, HostButton, HostId, LaunchKind, OpenWorkspace,
 };
+use crate::recent_sessions::{Availability, RecentSessions, SessionKey};
 use crate::ssh_servers::{PrivateMetadataStorage, ProbeAttempt, ServerMetadata, ServerRegistry};
 use crate::tab_strip::{Slot, TabMember, TabStrip};
 use crate::theme;
-use crate::tui::TerminalTarget;
+use crate::tui::{ResumeSession, TerminalTarget};
 use crate::ui;
 use crate::updates::{UpdateAction, UpdatePanel, UpdateScheduler};
 use crate::wake::AppWake;
@@ -39,6 +40,7 @@ use crate::workspace::{
 use crate::workspace_picker::{AddressError, WorkspacePicker};
 use crate::{APP_NAME, APP_VERSION};
 use made_remote::protocol::{AuthorityId, RemotePath};
+use made_remote::sessions::{SessionList, SessionProgram};
 
 /// The window and Dock icon, embedded at build time.
 ///
@@ -179,7 +181,8 @@ impl AppOptions {
     ///
     /// This clears any explicit list; the last builder call wins. The lookup
     /// stays metadata-only. When it reports grok, a separate worker may install
-    /// the shipped plugin. An explicit catalog never does.
+    /// the shipped plugin, and the Open workspace screen reads the session
+    /// stores of what it finds. An explicit catalog never does either.
     pub fn with_compatible_tui_detection(mut self) -> Self {
         self.compatible_tuis.clear();
         self.detect_compatible_tuis = true;
@@ -310,6 +313,26 @@ struct PendingStart {
     source: WorkspaceSource,
 }
 
+/// Start the runtime of a validated plan, for a stored session when there is
+/// one.
+fn start_planned(
+    integrations: IntegrationList,
+    plan: LaunchPlan,
+    target: TerminalTarget,
+    resume: Option<ResumeSession>,
+    prepared_at: Instant,
+) -> Workbench {
+    match resume {
+        Some(resume) => {
+            Workbench::start_resuming_in(integrations, plan, target, resume, prepared_at)
+        }
+        None => {
+            let cwd = plan.terminal_cwd().to_path_buf();
+            Workbench::start_in(integrations, Some(plan), None, cwd, target, prepared_at)
+        }
+    }
+}
+
 /// Look up which integrations of `list` have their program on `PATH`, in list
 /// order. Metadata only; nothing is spawned.
 fn detect_integrations(list: IntegrationList) -> Vec<IntegrationRef> {
@@ -392,6 +415,9 @@ pub struct AppModel {
     theme_ready: bool,
     native_backdrop: NativeBackdropStatus,
     compatible_tuis: Vec<IntegrationRef>,
+    /// What the sessions side shows for this computer instead of reading any
+    /// store: always set with an explicit catalog.
+    held_sessions: Option<SessionList>,
     compatible_tui_receiver: Option<Receiver<Vec<IntegrationRef>>>,
     // BEGIN remote-path (AIA-02)
     /// Per-server remote Grok plugin install outcome, from the bounded
@@ -425,6 +451,8 @@ pub struct AppModel {
     /// App-wide integration state, parallel to `integrations`.
     app_states: Slots<Box<dyn AppState>>,
     terminal_target: TerminalTarget,
+    /// The stored session the scheduled local start resumes.
+    resume: Option<ResumeSession>,
     smoke: Option<SmokeState>,
     ssh: Result<ServerRegistry<PrivateMetadataStorage>, String>,
     ssh_selected: Option<made_remote::protocol::AuthorityId>,
@@ -591,6 +619,13 @@ impl AppModel {
             theme_ready: false,
             native_backdrop: NativeBackdropStatus::default(),
             compatible_tuis: options.compatible_tuis,
+            held_sessions: (!options.detect_compatible_tuis).then(|| SessionList {
+                now_ms: crate::recent_sessions::now_ms(),
+                home: None,
+                records: Vec::new(),
+                truncated: false,
+                failures: Vec::new(),
+            }),
             compatible_tui_receiver,
             integrations: PRODUCT,
             app_states,
@@ -603,6 +638,7 @@ impl AppModel {
             remote_antigravity_install_attempts: Vec::new(),
             // END remote-path
             terminal_target: TerminalTarget::Shell,
+            resume: None,
             smoke,
             ssh: load_ssh_registry(),
             ssh_selected: None,
@@ -1947,6 +1983,71 @@ impl AppModel {
         Ok(())
     }
 
+    /// The integration of this app that lists and resumes `program`'s sessions.
+    fn session_integration(&self, program: SessionProgram) -> Option<IntegrationRef> {
+        self.integrations
+            .iter()
+            .copied()
+            .find(|tui| tui.session_program() == Some(program))
+    }
+
+    /// Select the tab of `host` known to have `session` open, if any.
+    pub(crate) fn select_session_tab(&mut self, host: HostId, session: &ResumeSession) -> bool {
+        let authority = match host {
+            HostId::Local => None,
+            HostId::Ssh(id) => Some(id),
+        };
+        let open = self.workspaces.iter().find(|(_, workbench)| {
+            workbench.remote_authority() == authority
+                && workbench.has_session(session.program, &session.id)
+        });
+        match open.map(|(id, _)| *id) {
+            Some(id) => self.switch_workspace(id),
+            None => false,
+        }
+    }
+
+    /// Start a new local tab whose PTY child resumes `session` in `path`, its
+    /// own folder. Nothing else is started, prepared or tried when the folder
+    /// or the program is gone; the error says which.
+    pub(crate) fn begin_session_in(
+        &mut self,
+        session: ResumeSession,
+        path: &Path,
+    ) -> Result<(), String> {
+        let tui = self
+            .session_integration(session.program)
+            .ok_or_else(|| "That program is not available. Nothing was started.".to_owned())?;
+        if detect_integrations(self.integrations)
+            .iter()
+            .all(|found| *found != tui)
+        {
+            return Err(format!(
+                "{} was not found. Nothing was started.",
+                tui.descriptor().label
+            ));
+        }
+        self.begin_tui_workspace_in(tui, path)
+            .map_err(|error| error.message())?;
+        self.resume = Some(session);
+        Ok(())
+    }
+
+    /// Start a new SSH tab that resumes `session` in `directory`, which the
+    /// server just checked.
+    pub(crate) fn begin_remote_session_in(
+        &mut self,
+        id: AuthorityId,
+        session: ResumeSession,
+        directory: RemotePath,
+    ) -> Result<(), String> {
+        let tui = self
+            .session_integration(session.program)
+            .ok_or_else(|| "That program is not available. Nothing was started.".to_owned())?;
+        let target = crate::remote_workspace::remote_launch_target(LaunchKind::Tui(tui), id);
+        self.begin_remote_launch(target, directory, Some(session))
+    }
+
     /// Open a shell workspace in `path`, the Open workspace screen's effective
     /// launch path, with the folder picker's confirmation semantics. A path
     /// that fails validation changes nothing, so the screen stays open with
@@ -1965,6 +2066,15 @@ impl AppModel {
         &mut self,
         target: TerminalTarget,
         directory: made_remote::protocol::RemotePath,
+    ) -> Result<(), String> {
+        self.begin_remote_launch(target, directory, None)
+    }
+
+    fn begin_remote_launch(
+        &mut self,
+        target: TerminalTarget,
+        directory: made_remote::protocol::RemotePath,
+        resume: Option<ResumeSession>,
     ) -> Result<(), String> {
         let Some(authority) = target.authority() else {
             return Err("Choose a saved server for an SSH launch.".to_owned());
@@ -1991,6 +2101,7 @@ impl AppModel {
             snapshot,
             directory,
             target,
+            resume,
             Instant::now(),
         )?;
         let source = self.launch.source();
@@ -2352,13 +2463,11 @@ impl AppModel {
         let source = self.launch.source();
         match &self.launch {
             WorkspaceLaunch::Ready(plan) => {
-                let cwd = plan.terminal_cwd().to_path_buf();
-                let workbench = Workbench::start_in(
+                let workbench = start_planned(
                     self.integrations,
-                    Some(plan.clone()),
-                    None,
-                    cwd,
+                    plan.clone(),
                     self.terminal_target,
+                    self.resume.clone(),
                     prepared_at,
                 );
                 self.insert_workbench(workbench, source);
@@ -2388,12 +2497,10 @@ impl AppModel {
             return;
         }
         let source = self.launch.source();
-        let (plan, launch_error, cwd) = match &self.launch {
-            WorkspaceLaunch::Ready(plan) => {
-                (Some(plan.clone()), None, plan.terminal_cwd().to_path_buf())
-            }
+        let planned = match &self.launch {
+            WorkspaceLaunch::Ready(plan) => Ok(plan.clone()),
             WorkspaceLaunch::TerminalFallback { error, cwd, .. } => {
-                (None, Some(error.clone()), cwd.clone())
+                Err((error.clone(), cwd.clone()))
             }
             WorkspaceLaunch::Picker { .. } => {
                 self.start_pending = false;
@@ -2406,6 +2513,7 @@ impl AppModel {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let terminal_target = self.terminal_target;
+        let resume = self.resume.clone();
         let integrations = self.integrations;
         let prepared_at = Instant::now();
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -2416,14 +2524,19 @@ impl AppModel {
                 if worker_cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let mut workbench = Workbench::start_in(
-                    integrations,
-                    plan,
-                    launch_error,
-                    cwd,
-                    terminal_target,
-                    prepared_at,
-                );
+                let mut workbench = match planned {
+                    Ok(plan) => {
+                        start_planned(integrations, plan, terminal_target, resume, prepared_at)
+                    }
+                    Err((error, cwd)) => Workbench::start_in(
+                        integrations,
+                        None,
+                        Some(error),
+                        cwd,
+                        terminal_target,
+                        prepared_at,
+                    ),
+                };
                 if worker_cancel.load(Ordering::Acquire) {
                     workbench.shutdown();
                     return;
@@ -2491,6 +2604,7 @@ impl AppModel {
     /// thread.
     fn cancel_pending_start(&mut self) {
         self.group_origin = None;
+        self.resume = None;
         let Some(pending) = self.pending_start.take() else {
             return;
         };
@@ -3347,8 +3461,19 @@ enum RemoteLink {
 struct RemoteSession {
     id: AuthorityId,
     link: RemoteLink,
+    /// Why Made's helper could not be used there, once that is known.
+    helper: Option<HelperProblem>,
     /// Password handling of the current staging or browse attempt.
     secret: crate::credential_cache::AttemptSecret,
+}
+
+/// Why a reachable SSH host has no usable helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelperProblem {
+    /// Its staging was refused or failed.
+    Missing,
+    /// Another build of it is there and its update is not approved.
+    Outdated,
 }
 
 /// A contextual notice kind of the Open workspace screen's notice line.
@@ -3506,6 +3631,11 @@ struct Screen {
     dismissed: [Option<String>; 4],
     rows: (RowsKey, Arc<Vec<ScreenRow>>),
     picker_key: Option<(u64, u64, Option<usize>, PathBuf)>,
+    sessions: RecentSessions,
+    /// The answer of a local session read.
+    session_read: Option<Receiver<SessionList>>,
+    /// The session whose folder and program the server is checking.
+    resuming: Option<SessionKey>,
 }
 
 /// Identity of the rendered rows: host, picker instance, revision and root,
@@ -3668,6 +3798,9 @@ impl AppModel {
                 dismissed: Default::default(),
                 rows: (None, Arc::new(Vec::new())),
                 picker_key: None,
+                sessions: RecentSessions::new(self.integrations),
+                session_read: None,
+                resuming: None,
             });
             let selected = self
                 .screen
@@ -3680,6 +3813,7 @@ impl AppModel {
         self.mirror_local_picker();
         self.refresh_host_states();
         self.pump_remote();
+        self.sync_sessions();
         self.poll_worktree_delete();
         self.poll_worktree_create();
         let Some(screen) = self.screen.as_mut() else {
@@ -3908,6 +4042,7 @@ impl AppModel {
         // A host change clears the previous host's test report.
         self.ssh_notice = None;
         screen.launch_error = None;
+        screen.resuming = None;
         screen.picker_key = None;
         match host {
             HostId::Local => {
@@ -3945,7 +4080,12 @@ impl AppModel {
         };
         let secret = self.attempt_secret(id);
         if let Some(screen) = self.screen.as_mut() {
-            screen.remote = Some(RemoteSession { id, link, secret });
+            screen.remote = Some(RemoteSession {
+                id,
+                link,
+                helper: None,
+                secret,
+            });
         }
     }
 
@@ -4075,6 +4215,7 @@ impl AppModel {
             .and_then(|screen| screen.remote.as_mut())
         {
             session.link = link;
+            session.helper = (!approve).then_some(HelperProblem::Missing);
         }
     }
 
@@ -4198,8 +4339,15 @@ impl AppModel {
                     }
                     _ => HostConnection::Failed(error.detail),
                 };
+                use crate::remote_session::SshFailureClass as Class;
+                let helper = match error.class {
+                    Class::UpdateRequired => Some(HelperProblem::Outdated),
+                    Class::MissingCapability | Class::Other => Some(HelperProblem::Missing),
+                    _ => None,
+                };
                 if let Some(session) = screen.remote.as_mut() {
                     session.link = RemoteLink::Stopped(state);
+                    session.helper = helper;
                 }
             }
         }
@@ -4213,6 +4361,7 @@ impl AppModel {
             id,
             link: RemoteLink::Browsing(connection),
             secret,
+            ..
         }) = screen.remote.as_mut()
         else {
             return;
@@ -4248,6 +4397,7 @@ impl AppModel {
         let mut launch: Option<(LaunchKind, RemotePath)> = None;
         let mut removed = None;
         let mut added = None;
+        let mut resumed = None;
         let mut authenticated = false;
         for event in events {
             use crate::remote_workspace::BrowseEvent;
@@ -4334,6 +4484,27 @@ impl AppModel {
                     }
                 }
                 BrowseEvent::WorktreeAdded { name, outcome } => added = Some((name, outcome)),
+                BrowseEvent::Sessions { list } => {
+                    screen
+                        .sessions
+                        .apply(list, crate::recent_sessions::now_ms());
+                }
+                BrowseEvent::ResumeChecked {
+                    program,
+                    id: session,
+                    path,
+                    result,
+                } => {
+                    let key = SessionKey {
+                        program,
+                        id: session,
+                    };
+                    // Only the session the user is still waiting for opens.
+                    if screen.resuming.as_ref() == Some(&key) {
+                        screen.resuming = None;
+                        resumed = Some((key, path, result));
+                    }
+                }
                 BrowseEvent::Ended => {}
             }
         }
@@ -4378,6 +4549,9 @@ impl AppModel {
         if let Some((name, outcome)) = added {
             self.finish_worktree_create(HostId::Ssh(id), &name, &outcome);
         }
+        if let Some((key, path, result)) = resumed {
+            self.finish_remote_resume(id, key, path, result);
+        }
         if let Some((kind, path)) = launch {
             let target = crate::remote_workspace::remote_launch_target(kind, id);
             if let Err(error) = self.begin_remote_workspace_in(target, path) {
@@ -4385,6 +4559,251 @@ impl AppModel {
                     screen.launch_error = Some(error);
                 }
             }
+        }
+    }
+
+    /// Keep the sessions side on the selected host: what that host can list,
+    /// the read that is due, and the answer of a local one.
+    fn sync_sessions(&mut self) {
+        let Some(screen) = self.screen.as_ref() else {
+            return;
+        };
+        let host = screen.model.selected_host();
+        let availability = self.session_availability(screen, host);
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        screen.sessions.follow(host, availability);
+        if !screen.sessions.is_reading() {
+            // The read this answers was for another host.
+            screen.session_read = None;
+        }
+        if let Some(receiver) = screen.session_read.as_ref() {
+            let answer = match receiver.try_recv() {
+                Ok(list) => Some(Some(list)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(None),
+            };
+            if let Some(list) = answer {
+                screen.session_read = None;
+                screen
+                    .sessions
+                    .apply(list, crate::recent_sessions::now_ms());
+            }
+        }
+        let Some(programs) = screen.sessions.take_read() else {
+            return;
+        };
+        let started = match host {
+            HostId::Local if self.held_sessions.is_some() => {
+                screen
+                    .sessions
+                    .apply(self.held_sessions.clone(), crate::recent_sessions::now_ms());
+                true
+            }
+            HostId::Local => {
+                screen.session_read =
+                    crate::recent_sessions::spawn_local_read(programs, self.wake.clone());
+                screen.session_read.is_some()
+            }
+            HostId::Ssh(_) => match screen.remote.as_mut().map(|session| &mut session.link) {
+                Some(RemoteLink::Browsing(connection)) => {
+                    connection.browse_mut().read_sessions(programs).is_ok()
+                }
+                _ => false,
+            },
+        };
+        if !started {
+            screen
+                .sessions
+                .apply(None, crate::recent_sessions::now_ms());
+        }
+    }
+
+    fn session_availability(&self, screen: &Screen, host: HostId) -> Availability {
+        let ready = |found: Vec<SessionProgram>| {
+            if found.is_empty() {
+                Availability::NoAgents
+            } else {
+                Availability::Ready(found)
+            }
+        };
+        let id = match host {
+            HostId::Local if self.compatible_tui_receiver.is_some() => {
+                return Availability::Detecting
+            }
+            HostId::Local => {
+                return ready(
+                    self.compatible_tuis
+                        .iter()
+                        .filter_map(|tui| tui.session_program())
+                        .collect(),
+                )
+            }
+            HostId::Ssh(id) => id,
+        };
+        let Some(session) = screen.remote.as_ref() else {
+            return Availability::NotConnected;
+        };
+        match &session.link {
+            RemoteLink::Probing | RemoteLink::Staging { .. } => Availability::Connecting,
+            RemoteLink::Consent { .. } => Availability::NeedsHelper,
+            RemoteLink::Stopped(_) => match session.helper {
+                Some(HelperProblem::Missing) => Availability::NeedsHelper,
+                Some(HelperProblem::Outdated) => Availability::UpdateHelper,
+                None => Availability::NotConnected,
+            },
+            RemoteLink::Browsing(connection)
+                if connection.browse().phase() != crate::remote_workspace::BrowsePhase::Open =>
+            {
+                Availability::Connecting
+            }
+            RemoteLink::Browsing(_) => {
+                let Ok(registry) = self.ssh.as_ref() else {
+                    return Availability::NotConnected;
+                };
+                ready(
+                    self.integrations
+                        .iter()
+                        .filter(|tui| {
+                            registry.can_launch_target(
+                                crate::remote_workspace::remote_launch_target(
+                                    LaunchKind::Tui(**tui),
+                                    id,
+                                ),
+                            )
+                        })
+                        .filter_map(|tui| tui.session_program())
+                        .collect(),
+                )
+            }
+        }
+    }
+
+    /// Show `list` as this computer's sessions instead of reading its stores.
+    ///
+    /// Test-only seam: the product list comes from [`Self::sync_sessions`].
+    pub fn hold_local_sessions(&mut self, list: SessionList) {
+        self.held_sessions = Some(list);
+        if let Some(screen) = self.screen.as_mut() {
+            screen.sessions.refresh();
+        }
+    }
+
+    /// The sessions side while the screen is shown.
+    pub fn screen_sessions(&self) -> Option<&RecentSessions> {
+        self.screen.as_ref().map(|screen| &screen.sessions)
+    }
+
+    /// The sessions side, to filter, select in or refresh it.
+    pub fn screen_sessions_mut(&mut self) -> Option<&mut RecentSessions> {
+        self.screen.as_mut().map(|screen| &mut screen.sessions)
+    }
+
+    /// Open the session in row `index`: select the tab known to have it, else
+    /// start its program on it in its own folder. A refusal starts nothing and
+    /// keeps the screen open with the reason.
+    pub fn screen_open_session(&mut self, index: usize) {
+        // The first click of a double click may already have closed the screen.
+        if !self.is_picker() {
+            return;
+        }
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        let host = screen.model.selected_host();
+        let Some(row) = screen
+            .sessions
+            .row(index)
+            .filter(|row| row.problem().is_none())
+        else {
+            return;
+        };
+        let (key, directory) = (row.key.clone(), row.directory.clone());
+        if screen.resuming.as_ref() == Some(&key) {
+            return;
+        }
+        screen.launch_error = None;
+        let session = ResumeSession {
+            program: key.program,
+            id: key.id.clone(),
+        };
+        if self.select_session_tab(host, &session) {
+            return;
+        }
+        let error = match host {
+            HostId::Local => self.begin_session_in(session, Path::new(&directory)).err(),
+            HostId::Ssh(_) => {
+                let Some(screen) = self.screen.as_mut() else {
+                    return;
+                };
+                let path = RemotePath::new(directory.into_bytes()).ok();
+                match (
+                    screen.remote.as_mut().map(|session| &mut session.link),
+                    path,
+                ) {
+                    (Some(RemoteLink::Browsing(connection)), Some(path)) => {
+                        let asked =
+                            connection
+                                .browse_mut()
+                                .check_resume(key.program, key.id.clone(), path);
+                        match asked {
+                            Ok(_) => {
+                                screen.resuming = Some(key);
+                                None
+                            }
+                            Err(_) => Some(
+                                "The server could not check that session. Nothing was started."
+                                    .to_owned(),
+                            ),
+                        }
+                    }
+                    _ => Some("The server is not connected. Nothing was started.".to_owned()),
+                }
+            }
+        };
+        if let (Some(error), Some(screen)) = (error, self.screen.as_mut()) {
+            screen.launch_error = Some(error);
+        }
+    }
+
+    /// Open the session the server just checked, or say what is missing there.
+    fn finish_remote_resume(
+        &mut self,
+        id: AuthorityId,
+        key: SessionKey,
+        path: RemotePath,
+        result: Option<made_remote::protocol::ResumeCheck>,
+    ) {
+        use made_remote::protocol::ResumeCheck;
+        let error = match result {
+            Some(ResumeCheck::Ready) => {
+                let session = ResumeSession {
+                    program: key.program,
+                    id: key.id,
+                };
+                self.begin_remote_session_in(id, session, path).err()
+            }
+            Some(ResumeCheck::FolderMissing) => {
+                Some("The folder of that session no longer exists. Nothing was started.".to_owned())
+            }
+            Some(ResumeCheck::FolderUnreadable) => {
+                Some("The folder of that session is not readable. Nothing was started.".to_owned())
+            }
+            Some(ResumeCheck::ProgramMissing) => {
+                let label = self
+                    .session_integration(key.program)
+                    .map_or("The program", |tui| tui.descriptor().label);
+                Some(format!(
+                    "{label} was not found on that server. Nothing was started."
+                ))
+            }
+            None => {
+                Some("The server could not check that session. Nothing was started.".to_owned())
+            }
+        };
+        if let (Some(error), Some(screen)) = (error, self.screen.as_mut()) {
+            screen.launch_error = Some(error);
         }
     }
 

@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use made_bridge::security::Token;
 use made_bridge::server::BridgeHandle;
 use made_platform::AppPaths;
+use made_remote::sessions::SessionProgram;
 use made_terminal::PtyOptions;
 
 use crate::app::WorkspaceId;
@@ -123,6 +124,13 @@ pub trait Integration: Sync + 'static {
     /// Arguments of a direct launch of the integration's program.
     fn launch_args(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// The program whose stored sessions Made lists and resumes for this
+    /// integration, through [`made_remote::sessions`]: its reader and its
+    /// resume arguments. `None` for an integration without them.
+    fn session_program(&self) -> Option<SessionProgram> {
+        None
     }
 
     /// How the integration takes part in explorer-root follow.
@@ -787,6 +795,12 @@ pub trait TabState: Any + Send {
     /// The integration's diagnostics row for this tab, `remote` when the tab is
     /// a remote tab. `None` when the integration declares no row.
     fn row(&self, _remote: bool) -> Option<RowReport> {
+        None
+    }
+
+    /// The identifier of the session the tab's live program last reported,
+    /// when the integration's own channels name one.
+    fn reported_session(&self) -> Option<String> {
         None
     }
 

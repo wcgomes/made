@@ -4,6 +4,8 @@ pub mod diagnostics;
 pub(crate) mod launch;
 pub(crate) mod tab;
 
+use made_remote::sessions::SessionProgram;
+
 use super::{
     AppInit, AppState, Descriptor, DiagnosticsDecl, EnvContribution, EnvPolicy, FollowKind,
     Integration, Mark, Rank, TabInit, TabState, OPENCODE,
@@ -32,6 +34,10 @@ static DESCRIPTOR: Descriptor = Descriptor {
 impl Integration for OpenCode {
     fn descriptor(&self) -> &'static Descriptor {
         &DESCRIPTOR
+    }
+
+    fn session_program(&self) -> Option<SessionProgram> {
+        Some(SessionProgram::OpenCode)
     }
 
     fn follow(&self) -> FollowKind {

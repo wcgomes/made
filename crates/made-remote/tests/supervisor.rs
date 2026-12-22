@@ -682,6 +682,7 @@ fn attached_reader_survives_idle_reads_and_close_confirms_over_a_real_socket() {
         identity.clone(),
         1,
         Operation::Open {
+            resume: None,
             directory: RemotePath::new(workspace.as_os_str().as_encoded_bytes().to_vec()).unwrap(),
             target: LaunchTarget::Shell,
             rows: 24,
@@ -894,6 +895,7 @@ mod live {
                 identity.clone(),
                 1,
                 Operation::Open {
+                    resume: None,
                     directory: RemotePath::new(workspace.as_os_str().as_encoded_bytes().to_vec())
                         .unwrap(),
                     target: LaunchTarget::Shell,
@@ -6644,6 +6646,7 @@ mod frontend_exit {
         stream.write_all(&identity.epoch.to_be_bytes()).unwrap();
         let first = if epoch == 1 {
             Operation::Open {
+                resume: None,
                 directory: RemotePath::new(
                     setup
                         .home
@@ -6698,6 +6701,7 @@ mod frontend_exit {
             identity.clone(),
             1,
             Operation::Open {
+                resume: None,
                 directory: RemotePath::new(workspace.as_os_str().as_encoded_bytes().to_vec())
                     .unwrap(),
                 target: LaunchTarget::Shell,

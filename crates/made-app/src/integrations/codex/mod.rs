@@ -9,6 +9,7 @@ use std::time::Instant;
 use made_platform::{find_executable_on_path, host_platform, AppPaths, Platform, PlatformFamily};
 use made_remote::codex::{install, Spool, Tracker, SPOOL_ENV};
 use made_remote::protocol::{CodexSessionSnapshot, CodexSetup};
+use made_remote::sessions::SessionProgram;
 use made_terminal::{ResumeToken, RESUME_TOKEN_ENV};
 
 use super::{
@@ -45,6 +46,10 @@ const NOT_DETECTED: RowReport = RowReport::new(DiagnosticsPill::Inactive, "Codex
 impl Integration for Codex {
     fn descriptor(&self) -> &'static Descriptor {
         &DESCRIPTOR
+    }
+
+    fn session_program(&self) -> Option<SessionProgram> {
+        Some(SessionProgram::Codex)
     }
 
     fn follow(&self) -> FollowKind {
@@ -265,6 +270,11 @@ impl CodexTabState {
 }
 
 impl TabState for CodexTabState {
+    /// A server's snapshot carries no identifier, so a remote tab reports none.
+    fn reported_session(&self) -> Option<String> {
+        self.tracker.as_ref()?.session_id().map(str::to_owned)
+    }
+
     fn prepare_launch(
         &mut self,
         _target: TerminalTarget,

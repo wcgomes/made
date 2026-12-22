@@ -1189,6 +1189,11 @@ impl ClaudeTab {
         (!session.cwd.is_empty()).then(|| session.cwd.clone())
     }
 
+    /// The identifier of the tab's current session.
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        self.latest().map(|index| self.sessions[index].id.as_str())
+    }
+
     /// The outermost live session that `index` runs under, or `index` itself.
     /// A remote session the server marks nested carries no ancestry here: it
     /// goes with the tab's current session.

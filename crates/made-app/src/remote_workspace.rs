@@ -5747,8 +5747,9 @@ use crate::workspace_picker::AddressError;
 use made_platform::ssh_askpass::{PromptAnswer, PromptRequest};
 use made_remote::protocol::{
     AuthorityId, BrowseEnvelope, BrowseFrameDecoder, BrowseGrant, BrowseIdentity, BrowseOperation,
-    BrowseReplyProgress, DirectoryCheck, EntryKind,
+    BrowseReplyProgress, DirectoryCheck, EntryKind, ResumeCheck, MAX_SESSIONS_WIRE_BYTES,
 };
+use made_remote::sessions::{SessionList, SessionProgram};
 use std::path::PathBuf;
 
 /// How long one browse request may stay unanswered once it is on the wire.
@@ -5896,6 +5897,17 @@ pub enum BrowseEvent {
         name: String,
         outcome: made_remote::git_worktree::WorktreeAddition,
     },
+    /// The recent sessions of the server's user; `None` when the server did
+    /// not send a list that passes [`SessionList::is_valid`].
+    Sessions { list: Option<SessionList> },
+    /// The check right before session `id` of `program` is resumed; `None`
+    /// when the server did not answer it.
+    ResumeChecked {
+        program: SessionProgram,
+        id: String,
+        path: RemotePath,
+        result: Option<ResumeCheck>,
+    },
     /// The grant ended; no tab was affected.
     Ended,
 }
@@ -5923,6 +5935,8 @@ enum BrowsePurpose {
     RemoveWorktree(RemotePath),
     BranchList(RemotePath),
     AddWorktree(String),
+    Sessions,
+    Resume(SessionProgram, String, RemotePath),
 }
 
 struct BrowsePending {
@@ -6110,6 +6124,37 @@ impl RemoteBrowse {
         )
     }
 
+    /// Read the recent sessions of `programs`. At most one read is
+    /// unanswered: another request while it runs is dropped.
+    pub fn read_sessions(&mut self, programs: Vec<SessionProgram>) -> Result<(), ProtocolError> {
+        let is_read = |pending: &BrowsePending| matches!(pending.purpose, BrowsePurpose::Sessions);
+        if self.pending.iter().any(is_read) || self.queued.iter().any(is_read) {
+            return Ok(());
+        }
+        self.send(
+            BrowseOperation::BrowseSessions { programs },
+            BrowsePurpose::Sessions,
+        )
+        .map(|_| ())
+    }
+
+    /// Check on the server that session `id` of `program` can be resumed in
+    /// `path`, right before it is.
+    pub fn check_resume(
+        &mut self,
+        program: SessionProgram,
+        id: String,
+        path: RemotePath,
+    ) -> Result<u64, ProtocolError> {
+        self.send(
+            BrowseOperation::BrowseResumeCheck {
+                program,
+                path: path.clone(),
+            },
+            BrowsePurpose::Resume(program, id, path),
+        )
+    }
+
     /// Read the branch list of the repository at `directory` for the New
     /// worktree form.
     pub fn read_branches(&mut self, directory: RemotePath) -> Result<u64, ProtocolError> {
@@ -6255,7 +6300,8 @@ impl RemoteBrowse {
                 pending.truncated = *truncated;
             }
             BrowseOperation::BrowseGitResult { data, .. }
-            | BrowseOperation::BrowseBranchListResult { data, .. } => {
+            | BrowseOperation::BrowseBranchListResult { data, .. }
+            | BrowseOperation::BrowseSessionsResult { data, .. } => {
                 pending.data.extend_from_slice(data.as_bytes());
             }
             _ => {}
@@ -6395,6 +6441,27 @@ impl RemoteBrowse {
                     Ok(read) => events.push(BrowseEvent::Branches { path, read }),
                     Err(_) => self.fail(BrowsePurpose::BranchList(path), events),
                 }
+            }
+            BrowsePurpose::Sessions => {
+                let list = made_remote::protocol::decode_structured::<SessionList>(
+                    &pending.data,
+                    MAX_SESSIONS_WIRE_BYTES,
+                )
+                .ok()
+                .filter(SessionList::is_valid);
+                events.push(BrowseEvent::Sessions { list });
+            }
+            BrowsePurpose::Resume(program, id, path) => {
+                let result = match operation {
+                    BrowseOperation::BrowseResumeChecked { result, .. } => Some(*result),
+                    _ => None,
+                };
+                events.push(BrowseEvent::ResumeChecked {
+                    program,
+                    id,
+                    path,
+                    result,
+                });
             }
             BrowsePurpose::List(path) => {
                 if !self.root.as_ref().is_some_and(|root| path.is_within(root)) {
@@ -6604,6 +6671,13 @@ impl RemoteBrowse {
                 read: made_remote::git_branch::BranchListRead::Unavailable {
                     reason: "The server did not send the branch list.".to_owned(),
                 },
+            }),
+            BrowsePurpose::Sessions => events.push(BrowseEvent::Sessions { list: None }),
+            BrowsePurpose::Resume(program, id, path) => events.push(BrowseEvent::ResumeChecked {
+                program,
+                id,
+                path,
+                result: None,
             }),
             BrowsePurpose::Address(requested) => events.push(BrowseEvent::AddressChecked {
                 requested,

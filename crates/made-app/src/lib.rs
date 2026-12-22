@@ -38,6 +38,7 @@ pub mod metrics;
 pub mod offload;
 pub mod open_workspace;
 pub mod preferences;
+pub mod recent_sessions;
 pub mod remote_discard;
 pub mod remote_file_view;
 pub mod remote_session;

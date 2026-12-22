@@ -286,6 +286,10 @@ fn launch_contribution(launch: &ClaudeLaunchEnv) -> EnvContribution {
 }
 
 impl TabState for ClaudeTabState {
+    fn reported_session(&self) -> Option<String> {
+        self.tab()?.session_id().map(str::to_owned)
+    }
+
     fn row(&self, remote: bool) -> Option<RowReport> {
         Some(self.diagnostics(remote).into())
     }

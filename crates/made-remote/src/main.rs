@@ -12,6 +12,7 @@ use made_remote::{
     integration::{resolve_config, Integration},
     launch,
     protocol::*,
+    sessions::{self, SessionProgram},
     supervisor::{
         self, read_envelope, write_envelope, ChildLaunch, Endpoint, FollowUpShell, Supervisor,
     },
@@ -197,8 +198,21 @@ fn frontend() -> io::Result<()> {
         &paths.data_dir,
         &first.identity,
     ))?;
-    match first.operation {
-        Operation::Open { .. } => {
+    match &first.operation {
+        Operation::Open {
+            directory,
+            target,
+            resume,
+            ..
+        } => {
+            // Refused here, before anything exists: the desktop then gets an
+            // immediate failure instead of waiting for an endpoint.
+            if resume.is_some()
+                && session_program(*target)
+                    .is_none_or(|program| check_resume(program, directory) != ResumeCheck::Ready)
+            {
+                return Err(fail());
+            }
             // Absence or presence of tmux does not change this step.
             let _ = capabilities()?;
             // Atomic create, never restart/replace a lost existing session.
@@ -594,6 +608,14 @@ fn browse(
                 browse_worktree_remove(path, worktree)
             }
             BrowseOperation::BrowseBranchList { path } => browse_branch_list(path),
+            BrowseOperation::BrowseSessions { programs } => browse_sessions(programs),
+            BrowseOperation::BrowseResumeCheck { program, path } => {
+                vec![BrowseOperation::BrowseResumeChecked {
+                    program: *program,
+                    path: path.clone(),
+                    result: check_resume(*program, path),
+                }]
+            }
             BrowseOperation::BrowseWorktreeAdd { path, name, base } => {
                 browse_worktree_add(path, name, base)
             }
@@ -808,6 +830,66 @@ fn browse_branch_list(path: &RemotePath) -> Vec<BrowseOperation> {
     replies
 }
 
+/// The recent sessions of `programs`, as one chunked structured value. Only
+/// metadata leaves this server, and nothing is written or logged.
+fn browse_sessions(programs: &[SessionProgram]) -> Vec<BrowseOperation> {
+    let list = sessions::read_sessions(programs, &Environment::current());
+    let Ok(bytes) = encode_structured(&list, MAX_SESSIONS_WIRE_BYTES) else {
+        return browse_error(ErrorCode::Limit);
+    };
+    let count = bytes.chunks(MAX_CHUNK_BYTES).len();
+    let mut replies = Vec::with_capacity(count);
+    let mut offset = 0;
+    for (index, piece) in bytes.chunks(MAX_CHUNK_BYTES).enumerate() {
+        let Ok(data) = Chunk::new(piece.to_vec()) else {
+            return browse_error(ErrorCode::Limit);
+        };
+        replies.push(BrowseOperation::BrowseSessionsResult {
+            offset,
+            data,
+            done: index + 1 == count,
+        });
+        offset += piece.len() as u64;
+    }
+    replies
+}
+
+/// Whether a session of `program` can be resumed in `path` now.
+fn check_resume(program: SessionProgram, path: &RemotePath) -> ResumeCheck {
+    match check_directory(path) {
+        DirectoryCheck::Directory { .. } => {}
+        DirectoryCheck::Missing | DirectoryCheck::NotDirectory => {
+            return ResumeCheck::FolderMissing
+        }
+        DirectoryCheck::Unreadable => return ResumeCheck::FolderUnreadable,
+    }
+    let environment = Environment::current();
+    let found = match program {
+        SessionProgram::Antigravity => antigravity::detect_antigravity(&environment).is_some(),
+        SessionProgram::Claude => grok::detect_on_path(&environment, "claude").is_some(),
+        SessionProgram::Codex => codex::detect_codex(&environment).is_some(),
+        SessionProgram::Grok => grok::detect_grok(&environment).is_some(),
+        SessionProgram::OpenCode => find("opencode").is_ok(),
+    };
+    if found {
+        ResumeCheck::Ready
+    } else {
+        ResumeCheck::ProgramMissing
+    }
+}
+
+/// The program whose session a launch target resumes; a shell has none.
+fn session_program(target: LaunchTarget) -> Option<SessionProgram> {
+    match target {
+        LaunchTarget::Shell => None,
+        LaunchTarget::OpenCode => Some(SessionProgram::OpenCode),
+        LaunchTarget::Grok => Some(SessionProgram::Grok),
+        LaunchTarget::Antigravity => Some(SessionProgram::Antigravity),
+        LaunchTarget::Codex => Some(SessionProgram::Codex),
+        LaunchTarget::Claude => Some(SessionProgram::Claude),
+    }
+}
+
 /// Add a worktree with a new branch to the repository at `path`. The runner
 /// derives the path itself and accepts only a base the repository lists.
 fn browse_worktree_add(
@@ -830,7 +912,10 @@ fn browse_worktree_add(
 fn daemon() -> io::Result<()> {
     let first = read_envelope(&mut io::stdin().lock())?;
     let Operation::Open {
-        directory, target, ..
+        directory,
+        target,
+        resume,
+        ..
     } = &first.operation
     else {
         return Err(fail());
@@ -872,6 +957,14 @@ fn daemon() -> io::Result<()> {
             let program = grok::detect_on_path(&environment, "claude").ok_or_else(fail)?;
             (program, Vec::new())
         }
+    };
+    // A resume replaces the program's launch arguments and never falls back
+    // to a new session. `frontend` checked its folder and program.
+    let args = match resume {
+        None => args,
+        Some(id) => session_program(*target)
+            .and_then(|program| sessions::resume_arguments(program, id))
+            .ok_or_else(fail)?,
     };
     let inputs = PathsInputs::from_env(PlatformFamily::current());
     let home = inputs.home.ok_or_else(fail)?;

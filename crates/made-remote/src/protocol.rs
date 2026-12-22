@@ -1,5 +1,6 @@
 //! Versioned, authority-bound SSH stdio protocol. No host path conversion API.
 pub use crate::discard_protocol::*;
+use crate::sessions::{valid_session_id, SessionProgram};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
@@ -26,6 +27,8 @@ pub const MAX_SAVE_BYTES: u64 = made_explorer::save::SAVE_SIZE_LIMIT;
 pub const MAX_DIFF_WIRE_BYTES: u64 = crate::git_diff::MAX_DIFF_BYTES;
 /// Serialized branch list one read may move.
 pub const MAX_BRANCH_WIRE_BYTES: u64 = 8 * 1024 * 1024;
+/// Cap of one serialized session list.
+pub const MAX_SESSIONS_WIRE_BYTES: u64 = 4 * 1024 * 1024;
 /// Longest branch name or git message a frame may carry, in bytes.
 pub const MAX_WIRE_TEXT_BYTES: usize = 4096;
 /// Nonterminal RPC bound of SSH-09: every request of the editing, media, file
@@ -970,6 +973,10 @@ pub enum Operation {
     Open {
         directory: RemotePath,
         target: LaunchTarget,
+        /// The session of the target's program to resume. Omitted from the
+        /// wire when absent, so a plain launch is the frame it always was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<String>,
         rows: u16,
         cols: u16,
     },
@@ -1532,6 +1539,13 @@ impl Operation {
             | Self::TerminalResize { rows, cols }
                 if *rows == 0 || *cols == 0 =>
             {
+                return Err(ProtocolError::Limit);
+            }
+            Self::Open {
+                target,
+                resume: Some(id),
+                ..
+            } if *target == LaunchTarget::Shell || !valid_session_id(id) => {
                 return Err(ProtocolError::Limit);
             }
             Self::Cancel { request_id: 0 }
@@ -2643,12 +2657,22 @@ pub enum DirectoryCheck {
     NotDirectory,
 }
 
+/// What stands in the way of resuming a listed session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResumeCheck {
+    Ready,
+    FolderMissing,
+    FolderUnreadable,
+    ProgramMissing,
+}
+
 /// The closed browse surface: directory listing, directory check, the existing
-/// read-only Git reads, the branch list of the New worktree form, the removal
-/// of a linked worktree the user confirmed and the addition of a worktree the
-/// user asked for.
-/// No content read, watch, other write, terminal or upload verb exists here, and
-/// no tab verb is accepted.
+/// read-only Git reads, the branch list of the New worktree form, the session
+/// list of the integrated programs (metadata only, as [`crate::sessions`]
+/// reads it), the check before one is resumed, the removal of a linked
+/// worktree the user confirmed and the addition of a worktree the user asked
+/// for. No other content read, watch, other write, terminal or upload verb
+/// exists here, and no tab verb is accepted.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "data", deny_unknown_fields)]
 pub enum BrowseOperation {
@@ -2721,6 +2745,27 @@ pub enum BrowseOperation {
         name: String,
         outcome: crate::git_worktree::WorktreeAddition,
     },
+    /// Read the recent sessions of `programs` for this server's user.
+    BrowseSessions {
+        programs: Vec<SessionProgram>,
+    },
+    /// The serialized [`crate::sessions::SessionList`], chunked.
+    BrowseSessionsResult {
+        offset: u64,
+        data: Chunk,
+        done: bool,
+    },
+    /// Whether `program` is present and `path` is a readable directory, right
+    /// before a session is resumed there. Nothing is started.
+    BrowseResumeCheck {
+        program: SessionProgram,
+        path: RemotePath,
+    },
+    BrowseResumeChecked {
+        program: SessionProgram,
+        path: RemotePath,
+        result: ResumeCheck,
+    },
     Error {
         code: ErrorCode,
     },
@@ -2761,6 +2806,20 @@ impl BrowseOperation {
             {
                 return Err(ProtocolError::Limit);
             }
+            Self::BrowseSessions { programs }
+                if programs.is_empty()
+                    || programs.len() > 5
+                    || (1..programs.len()).any(|i| programs[..i].contains(&programs[i])) =>
+            {
+                return Err(ProtocolError::Limit);
+            }
+            Self::BrowseSessionsResult { offset, data, .. }
+                if offset
+                    .checked_add(data.0.len() as u64)
+                    .is_none_or(|n| n > MAX_SESSIONS_WIRE_BYTES) =>
+            {
+                return Err(ProtocolError::Limit);
+            }
             Self::BrowseWorktreeAdd { name, base, .. }
                 if name.len() > crate::git_branch::MAX_MESSAGE_CHARS || !base.is_bounded() =>
             {
@@ -2786,6 +2845,8 @@ impl BrowseOperation {
                 | Self::BrowseWorktreeRemove { .. }
                 | Self::BrowseBranchList { .. }
                 | Self::BrowseWorktreeAdd { .. }
+                | Self::BrowseSessions { .. }
+                | Self::BrowseResumeCheck { .. }
         )
     }
 }
@@ -2847,6 +2908,18 @@ impl BrowseEnvelope {
             ) => a == b,
             (BrowseWorktreeAdd { name: a, .. }, BrowseWorktreeAdded { name: b, .. }) => a == b,
             (BrowseBranchList { path: a }, BrowseBranchListResult { path: b, .. }) => a == b,
+            (BrowseSessions { .. }, BrowseSessionsResult { .. }) => true,
+            (
+                BrowseResumeCheck {
+                    program: a,
+                    path: c,
+                },
+                BrowseResumeChecked {
+                    program: b,
+                    path: d,
+                    ..
+                },
+            ) => a == b && c == d,
             (BrowseList { path: a }, BrowseListed { path: b, .. })
             | (BrowseCheck { path: a }, BrowseChecked { requested: b, .. }) => a == b,
             (
@@ -2914,8 +2987,8 @@ impl BrowseFrameDecoder {
 
 /// Bounded validation for one browse reply stream: at most
 /// MAX_BROWSE_ENTRIES unique listing paths, a contiguous Git byte stream
-/// under MAX_GIT_BYTES, or a contiguous branch-list stream under
-/// MAX_BRANCH_WIRE_BYTES. Any accept error poisons this instance.
+/// under MAX_GIT_BYTES, or a contiguous branch-list or session-list stream
+/// under MAX_BRANCH_WIRE_BYTES or MAX_SESSIONS_WIRE_BYTES. Any accept error poisons this instance.
 pub struct BrowseReplyProgress {
     request: BrowseEnvelope,
     entries: std::collections::HashSet<RemotePath>,
@@ -3007,6 +3080,17 @@ impl BrowseReplyProgress {
                     .bytes
                     .checked_add(data.as_bytes().len() as u64)
                     .filter(|n| *n <= MAX_BRANCH_WIRE_BYTES)
+                    .ok_or(ProtocolError::Limit)?;
+                self.done = *done;
+            }
+            BrowseOperation::BrowseSessionsResult { offset, data, done } => {
+                if *offset != self.bytes || (!done && data.as_bytes().is_empty()) {
+                    return Err(ProtocolError::Transfer);
+                }
+                self.bytes = self
+                    .bytes
+                    .checked_add(data.as_bytes().len() as u64)
+                    .filter(|n| *n <= MAX_SESSIONS_WIRE_BYTES)
                     .ok_or(ProtocolError::Limit)?;
                 self.done = *done;
             }

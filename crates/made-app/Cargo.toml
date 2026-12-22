@@ -11,6 +11,14 @@ made-explorer = { path = "../made-explorer", features = ["media-decode", "markup
 made-platform = { path = "../made-platform", default-features = true }
 made-remote = { path = "../made-remote" }
 made-terminal = { path = "../made-terminal" }
+# Local dates of the recent sessions. The system time zone comes from the OS,
+# and Windows, which has no zone database, gets the bundled one.
+jiff = { version = "1", default-features = false, features = [
+    "std",
+    "tz-system",
+    "tzdb-zoneinfo",
+    "tzdb-bundle-platform",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

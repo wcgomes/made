@@ -2233,6 +2233,143 @@ mod browse {
         std::iter::from_fn(|| browse.next_frame()).collect()
     }
 
+    fn session_reply(
+        request: &BrowseEnvelope,
+        offset: u64,
+        data: &[u8],
+        done: bool,
+    ) -> BrowseEnvelope {
+        reply(
+            request,
+            BrowseOperation::BrowseSessionsResult {
+                offset,
+                data: Chunk::new(data.to_vec()).unwrap(),
+                done,
+            },
+        )
+    }
+
+    fn session_list(id: &str) -> made_remote::sessions::SessionList {
+        use made_remote::sessions::{DirectoryState, SessionList, SessionProgram, SessionRecord};
+        SessionList {
+            now_ms: 2_000,
+            home: Some("/home/me".to_owned()),
+            records: vec![SessionRecord {
+                program: SessionProgram::Codex,
+                id: id.to_owned(),
+                title: Some("Fix the build".to_owned()),
+                directory: "/home/me/project".to_owned(),
+                directory_state: DirectoryState::Ready,
+                branch: None,
+                created_ms: None,
+                updated_ms: 1_000,
+            }],
+            truncated: false,
+            failures: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_session_list_is_reassembled_and_read_once_at_a_time() {
+        use made_remote::sessions::SessionProgram;
+        let mut browse = opened();
+        browse.read_sessions(vec![SessionProgram::Codex]).unwrap();
+        browse.read_sessions(vec![SessionProgram::Codex]).unwrap();
+        let sent = frames(&mut browse);
+        assert_eq!(sent.len(), 1, "a read that runs is not repeated");
+        let list = session_list("ses_1");
+        let bytes = serde_json::to_vec(&list).unwrap();
+        let (head, tail) = bytes.split_at(20);
+        let first = browse
+            .accept(session_reply(&sent[0], 0, head, false))
+            .unwrap();
+        assert!(
+            first.is_empty(),
+            "nothing is shown before the list is whole"
+        );
+        assert_eq!(
+            browse
+                .accept(session_reply(&sent[0], 20, tail, true))
+                .unwrap(),
+            [BrowseEvent::Sessions { list: Some(list) }]
+        );
+        browse.read_sessions(vec![SessionProgram::Codex]).unwrap();
+        assert_eq!(frames(&mut browse).len(), 1);
+    }
+
+    #[test]
+    fn a_hostile_or_missing_session_list_fails_without_ending_the_grant() {
+        use made_remote::sessions::SessionProgram;
+        let hostile = serde_json::to_vec(&session_list("--dangerous")).unwrap();
+        for data in [hostile.as_slice(), b"not json", b""] {
+            let mut browse = opened();
+            browse.read_sessions(vec![SessionProgram::Codex]).unwrap();
+            let sent = frames(&mut browse);
+            assert_eq!(
+                browse
+                    .accept(session_reply(&sent[0], 0, data, true))
+                    .unwrap(),
+                [BrowseEvent::Sessions { list: None }]
+            );
+            assert_eq!(browse.phase(), BrowsePhase::Open);
+        }
+        let mut browse = opened();
+        browse.read_sessions(vec![SessionProgram::Codex]).unwrap();
+        frames(&mut browse);
+        assert_eq!(
+            browse.expire(Instant::now() + BROWSE_TIMEOUT),
+            [BrowseEvent::Sessions { list: None }]
+        );
+        assert_eq!(browse.phase(), BrowsePhase::Open);
+    }
+
+    #[test]
+    fn a_resume_check_reports_what_the_server_found() {
+        use made_remote::protocol::ResumeCheck;
+        use made_remote::sessions::SessionProgram;
+        let folder = path("/home/me/project");
+        let expected = |result| {
+            [BrowseEvent::ResumeChecked {
+                program: SessionProgram::Codex,
+                id: "ses_1".to_owned(),
+                path: folder.clone(),
+                result,
+            }]
+        };
+        let ask = || {
+            let mut browse = opened();
+            browse
+                .check_resume(SessionProgram::Codex, "ses_1".to_owned(), folder.clone())
+                .unwrap();
+            let request = frames(&mut browse).remove(0);
+            (browse, request)
+        };
+        for result in [
+            ResumeCheck::Ready,
+            ResumeCheck::FolderMissing,
+            ResumeCheck::ProgramMissing,
+        ] {
+            let (mut browse, request) = ask();
+            let answer = reply(
+                &request,
+                BrowseOperation::BrowseResumeChecked {
+                    program: SessionProgram::Codex,
+                    path: folder.clone(),
+                    result,
+                },
+            );
+            assert_eq!(browse.accept(answer).unwrap(), expected(Some(result)));
+        }
+        let (mut browse, request) = ask();
+        let refused = reply(
+            &request,
+            BrowseOperation::Error {
+                code: ErrorCode::Unsupported,
+            },
+        );
+        assert_eq!(browse.accept(refused).unwrap(), expected(None));
+    }
+
     fn git_result(request: &BrowseEnvelope, bytes: &[u8]) -> BrowseEnvelope {
         let BrowseOperation::BrowseGitRead { path, command } = &request.operation else {
             panic!("not a git read");
@@ -9312,6 +9449,7 @@ mod discard_on_a_server {
                 generation: 1,
             };
             let open = Operation::Open {
+                resume: None,
                 directory: wire(&root),
                 target: LaunchTarget::Shell,
                 rows: 24,

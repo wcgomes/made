@@ -96,6 +96,7 @@ fn attach(client: &RemoteClient) -> u64 {
     client
         .request(
             Operation::Open {
+                resume: None,
                 directory: RemotePath::new(b"/project".to_vec()).unwrap(),
                 target: LaunchTarget::Shell,
                 rows: 24,
@@ -544,6 +545,7 @@ fn reset_discards_late_correlated_replies_but_keeps_attach_snapshot() {
     let attach_id = client
         .request(
             Operation::Open {
+                resume: None,
                 directory,
                 target: LaunchTarget::Shell,
                 rows: 24,

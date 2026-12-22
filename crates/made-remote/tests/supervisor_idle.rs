@@ -85,6 +85,7 @@ fn idle_tab(claude_spool: bool) {
         identity.clone(),
         1,
         Operation::Open {
+            resume: None,
             directory: RemotePath::new(workspace.as_os_str().as_encoded_bytes().to_vec()).unwrap(),
             target: LaunchTarget::Shell,
             rows: 24,

@@ -5,6 +5,8 @@ pub(crate) mod follow;
 pub(crate) mod plugin;
 pub(crate) mod tab;
 
+use made_remote::sessions::SessionProgram;
+
 use super::{
     AppInit, AppState, Descriptor, DiagnosticsDecl, FollowKind, FollowPolicy, Integration,
     IntegrationList, Mark, OnUnusable, Rank, RowDecl, RowReport, Slots, TabInit, TabState,
@@ -36,6 +38,10 @@ static DESCRIPTOR: Descriptor = Descriptor {
 impl Integration for Antigravity {
     fn descriptor(&self) -> &'static Descriptor {
         &DESCRIPTOR
+    }
+
+    fn session_program(&self) -> Option<SessionProgram> {
+        Some(SessionProgram::Antigravity)
     }
 
     fn follow(&self) -> FollowKind {
