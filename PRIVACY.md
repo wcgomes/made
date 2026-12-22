@@ -31,6 +31,10 @@ Made only makes outbound network requests in the following cases:
 - Made stores its settings, update state, and diagnostics logs in per-user private directories (restricted to your user account on Unix with `0700`/`0600` permissions).
 - SSH passwords entered during a session are held in process memory only and are never written to disk, logs, command-line arguments, or environment variables.
 - Clipboard text, clipboard image bytes, authentication tokens, and opened URLs are excluded or redacted from diagnostics logs.
+- To list your recent sessions, the Open workspace screen reads the session stores that Antigravity CLI, Claude Code, Codex, Grok Build and OpenCode keep for your user, and only those of the agents found on the selected host.
+  - It takes each session's identifier, title, folder, branch, times, and archived or subagent markers. For a session without a title it takes the short label the agent itself would show, which can be the start of your first prompt. Everything else in those stores is discarded as it is read.
+  - Stores are read when the screen opens, when you change host or press Refresh, and never changed. The list stays in memory while the screen is open and is not written to disk or logs.
+  - For an SSH host, Made's helper reads the stores on that server and the list travels only over that SSH connection.
 - Optional third-party CLI agents (such as Antigravity CLI, Claude Code, Grok Build, and OpenCode) are run inside your terminal and are governed by their own privacy policies.
 
 ## More Information and Contact
