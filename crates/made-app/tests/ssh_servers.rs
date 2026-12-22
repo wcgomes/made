@@ -228,6 +228,35 @@ fn probe_output_with_claude(grok: &str, claude: &str) -> Vec<u8> {
 }
 
 #[test]
+fn codex_ssh_launch_depends_on_the_selected_servers_probe() {
+    use made_app::open_workspace::LaunchKind;
+    use made_app::{integrations::CODEX, remote_workspace::remote_launch_target, TerminalTarget};
+
+    let mut registry = ServerRegistry::load(Storage::default()).unwrap();
+    let with_codex = registry.add(metadata("with-codex")).unwrap();
+    let legacy = registry.add(metadata("legacy")).unwrap();
+    for (authority, codex_line) in [(with_codex, "/opt/bin/codex\n"), (legacy, "")] {
+        let (request, _) = registry.begin_probe(authority).unwrap();
+        let wire = format!("MADE-PROBE-1\nLinux\nx86_64\n\n\n\n\n{codex_line}");
+        let capabilities = parse_probe_output(wire.as_bytes()).unwrap();
+        registry
+            .finish_probe(request.ticket, Ok(capabilities))
+            .unwrap();
+    }
+    let launch = |authority| remote_launch_target(LaunchKind::Tui(CODEX), authority);
+    assert_eq!(
+        launch(with_codex),
+        TerminalTarget::RemoteCodex {
+            authority: with_codex
+        }
+    );
+    assert!(registry.can_launch_target(launch(with_codex)));
+    assert!(!registry.can_launch_target(launch(legacy)));
+    let relative = b"MADE-PROBE-1\nLinux\nx86_64\n\n\n\n\nrelative/codex\n";
+    assert!(!parse_probe_output(relative).unwrap().codex);
+}
+
+#[test]
 fn probe_report_parses_claude_as_the_line_after_grok() {
     let detected =
         parse_probe_report(&probe_output_with_claude("", "/home/u/.local/bin/claude")).unwrap();

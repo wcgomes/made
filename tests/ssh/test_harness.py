@@ -263,9 +263,10 @@ class GrokNoInterpreterTests(unittest.TestCase):
 
     def test_staged_set_names_the_native_hook_not_a_script(self):
         names = parity.current_stage_artifact_names()
-        self.assertEqual(len(names), 18)
+        self.assertEqual(len(names), 22)
         self.assertIn(parity.NATIVE_HOOK_ARTIFACT, names)
         self.assertIn(parity.CLAUDE_HOOK_ARTIFACT, names)
+        self.assertIn(parity.CODEX_HOOK_ARTIFACT, names)
         self.assertFalse([name for name in names if name.endswith('.py')])
 
 

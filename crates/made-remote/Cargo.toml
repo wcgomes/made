@@ -22,6 +22,7 @@ made-platform = { path = "../made-platform", default-features = false }
 made-terminal = { path = "../made-terminal" }
 made-explorer = { path = "../made-explorer" }
 made-bridge = { path = "../made-bridge" }
+made-codex-hook = { path = "../made-codex-hook" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Content of the working files recorded while a discard's question is open.

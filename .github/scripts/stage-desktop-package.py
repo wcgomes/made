@@ -2,13 +2,14 @@
 """Stage one desktop package tree for a development artifact or a release.
 
 Usage: stage-desktop-package.py --profile debug|release --target TRIPLE
-       --app PATH --hook PATH --claude-hook PATH --stage DIR
+       --app PATH --hook PATH --claude-hook PATH [--codex-hook PATH] --stage DIR
 
 The tree holds made-app, the app-owned `plugins/opencode-made` package without
 `node_modules`, the shipped `plugins/grok-made` package staged only through
 `stage-grok-plugin.sh`, the shipped `plugins/claude-code-made` package staged
-only through `stage-claude-plugin.sh`, README.md, LICENSE and `version.json`. Debug artifacts
-also carry the Cargo metadata and toolchain files they always carried.
+only through stage-claude-plugin.sh, the Codex marketplace when its hook is supplied,
+README.md, LICENSE, and version.json. Debug artifacts also carry Cargo metadata
+and toolchain files.
 Companions and askpass are added afterwards by assemble-desktop-package.py.
 """
 
@@ -170,6 +171,13 @@ def stage(args: argparse.Namespace, root: Path = ROOT) -> Path:
             fail(f"native Antigravity CLI hook missing or empty: {agy_hook}")
         if os.name != "nt" and not agy_hook.stat().st_mode & stat.S_IXUSR:
             fail(f"native Antigravity CLI hook is not executable: {agy_hook}")
+    if args.codex_hook is not None:
+        subprocess.run(
+            [bash, str(root / ".github/scripts/stage-codex-plugin.sh"), args.target,
+             str(args.codex_hook), str(out / "plugins/codex-made")],
+            check=True,
+        )
+
     if (out / "plugin").exists():
         fail("stage contains the obsolete plugin/ path")
 
@@ -189,6 +197,7 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--hook", type=Path, required=True)
     parser.add_argument("--claude-hook", type=Path, required=True)
     parser.add_argument("--antigravity-hook", type=Path, default=None)
+    parser.add_argument("--codex-hook", type=Path, default=None)
     parser.add_argument("--stage", type=Path, required=True)
     return parser.parse_args(argv)
 

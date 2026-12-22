@@ -437,16 +437,13 @@ fn detection_of_one_host_is_never_shown_on_another() {
 
 #[test]
 fn other_agents_stay_out_of_the_launch_bar() {
-    // The catalog is the only source of buttons: the product list has no
-    // Codex or other agent, so nothing else can be offered.
+    // Codex is offered with the other detected product entries.
     let temp = tempfile::tempdir().unwrap();
     let mut model = screen(&work_tree(&temp));
     model.set_detected(HostId::Local, PRODUCT.to_vec());
     let labels = kinds(&model);
     assert_eq!(labels.len(), 1 + PRODUCT.len());
-    assert!(!labels
-        .iter()
-        .any(|label| label.to_lowercase().contains("codex")));
+    assert!(labels.contains(&"Codex"));
     // A catalog without Grok omits it even when "detected".
     let mut model = OpenWorkspace::new(
         &[OPENCODE, CLAUDE_CODE],

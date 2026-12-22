@@ -2171,6 +2171,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "made-codex-hook"
+version = "0.0.0-dev"
+dependencies = [
+ "libc",
+ "made-hook-common",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "made-explorer"
 version = "0.0.0-dev"
 dependencies = [
@@ -2238,6 +2249,7 @@ dependencies = [
  "icu_casemap",
  "icu_normalizer",
  "made-bridge",
+ "made-codex-hook",
  "made-explorer",
  "made-platform",
  "made-terminal",
@@ -2254,7 +2266,11 @@ name = "made-terminal"
 version = "0.0.0-dev"
 dependencies = [
  "alacritty_terminal",
+ "base64 0.22.1",
+ "getrandom 0.4.3",
  "made-platform",
+ "sha2 0.10.9",
+ "subtle",
 ]
 
 [[package]]

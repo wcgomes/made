@@ -63,6 +63,8 @@ rewrite plugins/grok-made/plugin.json \
   "s/^([[:space:]]*\"version\"[[:space:]]*:[[:space:]]*\")[^\"]*(\")/\\1${new}\\2/"
 rewrite plugins/antigravity-made/plugin.json \
   "s/^([[:space:]]*\"version\"[[:space:]]*:[[:space:]]*\")[^\"]*(\")/\\1${new}\\2/"
+rewrite plugins/codex-made/plugins/made-codex/plugin.json \
+  "s/^([[:space:]]*\"version\"[[:space:]]*:[[:space:]]*\")[^\"]*(\")/\\1${new}\\2/"
 rewrite plugins/opencode-made/README.md \
   "s/(\"appVersion\"[[:space:]]*:[[:space:]]*\")[^\"]*(\")/\\1${new}\\2/"
 

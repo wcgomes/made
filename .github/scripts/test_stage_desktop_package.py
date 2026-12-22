@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import re
 import stat
 import subprocess
@@ -24,6 +25,14 @@ GROK_FILES = ["README.md", "hooks/bin/made-grok-status", "hooks/hooks.json", "pl
 CLAUDE_FILES = [".claude-plugin/plugin.json", "README.md", "bin/made-claude-status", "hooks/hooks.json"]
 
 
+CODEX_FILES = [
+    ".agents/plugins/marketplace.json",
+    "plugins/made-codex/bin/made-codex-status",
+    "plugins/made-codex/hooks/hooks.json",
+    "plugins/made-codex/plugin.json",
+]
+
+
 def workspace_version() -> str:
     return stage_desktop.workspace_version(REPO)
 
@@ -35,10 +44,22 @@ class StageDesktopPackageTest(unittest.TestCase):
         self.app = self.tmp / "build" / "made-app"
         self.hook = self.tmp / "build" / "made-grok-status"
         self.claude_hook = self.tmp / "build" / "made-claude-status"
+        self.codex_hook = self.tmp / "build" / "made-codex-status"
         self.app.parent.mkdir()
         self.app.write_bytes(b"\x7fELF fake app")
         self.hook.write_bytes(b"\x7fELF fake hook")
         self.claude_hook.write_bytes(b"\x7fELF fake claude hook")
+        self.codex_hook.write_bytes(b"\x7fELF fake codex hook")
+        self.codex_source = self.tmp / "codex-source"
+        for name, text in (
+            (CODEX_FILES[0], '{"name": "fixture-marketplace"}\n'),
+            (CODEX_FILES[2], '{"hooks": {}}\n'),
+            (CODEX_FILES[3], '{\n  "name": "made-codex",\n  "version": "9.9.9"\n}\n'),
+        ):
+            path = self.codex_source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        os.environ["MADE_CODEX_PLUGIN_SOURCE"] = str(self.codex_source)
         # A plugin source whose version differs proves the stamped version.
         source = self.tmp / "grok-source"
         (source / "hooks").mkdir(parents=True)
@@ -64,9 +85,8 @@ class StageDesktopPackageTest(unittest.TestCase):
     def tearDown(self) -> None:
         os.environ.pop("MADE_GROK_PLUGIN_SOURCE", None)
         os.environ.pop("MADE_CLAUDE_PLUGIN_SOURCE", None)
+        os.environ.pop("MADE_CODEX_PLUGIN_SOURCE", None)
         if self.made_node_modules:
-            import shutil
-
             shutil.rmtree(REPO / "plugins/opencode-made/node_modules")
         self._dir.cleanup()
 
@@ -75,7 +95,8 @@ class StageDesktopPackageTest(unittest.TestCase):
         stage_desktop.stage(
             stage_desktop.parse(
                 ["--profile", profile, "--target", "x86_64-unknown-linux-gnu", "--app", str(self.app),
-                 "--hook", str(self.hook), "--claude-hook", str(self.claude_hook), "--stage", str(out)]
+                 "--hook", str(self.hook), "--claude-hook", str(self.claude_hook),
+                 "--codex-hook", str(self.codex_hook), "--stage", str(out)]
             )
         )
         return out
@@ -101,6 +122,11 @@ class StageDesktopPackageTest(unittest.TestCase):
                 manifest = json.loads((claude / ".claude-plugin/plugin.json").read_text())
                 self.assertEqual(manifest["version"], workspace_version())
                 self.assertEqual((claude / "bin/made-claude-status").read_bytes(), self.claude_hook.read_bytes())
+                codex = out / "plugins/codex-made"
+                files = sorted(p.relative_to(codex).as_posix() for p in codex.rglob("*") if p.is_file())
+                self.assertEqual(files, CODEX_FILES)
+                self.assertEqual((codex / CODEX_FILES[1]).read_bytes(), self.codex_hook.read_bytes())
+                self.assertEqual(json.loads((codex / CODEX_FILES[3]).read_text())["version"], workspace_version())
                 self.assertFalse((out / "plugin").exists())
 
     def test_executable_bits_on_unix(self) -> None:
@@ -111,8 +137,20 @@ class StageDesktopPackageTest(unittest.TestCase):
             out / "made-app",
             out / "plugins/grok-made/hooks/bin/made-grok-status",
             out / "plugins/claude-code-made/bin/made-claude-status",
+            out / "plugins/codex-made" / CODEX_FILES[1],
         ):
             self.assertTrue(path.stat().st_mode & stat.S_IXUSR, path)
+
+    def test_codex_windows_hook_name(self) -> None:
+        out = self.tmp / "windows-codex"
+        subprocess.run(
+            [shutil.which("bash") or "bash", str(HERE / "stage-codex-plugin.sh"),
+             "x86_64-pc-windows-msvc", str(self.codex_hook), str(out)],
+            check=True,
+        )
+        self.assertEqual((out / f"{CODEX_FILES[1]}.exe").read_bytes(), self.codex_hook.read_bytes())
+        self.assertFalse((out / CODEX_FILES[1]).exists())
+        self.assertEqual((out / CODEX_FILES[2]).read_bytes(), (self.codex_source / CODEX_FILES[2]).read_bytes())
 
     def test_fails_when_a_claude_plugin_source_file_is_missing(self) -> None:
         for name in (".claude-plugin/plugin.json", "README.md", "hooks/hooks.json"):

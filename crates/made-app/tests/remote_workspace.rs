@@ -1580,6 +1580,66 @@ fn grok_cwd_is_used_byte_exact_and_granted_like_any_remote_report() {
     assert_eq!(workspace.projection().source, RootSource::Grok);
 }
 
+#[test]
+fn codex_session_switches_the_remote_root_and_stale_state_cannot_steal_it() {
+    use made_remote::protocol::{
+        CodexSessionInfo, CodexSessionSnapshot, CodexSetup, ProtocolError,
+    };
+
+    let mut workspace = model(1);
+    let other = model(1);
+    workspace.begin_resnapshot().unwrap();
+    settle_with_grok(&mut workspace, Some(&empty_snapshot(1)), None);
+    let event = |identity: &Identity, revision, directory: Option<&str>| {
+        WireEnvelope::new(
+            identity.clone(),
+            100,
+            Operation::CodexEvent {
+                snapshot: CodexSessionSnapshot {
+                    revision,
+                    setup: CodexSetup::Available,
+                    session: directory.map(|directory| CodexSessionInfo {
+                        hooks_observed: true,
+                        cwd: path(directory),
+                        title: Some("Selected session".to_owned()),
+                        working: true,
+                    }),
+                },
+            },
+        )
+    };
+    let identity = workspace.identity().clone();
+    assert_eq!(
+        workspace.accept_codex(event(other.identity(), 1, Some("/foreign"))),
+        Err(ProtocolError::Identity)
+    );
+    workspace
+        .accept_codex(event(&identity, 1, Some("/first")))
+        .unwrap();
+    settle_with_grok(&mut workspace, Some(&empty_snapshot(1)), None);
+    assert_eq!(workspace.root(), &path("/first"));
+    assert_eq!(workspace.projection().source, RootSource::Codex);
+
+    workspace
+        .accept_codex(event(&identity, 2, Some("/resumed")))
+        .unwrap();
+    let requests = settle_with_grok(&mut workspace, Some(&empty_snapshot(1)), None);
+    assert_eq!(workspace.root(), &path("/resumed"));
+    assert!(requests
+        .iter()
+        .any(|request| matches!(request.operation, Operation::GitRead { .. })));
+    assert_eq!(
+        workspace.accept_codex(event(&identity, 1, Some("/first"))),
+        Err(ProtocolError::Identity)
+    );
+
+    workspace.accept_codex(event(&identity, 3, None)).unwrap();
+    settle_with_grok(&mut workspace, Some(&empty_snapshot(1)), None);
+    assert_eq!(workspace.root(), &path("/project"));
+    workspace.disconnect();
+    assert!(workspace.projection().codex.is_none());
+}
+
 fn claude_session(id: &str, pid: u32, cwd: Option<&str>, recency: u64) -> ClaudeSessionInfo {
     ClaudeSessionInfo {
         session_id: id.to_owned(),
@@ -3052,7 +3112,9 @@ mod remote_launch {
 
     #[test]
     fn a_remote_launch_refuses_local_targets_and_unknown_servers_and_starts_nothing() {
-        if crate::isolated_home::isolated("remote_launch::a_remote_launch_refuses_local_targets_and_unknown_servers_and_starts_nothing") {
+        if crate::isolated_home::isolated(
+            "remote_launch::a_remote_launch_refuses_local_targets_and_unknown_servers_and_starts_nothing",
+        ) {
             return;
         }
         let mut model =
@@ -9673,7 +9735,9 @@ mod discard_on_a_server {
     /// running after a reconnect`.
     #[test]
     fn a_write_that_outlives_the_connection_is_unknown_keeps_the_gate_and_shows_its_effect() {
-        if isolated_home::isolated("discard_on_a_server::a_write_that_outlives_the_connection_is_unknown_keeps_the_gate_and_shows_its_effect") {
+        if isolated_home::isolated(
+            "discard_on_a_server::a_write_that_outlives_the_connection_is_unknown_keeps_the_gate_and_shows_its_effect",
+        ) {
             return;
         }
         let mut tab = Tab::open(
@@ -9836,8 +9900,7 @@ mod document_on_a_server {
         fs::write(at, png(side)).unwrap();
     }
 
-    const SVG: &str =
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"><rect width=\"9\" height=\"9\"/></svg>";
+    const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"><rect width=\"9\" height=\"9\"/></svg>";
 
     /// What the client asks of the network.
     #[derive(Default)]

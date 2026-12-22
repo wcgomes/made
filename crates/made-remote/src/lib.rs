@@ -5,6 +5,7 @@ pub mod antigravity;
 pub mod claude;
 pub mod client;
 pub mod clipboard;
+pub mod codex;
 pub mod discard_protocol;
 pub mod discard_server;
 pub mod filesystem;

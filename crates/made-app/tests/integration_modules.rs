@@ -6,18 +6,22 @@
 
 use made_app::integrations::{
     validate, Descriptor, FollowKind, Integration, IntegrationList, ListError, Mark, Rank,
-    ANTIGRAVITY, CLAUDE_CODE, GROK, OPENCODE, PRODUCT,
+    ANTIGRAVITY, CLAUDE_CODE, CODEX, GROK, OPENCODE, PRODUCT,
 };
 
 #[test]
-fn product_list_holds_exactly_the_four_integrations_in_catalog_order() {
-    assert_eq!(PRODUCT.len(), 4);
+fn product_list_holds_exactly_the_five_integrations_in_catalog_order() {
+    assert_eq!(PRODUCT.len(), 5);
     assert_eq!(PRODUCT[0], ANTIGRAVITY);
     assert_eq!(PRODUCT[1], CLAUDE_CODE);
-    assert_eq!(PRODUCT[2], GROK);
-    assert_eq!(PRODUCT[3], OPENCODE);
+    assert_eq!(PRODUCT[2], CODEX);
+    assert_eq!(PRODUCT[3], GROK);
+    assert_eq!(PRODUCT[4], OPENCODE);
     let keys: Vec<_> = PRODUCT.iter().map(|row| row.descriptor().key).collect();
-    assert_eq!(keys, ["antigravity", "claude-code", "grok", "opencode"]);
+    assert_eq!(
+        keys,
+        ["antigravity", "claude-code", "codex", "grok", "opencode"]
+    );
     assert_eq!(validate(PRODUCT), Ok(()));
 }
 
@@ -37,6 +41,21 @@ fn every_descriptor_field_of_the_product_list_is_pinned() {
     ));
     assert_eq!(antigravity.rank, Rank(250));
     assert!(ANTIGRAVITY.launch_args().is_empty());
+
+    let codex = CODEX.descriptor();
+    assert_eq!(codex.key, "codex");
+    assert_eq!(codex.program, "codex");
+    assert_eq!(codex.label, "Codex");
+    assert_eq!(codex.menu_item_id, "codex");
+    assert_eq!(codex.scope_id, "codex");
+    assert_eq!(codex.scope_name, "Codex");
+    assert_eq!(codex.root_source_id, Some("codex"));
+    assert_eq!(codex.rank, Rank(275));
+    assert!(CODEX.launch_args().is_empty());
+    assert!(matches!(
+        codex.mark,
+        Mark::Image { uri: "bytes://codex.svg", bytes } if !bytes.is_empty()
+    ));
 
     let opencode = OPENCODE.descriptor();
     assert_eq!(opencode.key, "opencode");
@@ -83,15 +102,15 @@ fn every_descriptor_field_of_the_product_list_is_pinned() {
 
 #[test]
 fn rank_is_independent_of_catalog_order() {
-    // Catalog order is alphabetical: Antigravity CLI, Claude Code, Grok Build,
-    // OpenCode; precedence is OpenCode (100), Claude Code (200), Antigravity
-    // CLI (250), Grok Build (300).
+    // Catalog order is alphabetical. Precedence follows the declared ranks.
     assert!(OPENCODE.descriptor().rank < CLAUDE_CODE.descriptor().rank);
     assert!(CLAUDE_CODE.descriptor().rank < ANTIGRAVITY.descriptor().rank);
-    assert!(ANTIGRAVITY.descriptor().rank < GROK.descriptor().rank);
+    assert!(ANTIGRAVITY.descriptor().rank < CODEX.descriptor().rank);
+    assert!(CODEX.descriptor().rank < GROK.descriptor().rank);
     let position = |tui| PRODUCT.iter().position(|row| *row == tui).unwrap();
     assert!(position(ANTIGRAVITY) < position(CLAUDE_CODE));
-    assert!(position(CLAUDE_CODE) < position(GROK));
+    assert!(position(CLAUDE_CODE) < position(CODEX));
+    assert!(position(CODEX) < position(GROK));
     assert!(position(GROK) < position(OPENCODE));
 }
 
@@ -253,9 +272,9 @@ mod neutrality {
     const EXEMPT_LINE_COUNTS: &[(&str, usize)] = &[
         ("app.rs", 909),
         ("diagnostics.rs", 228),
-        ("tui.rs", 50),
+        ("tui.rs", 58),
         ("ui.rs", 51),
-        ("workbench.rs", 673),
+        ("workbench.rs", 741),
     ];
 
     /// Core-named items that stay outside remote-path regions, in two named
@@ -844,7 +863,7 @@ mod neutrality {
     #[test]
     fn new_identifiers_contain_no_forbidden_surface() {
         // The substrings the scope boundary forbids in core sources.
-        const FORBIDDEN: &[&str] = &["codex", "gemini", "copilot", "aider", "acp", "chat ui"];
+        const FORBIDDEN: &[&str] = &["gemini", "copilot", "aider", "acp", "chat ui"];
         const KEYWORDS: [&str; 7] = [
             "fn ", "struct ", "enum ", "trait ", "const ", "static ", "type ",
         ];
@@ -920,6 +939,30 @@ mod neutrality {
         let after = keys(PRODUCT);
         std::env::remove_var("MADE_TEST_AGENT_PROGRAM");
         assert_eq!(before, after);
-        assert_eq!(after, ["antigravity", "claude-code", "grok", "opencode"]);
+        assert_eq!(
+            after,
+            ["antigravity", "claude-code", "codex", "grok", "opencode"]
+        );
     }
+}
+
+#[test]
+fn codex_mark_renders_the_openai_symbol() {
+    use eframe::egui::load::{ImageLoader, ImagePoll, SizeHint};
+    use egui_extras::loaders::svg_loader::SvgLoader;
+    use made_app::integrations::{Mark, CODEX};
+
+    let Mark::Image { uri, bytes } = CODEX.descriptor().mark else {
+        panic!("Codex must supply its icon");
+    };
+    let ctx = eframe::egui::Context::default();
+    ctx.include_bytes(uri, bytes);
+    let ImagePoll::Ready { image } = SvgLoader::default()
+        .load(&ctx, uri, SizeHint::Width(16))
+        .expect("embedded Codex icon")
+    else {
+        panic!("the embedded icon must render synchronously");
+    };
+    assert!(image.pixels.contains(&eframe::egui::Color32::WHITE));
+    assert!(image.pixels.iter().any(|pixel| pixel.a() == 0));
 }

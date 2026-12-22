@@ -28,7 +28,7 @@ use made_platform::Platform;
 use made_remote::protocol::AuthorityId;
 
 // BEGIN characterization adapter
-use made_app::integrations::{CLAUDE_CODE, GROK, OPENCODE};
+use made_app::integrations::{CLAUDE_CODE, CODEX, GROK, OPENCODE};
 use made_app::TerminalTarget;
 
 /// Local targets in the order they are exercised.
@@ -190,6 +190,9 @@ fn isolated_with_locale(test: &str, layout: Layout, lang: Option<&str>) -> bool 
             ),
         );
     }
+    if test == "codex_launches_bind_private_spools_without_changing_the_command" {
+        make_executable(&bin.join("codex"), "#!/bin/sh\nsleep 30\n");
+    }
     let tmp = home.path().join("tmp");
     let runtime = home.path().join("runtime");
     let roaming = home.path().join("AppData").join("Roaming");
@@ -212,8 +215,8 @@ fn isolated_with_locale(test: &str, layout: Layout, lang: Option<&str>) -> bool 
     stage_integration_files(&install, layout != Layout::NoPlugin);
     let opencode_plugin = opencode_plugin_dir(&install);
 
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let paths = std::iter::once(bin.clone()).chain(std::env::split_paths(&path));
+    // Keep the fixture independent of optional TUIs installed on the host.
+    let paths = [bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")];
     let mut command = Command::new(&executable);
     private_home::mark(&mut command, home.path());
     // A UTF-8 locale unless `lang` says otherwise, so the transcripts do not
@@ -247,6 +250,7 @@ fn isolated_with_locale(test: &str, layout: Layout, lang: Option<&str>) -> bool 
         .env("SHELLOPTS", "errexit")
         .env("BASH_ENV", "/inherited/bash_env")
         .env("ENV", "/inherited/env")
+        .env_remove("BROWSER")
         .env_remove("LC_ALL")
         .env_remove("LC_CTYPE")
         .env_remove(made_bridge::config::CONFIG_CONTENT_ENV)
@@ -769,28 +773,28 @@ const GOLDEN_APP_LAUNCHES: &str = r#"== terminal
 program: <platform shell>
 args: []
 set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>", "CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made", "MADE_CLAUDE_SPOOL=<spool>"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 explorer: <home>
 == opencode
 program: <bin>/opencode
 args: []
 set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 explorer: <home>
 == grok
 program: <bin>/grok
 args: ["dashboard"]
 set: []
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 explorer: <home>
 == claude-code
 program: <bin>/claude
 args: []
 set: ["CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made", "MADE_CLAUDE_SPOOL=<spool>"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 explorer: <home>
 "#;
@@ -799,7 +803,7 @@ const GOLDEN_PLUGIN_AND_SPOOL: &str = r#"== shell
 program: <platform shell>
 args: []
 set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>", "CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made", "MADE_CLAUDE_SPOOL=<spool>"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -814,7 +818,7 @@ log:
 program: <bin>/opencode
 args: []
 set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -829,7 +833,7 @@ log:
 program: <bin>/grok
 args: ["dashboard"]
 set: []
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -845,7 +849,7 @@ log:
 program: <bin>/claude
 args: []
 set: ["CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made", "MADE_CLAUDE_SPOOL=<spool>"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -863,7 +867,7 @@ const GOLDEN_NO_PLUGIN: &str = r#"== shell
 program: <platform shell>
 args: []
 set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -879,7 +883,7 @@ log:
 program: <bin>/opencode
 args: []
 set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -894,7 +898,7 @@ log:
 program: <bin>/grok
 args: ["dashboard"]
 set: []
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -910,7 +914,7 @@ log:
 program: <bin>/claude
 args: []
 set: []
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -929,7 +933,7 @@ const GOLDEN_PLUGIN_NO_SPOOL: &str = r#"== shell
 program: <platform shell>
 args: []
 set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>", "CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -946,7 +950,7 @@ log:
 program: <bin>/opencode
 args: []
 set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -961,7 +965,7 @@ log:
 program: <bin>/grok
 args: ["dashboard"]
 set: []
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -977,7 +981,7 @@ log:
 program: <bin>/claude
 args: []
 set: ["CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -997,7 +1001,7 @@ const GOLDEN_RETRY_PLUGIN_AND_SPOOL: &str = r#"== shell
 program: <platform shell>
 args: []
 set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>", "CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made", "MADE_CLAUDE_SPOOL=<spool>"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -1012,7 +1016,7 @@ log:
 program: <bin>/opencode
 args: []
 set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -1027,7 +1031,7 @@ log:
 program: <bin>/grok
 args: ["dashboard"]
 set: []
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -1042,7 +1046,7 @@ log:
 program: <bin>/claude
 args: []
 set: ["CLAUDE_CODE_PLUGIN_DIRS=/user/one:/user/two:<install>/plugins/claude-code-made", "MADE_CLAUDE_SPOOL=<spool>"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -1059,7 +1063,7 @@ const GOLDEN_RETRY_NO_PLUGIN: &str = r#"== shell
 program: <platform shell>
 args: []
 set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -1075,7 +1079,7 @@ log:
 program: <bin>/opencode
 args: []
 set: ["OPENCODE_CLI_CONFIG_CONTENT=<composed configuration>"]
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -1090,7 +1094,7 @@ log:
 program: <bin>/grok
 args: ["dashboard"]
 set: []
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -1105,7 +1109,7 @@ log:
 program: <bin>/claude
 args: []
 set: []
-removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
+removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
 log:
   info: Made <version> starting (invalid-workspace)
@@ -1160,3 +1164,48 @@ log:
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-4)
 "#;
+
+#[test]
+fn codex_launches_bind_private_spools_without_changing_the_command() {
+    if isolated(
+        "codex_launches_bind_private_spools_without_changing_the_command",
+        Layout::PluginAndSpool,
+    ) {
+        return;
+    }
+    let cwd = home_dir();
+    let mut direct = Workbench::start(
+        None,
+        None,
+        cwd.clone(),
+        TerminalTarget::Tui(CODEX),
+        Instant::now(),
+    );
+    let mut shell = Workbench::start(None, None, cwd, TerminalTarget::Shell, Instant::now());
+    let direct_options = direct.terminal().unwrap().options();
+    let shell_options = shell.terminal().unwrap().options();
+    let spool_env = made_remote::codex::SPOOL_ENV;
+    assert_eq!(
+        direct_options.shell.as_deref(),
+        Some(
+            PathBuf::from(std::env::var_os(BIN_ENV).unwrap())
+                .join("codex")
+                .as_os_str()
+        )
+    );
+    assert!(direct_options.args.is_empty());
+    let direct_spool = PathBuf::from(env_value(&direct_options.env, spool_env).unwrap());
+    let shell_spool = PathBuf::from(env_value(&shell_options.env, spool_env).unwrap());
+    assert_ne!(direct_spool, shell_spool);
+    let token_env = made_terminal::RESUME_TOKEN_ENV;
+    let direct_token = env_value(&direct_options.env, token_env).unwrap();
+    let shell_token = env_value(&shell_options.env, token_env).unwrap();
+    assert_ne!(direct_token, shell_token);
+    assert!(made_terminal::ResumeToken::from_env_value(&direct_token).is_some());
+    assert!(direct_spool.is_file() && shell_spool.is_file());
+    direct.shutdown();
+    assert!(!direct_spool.exists());
+    assert!(shell_spool.is_file());
+    shell.shutdown();
+    assert!(!shell_spool.exists());
+}

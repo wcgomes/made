@@ -29,10 +29,10 @@ const CORE_SOURCES: &[&str] = &[
 
 /// Agents and surfaces that must stay out of the core and the integration
 /// status code. Claude Code is an offered row, so it is not listed.
-const FORBIDDEN_SURFACES: &[&str] = &["codex", "gemini", "copilot", "aider", "acp", "chat ui"];
+const FORBIDDEN_SURFACES: &[&str] = &["gemini", "copilot", "aider", "acp", "chat ui"];
 
 #[test]
-fn only_opencode_grok_and_claude_code_are_offered() {
+fn only_product_integrations_are_offered() {
     let rows: Vec<_> = V1_SCOPE
         .agent_integrations
         .iter()
@@ -49,14 +49,19 @@ fn only_opencode_grok_and_claude_code_are_offered() {
         [
             ("antigravity-cli", "Antigravity"),
             ("claude-code", "Claude Code"),
+            ("codex", "Codex"),
             ("grok-build", "Grok Build"),
             ("opencode-v2", "OpenCode v2"),
         ]
     );
     assert_eq!(V1_SCOPE.agent_integrations[0], ANTIGRAVITY);
     assert_eq!(V1_SCOPE.agent_integrations[1], CLAUDE_CODE);
-    assert_eq!(V1_SCOPE.agent_integrations[2], GROK);
-    assert_eq!(V1_SCOPE.agent_integrations[3], OPENCODE);
+    assert_eq!(
+        V1_SCOPE.agent_integrations[2],
+        made_app::integrations::CODEX
+    );
+    assert_eq!(V1_SCOPE.agent_integrations[3], GROK);
+    assert_eq!(V1_SCOPE.agent_integrations[4], OPENCODE);
 }
 
 /// Every `.rs` file under `dir`, read recursively, as (path, text).

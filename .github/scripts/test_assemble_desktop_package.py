@@ -30,6 +30,14 @@ CLAUDE_FILES = [
 ]
 
 
+CODEX_FILES = [
+    "plugins/codex-made/.agents/plugins/marketplace.json",
+    "plugins/codex-made/plugins/made-codex/plugin.json",
+    "plugins/codex-made/plugins/made-codex/hooks/hooks.json",
+    "plugins/codex-made/plugins/made-codex/bin/made-codex-status",
+]
+
+
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -46,11 +54,11 @@ class AssembleDesktopPackageTest(unittest.TestCase):
         self.tmp = Path(self._dir.name)
         self.stage = self.tmp / "stage"
         self.stage.mkdir()
-        for name in ["made-app", "plugins/opencode-made/package.json", "plugins/grok-made/plugin.json"] + CLAUDE_FILES:
+        for name in ["made-app", "plugins/opencode-made/package.json", "plugins/grok-made/plugin.json"] + CLAUDE_FILES + CODEX_FILES:
             path = self.stage / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(f"fixture {name}".encode())
-        for name in ("made-app", "plugins/claude-code-made/bin/made-claude-status"):
+        for name in ("made-app", CLAUDE_FILES[-1], CODEX_FILES[-1]):
             (self.stage / name).chmod(0o755)
 
         self.companions = self.tmp / "companions"
@@ -132,24 +140,25 @@ class AssembleDesktopPackageTest(unittest.TestCase):
         (self.askpass_dir / "made-open").unlink()
         self.assert_refuses("made-open missing")
 
-    def test_each_companion_set_carries_fourteen_artifacts_and_the_target_claude_hook(self) -> None:
-        self.assertEqual(len(assemble.FILES), 18)
-        for name in CLAUDE_FILES:
+    def test_each_companion_set_carries_22_artifacts_and_target_hooks(self) -> None:
+        self.assertEqual(len(assemble.FILES), 22)
+        for name in CLAUDE_FILES + CODEX_FILES:
             self.assertIn(name, assemble.FILES)
         self.run_assembly()
         for target in assemble.TARGETS:
             root = self.stage / "remote" / target
             for name in assemble.FILES:
                 self.assertTrue((root / name).is_file(), f"{target}/{name}")
-            hook = root / "plugins/claude-code-made/bin/made-claude-status"
-            self.assertEqual(hook.read_bytes(), f"{target} plugins/claude-code-made/bin/made-claude-status".encode())
-            if os.name != "nt":
-                self.assertTrue(hook.stat().st_mode & stat.S_IXUSR, target)
+            for name in (CLAUDE_FILES[-1], CODEX_FILES[-1]):
+                hook = root / name
+                self.assertEqual(hook.read_bytes(), f"{target} {name}".encode())
+                if os.name != "nt":
+                    self.assertTrue(hook.stat().st_mode & stat.S_IXUSR, target)
 
-    def test_a_ten_artifact_companion_set_fails(self) -> None:
+    def test_an_18_artifact_companion_without_codex_fails(self) -> None:
         root = self.companions / assemble.TARGETS[0]
         manifest = json.loads((root / "manifest.json").read_text())
-        manifest["files"] = [r for r in manifest["files"] if not r["name"].startswith("plugins/claude-code-made/")]
+        manifest["files"] = [r for r in manifest["files"] if not r["name"].startswith("plugins/codex-made/")]
         (root / "manifest.json").write_text(json.dumps(manifest))
         (root / "SHA256SUMS").write_text("".join(f"{r['sha256']}  {r['name']}\n" for r in manifest["files"]))
         self.assert_refuses("do not match the stage allowlist")
@@ -166,6 +175,11 @@ class AssembleDesktopPackageTest(unittest.TestCase):
                 path.write_bytes(data)
                 path.chmod(mode)
                 self.assertFalse((self.stage / "remote").exists())
+
+    def test_missing_codex_marketplace_fails(self) -> None:
+        (self.stage / CODEX_FILES[0]).unlink()
+        self.assert_refuses("codex-made")
+        self.assertFalse((self.stage / "remote").exists())
 
     def test_empty_claude_hook_fails(self) -> None:
         (self.stage / CLAUDE_FILES[-1]).write_bytes(b"")

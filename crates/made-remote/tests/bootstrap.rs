@@ -45,7 +45,7 @@ mod legacy_stage {
         process::{Command, Output, Stdio},
     };
 
-    pub const ARTIFACTS: [&str; 18] = [
+    pub const ARTIFACTS: [&str; 22] = [
         "made-remote",
         "plugins/opencode-made/package.json",
         "plugins/opencode-made/tui.ts",
@@ -64,6 +64,10 @@ mod legacy_stage {
         "plugins/antigravity-made/README.md",
         "plugins/antigravity-made/hooks.json",
         "plugins/antigravity-made/bin/made-antigravity-status",
+        "plugins/codex-made/.agents/plugins/marketplace.json",
+        "plugins/codex-made/plugins/made-codex/plugin.json",
+        "plugins/codex-made/plugins/made-codex/hooks/hooks.json",
+        "plugins/codex-made/plugins/made-codex/bin/made-codex-status",
     ];
     /// The staged Claude Code session-event hook.
     pub const CLAUDE_HOOK: &str = "plugins/claude-code-made/bin/made-claude-status";

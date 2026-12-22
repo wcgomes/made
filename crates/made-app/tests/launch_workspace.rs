@@ -772,6 +772,10 @@ fn launch_record(model: &made_app::AppModel, dir: &Path) -> String {
             let key = key.to_string_lossy();
             let value = if key == made_bridge::config::CONFIG_CONTENT_ENV {
                 "<composed configuration>".to_owned()
+            } else if key == made_remote::codex::SPOOL_ENV {
+                "<codex spool>".to_owned()
+            } else if key == made_terminal::RESUME_TOKEN_ENV {
+                "<resume token>".to_owned()
             } else if key == SPOOL {
                 "<spool>".to_owned()
             } else {

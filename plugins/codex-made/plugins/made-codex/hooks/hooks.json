@@ -1,0 +1,64 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"$PLUGIN_ROOT/bin/made-codex-status\"",
+            "commandWindows": "& (Join-Path $env:PLUGIN_ROOT 'bin/made-codex-status.exe')",
+            "timeout": 4
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"$PLUGIN_ROOT/bin/made-codex-status\"",
+            "commandWindows": "& (Join-Path $env:PLUGIN_ROOT 'bin/made-codex-status.exe')",
+            "timeout": 4
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"$PLUGIN_ROOT/bin/made-codex-status\"",
+            "commandWindows": "& (Join-Path $env:PLUGIN_ROOT 'bin/made-codex-status.exe')",
+            "timeout": 4
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"$PLUGIN_ROOT/bin/made-codex-status\"",
+            "commandWindows": "& (Join-Path $env:PLUGIN_ROOT 'bin/made-codex-status.exe')",
+            "timeout": 4
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"$PLUGIN_ROOT/bin/made-codex-status\"",
+            "commandWindows": "& (Join-Path $env:PLUGIN_ROOT 'bin/made-codex-status.exe')",
+            "timeout": 4
+          }
+        ]
+      }
+    ]
+  }
+}

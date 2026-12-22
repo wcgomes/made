@@ -17,7 +17,7 @@ use made_app::explorer_icons;
 use made_app::explorer_view::{ExplorerPane, PreviewAction};
 use made_app::integrations::claude_code;
 use made_app::integrations::grok::{self, GrokDiagnosticsHold, GrokRunningHold};
-use made_app::integrations::{IntegrationRef, CLAUDE_CODE, GROK, OPENCODE};
+use made_app::integrations::{IntegrationRef, CLAUDE_CODE, CODEX, GROK, OPENCODE};
 use made_app::tab_strip::{Slot, TabMember};
 use made_app::ui::{
     about_diagnostics_toggle_id, diagnostics_copy_id, diagnostics_previous_log_copy_id,
@@ -4499,6 +4499,9 @@ fn background_tui_detection_adopts_the_isolated_opencode() {
         let bin = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
             .next()
             .expect("isolated bin");
+        let codex = bin.join("codex");
+        std::fs::write(&codex, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
         let grok = bin.join("grok");
         std::fs::write(&grok, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4515,7 +4518,7 @@ fn background_tui_detection_adopts_the_isolated_opencode() {
     headless.pump_until(|model| model.compatible_tuis().contains(&OPENCODE));
     let detected = headless.model.compatible_tuis();
     assert!(
-        detected == [OPENCODE] || detected == [GROK, OPENCODE],
+        detected == [OPENCODE] || detected == [CODEX, GROK, OPENCODE],
         "the background worker must adopt catalog order from the isolated PATH: {detected:?}"
     );
 }
@@ -9838,6 +9841,9 @@ fn detection_does_not_launch_grok_or_block_shell_startup() {
     let bin = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
         .next()
         .expect("isolated bin");
+    let codex = bin.join("codex");
+    std::fs::write(&codex, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
     let grok = bin.join("grok");
     std::fs::write(
         &grok,
@@ -9876,7 +9882,7 @@ fn detection_does_not_launch_grok_or_block_shell_startup() {
         TerminalTarget::Shell,
         "detection must not replace a shell tab with Grok"
     );
-    headless.pump_until(|model| model.compatible_tuis() == [GROK, OPENCODE].as_slice());
+    headless.pump_until(|model| model.compatible_tuis() == [CODEX, GROK, OPENCODE].as_slice());
     let deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < deadline {
         headless.model.logic(&headless.ctx);

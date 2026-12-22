@@ -140,6 +140,18 @@ pub use private_metadata::{
     MAX_PRIVATE_METADATA_BYTES,
 };
 
+/// Make a private app-owned file executable on platforms with POSIX modes.
+pub fn set_private_executable(file: &std::fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
 /// Whether an existing app-owned staged artifact has the private permission
 /// bits required by the fixed staging contract.
 ///
@@ -1911,6 +1923,24 @@ pub fn open_private_log(path: impl AsRef<Path>) -> Result<std::fs::File, Platfor
     }
 
     Ok(file)
+}
+
+/// Take the exclusive advisory lock on an already-open private file without
+/// waiting.
+///
+/// Unix locks the file now and fails when another holder has it; the lock is
+/// released when the file is dropped. Other platforms take no byte-range
+/// lock: callers hold the open file itself as the ownership marker.
+pub fn try_lock_file(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        file.try_lock().map_err(std::io::Error::other)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(())
+    }
 }
 
 #[cfg(unix)]

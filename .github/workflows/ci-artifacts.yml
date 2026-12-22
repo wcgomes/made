@@ -81,10 +81,14 @@ jobs:
       - name: Build the native Antigravity CLI hook
         run: cargo build -p made-antigravity-hook --locked --release --target ${{ matrix.target }}
 
+      - name: Build the native Codex hook
+        run: cargo build -p made-codex-hook --locked --release --target ${{ matrix.target }}
+
       # Development artifacts only: debug binaries, the app-owned OpenCode
       # plugin package, the shipped Grok plugin package (staged by
       # stage-grok-plugin.sh), the shipped Claude Code plugin package (staged
-      # by stage-claude-plugin.sh), README, LICENSE, and version metadata, through
+      # by stage-claude-plugin.sh), the Codex marketplace, README, LICENSE,
+      # and version metadata, through
       # the staging script shared with releases. Companions and the native
       # askpass are added after this step; they do not replace it.
       # No signing, notarization, installer, or auto-update payload is produced.
@@ -101,11 +105,13 @@ jobs:
             --hook "target/${TARGET}/release/made-grok-status${EXE}" \
             --claude-hook "target/${TARGET}/release/made-claude-status${EXE}" \
             --antigravity-hook "target/${TARGET}/release/made-antigravity-status${EXE}" \
+            --codex-hook "target/${TARGET}/release/made-codex-status${EXE}" \
             --stage "dist/made-development-${TARGET}"
           stage="dist/made-development-${TARGET}"
           test -x "$stage/plugins/grok-made/hooks/bin/made-grok-status${EXE}"
           test -x "$stage/plugins/claude-code-made/bin/made-claude-status${EXE}"
           test -x "$stage/plugins/antigravity-made/bin/made-antigravity-status${EXE}"
+          test -x "$stage/plugins/codex-made/plugins/made-codex/bin/made-codex-status${EXE}"
           test -f "$stage/LICENSE"
 
       - name: Download Linux x64 companion

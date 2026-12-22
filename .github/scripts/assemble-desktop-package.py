@@ -21,6 +21,12 @@ TARGETS = (
     "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
 )
+CODEX_FILES = (
+    "plugins/codex-made/.agents/plugins/marketplace.json",
+    "plugins/codex-made/plugins/made-codex/plugin.json",
+    "plugins/codex-made/plugins/made-codex/hooks/hooks.json",
+    "plugins/codex-made/plugins/made-codex/bin/made-codex-status",
+)
 FILES = (
     "made-remote",
     "plugins/opencode-made/package.json",
@@ -40,6 +46,7 @@ FILES = (
     "plugins/antigravity-made/README.md",
     "plugins/antigravity-made/hooks.json",
     "plugins/antigravity-made/bin/made-antigravity-status",
+    *CODEX_FILES,
 )
 MAX_BYTES = 128 * 1024 * 1024
 
@@ -154,6 +161,7 @@ def copy_tree(source: Path, destination: Path) -> None:
         "plugins/grok-made/hooks/bin/made-grok-status",
         "plugins/claude-code-made/bin/made-claude-status",
         "plugins/antigravity-made/bin/made-antigravity-status",
+        CODEX_FILES[-1],
     ):
         hook = destination / name
         if not hook.is_file() or hook.stat().st_size <= 0:
@@ -181,6 +189,18 @@ def require_claude_plugin(stage: Path, desktop_target: str, when: str) -> None:
             fail(f"{when}: plugins/claude-code-made file missing or empty: {path.relative_to(stage).as_posix()}")
     if not desktop_target.endswith("-windows-msvc") and not files[-1].stat().st_mode & stat.S_IXUSR:
         fail(f"{when}: plugins/claude-code-made hook is not executable")
+
+
+def require_codex_plugin(stage: Path, desktop_target: str) -> None:
+    windows = desktop_target.endswith("-windows-msvc")
+    files = [stage / name for name in CODEX_FILES]
+    if windows:
+        files[-1] = files[-1].with_suffix(".exe")
+    for path in files:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size <= 0:
+            fail(f"desktop stage: Codex marketplace file missing or empty: {path.relative_to(stage).as_posix()}")
+    if not windows and not files[-1].stat().st_mode & stat.S_IXUSR:
+        fail("desktop stage: plugins/codex-made hook is not executable")
 
 
 def verify_askpass(path: Path, manifest_path: Path, expected_target: str) -> dict:
@@ -246,6 +266,7 @@ def main() -> None:
     if not grok_plugin.is_file() or grok_plugin.stat().st_size <= 0:
         fail("desktop stage is missing plugins/grok-made")
     require_claude_plugin(stage, args.desktop_target, "desktop stage")
+    require_codex_plugin(stage, args.desktop_target)
     if (stage / "plugin").exists():
         fail("desktop stage contains the obsolete plugin/ path")
 

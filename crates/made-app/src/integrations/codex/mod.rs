@@ -1,0 +1,437 @@
+//! Codex CLI integration and session presentation.
+
+use std::any::Any;
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Instant;
+
+use made_platform::{find_executable_on_path, host_platform, AppPaths, Platform, PlatformFamily};
+use made_remote::codex::{install, Spool, Tracker, SPOOL_ENV};
+use made_remote::protocol::{CodexSessionSnapshot, CodexSetup};
+use made_terminal::{ResumeToken, RESUME_TOKEN_ENV};
+
+use super::{
+    AppCtx, AppInit, AppState, Descriptor, DiagnosticsDecl, EnvContribution, EnvPolicy, FollowKind,
+    FollowPolicy, Integration, IntegrationList, LaunchCtx, Mark, OnUnusable, Presentation,
+    PresentationCtx, Rank, RowDecl, RowReport, Slots, TabInit, TabIo, TabReport, TabState,
+    WhileOutranked, WorkspaceTabs, CODEX,
+};
+use crate::diagnostics::DiagnosticsPill;
+use crate::session_follow::SessionFollowOutcome;
+use crate::session_map::SessionActivity;
+use crate::tui::TerminalTarget;
+use crate::wake::{AppWake, WakingSender};
+
+pub(super) struct Codex;
+
+static DESCRIPTOR: Descriptor = Descriptor {
+    key: "codex",
+    program: "codex",
+    label: "Codex",
+    menu_item_id: "codex",
+    scope_id: "codex",
+    scope_name: "Codex",
+    root_source_id: Some("codex"),
+    mark: Mark::Image {
+        uri: "bytes://codex.svg",
+        bytes: include_bytes!("../../../assets/codex.svg"),
+    },
+    rank: Rank(275),
+};
+
+const NOT_DETECTED: RowReport = RowReport::new(DiagnosticsPill::Inactive, "Codex is not on PATH.");
+
+impl Integration for Codex {
+    fn descriptor(&self) -> &'static Descriptor {
+        &DESCRIPTOR
+    }
+
+    fn follow(&self) -> FollowKind {
+        FollowKind::Directory(FollowPolicy {
+            on_unusable: OnUnusable::Reject("Codex directory is not usable"),
+            under_session_channel: WhileOutranked::Retain,
+            under_higher_directory: WhileOutranked::Retain,
+        })
+    }
+
+    fn env_policy(&self) -> EnvPolicy {
+        EnvPolicy {
+            shell: true,
+            own_direct: true,
+            strip: &[SPOOL_ENV, RESUME_TOKEN_ENV],
+        }
+    }
+
+    fn new_app_state(&self, init: &AppInit<'_>) -> Option<Box<dyn AppState>> {
+        let detected = if init.detecting && init.detection_started {
+            None
+        } else {
+            Some(init.catalog.contains(&CODEX))
+        };
+        Some(Box::new(CodexAppState {
+            detected,
+            detecting: init.detecting,
+            setup: CodexSetup::Unknown,
+            worker: None,
+        }))
+    }
+
+    fn new_tab_state(
+        &self,
+        _target: TerminalTarget,
+        _init: &TabInit<'_>,
+    ) -> Option<Box<dyn TabState>> {
+        Some(Box::new(CodexTabState::default()))
+    }
+
+    fn polls_remote_tabs(&self) -> bool {
+        true
+    }
+
+    fn diagnostics(&self) -> DiagnosticsDecl {
+        DiagnosticsDecl::Row(RowDecl {
+            status_key: "codex status",
+            sentence_key: "codex",
+            initial: NOT_DETECTED,
+        })
+    }
+}
+
+fn detected_program() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    find_executable_on_path(OsStr::new(DESCRIPTOR.program), &path)
+}
+
+fn install_shipped_plugin() -> CodexSetup {
+    let inputs = (|| {
+        let program = detected_program()?;
+        let paths = host_platform().app_paths().ok()?;
+        Some((
+            program,
+            paths.plugin_package_dir("codex-made")?,
+            paths.data_dir,
+        ))
+    })();
+    match inputs {
+        Some((program, shipped, data)) => install(&program, &shipped, &data),
+        None => CodexSetup::Unavailable,
+    }
+}
+
+struct CodexAppState {
+    detected: Option<bool>,
+    detecting: bool,
+    setup: CodexSetup,
+    worker: Option<Receiver<CodexSetup>>,
+}
+
+impl AppState for CodexAppState {
+    fn on_detection(&mut self, detected: bool, ctx: &mut AppCtx) {
+        self.detected = Some(detected);
+        if detected && self.detecting && self.setup == CodexSetup::Unknown {
+            let (sender, receiver) = WakingSender::channel(crate::wake::ambient());
+            let worker = std::thread::Builder::new()
+                .name("made-codex-plugin".to_owned())
+                .spawn(move || {
+                    let _ = sender.send(install_shipped_plugin());
+                });
+            match worker {
+                Ok(_) => {
+                    self.worker = Some(receiver);
+                    self.setup = CodexSetup::Installing;
+                }
+                Err(_) => self.setup = CodexSetup::Unavailable,
+            }
+        }
+        ctx.mark_diagnostics_changed();
+    }
+
+    fn on_detection_failed(&mut self, ctx: &mut AppCtx) {
+        self.detected = Some(false);
+        ctx.mark_diagnostics_changed();
+    }
+
+    fn poll(&mut self, ctx: &mut AppCtx) {
+        if let Some(worker) = self.worker.as_ref() {
+            self.setup = match worker.try_recv() {
+                Ok(setup) => setup,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => CodexSetup::Unavailable,
+            };
+            self.worker = None;
+            ctx.mark_diagnostics_changed();
+        }
+    }
+
+    fn publish(&self, workspace: &mut WorkspaceTabs<'_>) {
+        if let Some(tab) = tab_state_mut(workspace.list, workspace.tab_states) {
+            tab.set_detection(self.detected);
+            tab.local_setup = Some(self.setup);
+        }
+    }
+
+    fn smoke_marker(&self, _paths: Option<&AppPaths>) -> Option<(&'static str, String)> {
+        let marker = match self.detected {
+            None => "checking",
+            Some(false) => "not-on-path",
+            Some(true) => match self.setup {
+                CodexSetup::Unknown => "detected",
+                CodexSetup::Installing => "installing",
+                CodexSetup::Available => "available",
+                CodexSetup::Disabled => "disabled",
+                CodexSetup::Unavailable => "hooks-unavailable",
+            },
+        };
+        Some(("codex", marker.to_owned()))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CodexTabState {
+    tracker: Option<Tracker>,
+    wake: AppWake,
+    detected: Option<bool>,
+    local_setup: Option<CodexSetup>,
+    local_binding_failed: bool,
+    remote_supported: Option<bool>,
+    remote: Option<CodexSessionSnapshot>,
+    direct_running: bool,
+    followed: Option<PathBuf>,
+    reported: Option<Option<PathBuf>>,
+}
+
+impl CodexTabState {
+    pub(crate) fn set_detection(&mut self, detected: Option<bool>) {
+        self.detected = detected;
+    }
+
+    pub(crate) fn set_remote(
+        &mut self,
+        supported: Option<bool>,
+        snapshot: Option<&CodexSessionSnapshot>,
+    ) {
+        self.remote_supported = supported;
+        if snapshot.map(|snapshot| snapshot.revision)
+            != self.remote.as_ref().map(|old| old.revision)
+        {
+            self.remote = snapshot.cloned();
+        }
+    }
+
+    fn session_presentation(&self) -> Option<Presentation> {
+        let (working, title) = if let Some(session) = self
+            .remote
+            .as_ref()
+            .and_then(|snapshot| snapshot.session.as_ref())
+        {
+            (session.working, session.title.clone())
+        } else {
+            let session = self.tracker.as_ref()?.session()?;
+            (session.working, session.title.clone())
+        };
+        Some(Presentation {
+            dots: vec![if working {
+                SessionActivity::Busy
+            } else {
+                SessionActivity::Idle
+            }],
+            title,
+        })
+    }
+
+    fn setup(&self, remote: bool) -> CodexSetup {
+        if remote {
+            if self.remote_supported == Some(false) {
+                return CodexSetup::Unavailable;
+            }
+            self.remote
+                .as_ref()
+                .map_or(CodexSetup::Unknown, |state| state.setup)
+        } else if self.local_binding_failed {
+            CodexSetup::Unavailable
+        } else {
+            self.local_setup.unwrap_or(CodexSetup::Unknown)
+        }
+    }
+}
+
+impl TabState for CodexTabState {
+    fn prepare_launch(
+        &mut self,
+        _target: TerminalTarget,
+        covered: bool,
+        ctx: &mut LaunchCtx<'_>,
+    ) -> EnvContribution {
+        if !covered {
+            return EnvContribution::default();
+        }
+        self.wake = ctx.wake.clone();
+        if self.tracker.is_none() {
+            if let Some(program) = detected_program() {
+                self.tracker = ctx.paths.and_then(|paths| {
+                    let spool = Spool::new(&paths.temp_dir).ok()?;
+                    let mut tracker = Tracker::new(spool, Some(program));
+                    tracker.set_wake(self.wake.callback());
+                    Some(tracker)
+                });
+                self.local_binding_failed = self.tracker.is_none();
+            }
+        }
+        let Some(tracker) = self.tracker.as_ref() else {
+            return EnvContribution {
+                strip: vec![SPOOL_ENV, RESUME_TOKEN_ENV],
+                ..EnvContribution::default()
+            };
+        };
+        let mut contribution = EnvContribution {
+            set: vec![(SPOOL_ENV.into(), tracker.spool_path().as_os_str().into())],
+            ..EnvContribution::default()
+        };
+        if let Some(token) = (PlatformFamily::current() != PlatformFamily::Windows)
+            .then(ResumeToken::generate)
+            .flatten()
+        {
+            contribution
+                .set
+                .push((RESUME_TOKEN_ENV.into(), token.as_env_value().into()));
+        } else {
+            contribution.strip.push(RESUME_TOKEN_ENV);
+        }
+        contribution
+    }
+
+    fn on_launch_failed(&mut self) {
+        self.tracker = None;
+    }
+
+    fn poll(&mut self, now: Instant, io: &mut TabIo<'_>) -> TabReport {
+        let running = io
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.is_running());
+        self.direct_running = running
+            && (io.target == TerminalTarget::Tui(CODEX)
+                || matches!(io.target, TerminalTarget::RemoteCodex { .. }));
+        if io.remote {
+            return TabReport::default();
+        }
+        let Some(tracker) = self.tracker.as_mut() else {
+            return TabReport::default();
+        };
+        tracker.set_direct(self.direct_running);
+        let terminal = io.terminal.as_deref_mut();
+        tracker.set_root(
+            terminal
+                .as_ref()
+                .filter(|_| running)
+                .and_then(|pane| pane.pid()),
+        );
+        if let Some(terminal) = terminal {
+            tracker.observe_resume(terminal.take_resume_reports());
+        }
+        tracker.poll(now);
+        if let Some(wake) = tracker.next_wake(now) {
+            self.wake.wake_after(wake.saturating_duration_since(now));
+        }
+        let directory = tracker.session().map(|session| session.cwd.clone());
+        if directory == self.followed {
+            return TabReport::default();
+        }
+        self.reported = Some(directory.clone());
+        TabReport {
+            directory: Some(directory),
+        }
+    }
+
+    fn on_follow_outcome(&mut self, _outcome: Option<&SessionFollowOutcome>) {
+        let Some(reported) = self.reported.take() else {
+            return;
+        };
+        self.followed = reported;
+    }
+
+    fn row(&self, remote: bool) -> Option<RowReport> {
+        use DiagnosticsPill::{Degraded, Inactive, Ready};
+        let observed = if remote {
+            self.remote
+                .as_ref()
+                .and_then(|state| state.session.as_ref())
+                .map(|s| s.hooks_observed)
+        } else {
+            self.tracker
+                .as_ref()
+                .and_then(Tracker::session)
+                .map(|s| s.hooks_observed)
+        };
+        let running = self.direct_running || observed.is_some();
+        let row = if observed == Some(true) && self.setup(remote) != CodexSetup::Disabled {
+            RowReport::new(Ready, "Codex session follow is ready.")
+        } else if self.detected == Some(false) {
+            NOT_DETECTED
+        } else {
+            match self.setup(remote) {
+                CodexSetup::Installing => {
+                    RowReport::new(Inactive, "Installing Codex session-status hooks.")
+                }
+                CodexSetup::Disabled => {
+                    RowReport::new(Degraded, "The Made plugin is disabled in Codex.")
+                }
+                CodexSetup::Unavailable => {
+                    RowReport::new(Degraded, "Codex session-status hooks are unavailable.")
+                }
+                CodexSetup::Available if running => RowReport::new(
+                    Inactive,
+                    "Waiting for Codex activity. Approve the Made plugin hooks in /hooks.",
+                ),
+                _ if self.detected.is_none() && !running => {
+                    RowReport::new(Inactive, "Checking for Codex.")
+                }
+                _ if running => RowReport::new(Inactive, "Waiting for Codex session status."),
+                _ => RowReport::new(Inactive, "Codex is not running."),
+            }
+        };
+        Some(row)
+    }
+
+    fn presentation(&self, ctx: &PresentationCtx<'_>) -> Option<Presentation> {
+        self.session_presentation().or_else(|| {
+            (ctx.terminal_running
+                && (ctx.target == TerminalTarget::Tui(CODEX)
+                    || matches!(ctx.target, TerminalTarget::RemoteCodex { .. })))
+            .then(Presentation::default)
+        })
+    }
+
+    fn teardown(&mut self) {
+        self.tracker = None;
+        self.remote = None;
+        self.direct_running = false;
+        self.local_binding_failed = false;
+        self.followed = None;
+        self.reported = None;
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn tab_state_mut(
+    list: IntegrationList,
+    slots: &mut Slots<Box<dyn TabState>>,
+) -> Option<&mut CodexTabState> {
+    super::tab_state_mut(list, slots, CODEX)
+}

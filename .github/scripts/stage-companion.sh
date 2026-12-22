@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Stage one companion and the allowlisted plugin files the Stage stream sends.
 # Usage: stage-companion.sh <target> <companion-binary> <hook-binary>
-# <claude-hook-binary> <antigravity-hook-binary> <out>.
-# Names match made_app::remote_session::STAGE_FILES (18 artifacts). The
+# <claude-hook-binary> <antigravity-hook-binary> <codex-hook-binary> <out>.
+# Names match made_app::remote_session::STAGE_FILES (22 artifacts). The
 # grok-made package, including the native session-status hook built for the
 # same target, comes from stage-grok-plugin.sh; the claude-code-made package,
 # including the native session-event hook built for the same target, comes
@@ -19,7 +19,8 @@ binary="${2:?binary required}"
 hook="${3:?hook binary required}"
 claude_hook="${4:?claude hook binary required}"
 antigravity_hook="${5:?antigravity hook binary required}"
-out="${6:?output directory required}"
+codex_hook="${6:?codex hook binary required}"
+out="${7:?output directory required}"
 
 case "$target" in
   x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;;
@@ -48,6 +49,10 @@ files=(
   plugins/antigravity-made/README.md
   plugins/antigravity-made/hooks.json
   plugins/antigravity-made/bin/made-antigravity-status
+  plugins/codex-made/.agents/plugins/marketplace.json
+  plugins/codex-made/plugins/made-codex/plugin.json
+  plugins/codex-made/plugins/made-codex/hooks/hooks.json
+  plugins/codex-made/plugins/made-codex/bin/made-codex-status
 )
 
 max_bytes=$((128 * 1024 * 1024))
@@ -67,6 +72,7 @@ cp "$root/plugins/opencode-made/src/integration.ts" "$out/plugins/opencode-made/
 bash "$root/.github/scripts/stage-grok-plugin.sh" "$target" "$hook" "$out/plugins/grok-made"
 bash "$root/.github/scripts/stage-claude-plugin.sh" "$target" "$claude_hook" "$out/plugins/claude-code-made"
 bash "$root/.github/scripts/stage-antigravity-plugin.sh" "$target" "$antigravity_hook" "$out/plugins/antigravity-made"
+bash "$root/.github/scripts/stage-codex-plugin.sh" "$target" "$codex_hook" "$out/plugins/codex-made"
 
 linkage_kind="${LINKAGE_KIND:?LINKAGE_KIND required}"
 case "$linkage_kind" in

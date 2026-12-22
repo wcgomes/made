@@ -36,6 +36,8 @@ pub enum TerminalTarget {
     /// arguments. Never substituted with a host binary and never given an
     /// injected plugin environment.
     RemoteAntigravity { authority: AuthorityId },
+    /// Remote Codex on a saved server. Never resolves a host executable.
+    RemoteCodex { authority: AuthorityId },
     // END remote-path
 }
 
@@ -64,7 +66,8 @@ impl TerminalTarget {
             | Self::RemoteOpenCode { .. }
             | Self::RemoteGrok { .. }
             | Self::RemoteClaude { .. }
-            | Self::RemoteAntigravity { .. } => None,
+            | Self::RemoteAntigravity { .. }
+            | Self::RemoteCodex { .. } => None,
             // END remote-path
         }
     }
@@ -79,6 +82,7 @@ impl TerminalTarget {
                 | Self::RemoteGrok { .. }
                 | Self::RemoteClaude { .. }
                 | Self::RemoteAntigravity { .. }
+                | Self::RemoteCodex { .. }
         )
         // END remote-path
     }
@@ -91,7 +95,8 @@ impl TerminalTarget {
             | Self::RemoteOpenCode { authority }
             | Self::RemoteGrok { authority }
             | Self::RemoteClaude { authority }
-            | Self::RemoteAntigravity { authority } => Some(authority),
+            | Self::RemoteAntigravity { authority }
+            | Self::RemoteCodex { authority } => Some(authority),
             // END remote-path
             Self::Shell | Self::Tui(_) => None,
         }
@@ -108,6 +113,7 @@ impl TerminalTarget {
             Self::RemoteGrok { .. } => "Grok SSH",
             Self::RemoteClaude { .. } => "Claude Code SSH",
             Self::RemoteAntigravity { .. } => "Antigravity SSH",
+            Self::RemoteCodex { .. } => "Codex SSH",
             // END remote-path
         }
     }
@@ -123,6 +129,7 @@ impl TerminalTarget {
             Self::RemoteGrok { .. } => "grok-ssh",
             Self::RemoteClaude { .. } => "claude-ssh",
             Self::RemoteAntigravity { .. } => "antigravity-ssh",
+            Self::RemoteCodex { .. } => "codex-ssh",
             // END remote-path
         }
     }
@@ -138,6 +145,7 @@ impl TerminalTarget {
             Self::RemoteGrok { .. } => "Reconnect Grok SSH".to_owned(),
             Self::RemoteClaude { .. } => "Reconnect Claude Code SSH".to_owned(),
             Self::RemoteAntigravity { .. } => "Reconnect Antigravity SSH".to_owned(),
+            Self::RemoteCodex { .. } => "Reconnect Codex SSH".to_owned(),
             // END remote-path
         }
     }
@@ -236,7 +244,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let root = tempfile::tempdir().unwrap();
-        for name in ["opencode", "grok"] {
+        for name in ["opencode", "grok", "codex"] {
             let executable = root.path().join(name);
             std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
             std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -261,6 +269,16 @@ mod tests {
         );
         // Restart clones these options, so the same argument is the relaunch.
         assert_eq!(grok.args, vec![std::ffi::OsString::from("dashboard")]);
+
+        let codex = TerminalTarget::Tui(crate::integrations::CODEX)
+            .pty_options(root.path(), &path)
+            .expect("the detected executable must resolve");
+        assert_eq!(
+            codex.shell.as_deref(),
+            Some(root.path().join("codex").as_os_str())
+        );
+        assert_eq!(codex.cwd, root.path());
+        assert!(codex.args.is_empty());
     }
 
     #[cfg(unix)]

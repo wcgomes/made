@@ -5,6 +5,7 @@ members = [
     "crates/made-app",
     "crates/made-bridge",
     "crates/made-claude-hook",
+    "crates/made-codex-hook",
     "crates/made-explorer",
     "crates/made-grok-hook",
     "crates/made-hook-common",

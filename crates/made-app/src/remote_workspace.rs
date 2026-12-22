@@ -14,14 +14,14 @@ use made_remote::{
     git_sync::{SyncOp, SyncOutcome},
     protocol::{
         decode_structured, AntigravitySessionSnapshot, Capabilities, Chunk, ClaudeListingResult,
-        ClaudeSessionSnapshot, DeleteWire, DiffState, DirectoryEntry, DiscardItems, DiscardVerb,
-        ErrorCode, FileFailure, FileOpReply, FileOpWire, FileVersionWire, GitRead, GrokEventKind,
-        GrokSessionEvent, GrokSessionInfo, GrokSessionSnapshot, Identity, LinkAnswer, LinkBytes,
-        MediaState, Operation, OwningRoot, PreviewKind, ProtocolError, RemotePath, ReplyProgress,
-        SaveFailure, SaveWire, SyncState, WireEnvelope, WriteState, CLOSE_TIMEOUT,
-        MAX_BRANCH_WIRE_BYTES, MAX_CHUNK_BYTES, MAX_DIR_WATCHES, MAX_IN_FLIGHT, MAX_QUEUED_CHUNKS,
-        MAX_TREE_DEPTH, MAX_TREE_ROWS, MAX_WIRE_TEXT_BYTES, RPC_BOUND, RPC_TIMEOUT,
-        WRITE_POLL_INTERVAL,
+        ClaudeSessionSnapshot, CodexSessionSnapshot, DeleteWire, DiffState, DirectoryEntry,
+        DiscardItems, DiscardVerb, ErrorCode, FileFailure, FileOpReply, FileOpWire,
+        FileVersionWire, GitRead, GrokEventKind, GrokSessionEvent, GrokSessionInfo,
+        GrokSessionSnapshot, Identity, LinkAnswer, LinkBytes, MediaState, Operation, OwningRoot,
+        PreviewKind, ProtocolError, RemotePath, ReplyProgress, SaveFailure, SaveWire, SyncState,
+        WireEnvelope, WriteState, CLOSE_TIMEOUT, MAX_BRANCH_WIRE_BYTES, MAX_CHUNK_BYTES,
+        MAX_DIR_WATCHES, MAX_IN_FLIGHT, MAX_QUEUED_CHUNKS, MAX_TREE_DEPTH, MAX_TREE_ROWS,
+        MAX_WIRE_TEXT_BYTES, RPC_BOUND, RPC_TIMEOUT, WRITE_POLL_INTERVAL,
     },
     sanitize::sanitize_display,
 };
@@ -35,6 +35,8 @@ pub enum RootSource {
     View,
     Session,
     Claude,
+    Antigravity,
+    Codex,
     Grok,
     Selection,
 }
@@ -144,6 +146,7 @@ pub struct WorkspaceProjection {
     pub claude: Option<ClaudeSessionSnapshot>,
     /// Owned remote Antigravity CLI sessions, relayed by the companion (SSH-14).
     pub antigravity: Option<AntigravitySessionSnapshot>,
+    pub codex: Option<CodexSessionSnapshot>,
     pub mode: ExplorerMode,
     pub cleanup_unconfirmed: bool,
     /// The delete dialog being decided or confirmed.
@@ -889,6 +892,9 @@ pub struct RemoteWorkspace {
     /// Monotonic Claude Code snapshot revision within the transport epoch.
     claude_revision: u64,
     antigravity_revision: u64,
+    /// A rejected directory stays ineligible until the reporting agent changes it.
+    antigravity_rejected: Option<RemotePath>,
+    codex_rejected: Option<RemotePath>,
     /// The listings' own monotonic revision within the transport epoch, so a
     /// listing drained after a newer snapshot reply still applies.
     claude_listing_revision: u64,
@@ -942,7 +948,12 @@ const TUI_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(2)
 fn follows_tui(source: RootSource) -> bool {
     matches!(
         source,
-        RootSource::View | RootSource::Session | RootSource::Claude | RootSource::Grok
+        RootSource::View
+            | RootSource::Session
+            | RootSource::Claude
+            | RootSource::Antigravity
+            | RootSource::Codex
+            | RootSource::Grok
     )
 }
 
@@ -1034,6 +1045,7 @@ impl RemoteWorkspace {
                 grok: None,
                 claude: None,
                 antigravity: None,
+                codex: None,
                 mode: ExplorerMode::Files,
                 cleanup_unconfirmed: false,
                 delete: None,
@@ -1104,6 +1116,8 @@ impl RemoteWorkspace {
             grok_root: None,
             claude_revision: 0,
             antigravity_revision: 0,
+            antigravity_rejected: None,
+            codex_rejected: None,
             claude_listing_revision: 0,
             claude_listing: None,
             claude_root: None,
@@ -2905,6 +2919,58 @@ impl RemoteWorkspace {
         Ok(())
     }
 
+    fn antigravity_directory(&self) -> Option<&RemotePath> {
+        let sessions = &self.projection.antigravity.as_ref()?.sessions;
+        sessions
+            .iter()
+            .max_by_key(|session| (!session.nested, session.recency))
+            .and_then(|session| session.cwd.as_ref())
+    }
+
+    fn codex_directory(&self) -> Option<&RemotePath> {
+        self.projection
+            .codex
+            .as_ref()?
+            .session
+            .as_ref()
+            .map(|session| &session.cwd)
+    }
+
+    /// Apply an initial reply or pushed Codex state under the current attachment.
+    /// The state belongs to the terminal, independent of the explorer generation.
+    pub fn accept_codex(&mut self, frame: WireEnvelope) -> Result<(), ProtocolError> {
+        if self.connection != ConnectionState::Connected
+            || frame.identity.authority != self.identity.authority
+            || !frame.identity.tab.authenticates(&self.identity.tab)
+            || frame.identity.epoch != self.identity.epoch
+        {
+            return Err(ProtocolError::Identity);
+        }
+        frame.validate()?;
+        let snapshot = match frame.operation {
+            Operation::CodexSnapshot { snapshot } | Operation::CodexEvent { snapshot } => snapshot,
+            _ => return Err(ProtocolError::UnexpectedResponse),
+        };
+        if let Some(previous) = self.projection.codex.as_ref() {
+            if snapshot.revision < previous.revision {
+                return Err(ProtocolError::Identity);
+            }
+            if snapshot.revision == previous.revision {
+                return Ok(());
+            }
+        }
+        let previous = self.codex_directory().cloned();
+        self.projection.codex = Some(snapshot);
+        self.projection.revision = self.projection.revision.wrapping_add(1);
+        if self.codex_directory() != previous.as_ref() {
+            self.codex_rejected = None;
+            if self.close_state == CloseState::Open {
+                self.follow()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Accept a relayed Antigravity CLI snapshot or event (SSH-14).
     pub fn accept_antigravity(&mut self, frame: WireEnvelope) -> Result<(), ProtocolError> {
         if self.connection != ConnectionState::Connected
@@ -2926,6 +2992,7 @@ impl RemoteWorkspace {
         if revision == self.antigravity_revision {
             return Ok(());
         }
+        let previous = self.antigravity_directory().cloned();
         self.antigravity_revision = revision;
         match frame.operation {
             Operation::AntigravitySnapshot { snapshot }
@@ -2935,6 +3002,12 @@ impl RemoteWorkspace {
             _ => {}
         }
         self.projection.revision = self.projection.revision.wrapping_add(1);
+        if self.antigravity_directory() != previous.as_ref() {
+            self.antigravity_rejected = None;
+            if self.close_state == CloseState::Open {
+                self.follow()?;
+            }
+        }
         Ok(())
     }
 
@@ -2998,6 +3071,9 @@ impl RemoteWorkspace {
         self.claude_revision = 0;
         self.projection.antigravity = None;
         self.antigravity_revision = 0;
+        self.antigravity_rejected = None;
+        self.projection.codex = None;
+        self.codex_rejected = None;
         self.claude_listing_revision = 0;
         self.claude_listing = None;
         self.claude_root = None;
@@ -3878,6 +3954,16 @@ impl RemoteWorkspace {
         if let Some(directory) = self.claude_root.as_ref() {
             return Ok((directory.clone(), RootSource::Claude));
         }
+        if let Some(directory) = self.antigravity_directory() {
+            if Some(directory) != self.antigravity_rejected.as_ref() {
+                return Ok((directory.clone(), RootSource::Antigravity));
+            }
+        }
+        if let Some(directory) = self.codex_directory() {
+            if Some(directory) != self.codex_rejected.as_ref() {
+                return Ok((directory.clone(), RootSource::Codex));
+            }
+        }
         // Owned Grok sessions outrank the validated shell cwd but never a
         // connected OpenCode session or view.
         if let Some(directory) = self.grok_root.as_ref() {
@@ -3955,6 +4041,12 @@ impl RemoteWorkspace {
         self.claude_retry = None;
         self.projection.grok = None;
         self.projection.claude = None;
+        self.projection.antigravity = None;
+        self.antigravity_rejected = None;
+        if let Some(snapshot) = self.projection.codex.as_mut() {
+            snapshot.session = None;
+        }
+        self.codex_rejected = None;
         self.shell = Some(directory.clone());
         if self.projection.requested_root.as_ref() == Some(&directory) {
             // A transition is already taking the tab there.
@@ -5059,6 +5151,23 @@ impl RemoteWorkspace {
                     Purpose::Shell => {
                         self.shell_report = None;
                     }
+                    Purpose::Follow(source @ (RootSource::Antigravity | RootSource::Codex)) => {
+                        let rejected = match original {
+                            Operation::RootSelect { path } | Operation::RootValidate { path } => {
+                                Some(path.clone())
+                            }
+                            _ => None,
+                        };
+                        if source == RootSource::Antigravity {
+                            self.antigravity_rejected = rejected;
+                        } else {
+                            self.codex_rejected = rejected;
+                        }
+                        self.follow_request = None;
+                        if !self.select_next_root()? {
+                            self.follow()?;
+                        }
+                    }
                     // An unusable Claude Code directory never moves the
                     // explorer: the next holder keeps the root. A missing,
                     // denied or invalid one is rejected; a transient failure
@@ -5678,6 +5787,9 @@ pub fn remote_launch_target(kind: LaunchKind, authority: AuthorityId) -> Termina
         }
         LaunchKind::Tui(tui) if tui == crate::integrations::ANTIGRAVITY => {
             TerminalTarget::RemoteAntigravity { authority }
+        }
+        LaunchKind::Tui(tui) if tui == crate::integrations::CODEX => {
+            TerminalTarget::RemoteCodex { authority }
         }
         LaunchKind::Terminal | LaunchKind::Tui(_) => TerminalTarget::RemoteShell { authority },
     }

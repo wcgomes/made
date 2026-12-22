@@ -85,7 +85,7 @@ impl SshCommand {
 // grok, and agy are additionally looked up in fixed user-owned install
 // locations (non-interactive ssh commands never read interactive rc files);
 // claude is PATH-only (SSH-09/SSH-10/SSH-11/SSH-14); no interpreter is looked up.
-const PROBE: &str = r#"sh -c 'set -eu; oldifs=$IFS; IFS=:; safe=""; for p in $PATH; do case "$p" in /*) safe=${safe:+$safe:}$p;; esac; done; IFS=$oldifs; PATH=$safe; export PATH; printf "MADE-PROBE-1\n"; uname -s; uname -m; opencode=$(command -v opencode || :); for p in "$HOME/.opencode/bin/opencode" "$HOME/.local/bin/opencode" "$HOME/.cargo/bin/opencode"; do test -x "$p" && { opencode=$p; break; }; done; printf "%s\n" "$opencode"; grok=$(command -v grok || :); for p in "$HOME/.grok/bin/grok" "$HOME/.local/bin/grok" "$HOME/.cargo/bin/grok"; do test -n "$grok" && break; test -x "$p" && { grok=$p; break; }; done; printf "%s\n" "$grok"; claude=$(command -v claude || :); printf "%s\n" "$claude"; agy=$(command -v agy || :); test -n "$agy" || { test -x "$HOME/.local/bin/agy" && agy="$HOME/.local/bin/agy" || :; }; printf "%s\n" "$agy"'"#;
+const PROBE: &str = r#"sh -c 'set -eu; oldifs=$IFS; IFS=:; safe=""; for p in $PATH; do case "$p" in /*) safe=${safe:+$safe:}$p;; esac; done; IFS=$oldifs; PATH=$safe; export PATH; printf "MADE-PROBE-1\n"; uname -s; uname -m; opencode=$(command -v opencode || :); for p in "$HOME/.opencode/bin/opencode" "$HOME/.local/bin/opencode" "$HOME/.cargo/bin/opencode"; do test -x "$p" && { opencode=$p; break; }; done; printf "%s\n" "$opencode"; grok=$(command -v grok || :); for p in "$HOME/.grok/bin/grok" "$HOME/.local/bin/grok" "$HOME/.cargo/bin/grok"; do test -n "$grok" && break; test -x "$p" && { grok=$p; break; }; done; printf "%s\n" "$grok"; claude=$(command -v claude || :); printf "%s\n" "$claude"; agy=$(command -v agy || :); test -n "$agy" || { test -x "$HOME/.local/bin/agy" && agy="$HOME/.local/bin/agy" || :; }; printf "%s\n" "$agy"; codex=$(command -v codex || :); test -n "$codex" || { test -x "$HOME/.local/bin/codex" && codex="$HOME/.local/bin/codex" || :; }; printf "%s\n" "$codex"'"#;
 const COMPANION: &str = r#"sh -c 'set -eu; IFS= read -r version; IFS= read -r target; case "$version" in ""|.|..|*[!a-zA-Z0-9._-]*) exit 64;; esac; case "$target" in x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;; *) exit 65;; esac; case $(uname -s) in Darwin) root="$HOME/Library/Application Support/Made";; Linux) case ${XDG_DATA_HOME-} in /*) root="$XDG_DATA_HOME/made";; *) root="$HOME/.local/share/made";; esac;; *) exit 65;; esac; exec "$root/remote/$version/$target/made-remote" --stdio'"#;
 // Automatic Grok plugin install: identical version/target/root/stdin
 // discipline, but the staged companion starts in its `--install-grok-plugin`
@@ -357,7 +357,7 @@ if test -e "$base/$target"; then
  existing=1
 fi
 if test "$existing" = 1 && test "$update" = 0; then
-for name in made-remote plugins/opencode-made/package.json plugins/opencode-made/tui.ts plugins/opencode-made/index.ts plugins/opencode-made/src/protocol.ts plugins/opencode-made/src/integration.ts plugins/grok-made/plugin.json plugins/grok-made/README.md plugins/grok-made/hooks/hooks.json plugins/grok-made/hooks/bin/made-grok-status plugins/claude-code-made/.claude-plugin/plugin.json plugins/claude-code-made/README.md plugins/claude-code-made/hooks/hooks.json plugins/claude-code-made/bin/made-claude-status plugins/antigravity-made/plugin.json plugins/antigravity-made/README.md plugins/antigravity-made/hooks.json plugins/antigravity-made/bin/made-antigravity-status; do
+for name in made-remote plugins/opencode-made/package.json plugins/opencode-made/tui.ts plugins/opencode-made/index.ts plugins/opencode-made/src/protocol.ts plugins/opencode-made/src/integration.ts plugins/grok-made/plugin.json plugins/grok-made/README.md plugins/grok-made/hooks/hooks.json plugins/grok-made/hooks/bin/made-grok-status plugins/claude-code-made/.claude-plugin/plugin.json plugins/claude-code-made/README.md plugins/claude-code-made/hooks/hooks.json plugins/claude-code-made/bin/made-claude-status plugins/antigravity-made/plugin.json plugins/antigravity-made/README.md plugins/antigravity-made/hooks.json plugins/antigravity-made/bin/made-antigravity-status plugins/codex-made/.agents/plugins/marketplace.json plugins/codex-made/plugins/made-codex/plugin.json plugins/codex-made/plugins/made-codex/hooks/hooks.json plugins/codex-made/plugins/made-codex/bin/made-codex-status; do
  IFS= read -r size; IFS= read -r hash
  case "$size" in ""|*[!0-9]*) exit 64;; esac
  test ${#size} -le 9 && test "$size" -gt 0 && test "$size" -le 134217728 || exit 64
@@ -373,7 +373,7 @@ for name in made-remote plugins/opencode-made/package.json plugins/opencode-made
  if test "$checksum" = sha256sum; then actual=$(sha256sum "$file"); else actual=$(shasum -a 256 "$file"); fi
  case "$actual" in "$hash "*) ;; *) update_required;; esac
  case "$name" in
- made-remote|plugins/grok-made/hooks/bin/made-grok-status|plugins/claude-code-made/bin/made-claude-status|plugins/antigravity-made/bin/made-antigravity-status) test "$(mode_of "$file")" = 700 || update_required;;
+ made-remote|plugins/grok-made/hooks/bin/made-grok-status|plugins/claude-code-made/bin/made-claude-status|plugins/antigravity-made/bin/made-antigravity-status|plugins/codex-made/plugins/made-codex/bin/made-codex-status) test "$(mode_of "$file")" = 700 || update_required;;
  *) test "$(mode_of "$file")" = 600 || update_required;;
  esac
 done
@@ -382,8 +382,8 @@ exit 0
 fi
 mkdir "$stage"
 stage_owned=1
-mkdir "$stage/plugins" "$stage/plugins/opencode-made" "$stage/plugins/opencode-made/src" "$stage/plugins/grok-made" "$stage/plugins/grok-made/hooks" "$stage/plugins/grok-made/hooks/bin" "$stage/plugins/claude-code-made" "$stage/plugins/claude-code-made/.claude-plugin" "$stage/plugins/claude-code-made/hooks" "$stage/plugins/claude-code-made/bin" "$stage/plugins/antigravity-made" "$stage/plugins/antigravity-made/bin"
-for name in made-remote plugins/opencode-made/package.json plugins/opencode-made/tui.ts plugins/opencode-made/index.ts plugins/opencode-made/src/protocol.ts plugins/opencode-made/src/integration.ts plugins/grok-made/plugin.json plugins/grok-made/README.md plugins/grok-made/hooks/hooks.json plugins/grok-made/hooks/bin/made-grok-status plugins/claude-code-made/.claude-plugin/plugin.json plugins/claude-code-made/README.md plugins/claude-code-made/hooks/hooks.json plugins/claude-code-made/bin/made-claude-status plugins/antigravity-made/plugin.json plugins/antigravity-made/README.md plugins/antigravity-made/hooks.json plugins/antigravity-made/bin/made-antigravity-status; do
+mkdir "$stage/plugins" "$stage/plugins/opencode-made" "$stage/plugins/opencode-made/src" "$stage/plugins/grok-made" "$stage/plugins/grok-made/hooks" "$stage/plugins/grok-made/hooks/bin" "$stage/plugins/claude-code-made" "$stage/plugins/claude-code-made/.claude-plugin" "$stage/plugins/claude-code-made/hooks" "$stage/plugins/claude-code-made/bin" "$stage/plugins/antigravity-made" "$stage/plugins/antigravity-made/bin" "$stage/plugins/codex-made" "$stage/plugins/codex-made/.agents" "$stage/plugins/codex-made/.agents/plugins" "$stage/plugins/codex-made/plugins" "$stage/plugins/codex-made/plugins/made-codex" "$stage/plugins/codex-made/plugins/made-codex/hooks" "$stage/plugins/codex-made/plugins/made-codex/bin"
+for name in made-remote plugins/opencode-made/package.json plugins/opencode-made/tui.ts plugins/opencode-made/index.ts plugins/opencode-made/src/protocol.ts plugins/opencode-made/src/integration.ts plugins/grok-made/plugin.json plugins/grok-made/README.md plugins/grok-made/hooks/hooks.json plugins/grok-made/hooks/bin/made-grok-status plugins/claude-code-made/.claude-plugin/plugin.json plugins/claude-code-made/README.md plugins/claude-code-made/hooks/hooks.json plugins/claude-code-made/bin/made-claude-status plugins/antigravity-made/plugin.json plugins/antigravity-made/README.md plugins/antigravity-made/hooks.json plugins/antigravity-made/bin/made-antigravity-status plugins/codex-made/.agents/plugins/marketplace.json plugins/codex-made/plugins/made-codex/plugin.json plugins/codex-made/plugins/made-codex/hooks/hooks.json plugins/codex-made/plugins/made-codex/bin/made-codex-status; do
  IFS= read -r size; IFS= read -r hash
  case "$size" in ""|*[!0-9]*) exit 64;; esac
  test ${#size} -le 9 && test "$size" -gt 0 && test "$size" -le 134217728 || exit 64
@@ -396,7 +396,7 @@ for name in made-remote plugins/opencode-made/package.json plugins/opencode-made
  if test "$checksum" = sha256sum; then actual=$(sha256sum "$file"); else actual=$(shasum -a 256 "$file"); fi
  case "$actual" in "$hash "*) ;; *) exit 74;; esac
  case "$name" in
- made-remote|plugins/grok-made/hooks/bin/made-grok-status|plugins/claude-code-made/bin/made-claude-status|plugins/antigravity-made/bin/made-antigravity-status) chmod 700 "$file"; test "$(mode_of "$file")" = 700 || exit 74;;
+ made-remote|plugins/grok-made/hooks/bin/made-grok-status|plugins/claude-code-made/bin/made-claude-status|plugins/antigravity-made/bin/made-antigravity-status|plugins/codex-made/plugins/made-codex/bin/made-codex-status) chmod 700 "$file"; test "$(mode_of "$file")" = 700 || exit 74;;
  *) test "$(mode_of "$file")" = 600 || exit 74;;
  esac
 done

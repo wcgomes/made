@@ -37,6 +37,8 @@ pub mod antigravity;
 #[doc(hidden)]
 pub mod claude_code;
 #[doc(hidden)]
+pub mod codex;
+#[doc(hidden)]
 pub mod grok;
 #[doc(hidden)]
 pub mod opencode;
@@ -61,9 +63,12 @@ pub const GROK: IntegrationRef = &grok::Grok;
 /// Claude Code.
 pub const CLAUDE_CODE: IntegrationRef = &claude_code::ClaudeCode;
 
+/// Codex CLI.
+pub const CODEX: IntegrationRef = &codex::Codex;
+
 /// The product's integrations, in alphabetical catalog (menu) order. The only
 /// place the product names them. Precedence is the declared rank, not this order.
-pub const PRODUCT: IntegrationList = &[ANTIGRAVITY, CLAUDE_CODE, GROK, OPENCODE];
+pub const PRODUCT: IntegrationList = &[ANTIGRAVITY, CLAUDE_CODE, CODEX, GROK, OPENCODE];
 
 /// Precedence of an integration. A lower rank wins. Ranks leave gaps so an
 /// integration can be inserted between two others without renumbering.

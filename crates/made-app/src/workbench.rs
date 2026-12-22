@@ -390,6 +390,8 @@ struct RemoteTab {
     /// Whether the remote launch target is Antigravity CLI: the first frame
     /// opens the companion's direct `LaunchTarget::Antigravity`.
     antigravity: bool,
+    /// Whether the direct launch starts Codex on the companion.
+    codex: bool,
     // END remote-path
     /// Sanitized target triple for the update card. The version is the shipped
     /// app version; no path or hash is stored here.
@@ -415,6 +417,7 @@ struct RemoteTab {
     /// Whether the current attach's supervisor decodes Antigravity CLI
     /// operations (`Capabilities.helper_version`).
     antigravity_supported: Option<bool>,
+    codex_supported: Option<bool>,
     /// Whether the current attach's supervisor decodes `StartShell`, from its
     /// `Capabilities.start_shell`; `None` until the reply. A supervisor that
     /// predates the request treats it as a fatal decode error, so it is never
@@ -424,6 +427,8 @@ struct RemoteTab {
     claude_state_request: Option<u64>,
     /// Pending `AntigravityState` request of the current attach.
     antigravity_state_request: Option<u64>,
+    /// Pending Codex state snapshot for this attachment.
+    codex_state_request: Option<u64>,
     // END remote-path
     probe: Option<crate::ssh_servers::ProbeAttempt>,
     stage: Option<crate::ssh_servers::StageAttempt>,
@@ -667,6 +672,11 @@ fn rearm_claude_state(remote: &mut RemoteTab, client: &made_remote::client::Remo
             .request(made_remote::protocol::Operation::AntigravityState, None)
             .ok();
     }
+    if remote.codex_state_request.is_some() {
+        remote.codex_state_request = client
+            .request(made_remote::protocol::Operation::CodexState, None)
+            .ok();
+    }
 }
 
 fn antigravity_snapshot_is_live(operation: &made_remote::protocol::Operation) -> bool {
@@ -775,6 +785,7 @@ impl RemoteTab {
             grok: false,
             claude: false,
             antigravity: false,
+            codex: false,
             // END remote-path
             update_target: None,
             update_approved: false,
@@ -786,9 +797,11 @@ impl RemoteTab {
             capabilities_request: None,
             claude_supported: None,
             antigravity_supported: None,
+            codex_supported: None,
             start_shell: None,
             claude_state_request: None,
             antigravity_state_request: None,
+            codex_state_request: None,
             // END remote-path
             probe: None,
             stage: None,
@@ -1369,6 +1382,7 @@ impl Workbench {
         remote.grok = matches!(target, TerminalTarget::RemoteGrok { .. });
         remote.claude = matches!(target, TerminalTarget::RemoteClaude { .. });
         remote.antigravity = matches!(target, TerminalTarget::RemoteAntigravity { .. });
+        remote.codex = matches!(target, TerminalTarget::RemoteCodex { .. });
         remote.grok_detected = false;
         // END remote-path
         remote.probe = Some(crate::ssh_servers::spawn_probe(
@@ -1422,6 +1436,7 @@ impl Workbench {
             grok: matches!(target, TerminalTarget::RemoteGrok { .. }),
             claude: matches!(target, TerminalTarget::RemoteClaude { .. }),
             antigravity: matches!(target, TerminalTarget::RemoteAntigravity { .. }),
+            codex: matches!(target, TerminalTarget::RemoteCodex { .. }),
             // END remote-path
             update_target: None,
             update_approved: false,
@@ -1433,9 +1448,11 @@ impl Workbench {
             capabilities_request: None,
             claude_supported: None,
             antigravity_supported: None,
+            codex_supported: None,
             start_shell: None,
             claude_state_request: None,
             antigravity_state_request: None,
+            codex_state_request: None,
             // END remote-path
             probe: None,
             stage: None,
@@ -5821,6 +5838,12 @@ impl Workbench {
                 remote.claude && !report.claude,
                 crate::integrations::CLAUDE_CODE,
             ),
+            (
+                remote.codex
+                    && remote.session_open == crate::remote_session::SessionOpen::New
+                    && !capabilities.codex,
+                crate::integrations::CODEX,
+            ),
         ];
         if let Some((_, tui)) = missing.into_iter().find(|(missing, _)| *missing) {
             remote.phase = RemotePhase::Failed;
@@ -5839,6 +5862,11 @@ impl Workbench {
             crate::integrations::claude_code::tab_state_mut(self.integrations, &mut self.tab_states)
         {
             state.set_remote_detection(Some(report.claude));
+        }
+        if let Some(state) =
+            crate::integrations::codex::tab_state_mut(self.integrations, &mut self.tab_states)
+        {
+            state.set_detection(Some(capabilities.codex));
         }
         // END remote-path
         let target = match capabilities.target {
@@ -6141,6 +6169,8 @@ impl Workbench {
             made_remote::protocol::LaunchTarget::Claude
         } else if remote.antigravity {
             made_remote::protocol::LaunchTarget::Antigravity
+        } else if remote.codex {
+            made_remote::protocol::LaunchTarget::Codex
         } else {
             made_remote::protocol::LaunchTarget::Shell
         };
@@ -6283,8 +6313,18 @@ impl Workbench {
                                         | TerminalTarget::RemoteGrok { .. }
                                         | TerminalTarget::RemoteClaude { .. }
                                         | TerminalTarget::RemoteAntigravity { .. }
+                                        | TerminalTarget::RemoteCodex { .. }
                                 );
                             arm_claude_state(remote, &client, &capabilities.helper_version);
+                            remote.codex_supported = Some(capabilities.codex);
+                            remote.codex_state_request = capabilities
+                                .codex
+                                .then(|| {
+                                    client
+                                        .request(made_remote::protocol::Operation::CodexState, None)
+                                        .ok()
+                                })
+                                .flatten();
                         }
                         continue;
                     }
@@ -6309,6 +6349,11 @@ impl Workbench {
                                 state.set_remote_live_at_attach(live);
                             }
                         }
+                        continue;
+                    }
+                    if remote.codex_state_request == Some(reply.request_id) {
+                        remote.codex_state_request = None;
+                        let _ = remote.workspace.accept_codex(reply);
                         continue;
                     }
                     // END remote-path
@@ -6503,6 +6548,15 @@ impl Workbench {
                         }
                         continue;
                     }
+                    if matches!(
+                        reply.operation,
+                        made_remote::protocol::Operation::CodexEvent { .. }
+                    ) {
+                        if remote.codex_supported == Some(true) {
+                            let _ = remote.workspace.accept_codex(reply);
+                        }
+                        continue;
+                    }
                     // END remote-path
                     if let Some(workspace_id) = remote.id_map.remove(&reply.request_id) {
                         let mut reply = reply;
@@ -6658,6 +6712,16 @@ impl Workbench {
         // BEGIN remote-path (AIA-02)
         self.sync_remote_claude();
         self.sync_remote_antigravity();
+        if let Some(remote) = self.remote.as_ref() {
+            if let Some(state) =
+                crate::integrations::codex::tab_state_mut(self.integrations, &mut self.tab_states)
+            {
+                state.set_remote(
+                    remote.codex_supported,
+                    remote.workspace.projection().codex.as_ref(),
+                );
+            }
+        }
         // END remote-path
     }
 
@@ -6838,6 +6902,8 @@ impl Workbench {
             remote.claude_state_request = None;
             remote.antigravity_supported = None;
             remote.antigravity_state_request = None;
+            remote.codex_supported = None;
+            remote.codex_state_request = None;
             remote.start_shell = None;
             // END remote-path
             remote.deferred_shell_cwd = None;
@@ -7037,6 +7103,7 @@ impl Workbench {
             TerminalTarget::RemoteOpenCode { .. }
                 | TerminalTarget::RemoteGrok { .. }
                 | TerminalTarget::RemoteClaude { .. }
+                | TerminalTarget::RemoteCodex { .. }
         ) && self
             .terminal
             .as_ref()
@@ -7225,6 +7292,7 @@ impl Workbench {
             remote.opencode = false;
             remote.grok = false;
             remote.claude = false;
+            remote.codex = false;
             // END remote-path
             remote.shell_start = ShellStart::Idle;
             // The shell may have started in the launch folder instead.
