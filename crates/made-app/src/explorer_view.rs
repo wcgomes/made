@@ -2099,9 +2099,12 @@ impl ExplorerPane {
             return;
         };
         tree.select(path).ok();
-        let selected = row_index(&self.rows, path);
-        for (index, visible) in self.rows.iter_mut().enumerate() {
-            visible.selected = selected == Some(index);
+        // A folder's error row has the folder's own path: both are selected.
+        let selected = row_index(&self.rows, path).map(|index| self.rows[index].path.clone());
+        for visible in &mut self.rows {
+            visible.selected = selected
+                .as_ref()
+                .is_some_and(|selected| visible.path.as_os_str() == selected.as_os_str());
         }
         if selected.is_none() {
             // The path is not in the current flattened view (for example a
@@ -11164,6 +11167,32 @@ mod tests {
             );
             assert_eq!(pane.preview_path(), Some(expected_file.as_path()));
         }
+    }
+
+    #[test]
+    fn selection_flags_match_a_rebuild_when_rows_share_a_path() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(temp.path().join(name), "x").unwrap();
+        }
+        let mut pane = ExplorerPane::new(temp.path(), RootGeneration::INITIAL);
+        let mut log = DiagnosticLog::new();
+        wait_for_root(&mut pane, &mut log);
+        assert_eq!(pane.visible_row_count(), 3);
+        // As the error row of an unreadable folder has the folder's path.
+        pane.rows[1].path = pane.rows[0].path.clone();
+        let flags = |pane: &ExplorerPane| -> Vec<bool> {
+            pane.rows.iter().map(|row| row.selected).collect()
+        };
+        let (shared, other) = (pane.rows[0].path.clone(), pane.rows[2].path.clone());
+        pane.apply_selection_path(&shared);
+        assert_eq!(flags(&pane), [true, true, false]);
+        pane.apply_selection_path(&other);
+        assert_eq!(flags(&pane), [false, false, true]);
+        // The same path, spelled in another way.
+        pane.apply_selection_path(&shared.parent().unwrap().join("./a.txt"));
+        assert!(!pane.rows_dirty);
+        assert_eq!(flags(&pane), [true, true, false]);
     }
 
     #[test]
