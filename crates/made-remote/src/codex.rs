@@ -265,6 +265,8 @@ impl Spool {
         // release it before removing the files on Windows.
         let owner = made_platform::open_private_log(directory.join("owner.guard"))
             .map_err(io::Error::other)?;
+        #[cfg(unix)]
+        owner.try_lock().map_err(io::Error::other)?;
         spool.owner = Some(owner);
         made_platform::open_private_log(&spool.path).map_err(io::Error::other)?;
         Ok(spool)
