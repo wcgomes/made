@@ -261,9 +261,10 @@ impl Spool {
             path: directory.join("status.jsonl"),
             owner: None,
         };
-        let owner = made_platform::open_private_log(directory.join("owner.lock"))
+        // Keep a handle in the unique per-terminal directory so Drop can
+        // release it before removing the files on Windows.
+        let owner = made_platform::open_private_log(directory.join("owner.guard"))
             .map_err(io::Error::other)?;
-        owner.try_lock().map_err(io::Error::other)?;
         spool.owner = Some(owner);
         made_platform::open_private_log(&spool.path).map_err(io::Error::other)?;
         Ok(spool)
@@ -279,7 +280,7 @@ impl Drop for Spool {
         self.owner.take();
         if let Some(directory) = self.path.parent() {
             let _ = fs::remove_file(&self.path);
-            let _ = fs::remove_file(directory.join("owner.lock"));
+            let _ = fs::remove_file(directory.join("owner.guard"));
             let _ = fs::remove_dir(directory);
         }
     }

@@ -28,19 +28,20 @@ fn run_hook(spool: &Path, cwd: &Path, event: &str) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    write!(
-        child.stdin.as_mut().unwrap(),
-        "{}",
-        json!({
-            "hook_event_name": event,
-            "session_id": "test-session",
-            "cwd": cwd,
-            "prompt": "secret prompt",
-            "transcript_path": "secret transcript",
-            "tool_input": {"command": "secret command"},
-        }),
-    )
-    .unwrap();
+    if let Some(stdin) = child.stdin.as_mut() {
+        let _ = write!(
+            stdin,
+            "{}",
+            json!({
+                "hook_event_name": event,
+                "session_id": "test-session",
+                "cwd": cwd,
+                "prompt": "secret prompt",
+                "transcript_path": "secret transcript",
+                "tool_input": {"command": "secret command"},
+            }),
+        );
+    }
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     assert!(output.stdout.is_empty());

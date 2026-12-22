@@ -963,9 +963,6 @@ fn codex_mark_renders_the_openai_symbol() {
     else {
         panic!("the embedded icon must render synchronously");
     };
-    assert!(image
-        .pixels
-        .iter()
-        .any(|pixel| *pixel == eframe::egui::Color32::WHITE));
+    assert!(image.pixels.contains(&eframe::egui::Color32::WHITE));
     assert!(image.pixels.iter().any(|pixel| pixel.a() == 0));
 }
