@@ -18,7 +18,7 @@ use made_app::explorer_view::{ExplorerPane, PreviewAction};
 use made_app::integrations::claude_code;
 use made_app::integrations::grok::{self, GrokDiagnosticsHold, GrokRunningHold};
 use made_app::integrations::{IntegrationRef, CLAUDE_CODE, GROK, OPENCODE};
-use made_app::tab_strip::Slot;
+use made_app::tab_strip::{Slot, TabMember};
 use made_app::ui::{
     about_diagnostics_toggle_id, diagnostics_copy_id, diagnostics_previous_log_copy_id,
     diagnostics_previous_log_path_id, explorer_splitter_id, picker_control_id,
@@ -26,8 +26,8 @@ use made_app::ui::{
     top_workspace_action_id, workspace_tab_close_id, workspace_tab_id,
 };
 use made_app::ui::{
-    group_member_icon_id, tab_menu_launch_id, tab_menu_remove_id, tab_menu_ungroup_id,
-    tab_slot_close_id, tab_slot_id,
+    group_member_icon_id, tab_file_member_icon_id, tab_member_icon_id, tab_menu_launch_id,
+    tab_menu_remove_id, tab_menu_ungroup_id, tab_slot_close_id, tab_slot_id,
 };
 use made_app::workbench::LeftSurface;
 use made_app::workspace::{
@@ -6157,6 +6157,107 @@ fn same_version_update_card_is_actionable_and_explorer_is_bounded() {
 }
 
 #[test]
+fn an_open_file_is_a_tab_member_that_drags_out_and_closes_back() {
+    if isolated("an_open_file_is_a_tab_member_that_drags_out_and_closes_back") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let alpha_root = fixture_workspace(temp.path(), "alpha", "a.txt");
+    let beta_root = fixture_workspace(temp.path(), "beta", "b.txt");
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    let alpha = open_workspace(&mut model, &alpha_root);
+    let beta = open_workspace(&mut model, &beta_root);
+    let mut headless = Headless::new(model, 1280.0, 800.0);
+    wait_explorer_ready(&mut headless, alpha);
+    wait_explorer_ready(&mut headless, beta);
+
+    // Opening a file makes it the focused member of alpha's tab.
+    headless.click(workspace_tab_id(alpha));
+    headless.render();
+    let row = headless
+        .model
+        .workspace(alpha)
+        .unwrap()
+        .explorer()
+        .unwrap()
+        .row_widget_id(0);
+    headless.click(row);
+    headless.render();
+    headless.render();
+    assert_eq!(
+        headless.model.tab_slots()[0].focused(),
+        TabMember::File(alpha),
+        "the opened file is the focused tab member"
+    );
+    assert_eq!(
+        headless.model.workspace(alpha).unwrap().left_surface(),
+        LeftSurface::Preview
+    );
+
+    // The terminal is the companion member; activating it shows the terminal.
+    headless.click(group_member_icon_id(alpha));
+    assert_eq!(
+        headless.model.workspace(alpha).unwrap().left_surface(),
+        LeftSurface::Terminal
+    );
+    headless.render();
+
+    // Reopening the file from the Explorer while its member exists focuses
+    // the file member again: tab and surface agree.
+    headless.click(row);
+    headless.render();
+    headless.render();
+    assert_eq!(
+        headless.model.workspace(alpha).unwrap().left_surface(),
+        LeftSurface::Preview
+    );
+    assert_eq!(
+        headless.model.tab_slots()[0].focused(),
+        TabMember::File(alpha),
+        "reopening from the Explorer focuses the existing file member"
+    );
+    headless.click(group_member_icon_id(alpha));
+    assert_eq!(
+        headless.model.workspace(alpha).unwrap().left_surface(),
+        LeftSurface::Terminal
+    );
+    headless.render();
+
+    // Dragging the file icon out of the tab extracts it into its own tab,
+    // like any other member.
+    let beta_rect = headless.response(workspace_tab_id(beta)).rect;
+    let to = egui::pos2(beta_rect.right() + 12.0, beta_rect.center().y);
+    headless.drag_to(tab_file_member_icon_id(alpha), to);
+    headless.render();
+    assert_eq!(
+        headless.model.tab_slots()[2],
+        Slot::Single(TabMember::File(alpha)),
+        "the dragged file member becomes its own tab: {:?}",
+        headless.model.tab_slots()
+    );
+    assert_eq!(slot_members(&headless.model), [[alpha], [beta], [alpha]]);
+
+    // The extracted file tab presents the file; alpha's own tab the terminal.
+    let file_tab = tab_slot_id(&headless.model.tab_slots()[2]);
+    headless.click(file_tab);
+    assert_eq!(headless.model.active_workspace_id(), Some(alpha));
+    assert_eq!(
+        headless.model.workspace(alpha).unwrap().left_surface(),
+        LeftSurface::Preview
+    );
+    headless.click(workspace_tab_id(alpha));
+    assert_eq!(
+        headless.model.workspace(alpha).unwrap().left_surface(),
+        LeftSurface::Terminal
+    );
+
+    // Closing the file removes only its member and its tab.
+    headless.model.workspace_mut(alpha).unwrap().close_preview();
+    headless.render();
+    assert_eq!(slot_members(&headless.model), [[alpha], [beta]]);
+}
+
+#[test]
 fn file_preview_roundtrip_keeps_the_live_terminal_and_blocks_hidden_input() {
     if isolated("file_preview_roundtrip_keeps_the_live_terminal_and_blocks_hidden_input") {
         return;
@@ -6757,7 +6858,9 @@ fn each_workspace_keeps_its_own_preview_width_and_surface() {
         .workspace_mut(beta_id)
         .unwrap()
         .set_explorer_visible(false);
-    headless.click(workspace_tab_id(alpha_id));
+    // With its file open, alpha's tab is the two-member group tab.
+    let alpha_tab = tab_slot_id(&headless.model.tab_slots()[0]);
+    headless.click(alpha_tab);
     let alpha_workbench = headless.model.workspace(alpha_id).unwrap();
     assert_eq!(alpha_workbench.left_surface(), LeftSurface::Preview);
     assert_eq!(alpha_workbench.explorer_width(), 333.0);
@@ -14715,19 +14818,25 @@ fn running_workspaces(
     (temp, headless, ids)
 }
 
-/// The members of every slot in strip order; a plain tab has one.
+/// The workspaces of every member of every slot in strip order; a plain tab
+/// has one. A file member contributes its backing workspace.
 fn slot_members(model: &AppModel) -> Vec<Vec<WorkspaceId>> {
     model
         .tab_slots()
         .iter()
-        .map(|slot| slot.members().to_vec())
+        .map(|slot| {
+            slot.members()
+                .iter()
+                .map(|member| member.workspace())
+                .collect()
+        })
         .collect()
 }
 
 /// The focused member of the group at `index`.
 fn group_focus(model: &AppModel, index: usize) -> WorkspaceId {
     match &model.tab_slots()[index] {
-        Slot::Group { focused, .. } => *focused,
+        Slot::Group { focused, .. } => focused.workspace(),
         other => panic!("slot {index} is not a group: {other:?}"),
     }
 }
@@ -14739,7 +14848,7 @@ fn group_all(model: &mut AppModel, ids: &[WorkspaceId]) {
         model
             .tab_slots()
             .iter()
-            .position(|slot| slot.members().contains(&id))
+            .position(|slot| slot.contains(TabMember::Workspace(id)))
             .unwrap()
     };
     assert!(model.switch_workspace(ids[0]));
@@ -14982,15 +15091,17 @@ fn tab_groups_reordering_and_grouping_leave_workspaces_untouched() {
     let done = headless.model.group_tabs(0, 1);
     step(&mut headless, "group", done);
     assert_eq!(slot_members(&headless.model), [vec![c, b], vec![a]]);
-    let done = headless.model.extract_tab_member(b, 2);
+    let done = headless
+        .model
+        .extract_tab_member(TabMember::Workspace(b), 2);
     step(&mut headless, "extract", done);
     assert_eq!(slot_members(&headless.model), [[c], [a], [b]]);
     let done = headless.model.group_tabs(2, 0);
     step(&mut headless, "group again", done);
-    let done = headless.model.join_tab_group(b, 1);
+    let done = headless.model.join_tab_group(TabMember::Workspace(b), 1);
     step(&mut headless, "join", done);
     assert_eq!(slot_members(&headless.model), [vec![c], vec![a, b]]);
-    let done = headless.model.remove_from_group(b);
+    let done = headless.model.remove_from_group(TabMember::Workspace(b));
     step(&mut headless, "remove from group", done);
     let done = headless.model.group_tabs(0, 1);
     step(&mut headless, "group a third time", done);
@@ -15018,7 +15129,7 @@ fn slot_rect(headless: &Headless, index: usize) -> egui::Rect {
     } = slot
     {
         for member in members.iter().filter(|member| *member != focused) {
-            if let Some(icon) = headless.ctx.read_response(group_member_icon_id(*member)) {
+            if let Some(icon) = headless.ctx.read_response(tab_member_icon_id(*member)) {
                 rect = rect.union(icon.rect);
             }
         }
@@ -15609,7 +15720,11 @@ fn tab_groups_hidden_tabs_are_reached_through_visible_neighbors() {
         .model
         .tab_slots()
         .iter()
-        .map(|slot| ids.iter().position(|id| *id == slot.focused()).unwrap())
+        .map(|slot| {
+            ids.iter()
+                .position(|id| *id == slot.focused_workspace())
+                .unwrap()
+        })
         .collect();
     assert_eq!(order, expected, "before the right-hand visible tab");
     assert_eq!(overflow_order(&mut headless, &ids), expected);
@@ -15631,7 +15746,11 @@ fn tab_groups_hidden_tabs_are_reached_through_visible_neighbors() {
         .model
         .tab_slots()
         .iter()
-        .map(|slot| ids.iter().position(|id| *id == slot.focused()).unwrap())
+        .map(|slot| {
+            ids.iter()
+                .position(|id| *id == slot.focused_workspace())
+                .unwrap()
+        })
         .collect();
     assert_eq!(order, expected, "after the last visible tab");
     assert_eq!(overflow_order(&mut headless, &ids), expected);
@@ -18298,7 +18417,7 @@ fn tab_groups_the_group_target_previews_the_result_in_the_central_zone_only() {
         (workspace_tab_id(p3), 1usize),
         (tab_slot_id(&headless.model.tab_slots()[1]), 2usize),
         (
-            group_member_icon_id(headless.model.tab_slots()[1].members()[1]),
+            tab_member_icon_id(headless.model.tab_slots()[1].members()[1]),
             1usize,
         ),
     ] {
@@ -18812,15 +18931,16 @@ fn tab_groups_a_swap_keeps_the_group_width_and_the_cells() {
     let (_temp, mut headless, [short, long, remote]) = uneven_group();
     let group = tab_slot_id(&headless.model.tab_slots()[0]);
     let layout = |headless: &Headless| {
-        let ids: Vec<WorkspaceId> = headless.model.tab_slots()[0]
+        let focused = headless.model.tab_slots()[0].focused();
+        let ids: Vec<TabMember> = headless.model.tab_slots()[0]
             .members()
             .iter()
             .copied()
-            .filter(|id| Some(*id) != Some(group_focus(&headless.model, 0)))
+            .filter(|member| *member != focused)
             .collect();
         let cells: Vec<egui::Rect> = ids
             .iter()
-            .map(|id| headless.response(group_member_icon_id(*id)).rect)
+            .map(|id| headless.response(tab_member_icon_id(*id)).rect)
             .collect();
         (headless.response(group).rect, slot_rect(headless, 0), cells)
     };

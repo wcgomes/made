@@ -290,7 +290,7 @@ pub struct FileTabSummary {
     pub dirty: bool,
 }
 
-/// Coupled file or diff member presented inside its owning workspace's tab slot.
+/// File or diff presented by its workspace's file tab member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTabMember {
     /// Basename shown in the tab label and tooltip title.
@@ -303,8 +303,6 @@ pub struct FileTabMember {
     pub is_diff: bool,
     /// Whether the open document has unsaved edits.
     pub dirty: bool,
-    /// Whether the file/diff is currently focused (`LeftSurface::Preview`).
-    pub focused: bool,
 }
 
 /// Worktree metadata state for the header and diagnostics.
@@ -2548,8 +2546,8 @@ impl Workbench {
         }
     }
 
-    /// Coupled file or git diff member for this workspace's tab slot, when a
-    /// file or diff is currently open (whether focused or hidden behind the
+    /// File or git diff tab member data for this workspace, when a file or
+    /// diff is currently open (whether showing or hidden behind the
     /// terminal).
     pub fn file_tab_member(&self) -> Option<FileTabMember> {
         let summary = if let Some(explorer) = self.explorer.as_ref() {
@@ -2606,7 +2604,6 @@ impl Workbench {
             mode: summary.mode,
             is_diff: summary.is_diff,
             dirty: summary.dirty,
-            focused: self.left_surface == LeftSurface::Preview,
         })
     }
 
@@ -26952,8 +26949,8 @@ mod tests {
         }
 
         #[test]
-        fn coupled_remote_file_member_swaps_mode_and_closes_after_dont_save() {
-            if crate::isolated_home::isolated("workbench::tests::tab_ssh_passwords::coupled_remote_file_member_swaps_mode_and_closes_after_dont_save") {
+        fn remote_file_member_swaps_mode_and_closes_after_dont_save() {
+            if crate::isolated_home::isolated("workbench::tests::tab_ssh_passwords::remote_file_member_swaps_mode_and_closes_after_dont_save") {
                 return;
             }
             let (mut workbench, _script, _) = probing();
@@ -26976,7 +26973,6 @@ mod tests {
             let member = workbench.file_tab_member().expect("remote file member");
             assert_eq!(member.label, "guide.md");
             assert_eq!(member.mode, "PREVIEW");
-            assert!(member.focused);
             workbench
                 .remote_file
                 .as_mut()
@@ -26990,12 +26986,12 @@ mod tests {
             let hidden = workbench
                 .file_tab_member()
                 .expect("still open while hidden");
-            assert!(!hidden.focused);
+            assert_eq!(hidden.label, "guide.md");
 
             // Switching back restores the file surface.
             workbench.show_file_surface(true);
             assert_eq!(workbench.left_surface(), LeftSurface::Preview);
-            assert!(workbench.file_tab_member().unwrap().focused);
+            assert!(workbench.file_tab_member().is_some());
 
             // Dirty edit + request_close_tab while hidden brings Preview forward
             // and opens the unsaved prompt; Don't Save closes the file and

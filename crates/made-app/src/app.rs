@@ -25,14 +25,14 @@ use crate::open_workspace::{
     ConnectionState as HostConnection, HostButton, HostId, LaunchKind, OpenWorkspace,
 };
 use crate::ssh_servers::{PrivateMetadataStorage, ProbeAttempt, ServerMetadata, ServerRegistry};
-use crate::tab_strip::{Slot, TabStrip};
+use crate::tab_strip::{Slot, TabMember, TabStrip};
 use crate::theme;
 use crate::tui::TerminalTarget;
 use crate::ui;
 use crate::updates::{UpdateAction, UpdatePanel, UpdateScheduler};
 use crate::wake::AppWake;
 use crate::window_chrome::{self, ChromeLayout, ViewportFacts, WindowRequest};
-use crate::workbench::{platform_family_label, RunningWrites, Workbench};
+use crate::workbench::{platform_family_label, LeftSurface, RunningWrites, Workbench};
 use crate::workspace::{
     LaunchPlan, WorkspaceError, WorkspaceLaunch, WorkspaceSelection, WorkspaceSource,
 };
@@ -369,7 +369,7 @@ pub struct AppModel {
     tab_strip: TabStrip,
     /// The tab whose context menu started the workspace being prepared: the
     /// new tab joins its group (or makes one with it) when it is inserted.
-    group_origin: Option<WorkspaceId>,
+    group_origin: Option<TabMember>,
     /// The platform family whose window chrome is drawn; tests set it to
     /// exercise every family on any host.
     chrome_family: PlatformFamily,
@@ -718,24 +718,91 @@ impl AppModel {
         self.tab_strip.reorder(slot, before)
     }
 
+    /// The selected member: the active workspace's file member while its
+    /// file surface shows, else its terminal member.
+    pub fn active_member(&self) -> Option<TabMember> {
+        let id = self.active?;
+        Some(self.restored_member(id))
+    }
+
+    /// The member `switch_workspace` restores for `id`: its file member
+    /// while the file surface is showing and the strip holds that member,
+    /// else its terminal member.
+    fn restored_member(&self, id: WorkspaceId) -> TabMember {
+        let file_showing = self
+            .workspace(id)
+            .is_some_and(|workbench| workbench.left_surface() == LeftSurface::Preview)
+            && self.tab_strip.contains(TabMember::File(id));
+        if file_showing {
+            TabMember::File(id)
+        } else {
+            TabMember::Workspace(id)
+        }
+    }
+
+    /// Reconcile the strip's file members with the workspaces' open files:
+    /// a newly opened file joins its workspace's tab as the focused member,
+    /// and a closed file's member leaves the strip wherever it was dragged.
+    /// When the closed file was the selected member, the workspace's
+    /// terminal member takes its place.
+    pub fn sync_file_tab_members(&mut self) {
+        let ids: Vec<WorkspaceId> = self.workspace_ids().collect();
+        for id in ids {
+            let has_file = self
+                .workspace(id)
+                .is_some_and(|workbench| workbench.file_tab_member().is_some());
+            let file = TabMember::File(id);
+            let present = self.tab_strip.contains(file);
+            match (has_file, present) {
+                (true, false) => {
+                    self.tab_strip.ensure_file_member(id);
+                }
+                (true, true) => {
+                    // The surface can change outside the strip (the Explorer
+                    // opens a file while the terminal member is focused):
+                    // keep the active workspace's focused member aligned
+                    // with the surface it shows.
+                    if self.active == Some(id) {
+                        let desired = self.restored_member(id);
+                        self.tab_strip.focus(desired);
+                    }
+                }
+                (false, true) => {
+                    let was_selected = self.active_member() == Some(file)
+                        || self.tab_strip.slot_of(file).is_some_and(|index| {
+                            self.tab_strip.slots()[index].focused() == file
+                                && self.active == Some(id)
+                        });
+                    self.tab_strip.remove_file_member(id);
+                    if was_selected && self.active == Some(id) {
+                        self.switch_tab_member(TabMember::Workspace(id));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Merge the tab at `source` into the tab at `target`. The selected
-    /// workspace stays focused in its group.
+    /// member stays focused in its group.
     pub fn group_tabs(&mut self, source: usize, target: usize) -> bool {
-        self.tab_strip.group(source, target, self.active)
+        let selected = self.active_member();
+        self.tab_strip.group(source, target, selected)
     }
 
     /// Move one member of a group into the tab at `target`.
-    pub fn join_tab_group(&mut self, member: WorkspaceId, target: usize) -> bool {
-        self.tab_strip.join(member, target, self.active)
+    pub fn join_tab_group(&mut self, member: TabMember, target: usize) -> bool {
+        let selected = self.active_member();
+        self.tab_strip.join(member, target, selected)
     }
 
     /// Make a group member a plain tab before the tab at `before`.
-    pub fn extract_tab_member(&mut self, member: WorkspaceId, before: usize) -> bool {
+    pub fn extract_tab_member(&mut self, member: TabMember, before: usize) -> bool {
         self.tab_strip.extract(member, before)
     }
 
     /// Make a group member a plain tab right after its group.
-    pub fn remove_from_group(&mut self, member: WorkspaceId) -> bool {
+    pub fn remove_from_group(&mut self, member: TabMember) -> bool {
         self.tab_strip.remove_from_group(member)
     }
 
@@ -796,6 +863,18 @@ impl AppModel {
     /// new tab is grouped with tab `id` once it starts. A refusal starts
     /// nothing and says why.
     pub fn launch_from_tab(&mut self, id: WorkspaceId, kind: LaunchKind) -> Result<(), String> {
+        self.launch_from_member(TabMember::Workspace(id), kind)
+    }
+
+    /// Like [`Self::launch_from_tab`], launched from `member`: the new tab
+    /// joins the slot that member belongs to (an extracted file member's
+    /// own tab included).
+    pub(crate) fn launch_from_member(
+        &mut self,
+        member: TabMember,
+        kind: LaunchKind,
+    ) -> Result<(), String> {
+        let id = member.workspace();
         if !self.tab_launch_kinds(id).contains(&kind) {
             return Err(
                 "That program is not available for this tab. Nothing was started.".to_owned(),
@@ -809,7 +888,7 @@ impl AppModel {
                 .ok_or_else(|| {
                     "This tab has no folder on the server. Nothing was started.".to_owned()
                 })?;
-            self.group_origin = Some(id);
+            self.group_origin = Some(member);
             let started = self.begin_remote_workspace_in(
                 crate::remote_workspace::remote_launch_target(kind, authority),
                 directory,
@@ -826,7 +905,7 @@ impl AppModel {
             LaunchKind::Tui(tui) => self.begin_tui_workspace_in(tui, &path),
         }
         .map_err(|error| error.message())?;
-        self.group_origin = Some(id);
+        self.group_origin = Some(member);
         Ok(())
     }
 
@@ -1945,12 +2024,40 @@ impl AppModel {
     }
 
     /// Activate a tab and explicitly reset terminal focus/composition state.
+    /// The workspace's last surface is restored: its file member takes focus
+    /// while the file surface shows, else its terminal member.
     pub fn switch_workspace(&mut self, id: WorkspaceId) -> bool {
         if self.workspace(id).is_none() {
             return false;
         }
         // Every selection path keeps a group's selected member focused.
-        self.tab_strip.focus(id);
+        let member = self.restored_member(id);
+        self.tab_strip.focus(member);
+        self.select_workspace(id)
+    }
+
+    /// Activate `member`: select its workspace, focus the member in its
+    /// group, and show its surface (terminal or file/diff) without moving
+    /// keyboard focus into the surface.
+    pub fn switch_tab_member(&mut self, member: TabMember) -> bool {
+        let id = member.workspace();
+        if self.workspace(id).is_none() {
+            return false;
+        }
+        self.tab_strip.focus(member);
+        if !self.select_workspace(id) {
+            return false;
+        }
+        if let Some(workbench) = self.workspace_mut(id) {
+            match member {
+                TabMember::Workspace(_) => workbench.show_terminal_surface(),
+                TabMember::File(_) => workbench.show_file_surface(false),
+            }
+        }
+        true
+    }
+
+    fn select_workspace(&mut self, id: WorkspaceId) -> bool {
         if self.workspace(id).is_some_and(Workbench::is_remote) {
             if let Some(workbench) = self.workbench_mut() {
                 workbench.set_visible(false);
@@ -2035,7 +2142,7 @@ impl AppModel {
             self.reset_ui_focus = true;
             self.active = None;
             if let Some(next) = outcome.selected_after {
-                self.switch_workspace(next);
+                self.switch_tab_member(next);
             } else {
                 self.begin_new_workspace();
             }
@@ -2086,10 +2193,12 @@ impl AppModel {
         self.workspaces.push((id, workbench));
         self.tab_strip.open(id);
         if let Some(origin) = self.group_origin.take() {
-            if let (Some(source), Some(target)) =
-                (self.tab_strip.slot_of(id), self.tab_strip.slot_of(origin))
-            {
-                self.tab_strip.group(source, target, Some(id));
+            if let (Some(source), Some(target)) = (
+                self.tab_strip.slot_of_workspace(id),
+                self.tab_strip.slot_of(origin),
+            ) {
+                self.tab_strip
+                    .group(source, target, Some(TabMember::Workspace(id)));
             }
         }
         self.workspace_sources.push((id, source));
