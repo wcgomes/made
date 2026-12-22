@@ -513,7 +513,11 @@ fn shorten_home(directory: &str, home: Option<&str>) -> String {
 }
 
 fn zoned(ms: i64, zone: &TimeZone) -> Option<ZonedDateTime> {
-    Some(Timestamp::from_millisecond(ms).ok()?.to_zoned_datetime(zone.clone()))
+    Some(
+        Timestamp::from_millisecond(ms)
+            .ok()?
+            .to_zoned_datetime(zone.clone()),
+    )
 }
 
 /// How long ago `updated_ms` was: `now`, `5m`, `23h`, `3d`, then the local

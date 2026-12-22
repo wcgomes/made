@@ -2445,7 +2445,10 @@ impl AppModel {
     /// entry point remains for headless tests and callers that explicitly want
     /// the runtime before returning.
     pub fn ensure_workbench(&mut self) {
+        // The scheduled start itself goes on here, with the session it resumes.
+        let resume = self.resume.take();
         self.cancel_pending_start();
+        self.resume = resume;
         self.start_workbench_now();
     }
 
@@ -6966,6 +6969,157 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             crate::credential_cache::forget_server(self.id);
+        }
+    }
+
+    /// One stored Claude Code session in `/srv/app`, as the server lists it.
+    fn server_sessions(title: &str) -> made_remote::sessions::SessionList {
+        use made_remote::sessions::{DirectoryState, SessionRecord};
+        SessionList {
+            now_ms: 1_000_000,
+            home: Some("/srv".into()),
+            records: vec![SessionRecord {
+                program: SessionProgram::Claude,
+                id: "session-1".into(),
+                title: Some(title.into()),
+                directory: "/srv/app".into(),
+                directory_state: DirectoryState::Ready,
+                branch: None,
+                created_ms: None,
+                updated_ms: 1_000_000,
+            }],
+            truncated: false,
+            failures: Vec::new(),
+        }
+    }
+
+    /// Answer the session read that is waiting.
+    fn answer_sessions(fixture: &mut Fixture, list: &SessionList) {
+        let request = fixture
+            .request(|operation| matches!(operation, BrowseOperation::BrowseSessions { .. }))
+            .expect("a session read");
+        assert_eq!(
+            request.operation,
+            BrowseOperation::BrowseSessions {
+                programs: vec![SessionProgram::Claude]
+            }
+        );
+        fixture.server().reply(
+            &request,
+            BrowseOperation::BrowseSessionsResult {
+                offset: 0,
+                data: made_remote::protocol::Chunk::new(serde_json::to_vec(list).unwrap()).unwrap(),
+                done: true,
+            },
+        );
+        fixture.sync();
+    }
+
+    /// The scripted server with claude detected.
+    fn claude_server() -> Fixture {
+        let mut fixture = Fixture::opened(None, Some("/srv"));
+        let id = fixture.id;
+        fixture.model.hold_ssh_claude_detection(id, true).unwrap();
+        fixture.sync();
+        fixture
+    }
+
+    #[test]
+    fn an_ssh_hosts_sessions_come_from_that_server_alone() {
+        use crate::recent_sessions::ListState;
+        let mut fixture = Fixture::consent(None);
+        let state = |fixture: &Fixture| fixture.model.screen_sessions().unwrap().state();
+        fixture.sync();
+        assert_eq!(state(&fixture), ListState::NeedsHelper);
+        let mut fixture = Fixture::staging(None);
+        assert_eq!(state(&fixture), ListState::Connecting);
+        fixture
+            .stage()
+            .done
+            .send(Err(failure(SshFailureClass::UpdateRequired)))
+            .unwrap();
+        fixture.sync();
+        fixture.sync();
+        assert_eq!(state(&fixture), ListState::UpdateHelper);
+
+        let mut fixture = Fixture::opened(None, Some("/srv"));
+        fixture.sync();
+        assert_eq!(state(&fixture), ListState::NoAgents);
+
+        let mut fixture = claude_server();
+        assert_eq!(state(&fixture), ListState::Loading);
+        answer_sessions(&mut fixture, &server_sessions("On the server"));
+        let row = fixture.model.screen_sessions().unwrap().row(0).unwrap();
+        assert_eq!(
+            (row.title.as_str(), row.folder.as_str()),
+            ("On the server", "~/app")
+        );
+
+        fixture.model.screen_select_host(HostId::Local);
+        fixture.sync();
+        assert!(fixture.model.screen_sessions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_session_read_is_told_only_by_the_sessions_side() {
+        use crate::recent_sessions::ListState;
+        let mut fixture = claude_server();
+        let request = fixture
+            .request(|operation| matches!(operation, BrowseOperation::BrowseSessions { .. }))
+            .unwrap();
+        fixture.server().reply(
+            &request,
+            BrowseOperation::Error {
+                code: made_remote::protocol::ErrorCode::Io,
+            },
+        );
+        fixture.sync();
+        let sessions = fixture.model.screen_sessions().unwrap();
+        assert_eq!(sessions.state(), ListState::Failed);
+        assert_eq!(fixture.connection(), HostConnection::Connected);
+        assert!(fixture.model.screen_visible_notices().is_empty());
+    }
+
+    #[test]
+    fn a_server_session_opens_once_after_the_server_checked_it() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_server_session_opens_once_after_the_server_checked_it",
+        ) {
+            return;
+        }
+        use made_remote::protocol::ResumeCheck;
+        for (result, opens) in [
+            (ResumeCheck::Ready, true),
+            (ResumeCheck::FolderMissing, false),
+            (ResumeCheck::FolderUnreadable, false),
+            (ResumeCheck::ProgramMissing, false),
+        ] {
+            let mut fixture = claude_server();
+            answer_sessions(&mut fixture, &server_sessions("On the server"));
+            fixture.model.screen_open_session(0);
+            fixture.model.screen_open_session(0);
+            let wanted = |operation: &BrowseOperation| {
+                matches!(operation, BrowseOperation::BrowseResumeCheck { .. })
+            };
+            let request = fixture.request(wanted).expect("the check");
+            assert!(fixture.request(wanted).is_none(), "one check per session");
+            assert_eq!(
+                fixture.model.workspace_count(),
+                0,
+                "nothing starts unchecked"
+            );
+            fixture.server().reply(
+                &request,
+                BrowseOperation::BrowseResumeChecked {
+                    program: SessionProgram::Claude,
+                    path: path("/srv/app"),
+                    result,
+                },
+            );
+            fixture.sync();
+            assert_eq!(fixture.model.workspace_count(), usize::from(opens));
+            assert_eq!(fixture.model.screen_launch_error().is_none(), opens);
+            assert_eq!(fixture.model.is_picker(), !opens);
         }
     }
 

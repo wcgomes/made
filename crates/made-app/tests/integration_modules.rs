@@ -263,7 +263,7 @@ mod neutrality {
         ("diagnostics.rs", 2),
         ("tui.rs", 7),
         ("ui.rs", 3),
-        ("workbench.rs", 26),
+        ("workbench.rs", 27),
     ];
 
     /// Lines inside remote-path regions per core file (the lines between the
@@ -274,7 +274,7 @@ mod neutrality {
         ("diagnostics.rs", 228),
         ("tui.rs", 58),
         ("ui.rs", 51),
-        ("workbench.rs", 741),
+        ("workbench.rs", 756),
     ];
 
     /// Core-named items that stay outside remote-path regions, in two named

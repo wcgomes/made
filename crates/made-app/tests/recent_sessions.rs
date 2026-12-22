@@ -71,7 +71,11 @@ fn programs_merge_newest_first_with_the_home_shortened() {
         assert!(description.contains(part), "{description}");
     }
     sessions.refresh();
-    assert_eq!(sessions.state(), ListState::Rows, "a refresh keeps the rows");
+    assert_eq!(
+        sessions.state(),
+        ListState::Rows,
+        "a refresh keeps the rows"
+    );
 }
 
 #[test]

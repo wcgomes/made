@@ -1852,6 +1852,17 @@ impl Workbench {
         if self.terminal_target.is_remote() {
             return;
         }
+        // A pseudo-terminal whose folder is gone starts in the home folder
+        // without an error, and a session belongs to its own folder.
+        if self.resume.is_some() && !usable_directory(&self.terminal_cwd) {
+            let detail = format!(
+                "{} was not started: the session's folder is no longer available",
+                self.terminal_target.program_label()
+            );
+            self.diag.log_mut().record(LogLevel::Error, detail.clone());
+            self.terminal_error = Some(detail);
+            return;
+        }
         // One PATH snapshot serves the primary spawn and the fallback retry, so
         // a TUI resolves to the same executable for both.
         let path = std::env::var_os("PATH").unwrap_or_default();
