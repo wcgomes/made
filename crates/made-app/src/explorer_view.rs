@@ -401,7 +401,11 @@ fn relative_luminance(color: [u8; 3]) -> f32 {
 
 /// Search the visible rows for a path.
 fn row_index(rows: &[TreeRow], path: &Path) -> Option<usize> {
-    rows.iter().position(|row| row.path == path)
+    // Row paths are nearly always spelled like `path`, and comparing the
+    // spelling is much cheaper than comparing the components of every row.
+    rows.iter()
+        .position(|row| row.path.as_os_str() == path.as_os_str())
+        .or_else(|| rows.iter().position(|row| row.path == path))
 }
 
 struct TreeJob {
@@ -2095,13 +2099,11 @@ impl ExplorerPane {
             return;
         };
         tree.select(path).ok();
-        let mut found = false;
-        for visible in &mut self.rows {
-            let selected = visible.path == path;
-            visible.selected = selected;
-            found |= selected;
+        let selected = row_index(&self.rows, path);
+        for (index, visible) in self.rows.iter_mut().enumerate() {
+            visible.selected = selected == Some(index);
         }
-        if !found {
+        if selected.is_none() {
             // The path is not in the current flattened view (for example a
             // parent revealed by collapsing a subtree). Fall back to a single
             // rebuild rather than leaving a stale selected flag.
