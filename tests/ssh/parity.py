@@ -5599,7 +5599,7 @@ done
 """)
     program.chmod(0o700)
 
-    def snapshot(tab, expected):
+    def snapshot(tab, expected, stage):
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             tab.send('CodexState')
@@ -5607,7 +5607,7 @@ done
             if state['session'] == expected:
                 return
             time.sleep(0.05)
-        raise AssertionError(f'wrong Codex snapshot: {state}')
+        raise AssertionError(f'wrong Codex snapshot at {stage}: {state}')
 
     direct = shell = fresh = None
     try:
@@ -5620,35 +5620,39 @@ done
         shell.type('codex\n')
         for tab in (direct, shell):
             tab.wait_terminal(r'CODEX_READY:[0-9]+')
-        for tab, path in [(direct, workspace), (shell, workspace / 'nested space')]:
+        for stage, tab, path in [('direct', direct, workspace),
+                                 ('shell', shell, workspace / 'nested space')]:
             tab.type(json.dumps(dict(session_id='fixture', hook_event_name='UserPromptSubmit',
                                      cwd=str(path))) + '\n')
             tab.wait_terminal(r'CODEX_DONE:[0-9]+')
-            snapshot(tab, dict(cwd=list(os.fsencode(path)), working=True, title=None, hooks_observed=True))
+            snapshot(tab, dict(cwd=list(os.fsencode(path)), working=True, title=None,
+                               hooks_observed=True), stage)
         direct.kill_transport()
         fresh = GrokTab(harness, fixture, workspace, mode='Attach', identity=direct.identity,
                         epoch=direct.identity['epoch'] + 1)
         if fresh.error:
             raise fresh.error
         fresh.collect_terminal()
-        snapshot(fresh, dict(cwd=list(os.fsencode(workspace)), working=True, title=None, hooks_observed=True))
+        snapshot(fresh, dict(cwd=list(os.fsencode(workspace)), working=True, title=None,
+                             hooks_observed=True), 'reattach')
         shell.type('exit\n')
-        snapshot(shell, None)
+        snapshot(shell, None, 'shell exit')
         fresh.type('exit\n')
         fresh.wait('TerminalExit')
         directory = list(os.fsencode(workspace))
         fresh.send('StartShell', dict(directory=directory, fallback=directory))
         fresh.wait('ShellStarted')
-        snapshot(fresh, None)
+        snapshot(fresh, None, 'new shell')
         fresh.terminal.clear()
         fresh.type('codex\n')
         codex_pid = fresh.wait_terminal(r'CODEX_READY:([0-9]+)').group(1)
         fresh.type(json.dumps(dict(session_id='new', hook_event_name='UserPromptSubmit',
                                    cwd=str(workspace))) + '\n')
         fresh.wait_terminal(r'CODEX_DONE:' + re.escape(codex_pid))
-        snapshot(fresh, dict(cwd=directory, working=True, title=None, hooks_observed=True))
+        snapshot(fresh, dict(cwd=directory, working=True, title=None, hooks_observed=True),
+                 'second Codex launch')
         fresh.type('exit\n')
-        snapshot(fresh, None)
+        snapshot(fresh, None, 'second Codex exit')
         assert fresh.close() and shell.close()
         print('PASS codex/direct-shell-isolation-reattach-exit')
         return 0
