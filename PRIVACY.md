@@ -1,0 +1,41 @@
+# Privacy Policy
+
+**Last updated:** 2026-12-22
+
+Made (Minimal Agentic Development Environment) is a free, MIT-licensed, local-first desktop application. It is designed to keep your code, terminals, and sessions on your machine.
+
+## Data Collection and Telemetry
+
+- **No telemetry:** Made does not collect analytics, usage metrics, crash reports, or tracking data.
+- **No accounts or identifiers:** Made requires no account and generates no installation or advertising identifier.
+- **No automatic data transfer:** Made never uploads your workspace files, terminal contents, session titles, clipboard contents, or diagnostics logs.
+
+## Network Activity
+
+Made only makes outbound network requests in the following cases:
+
+1. **Release update checks (installed builds only, opt-out):**
+   - At launch and once every 24 hours, installed builds request `https://github.com/wcgomes/made/releases/latest/download/releases.<channel>.json` to check for a newer release.
+   - Only standard HTTP headers are sent (`host`, `user-agent: Made/<version> (<os>; <arch>)`, `accept`, and `accept-encoding`), with no query strings, cookies, or user/device identifiers.
+   - Connections use HTTPS only with a strict redirect host allowlist (`github.com`, `release-assets.githubusercontent.com`, and `objects.githubusercontent.com`).
+   - You can turn this off in **About › Check for updates automatically**. Builds run from source (`cargo run`) or development artifacts never check for updates.
+2. **User-initiated SSH and git operations:**
+   - SSH remote workspaces connect only to hosts you configure, using your installed OpenSSH.
+   - Git fetch, pull, push, and publish run only when you start them. Per-repository automatic fetch (every 5 minutes) is off by default and runs only in repositories where you explicitly enable it.
+3. **Previewed documents and web links:**
+   - When you open a Markdown or HTML file in the rendered preview, any remote `http`/`https` images referenced by that document are requested directly from their hosting servers.
+   - External web links open in your browser only after you explicitly confirm them.
+
+## Local Storage and Secrets
+
+- Made stores its settings, update state, and diagnostics logs in per-user private directories (restricted to your user account on Unix with `0700`/`0600` permissions).
+- SSH passwords entered during a session are held in process memory only and are never written to disk, logs, command-line arguments, or environment variables.
+- Clipboard text, clipboard image bytes, authentication tokens, and opened URLs are excluded or redacted from diagnostics logs.
+- Optional third-party CLI agents (such as Antigravity CLI, Claude Code, Grok Build, and OpenCode) are run inside your terminal and are governed by their own privacy policies.
+
+## More Information and Contact
+
+For technical details on Made's security and privacy model, see [`wiki/security.md`](wiki/security.md).
+
+Questions or privacy concerns can be reported via GitHub Issues:
+https://github.com/wcgomes/made/issues
