@@ -5641,6 +5641,8 @@ done
         fresh.wait('ShellStarted')
         snapshot(fresh, None)
         fresh.type('codex\n')
+        fresh.wait_terminal(r'CODEX_READY:[0-9]+')
+        fresh.terminal.clear()
         fresh.type(json.dumps(dict(session_id='new', hook_event_name='UserPromptSubmit',
                                    cwd=str(workspace))) + '\n')
         fresh.wait_terminal("CODEX_DONE")
