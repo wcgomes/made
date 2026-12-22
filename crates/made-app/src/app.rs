@@ -385,7 +385,6 @@ pub struct AppModel {
     pending_start: Option<PendingStart>,
     start_generation: u64,
     reset_ui_focus: bool,
-    show_sessions: bool,
     show_about: bool,
     shutdown_done: bool,
     frame_count: u64,
@@ -517,7 +516,6 @@ impl std::fmt::Debug for AppModel {
             .debug_struct("AppModel")
             .field("launch", &self.launch)
             .field("start_pending", &self.start_pending)
-            .field("sessions_open", &self.show_sessions)
             .field("about_open", &self.show_about)
             .field("workspaces", &self.workspaces)
             .finish_non_exhaustive()
@@ -586,7 +584,6 @@ impl AppModel {
             pending_start: None,
             start_generation: 0,
             reset_ui_focus: false,
-            show_sessions: false,
             show_about: false,
             shutdown_done: false,
             frame_count: 0,
@@ -1941,7 +1938,6 @@ impl AppModel {
         self.terminal_target = TerminalTarget::Tui(tui);
         self.launch = WorkspaceLaunch::from_plan(plan);
         self.start_pending = true;
-        self.show_sessions = false;
         Ok(())
     }
 
@@ -2019,7 +2015,6 @@ impl AppModel {
             made_platform::host_platform().home_dir(),
         );
         self.start_pending = self.launch.surfaces().has_terminal();
-        self.show_sessions = false;
         true
     }
 
@@ -2261,7 +2256,6 @@ impl AppModel {
         self.launch.open_plan(plan);
         self.terminal_target = TerminalTarget::Shell;
         self.start_pending = true;
-        self.show_sessions = false;
         if let Some(workbench) = self.workbench_mut() {
             workbench.set_visible(true);
         }
@@ -2880,7 +2874,6 @@ impl AppModel {
             ui.push_id(*id, |ui| {
                 workbench.ui(
                     ui,
-                    &mut self.show_sessions,
                     &mut self.show_about,
                     &mut panel,
                     native_backdrop_applied,

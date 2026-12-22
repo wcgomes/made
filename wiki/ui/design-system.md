@@ -7,9 +7,9 @@ Made uses the implemented **Calm Editor** visual system: quiet dark chrome, one 
 - Depth comes from layered tonal surfaces, 1px borders, 4px window gutters, and one soft painted shadow on the Explorer glass — not gradients or glows.
 - One accent (mint green) marks the wordmark initial, primary action, focus, spinner, and splitter drag. Semantic teal/amber/red/blue mark a single status; success is a cooler teal than the accent.
 - Terminal and preview are high-contrast reading surfaces. The terminal card is glass on the primary screen and opaque in alternate-screen TUI mode; preview stays fully opaque. The header paints no band. Workspace-tab fills follow the [UI spec](../../specs/changes/archive/20261029-made-ui-ux-v1/spec.md). Selected-tab stroke follows the same spec. Explorer and the primary terminal card are the in-app glass surfaces.
-- Hover and selection share one borderless fill language across header icons, session tabs, Explorer rows, and Open workspace rows. Selected-tab stroke follows the [UI spec](../../specs/changes/archive/20261029-made-ui-ux-v1/spec.md); selection still changes fill and text opacity.
-- Workspace tabs look editor-like: a shared 16px leading icon paints the terminal glyph on shell tabs and the vendored OpenCode SVG on active OpenCode tabs, per-session dots at the tab corner show busy (pulsing `ACCENT`), attention (`WARNING`), and idle (`TEXT_TERTIARY`), and the wordmark keeps its reserved 24px wide / 18px compact gaps before the right icon group with no divider ([UI spec](../../specs/made-ui-ux.md)). The header wordmark opens About, which reveals diagnostics on demand; OpenCode sessions themselves remain an optional, visually distinct map, not workspace tabs.
-- No routine status bar, degraded banner, shell-running pill, path row, version row, empty preview, or empty session strip.
+- Hover and selection share one borderless fill language across header icons, Explorer rows, and Open workspace rows. Selected-tab stroke follows the [UI spec](../../specs/changes/archive/20261029-made-ui-ux-v1/spec.md); selection still changes fill and text opacity.
+- Workspace tabs look editor-like: a shared 16px leading icon paints the terminal glyph on shell tabs and the vendored OpenCode SVG on active OpenCode tabs, per-session dots at the tab corner show busy (pulsing `ACCENT`), attention (`WARNING`), and idle (`TEXT_TERTIARY`), and the wordmark keeps its reserved 24px wide / 18px compact gaps before the right icon group with no divider ([UI spec](../../specs/made-ui-ux.md)). The header wordmark opens About, which reveals diagnostics on demand; OpenCode session detection remains headless, with no session-map UI while a dedicated all-TUI sessions screen is planned.
+- No routine status bar, degraded banner, shell-running pill, path row, version row, empty preview, or session-map chrome.
 
 ## Core colors
 
@@ -22,11 +22,11 @@ Made uses the implemented **Calm Editor** visual system: quiet dark chrome, one 
 | `BG_TERMINAL` | `#0B0D10` | Opaque terminal canvas; alternate-screen TUI surface. |
 | `BG_TERMINAL_GLASS` | `rgba(11,13,16,160)` | Primary-screen terminal card; sole primary terminal glass layer. |
 | `BG_CARD` | `#171A20` | Preview, diagnostics, opaque card fallback. |
-| `BG_HEADER` | `#14171C` | Opaque non-glass headers, session strip. |
+| `BG_HEADER` | `#14171C` | Opaque non-glass headers. |
 | `BG_DEEP` | `#12151A` | Diagnostics log, preview gutter. |
 | `BG_ELEVATED` | `#1B1F26` | Secondary buttons, chips, tooltips. |
-| `BG_HOVER` | `#1D2129` | Unified row/button/session-tab hover; not workspace tabs. |
-| `BG_SELECTED` | `#222A35` | Selected row/session-tab/icon/path-chip fill; not workspace tabs. |
+| `BG_HOVER` | `#1D2129` | Unified row/button hover; not workspace tabs. |
+| `BG_SELECTED` | `#222A35` | Selected row/icon/path-chip fill; not workspace tabs. |
 | `BG_TAB_IDLE` | `rgba(0,0,0,84)` | Inactive workspace-tab fill. |
 | `BG_TAB_HOVER` | `#151C18` | Workspace-tab hover fill; selected tabs keep their selected fill. |
 | `BG_TAB_SELECTED` | `#1B231F` | Opaque selected workspace-tab fill. |
@@ -83,7 +83,7 @@ macOS arm64 1280×800 native Explorer tint was visually approved by the user on 
 
 The primary-screen terminal card paints `BG_TERMINAL_GLASS` (160/255) as its sole glass layer. Workspace tabs do not use Explorer glass. Fills follow the [UI spec](../../specs/changes/archive/20261029-made-ui-ux-v1/spec.md). Selected-tab stroke follows the same spec. The workspace header paints no band fill, border, shadow, or highlight and floats directly over the clear/native backdrop. `BG_CLEAR` then renders as a solid `#0A0B0E` backdrop while the rest of the UI is unchanged. The no-native clear alpha is 215/255, while the native-effect clear stays 135/255; Xvfb without a compositor cannot visually validate blending over a light desktop, so the tokens are asserted by tests.
 
-Never stack the same translucent glass fill twice. On the primary screen the terminal card owns the only glass layer in the terminal surface: the body and path line add no second translucent fill, and the optional session strip/header stays opaque `BG_HEADER`. A card+body double composite raises effective alpha from 160/255 to ~219/255 and creates a visible seam; overlays must be opaque or absent. In alternate-screen TUI mode (`ALT_SCREEN`, used by OpenCode/vim/less) the terminal card, body, and chrome switch to opaque `BG_TERMINAL` 255/255.
+Never stack the same translucent glass fill twice. On the primary screen the terminal card owns the only glass layer in the terminal surface: the body adds no second translucent fill, and there is no session strip. A card+body double composite raises effective alpha from 160/255 to ~219/255 and creates a visible seam; overlays must be opaque or absent. In alternate-screen TUI mode (`ALT_SCREEN`, used by OpenCode/vim/less) the terminal card, body, and chrome switch to opaque `BG_TERMINAL` 255/255.
 
 `made-platform::native_backdrop` optionally layers an OS material behind the window:
 
@@ -113,8 +113,8 @@ The terminal grid uses egui family `Name("terminal")` (`TERMINAL_FACES`, `instal
 | Role | Size / line | Family |
 |---|---:|---|
 | Brand `MADE` | 14 / 18, tracking 1.8 | Hack |
-| Workspace/session tab, selected | 13.0 / centered | Ubuntu-Light |
-| Workspace/session tab, inactive | 12.5 / centered | Ubuntu-Light |
+| Workspace tab, selected | 13.0 / centered | Ubuntu-Light |
+| Workspace tab, inactive | 12.5 / centered | Ubuntu-Light |
 | Body | 12.5 / 18 | Ubuntu-Light |
 | Button | 12 / 16 | Ubuntu-Light |
 | Section label | 10.5 / 14, uppercase, 0.6 tracking | Ubuntu-Light |
@@ -132,7 +132,7 @@ No text below 10px. `Style.text_styles`: Small 10.0, Body 12.5, Button 12.0, Hea
 - Base rhythm 4pt, practical spacing 8pt. Spacing scale: 2, 4, 6, 8, 10, 12, 16, 20, 24, 32.
 - Window gutter 4; terminal↔Explorer pane gap 4 (`pane_gap`; `gap` 8/6 for other spacing); workspace strip and tabs 26/24, centered in a 38/34 header band (6/5 above and below); card content top 38/34; card header 34/30; card content padding 12/10; tree row 24 (Explorer and Open workspace); workspace-tab radius 6; buttons 26–28; interactive targets at least 24×24.
 - Global spacing: `item_spacing(8,6)`, `button_padding(10,4)`, `interact_size(28,26)`, `window_margin 14`, `indent 14`, `tooltip_width 320`, `animation_time 0.12`.
-- Header geometry: the row spans gutter..width-gutter with no extra horizontal padding; tabs start at the card/window content left edge (macOS: after the traffic lights; Windows/Linux: the icon group ends before the caption buttons, see [Layout and Controls](layout-and-controls.md#integrated-title-bar)); the wordmark sits before the right icon group with a reserved 24/18 strip-side gap and an exact 24/18 icon-side gap; the last icon’s 26/24 target, selected/hover fill, and focus ring all end exactly at the card right (`content.right`) with no gutter overhang on macOS; the 14px glyph stays centered in its target with normal optical padding. Session-map strip/tabs remain 36/34 and 28/26.
+- Header geometry: the row spans gutter..width-gutter with no extra horizontal padding; tabs start at the card/window content left edge (macOS: after the traffic lights; Windows/Linux: the icon group ends before the caption buttons, see [Layout and Controls](layout-and-controls.md#integrated-title-bar)); the wordmark sits before the right icon group with a reserved 24/18 strip-side gap and an exact 24/18 icon-side gap; the last icon’s 26/24 target, selected/hover fill, and focus ring all end exactly at the card right (`content.right`) with no gutter overhang on macOS; the 14px glyph stays centered in its target with normal optical padding.
 - Floating scrollbars are overlay-only: 8px expanded bar, 3px thin thumb, 24px minimum handle, and zero allocated width. They are hidden at rest, fade in on scroll-area hover, and expand with a faint track only on bar hover or drag.
 - Shadows: `SHADOW_FLOAT` for floating overlays, `SHADOW_POPUP`, `SHADOW_TOAST`, and `GLASS_SHADOW` for the Explorer card/header. `GLASS_SHADOW` matches the card's edges and radius with only a 2 px band below, and the glass header is inset 0.5 px: the translucent fill made the earlier offset shadow bleed at the corners. The floating header/selected tab and terminal/preview cards have no shadow.
 - Motion is limited to spinners, the terminal cursor blink (~530 ms on/off only while focused and when the terminal reports a blinking style), hover-triggered scrollbar fades (~120–160 ms), the Explorer splitter fade (~0.14 s), the Explorer hide/show width transition (~150 ms, quadratic ease-out), the About diagnostics fade/height reveal (~220 ms), the tab-drag ghost lift (~0.12 s), the group-drop preview fade (~0.12 s), the group focus-swap crossfade (~0.18 s), and standard control animation. Tabs never animate width; the close X is hidden at rest, appears on hover/focus at a fixed size, and never changes its 24×24 hit rect. No essential information exists only in motion.
@@ -148,7 +148,6 @@ Key opaque-surface ratios: primary/card 14.21:1; secondary/card 9.73:1; tertiary
 | Workspace tab close | hidden; 24×24 target reserved | visible at fixed 14px; no fill; `ERROR` glyph on direct X hover; parent tab uses its hover fill (selected keeps `BG_TAB_SELECTED`); “Close workspace” suppresses the parent path tooltip | n/a |
 | Open workspace `+` | tab-strip icon; tertiary at 0.80; focus ring; Enter/Space | `BG_HOVER`; primary | n/a |
 | Header icon | transparent; `TEXT_TERTIARY` at 0.80 | borderless radius-6 `BG_HOVER`; primary | `BG_SELECTED`; primary; no border or accent bar |
-| Session tab | transparent; secondary at 0.72 | borderless radius-6 `BG_HOVER`; primary | `BG_SELECTED`; primary; no underline or border |
 | Explorer row | transparent | borderless radius-6 `BG_HOVER` | inset radius-6 `BG_SELECTED`; primary text; no border, accent bar, or focus outline |
 | Open workspace folder/worktree row | transparent | borderless radius-6 `BG_HOVER` | inset radius-6 `BG_SELECTED`; primary text; thin stroked chevron; no border, accent bar, or focus outline |
 | Explorer splitter | paints nothing; 6 px hit area centered on the 4 px gap | filled, fully rounded 2×32 capsule fades in at partial-opacity `BORDER_CONTROL` over 0.14 s | drag: same capsule in restrained `ACCENT` |

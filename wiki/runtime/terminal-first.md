@@ -149,7 +149,7 @@ Each tab owns a separate loopback bridge and credential set. Events carry the ow
 - A lost connection, heartbeat timeout, or plugin error moves it to `degraded` and resumes shell cwd.
 - A protocol or OpenCode major mismatch is `unsupported`; the terminal remains usable.
 - Sessions are observed only. Made does not create/merge/prune worktrees (it can delete a linked one from the Open workspace screen) or replace the OpenCode TUI.
-- The optional session map is hidden by default and scoped to the selected workspace.
+- The session map and focus state remain detected and retained per workspace headlessly; no session-map chrome is rendered.
 
 ## Practical implications
 

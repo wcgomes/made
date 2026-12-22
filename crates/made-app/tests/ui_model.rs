@@ -1818,7 +1818,6 @@ fn quiet_workspace_chrome_has_no_default_technical_status() {
     );
     let workbench = headless.model.workbench().unwrap();
     assert_eq!(workbench.left_surface(), LeftSurface::Terminal);
-    assert!(!workbench.sessions_visible());
     assert!(workbench.explorer_visible());
     assert!(workbench.explorer().unwrap().preview_path().is_none());
     assert_eq!(workbench.explorer().unwrap().root(), Some(root.as_path()));
@@ -8014,11 +8013,6 @@ fn closing_the_preview_clears_it_and_reselecting_reopens_it() {
     send_state(&mut socket, 1, &root);
     service_bridge_heartbeat(socket);
     headless.pump_until(|model| !model.workspace(id).unwrap().session_map().is_empty());
-    headless
-        .model
-        .workspace_mut(id)
-        .unwrap()
-        .set_sessions_visible(true);
     headless.render();
     let row = headless
         .model
@@ -8068,8 +8062,7 @@ fn closing_the_preview_clears_it_and_reselecting_reopens_it() {
         .unwrap()
         .preview_path()
         .is_none());
-    // No File re-show control; the session strip and path line keep the
-    // single terminal glass layer.
+    // No File re-show control; the terminal stays on the single glass layer.
     let output = headless.render();
     let text = output_text(&output);
     assert!(text.contains("Owned session"));
@@ -8871,8 +8864,8 @@ fn picker_close_without_workspace_falls_back_to_home() {
 }
 
 #[test]
-fn optional_session_map_appears_only_after_session_data() {
-    if isolated("optional_session_map_appears_only_after_session_data") {
+fn session_detection_continues_without_session_ui_chrome() {
+    if isolated("session_detection_continues_without_session_ui_chrome") {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -8890,9 +8883,14 @@ fn optional_session_map_appears_only_after_session_data() {
             .ctx
             .read_response(top_workspace_action_id(id, "sessions"))
             .is_none(),
-        "Sessions control must be absent without session data"
+        "no Sessions control is rendered"
     );
-    assert!(!headless.model.workspace(id).unwrap().sessions_visible());
+    assert!(headless
+        .model
+        .workspace(id)
+        .unwrap()
+        .session_map()
+        .is_empty());
 
     let options = bridge_options(headless.model.workspace(id).unwrap()).expect("bridge options");
     let mut socket = connect(&options);
@@ -8900,19 +8898,28 @@ fn optional_session_map_appears_only_after_session_data() {
     service_bridge_heartbeat(socket);
     headless.pump_until(|model| !model.workspace(id).unwrap().session_map().is_empty());
     headless.render();
+    assert_eq!(
+        headless
+            .model
+            .workspace(id)
+            .unwrap()
+            .session_map()
+            .rows()
+            .len(),
+        1,
+        "session detection must keep populating the session map"
+    );
     assert!(
         headless
             .ctx
             .read_response(top_workspace_action_id(id, "sessions"))
-            .is_some(),
-        "Sessions control must appear when session data exists"
+            .is_none(),
+        "Sessions control stays absent when session data exists"
     );
-    let sessions = headless
-        .response(top_workspace_action_id(id, "sessions"))
-        .rect;
     let explorer = headless
         .response(top_workspace_action_id(id, "explorer"))
         .rect;
+    assert!(explorer.width() >= 24.0);
     assert!(
         headless
             .ctx
@@ -8921,62 +8928,54 @@ fn optional_session_map_appears_only_after_session_data() {
         "the header must not render a Diagnostics icon"
     );
     assert!(
-        sessions.right() < explorer.left() && explorer.left() > sessions.left(),
-        "right icon order must be Sessions then Explorer (Explorer rightmost): sessions {sessions:?}, explorer {explorer:?}"
-    );
-    assert!(
         headless
             .ctx
             .read_response(top_action_id("ssh-servers"))
             .is_none(),
         "no Servidores SSH header action"
     );
-    let hovered = output_text(&headless.hover_until_text(
-        top_workspace_action_id(id, "sessions"),
-        "Show OpenCode sessions",
-    ));
-    assert!(
-        hovered.contains("Show OpenCode sessions"),
-        "Sessions tooltip missing: {hovered}"
-    );
-    headless.click(top_workspace_action_id(id, "sessions"));
-    assert!(headless.model.workspace(id).unwrap().sessions_visible());
-    let hovered = output_text(&headless.hover_until_text(
-        top_workspace_action_id(id, "sessions"),
-        "Hide OpenCode sessions",
-    ));
-    assert!(hovered.contains("Hide OpenCode sessions"), "{hovered}");
     let text = output_text(&headless.render());
-    assert!(
-        text.contains("Owned session"),
-        "session title missing: {text}"
-    );
-    assert!(!text.contains("No OpenCode sessions"));
+    for forbidden in [
+        "No OpenCode sessions",
+        "Open OpenCode in the terminal.",
+        "Show OpenCode sessions",
+        "Hide OpenCode sessions",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "session UI chrome leaked {forbidden:?}: {text}"
+        );
+    }
 
     let beta = fixture_workspace(temp.path(), "sessions-beta", "beta.rs");
     let beta_id = open_workspace(&mut headless.model, &beta);
     wait_explorer_ready(&mut headless, beta_id);
     headless.render();
     assert_eq!(headless.model.active_workspace_id(), Some(beta_id));
-    assert!(!headless
+    assert!(headless
         .model
         .workspace(beta_id)
         .unwrap()
-        .sessions_visible());
+        .session_map()
+        .is_empty());
     assert!(
         headless
             .ctx
             .read_response(top_workspace_action_id(beta_id, "sessions"))
             .is_none(),
-        "another workspace must not inherit session data or the map control"
+        "another workspace must not inherit session data or a Sessions control"
     );
-    let beta_text = output_text(&headless.render());
-    // Only the first tab's label names the session; no map shows it.
-    assert_eq!(beta_text.matches("Owned session").count(), 1, "{beta_text}");
-    headless.click(workspace_tab_id(id));
-    assert!(headless.model.workspace(id).unwrap().sessions_visible());
-    let alpha_text = output_text(&headless.render());
-    assert!(alpha_text.contains("Owned session"));
+    assert_eq!(
+        headless
+            .model
+            .workspace(id)
+            .unwrap()
+            .session_map()
+            .rows()
+            .len(),
+        1,
+        "the first workspace keeps its detected session"
+    );
 }
 
 #[test]
@@ -13842,13 +13841,7 @@ fn a_direct_claude_code_tab_is_branded_before_any_status() {
     let (_, name, _) = accesskit_row_state(&output, id);
     assert_eq!(name.as_deref(), Some("Claude Code"));
 
-    // The OpenCode session map yields to Claude Code: no action, no strip,
-    // even when it was toggled open.
-    headless
-        .model
-        .workspace_mut(direct)
-        .unwrap()
-        .set_sessions_visible(true);
+    // No OpenCode session action or strip is rendered for any program.
     headless.render();
     let text = output_text(&headless.render());
     assert!(
@@ -14583,22 +14576,32 @@ fn about_diagnostics_names_the_opencode_only_sections() {
 }
 
 #[test]
-fn an_empty_open_session_map_names_opencode() {
-    if isolated("an_empty_open_session_map_names_opencode") {
+fn empty_session_map_reserves_no_chrome() {
+    if isolated("empty_session_map_reserves_no_chrome") {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
     let root = fixture_workspace(temp.path(), "empty-map", "main.rs");
     let (mut headless, id) = menu_model(&root, &[OPENCODE]);
-    headless
-        .model
-        .workspace_mut(id)
-        .unwrap()
-        .set_sessions_visible(true);
-    headless.render();
-    let text = output_text(&headless.render());
-    assert!(text.contains("No OpenCode sessions"), "{text}");
-    assert!(!text.contains("No open sessions"), "{text}");
+    let output = headless.render();
+    let text = output_text(&output);
+    for forbidden in [
+        "No OpenCode sessions",
+        "No open sessions",
+        "Open OpenCode in the terminal.",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "unexpected {forbidden:?}: {text}"
+        );
+    }
+    assert!(
+        headless
+            .ctx
+            .read_response(top_workspace_action_id(id, "sessions"))
+            .is_none(),
+        "no Sessions control is rendered for an empty session map"
+    );
 }
 
 #[test]
