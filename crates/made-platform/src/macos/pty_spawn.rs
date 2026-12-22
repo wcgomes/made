@@ -4,18 +4,20 @@
 //! closure, which forks; see [`super::spawn`] for why that can kill the child
 //! on macOS. The `pre_exec` closure also allocated (`read_dir("/dev/fd")`)
 //! between fork and exec. The spawn attributes keep the `portable-pty`
-//! semantics: a new session with the PTY as controlling terminal and stdio,
-//! only stdio inherited, the same signals reset to their defaults, and an
-//! empty mask.
+//! semantics: a new session with the PTY as stdio, only stdio inherited, the
+//! same signals reset to their defaults, and an empty mask. The PTY becomes the
+//! controlling terminal in a step of its own, see [`super::pty_exec`].
 
 use std::ffi::{CStr, CString, OsStr, OsString};
-use std::io;
+use std::io::{self, PipeWriter};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use portable_pty::{Child, ChildKiller, ExitStatus};
 
+use super::pty_exec::{self, Outcome};
 use super::spawn::{env_refs, prepare, wait_pid, FileActions, SpawnRequest};
 
 /// Signals `portable-pty` resets to `SIG_DFL` in the child, plus `SIGPIPE`,
@@ -52,25 +54,54 @@ pub(crate) fn spawn_pty_child(
     let cwd = child_cwd(cwd, &env);
     let resolved = resolve_program(program, &cwd, env_value(&env, "PATH"))?;
 
-    let argv = std::iter::once(program)
+    let argv: Vec<&OsStr> = std::iter::once(program)
         .chain(args.iter().map(OsString::as_os_str))
         .collect();
-    let request = SpawnRequest {
-        what: "PTY child",
-        path: &resolved,
-        argv,
-        env: env_refs(&env),
-        default_signals: &DEFAULT_SIGNALS,
+    let start = |path: &Path, argv: Vec<&OsStr>, report: Option<&PipeWriter>| {
+        let request = SpawnRequest {
+            what: "PTY child",
+            path,
+            argv,
+            env: env_refs(&env),
+            default_signals: &DEFAULT_SIGNALS,
+        };
+        let mut actions = FileActions::new("PTY child")?;
+        if let Some(report) = report {
+            actions.dup2(report.as_raw_fd(), pty_exec::REPORT_FD)?;
+        }
+        actions.chdir(&cwd)?;
+        actions.open(0, tty, libc::O_RDWR)?;
+        actions.dup2(0, 1)?;
+        actions.dup2(0, 2)?;
+        prepare(&request, actions)?.spawn()
     };
-    let mut actions = FileActions::new("PTY child")?;
-    actions.chdir(&cwd)?;
-    // A session leader that opens a terminal without O_NOCTTY acquires it as
-    // its controlling terminal, which replaces portable-pty's TIOCSCTTY.
-    // POSIX_SPAWN_SETSID runs before the file actions.
-    actions.open(0, tty, libc::O_RDWR)?;
-    actions.dup2(0, 1)?;
-    actions.dup2(0, 2)?;
-    let pid = prepare(&request, actions)?.spawn()?;
+    if let Some(step) = pty_exec::program() {
+        let (report, report_writer) = io::pipe()?;
+        let argv = pty_exec::step_argv(
+            step,
+            env_value(&env, pty_exec::TEXT_ENCODING),
+            &resolved,
+            argv.clone(),
+        );
+        // Made's own program can be gone, for example moved or replaced while
+        // it runs: a child without a controlling terminal is better than none.
+        if let Ok(pid) = start(step, argv, Some(&report_writer)) {
+            drop(report_writer);
+            match pty_exec::wait_for_exec(report) {
+                Outcome::Started => return Ok(Box::new(SpawnedChild { pid, status: None })),
+                Outcome::Failed(error) => {
+                    wait_pid(pid, 0)?;
+                    return Err(error);
+                }
+                Outcome::NotTaken => {
+                    // It may have closed the report and still run.
+                    let _ = signal(pid, libc::SIGKILL);
+                    wait_pid(pid, 0)?;
+                }
+            }
+        }
+    }
+    let pid = start(&resolved, argv, None)?;
     Ok(Box::new(SpawnedChild { pid, status: None }))
 }
 

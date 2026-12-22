@@ -205,6 +205,17 @@ pub fn attach_parent_console() {
     windows::attach_parent_console();
 }
 
+/// First step of the `main` of a program that opens terminals. On macOS a PTY
+/// child gets its controlling terminal, and with it `SIGWINCH` on a resize,
+/// from this same program started again (see `macos::pty_exec`): in that
+/// process this execs the child's program and does not return. Otherwise it
+/// records the program for [`Platform::spawn_pty`]; without that call children
+/// start without a controlling terminal. Does nothing on other platforms.
+pub fn pty_exec_startup() {
+    #[cfg(target_os = "macos")]
+    macos::pty_exec_startup();
+}
+
 /// On macOS, when launched from Finder or the Dock, replace launchd's minimal
 /// `PATH` with the login shell's plus well-known install directories (see
 /// `macos::adopt_login_shell_path`). Must run before any thread starts. Does

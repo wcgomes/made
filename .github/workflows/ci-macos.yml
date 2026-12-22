@@ -48,7 +48,7 @@ jobs:
         run: cargo build --workspace --locked --target ${{ matrix.target }}
 
       - name: Run the platform contract tests
-        run: cargo test -p made-platform --test contract --locked --target ${{ matrix.target }}
+        run: cargo test -p made-platform --test contract --test pty_exec --locked --target ${{ matrix.target }}
 
       - name: Run the native Grok hook tests
         run: cargo test -p made-grok-hook -p made-hook-common --locked --target ${{ matrix.target }}

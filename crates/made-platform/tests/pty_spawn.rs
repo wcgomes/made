@@ -1,5 +1,6 @@
 //! macOS PTY child spawn: no `fork(2)`, same session, terminal, descriptor and
-//! signal setup as before.
+//! signal setup as before. `/bin/sh` takes the terminal as controlling terminal
+//! by itself; `pty_exec.rs` tests that a program that does not has one too.
 //!
 //! A forked child of a multithreaded process runs libSystem's atfork handlers,
 //! which can trap (`os_once_t is corrupt`, `Illegal instruction: 4` on x86_64 macOS)
@@ -113,7 +114,7 @@ fn pty_child_is_spawned_without_fork_and_keeps_session_tty_fd_and_signal_setup()
     assert_eq!(
         field("tpgid"),
         pid,
-        "the PTY is the controlling terminal with the child in the foreground"
+        "the shell has the PTY as controlling terminal and is in its foreground"
     );
     assert!(field("tty").starts_with("/dev/ttys"), "{output}");
     assert_eq!(field("fd77"), "0", "only stdio is inherited");

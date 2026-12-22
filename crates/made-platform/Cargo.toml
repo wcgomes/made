@@ -103,6 +103,11 @@ path = "src/bin/made-askpass.rs"
 name = "made-open"
 path = "src/bin/made-open.rs"
 
+# Its own `main`: the test program is also the step that execs the PTY child.
+[[test]]
+name = "pty_exec"
+harness = false
+
 [dev-dependencies]
 tempfile = "3"
 # Loopback TLS server of the image fetcher tests, with a self-signed
