@@ -578,7 +578,7 @@ if [ "$1" = "plugin" ] && [ "$2" = "install" ]; then
   cp -R "$3" "$grok_home/installed-plugins/grok-made" || exit 1
   exit 0
 fi
-if [ "$1" = "dashboard" ]; then
+if [ "$#" = 0 ]; then
   printf '%s\\n' "GROK_HOME=${GROK_HOME-}" >> "$env_log"
   pid=$$
   if [ "${MADE_FIXTURE_SESSION:-0}" = "1" ]; then
