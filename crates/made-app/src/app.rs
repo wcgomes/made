@@ -1981,13 +1981,16 @@ impl AppModel {
         tui: IntegrationRef,
         path: &Path,
     ) -> Result<(), WorkspaceError> {
-        let plan = LaunchPlan::open(path, WorkspaceSource::Picker)?;
+        self.begin_tui_plan(tui, LaunchPlan::open(path, WorkspaceSource::Picker)?);
+        Ok(())
+    }
+
+    fn begin_tui_plan(&mut self, tui: IntegrationRef, plan: LaunchPlan) {
         self.cancel_pending_start();
         self.reset_ui_focus = true;
         self.terminal_target = TerminalTarget::Tui(tui);
         self.launch = WorkspaceLaunch::from_plan(plan);
         self.start_pending = true;
-        Ok(())
     }
 
     /// The integration of this app that lists and resumes `program`'s sessions.
@@ -2018,8 +2021,9 @@ impl AppModel {
     }
 
     /// Start a new local tab whose PTY child resumes `session` in `path`, its
-    /// own folder. Nothing else is started, prepared or tried when the folder
-    /// or the program is gone; the error says which.
+    /// own folder, or in the home folder when that one no longer exists.
+    /// Nothing is started when the folder is not readable or the program is
+    /// gone; the error says which.
     pub(crate) fn begin_session_in(
         &mut self,
         session: ResumeSession,
@@ -2037,8 +2041,8 @@ impl AppModel {
                 tui.descriptor().label
             ));
         }
-        self.begin_tui_workspace_in(tui, path)
-            .map_err(|error| error.message())?;
+        let plan = LaunchPlan::for_session(path).map_err(|error| error.message())?;
+        self.begin_tui_plan(tui, plan);
         self.resume = Some(session);
         Ok(())
     }
@@ -3739,6 +3743,8 @@ struct Screen {
     /// The session whose folder and program the server is checking, and what
     /// its program attaches to when it runs.
     resuming: Option<(SessionKey, Option<String>)>,
+    /// The home folder the selected server reported.
+    server_home: Option<RemotePath>,
 }
 
 impl Screen {
@@ -3926,6 +3932,7 @@ impl AppModel {
                 server_active: Default::default(),
                 server_active_due: None,
                 resuming: None,
+                server_home: None,
             });
             let selected = self
                 .screen
@@ -4532,6 +4539,7 @@ impl AppModel {
             match event {
                 BrowseEvent::Opened { home } => {
                     authenticated = true;
+                    screen.server_home.clone_from(&home);
                     let home = home.as_ref().and_then(crate::open_workspace::remote_key);
                     if let Err(reason) = screen.model.apply_remote_home(home) {
                         screen.notice = Some(reason.to_owned());
@@ -5377,7 +5385,8 @@ impl AppModel {
         }
     }
 
-    /// Open the session the server just checked, or say what is missing there.
+    /// Open the session the server just checked, or say why it cannot. One
+    /// whose folder is gone opens too: the server starts it in the home folder.
     fn finish_remote_resume(
         &mut self,
         id: AuthorityId,
@@ -5388,16 +5397,24 @@ impl AppModel {
     ) {
         use made_remote::protocol::ResumeCheck;
         let error = match result {
-            Some(ResumeCheck::Ready) => {
+            Some(found @ (ResumeCheck::Ready | ResumeCheck::FolderMissing)) => {
                 let session = ResumeSession {
                     program: key.program,
                     id: key.id,
                     attach,
                 };
-                self.begin_remote_session_in(id, session, path).err()
-            }
-            Some(ResumeCheck::FolderMissing) => {
-                Some("The folder of that session no longer exists. Nothing was started.".to_owned())
+                let missing = found == ResumeCheck::FolderMissing;
+                let home = self
+                    .screen
+                    .as_ref()
+                    .and_then(|screen| screen.server_home.clone());
+                let started = self.begin_remote_session_in(id, session, path);
+                if started.is_ok() && missing {
+                    if let Some(workbench) = self.workbench_mut() {
+                        workbench.mark_remote_folder_missing(home);
+                    }
+                }
+                started.err()
             }
             Some(ResumeCheck::FolderUnreadable) => {
                 Some("The folder of that session is not readable. Nothing was started.".to_owned())
@@ -7746,12 +7763,14 @@ mod tests {
         use made_remote::protocol::ResumeCheck;
         for (result, opens) in [
             (ResumeCheck::Ready, true),
-            (ResumeCheck::FolderMissing, false),
+            (ResumeCheck::FolderMissing, true),
             (ResumeCheck::FolderUnreadable, false),
             (ResumeCheck::ProgramMissing, false),
         ] {
             let mut fixture = claude_server();
             answer_sessions(&mut fixture, &server_sessions("On the server"));
+            let home = Some(path("/home/me"));
+            fixture.model.screen.as_mut().unwrap().server_home = home.clone();
             fixture.model.screen_open_session(0);
             fixture.model.screen_open_session(0);
             let wanted = |operation: &BrowseOperation| {
@@ -7776,6 +7795,15 @@ mod tests {
             assert_eq!(fixture.model.workspace_count(), usize::from(opens));
             assert_eq!(fixture.model.screen_launch_error().is_none(), opens);
             assert_eq!(fixture.model.is_picker(), !opens);
+            if opens {
+                let tab = fixture.model.workbench().unwrap();
+                let missing = result == ResumeCheck::FolderMissing;
+                assert_eq!(
+                    tab.remote_missing_launch(),
+                    missing.then_some(home.as_ref()),
+                    "the tab knows that its folder is gone and where it starts"
+                );
+            }
         }
     }
 

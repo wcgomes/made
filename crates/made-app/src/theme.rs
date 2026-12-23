@@ -2441,7 +2441,7 @@ pub(crate) fn launch_action(
     }: LaunchLabel<'_>,
     height: f32,
     enabled: bool,
-    tooltip: &str,
+    tooltip: impl Fn(&mut egui::Ui),
 ) -> ActionResponse {
     let width = launch_button_width(ui, label, height, icon_only);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
@@ -2503,9 +2503,9 @@ pub(crate) fn launch_action(
         });
     let activated = enabled && (response.clicked() || keyboard);
     if !enabled && response.has_focus() {
-        response.show_tooltip_text(tooltip.to_owned());
+        response.show_tooltip_ui(&tooltip);
     }
-    let response = response.on_hover_text(tooltip.to_owned());
+    let response = response.on_hover_ui(&tooltip);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     ActionResponse {
         response,

@@ -196,7 +196,7 @@ impl SessionRow {
         .to_lowercase();
     }
 
-    /// Why the row cannot be opened.
+    /// What is wrong with the session's folder.
     pub fn problem(&self) -> Option<&'static str> {
         match self.directory_state {
             DirectoryState::Ready => None,
@@ -205,13 +205,20 @@ impl SessionRow {
         }
     }
 
+    /// Whether the session's folder no longer exists. Its program still opens
+    /// the session, from the home folder.
+    pub fn folder_missing(&self) -> bool {
+        self.directory_state == DirectoryState::Missing
+    }
+
     /// Whether activating the row does something: an active session is never
     /// started a second time.
     pub fn can_open(&self) -> bool {
+        let readable = self.directory_state != DirectoryState::Unreadable;
         match &self.active {
             Some(active) if active.in_tab => true,
-            Some(active) => active.attach.is_some() && self.problem().is_none(),
-            None => self.problem().is_none(),
+            Some(active) => active.attach.is_some() && readable,
+            None => readable,
         }
     }
 
@@ -235,12 +242,22 @@ impl SessionRow {
         }
     }
 
-    /// Everything the row stands for, for its tooltip and accessible name.
+    /// The full folder path, safe to show.
+    pub(crate) fn directory_text(&self) -> String {
+        sanitize_display(&self.directory, usize::MAX)
+    }
+
+    /// Why the row of a session that runs outside Made does nothing.
+    pub(crate) fn outside_made(&self) -> Option<&'static str> {
+        (!self.can_open() && self.directory_state != DirectoryState::Unreadable)
+            .then_some("Running outside Made; open it where it runs")
+    }
+
+    /// Everything the row stands for, for its accessible name.
     pub fn description(&self) -> String {
-        let directory = sanitize_display(&self.directory, usize::MAX);
         let mut lines = vec![
             format!("{}: {}", self.tui.descriptor().label, self.title),
-            directory,
+            self.directory_text(),
         ];
         if let Some(branch) = &self.branch {
             lines.push(format!("Branch {branch}"));
@@ -250,9 +267,8 @@ impl SessionRow {
         }
         if let Some(problem) = self.problem() {
             lines.push(problem.to_owned());
-        } else if !self.can_open() {
-            lines.push("Running outside Made; open it where it runs".to_owned());
         }
+        lines.extend(self.outside_made().map(str::to_owned));
         if self.updated_ms != 0 {
             lines.push(full_time(self.updated_ms, &TimeZone::system()));
         }

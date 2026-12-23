@@ -60,6 +60,7 @@ pub mod terminal_folder;
 pub mod terminal_links;
 pub mod terminal_view;
 pub mod theme;
+mod tooltip;
 pub mod tui;
 pub mod ui;
 pub mod unsaved;

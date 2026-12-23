@@ -31,6 +31,7 @@ use crate::session_map::{truncate_end, SessionActivity, SessionRow};
 use crate::tab_strip::{GroupId, Slot, SlotKey, TabMember};
 use crate::terminal_view::TerminalUiOutput;
 use crate::theme::{self, Layout};
+use crate::tooltip;
 use crate::unsaved::{Choice, Intent};
 use crate::updates::{UpdateAction, UpdatePanel};
 use crate::window_chrome::ChromeLayout;
@@ -302,8 +303,17 @@ fn connection_glyph(state: &crate::open_workspace::ConnectionState) -> theme::Ho
     }
 }
 
-/// Tooltip and accessible name of a host button: kind, full name, full
-/// address, connection state and detection.
+/// Detection can still arrive only on Local or while connecting.
+fn detection_pending(host: &crate::app::ScreenHost) -> bool {
+    use crate::open_workspace::ConnectionState as C;
+    matches!(
+        host.connection,
+        None | Some(C::Connecting | C::HostKeyApprovalNeeded | C::Connected)
+    )
+}
+
+/// Accessible name of a host button: kind, full name, full address, connection
+/// state and detection.
 pub fn host_accessible_label(host: &crate::app::ScreenHost) -> String {
     let kind = match host.id {
         crate::open_workspace::HostId::Local => "Local computer",
@@ -317,17 +327,8 @@ pub fn host_accessible_label(host: &crate::app::ScreenHost) -> String {
     if let Some(state) = &host.connection {
         label.push_str(&format!(" — {}", connection_text(state)));
     }
-    // Detection can still arrive only on Local or while connecting.
-    let pending = matches!(
-        host.connection,
-        None | Some(
-            crate::open_workspace::ConnectionState::Connecting
-                | crate::open_workspace::ConnectionState::HostKeyApprovalNeeded
-                | crate::open_workspace::ConnectionState::Connected
-        )
-    );
     match &host.detected {
-        None if pending => label.push_str(" — detection pending"),
+        None if detection_pending(host) => label.push_str(" — detection pending"),
         None => {}
         Some(found) if !found.is_empty() => {
             let names: Vec<&str> = found.iter().map(|tui| tui.descriptor().label).collect();
@@ -336,6 +337,75 @@ pub fn host_accessible_label(host: &crate::app::ScreenHost) -> String {
         Some(_) => {}
     }
     label
+}
+
+/// The tooltip of a host button: name, kind and address, connection, programs.
+fn host_tooltip_ui(ui: &mut Ui, host: &crate::app::ScreenHost) {
+    use crate::open_workspace::{ConnectionState as C, HostId};
+    tooltip::begin(ui);
+    tooltip::title(ui, &sanitize_display(&host.name, 128), |ui, icon| {
+        let glyph = host_icon_glyph(host.id);
+        theme::paint_icon(ui.painter(), icon, glyph, theme::TEXT_SECONDARY);
+    });
+    let kind = match host.id {
+        HostId::Local => "Local computer",
+        HostId::Ssh(_) => "SSH host",
+    };
+    let address = sanitize_display(&host.address, 300);
+    tooltip::note(ui, &format!("{kind} · {address}"));
+    if let Some(state) = &host.connection {
+        let color = match state {
+            C::NotConnected | C::AuthenticationCancelled => theme::TEXT_SECONDARY,
+            C::Connecting => theme::INFO,
+            C::Connected => theme::SUCCESS,
+            C::HostKeyApprovalNeeded => theme::WARNING,
+            C::Failed(_) => theme::ERROR,
+        };
+        tooltip::text(ui, &connection_text(state), color, |ui, icon| {
+            let backdrop = ui.visuals().window_fill();
+            let glyph = connection_glyph(state);
+            ui.painter()
+                .extend(theme::host_status_shapes(icon.center(), glyph, backdrop));
+        });
+    }
+    match &host.detected {
+        None if detection_pending(host) => tooltip::note(ui, "Looking for agents…"),
+        None => {}
+        Some(found) => {
+            for tui in found {
+                let program = tui.descriptor();
+                tooltip::text(ui, program.label, theme::TEXT_SECONDARY, |ui, icon| {
+                    tooltip::paint_mark(ui, icon, program.mark);
+                });
+            }
+        }
+    }
+}
+
+/// The changes behind the pills, on one line in their colors.
+fn changes_tooltip_line(ui: &mut Ui, pills: &[(made_remote::git::PillKind, usize)]) {
+    if pills.is_empty() {
+        return;
+    }
+    let font = FontId::proportional(theme::BUTTON_SIZE);
+    let mut runs = vec![tooltip::run("Changes: ", &font, theme::TEXT_TERTIARY)];
+    for (index, (kind, count)) in pills.iter().enumerate() {
+        if index > 0 {
+            runs.push(tooltip::run(" · ", &font, theme::TEXT_TERTIARY));
+        }
+        let text = format!("{count} {}", kind.label());
+        runs.push(tooltip::run(&text, &font, pill_dot_color(*kind)));
+    }
+    tooltip::line(ui, runs, |ui, icon| {
+        let glyph = theme::IconGlyph::SourceControl;
+        theme::paint_icon(ui.painter(), icon, glyph, theme::TEXT_SECONDARY);
+    });
+}
+
+/// The tooltip of something that stands for a folder.
+fn path_tooltip_ui(ui: &mut Ui, path: &str) {
+    tooltip::begin(ui);
+    tooltip::path(ui, path);
 }
 
 /// Colored dot of a change pill: the status color of its git group.
@@ -1046,7 +1116,7 @@ fn host_button_ui(
         *command = Some(ScreenCommand::SelectHost(host.id));
     }
     let Some(ssh) = ssh else {
-        response.on_hover_text(label);
+        response.on_hover_ui(|ui| host_tooltip_ui(ui, host));
         return;
     };
     let context_key = response.has_focus()
@@ -1064,7 +1134,7 @@ fn host_button_ui(
                     )
                 })
         });
-    let response = response.on_hover_text(label);
+    let response = response.on_hover_ui(|ui| host_tooltip_ui(ui, host));
     response.context_menu(|ui| host_actions_menu(ui, ssh, command));
     // The ⋯ button is revealed by hover or focus and stays a 24×24 target.
     let actions_focused = ui
@@ -1675,11 +1745,11 @@ fn toolbar_ui(
         );
         let _ = error;
     }
-    let response = response.on_hover_text(if target.is_empty() {
-        "Type an absolute folder path and press Enter".to_owned()
+    let response = if target.is_empty() {
+        response.on_hover_text("Type an absolute folder path and press Enter")
     } else {
-        target.clone()
-    });
+        response.on_hover_ui(|ui| path_tooltip_ui(ui, &target))
+    };
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::TextInput, true, format!("Folder path {target}"))
     });
@@ -2012,7 +2082,8 @@ fn tree_ui(
                 },
                 (rect.right() - text_left - 6.0).max(20.0),
             );
-            let response = response.on_hover_text(sanitize_display(&row.path, 900));
+            let response =
+                response.on_hover_ui(|ui| path_tooltip_ui(ui, &sanitize_display(&row.path, 900)));
             if response.double_clicked() {
                 // The first click already toggled; a double-click toggles once.
             } else if response.clicked() {
@@ -2363,26 +2434,44 @@ fn worktrees_ui(
                 if !pills.is_empty() && !confirming {
                     paint_pills(ui, pills_right - pills_w, row.center().y, &pills);
                 }
-                let mut tooltip = if confirming {
+                let mut name = if confirming {
                     format!("Delete the worktree {path}, with its ignored files. Its branch stays.")
                 } else {
                     path.clone()
                 };
                 if let Some(label) = &label {
-                    tooltip.push_str(&format!(" ({label})"));
+                    name.push_str(&format!(" ({label})"));
                 }
                 if let Some(summary) = counts_summary(&item.counts) {
-                    tooltip.push_str(&format!(" — {summary}"));
+                    name.push_str(&format!(" — {summary}"));
                 }
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::Role::ListItem,
                         !item.missing,
                         selected,
-                        tooltip.clone(),
+                        name.clone(),
                     )
                 });
-                let response = response.on_hover_text(tooltip);
+                let response = response.on_hover_ui(|ui| {
+                    tooltip::begin(ui);
+                    if confirming {
+                        tooltip::title(ui, "Delete this worktree?", |ui, icon| {
+                            let glyph = theme::IconGlyph::Trash;
+                            theme::paint_icon(ui.painter(), icon, glyph, theme::ERROR);
+                        });
+                    }
+                    tooltip::path(ui, &path);
+                    if confirming {
+                        tooltip::warning(ui, "Its ignored files are deleted too");
+                        tooltip::note(ui, "Its branch stays");
+                    } else if item.missing {
+                        tooltip::warning(ui, "Folder missing or not readable");
+                    } else if let Some(label) = &label {
+                        tooltip::branch(ui, label);
+                    }
+                    changes_tooltip_line(ui, &pills);
+                });
                 let check = slot.translate(egui::vec2(-26.0, 0.0));
                 let show_trash = deletable
                     && !running
@@ -2730,7 +2819,7 @@ fn new_worktree_form_ui(
                 .font(path_font)
                 .color(theme::TEXT_SECONDARY),
         )
-        .on_hover_text(shown);
+        .on_hover_ui(|ui| path_tooltip_ui(ui, &shown));
 }
 
 /// The widest the New worktree `Branch` field grows.
@@ -2893,18 +2982,24 @@ fn launch_bar_ui(
             theme::IconGlyph::GitRepository,
             theme::TEXT_SECONDARY,
         );
-        let mut tooltip = "Git repository".to_owned();
+        let mut name = "Git repository".to_owned();
         if !hidden.is_empty() {
             let parts: Vec<String> = hidden
                 .iter()
                 .map(|(kind, count)| format!("{count} {}", kind.label()))
                 .collect();
-            tooltip = format!("Git repository — {}", parts.join(" · "));
+            name = format!("Git repository — {}", parts.join(" · "));
         }
         let response = ui.interact(icon, picker_control_id("git-indicator"), Sense::hover());
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, tooltip.clone()));
-        response.on_hover_text(tooltip);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name.clone()));
+        response.on_hover_ui(|ui| {
+            tooltip::begin(ui);
+            tooltip::title(ui, "Git repository", |ui, icon| {
+                let glyph = theme::IconGlyph::GitRepository;
+                theme::paint_icon(ui.painter(), icon, glyph, theme::TEXT_SECONDARY);
+            });
+            changes_tooltip_line(ui, &hidden);
+        });
         x = icon.right() + 8.0;
     }
     let path_width = (target_rect.right() - x - pills_space).max(0.0);
@@ -2923,7 +3018,7 @@ fn launch_bar_ui(
         let response = ui.interact(path_rect, picker_control_id("launch-path"), Sense::hover());
         let name = format!("Launch in {path}");
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name.clone()));
-        response.on_hover_text(path.clone());
+        response.on_hover_ui(|ui| path_tooltip_ui(ui, path));
         x = path_rect.right() + 8.0;
     } else {
         ui.painter().text(
@@ -2949,7 +3044,10 @@ fn launch_bar_ui(
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Label, true, summary.clone())
             });
-            response.on_hover_text(summary);
+            response.on_hover_ui(|ui| {
+                tooltip::begin(ui);
+                changes_tooltip_line(ui, &pills);
+            });
         }
     }
 
@@ -3038,17 +3136,30 @@ fn launch_button_ui(
         }
         crate::open_workspace::LaunchKind::Tui(tui) => mark_leading(tui.descriptor().mark),
     };
-    let tooltip = match (button.disabled_reason, path) {
-        (Some(reason), _) => reason.to_owned(),
-        (None, Some(path)) => {
-            let base = format!("Open {} in {}", button.kind.label(), path);
+    let label = button.kind.label();
+    let tooltip = |ui: &mut Ui| {
+        tooltip::begin(ui);
+        let title = match (button.disabled_reason, path) {
+            (None, Some(_)) => format!("Open {label}"),
+            _ => label.to_owned(),
+        };
+        tooltip::title(ui, &title, |ui, icon| match button.kind {
+            crate::open_workspace::LaunchKind::Terminal => {
+                let glyph = theme::IconGlyph::Terminal;
+                theme::paint_icon(ui.painter(), icon, glyph, theme::TEXT_SECONDARY);
+            }
+            crate::open_workspace::LaunchKind::Tui(tui) => {
+                tooltip::paint_mark(ui, icon, tui.descriptor().mark);
+            }
+        });
+        if let Some(reason) = button.disabled_reason {
+            tooltip::warning(ui, reason);
+        } else if let Some(path) = path {
+            tooltip::path(ui, path);
             if button.kind == crate::open_workspace::LaunchKind::Terminal {
-                format!("{base} (Cmd/Ctrl+Enter)")
-            } else {
-                base
+                tooltip::note(ui, "Cmd/Ctrl+Enter");
             }
         }
-        (None, None) => button.kind.label().to_owned(),
     };
     let action = theme::launch_action(
         row,
@@ -3060,7 +3171,7 @@ fn launch_button_ui(
         },
         height,
         button.enabled,
-        &tooltip,
+        tooltip,
     );
     if action.activated {
         *command = Some(ScreenCommand::Launch(button.kind));
@@ -3944,131 +4055,34 @@ impl TabTooltip {
     }
 }
 
-const TAB_TOOLTIP_WIDTH: f32 = 420.0;
-const TAB_TOOLTIP_ICON: f32 = 16.0;
-
 /// The tooltip of `member` of `tab`: the title beside the tab's own icon, then
 /// its status, folder, branch and SSH host, each with its mark and color.
 fn tab_tooltip_ui(ui: &mut Ui, tab: &WorkspaceTabInfo, member: TabMember) {
-    let tooltip = TabTooltip::new(tab, member);
-    ui.set_max_width(TAB_TOOLTIP_WIDTH);
-    ui.spacing_mut().item_spacing.y = 5.0;
+    let facts = TabTooltip::new(tab, member);
+    tooltip::begin(ui);
     let fill = ui.visuals().window_fill();
-    let bold = tooltip_bold_font(ui.ctx(), theme::TAB_SELECTED_FONT_SIZE);
-    let small = FontId::proportional(theme::BUTTON_SIZE);
-    let run = |text: &str, font: &FontId, color| {
-        (
-            text.to_owned(),
-            egui::TextFormat::simple(font.clone(), color),
-        )
-    };
-    tooltip_line(
-        ui,
-        vec![run(&tooltip.title, &bold, theme::TEXT_PRIMARY)],
-        |ui, icon| paint_member_leading(ui, icon, member, tab, theme::TEXT_SECONDARY, fill),
-    );
-    let mut facts = Vec::new();
-    if let Some(status) = tooltip.status {
-        let color = match status {
-            SessionActivity::Attention => theme::WARNING,
-            SessionActivity::Busy => theme::ACCENT,
-            SessionActivity::Idle => theme::TEXT_SECONDARY,
-        };
-        facts.push(run(status_word(status), &small, color));
+    tooltip::title(ui, &facts.title, |ui, icon| {
+        paint_member_leading(ui, icon, member, tab, theme::TEXT_SECONDARY, fill);
+    });
+    let status = facts.status.map(|status| (status, status_word(status)));
+    tooltip::status(ui, status, facts.note.as_deref());
+    if !facts.path.is_empty() {
+        tooltip::path(ui, &facts.path);
     }
-    if let Some(note) = &tooltip.note {
-        if !facts.is_empty() {
-            facts.push(run(" · ", &small, theme::TEXT_TERTIARY));
-        }
-        facts.push(run(note, &small, theme::TEXT_TERTIARY));
+    if let Some(branch) = &facts.branch {
+        tooltip::branch(ui, branch);
     }
-    if !facts.is_empty() {
-        tooltip_line(ui, facts, |ui, icon| {
-            if let Some(status) = tooltip.status {
-                paint_status_dot(ui, icon.center(), status, 1.0);
-            }
-        });
-    }
-    if !tooltip.path.is_empty() {
-        // The folder's own name stands out from what leads to it.
-        let name = tooltip
-            .path
-            .trim_end_matches(['/', '\\'])
-            .rfind(['/', '\\'])
-            .map_or(0, |separator| separator + 1);
-        let (parent, name) = tooltip.path.split_at(name);
+    if let Some((name, address)) = &facts.ssh {
+        let bold = tooltip::bold_font(ui.ctx(), theme::BUTTON_SIZE);
+        let small = FontId::proportional(theme::BUTTON_SIZE);
         let runs = vec![
-            run(parent, &small, theme::TEXT_TERTIARY),
-            run(name, &small, theme::TEXT_PRIMARY),
+            tooltip::run("SSH: ", &bold, theme::ACCENT),
+            tooltip::run(name, &bold, theme::TEXT_PRIMARY),
+            tooltip::run(&format!(" ({address})"), &small, theme::TEXT_TERTIARY),
         ];
-        tooltip_line(ui, runs, |ui, icon| {
-            let kind = made_explorer::EntryKind::Directory;
-            if let Some(folder) = crate::explorer_icons::resolve("", kind, false) {
-                crate::explorer_view::paint_entry_icon(ui, icon.center(), folder);
-            }
-        });
-    }
-    if let Some(branch) = &tooltip.branch {
-        tooltip_line(ui, vec![run(branch, &small, theme::INFO)], |ui, icon| {
-            theme::paint_icon(ui.painter(), icon, theme::IconGlyph::Branch, theme::INFO);
-        });
-    }
-    if let Some((name, address)) = &tooltip.ssh {
-        let bold = tooltip_bold_font(ui.ctx(), theme::BUTTON_SIZE);
-        let runs = vec![
-            run("SSH: ", &bold, theme::ACCENT),
-            run(name, &bold, theme::TEXT_PRIMARY),
-            run(&format!(" ({address})"), &small, theme::TEXT_TERTIARY),
-        ];
-        tooltip_line(ui, runs, |ui, icon| {
+        tooltip::line(ui, runs, |ui, icon| {
             theme::paint_icon(ui.painter(), icon, theme::IconGlyph::Servers, theme::ACCENT);
         });
-    }
-}
-
-/// One line of a tooltip: a mark in the icon column, then `runs`, wrapped
-/// beside it.
-fn tooltip_line(
-    ui: &mut Ui,
-    runs: Vec<(String, egui::TextFormat)>,
-    paint_mark: impl FnOnce(&Ui, egui::Rect),
-) {
-    const GAP: f32 = 8.0;
-    let left = TAB_TOOLTIP_ICON + GAP;
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = TAB_TOOLTIP_WIDTH - left;
-    for (text, format) in &runs {
-        job.append(text, 0.0, format.clone());
-    }
-    let text = job.text.clone();
-    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-    let first_row = galley.rows.first().map_or(0.0, |row| row.rect().height());
-    let size = egui::vec2(
-        left + galley.size().x,
-        galley.size().y.max(TAB_TOOLTIP_ICON),
-    );
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
-    // The mark is centered on the first row; a row lower than it is too.
-    let row = first_row.max(TAB_TOOLTIP_ICON);
-    let icon = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + TAB_TOOLTIP_ICON / 2.0, rect.top() + row / 2.0),
-        egui::Vec2::splat(TAB_TOOLTIP_ICON),
-    );
-    paint_mark(ui, icon);
-    ui.painter().galley(
-        egui::pos2(rect.left() + left, rect.top() + (row - first_row) / 2.0),
-        galley,
-        theme::TEXT_SECONDARY,
-    );
-}
-
-fn tooltip_bold_font(ctx: &egui::Context, size: f32) -> FontId {
-    let bold = crate::render::document_font(size, true, false);
-    if ctx.fonts(|fonts| fonts.families().contains(&bold.family)) {
-        bold
-    } else {
-        FontId::proportional(size)
     }
 }
 
@@ -7733,18 +7747,20 @@ impl Workbench {
             }
             return;
         }
-        let problem = self
-            .terminal
-            .as_ref()
-            .and_then(|terminal| self.resume_problem(&terminal.options().cwd));
-        if let Some(detail) = problem {
-            self.diag
-                .log_mut()
-                .record(crate::diagnostics::LogLevel::Error, detail.clone());
-            self.set_notice(detail);
-            return;
-        }
+        let folder = match self.resume_folder().transpose() {
+            Ok(folder) => folder,
+            Err(detail) => {
+                self.diag
+                    .log_mut()
+                    .record(crate::diagnostics::LogLevel::Error, detail.clone());
+                self.set_notice(detail);
+                return;
+            }
+        };
         if let Some(terminal) = self.terminal.as_mut() {
+            if let Some(folder) = folder {
+                terminal.set_launch_folder(folder);
+            }
             let label = self.terminal_target.program_label();
             match terminal.relaunch(&self.platform, self.diag.log_mut()) {
                 Ok(()) => self.set_notice(format!("{label} restarted.")),

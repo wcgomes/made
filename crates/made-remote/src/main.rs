@@ -213,8 +213,12 @@ fn frontend() -> io::Result<()> {
             // Refused here, before anything exists: the desktop then gets an
             // immediate failure instead of waiting for an endpoint.
             if resume.is_some()
-                && session_program(*target)
-                    .is_none_or(|program| check_resume(program, directory) != ResumeCheck::Ready)
+                && session_program(*target).is_none_or(|program| {
+                    !matches!(
+                        check_resume(program, directory),
+                        ResumeCheck::Ready | ResumeCheck::FolderMissing
+                    )
+                })
             {
                 return Err(fail());
             }
@@ -987,19 +991,16 @@ fn browse_session_list(list: &impl serde::Serialize) -> Vec<BrowseOperation> {
     replies
 }
 
-/// Whether a session of `program` can be resumed in `path` now.
+/// Whether a session of `program` can be resumed in `path` now. One whose
+/// folder is missing can: its program then starts in the home folder.
 fn check_resume(program: SessionProgram, path: &RemotePath) -> ResumeCheck {
-    match check_directory(path) {
-        DirectoryCheck::Directory { .. } => {}
-        DirectoryCheck::Missing | DirectoryCheck::NotDirectory => {
-            return ResumeCheck::FolderMissing
-        }
-        DirectoryCheck::Unreadable => return ResumeCheck::FolderUnreadable,
+    if session_executable(program, &Environment::current()).is_none() {
+        return ResumeCheck::ProgramMissing;
     }
-    if session_executable(program, &Environment::current()).is_some() {
-        ResumeCheck::Ready
-    } else {
-        ResumeCheck::ProgramMissing
+    match check_directory(path) {
+        DirectoryCheck::Directory { .. } => ResumeCheck::Ready,
+        DirectoryCheck::Missing | DirectoryCheck::NotDirectory => ResumeCheck::FolderMissing,
+        DirectoryCheck::Unreadable => ResumeCheck::FolderUnreadable,
     }
 }
 
@@ -1166,10 +1167,22 @@ fn daemon() -> io::Result<()> {
         &environment,
         &claude::spool_path(&runtime),
     );
+    // A pseudo-terminal whose folder is gone would start elsewhere without an
+    // error, so the home folder is chosen here.
+    let gone = resume.is_some()
+        && matches!(
+            check_directory(directory),
+            DirectoryCheck::Missing | DirectoryCheck::NotDirectory
+        );
+    let cwd = if gone {
+        convert(fs::canonicalize(&home).map_err(|_| made_remote::protocol::ErrorCode::Unavailable))?
+    } else {
+        convert(native(directory))?
+    };
     let launch = ChildLaunch {
         program,
         args,
-        cwd: convert(native(directory))?,
+        cwd,
         env: composed.launch,
     };
     let mut supervisor = convert(Supervisor::create(

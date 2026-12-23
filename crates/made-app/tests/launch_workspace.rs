@@ -1092,9 +1092,9 @@ fn a_running_session_is_attached_to_and_never_resumed() {
 
 #[cfg(unix)]
 #[test]
-fn a_session_whose_folder_is_gone_starts_nothing_and_uses_no_other_folder() {
+fn a_session_whose_folder_goes_right_before_the_start_resumes_from_the_home_folder() {
     if isolated_claude_launch(
-        "a_session_whose_folder_is_gone_starts_nothing_and_uses_no_other_folder",
+        "a_session_whose_folder_goes_right_before_the_start_resumes_from_the_home_folder",
     ) {
         return;
     }
@@ -1103,22 +1103,18 @@ fn a_session_whose_folder_is_gone_starts_nothing_and_uses_no_other_folder() {
     let api = first.join("api");
     fs::create_dir(&api).unwrap();
     let mut model = model_listing_sessions(&first, &api);
-    fs::remove_dir(&api).unwrap();
-    model.screen_open_session(1);
-    assert!(model.is_picker(), "the screen stays open");
-    assert!(!model.start_pending());
-    assert!(model.screen_launch_error().is_some());
-    assert_eq!(model.workspace_count(), 1);
-
-    // The folder goes away after the check, right before the start.
-    fs::create_dir(&api).unwrap();
     model.screen_open_session(1);
     fs::remove_dir(&api).unwrap();
     model.ensure_workbench();
     let workbench = model.workbench().unwrap();
+    assert_eq!(
+        workbench.terminal().unwrap().options().cwd,
+        made_platform::host_platform().home_dir().unwrap()
+    );
+    assert_eq!(workbench.explorer_root(), Some(api.as_path()));
     assert!(
-        workbench.terminal().is_none(),
-        "a session is never resumed in the fallback folder"
+        workbench.workspace_error().is_none(),
+        "the tab can follow a later navigation"
     );
     model.shutdown();
 }
@@ -1157,4 +1153,84 @@ fn the_picker_starts_in_the_users_home_wherever_the_process_was_started() {
     let launch = made_app::workspace::WorkspaceLaunch::waiting_for_picker();
     let start = launch.picker().expect("a picker").current_dir();
     assert_eq!(start.canonicalize().unwrap(), home.canonicalize().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_session_whose_folder_is_gone_resumes_from_the_home_folder() {
+    if isolated_claude_launch("a_session_whose_folder_is_gone_resumes_from_the_home_folder") {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let first = work.path().canonicalize().unwrap();
+    let gone = first.join("gone");
+    let home = made_platform::host_platform().home_dir().unwrap();
+    for (index, resume) in [
+        (0, "--conversation"),
+        (1, "--resume"),
+        (2, "resume"),
+        (3, "--resume"),
+        (4, "--session"),
+    ] {
+        let mut model = model_listing_sessions(&first, &gone);
+        model.screen_open_session(index);
+        assert_eq!(model.screen_launch_error(), None);
+        model.ensure_workbench();
+        assert_eq!(model.workspace_count(), 2, "{resume}: one new tab");
+        let workbench = model.workbench().unwrap();
+        let options = workbench.terminal().unwrap().options();
+        assert_eq!(options.cwd, home, "{resume}");
+        assert_eq!(options.args, [resume, &format!("session-{index}")]);
+        assert_eq!(workbench.explorer_root(), Some(gone.as_path()), "{resume}");
+        let shown = workbench.explorer().unwrap().root_error().unwrap();
+        assert!(shown.contains("This folder no longer exists"), "{shown}");
+        assert!(!gone.exists(), "{resume}: nothing is created");
+        model.shutdown();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shell_after_the_session_of_a_missing_folder_starts_in_the_home_folder() {
+    if isolated_claude_launch(
+        "a_shell_after_the_session_of_a_missing_folder_starts_in_the_home_folder",
+    ) {
+        return;
+    }
+    let home = made_platform::host_platform().home_dir().unwrap();
+    fs::write(home.join("bin/claude"), "#!/bin/sh\nexit 0\n").unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let first = work.path().canonicalize().unwrap();
+    let mut model = model_listing_sessions(&first, &first.join("gone"));
+    model.screen_open_session(1);
+    model.ensure_workbench();
+    let ctx = eframe::egui::Context::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let mut output = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            model.logic(&ui.ctx().clone());
+            model.ui(ui);
+        });
+        output.textures_delta.clear();
+        let workbench = model.workbench().unwrap();
+        let options = workbench.terminal().unwrap().options();
+        let canonical = home.canonicalize().unwrap();
+        if options.args.first().is_none_or(|arg| arg != "--resume")
+            && workbench
+                .explorer_root()
+                .and_then(|root| root.canonicalize().ok())
+                == Some(canonical)
+        {
+            assert_eq!(options.cwd, home);
+            assert_eq!(workbench.explorer().unwrap().root_error(), None);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:?}",
+            workbench.explorer_root()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    model.shutdown();
 }

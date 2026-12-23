@@ -123,6 +123,9 @@ pub struct WorkspaceProjection {
     pub source: RootSource,
     pub requested_root: Option<RemotePath>,
     pub root_state: Freshness,
+    /// The unavailable root is the folder of a resumed session, which was
+    /// already gone when the tab opened.
+    pub root_gone: bool,
     pub directories: HashMap<RemotePath, DirectoryProjection>,
     pub expanded: HashSet<RemotePath>,
     pub selected: Option<RemotePath>,
@@ -804,6 +807,11 @@ pub struct RemoteWorkspace {
     outbox: VecDeque<WireEnvelope>,
     projection: WorkspaceProjection,
     launch: RemotePath,
+    /// The launch folder was gone when the tab opened.
+    launch_missing: bool,
+    /// Where the program was started instead. Being there is not a navigation:
+    /// the root stays on the launch folder until another one is reported.
+    stand_in: Option<RemotePath>,
     selection: Option<RemotePath>,
     shell: Option<RemotePath>,
     shell_report: Option<RemotePath>,
@@ -1038,6 +1046,7 @@ impl RemoteWorkspace {
                 source: RootSource::Launch,
                 requested_root: None,
                 root_state: Freshness::Stale,
+                root_gone: false,
                 directories: HashMap::new(),
                 expanded: HashSet::new(),
                 selected: None,
@@ -1077,6 +1086,8 @@ impl RemoteWorkspace {
             link_on_wire: None,
             discards: DiscardJobs::default(),
             shell: None,
+            launch_missing: false,
+            stand_in: None,
             selection: None,
             shell_report: None,
             follow_request: None,
@@ -1138,6 +1149,15 @@ impl RemoteWorkspace {
     }
     pub fn identity(&self) -> &Identity {
         &self.identity
+    }
+    /// The launch folder is gone and the program starts in `stand_in`.
+    pub fn mark_launch_missing(&mut self, stand_in: Option<RemotePath>) {
+        self.launch_missing = true;
+        self.stand_in = stand_in;
+    }
+    #[cfg(test)]
+    pub(crate) fn missing_launch(&self) -> Option<Option<&RemotePath>> {
+        self.launch_missing.then_some(self.stand_in.as_ref())
     }
     pub fn root(&self) -> &RemotePath {
         &self.root
@@ -3962,7 +3982,23 @@ impl RemoteWorkspace {
         self.tui_released = None;
         Ok(id)
     }
-    fn candidate(&self) -> Result<(RemotePath, RootSource), ProtocolError> {
+    /// The folder that decides the root now. The stand-in counts only once the
+    /// program was somewhere else, or when it is an OpenCode session's own.
+    fn candidate(&mut self) -> Result<(RemotePath, RootSource), ProtocolError> {
+        let (path, source) = self.reported_candidate()?;
+        if self.stand_in.is_none() || path == self.launch {
+            return Ok((path, source));
+        }
+        if self.stand_in.as_ref() == Some(&path)
+            && follows_tui(source)
+            && source != RootSource::Session
+        {
+            return Ok((self.launch.clone(), RootSource::Launch));
+        }
+        self.stand_in = None;
+        Ok((path, source))
+    }
+    fn reported_candidate(&self) -> Result<(RemotePath, RootSource), ProtocolError> {
         if self.integration == IntegrationState::Connected {
             if let Some(snapshot) = &self.projection.sessions {
                 if snapshot.tabs_enabled {
@@ -4028,6 +4064,18 @@ impl RemoteWorkspace {
     }
     pub fn follow(&mut self) -> Result<(), ProtocolError> {
         match self.candidate() {
+            // Known to be gone: asking on every report would never end. A
+            // folder these three report is asked about once per report.
+            Ok((path, source))
+                if self.projection.root_gone
+                    && path == self.launch
+                    && !matches!(
+                        source,
+                        RootSource::Claude | RootSource::Antigravity | RootSource::Codex
+                    ) =>
+            {
+                self.projection.source = source;
+            }
             Ok((path, source)) => {
                 if path != self.root
                     || self.projection.root_state != Freshness::Current
@@ -4047,6 +4095,11 @@ impl RemoteWorkspace {
             }
         }
         Ok(())
+    }
+    /// Ask again for the folder that was gone.
+    pub fn retry_gone_root(&mut self) -> Result<(), ProtocolError> {
+        self.projection.root_gone = false;
+        self.follow()
     }
     /// Whether the last root transition completed (or none ran). A root that
     /// is still being selected is not yet the root the tab stands on.
@@ -4088,6 +4141,7 @@ impl RemoteWorkspace {
             snapshot.session = None;
         }
         self.codex_rejected = None;
+        self.stand_in = None;
         self.shell = Some(directory.clone());
         if self.projection.requested_root.as_ref() == Some(&directory) {
             // A transition is already taking the tab there.
@@ -4127,6 +4181,7 @@ impl RemoteWorkspace {
         self.projection.source = source;
         self.projection.requested_root = Some(path.clone());
         self.projection.root_state = Freshness::Loading;
+        self.projection.root_gone = false;
         let id = self.enqueue(
             Operation::RootSelect { path: path.clone() },
             Some(&path),
@@ -4235,6 +4290,7 @@ impl RemoteWorkspace {
         self.clear_grok();
         self.resnapshot = true;
         self.projection.root_state = Freshness::Loading;
+        self.projection.root_gone = false;
         let path = self.root.clone();
         self.enqueue(Operation::RootValidate { path }, None, Purpose::Resnapshot)?;
         Ok(())
@@ -4913,6 +4969,13 @@ impl RemoteWorkspace {
                 Purpose::Resnapshot => {
                     // The server never saw a root change that was lost.
                     self.lost_root = None;
+                    if self.launch_missing && self.root == self.launch {
+                        // It is back, but the server still guards the folder
+                        // the program was started in instead.
+                        self.resync = true;
+                        self.transition(path.clone(), RootSource::Launch)?;
+                        return Ok(());
+                    }
                     self.projection.root_state = Freshness::Current;
                     self.snapshot_root(purpose)?;
                 }
@@ -5237,6 +5300,19 @@ impl RemoteWorkspace {
                         self.follow_request = None;
                         if !self.select_next_root()? {
                             self.projection.root_state = Freshness::Unavailable(*code);
+                            self.projection.root_gone = self.launch_missing
+                                && *code == ErrorCode::Unavailable
+                                && matches!(
+                                    original,
+                                    Operation::RootSelect { path }
+                                    | Operation::RootValidate { path } if *path == self.launch
+                                );
+                            if self.projection.root_gone {
+                                // No snapshot of a root follows, but what the
+                                // program reports still moves the explorer.
+                                self.refresh_grok()?;
+                                self.refresh_sessions()?;
+                            }
                             self.check_reported_shell();
                         }
                     }
@@ -5367,7 +5443,10 @@ impl RemoteWorkspace {
                 }
                 if matches!(kind, GrokEventKind::SessionStart | GrokEventKind::Prompt) {
                     if let Some(cwd) = event.cwd {
-                        if self.grok_root.as_ref() != Some(&cwd) {
+                        // A folder that was gone may be back by now.
+                        let again = self.projection.root_gone && cwd == self.launch;
+                        if again || self.grok_root.as_ref() != Some(&cwd) {
+                            self.projection.root_gone &= !again;
                             self.grok_root = Some(cwd);
                             moved = true;
                         }

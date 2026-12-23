@@ -11897,10 +11897,12 @@ fn host_actions_button_and_context_menu_offer_edit_test_and_remove() {
     let rect = headless.response(actions).rect;
     assert!(rect.width() >= 24.0 && rect.height() >= 24.0, "{rect:?}");
     let host_tooltip = output_text(&headless.hover_until_text(host, "SSH host"));
-    assert!(
-        host_tooltip.contains("SSH host: prod, deploy@prod.example.org:2222"),
-        "{host_tooltip}"
-    );
+    for fact in ["prod", "SSH host · deploy@prod.example.org:2222"] {
+        assert!(
+            host_tooltip.lines().any(|line| line == fact),
+            "{fact}: {host_tooltip}"
+        );
+    }
 
     // Keyboard: Tab from the host reaches the ⋯ button; Enter opens the menu.
     headless.focus(host);
@@ -20199,7 +20201,7 @@ mod recent_sessions {
             assert!(!second.contains("main"), "{second}");
         }
         let mut headless = screen(temp.path(), SIZES[0], sessions(vec![long.clone()]));
-        let tooltip = output_text(&headless.hover_until_text(session_row_id(0), "Codex: "));
+        let tooltip = output_text(&headless.hover_until_text(session_row_id(0), &long.directory));
         assert!(tooltip.contains(&long.directory), "{tooltip}");
         assert!(
             tooltip.contains(long.branch.as_deref().unwrap()),
@@ -20468,7 +20470,8 @@ mod recent_sessions {
         )]));
         headless.render();
         headless.render();
-        let tooltip = output_text(&headless.hover_until_text(session_row_id(0), "Codex: "));
+        let tooltip =
+            output_text(&headless.hover_until_text(session_row_id(0), "Running outside Made"));
         assert!(tooltip.contains("Running outside Made"), "{tooltip}");
         // The keys cross the headings.
         headless.focus(session_list_id());
@@ -20504,21 +20507,21 @@ mod recent_sessions {
     }
 
     #[test]
-    fn a_double_click_opens_one_tab_and_a_missing_folder_none() {
-        if isolated("recent_sessions::a_double_click_opens_one_tab_and_a_missing_folder_none") {
+    fn a_double_click_opens_one_tab_and_an_unreadable_folder_none() {
+        if isolated("recent_sessions::a_double_click_opens_one_tab_and_an_unreadable_folder_none") {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
         let folder = fs::canonicalize(temp.path()).unwrap();
-        let mut gone = session(0, SessionProgram::OpenCode, "Gone");
-        gone.directory_state = DirectoryState::Missing;
+        let mut denied = session(0, SessionProgram::OpenCode, "Denied");
+        denied.directory_state = DirectoryState::Unreadable;
         let mut ready = session(1, SessionProgram::OpenCode, "Ready");
         ready.directory = folder.display().to_string();
-        let mut headless = screen(temp.path(), SIZES[0], sessions(vec![gone, ready]));
+        let mut headless = screen(temp.path(), SIZES[0], sessions(vec![denied, ready]));
         let row = headless.response(session_row_id(0)).rect;
         let shown = text_in_rect(&headless.render(), row);
         assert!(
-            shown.contains("Folder not found") && !shown.contains("main"),
+            shown.contains("Folder is not readable") && !shown.contains("main"),
             "{shown}"
         );
         headless.click(session_row_id(0));
@@ -20542,6 +20545,58 @@ mod recent_sessions {
         }
         for _ in 0..5 {
             headless.render();
+        }
+        assert_eq!(headless.model.workspace_count(), usize::from(cfg!(unix)));
+    }
+
+    #[test]
+    fn a_missing_folder_is_marked_in_a_row_that_still_opens() {
+        if isolated("recent_sessions::a_missing_folder_is_marked_in_a_row_that_still_opens") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut gone = session(0, SessionProgram::OpenCode, "Gone");
+        gone.directory = temp.path().join("gone").display().to_string();
+        gone.directory_state = DirectoryState::Missing;
+        let ready = session(1, SessionProgram::OpenCode, "Ready");
+        let mut headless = screen(temp.path(), SIZES[0], sessions(vec![gone, ready]));
+        let output = headless.render();
+        let color = |text: &str| {
+            *super::text_colors(&output, text, SIZES[0].1)
+                .first()
+                .unwrap_or_else(|| panic!("{text} is painted"))
+        };
+        // As strong as any other row; only the folder's line is in the warning
+        // color, and it says why in words too.
+        assert_eq!(color("Gone"), color("Ready"));
+        assert_eq!(color("Folder not found"), made_app::theme::WARNING);
+        // The glyph stands before those words, so the folders stay aligned.
+        let left = |text: &str| {
+            super::text_rects(&output, text, SIZES[0].1)
+                .first()
+                .unwrap_or_else(|| panic!("{text} is painted"))
+                .left()
+        };
+        assert_eq!(left("gone"), left("~/repos/made"));
+
+        // The tooltip tells one fact per line.
+        let shown = output_text(&headless.hover_until_text(session_row_id(0), "gone\n"));
+        let full = temp.path().join("gone").display().to_string();
+        for fact in ["Gone", "OpenCode", &full, "Folder not found", "main"] {
+            assert!(shown.lines().any(|line| line == fact), "{fact}: {shown}");
+        }
+        assert!(headless
+            .model
+            .screen_sessions()
+            .unwrap()
+            .row(0)
+            .unwrap()
+            .description()
+            .contains("Folder not found"));
+        headless.click(session_row_id(0));
+        // Only Unix has a stand-in `opencode` to start.
+        if cfg!(unix) {
+            headless.pump_until(|model| model.workspace_count() > 0);
         }
         assert_eq!(headless.model.workspace_count(), usize::from(cfg!(unix)));
     }

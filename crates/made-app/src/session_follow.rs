@@ -255,6 +255,13 @@ pub struct SessionFollowCoordinator {
     /// each with the directory it retains. A retained directory is kept while a
     /// higher-precedence holder owns the root so it can take over on release.
     holders: Vec<DirectoryHolder>,
+    /// Where the program of a session whose folder is gone was started. Being
+    /// there is not a navigation: the root stays on the missing folder until
+    /// another folder is reported.
+    stand_in: Option<PathBuf>,
+    /// The root is a session's folder that was gone. Once it is back, being
+    /// told of it installs it again although the path is the same.
+    root_missing: bool,
 }
 
 /// One directory-follow integration and the directory it retains.
@@ -328,6 +335,8 @@ impl SessionFollowCoordinator {
             fallback_cache: None,
             channel_owner: None,
             holders: Vec::new(),
+            stand_in: None,
+            root_missing: false,
         }
         .with_integrations(integrations::PRODUCT))
     }
@@ -360,7 +369,58 @@ impl SessionFollowCoordinator {
 
     /// Create a coordinator from a validated launch plan.
     pub fn from_launch_plan(plan: &LaunchPlan) -> Result<Self, FollowError> {
-        Self::new(plan.workspace.path(), plan.terminal_cwd())
+        let mut follow = Self::new(plan.workspace.path(), plan.terminal_cwd())?;
+        if let Some(stand_in) = &plan.stand_in {
+            follow.current_root.clone_from(&plan.explorer_root);
+            follow.hold_stand_in(&plan.explorer_root, stand_in);
+        }
+        Ok(follow)
+    }
+
+    /// The program starts in `stand_in` because `folder`, its session's own,
+    /// is gone. The root goes to `folder`; whether it was elsewhere.
+    pub(crate) fn hold_stand_in(&mut self, folder: &Path, stand_in: &Path) -> bool {
+        self.stand_in = usable_directory(stand_in).ok();
+        self.launch_workspace = Some(folder.to_path_buf());
+        self.terminal_cwd = None;
+        self.fallback_cache = None;
+        for holder in &mut self.holders {
+            holder.directory = None;
+        }
+        let switched = self.move_root(folder);
+        self.root_missing = true;
+        switched
+    }
+
+    /// Make `root` the root. Whether that changes anything: another path, or
+    /// a folder that was gone and is back.
+    fn move_root(&mut self, root: &Path) -> bool {
+        let switched =
+            root != self.current_root || (self.root_missing && is_usable_directory(root));
+        if switched {
+            self.root_missing = false;
+            self.generation.advance();
+            self.current_root = root.to_path_buf();
+        }
+        switched
+    }
+
+    /// The program that was started in the stand-in folder ended and a shell
+    /// takes its place there, so the root goes to the shell's folder. `None`
+    /// when the root was not waiting for a navigation.
+    pub(crate) fn leave_stand_in(&mut self) -> Option<SessionFollowOutcome> {
+        self.stand_in.take()?;
+        Some(self.release_to_fallback(SessionFollowUpdate::NoActiveSession))
+    }
+
+    /// Whether `canonical` is only where the program was started. Any other
+    /// folder is a navigation, after which every folder is followed.
+    fn is_stand_in(&mut self, canonical: &Path) -> bool {
+        if self.stand_in.as_deref() == Some(canonical) {
+            return true;
+        }
+        self.stand_in = None;
+        false
     }
 
     /// Current explorer root. Always a usable directory unless it was removed
@@ -572,6 +632,9 @@ impl SessionFollowCoordinator {
     /// until explicitly released.
     pub fn follow_shell_cwd(&mut self, cwd: &Path) -> Result<SessionFollowOutcome, WorkspaceError> {
         let canonical = usable_directory(cwd)?;
+        if self.is_stand_in(&canonical) {
+            return Ok(self.outcome(SessionFollowUpdate::NoActiveSession, false));
+        }
         self.fallback_cache = None;
         self.terminal_cwd = Some(canonical);
         if self.active_session.is_some() {
@@ -655,15 +718,17 @@ impl SessionFollowCoordinator {
                 ),
             };
         };
+        if self.is_stand_in(&canonical) {
+            return self.outcome(
+                blocked_update.unwrap_or(SessionFollowUpdate::NoActiveSession),
+                false,
+            );
+        }
         self.holders[index].directory = Some(canonical.clone());
         if let Some(update) = blocked_update {
             return self.outcome(update, false);
         }
-        let switched = canonical != self.current_root;
-        if switched {
-            self.generation.advance();
-            self.current_root = canonical;
-        }
+        let switched = self.move_root(&canonical);
         self.outcome(SessionFollowUpdate::NoActiveSession, switched)
     }
 
@@ -688,11 +753,7 @@ impl SessionFollowCoordinator {
             .find(|path| is_usable_directory(path))
             .cloned()
         {
-            let switched = held != self.current_root;
-            if switched {
-                self.generation.advance();
-                self.current_root = held;
-            }
+            let switched = self.move_root(&held);
             return self.outcome(update, switched);
         }
         let root = match &self.fallback_cache {
@@ -707,11 +768,7 @@ impl SessionFollowCoordinator {
                 root
             }
         };
-        let switched = root != self.current_root;
-        if switched {
-            self.generation.advance();
-            self.current_root = root;
-        }
+        let switched = self.move_root(&root);
         self.outcome(update, switched)
     }
 
@@ -803,14 +860,11 @@ impl SessionFollowCoordinator {
 
         match self.validate_directory(&requested) {
             Ok(canonical) => {
+                self.stand_in = None;
                 self.unavailable = None;
                 followed.canonical_directory = Some(canonical.clone());
                 followed.available = true;
-                let switched = canonical != self.current_root;
-                if switched {
-                    self.generation.advance();
-                    self.current_root = canonical.clone();
-                }
+                let switched = self.move_root(&canonical);
                 self.last_known_active_root = Some(canonical);
                 self.active_session = Some(followed);
                 self.outcome(SessionFollowUpdate::ActiveSession, switched)
@@ -852,16 +906,13 @@ impl SessionFollowCoordinator {
         self.active_session = None;
         self.unavailable = None;
         self.directory_check = None;
-        let switched = canonical != self.current_root;
-        if switched {
-            self.generation.advance();
-            self.current_root = canonical;
-        }
+        let switched = self.move_root(&canonical);
         self.outcome(SessionFollowUpdate::ViewDirectory, switched)
     }
 
     fn record_view_directory(&mut self, requested: &Path) {
         match self.validate_view_directory(requested) {
+            Ok(canonical) if self.is_stand_in(&canonical) => self.view_directory = None,
             Ok(canonical) => {
                 self.view_directory = Some(FollowedViewDirectory {
                     requested: requested.to_path_buf(),

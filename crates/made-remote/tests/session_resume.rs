@@ -248,20 +248,88 @@ fn a_reattach_keeps_the_resumed_program_and_never_starts_it_again() {
 }
 
 #[test]
-fn a_resume_without_its_folder_or_program_fails_at_once_and_starts_nothing() {
+fn a_resume_without_its_program_fails_at_once_and_starts_nothing() {
     let host = Host::new(&["claude"]);
-    let missing_program = open(&host, LaunchTarget::Codex);
-    let mut missing_folder = open(&host, LaunchTarget::Claude);
-    if let Operation::Open { directory, .. } = &mut missing_folder {
+    let mut without_both = open(&host, LaunchTarget::Codex);
+    if let Operation::Open { directory, .. } = &mut without_both {
         *directory = remote(&host.home.join("gone"));
     }
-    for first in [missing_program, missing_folder] {
+    for first in [open(&host, LaunchTarget::Codex), without_both] {
         let started = Instant::now();
         let mut tab = Tab::start(&host, &identity(), first);
         assert!(!tab.child.wait().unwrap().success());
         assert!(started.elapsed() < Duration::from_secs(20));
     }
     assert!(host.starts().is_empty());
+}
+
+#[test]
+fn a_session_whose_folder_is_gone_starts_in_the_home_folder() {
+    let host = Host::new(&["claude"]);
+    // One that ends at once, so a shell can take its place.
+    fs::write(
+        host.home.join("bin/claude"),
+        "#!/bin/sh\necho \"$(pwd)|$*\" >> \"$HOME/starts\"\n",
+    )
+    .unwrap();
+    let gone = remote(&host.home.join("gone"));
+    let mut identity = identity();
+    let mut first = open(&host, LaunchTarget::Claude);
+    if let Operation::Open { directory, .. } = &mut first {
+        *directory = gone.clone();
+    }
+    let mut tab = Tab::start(&host, &identity, first);
+    tab.until(|operation| matches!(operation, Operation::TerminalOutput { done: true, .. }));
+    tab.until(|operation| matches!(operation, Operation::TerminalExit { .. }));
+    assert_eq!(
+        host.starts(),
+        [format!("{}|--resume {SESSION}", host.home.display())]
+    );
+    assert!(!host.home.join("gone").exists(), "nothing is created");
+
+    let mut request = 1;
+    let mut ask = |tab: &mut Tab, identity: &Identity, operation| {
+        request += 1;
+        write_envelope(
+            &mut tab.stdin,
+            &WireEnvelope::new(identity.clone(), request, operation),
+        )
+        .unwrap();
+    };
+    // The missing folder is said to be gone, and another one can be selected.
+    ask(
+        &mut tab,
+        &identity,
+        Operation::RootSelect { path: gone.clone() },
+    );
+    tab.until(|operation| {
+        matches!(
+            operation,
+            Operation::Error {
+                code: ErrorCode::Unavailable
+            }
+        )
+    });
+    let work = remote(&host.work);
+    ask(
+        &mut tab,
+        &identity,
+        Operation::RootSelect { path: work.clone() },
+    );
+    tab.until(|operation| matches!(operation, Operation::RootResult { path, .. } if *path == work));
+    identity.generation += 1;
+
+    ask(
+        &mut tab,
+        &identity,
+        Operation::StartShell {
+            directory: gone.clone(),
+            fallback: gone,
+        },
+    );
+    let home = remote(&host.home);
+    tab.until(|operation| matches!(operation, Operation::ShellStarted { path } if *path == home));
+    tab.close(&identity);
 }
 
 #[test]
@@ -284,6 +352,11 @@ fn the_resume_check_names_what_is_missing_and_starts_nothing() {
         (
             SessionProgram::Codex,
             host.work.clone(),
+            ResumeCheck::ProgramMissing,
+        ),
+        (
+            SessionProgram::Codex,
+            host.home.join("gone"),
             ResumeCheck::ProgramMissing,
         ),
     ];

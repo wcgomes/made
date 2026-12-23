@@ -10591,3 +10591,201 @@ mod document_on_a_server {
         bench.tab.close();
     }
 }
+
+/// Like [`settle_with_grok`], on a server where `/project` is gone.
+fn settle_without_project(
+    workspace: &mut RemoteWorkspace,
+    snapshot: &made_bridge::state::SessionSnapshot,
+    grok: &GrokSessionSnapshot,
+) -> Vec<Operation> {
+    let mut observed = Vec::new();
+    for _ in 0..100 {
+        let Some(request) = workspace.next_command() else {
+            return observed;
+        };
+        observed.push(request.operation.clone());
+        let operation = match &request.operation {
+            Operation::RootValidate { path: asked } | Operation::RootSelect { path: asked }
+                if *asked == path("/project") =>
+            {
+                Operation::Error {
+                    code: ErrorCode::Unavailable,
+                }
+            }
+            Operation::RootSelect { path } => Operation::RootResult {
+                requested: path.clone(),
+                path: path.clone(),
+                generation: request.identity.generation + 1,
+            },
+            Operation::List { path } => Operation::Listed {
+                path: path.clone(),
+                entries: vec![],
+                truncated: false,
+                done: true,
+            },
+            Operation::GitRead { .. } => Operation::Error {
+                code: ErrorCode::Unavailable,
+            },
+            Operation::SessionState => Operation::SessionSnapshot {
+                snapshot: snapshot.clone(),
+            },
+            Operation::GrokState => Operation::GrokSnapshot {
+                snapshot: grok.clone(),
+            },
+            Operation::Watch { path } => Operation::Changed { path: path.clone() },
+            Operation::Cancel { .. } => continue,
+            other => panic!("unexpected remote verb {other:?}"),
+        };
+        workspace.accept(reply(&request, operation)).unwrap();
+    }
+    panic!("unbounded command feedback")
+}
+
+/// A tab opened for a session whose folder is gone, after its first snapshot.
+fn model_without_folder(
+    snapshot: &made_bridge::state::SessionSnapshot,
+    grok: &GrokSessionSnapshot,
+) -> RemoteWorkspace {
+    let mut workspace = model(1);
+    workspace.mark_launch_missing(Some(path("/home/me")));
+    workspace.mark_attached().unwrap();
+    workspace.begin_resnapshot().unwrap();
+    let asked = settle_without_project(&mut workspace, snapshot, grok);
+    // What moves the explorer later is asked for although there is no root.
+    assert!(asked.contains(&Operation::GrokState));
+    assert!(asked.contains(&Operation::SessionState));
+    assert_gone(&workspace);
+    workspace
+}
+
+fn assert_gone(workspace: &RemoteWorkspace) {
+    let projection = workspace.projection();
+    assert!(projection.root_gone);
+    assert_eq!(
+        projection.root_state,
+        Freshness::Unavailable(ErrorCode::Unavailable)
+    );
+    assert_eq!(workspace.root(), &path("/project"));
+}
+
+#[test]
+fn a_missing_session_folder_stays_until_the_program_goes_elsewhere() {
+    let grok = grok_snapshot(1, true, vec![]);
+    let quiet = empty_snapshot(1);
+    let mut workspace = model_without_folder(&quiet, &grok);
+    // The home folder is only where the program was started.
+    workspace.set_claude_root(Some(path("/home/me"))).unwrap();
+    settle_without_project(&mut workspace, &quiet, &grok);
+    assert_gone(&workspace);
+
+    for next in ["/elsewhere", "/home/me"] {
+        workspace.set_claude_root(Some(path(next))).unwrap();
+        settle_without_project(&mut workspace, &quiet, &grok);
+        assert_eq!(workspace.root(), &path(next));
+        assert_eq!(workspace.projection().root_state, Freshness::Current);
+    }
+}
+
+#[test]
+fn sessions_known_at_attach_move_the_explorer_off_a_missing_folder() {
+    let nothing = grok_snapshot(1, true, vec![]);
+    // An OpenCode or Grok session that is itself in the missing folder ends.
+    let own = active_snapshot(1, "/project");
+    let mut workspace = model_without_folder(&own, &nothing);
+    workspace.refresh_sessions().unwrap();
+    settle_without_project(&mut workspace, &active_snapshot(2, "/other"), &nothing);
+    assert_eq!(workspace.root(), &path("/other"));
+
+    let session = |folder| {
+        grok_snapshot(
+            1,
+            true,
+            vec![grok_session("g", Some(folder), 1, GrokActivity::Idle)],
+        )
+    };
+    let quiet = empty_snapshot(1);
+    model_without_folder(&quiet, &session("/project"));
+    let mut workspace = model(1);
+    workspace.mark_launch_missing(Some(path("/home/me")));
+    workspace.mark_attached().unwrap();
+    workspace.begin_resnapshot().unwrap();
+    settle_without_project(&mut workspace, &quiet, &session("/other"));
+    assert_eq!(workspace.root(), &path("/other"));
+}
+
+#[test]
+fn a_folder_that_came_back_is_selected_on_retry_and_on_reattach() {
+    let grok = grok_snapshot(1, true, vec![]);
+    let quiet = empty_snapshot(1);
+    let mut workspace = model_without_folder(&quiet, &grok);
+    workspace.retry_gone_root().unwrap();
+    settle_with_grok(&mut workspace, Some(&quiet), Some(&grok));
+    assert_eq!(workspace.root(), &path("/project"));
+    assert_eq!(workspace.projection().root_state, Freshness::Current);
+
+    let mut workspace = model_without_folder(&quiet, &grok);
+    workspace.disconnect();
+    workspace.reattach(2).unwrap();
+    let asked = settle_with_grok(&mut workspace, Some(&quiet), Some(&grok));
+    // The server guards the home folder until this one is selected.
+    assert!(asked.iter().any(|request| matches!(
+        &request.operation,
+        Operation::RootSelect { path: selected } if *selected == path("/project")
+    )));
+    assert_eq!(workspace.projection().root_state, Freshness::Current);
+}
+
+#[test]
+fn a_shell_after_the_program_takes_the_explorer_to_its_folder() {
+    let grok = grok_snapshot(1, true, vec![]);
+    let quiet = empty_snapshot(1);
+    let mut workspace = model_without_folder(&quiet, &grok);
+    let left = workspace.tui_exit_directory(std::time::Instant::now());
+    workspace.release_tui_follow(left).unwrap();
+    settle_without_project(&mut workspace, &quiet, &grok);
+    let identity = workspace.identity().clone();
+    workspace
+        .report_shell_cwd(&identity, path("/home/me"))
+        .unwrap();
+    for _ in 0..20 {
+        let Some(request) = workspace.next_command() else {
+            break;
+        };
+        let answer = match &request.operation {
+            Operation::RootValidate { path } => Operation::RootResult {
+                requested: path.clone(),
+                path: path.clone(),
+                generation: request.identity.generation,
+            },
+            Operation::RootSelect { path } => Operation::RootResult {
+                requested: path.clone(),
+                path: path.clone(),
+                generation: request.identity.generation + 1,
+            },
+            _ => continue,
+        };
+        workspace.accept(reply(&request, answer)).unwrap();
+    }
+    assert_eq!(workspace.root(), &path("/home/me"));
+}
+
+#[test]
+fn a_program_that_enters_the_folder_again_brings_it_back() {
+    let grok = grok_snapshot(1, true, vec![]);
+    let quiet = empty_snapshot(1);
+    // Still gone: asked about once for the report, and it stays gone.
+    let mut workspace = model_without_folder(&quiet, &grok);
+    workspace.set_claude_root(Some(path("/home/me"))).unwrap();
+    workspace.set_claude_root(Some(path("/project"))).unwrap();
+    settle_without_project(&mut workspace, &quiet, &grok);
+    assert_gone(&workspace);
+    workspace.set_claude_root(Some(path("/project"))).unwrap();
+    assert!(workspace.next_command().is_none());
+
+    let mut workspace = model_without_folder(&quiet, &grok);
+    workspace.set_claude_root(Some(path("/home/me"))).unwrap();
+    workspace.set_claude_root(Some(path("/project"))).unwrap();
+    settle_with_grok(&mut workspace, Some(&quiet), Some(&grok));
+    assert_eq!(workspace.root(), &path("/project"));
+    assert_eq!(workspace.projection().root_state, Freshness::Current);
+}
