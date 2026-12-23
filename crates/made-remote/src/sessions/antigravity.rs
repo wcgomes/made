@@ -1,58 +1,47 @@
 //! Antigravity CLI: the summary table of its conversations, and the small
 //! annotation file that tells an archived one.
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::types::{Type, ValueRef};
+use rusqlite::Row;
 use url::Url;
 
-use super::sqlite::{data_root, parse_time, read_database, read_small, text, valid_id};
+use super::sqlite::{data_root, parse_time, read_database, read_small, text, valid_id, whole_time};
 use super::{FoundSession, FoundSessions, ReadContext, SourceFailure};
 
-/// Largest annotation file read.
-const MAX_ANNOTATION_BYTES: u64 = 64 * 1024;
-/// Whole numbers from here on are milliseconds, below it seconds.
-const FIRST_MILLISECONDS: i64 = 100_000_000_000;
+/// Largest annotation file, or list of folders, read.
+pub(super) const MAX_ANNOTATION_BYTES: u64 = 64 * 1024;
+/// The database of the conversations.
+pub(super) const DATABASE: &str = "conversation_summaries.db";
+
+/// The folder of the program's data.
+pub(super) fn directory(context: &ReadContext) -> PathBuf {
+    context.home.join(".gemini").join("antigravity-cli")
+}
+
+/// SQL for the columns [`decode`] takes, which come first in a query.
+pub(super) fn columns() -> String {
+    format!(
+        "conversation_id, {title}, {preview},
+         coalesce(nullif(workspace_uris, ''), '[]'), last_modified_time",
+        title = text("title"),
+        preview = text("preview"),
+    )
+}
 
 pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure> {
-    let directory = context.home.join(".gemini").join("antigravity-cli");
+    let directory = directory(context);
     let query = format!(
-        "SELECT conversation_id, {title}, {preview}, workspace_uris, last_modified_time
+        "SELECT {columns}
          FROM conversation_summaries
          WHERE coalesce(parent_conversation_id, '') = '' AND killed IS NOT 1
            AND octet_length(workspace_uris) <= {MAX_ANNOTATION_BYTES} AND {valid_id}
          ORDER BY last_modified_time DESC",
-        title = text("title"),
-        preview = text("preview"),
+        columns = columns(),
         valid_id = valid_id("conversation_id"),
     );
-    let name = "conversation_summaries.db";
-    let rows = read_database(context, &directory, name, &[&query], |row| {
-        let updated_ms = match row.get_ref(4)? {
-            ValueRef::Integer(time) if time >= FIRST_MILLISECONDS => Some(time),
-            ValueRef::Integer(time) => time.checked_mul(1000),
-            ValueRef::Text(time) => std::str::from_utf8(time).ok().and_then(parse_time),
-            _ => None,
-        };
-        let unknown = |column, name: &str, kind| {
-            rusqlite::Error::InvalidColumnType(column, name.to_owned(), kind)
-        };
-        let uris: String = row.get(3)?;
-        let uris: Vec<String> =
-            serde_json::from_str(&uris).map_err(|_| unknown(3, "workspace_uris", Type::Text))?;
-        Ok(FoundSession {
-            id: row.get(0)?,
-            title: row.get(1)?,
-            label: row.get(2)?,
-            // One without a folder is left out below.
-            directory: first_folder(&uris).unwrap_or_default(),
-            branch: None,
-            created_ms: None,
-            updated_ms: updated_ms.ok_or_else(|| {
-                unknown(4, "last_modified_time", row.get_ref_unwrap(4).data_type())
-            })?,
-        })
-    })?;
+    let rows = read_database(context, &directory, DATABASE, &[&query], decode)?;
     let Some(root) = data_root(&directory)? else {
         return Ok(FoundSessions::default());
     };
@@ -60,13 +49,39 @@ pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure
         more: rows.more,
         ..FoundSessions::default()
     };
-    for session in rows.sessions {
+    for session in rows.newest_first() {
         context.check_time()?;
         if !archived(&root, &session.id) && !found.add(session) {
             break;
         }
     }
     Ok(found)
+}
+
+/// The conversation of a row that starts with [`columns`]. One without a
+/// folder has an empty one, which cannot be listed.
+pub(super) fn decode(row: &Row) -> rusqlite::Result<FoundSession> {
+    let updated_ms = match row.get_ref(4)? {
+        ValueRef::Integer(time) => whole_time(time),
+        ValueRef::Text(time) => std::str::from_utf8(time).ok().and_then(parse_time),
+        _ => None,
+    };
+    let unknown = |column, name: &str, kind| {
+        rusqlite::Error::InvalidColumnType(column, name.to_owned(), kind)
+    };
+    let uris: String = row.get(3)?;
+    let uris: Vec<String> =
+        serde_json::from_str(&uris).map_err(|_| unknown(3, "workspace_uris", Type::Text))?;
+    Ok(FoundSession {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        label: row.get(2)?,
+        directory: first_folder(&uris).unwrap_or_default(),
+        branch: None,
+        created_ms: None,
+        updated_ms: updated_ms
+            .ok_or_else(|| unknown(4, "last_modified_time", row.get_ref_unwrap(4).data_type()))?,
+    })
 }
 
 /// The folder of the first `file:` entry.

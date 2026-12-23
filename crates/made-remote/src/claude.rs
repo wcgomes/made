@@ -1644,7 +1644,9 @@ impl WorkerShared {
         }
         let started_ms = now_ms();
         note_access(claude);
-        let Some(bytes) = run_with_timeout(claude, &["agents", "--json"], RUN_TIMEOUT, &|| {
+        let mut command = Command::new(claude);
+        command.args(["agents", "--json"]);
+        let Ok(bytes) = run_with_timeout(command, RUN_TIMEOUT, &|| {
             self.stopped() && !self.others_waiting()
         }) else {
             return;
@@ -1710,35 +1712,44 @@ fn take_due(due: &mut Vec<Instant>, now: Instant) {
     due.drain(..count);
 }
 
-/// Standard output of a successful run of `program`, or `None` when it fails
-/// to start, exits unsuccessfully, outlives `timeout` or `stop` answers yes.
+/// Why a run gave no output to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunFailure {
+    /// It ended by itself without success.
+    Refused,
+    /// It outlived its time limit, or was asked to stop.
+    Stopped,
+    /// It did not start, or failed after it wrote more than is read.
+    Unusable,
+}
+
+/// Standard output of a successful run of `command`, which gets no input and
+/// is ended when it outlives `timeout` or `stop` answers yes.
 /// The run leads its own process group, which is killed with it on timeout or
 /// stop, and what is left of it when the output pipe is still held open after
 /// the run exits. What the run wrote before it exited is its whole output,
 /// held pipe or not; only where the end of file is awaited (see [`ChildPipe`])
 /// an output not complete shortly after the exit is dropped.
-fn run_with_timeout(
-    program: &Path,
-    args: &[&str],
+pub(crate) fn run_with_timeout(
+    mut command: Command,
     timeout: Duration,
     stop: &dyn Fn() -> bool,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, RunFailure> {
     let deadline = Instant::now() + timeout;
-    let mut command = Command::new(program);
     command
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     made_platform::own_process_group(&mut command);
-    let mut child = command.spawn().ok()?;
+    made_platform::hide_console_window(&mut command);
+    let mut child = command.spawn().map_err(|_| RunFailure::Unusable)?;
     let pipe = child
         .stdout
         .take()
         .and_then(|stdout| ChildPipe::stdout(stdout).ok());
     let Some(pipe) = pipe else {
         made_platform::kill_child_and_group(&mut child);
-        return None;
+        return Err(RunFailure::Unusable);
     };
     let mut output = Output {
         pipe: Some(pipe),
@@ -1763,7 +1774,7 @@ fn run_with_timeout(
     };
     let Some(status) = status else {
         made_platform::kill_child_and_group(&mut child);
-        return None;
+        return Err(RunFailure::Stopped);
     };
     // Everything the run wrote before it exited is in the pipe by now. Take it
     // without waiting for an end of file where that is not needed: a process
@@ -1779,7 +1790,16 @@ fn run_with_timeout(
     if output.open() {
         made_platform::kill_reaped_child_group(child.id());
     }
-    (read && output.settled() && status.success()).then_some(output.bytes)
+    if !read || !output.settled() {
+        Err(RunFailure::Unusable)
+    } else if status.success() {
+        Ok(output.bytes)
+    } else if output.pipe.is_none() {
+        // The closed pipe ended it.
+        Err(RunFailure::Unusable)
+    } else {
+        Err(RunFailure::Refused)
+    }
 }
 
 /// The standard output of one run, read by the polling loop of

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use made_platform::Environment;
 use made_remote::sessions::{
-    delete_session, read_sessions, read_sessions_within, DirectoryState, SessionDeletion,
+    self, read_sessions, read_sessions_within, DeletionStart, DirectoryState, SessionDeletion,
     SessionList, SessionProgram, SessionRecord, SourceFailure, MAX_SESSIONS, SOURCE_DEADLINE,
 };
 use rusqlite::{params, Connection};
@@ -270,6 +270,17 @@ fn grok_session(root: &Path, id: &str, minutes: i64, cwd: &str, changes: Value) 
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, summary.to_string()).unwrap();
     set_modified(&path, minutes);
+}
+
+/// Delete a session that nothing is known to run.
+fn delete_session(
+    program: SessionProgram,
+    id: &str,
+    executable: Option<&Path>,
+    environment: &Environment,
+) -> SessionDeletion {
+    let start = DeletionStart::Inactive;
+    sessions::delete_session(program, id, start, executable, environment)
 }
 
 /// Every file below `root` with its content.
@@ -1676,7 +1687,7 @@ fn the_other_programs_run_their_own_deletion() {
     let script = |code: i32| {
         // Reading ends at once: nothing is there to answer.
         let text = format!(
-            "#!/bin/sh\ncat\necho \"$PWD|$#|$*|$GIVEN|$PATH\" >> \"$HOME/runs\"\necho {MARKER}\nexit {code}\n"
+            "#!/bin/sh\n[ \"$*\" = 'service status' ] && exec echo stopped\ncat\necho \"$PWD|$#|$*|$GIVEN|$PATH\" >> \"$HOME/runs\"\necho {MARKER}\nexit {code}\n"
         );
         fs::write(&program, text).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();

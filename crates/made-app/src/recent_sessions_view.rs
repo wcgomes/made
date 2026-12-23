@@ -1,5 +1,6 @@
 //! The sessions side of the Open workspace screen: a header with the filter
-//! and Refresh, one row per stored session, and the quiet lines under them.
+//! and Refresh, one row per active and per stored session, and the quiet lines
+//! under them.
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Sense, Stroke, Ui, UiBuilder,
@@ -10,9 +11,12 @@ use crate::app::{AppModel, SessionDelete};
 use crate::git_discard_view::{
     armed_row_button, fade_row_glyph, row_button, row_button_reveal, RowButton,
 };
-use crate::recent_sessions::{age_text, now_ms, RecentSessions, SessionRow};
+use made_remote::sessions::ActiveStatus;
+
+use crate::recent_sessions::{age_text, now_ms, RecentSessions, SessionRow, HEADING_ROWS};
+use crate::session_map::SessionActivity;
 use crate::theme::{self, IconGlyph, Layout, MenuLeading};
-use crate::ui::{mark_leading, middle_ellipsized, picker_control_id};
+use crate::ui::{mark_leading, middle_ellipsized, paint_status_dot, picker_control_id};
 
 /// Widest the filter field grows.
 const FILTER_WIDTH: f32 = 200.0;
@@ -209,7 +213,11 @@ fn header_ui(
     let title = ui.painter().text(
         egui::pos2(inner.left(), inner.center().y),
         Align2::LEFT_CENTER,
-        "Recent sessions",
+        if sessions.has_active() {
+            "Sessions"
+        } else {
+            "Recent sessions"
+        },
         FontId::proportional(theme::BODY_SIZE),
         theme::TEXT_PRIMARY,
     );
@@ -364,6 +372,10 @@ fn list_ui(
     states: RowStates<'_>,
     output: &mut SessionsOutput,
 ) {
+    let pointed = ui
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|at| rect.contains(at));
+    sessions.hold(pointed);
     if sessions.is_empty() || rect.height() < 1.0 {
         // No list to give the keyboard back to, now or later.
         states.delete.restore_focus = false;
@@ -388,7 +400,12 @@ fn list_ui(
     if std::mem::take(&mut states.delete.restore_focus) || response.clicked() {
         response.request_focus();
     }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::List, true, "Recent sessions"));
+    let name = if sessions.has_active() {
+        "Sessions"
+    } else {
+        "Recent sessions"
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::List, true, name));
     if response.has_focus() && sessions.selection().is_none() {
         // The fill of the selected row is what shows the keyboard is here.
         sessions.select(0);
@@ -400,19 +417,29 @@ fn list_ui(
 
     let truncated = sessions.truncated_text();
     let rows = sessions.len();
-    let content = rows as f32 * row_height + truncated.as_ref().map_or(0.0, |_| QUIET_LINE);
+    let end = sessions.row_position(rows) * row_height;
+    let note = sessions.recent_note();
+    let quiet = truncated.as_deref().or(note);
+    let content = end + quiet.map_or(0.0, |_| QUIET_LINE);
     let mut offset = sessions
         .take_scroll_jump()
         .map(|position| position * row_height);
     if let Some(row) = sessions.take_reveal() {
         let at = offset.unwrap_or(sessions.scroll_position() * row_height);
-        let top = row as f32 * row_height;
-        // The last row brings the line under it along.
+        let row_top = sessions.row_position(row) * row_height;
         let bottom = if row + 1 == rows {
+            // The last row brings the line under it along.
             content
         } else {
-            top + row_height
+            row_top + row_height
         };
+        // The first row of a section brings its heading along.
+        let top = if row == 0 || row == sessions.active_len() {
+            row_top - HEADING_ROWS * row_height
+        } else {
+            row_top
+        }
+        .max(0.0);
         offset = Some(at.min(top).max(bottom - rect.height()));
     }
     let mut scroll = egui::ScrollArea::vertical()
@@ -432,20 +459,32 @@ fn list_ui(
         ui.set_height(content);
         let origin = ui.max_rect().min;
         let width = ui.available_width();
-        let first = (viewport.top() / row_height).max(0.0) as usize;
+        // Two rows more than fit cover the headings above the first one.
+        let first = ((viewport.top() / row_height).max(0.0) as usize).saturating_sub(2);
         let last = ((viewport.bottom() / row_height).ceil().max(0.0) as usize).min(rows);
+        for (text, position) in ["Active sessions", "Recent sessions"]
+            .into_iter()
+            .zip(sessions.headings())
+        {
+            if let Some(position) = position {
+                let top = origin.y + position * row_height;
+                heading_ui(ui, origin.x, top, row_height, width, text);
+            }
+        }
         let selection = sessions.selection();
         for index in first..last {
             let Some(row) = sessions.row(index) else {
                 break;
             };
             let at = egui::Rect::from_min_size(
-                origin + egui::vec2(0.0, index as f32 * row_height),
+                origin + egui::vec2(0.0, sessions.row_position(index) * row_height),
                 egui::vec2(width, row_height),
             );
             let opening = states.opening == Some(index);
             let age = if opening {
                 "Opening…".to_owned()
+            } else if let Some(status) = row.status_word() {
+                status.to_owned()
             } else {
                 age_text(row.updated_ms, now, &zone)
             };
@@ -457,16 +496,16 @@ fn list_ui(
                 age: &age,
                 selected,
                 keyboard: selected && keyboard_in_list,
-                deletable: !opening && !states.delete.is_busy(),
+                deletable: row.can_delete() && !opening && !states.delete.is_busy(),
                 running: states.running == Some(index),
             };
             if row_ui(ui, state, states.delete, output) {
                 clicked = Some(index);
             }
         }
-        if let Some(text) = &truncated {
+        if let Some(text) = quiet {
             ui.painter().text(
-                origin + egui::vec2(width / 2.0, rows as f32 * row_height + QUIET_LINE / 2.0),
+                origin + egui::vec2(width / 2.0, end + QUIET_LINE / 2.0),
                 Align2::CENTER_CENTER,
                 text,
                 FontId::proportional(theme::META_SIZE),
@@ -480,6 +519,23 @@ fn list_ui(
         ui.memory_mut(|memory| memory.request_focus(focus));
         output.open = Some(index);
     }
+}
+
+/// The quiet heading of a section.
+fn heading_ui(ui: &Ui, left: f32, top: f32, row_height: f32, width: f32, text: &str) {
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(left, top),
+        egui::vec2(width, HEADING_ROWS * row_height),
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 14.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(theme::META_SIZE),
+        theme::TEXT_TERTIARY,
+    );
+    let response = ui.interact(rect, picker_control_id(text), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
 }
 
 /// Move the selection with the list's keys, and take the row that Enter opens
@@ -549,7 +605,8 @@ fn row_ui(
         ..
     } = state;
     let response = ui.interact(rect, session_row_id(index), Sense::CLICK);
-    let problem = row.problem();
+    let usable = row.can_open();
+    let stops = delete.stops();
     let confirming = delete.is_confirming(&row.key);
     // The buttons lie on the row and take its hover.
     let pointed = ui
@@ -582,7 +639,7 @@ fn row_ui(
     let confirm_reveal = row_button_reveal(ui, buttons.with("confirm"), confirming);
 
     let mut content = ui.new_child(UiBuilder::new().max_rect(fill));
-    if problem.is_some() && !confirming {
+    if !usable && row.problem().is_some() && !confirming {
         content.multiply_opacity(theme::LAUNCH_DISABLED_OPACITY);
     }
     let mark = egui::Rect::from_center_size(
@@ -597,7 +654,11 @@ fn row_ui(
         // The question sits right beside its check and x.
         let right = check.left() - 8.0;
         let question = content.painter().layout_job(theme::ellipsized_job(
-            format!("Delete “{}”?", row.title),
+            if stops {
+                format!("Stop and delete “{}”?", row.title)
+            } else {
+                format!("Delete “{}”?", row.title)
+            },
             FontId::proportional(theme::BODY_SIZE),
             theme::TEXT_PRIMARY,
             (right - left).max(1.0),
@@ -620,9 +681,24 @@ fn row_ui(
             theme::TEXT_TERTIARY,
         );
         let age_left = right - age.size().x;
+        // An active row's word follows its status dot, which stays when the
+        // trash takes the word's place.
+        let status = row.active.as_ref().map(|active| match active.status {
+            ActiveStatus::Attention => SessionActivity::Attention,
+            ActiveStatus::Running => SessionActivity::Busy,
+            ActiveStatus::Idle | ActiveStatus::Open => SessionActivity::Idle,
+        });
+        let age_left = match status.filter(|_| !state.running) {
+            Some(status) => {
+                let dot = (age_left - 8.0).min(slot.left() - 6.0);
+                paint_status_dot(&content, egui::pos2(dot, title_y), status, 1.0);
+                dot - 2.0
+            }
+            None => age_left,
+        };
         if !state.running && trash_reveal < 1.0 {
             content.painter().galley_with_override_text_color(
-                egui::pos2(age_left, title_y - age.size().y / 2.0),
+                egui::pos2(right - age.size().x, title_y - age.size().y / 2.0),
                 age,
                 theme::TEXT_TERTIARY.gamma_multiply(1.0 - trash_reveal),
             );
@@ -645,11 +721,19 @@ fn row_ui(
         detail_ui(&content, left, detail_right, fill.center().y + 9.0, row);
     }
 
-    if response.hovered() && problem.is_none() && !confirming {
+    if response.hovered() && usable && !confirming {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let clicked = response.clicked() && !confirming;
-    let description = if confirming {
+    let description = if confirming && stops {
+        let tab = row.active.as_ref().is_some_and(|active| active.in_tab);
+        format!(
+            "Stop “{}” and permanently delete it from {}.{} This cannot be undone.",
+            row.title,
+            row.tui.descriptor().label,
+            if tab { " Its tab closes." } else { "" }
+        )
+    } else if confirming {
         format!(
             "Permanently delete “{}” from {}. This cannot be undone.",
             row.title,
@@ -661,7 +745,7 @@ fn row_ui(
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::Button,
-            problem.is_none() && !confirming,
+            usable && !confirming,
             selected,
             description.clone(),
         )

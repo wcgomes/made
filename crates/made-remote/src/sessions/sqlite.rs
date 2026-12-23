@@ -24,6 +24,8 @@ const MAX_ROWS: usize = 2000;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 /// Most files of a store kept while its newest are looked for.
 const MAX_FILES: usize = 20_000;
+/// Whole numbers from here on are milliseconds, below it seconds.
+const FIRST_MILLISECONDS: i64 = 100_000_000_000;
 /// Pause before a database that was changing is tried again.
 const RETRY_PAUSE: Duration = Duration::from_millis(25);
 /// Looks in a row at a log without its index before the read fails. Its owner
@@ -70,6 +72,15 @@ pub(super) fn first_text<const N: usize>(texts: [Option<String>; N]) -> Option<S
 pub(super) fn parse_time(text: &str) -> Option<i64> {
     let time: jiff::Timestamp = text.trim().parse().ok()?;
     Some(time.as_millisecond())
+}
+
+/// Milliseconds since the epoch of a time kept in seconds or milliseconds.
+pub(super) fn whole_time(time: i64) -> Option<i64> {
+    if time >= FIRST_MILLISECONDS {
+        Some(time)
+    } else {
+        time.checked_mul(1000)
+    }
 }
 
 impl FoundSessions {
@@ -222,8 +233,8 @@ impl FileTally {
     }
 }
 
-/// The sessions the first of `queries` whose tables exist selects from database
-/// `name` in `directory`, newest first. A query orders its rows newest first; a
+/// What the first of `queries` whose tables exist selects from database `name`
+/// in `directory`, in its order. A query orders its rows newest first; a
 /// missing column, or no known table, is an unrecognized format, and so are
 /// rows of which none can be decoded.
 ///
@@ -232,23 +243,23 @@ impl FileTally {
 /// database is read as immutable, without any lock, and the rows count only
 /// when nothing changed meanwhile. A log without its index cannot be read
 /// without creating that file, so it fails; a rollback journal is waited for.
-pub(super) fn read_database(
+pub(super) fn read_database<T>(
     context: &ReadContext,
     directory: &Path,
     name: &str,
     queries: &[&str],
-    decode: impl Fn(&Row) -> rusqlite::Result<FoundSession>,
-) -> Result<Rows, SourceFailure> {
+    decode: impl Fn(&Row) -> rusqlite::Result<T>,
+) -> Result<Rows<T>, SourceFailure> {
     context.check_time()?;
     let Some(root) = data_root(directory)? else {
-        return Ok(Rows::default());
+        return Ok(Rows::none());
     };
     let path = root.join(name);
     let mut log_alone = 0;
     loop {
         context.check_time()?;
         if present(fs::symlink_metadata(&path))?.is_none() {
-            return Ok(Rows::default());
+            return Ok(Rows::none());
         }
         let database = Database {
             path: confined(&root, &path).map_err(|_| SourceFailure::Unreadable)?,
@@ -280,31 +291,47 @@ pub(super) fn read_database(
 }
 
 /// What a query gave.
-#[derive(Default)]
-pub(super) struct Rows {
-    pub sessions: Vec<FoundSession>,
+pub(super) struct Rows<T> {
+    pub rows: Vec<T>,
     /// Whether the row limit was reached.
     pub more: bool,
 }
 
-impl Rows {
+impl<T> Rows<T> {
+    /// What a store without its database gives.
+    fn none() -> Self {
+        Self {
+            rows: Vec::new(),
+            more: false,
+        }
+    }
+}
+
+impl Rows<FoundSession> {
     /// The rows that can be listed, up to a full list.
     pub(super) fn into_found(self) -> FoundSessions {
         let mut found = FoundSessions {
             more: self.more,
             ..FoundSessions::default()
         };
-        for session in self.sessions {
+        for session in self.newest_first() {
             if !found.add(session) {
                 break;
             }
         }
         found
     }
+
+    /// The rows by the time they give, which one store writes in two forms.
+    pub(super) fn newest_first(mut self) -> Vec<FoundSession> {
+        self.rows
+            .sort_by_key(|session| std::cmp::Reverse(session.updated_ms));
+        self.rows
+    }
 }
 
-enum Attempt {
-    Done(Rows),
+enum Attempt<T> {
+    Done(Rows<T>),
     /// The database was changing.
     Again,
 }
@@ -368,13 +395,13 @@ impl Database {
         })
     }
 
-    fn read_immutable(
+    fn read_immutable<T>(
         &self,
         context: &ReadContext,
         beside: Beside,
         queries: &[&str],
-        decode: &impl Fn(&Row) -> rusqlite::Result<FoundSession>,
-    ) -> Result<Attempt, SourceFailure> {
+        decode: &impl Fn(&Row) -> rusqlite::Result<T>,
+    ) -> Result<Attempt<T>, SourceFailure> {
         let Some(before) = present(self.fingerprint())? else {
             return Ok(Attempt::Again);
         };
@@ -393,13 +420,13 @@ impl Database {
 
     /// Read together with the owner. The index is opened read-only too, so
     /// one that a dead owner left is not rebuilt in place.
-    fn read_shared(
+    fn read_shared<T>(
         &self,
         context: &ReadContext,
         beside: Beside,
         queries: &[&str],
-        decode: &impl Fn(&Row) -> rusqlite::Result<FoundSession>,
-    ) -> Result<Attempt, SourceFailure> {
+        decode: &impl Fn(&Row) -> rusqlite::Result<T>,
+    ) -> Result<Attempt<T>, SourceFailure> {
         match self.run(context, "mode=ro&readonly_shm=1", queries, decode) {
             Ok(rows) => rows.map(Attempt::Done),
             Err(error) => {
@@ -425,13 +452,13 @@ impl Database {
     }
 
     /// Run the query that applies on a connection of its own, stopped at the time limit.
-    fn run(
+    fn run<T>(
         &self,
         context: &ReadContext,
         options: &str,
         queries: &[&str],
-        decode: &impl Fn(&Row) -> rusqlite::Result<FoundSession>,
-    ) -> rusqlite::Result<Result<Rows, SourceFailure>> {
+        decode: &impl Fn(&Row) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<Result<Rows<T>, SourceFailure>> {
         let Ok(mut uri) = Url::from_file_path(&self.path) else {
             return Ok(Err(SourceFailure::Unreadable));
         };
@@ -477,22 +504,19 @@ impl Database {
         }
         let mut statement = statement?;
         let mut rows = statement.query([])?;
-        let mut found = Rows::default();
+        let mut found = Rows::none();
         let mut taken = 0;
         while let Some(row) = rows.next()? {
             taken += 1;
             // A value of another type spoils its row only.
-            if let Ok(session) = decode(row) {
-                found.sessions.push(session);
+            if let Ok(decoded) = decode(row) {
+                found.rows.push(decoded);
             }
         }
-        if taken > 0 && found.sessions.is_empty() {
+        if taken > 0 && found.rows.is_empty() {
             return Ok(Err(SourceFailure::UnrecognizedFormat));
         }
         found.more = taken == MAX_ROWS;
-        found
-            .sessions
-            .sort_by_key(|session| std::cmp::Reverse(session.updated_ms));
         Ok(Ok(found))
     }
 }

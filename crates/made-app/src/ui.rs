@@ -3505,8 +3505,10 @@ fn bounded_tab_indices(
 struct WorkspaceTabInfo {
     id: WorkspaceId,
     label: String,
-    path: std::path::PathBuf,
-    remote_path: Option<String>,
+    /// The folder the tab is in, on its host: its program's, else its shell's.
+    path: String,
+    /// The branch checked out there, or the commit of a detached HEAD.
+    branch: Option<String>,
     /// The SSH host of a remote tab: its badge, tooltip line and accessible
     /// name.
     ssh: Option<TabHost>,
@@ -3725,6 +3727,34 @@ fn branded_session_title(
         .filter(|title| title != entry.descriptor().label)
 }
 
+/// How the session of `program` that `workbench` has open stands there: its
+/// status, its title, and how many other sessions of the tab are not idle.
+/// Nothing is known while the tab presents another program.
+pub(crate) fn tab_session_state(
+    workbench: &Workbench,
+    program: made_remote::sessions::SessionProgram,
+) -> (Option<SessionActivity>, Option<String>, usize) {
+    let Some((entry, presentation)) =
+        tab_brand(workbench).filter(|(entry, _)| entry.session_program() == Some(program))
+    else {
+        return (None, None, 0);
+    };
+    let title = branded_session_title(workbench, entry, &presentation);
+    let status = if entry.follow() == crate::integrations::FollowKind::SessionChannel {
+        let map = workbench.session_map();
+        map.rows()
+            .iter()
+            .find(|row| Some(row.session_id.as_str()) == map.active_session_id())
+            .map(|row| row.activity())
+    } else {
+        most_urgent_status(&presentation.dots)
+    };
+    let not_idle = |activity: &SessionActivity| *activity != SessionActivity::Idle;
+    let working = presentation.dots.iter().filter(|dot| not_idle(dot)).count();
+    let own = usize::from(status.as_ref().is_some_and(not_idle));
+    (status, title, working.saturating_sub(own))
+}
+
 /// The label of a workspace tab: a branded tab names its active session,
 /// falling back to the program's catalog label; a shell tab names its
 /// shell's current directory (the remote cwd for an SSH tab).
@@ -3741,8 +3771,6 @@ pub(crate) fn workspace_tab_label(workbench: &Workbench) -> String {
 }
 
 fn workspace_tab_info(id: WorkspaceId, workbench: &Workbench) -> WorkspaceTabInfo {
-    let path = workbench.shell_cwd().to_path_buf();
-    let remote_path = workbench.remote_cwd_label();
     let label = workspace_tab_label(workbench);
     let branded = tab_brand(workbench);
     // Session dots follow the brand, so stale rows cannot paint status after a
@@ -3761,11 +3789,12 @@ fn workspace_tab_info(id: WorkspaceId, workbench: &Workbench) -> WorkspaceTabInf
         }
         None => (None, Vec::new()),
     };
+    let path = workbench.tab_folder(brand.is_some());
     WorkspaceTabInfo {
         id,
         label,
+        branch: workbench.branch_of(&path),
         path,
-        remote_path,
         ssh: workbench.remote_host().map(|(name, address)| TabHost {
             name,
             address,
@@ -3778,44 +3807,201 @@ fn workspace_tab_info(id: WorkspaceId, workbench: &Workbench) -> WorkspaceTabInf
     }
 }
 
-/// The content line of a workspace tab's tooltip, without any SSH host prefix.
-fn workspace_tab_tooltip_content(tab: &WorkspaceTabInfo, status: Option<&str>) -> Option<String> {
-    match &tab.brand {
-        Some(TabBrand {
-            title: Some(title), ..
-        }) => Some(match status {
-            Some(status) => format!("{title} — {status}"),
-            None => title.clone(),
-        }),
-        Some(_) => status.map(str::to_owned),
-        None if !tab.sessions.is_empty() => status.map(str::to_owned),
-        None => Some(match &tab.remote_path {
-            Some(path) => sanitize_display(path, 900),
-            None => sanitize_display(&tab.path.display().to_string(), 900),
-        }),
+/// What the tooltip of a tab, or of a member icon, says: one fact per line.
+struct TabTooltip {
+    /// The session, folder or file.
+    title: String,
+    /// The most urgent status of the tab's sessions.
+    status: Option<SessionActivity>,
+    /// What stands beside the status: the program, when the title is not its
+    /// name, or how a file is shown.
+    note: Option<String>,
+    path: String,
+    branch: Option<String>,
+    /// Name and address.
+    ssh: Option<(String, String)>,
+}
+
+impl TabTooltip {
+    fn new(tab: &WorkspaceTabInfo, member: TabMember) -> Self {
+        let ssh = tab.ssh.as_ref().map(|host| {
+            (
+                sanitize_display(&host.name, 128),
+                sanitize_display(&host.address, 300),
+            )
+        });
+        if let (TabMember::File(_), Some(file)) = (member, &tab.file_member) {
+            return Self {
+                title: sanitize_display(&file.label, 80),
+                status: None,
+                note: Some(if file.dirty {
+                    format!("{} · Unsaved changes", file.mode)
+                } else {
+                    file.mode.to_owned()
+                }),
+                path: sanitize_display(&file.path, 900),
+                branch: None,
+                ssh,
+            };
+        }
+        let program = tab
+            .brand
+            .as_ref()
+            .map(|brand| brand.entry.descriptor().label);
+        let title = match &tab.brand {
+            Some(TabBrand {
+                title: Some(title), ..
+            }) => title.clone(),
+            _ => tab.label.clone(),
+        };
+        Self {
+            note: program
+                .filter(|program| *program != title)
+                .map(str::to_owned),
+            title,
+            status: most_urgent_status(&tab.sessions),
+            path: sanitize_display(&tab.path, 900),
+            branch: tab
+                .branch
+                .as_deref()
+                .map(|branch| sanitize_display(branch, 200)),
+            ssh,
+        }
+    }
+
+    fn text(&self) -> String {
+        let status = self.status.as_ref().map(|status| status_word(*status));
+        let facts: Vec<&str> = status.into_iter().chain(self.note.as_deref()).collect();
+        let mut lines = vec![self.title.clone()];
+        lines.extend((!facts.is_empty()).then(|| facts.join(" · ")));
+        lines.extend((!self.path.is_empty()).then(|| self.path.clone()));
+        lines.extend(self.branch.clone());
+        lines.extend(
+            self.ssh
+                .as_ref()
+                .map(|(name, address)| format!("SSH: {name} ({address})")),
+        );
+        lines.join("\n")
     }
 }
 
-/// The tooltip of a workspace tab: a branded tab names its session and
-/// its status and never the path; an unbranded tab with sessions shows the
-/// status, and one without shows its path.
-fn workspace_tab_tooltip(tab: &WorkspaceTabInfo, status: Option<&str>) -> Option<String> {
-    let content = workspace_tab_tooltip_content(tab, status);
-    // An SSH tab names its host first.
-    match &tab.ssh {
-        Some(host) => {
-            let line = format!(
-                "SSH: {} ({})",
-                sanitize_display(&host.name, 128),
-                sanitize_display(&host.address, 300)
-            );
-            Some(match content {
-                Some(content) => format!("{line}\n{content}"),
-                None => line,
-            })
-        }
-        None => content,
+const TAB_TOOLTIP_WIDTH: f32 = 420.0;
+const TAB_TOOLTIP_ICON: f32 = 16.0;
+
+/// The tooltip of `member` of `tab`: the title beside the tab's own icon, then
+/// its status, folder, branch and SSH host, each with its mark and color.
+fn tab_tooltip_ui(ui: &mut Ui, tab: &WorkspaceTabInfo, member: TabMember) {
+    let tooltip = TabTooltip::new(tab, member);
+    ui.set_max_width(TAB_TOOLTIP_WIDTH);
+    ui.spacing_mut().item_spacing.y = 5.0;
+    let fill = ui.visuals().window_fill();
+    let bold = tooltip_bold_font(ui.ctx(), theme::TAB_SELECTED_FONT_SIZE);
+    let small = FontId::proportional(theme::BUTTON_SIZE);
+    let run = |text: &str, font: &FontId, color| {
+        (
+            text.to_owned(),
+            egui::TextFormat::simple(font.clone(), color),
+        )
+    };
+    tooltip_line(
+        ui,
+        vec![run(&tooltip.title, &bold, theme::TEXT_PRIMARY)],
+        |ui, icon| paint_member_leading(ui, icon, member, tab, theme::TEXT_SECONDARY, fill),
+    );
+    let mut facts = Vec::new();
+    if let Some(status) = tooltip.status {
+        let color = match status {
+            SessionActivity::Attention => theme::WARNING,
+            SessionActivity::Busy => theme::ACCENT,
+            SessionActivity::Idle => theme::TEXT_SECONDARY,
+        };
+        facts.push(run(status_word(status), &small, color));
     }
+    if let Some(note) = &tooltip.note {
+        if !facts.is_empty() {
+            facts.push(run(" · ", &small, theme::TEXT_TERTIARY));
+        }
+        facts.push(run(note, &small, theme::TEXT_TERTIARY));
+    }
+    if !facts.is_empty() {
+        tooltip_line(ui, facts, |ui, icon| {
+            if let Some(status) = tooltip.status {
+                paint_status_dot(ui, icon.center(), status, 1.0);
+            }
+        });
+    }
+    if !tooltip.path.is_empty() {
+        // The folder's own name stands out from what leads to it.
+        let name = tooltip
+            .path
+            .trim_end_matches(['/', '\\'])
+            .rfind(['/', '\\'])
+            .map_or(0, |separator| separator + 1);
+        let (parent, name) = tooltip.path.split_at(name);
+        let runs = vec![
+            run(parent, &small, theme::TEXT_TERTIARY),
+            run(name, &small, theme::TEXT_PRIMARY),
+        ];
+        tooltip_line(ui, runs, |ui, icon| {
+            let kind = made_explorer::EntryKind::Directory;
+            if let Some(folder) = crate::explorer_icons::resolve("", kind, false) {
+                crate::explorer_view::paint_entry_icon(ui, icon.center(), folder);
+            }
+        });
+    }
+    if let Some(branch) = &tooltip.branch {
+        tooltip_line(ui, vec![run(branch, &small, theme::INFO)], |ui, icon| {
+            theme::paint_icon(ui.painter(), icon, theme::IconGlyph::Branch, theme::INFO);
+        });
+    }
+    if let Some((name, address)) = &tooltip.ssh {
+        let bold = tooltip_bold_font(ui.ctx(), theme::BUTTON_SIZE);
+        let runs = vec![
+            run("SSH: ", &bold, theme::ACCENT),
+            run(name, &bold, theme::TEXT_PRIMARY),
+            run(&format!(" ({address})"), &small, theme::TEXT_TERTIARY),
+        ];
+        tooltip_line(ui, runs, |ui, icon| {
+            theme::paint_icon(ui.painter(), icon, theme::IconGlyph::Servers, theme::ACCENT);
+        });
+    }
+}
+
+/// One line of a tooltip: a mark in the icon column, then `runs`, wrapped
+/// beside it.
+fn tooltip_line(
+    ui: &mut Ui,
+    runs: Vec<(String, egui::TextFormat)>,
+    paint_mark: impl FnOnce(&Ui, egui::Rect),
+) {
+    const GAP: f32 = 8.0;
+    let left = TAB_TOOLTIP_ICON + GAP;
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = TAB_TOOLTIP_WIDTH - left;
+    for (text, format) in &runs {
+        job.append(text, 0.0, format.clone());
+    }
+    let text = job.text.clone();
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let first_row = galley.rows.first().map_or(0.0, |row| row.rect().height());
+    let size = egui::vec2(
+        left + galley.size().x,
+        galley.size().y.max(TAB_TOOLTIP_ICON),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
+    // The mark is centered on the first row; a row lower than it is too.
+    let row = first_row.max(TAB_TOOLTIP_ICON);
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + TAB_TOOLTIP_ICON / 2.0, rect.top() + row / 2.0),
+        egui::Vec2::splat(TAB_TOOLTIP_ICON),
+    );
+    paint_mark(ui, icon);
+    ui.painter().galley(
+        egui::pos2(rect.left() + left, rect.top() + (row - first_row) / 2.0),
+        galley,
+        theme::TEXT_SECONDARY,
+    );
 }
 
 fn tooltip_bold_font(ctx: &egui::Context, size: f32) -> FontId {
@@ -3824,52 +4010,6 @@ fn tooltip_bold_font(ctx: &egui::Context, size: f32) -> FontId {
         bold
     } else {
         FontId::proportional(size)
-    }
-}
-
-fn append_ssh_tooltip_header(job: &mut egui::text::LayoutJob, ctx: &egui::Context, host: &TabHost) {
-    let bold = tooltip_bold_font(ctx, 12.0);
-    let regular = FontId::proportional(12.0);
-    job.append(
-        "SSH: ",
-        0.0,
-        egui::TextFormat::simple(bold.clone(), theme::ACCENT),
-    );
-    job.append(
-        &sanitize_display(&host.name, 128),
-        0.0,
-        egui::TextFormat::simple(bold, theme::TEXT_PRIMARY),
-    );
-    job.append(
-        &format!(" ({})", sanitize_display(&host.address, 300)),
-        0.0,
-        egui::TextFormat::simple(regular, theme::TEXT_TERTIARY),
-    );
-}
-
-fn workspace_tab_tooltip_job(
-    ctx: &egui::Context,
-    tab: &WorkspaceTabInfo,
-    status: Option<&str>,
-) -> Option<egui::text::LayoutJob> {
-    let content = workspace_tab_tooltip_content(tab, status);
-    let regular = FontId::proportional(12.0);
-    match &tab.ssh {
-        Some(host) => {
-            let mut job = egui::text::LayoutJob::default();
-            append_ssh_tooltip_header(&mut job, ctx, host);
-            if let Some(content) = content {
-                job.append(
-                    &format!("\n{content}"),
-                    0.0,
-                    egui::TextFormat::simple(regular, theme::TEXT_SECONDARY),
-                );
-            }
-            Some(job)
-        }
-        None => content.map(|content| {
-            egui::text::LayoutJob::simple(content, regular, theme::TEXT_SECONDARY, f32::INFINITY)
-        }),
     }
 }
 
@@ -3888,8 +4028,8 @@ pub struct TabSummary {
     pub mark: Option<Mark>,
     /// The status dot.
     pub dot: Option<SessionActivity>,
-    /// Tooltip, or `None` when the tab has none.
-    pub tooltip: Option<String>,
+    /// The lines of the tooltip.
+    pub tooltip: String,
     /// Accessible name of the tab.
     pub accessible_name: String,
     /// The SSH host badge: `None` on a local tab, else the host bar state
@@ -3922,22 +4062,20 @@ pub fn workspace_tab_summaries(model: &AppModel) -> Vec<TabSummary> {
             let id = member.workspace();
             let tab = workspace_tab_info(id, model.workspace(id)?);
             let status = sessions_status_word(&tab.sessions);
-            let (mark, tooltip, accessible_name, dot, label) = match member {
+            let tooltip = TabTooltip::new(&tab, member).text();
+            let (mark, accessible_name, dot, label) = match member {
                 TabMember::Workspace(_) => (
                     tab.brand
                         .as_ref()
                         .map(|brand| brand.entry.descriptor().mark),
-                    workspace_tab_tooltip(&tab, status),
                     workspace_tab_name(&tab, status),
                     most_urgent_status(&tab.sessions),
                     tab.label.clone(),
                 ),
                 TabMember::File(_) => {
                     let file = tab.file_member.as_ref()?;
-                    let tooltip = format!("{}\n{}", sanitize_display(&file.path, 220), file.mode);
                     (
                         None,
-                        Some(tooltip),
                         file_member_accessible_name(file, tab.ssh.as_ref()),
                         None,
                         file.label.clone(),
@@ -6124,46 +6262,6 @@ fn paint_tab_label_text(ui: &Ui, plain: egui::Rect, label: &str, active: bool, c
     );
 }
 
-/// Styled tooltip for a coupled file or diff member (both focused tab and
-/// unfocused companion icon).
-fn file_member_tooltip_job(
-    ctx: &egui::Context,
-    file: &crate::workbench::FileTabMember,
-    ssh: Option<&TabHost>,
-) -> egui::text::LayoutJob {
-    let regular = FontId::proportional(12.0);
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        &sanitize_display(&file.label, 80),
-        0.0,
-        egui::TextFormat::simple(regular.clone(), theme::TEXT_PRIMARY),
-    );
-    let status = if file.dirty {
-        format!("\n{} · Unsaved changes", file.mode)
-    } else {
-        format!("\n{}", file.mode)
-    };
-    job.append(
-        &status,
-        0.0,
-        egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
-    );
-    if let Some(host) = ssh {
-        job.append(
-            "\n",
-            0.0,
-            egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
-        );
-        append_ssh_tooltip_header(&mut job, ctx, host);
-    }
-    job.append(
-        &format!("\n{}", sanitize_display(&file.path, 220)),
-        0.0,
-        egui::TextFormat::simple(regular, theme::TEXT_SECONDARY),
-    );
-    job
-}
-
 /// Accessible name for a coupled file or diff member.
 fn file_member_accessible_name(
     file: &crate::workbench::FileTabMember,
@@ -6231,27 +6329,9 @@ fn member_icon_ui(
         paint_member_icon_status_dot(ui, icon_rect, &tab.sessions, backdrop);
     }
     ui.set_clip_rect(outer_clip);
-    let (accessible, tooltip) = match member {
-        TabMember::Workspace(_) => {
-            let status = sessions_status_word(&tab.sessions);
-            (
-                workspace_tab_name(tab, status),
-                member_icon_tooltip_job(ui.ctx(), tab, status),
-            )
-        }
-        TabMember::File(_) => match tab.file_member.as_ref() {
-            Some(file) => (
-                file_member_accessible_name(file, tab.ssh.as_ref()),
-                file_member_tooltip_job(ui.ctx(), file, tab.ssh.as_ref()),
-            ),
-            None => {
-                let status = sessions_status_word(&tab.sessions);
-                (
-                    workspace_tab_name(tab, status),
-                    member_icon_tooltip_job(ui.ctx(), tab, status),
-                )
-            }
-        },
+    let accessible = match (member, &tab.file_member) {
+        (TabMember::File(_), Some(file)) => file_member_accessible_name(file, tab.ssh.as_ref()),
+        _ => workspace_tab_name(tab, sessions_status_word(&tab.sessions)),
     };
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, accessible.clone()));
@@ -6280,7 +6360,7 @@ fn member_icon_ui(
         }
     }
     tab_context_menu(&response, tab, member, Some(group), frame);
-    response.on_hover_text(tooltip);
+    response.on_hover_ui(|ui| tab_tooltip_ui(ui, tab, member));
     ui.set_opacity(outer_opacity);
     if focused {
         theme::paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(4));
@@ -6493,45 +6573,6 @@ fn keyboard_activation(ui: &Ui, response: &egui::Response) -> bool {
         && ui.input(|input| {
             input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
         })
-}
-
-/// The tooltip of a member icon: the member's label, its status, then
-/// the lines its plain tab tooltip shows, without the status again.
-fn member_icon_tooltip_job(
-    ctx: &egui::Context,
-    tab: &WorkspaceTabInfo,
-    status: Option<&str>,
-) -> egui::text::LayoutJob {
-    let regular = FontId::proportional(12.0);
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        &sanitize_display(&tab.label, 80),
-        0.0,
-        egui::TextFormat::simple(regular.clone(), theme::TEXT_PRIMARY),
-    );
-    if let Some(status) = status {
-        job.append(
-            &format!("\n{status}"),
-            0.0,
-            egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
-        );
-    }
-    if let Some(host) = &tab.ssh {
-        job.append(
-            "\n",
-            0.0,
-            egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
-        );
-        append_ssh_tooltip_header(&mut job, ctx, host);
-    }
-    if let Some(content) = workspace_tab_tooltip_content(tab, None) {
-        job.append(
-            &format!("\n{content}"),
-            0.0,
-            egui::TextFormat::simple(regular, theme::TEXT_SECONDARY),
-        );
-    }
-    job
 }
 
 /// Paint a tab's one status dot at its right end, `fade` opaque.
@@ -6784,18 +6825,14 @@ fn workspace_tab_ui(
         theme::paint_inside_focus_ring(ui.painter(), close_rect.shrink(1.0), CornerRadius::same(4));
     }
     ui.set_opacity(outer_opacity);
-    // A branded tab omits the workspace path. With no sessions there is no
-    // status, so the tab has no parent tooltip.
-    let tooltip = match focused_file {
-        Some(file) => Some(file_member_tooltip_job(ui.ctx(), file, tab.ssh.as_ref())),
-        None => workspace_tab_tooltip_job(ui.ctx(), tab, status),
-    };
     let tab_response = if close_hovered {
         response
-    } else if let Some(tooltip) = tooltip {
-        response.on_hover_text(tooltip)
     } else {
-        response
+        let shown = match focused_file {
+            Some(_) => TabMember::File(tab.id),
+            None => TabMember::Workspace(tab.id),
+        };
+        response.on_hover_ui(|ui| tab_tooltip_ui(ui, tab, shown))
     };
     tab_context_menu(
         &tab_response,
@@ -10442,39 +10479,94 @@ mod tests {
     }
 
     #[test]
-    fn ssh_tab_tooltip_job_highlights_ssh_prefix_and_server_name() {
+    fn a_tab_tooltip_tells_each_fact_on_its_own_line_mark_and_color() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        let tab = WorkspaceTabInfo {
+        egui_extras::install_image_loaders(&ctx);
+        let mut tab = WorkspaceTabInfo {
             id: WorkspaceId(1),
-            label: "app".to_owned(),
-            path: std::path::PathBuf::from("/srv/app"),
-            remote_path: Some("/srv/app".to_owned()),
+            label: "Fix login".to_owned(),
+            path: "/srv/app".to_owned(),
+            branch: Some("feat/login".to_owned()),
             ssh: Some(TabHost {
                 name: "prod".to_owned(),
                 address: "deploy@prod.example.org:2222".to_owned(),
                 state: None,
             }),
-            brand: None,
-            sessions: Vec::new(),
+            brand: Some(TabBrand {
+                entry: crate::integrations::CLAUDE_CODE,
+                title: Some("Fix login".to_owned()),
+                shown: Some("Fix login".to_owned()),
+            }),
+            sessions: vec![SessionActivity::Idle, SessionActivity::Attention],
             launch_kinds: Vec::new(),
             file_member: None,
         };
-        let mut job = None;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            job = workspace_tab_tooltip_job(ui.ctx(), &tab, None);
-        });
-        output.textures_delta.clear();
-        let job = job.expect("ssh tooltip");
+        let member = TabMember::Workspace(tab.id);
+        // Each painted run with its color, and the left edge of its line.
+        let painted = |tab: &WorkspaceTabInfo| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                tab_tooltip_ui(ui, tab, member);
+            });
+            output.textures_delta.clear();
+            let mut lines = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    let job = &text.galley.job;
+                    let runs: Vec<_> = job
+                        .sections
+                        .iter()
+                        .map(|run| {
+                            let range = run.byte_range.start.0..run.byte_range.end.0;
+                            (job.text[range].to_owned(), run.format.color)
+                        })
+                        .collect();
+                    lines.push((text.pos.x, runs));
+                }
+            }
+            lines
+        };
+        let run = |text: &str, color| (text.to_owned(), color);
+        let lines = painted(&tab);
+        let told: Vec<_> = lines.iter().map(|(_, runs)| runs.clone()).collect();
         assert_eq!(
-            job.text,
-            "SSH: prod (deploy@prod.example.org:2222)\n/srv/app"
+            told,
+            [
+                vec![run("Fix login", theme::TEXT_PRIMARY)],
+                vec![
+                    run("Needs attention", theme::WARNING),
+                    // Runs of one color are joined.
+                    run(" · Claude Code", theme::TEXT_TERTIARY),
+                ],
+                vec![
+                    run("/srv/", theme::TEXT_TERTIARY),
+                    run("app", theme::TEXT_PRIMARY),
+                ],
+                vec![run("feat/login", theme::INFO)],
+                vec![
+                    run("SSH: ", theme::ACCENT),
+                    run("prod", theme::TEXT_PRIMARY),
+                    run(" (deploy@prod.example.org:2222)", theme::TEXT_TERTIARY),
+                ],
+            ]
         );
-        assert!(job.sections.len() >= 4);
-        assert_eq!(job.sections[0].format.color, theme::ACCENT);
-        assert_eq!(job.sections[1].format.color, theme::TEXT_PRIMARY);
-        assert_eq!(job.sections[2].format.color, theme::TEXT_TERTIARY);
-        assert_eq!(job.sections[3].format.color, theme::TEXT_SECONDARY);
+        let left = lines[0].0;
+        assert!(lines.iter().all(|(x, _)| (x - left).abs() < 0.5));
+        assert_eq!(
+            TabTooltip::new(&tab, member).text(),
+            "Fix login\nNeeds attention · Claude Code\n/srv/app\nfeat/login\n\
+             SSH: prod (deploy@prod.example.org:2222)"
+        );
+
+        // A plain local tab says only what it has.
+        tab.brand = None;
+        tab.sessions.clear();
+        tab.ssh = None;
+        tab.branch = None;
+        tab.label = "/".to_owned();
+        tab.path = "/".to_owned();
+        assert_eq!(TabTooltip::new(&tab, member).text(), "/\n/");
+        assert_eq!(painted(&tab).len(), 2);
     }
 
     #[test]
@@ -10527,8 +10619,8 @@ mod tests {
         let make_tab = |is_diff: bool, dirty: bool| WorkspaceTabInfo {
             id: WorkspaceId(1),
             label: "made".to_owned(),
-            path: std::path::PathBuf::from("/repo/made"),
-            remote_path: None,
+            path: "/repo/made".to_owned(),
+            branch: None,
             ssh: None,
             brand: None,
             sessions: Vec::new(),
@@ -10579,19 +10671,10 @@ mod tests {
         assert_eq!(plan_term.shown, 1, "file companion icon is shown");
 
         // Tooltip and accessible name for file and diff members.
-        let mut tooltip = None;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            tooltip = Some(file_member_tooltip_job(
-                ui.ctx(),
-                file_focused_tab.file_member.as_ref().unwrap(),
-                None,
-            ));
-        });
-        output.textures_delta.clear();
-        let tooltip = tooltip.unwrap();
-        assert!(tooltip.text.contains("README.md"));
-        assert!(tooltip.text.contains("EDITOR · Unsaved changes"));
-        assert!(tooltip.text.contains("/repo/made/README.md"));
+        assert_eq!(
+            TabTooltip::new(&file_focused_tab, TabMember::File(WorkspaceId(1))).text(),
+            "README.md\nEDITOR · Unsaved changes\n/repo/made/README.md"
+        );
 
         let diff_tab = make_tab(true, false);
         assert_eq!(
@@ -10777,8 +10860,8 @@ mod tests {
         let tab_a = WorkspaceTabInfo {
             id: WorkspaceId(1),
             label: "alpha".to_owned(),
-            path: std::path::PathBuf::from("/repo"),
-            remote_path: None,
+            path: "/repo".to_owned(),
+            branch: None,
             ssh: None,
             brand: None,
             sessions: Vec::new(),
@@ -10788,8 +10871,8 @@ mod tests {
         let tab_b = WorkspaceTabInfo {
             id: WorkspaceId(2),
             label: "beta".to_owned(),
-            path: std::path::PathBuf::from("/beta"),
-            remote_path: None,
+            path: "/beta".to_owned(),
+            branch: None,
             ssh: None,
             brand: None,
             sessions: Vec::new(),
@@ -11072,8 +11155,8 @@ mod tests {
                 WorkspaceTabInfo {
                     id: WorkspaceId(id),
                     label: label.to_owned(),
-                    path: std::path::PathBuf::from(format!("/{label}")),
-                    remote_path: None,
+                    path: format!("/{label}"),
+                    branch: None,
                     ssh: None,
                     brand: None,
                     sessions,

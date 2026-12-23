@@ -12,7 +12,7 @@ Rows MUST be ordered by status (needs attention, running, idle, open) and then l
 
 Activating a row MUST: select its tab when a Made tab of that host has the session, whether or not its folder can be used; otherwise open a new tab attached to the running session, when its program can attach to it without starting a second process on the conversation. When neither is possible the row MUST NOT open anything, MUST NOT resume the session, and its tooltip MUST say `Running outside Made; open it where it runs`. Attaching MUST NOT interrupt the session, and closing that tab MUST leave it running where the program keeps it running.
 
-Both sections MUST be one list with one scroll area, one selection that the keys move across the headings, and one Tab stop. The filter MUST apply to both; a section with no matching row has no heading, and `No sessions match` shows only when neither has one. While the recent list is being read, is empty or failed, its text or failure line stands under its heading and active rows show above it.
+Both sections MUST be one list with one scroll area, one selection that the keys move across the headings, and one Tab stop. The filter MUST apply to both; a section with no matching row has no heading, and `No sessions match` shows only when neither has one. While the recent list is being read or is empty, its text stands under its heading and active rows show above it; the failure line keeps its place at the bottom of the side.
 
 #### Scenario: What runs is shown first
 - Given a host with a session needing the user, one running, one idle and older ones, some in Made tabs and some in a program's background service
@@ -42,7 +42,7 @@ A Claude Code session is active while its listing gives it a live process: `busy
 
 Asking MUST be read-only. Made MUST NOT start a service, sign in, read a stored credential or change a setting to ask, and MUST ask a service only when it is known to be running. A program that is not detected on the host MUST NOT be asked. A program MUST be run with the executable and environment of its direct launch, with no shell, no terminal and no input. From the answers Made MUST take only the identifiers, title, folder, process id, kind, status, state and times, MUST discard the rest at once, and MUST treat all of it as untrusted; it MUST NOT be written to disk or logs and MUST follow `Session list reading boundary` otherwise.
 
-Sources MUST be asked when the recent list is read, and again 5 seconds after all of them answered or reached their limit, while the screen is shown and the window is not hidden or minimized, never when the screen is closed. Each source MUST have a limit of 5 seconds and at most one question running. Statuses of Made's tabs MUST show without waiting for that interval. An answer that changes nothing MUST NOT cause a frame. A source that gives no usable answer in time MUST keep its last answer for one more round and then drop it, and MUST be named in the quiet failure line of the side; a program that refuses the question, as a version without that listing does, or that does not offer it on that system reports nothing and is no failure; the other sources and the recent list MUST NOT wait for it. This requirement, attaching to a running session and stopping one under `Active session deletion` are exceptions, for these purposes only, to what the following say about which commands of a program run, which fields of its answers are used, when stored sessions are read and that they decide no status: `Session list reading boundary`; `Claude Code launch`, `Claude Code privacy and observation boundary` and `Session-only Claude Code plugin`; `Degraded Integration` of `opencode-session-follow.md`; `Catalog-driven new-tab menu`; SSH-08 and SSH-11. For an SSH host, the server's helper asks, under the same rules, and the answer travels only over that connection; with at most one such request of the screen's grant in flight.
+Sources MUST be asked when the recent list is read, and again 5 seconds after all of them answered or reached their limit, while the screen is shown and the window is not hidden or minimized, never when the screen is closed. Each source MUST have a limit of 5 seconds and at most one question running. Statuses of Made's tabs MUST show without waiting for that interval. On this computer, an answer that changes nothing MUST NOT cause a frame; for an SSH host, a round MAY cause the few frames that send the question and take the answer, and no more. A source that gives no usable answer in time MUST keep its last answer for one more round and then drop it, and MUST be named in the quiet failure line of the side; a program that refuses the question, as a version without that listing does, or that does not offer it on that system reports nothing and is no failure; the other sources and the recent list MUST NOT wait for it. This requirement, attaching to a running session and stopping one under `Active session deletion` are exceptions, for these purposes only, to what the following say about which commands of a program run, which fields of its answers are used, when stored sessions are read and that they decide no status: `Session list reading boundary`; `Claude Code launch`, `Claude Code privacy and observation boundary` and `Session-only Claude Code plugin`; `Degraded Integration` of `opencode-session-follow.md`; `Catalog-driven new-tab menu`; SSH-08 and SSH-11. For an SSH host, the server's helper asks, under the same rules, and the answer travels only over that connection; with at most one such request of the screen's grant in flight.
 
 #### Scenario: Services that are off stay off
 - Given OpenCode and Codex installed with no background service running
@@ -104,6 +104,28 @@ A workspace tab MUST show at most one status dot, for the most urgent status amo
 - Given a tab whose program has two running sessions, one needing attention and one idle
 - When the tab is shown, alone, as a collapsed member of a group and in the overflow list
 - Then each place shows one dot in the attention color, and its tooltip and accessible name say `Needs attention` with no number
+
+### Requirement: Workspace tab tooltip
+
+The tooltip of a workspace tab, and of a member icon, MUST tell its facts one per line, in this order and leaving out what does not apply, each line with its own mark in one aligned column:
+
+1. the name of the session, in bold, beside the tab's own icon; the name of the program while it has no named session, and of the folder on a shell tab;
+2. the status word of `One status per tab` in the color of its dot (attention `WARNING`, running `ACCENT`, idle quiet text), beside that dot, followed by the name of the program when the first line does not say it;
+3. the full path of the folder the program works in, or of the shell's folder, beside a folder icon, its last component brighter than the rest;
+4. the branch checked out there, or `Detached at <commit>`, in `INFO` beside a branch mark, when the tab already knows it for that folder; Made MUST NOT read a repository for the tooltip;
+5. on an SSH tab, `SSH: <name> (<address>)` beside the server mark, the name in bold and the address quiet.
+
+No line MUST say something by color alone. Long text MUST wrap beside its mark within about 420px, and every text MUST be sanitized. A file or diff member says its name, its mode with `Unsaved changes`, its path and its SSH host the same way. The tooltip gives way to the close button's as before. Where another requirement says what such a tooltip contains, in which order or on which line, or that it omits the path or is absent, this requirement replaces it; accessible names are unchanged.
+
+#### Scenario: Everything about a tab at a glance
+- Given an SSH tab where Claude Code works in `/srv/app` on branch `feat/login`, with session `Fix login` waiting for the user
+- When the pointer rests on the tab
+- Then the tooltip shows `Fix login`, `Needs attention · Claude Code`, `/srv/app`, `feat/login` and `SSH: prod (deploy@prod.example.org:2222)`, one per line, each with its mark and color
+
+#### Scenario: Only what applies
+- Given a local shell tab in a folder without a repository
+- When the pointer rests on the tab
+- Then the tooltip shows the folder's name and its path, and no line for a status, a branch or a server
 
 ## MODIFIED Requirements
 
@@ -472,9 +494,9 @@ The deletion MUST run off the UI thread and end within 60 seconds, showing a bus
 
 #### Scenario: An open session is not deleted
 
-- Given a tab known to have session A open
+- Given session A, asked about as a recent one, that becomes active before the user answers
 - When the user confirms the deletion of A
-- Then nothing is run or removed, and the notice line asks to close that tab first
+- Then nothing is stopped or removed, and the notice line says that it is running
 
 #### Scenario: A failed deletion is said
 

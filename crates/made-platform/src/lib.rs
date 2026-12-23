@@ -3241,7 +3241,9 @@ pub fn in_memory_clipboard() -> InMemoryClipboard {
 }
 mod detach;
 mod entry_state;
+mod file_lock;
 mod file_replace;
+mod local_socket;
 pub mod locale;
 mod open_regular;
 pub mod open_url;
@@ -3261,7 +3263,9 @@ pub use detach::{
 };
 pub use detach::{kill_child_and_group, kill_reaped_child_group, own_process_group};
 pub use entry_state::{entry_state, EntryKind, EntryState};
+pub use file_lock::locked_by_another;
 pub use file_replace::{create_replacement_file, finish_replacement_file};
+pub use local_socket::LocalSocket;
 pub use open_regular::{
     is_sharing_violation, open_regular_nonblocking, open_writable_regular_nonblocking,
 };

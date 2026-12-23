@@ -1,28 +1,36 @@
-//! Recent sessions of the Open workspace screen: one merged list of the stored
-//! sessions of the agent programs detected on the selected host.
+//! The sessions side of the Open workspace screen: the active sessions of the
+//! selected host, then the stored ones of the agent programs detected there.
 //!
 //! The model is headless and holds list data in memory only, for as long as the
 //! screen that owns it. It never reads anything itself: the app asks it for a
 //! read ([`RecentSessions::take_read`]) and hands the answer back.
 
-use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
+use std::time::Duration;
 
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 use made_platform::Platform;
 use made_remote::sessions::{
-    delete_session, read_sessions, DirectoryState, SessionDeletion, SessionList, SessionProgram,
-    SourceFailure, MAX_SESSIONS,
+    delete_session, read_active, read_sessions, ActiveList, ActiveStatus, DeletionStart,
+    DirectoryState, SessionDeletion, SessionList, SessionProgram, SourceFailure, MAX_ACTIVE,
+    MAX_SESSIONS,
 };
 
 use crate::integrations::{IntegrationList, IntegrationRef};
 use crate::open_workspace::HostId;
 use crate::sanitize::sanitize_display;
+use crate::session_map::SessionActivity;
 use crate::wake::AppWake;
 
 /// What a session without any title is called.
 const UNTITLED: &str = "Untitled session";
+/// Pause between an answer about what is active and the next question.
+pub(crate) const ACTIVE_INTERVAL: Duration = Duration::from_secs(5);
+/// Height of a section's heading, in rows.
+pub const HEADING_ROWS: f32 = 0.6;
 
 /// Whether the selected host can list sessions now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +87,41 @@ pub struct SessionKey {
     pub id: String,
 }
 
+/// How an active session stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveState {
+    /// Its status, as a tab's dot tells it.
+    pub status: ActiveStatus,
+    /// A Made tab of the host has it.
+    pub in_tab: bool,
+    /// It runs in its program's background, where Made can stop it.
+    pub background: bool,
+    /// What its program needs to attach to it, when it can.
+    pub attach: Option<String>,
+}
+
+impl From<SessionActivity> for ActiveStatus {
+    fn from(activity: SessionActivity) -> Self {
+        match activity {
+            SessionActivity::Attention => Self::Attention,
+            SessionActivity::Busy => Self::Running,
+            SessionActivity::Idle => Self::Idle,
+        }
+    }
+}
+
+/// A session a Made tab has open.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TabSession {
+    pub key: SessionKey,
+    /// What the tab knows of its status.
+    pub status: Option<ActiveStatus>,
+    /// The tab is attached to a session that runs elsewhere.
+    pub attached: bool,
+    pub title: Option<String>,
+    pub directory: String,
+}
+
 /// One session as the list shows it. Text is already sanitized.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SessionRow {
@@ -98,6 +141,10 @@ pub struct SessionRow {
     pub directory_state: DirectoryState,
     /// Last activity in this computer's clock, in Unix milliseconds.
     pub updated_ms: i64,
+    /// How it stands while a program runs it.
+    pub active: Option<ActiveState>,
+    /// It ended while the rows had to keep their places.
+    pub ended: bool,
     /// Lowercase text the filter matches.
     haystack: String,
 }
@@ -111,12 +158,79 @@ impl std::fmt::Debug for SessionRow {
 }
 
 impl SessionRow {
+    fn new(
+        key: SessionKey,
+        tui: IntegrationRef,
+        title: Option<String>,
+        directory: String,
+        home: Option<&str>,
+    ) -> Self {
+        Self {
+            key,
+            tui,
+            title: title.unwrap_or_else(|| UNTITLED.to_owned()),
+            // The folder is the only text the host sends as stored, because
+            // the session starts in it.
+            folder: sanitize_display(&shorten_home(&directory, home), usize::MAX),
+            directory,
+            branch: None,
+            directory_state: DirectoryState::Ready,
+            updated_ms: 0,
+            active: None,
+            ended: false,
+            haystack: String::new(),
+        }
+    }
+
+    /// Gather the text the filter matches.
+    fn index(&mut self) {
+        self.haystack = [
+            self.title.as_str(),
+            self.folder.as_str(),
+            self.directory.as_str(),
+            self.branch.as_deref().unwrap_or_default(),
+            self.tui.descriptor().label,
+        ]
+        .join("\n")
+        .to_lowercase();
+    }
+
     /// Why the row cannot be opened.
     pub fn problem(&self) -> Option<&'static str> {
         match self.directory_state {
             DirectoryState::Ready => None,
             DirectoryState::Missing => Some("Folder not found"),
             DirectoryState::Unreadable => Some("Folder is not readable"),
+        }
+    }
+
+    /// Whether activating the row does something: an active session is never
+    /// started a second time.
+    pub fn can_open(&self) -> bool {
+        match &self.active {
+            Some(active) if active.in_tab => true,
+            Some(active) => active.attach.is_some() && self.problem().is_none(),
+            None => self.problem().is_none(),
+        }
+    }
+
+    /// Whether Made can delete the session, stopping it first if it runs.
+    pub fn can_delete(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_none_or(|active| active.in_tab || active.background)
+    }
+
+    /// The word at the right end of an active row, or of one that just ended.
+    pub fn status_word(&self) -> Option<&'static str> {
+        match &self.active {
+            Some(active) => Some(match active.status {
+                ActiveStatus::Attention => "Needs attention",
+                ActiveStatus::Running => "Running",
+                ActiveStatus::Idle => "Idle",
+                ActiveStatus::Open => "Open",
+            }),
+            None => self.ended.then_some("Ended"),
         }
     }
 
@@ -130,8 +244,13 @@ impl SessionRow {
         if let Some(branch) = &self.branch {
             lines.push(format!("Branch {branch}"));
         }
+        if let Some(status) = self.status_word() {
+            lines.push(status.to_owned());
+        }
         if let Some(problem) = self.problem() {
             lines.push(problem.to_owned());
+        } else if !self.can_open() {
+            lines.push("Running outside Made; open it where it runs".to_owned());
         }
         lines.push(full_time(self.updated_ms, &TimeZone::system()));
         lines.join("\n")
@@ -143,7 +262,27 @@ pub struct RecentSessions {
     integrations: IntegrationList,
     host: Option<HostId>,
     availability: Availability,
+    /// The stored sessions, newest first.
+    stored: Vec<SessionRow>,
+    /// The sessions of Made's tabs on this host.
+    tabs: Vec<TabSession>,
+    /// What the programs reported as active, and that clock's lag behind ours.
+    reported: Option<(ActiveList, i64)>,
+    /// The active sessions as last told, to notice when one comes or goes.
+    known: Option<Vec<SessionKey>>,
+    /// The host user's home.
+    home: Option<String>,
+    /// Rows must keep their places: under the pointer, or while one asks.
+    held: (bool, bool),
+    /// The programs must be asked now what is active.
+    active_due: bool,
+    /// The next stored list, and the next report, may move held rows: the user
+    /// asked for them.
+    fresh: (bool, bool),
+    /// The active sessions, then the others.
     rows: Arc<Vec<SessionRow>>,
+    /// How many of the rows are the active section.
+    active: usize,
     visible: Vec<usize>,
     /// A list for this host was applied.
     loaded: bool,
@@ -154,6 +293,8 @@ pub struct RecentSessions {
     /// Sessions deleted since the running read started, which may still have
     /// seen them.
     deleted: Vec<SessionKey>,
+    /// Sessions deleted since the last report, which the next may still have.
+    deleted_active: Vec<SessionKey>,
     truncated: bool,
     failures: Vec<(IntegrationRef, SourceFailure)>,
     filter: String,
@@ -183,12 +324,22 @@ impl RecentSessions {
             integrations,
             host: None,
             availability: Availability::Detecting,
+            stored: Vec::new(),
+            tabs: Vec::new(),
+            reported: None,
+            known: None,
+            home: None,
+            held: (false, false),
+            active_due: true,
+            fresh: (true, true),
             rows: Arc::default(),
+            active: 0,
             visible: Vec::new(),
             loaded: false,
             reading: false,
             due: false,
             deleted: Vec::new(),
+            deleted_active: Vec::new(),
             truncated: false,
             failures: Vec::new(),
             filter: String::new(),
@@ -224,12 +375,21 @@ impl RecentSessions {
     }
 
     fn forget(&mut self) {
+        self.stored.clear();
+        self.tabs.clear();
+        self.reported = None;
+        self.known = None;
+        self.home = None;
+        self.fresh = (true, true);
+        self.active_due = true;
         self.rows = Arc::default();
+        self.active = 0;
         self.visible.clear();
         self.loaded = false;
         self.reading = false;
         self.due = false;
         self.deleted.clear();
+        self.deleted_active.clear();
         self.truncated = false;
         self.failures.clear();
         self.selected = None;
@@ -239,7 +399,11 @@ impl RecentSessions {
     /// Read again; the present rows stay until the answer. Does nothing while
     /// a read runs.
     pub fn refresh(&mut self) {
-        self.due |= self.can_refresh();
+        if self.can_refresh() {
+            self.due = true;
+            self.active_due = true;
+            self.fresh = (true, true);
+        }
     }
 
     /// Read again even when a read runs, whose answer may already be old.
@@ -259,10 +423,23 @@ impl RecentSessions {
         let selected = self
             .selection()
             .filter(|_| self.selected.as_ref() == Some(key));
+        self.stored.retain(|row| row.key != *key);
+        self.tabs.retain(|tab| tab.key != *key);
+        if let Some((list, _)) = &mut self.reported {
+            list.sessions
+                .retain(|session| session.program != key.program || session.id != key.id);
+        }
+        if let Some(known) = &mut self.known {
+            known.retain(|known| known != key);
+        }
+        if self.index_in_rows(key).is_some_and(|at| at < self.active) {
+            self.active -= 1;
+        }
         Arc::make_mut(&mut self.rows).retain(|row| row.key != *key);
         if self.reading {
             self.deleted.push(key.clone());
         }
+        self.deleted_active.push(key.clone());
         self.refilter();
         if let Some(index) = selected {
             self.select(index);
@@ -307,7 +484,7 @@ impl RecentSessions {
             return;
         };
         let Some(list) = list else {
-            self.rows = Arc::default();
+            self.stored.clear();
             self.truncated = false;
             self.failures = programs
                 .iter()
@@ -315,7 +492,8 @@ impl RecentSessions {
                     Some((self.integration(*program)?, SourceFailure::Unreadable))
                 })
                 .collect();
-            self.refilter();
+            let fresh = std::mem::take(&mut self.fresh.0);
+            self.arrange(fresh);
             return;
         };
         let skew = now_ms.saturating_sub(list.now_ms);
@@ -331,56 +509,275 @@ impl RecentSessions {
             })
             .filter_map(|record| {
                 let tui = self.integration(record.program)?;
-                // The folder is the only text the host sends as stored, because
-                // the session starts in it.
-                let folder = sanitize_display(
-                    &shorten_home(&record.directory, list.home.as_deref()),
-                    usize::MAX,
-                );
-                let title = record.title.unwrap_or_else(|| UNTITLED.to_owned());
-                let haystack = [
-                    title.as_str(),
-                    folder.as_str(),
-                    record.directory.as_str(),
-                    record.branch.as_deref().unwrap_or_default(),
-                    tui.descriptor().label,
-                ]
-                .join("\n")
-                .to_lowercase();
-                Some(SessionRow {
-                    key: SessionKey {
+                let mut row = SessionRow::new(
+                    SessionKey {
                         program: record.program,
                         id: record.id,
                     },
                     tui,
-                    title,
-                    directory: record.directory,
-                    folder,
-                    branch: record.branch,
-                    directory_state: record.directory_state,
-                    updated_ms: record.updated_ms.saturating_add(skew),
-                    haystack,
-                })
+                    record.title,
+                    record.directory,
+                    list.home.as_deref(),
+                );
+                row.branch = record.branch;
+                row.directory_state = record.directory_state;
+                row.updated_ms = record.updated_ms.saturating_add(skew);
+                row.index();
+                Some(row)
             })
             .collect();
         rows.sort_by_key(|row| std::cmp::Reverse(row.updated_ms));
         rows.truncate(MAX_SESSIONS);
-        let top = self.scroll.floor();
-        let anchor = self.row(top as usize).map(|row| row.key.clone());
-        self.rows = Arc::new(rows);
+        self.stored = rows;
+        self.home = list.home;
         self.truncated = list.truncated;
         self.failures = list
             .failures
             .into_iter()
             .filter_map(|(program, failure)| Some((self.integration(program)?, failure)))
             .collect();
+        let fresh = std::mem::take(&mut self.fresh.0);
+        self.arrange(fresh);
+    }
+
+    /// Take what the programs report as active now, after [`ActiveRounds`].
+    pub(crate) fn apply_active(&mut self, mut list: ActiveList, now_ms: i64) {
+        // The question may be older than the deletion.
+        for key in std::mem::take(&mut self.deleted_active) {
+            list.sessions
+                .retain(|session| session.program != key.program || session.id != key.id);
+        }
+        let skew = now_ms.saturating_sub(list.now_ms);
+        self.reported = Some((list, skew));
+        let fresh = std::mem::take(&mut self.fresh.1);
+        self.arrange(fresh);
+    }
+
+    /// Follow the sessions of Made's tabs on this host.
+    pub(crate) fn set_tabs(&mut self, tabs: Vec<TabSession>) {
+        if self.tabs != tabs {
+            self.tabs = tabs;
+            self.arrange(false);
+        }
+    }
+
+    /// Keep the rows in their places while the pointer is over them.
+    pub(crate) fn hold(&mut self, pointed: bool) {
+        self.held_by(pointed, self.held.1);
+    }
+
+    /// Keep the rows in their places while one asks for confirmation.
+    pub(crate) fn hold_question(&mut self, asking: bool) {
+        self.held_by(self.held.0, asking);
+    }
+
+    fn held_by(&mut self, pointed: bool, asking: bool) {
+        let released = (self.held.0 || self.held.1) && !pointed && !asking;
+        self.held = (pointed, asking);
+        if released {
+            self.arrange(true);
+        }
+    }
+
+    /// Whether the programs must be asked now what is active, once per time
+    /// the user or the host asks for the list.
+    pub(crate) fn take_active_request(&mut self) -> bool {
+        std::mem::take(&mut self.active_due)
+    }
+
+    /// The active sessions of the host, most urgent first.
+    fn active_rows(&self) -> Vec<SessionRow> {
+        let Availability::Ready(programs) = &self.availability else {
+            return Vec::new();
+        };
+        let reported = self
+            .reported
+            .iter()
+            .flat_map(|(list, skew)| list.sessions.iter().map(move |session| (session, *skew)));
+        let mut rows: Vec<SessionRow> = Vec::new();
+        for (session, skew) in reported {
+            let key = SessionKey {
+                program: session.program,
+                id: session.id.clone(),
+            };
+            let stored = self.stored.iter().find(|row| row.key == key).cloned();
+            let row = stored.or_else(|| {
+                let tui = self.integration(session.program)?;
+                let directory = session.directory.clone()?;
+                let title = session.title.clone();
+                let mut row = SessionRow::new(key, tui, title, directory, self.home.as_deref());
+                row.directory_state = session.directory_state.unwrap_or(DirectoryState::Ready);
+                row.updated_ms = session.since_ms.unwrap_or(0).saturating_add(skew);
+                Some(row)
+            });
+            if let Some(mut row) = row {
+                row.active = Some(ActiveState {
+                    status: session.status,
+                    in_tab: false,
+                    background: session.background,
+                    attach: session.attach.clone(),
+                });
+                rows.push(row);
+            }
+        }
+        for tab in &self.tabs {
+            if let Some(active) = rows
+                .iter_mut()
+                .find(|row| row.key == tab.key)
+                .and_then(|row| row.active.as_mut())
+            {
+                active.in_tab = true;
+                if let Some(status) = tab.status.filter(|_| !tab.attached) {
+                    active.status = status;
+                }
+                continue;
+            }
+            let stored = self.stored.iter().find(|row| row.key == tab.key).cloned();
+            let row = stored.or_else(|| {
+                let tui = self.integration(tab.key.program)?;
+                let (key, title) = (tab.key.clone(), tab.title.clone());
+                let directory = tab.directory.clone();
+                Some(SessionRow::new(
+                    key,
+                    tui,
+                    title,
+                    directory,
+                    self.home.as_deref(),
+                ))
+            });
+            if let Some(mut row) = row {
+                row.active = Some(ActiveState {
+                    status: tab.status.unwrap_or(ActiveStatus::Open),
+                    in_tab: true,
+                    background: false,
+                    attach: None,
+                });
+                rows.push(row);
+            }
+        }
+        rows.retain(|row| programs.contains(&row.key.program));
+        for row in &mut rows {
+            row.index();
+        }
+        rows.sort_by_key(|row| {
+            let status = row.active.as_ref().map(|active| match active.status {
+                ActiveStatus::Attention => 0,
+                ActiveStatus::Running => 1,
+                ActiveStatus::Idle => 2,
+                ActiveStatus::Open => 3,
+            });
+            (status, std::cmp::Reverse(row.updated_ms))
+        });
+        rows
+    }
+
+    /// Put the rows in order. Held rows keep their places unless `now`, and
+    /// only say how their sessions stand.
+    fn arrange(&mut self, now: bool) {
+        let mut active = self.active_rows();
+        let mut keys: Vec<_> = active.iter().map(|row| row.key.clone()).collect();
+        keys.sort_by(|a, b| a.id.cmp(&b.id));
+        let known = self.known.replace(keys);
+        if known.is_some_and(|known| Some(known) != self.known) {
+            // One that started has no stored row yet, and one that ended
+            // returns there.
+            self.due = true;
+        }
+        if (self.held.0 || self.held.1) && !now {
+            for row in Arc::make_mut(&mut self.rows) {
+                let state = active
+                    .iter()
+                    .find(|active| active.key == row.key)
+                    .and_then(|active| active.active.clone());
+                row.ended = state.is_none() && (row.ended || row.active.is_some());
+                row.active = state;
+            }
+            return;
+        }
+        let top = (0..self.len())
+            .rev()
+            .find(|index| self.row_position(*index) <= self.scroll);
+        let anchor = top.and_then(|index| {
+            let key = self.row(index)?.key.clone();
+            Some((key, self.scroll - self.row_position(index)))
+        });
+        active.truncate(MAX_ACTIVE);
+        self.active = active.len();
+        let others = self.stored.iter().filter(|row| {
+            !active[..self.active]
+                .iter()
+                .any(|active| active.key == row.key)
+        });
+        let others: Vec<_> = others.cloned().collect();
+        active.extend(others);
+        if *self.rows == active {
+            return;
+        }
+        self.rows = Arc::new(active);
         self.refilter();
         // A list scrolled away from its top stays on the session it was at.
         if self.scroll > 0.0 {
-            if let Some(index) = anchor.and_then(|key| self.index_of(&key)) {
-                self.scroll_to(index as f32 + self.scroll - top);
+            if let Some((index, past)) =
+                anchor.and_then(|(key, past)| Some((self.index_of(&key)?, past)))
+            {
+                self.scroll_to(self.row_position(index) + past);
             }
         }
+    }
+
+    /// Whether the list has a section of active sessions.
+    pub fn has_active(&self) -> bool {
+        self.active > 0
+    }
+
+    /// How many rows of the filtered list are in the active section.
+    pub fn active_len(&self) -> usize {
+        self.visible.partition_point(|index| *index < self.active)
+    }
+
+    /// What stands under the heading of the recent sessions in place of rows,
+    /// while active ones show above it.
+    pub fn recent_note(&self) -> Option<&'static str> {
+        if !self.has_active()
+            || self.visible.len() > self.active_len()
+            || !self.filter.trim().is_empty()
+        {
+            return None;
+        }
+        if !self.loaded {
+            Some("Loading sessions…")
+        } else {
+            self.failures.is_empty().then_some("No recent sessions")
+        }
+    }
+
+    /// Where the headings of the two sections stand, in rows from the top.
+    pub fn headings(&self) -> [Option<f32>; 2] {
+        let active = self.active_len();
+        let recent = self.visible.len() > active || self.recent_note().is_some();
+        let below = if active > 0 {
+            active as f32 + HEADING_ROWS
+        } else {
+            0.0
+        };
+        [
+            (active > 0).then_some(0.0),
+            (self.has_active() && recent).then_some(below),
+        ]
+    }
+
+    /// Where the row at `index` of the filtered list stands, in rows from the
+    /// top; the number of rows gives the end of the list.
+    pub fn row_position(&self, index: usize) -> f32 {
+        let [active, recent] = self.headings();
+        let mut position = index as f32;
+        if active.is_some() {
+            position += HEADING_ROWS;
+        }
+        if recent.is_some() && index >= self.active_len() {
+            position += HEADING_ROWS;
+        }
+        position
     }
 
     fn integration(&self, program: SessionProgram) -> Option<IntegrationRef> {
@@ -399,8 +796,8 @@ impl RecentSessions {
             Availability::Connecting => ListState::Connecting,
             Availability::NeedsHelper => ListState::NeedsHelper,
             Availability::UpdateHelper => ListState::UpdateHelper,
-            Availability::Ready(_) if !self.loaded => ListState::Loading,
             Availability::Ready(_) if !self.visible.is_empty() => ListState::Rows,
+            Availability::Ready(_) if !self.loaded => ListState::Loading,
             Availability::Ready(_) if !self.rows.is_empty() => ListState::NoMatch,
             Availability::Ready(_) if !self.failures.is_empty() => ListState::Failed,
             Availability::Ready(_) => ListState::Empty,
@@ -426,11 +823,16 @@ impl RecentSessions {
 
     /// The quiet line that names the programs that could not be read.
     pub fn failure_text(&self) -> Option<String> {
-        let labels: Vec<_> = self
+        let mut labels: Vec<_> = self
             .failures
             .iter()
             .map(|(tui, _)| tui.descriptor().label)
             .collect();
+        for (tui, _) in self.active_failures() {
+            if !labels.contains(&tui.descriptor().label) {
+                labels.push(tui.descriptor().label);
+            }
+        }
         let (last, rest) = labels.split_last()?;
         Some(if rest.is_empty() {
             format!("Could not read sessions from {last}")
@@ -444,7 +846,7 @@ impl RecentSessions {
 
     /// Why each of those programs could not be read, one per line.
     pub fn failure_reasons(&self) -> String {
-        let lines: Vec<_> = self
+        let mut lines: Vec<_> = self
             .failures
             .iter()
             .map(|(tui, failure)| {
@@ -456,7 +858,21 @@ impl RecentSessions {
                 format!("{}: {reason}", tui.descriptor().label)
             })
             .collect();
+        lines.extend(self.active_failures().map(|(tui, failure)| {
+            let reason = match failure {
+                SourceFailure::TimedOut => "asking for its active sessions took too long",
+                SourceFailure::Unreadable | SourceFailure::UnrecognizedFormat => {
+                    "its active sessions could not be read"
+                }
+            };
+            format!("{}: {reason}", tui.descriptor().label)
+        }));
         lines.join("\n")
+    }
+
+    fn active_failures(&self) -> impl Iterator<Item = (IntegrationRef, SourceFailure)> + '_ {
+        let failures = self.reported.iter().flat_map(|(list, _)| &list.failures);
+        failures.filter_map(|(program, failure)| Some((self.integration(*program)?, *failure)))
     }
 
     /// The quiet last line of a list that was cut.
@@ -518,6 +934,10 @@ impl RecentSessions {
         self.visible
             .iter()
             .position(|index| self.rows[*index].key == *key)
+    }
+
+    fn index_in_rows(&self, key: &SessionKey) -> Option<usize> {
+        self.rows.iter().position(|row| row.key == *key)
     }
 
     /// Select the row at `index`, clamped to the list, and bring it into view.
@@ -585,11 +1005,148 @@ pub(crate) fn spawn_local_read(
     Some(receiver)
 }
 
+/// What successive rounds of questions say: a program that fails once keeps
+/// its last answer for that round.
+#[derive(Default)]
+pub(crate) struct ActiveRounds {
+    last: Option<ActiveList>,
+    failed: Vec<SessionProgram>,
+}
+
+impl ActiveRounds {
+    /// What to show after `list`, or `None` when nothing changed.
+    pub(crate) fn settle(&mut self, mut list: ActiveList) -> Option<ActiveList> {
+        let failed: Vec<_> = list.failures.iter().map(|(program, _)| *program).collect();
+        if let Some(last) = &self.last {
+            let kept = last.sessions.iter().filter(|session| {
+                failed.contains(&session.program) && !self.failed.contains(&session.program)
+            });
+            list.sessions.extend(kept.cloned());
+        }
+        self.failed = failed;
+        let changed = self
+            .last
+            .as_ref()
+            .is_none_or(|last| last.sessions != list.sessions || last.failures != list.failures);
+        self.last = Some(list.clone());
+        changed.then_some(list)
+    }
+}
+
+/// The answer of a server that gave none about `programs`.
+pub(crate) fn no_answer(programs: &[SessionProgram], now_ms: i64) -> ActiveList {
+    ActiveList {
+        now_ms,
+        sessions: Vec::new(),
+        failures: programs
+            .iter()
+            .map(|program| (*program, SourceFailure::Unreadable))
+            .collect(),
+    }
+}
+
+/// The thread that keeps asking this computer's programs what is active. It
+/// ends when this is dropped.
+pub(crate) struct LocalActive {
+    pub(crate) programs: Vec<SessionProgram>,
+    answers: Receiver<ActiveList>,
+    ask: Sender<()>,
+    shown: Arc<AtomicBool>,
+}
+
+impl LocalActive {
+    /// Ask now, and again `interval` after each answer while shown.
+    /// The window wakes only for an answer that changes something.
+    pub(crate) fn start(
+        integrations: IntegrationList,
+        programs: Vec<SessionProgram>,
+        interval: Duration,
+        wake: AppWake,
+    ) -> Option<Self> {
+        let (sender, answers) = std::sync::mpsc::channel();
+        let (ask, asked) = std::sync::mpsc::channel();
+        let shown = Arc::new(AtomicBool::new(true));
+        let (wanted, visible) = (programs.clone(), shown.clone());
+        std::thread::Builder::new()
+            .name("made-active-sessions".to_owned())
+            .spawn(move || {
+                let mut rounds = ActiveRounds::default();
+                let mut told = false;
+                loop {
+                    let changed = rounds.settle(local_active(integrations, &wanted));
+                    // The first answer, and one that was asked for, always count.
+                    let news = changed.or_else(|| rounds.last.clone().filter(|_| !told));
+                    if let Some(list) = news {
+                        if sender.send(list).is_err() {
+                            return;
+                        }
+                        wake.wake();
+                    }
+                    told = true;
+                    let mut next = asked.recv_timeout(interval);
+                    if next == Err(RecvTimeoutError::Timeout) && !visible.load(Ordering::Acquire) {
+                        next = asked.recv().map_err(|_| RecvTimeoutError::Disconnected);
+                    }
+                    match next {
+                        Ok(()) => told = false,
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            programs,
+            answers,
+            ask,
+            shown,
+        })
+    }
+
+    /// Whether the window can be seen; without that nothing is asked.
+    pub(crate) fn show(&self, shown: bool) {
+        if shown && !self.shown.swap(shown, Ordering::AcqRel) {
+            self.ask_now();
+        }
+        self.shown.store(shown, Ordering::Release);
+    }
+
+    pub(crate) fn ask_now(&self) {
+        let _ = self.ask.send(());
+    }
+
+    /// The newest answer that came since the last call.
+    pub(crate) fn take(&self) -> Option<ActiveList> {
+        self.answers.try_iter().last()
+    }
+}
+
+/// One round of questions to `programs`, each run as its direct launch is.
+fn local_active(integrations: IntegrationList, programs: &[SessionProgram]) -> ActiveList {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found: Vec<_> = integrations
+        .iter()
+        .filter_map(|tui| {
+            let program = tui
+                .session_program()
+                .filter(|program| programs.contains(program))?;
+            let name = tui.descriptor().program.as_ref();
+            Some((
+                program,
+                made_platform::find_executable_on_path(name, &path)?,
+            ))
+        })
+        .collect();
+    let environment = made_platform::host_platform().environment(&[], &[]);
+    read_active(&found, &environment)
+}
+
 /// Delete session `key` of `tui` on a worker thread, in the environment and
 /// with the program its direct launch gets. The window wakes with the answer.
 pub(crate) fn spawn_local_delete(
     tui: IntegrationRef,
     key: SessionKey,
+    start: DeletionStart,
     wake: AppWake,
 ) -> Option<Receiver<SessionDeletion>> {
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -600,7 +1157,8 @@ pub(crate) fn spawn_local_delete(
                 made_platform::find_executable_on_path(tui.descriptor().program.as_ref(), &path)
             });
             let environment = made_platform::host_platform().environment(&[], &[]);
-            let outcome = delete_session(key.program, &key.id, program.as_deref(), &environment);
+            let program = program.as_deref();
+            let outcome = delete_session(key.program, &key.id, start, program, &environment);
             let _ = sender.send(outcome);
             wake.wake();
         })
@@ -619,6 +1177,15 @@ pub(crate) fn deletion_problem(label: &str, outcome: SessionDeletion) -> Option<
             format!("Session not deleted: {label} was not found.")
         }
         SessionDeletion::Failed => format!("Session not deleted: {label} could not delete it."),
+        SessionDeletion::Running => {
+            "Session not deleted: it is running. Its row is now among the active ones.".to_owned()
+        }
+        SessionDeletion::NotStopped => {
+            format!("Session not deleted: {label} did not confirm that it stopped.")
+        }
+        SessionDeletion::StoppedOnly => {
+            format!("The session was stopped, but {label} could not delete it.")
+        }
         SessionDeletion::NoAnswer => {
             format!("It is not known whether {label} deleted the session: no answer came.")
         }
@@ -682,4 +1249,318 @@ pub fn full_time(ms: i64, zone: &TimeZone) -> String {
     zoned(ms, zone).map_or_else(String::new, |time| {
         time.strftime("%b %-d, %Y, %H:%M").to_string()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::integrations::PRODUCT;
+    use made_remote::sessions::{ActiveSession, SessionRecord};
+    use ActiveStatus::{Attention, Idle, Running};
+
+    const NOW: i64 = 1_790_000_000_000;
+
+    fn stored(ids: &[&str]) -> SessionList {
+        let record = |(age, id): (usize, &&str)| SessionRecord {
+            program: SessionProgram::Codex,
+            id: (*id).to_owned(),
+            title: Some(format!("Title {id}")),
+            directory: "/work".to_owned(),
+            directory_state: DirectoryState::Ready,
+            branch: None,
+            created_ms: None,
+            updated_ms: NOW - age as i64 * 60_000,
+        };
+        SessionList {
+            now_ms: NOW,
+            home: None,
+            records: ids.iter().enumerate().map(record).collect(),
+            truncated: false,
+            failures: Vec::new(),
+        }
+    }
+
+    fn active(id: &str, status: ActiveStatus) -> ActiveSession {
+        ActiveSession {
+            program: SessionProgram::Codex,
+            id: id.to_owned(),
+            attach: None,
+            background: false,
+            title: None,
+            directory: None,
+            directory_state: None,
+            status,
+            since_ms: None,
+        }
+    }
+
+    fn report(sessions: Vec<ActiveSession>) -> ActiveList {
+        ActiveList {
+            now_ms: NOW,
+            sessions,
+            failures: Vec::new(),
+        }
+    }
+
+    fn tab(id: &str, status: Option<ActiveStatus>, attached: bool) -> TabSession {
+        TabSession {
+            key: key(id),
+            status,
+            attached,
+            title: Some("From the tab".to_owned()),
+            directory: "/work".to_owned(),
+        }
+    }
+
+    fn key(id: &str) -> SessionKey {
+        SessionKey {
+            program: SessionProgram::Codex,
+            id: id.to_owned(),
+        }
+    }
+
+    fn side(ids: &[&str]) -> RecentSessions {
+        let mut sessions = RecentSessions::new(PRODUCT);
+        let programs = vec![SessionProgram::Codex, SessionProgram::Claude];
+        sessions.follow(HostId::Local, Availability::Ready(programs));
+        assert!(sessions.take_read().is_some());
+        sessions.apply(Some(stored(ids)), NOW);
+        sessions
+    }
+
+    /// Each row's id and status word.
+    fn rows(sessions: &RecentSessions) -> Vec<(String, Option<&'static str>)> {
+        (0..sessions.len())
+            .filter_map(|index| sessions.row(index))
+            .map(|row| (row.key.id.clone(), row.status_word()))
+            .collect()
+    }
+
+    fn told(rows: &[(&str, Option<&'static str>)]) -> Vec<(String, Option<&'static str>)> {
+        rows.iter()
+            .map(|(id, word)| ((*id).to_owned(), *word))
+            .collect()
+    }
+
+    #[test]
+    fn active_sessions_come_first_by_urgency_and_only_once() {
+        let mut sessions = side(&["a", "b", "c", "d"]);
+        assert!(!sessions.has_active());
+        assert_eq!(sessions.headings(), [None, None]);
+        assert_eq!(sessions.row_position(3), 3.0);
+        sessions.set_tabs(vec![tab("d", Some(Idle), false), tab("new", None, false)]);
+        sessions.apply_active(
+            report(vec![
+                active("b", Running),
+                active("c", Attention),
+                active("d", Running),
+            ]),
+            NOW,
+        );
+        let expected = [
+            ("c", Some("Needs attention")),
+            ("b", Some("Running")),
+            // The tab decides the status of its session.
+            ("d", Some("Idle")),
+            ("new", Some("Open")),
+            ("a", None),
+        ];
+        assert_eq!(rows(&sessions), told(&expected));
+        assert_eq!(sessions.row(3).unwrap().title, "From the tab");
+        assert_eq!(sessions.active_len(), 4);
+        assert_eq!(sessions.headings(), [Some(0.0), Some(4.0 + HEADING_ROWS)]);
+        assert_eq!(sessions.row_position(4), 4.0 + 2.0 * HEADING_ROWS);
+        // The last one ends: the side is the recent list alone.
+        sessions.set_tabs(Vec::new());
+        sessions.apply_active(report(Vec::new()), NOW);
+        assert_eq!(sessions.headings(), [None, None]);
+        assert_eq!(rows(&sessions).len(), 4);
+    }
+
+    #[test]
+    fn a_tab_attached_to_a_session_leaves_its_status_to_the_source() {
+        let mut sessions = side(&["a"]);
+        sessions.set_tabs(vec![tab("a", Some(Idle), true)]);
+        sessions.apply_active(report(vec![active("a", Running)]), NOW);
+        assert_eq!(rows(&sessions), told(&[("a", Some("Running"))]));
+        assert!(sessions.row(0).unwrap().can_open());
+    }
+
+    #[test]
+    fn held_rows_keep_their_places_and_say_what_changed() {
+        let mut sessions = side(&["a", "b", "c", "d"]);
+        sessions.apply_active(
+            report(vec![active("a", Running), active("b", Running)]),
+            NOW,
+        );
+        sessions.hold(true);
+        sessions.apply_active(report(vec![active("b", Attention), active("c", Idle)]), NOW);
+        let held = [
+            ("a", Some("Ended")),
+            ("b", Some("Needs attention")),
+            ("c", Some("Idle")),
+            ("d", None),
+        ];
+        assert_eq!(rows(&sessions), told(&held));
+        assert!(sessions.row(0).unwrap().can_open(), "it is a recent one");
+        assert!(!sessions.row(2).unwrap().can_open(), "it runs elsewhere");
+        sessions.hold(false);
+        let moved = [
+            ("b", Some("Needs attention")),
+            ("c", Some("Idle")),
+            ("a", None),
+            ("d", None),
+        ];
+        assert_eq!(rows(&sessions), told(&moved));
+        // What the user asks for applies at once.
+        sessions.hold(true);
+        sessions.take_read();
+        sessions.apply(Some(stored(&["a", "b", "c", "d"])), NOW);
+        sessions.refresh();
+        assert!(sessions.take_active_request() && !sessions.take_active_request());
+        sessions.apply_active(report(Vec::new()), NOW);
+        assert!(!sessions.has_active());
+    }
+
+    #[test]
+    fn a_session_that_comes_or_goes_reads_the_stored_ones_again() {
+        let mut sessions = side(&["a", "b"]);
+        sessions.apply_active(report(vec![active("a", Running)]), NOW);
+        while sessions.take_read().is_some() {
+            sessions.apply(Some(stored(&["a", "b"])), NOW);
+        }
+        sessions.apply_active(report(vec![active("a", Idle)]), NOW);
+        assert!(sessions.take_read().is_none(), "only its status changed");
+        sessions.apply_active(report(Vec::new()), NOW);
+        assert!(sessions.take_read().is_some());
+    }
+
+    #[test]
+    fn a_deleted_active_session_does_not_come_back_with_an_old_answer() {
+        let mut sessions = side(&["a", "b"]);
+        let both = || report(vec![active("a", Running), active("b", Idle)]);
+        sessions.apply_active(both(), NOW);
+        sessions.remove(&key("a"));
+        assert_eq!(rows(&sessions), told(&[("b", Some("Idle"))]));
+        assert_eq!(sessions.active_len(), 1);
+        sessions.apply_active(both(), NOW);
+        assert_eq!(rows(&sessions), told(&[("b", Some("Idle"))]));
+    }
+
+    #[test]
+    fn only_what_made_can_reach_is_opened_and_deleted() {
+        let mut sessions = side(&["away", "service", "tab"]);
+        let mut service = active("service", Running);
+        service.background = true;
+        service.attach = Some("service".to_owned());
+        sessions.set_tabs(vec![tab("tab", Some(Idle), false)]);
+        sessions.apply_active(report(vec![active("away", Attention), service]), NOW);
+        let can = |index: usize| {
+            let row = sessions.row(index).unwrap();
+            (row.key.id.as_str(), row.can_open(), row.can_delete())
+        };
+        assert_eq!(can(0), ("away", false, false));
+        assert_eq!(can(1), ("service", true, true));
+        assert_eq!(can(2), ("tab", true, true));
+        let description = sessions.row(0).unwrap().description();
+        assert!(description.contains("Needs attention"), "{description}");
+        assert!(
+            description.contains("Running outside Made"),
+            "{description}"
+        );
+    }
+
+    #[test]
+    fn the_filter_and_the_notes_cover_both_sections() {
+        let mut sessions = side(&["a", "b"]);
+        sessions.apply_active(report(vec![active("a", Running)]), NOW);
+        sessions.set_filter("title b");
+        assert_eq!(sessions.headings(), [None, Some(0.0)]);
+        assert_eq!(sessions.row_position(0), HEADING_ROWS);
+        sessions.set_filter("title a");
+        assert_eq!(sessions.headings(), [Some(0.0), None]);
+        sessions.set_filter("neither");
+        assert_eq!(sessions.state(), ListState::NoMatch);
+        sessions.set_filter("");
+        assert_eq!(sessions.recent_note(), None);
+        let mut sessions = side(&["a"]);
+        sessions.apply_active(report(vec![active("a", Running)]), NOW);
+        assert_eq!(sessions.recent_note(), Some("No recent sessions"));
+        assert!(sessions.headings()[1].is_some());
+    }
+
+    #[test]
+    fn a_failed_program_keeps_its_last_answer_for_one_round() {
+        let mut rounds = ActiveRounds::default();
+        let failed = || ActiveList {
+            failures: vec![(SessionProgram::Codex, SourceFailure::TimedOut)],
+            ..report(Vec::new())
+        };
+        let answer = report(vec![active("a", Running)]);
+        assert!(rounds.settle(answer.clone()).is_some());
+        let mut later = answer.clone();
+        later.now_ms += 5_000;
+        assert_eq!(rounds.settle(later), None, "nothing changed");
+        let kept = rounds.settle(failed()).unwrap();
+        assert_eq!((kept.sessions.len(), kept.failures.len()), (1, 1));
+        assert_eq!(rounds.settle(failed()).unwrap().sessions, []);
+        assert_eq!(rounds.settle(failed()), None);
+
+        let mut sessions = side(&["a"]);
+        sessions.apply_active(kept, NOW);
+        let text = sessions.failure_text().unwrap();
+        assert!(text.contains("Codex"), "{text}");
+        assert!(sessions.failure_reasons().contains("too long"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn programs_are_asked_only_while_the_list_can_be_seen() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::isolated_home::isolated(
+            "recent_sessions::tests::programs_are_asked_only_while_the_list_can_be_seen",
+        ) {
+            return;
+        }
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let (claude, calls) = (home.join("claude"), home.join("calls"));
+        let script = "#!/bin/sh\necho x >> \"$HOME/calls\"\necho '[]'\n";
+        std::fs::write(&claude, script).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", home.display()));
+        let count = || {
+            std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let until = |wanted: usize| {
+            let limit = std::time::Instant::now() + Duration::from_secs(20);
+            while count() < wanted {
+                assert!(std::time::Instant::now() < limit, "{} of {wanted}", count());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let interval = Duration::from_millis(100);
+        let programs = vec![SessionProgram::Claude];
+        let active = LocalActive::start(PRODUCT, programs, interval, AppWake::default()).unwrap();
+        until(3);
+        assert_eq!(active.answers.iter().next().unwrap().sessions, []);
+        assert_eq!(active.take(), None, "the same answer is not news");
+
+        let quiet = || {
+            // A round that had begun may still end.
+            std::thread::sleep(Duration::from_millis(600));
+            let before = count();
+            std::thread::sleep(Duration::from_millis(600));
+            assert_eq!(count(), before);
+            before
+        };
+        active.show(false);
+        let before = quiet();
+        active.show(true);
+        until(before + 2);
+        drop(active);
+        quiet();
+    }
 }

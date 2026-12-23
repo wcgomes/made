@@ -238,7 +238,7 @@ pub fn first_operation(
     open: SessionOpen,
     directory: RemotePath,
     target: LaunchTarget,
-    resume: Option<String>,
+    resume: Option<made_remote::protocol::SessionResume>,
     rows: u16,
     cols: u16,
 ) -> Operation {

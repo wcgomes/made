@@ -33,9 +33,11 @@ serde_json = "1"
 # Content of the working files recorded while a discard's question is open.
 sha2 = "0.10"
 thiserror = "2"
+# The local server of Codex speaks WebSocket over its Unix socket. The same
+# version the bridge already uses.
+tungstenite = "0.30"
 # `file:` URIs of session folders and databases.
 url = "2"
 
 [dev-dependencies]
 tempfile = "3"
-tungstenite = "0.30"

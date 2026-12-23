@@ -68,15 +68,17 @@ pub enum DeletionStart { Inactive, Background, TabClosed }
 ## 2. Tabs
 - [x] 2.1 One dot and one word per tab: `ui.rs` (`paint_workspace_tab_session_dots`, width helpers, `sessions_summary`, reusing `member_icon_session_status`), tests in `ui_model.rs`; scenario `Several sessions, one dot` and every scenario of the MODIFIED tab requirements, for each program, Local and SSH (`fake_integration.rs`, `workspace_tabs.rs`). (executor: main)
 
+- [x] 2.2 Tab tooltip as one marked line per fact (asked for by the user on 2026-12-23): `TabTooltip` and `tab_tooltip_ui` in `ui.rs`, folder and branch from `workbench.rs`. (executor: main)
+
 ## 3. Sources
-- [ ] 3.1 `made_remote::sessions::active`: record type, per-program readers for Claude Code, OpenCode, Grok Build and Antigravity CLI, merge and bounds, no log or disk write; tests with stand-ins. (executor: builder, tier: standard)
-- [ ] 3.2 Codex reader over its socket; Unix only until Windows is verified. Delivered last and separable. (executor: builder, tier: standard)
-- [ ] 3.3 Browse operation for the active list, companion and client, older helpers left out. (executor: main)
+- [x] 3.1 `made_remote::sessions::active`: record type, per-program readers for Claude Code, OpenCode, Grok Build and Antigravity CLI, merge and bounds, no log or disk write; tests with stand-ins. (executor: builder, tier: standard)
+- [x] 3.2 Codex reader over its socket; Unix only until Windows is verified. Delivered last and separable. (executor: builder, tier: standard)
+- [x] 3.3 Browse operation for the active list, companion and client, older helpers left out. (executor: main)
 
 ## 4. Screen
-- [ ] 4.1 Merge with Made's tabs, interval and wake rules in `app.rs`; both sections in `recent_sessions.rs`. (executor: main)
-- [ ] 4.2 Rows, headings, one selection across sections, filter, failure line, accessible names, rows that hold under the pointer, attach launch. (executor: main)
-- [ ] 4.3 Stop and delete, Local and SSH. (executor: main)
+- [x] 4.1 Merge with Made's tabs, interval and wake rules in `app.rs`; both sections in `recent_sessions.rs`. (executor: main)
+- [x] 4.2 Rows, headings, one selection across sections, filter, failure line, accessible names, rows that hold under the pointer, attach launch. (executor: main)
+- [x] 4.3 Stop and delete, Local and SSH. (executor: main)
 
 ## Checkpoint
 - [ ] Every scenario of `spec.md` has a passing test; fmt, clippy and the full suite pass.

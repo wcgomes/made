@@ -5,7 +5,7 @@
 
 use made_remote::{
     protocol::*,
-    sessions::{SessionDeletion, SessionProgram},
+    sessions::{ActiveList, ActiveStatus, DeletionStart, SessionDeletion, SessionProgram},
     supervisor::{read_envelope, write_envelope},
 };
 use std::{
@@ -177,7 +177,10 @@ fn open(host: &Host, target: LaunchTarget) -> Operation {
     Operation::Open {
         directory: remote(&host.work),
         target,
-        resume: Some(SESSION.to_owned()),
+        resume: Some(SessionResume {
+            id: SESSION.to_owned(),
+            attach: None,
+        }),
         rows: 24,
         cols: 80,
     }
@@ -423,6 +426,66 @@ fn a_stalled_store_never_holds_up_browsing() {
     assert!(closing.elapsed() < Duration::from_secs(3));
 }
 
+/// A `claude` that lists one background session, run by this test's process.
+fn listing_claude(host: &Host) {
+    let claude = host.home.join("bin/claude");
+    let listed = format!(
+        r#"[{{"id":"1a2b3c4d","kind":"background","pid":{},"sessionId":"{SESSION}","cwd":"{}","status":"busy","state":"working"}}]"#,
+        std::process::id(),
+        host.work.display()
+    );
+    fs::write(
+        &claude,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> \"$HOME/starts\"\n[ \"$1\" = agents ] && {{ echo '{listed}'; exit 0; }}\nexec sleep 60\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn active_sessions_are_asked_of_the_servers_programs_and_attached_to() {
+    let host = Host::new(&[]);
+    listing_claude(&host);
+    let mut grant = Grant::open(&host);
+    grant.send(BrowseOperation::BrowseActiveSessions {
+        // One that is not installed there is not asked.
+        programs: vec![SessionProgram::Claude, SessionProgram::Codex],
+    });
+    let BrowseOperation::BrowseSessionsResult {
+        data, done: true, ..
+    } = grant.reply().operation
+    else {
+        panic!("the whole list");
+    };
+    let list: ActiveList = serde_json::from_slice(data.as_bytes()).unwrap();
+    assert!(list.is_valid() && list.failures.is_empty(), "{list:?}");
+    let [session] = &list.sessions[..] else {
+        panic!("one session: {list:?}");
+    };
+    assert_eq!(
+        (session.id.as_str(), session.status, session.background),
+        (SESSION, ActiveStatus::Running, true)
+    );
+    assert_eq!(host.starts(), ["agents --json"]);
+
+    let mut first = open(&host, LaunchTarget::Claude);
+    if let Operation::Open {
+        resume: Some(resume),
+        ..
+    } = &mut first
+    {
+        resume.attach.clone_from(&session.attach);
+    }
+    let identity = identity();
+    let tab = Tab::start(&host, &identity, first);
+    let attached = "attach 1a2b3c4d".to_owned();
+    tab.until(|_| host.starts().contains(&attached));
+    assert!(!host.starts().iter().any(|line| line.contains("--resume")));
+    tab.close(&identity);
+}
+
 #[test]
 fn a_confirmed_session_is_deleted_beside_browsing() {
     let host = Host::new(&["claude"]);
@@ -433,6 +496,12 @@ fn a_confirmed_session_is_deleted_beside_browsing() {
     )
     .unwrap();
     fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    // Asked whether the session runs, which it does not.
+    fs::write(
+        host.home.join("bin/claude"),
+        "#!/bin/sh\necho \"$*\" >> \"$HOME/starts\"\necho '[]'\n",
+    )
+    .unwrap();
     let project = host.home.join(".claude/projects/project");
     fs::create_dir_all(&project).unwrap();
     let conversation = project.join(format!("{SESSION}.jsonl"));
@@ -440,6 +509,7 @@ fn a_confirmed_session_is_deleted_beside_browsing() {
     let delete = |program| BrowseOperation::BrowseSessionDelete {
         program,
         id: SESSION.to_owned(),
+        start: DeletionStart::Inactive,
     };
     let deleted = |reply: BrowseEnvelope| match reply.operation {
         BrowseOperation::BrowseSessionDeleted {
@@ -483,7 +553,8 @@ fn a_confirmed_session_is_deleted_beside_browsing() {
         deleted(grant.reply()),
         (SessionProgram::Grok, SessionDeletion::ProgramMissing)
     );
-    assert_eq!(host.starts().len(), 1, "claude was not run");
+    let runs = [&format!("delete --force {SESSION}"), "agents --json"];
+    assert_eq!(host.starts(), runs, "claude was only asked");
 }
 
 #[test]
@@ -501,6 +572,7 @@ fn a_running_deletion_outlives_its_grant() {
         grant.send(BrowseOperation::BrowseSessionDelete {
             program: SessionProgram::Codex,
             id: SESSION.to_owned(),
+            start: DeletionStart::Inactive,
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while !host.home.join("begun").exists() {

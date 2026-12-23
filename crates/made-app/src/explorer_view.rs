@@ -1539,6 +1539,12 @@ impl ExplorerPane {
         pane
     }
 
+    /// The branch checked out at the root, and the commit of a detached HEAD.
+    pub(crate) fn head(&self) -> (Option<String>, Option<String>) {
+        let header = &self.git_header;
+        (header.branch.clone(), header.commit_abbrev.clone())
+    }
+
     /// Canonical active root, when it could be installed.
     pub fn root(&self) -> Option<&Path> {
         self.root.as_deref()

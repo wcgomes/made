@@ -22,13 +22,14 @@ Made is a native desktop workspace for working with coding agents in the termina
 **Workspaces and tabs**
 - Each tab runs its own shell, processes, explorer, preview and focus. Closing one tab leaves the others running.
 - Shell tabs are named after the current folder and update when you `cd`. Agent tabs show the session title and fall back to the program name.
-- A terminal or agent icon leads every tab. Session dots show busy (pulsing), idle and attention (yellow) states.
+- A terminal or agent icon leads every tab. One status dot per tab shows busy (pulsing), idle or attention (yellow), the most urgent of its sessions. Pointing at a tab shows its session, status, folder, branch and SSH server.
 - Shell cwd follow uses launch-local hooks for bash, zsh, fish and PowerShell, with support for paths that contain spaces or Unicode.
 
 **Open workspace screen** (the `+` button, `--picker`, or closing the last tab)
 - A host bar lists Local first, then your saved SSH hosts with their connection state and the agents detected on each. You add, edit, test and remove hosts from the same bar.
 - Folder navigation uses an expandable folder tree and an editable address bar. Paste an absolute path and press Enter to jump to it.
 - A git indicator and a Worktrees list (main worktree first) show change counts split into conflicted, staged, modified and untracked.
+- Active sessions come first: what runs in your tabs, in the background of Claude Code, Codex or OpenCode, or in another terminal, with its status. Pick one to go to its tab or attach to it; delete one that Made can stop, after a confirmation, and it is stopped first.
 - Recent sessions of the detected agents, on your machine or on the SSH host, are listed beside the folders in one list, newest first, with title, folder, branch and age. Pick one to resume it with its agent in its own folder; type to filter; point at one to delete it, after a confirmation. Without any agent on the host, the folders take the whole screen.
 - Launch buttons appear in a fixed order: Terminal first, then each detected agent (Antigravity CLI, Claude Code, Grok Build, OpenCode). Cmd/Ctrl+Enter launches a Terminal.
 

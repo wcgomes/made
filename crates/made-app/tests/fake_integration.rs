@@ -1397,7 +1397,10 @@ fn a_fake_at_rank_250_brands_a_tab_over_grok_and_yields_to_opencode_and_claude()
     let summary = tab(&model);
     assert_eq!(summary.mark, Some(FAKE_DESCRIPTOR.mark));
     assert_eq!(summary.dot, Some(SessionActivity::Busy));
-    assert_eq!(summary.tooltip.as_deref(), Some("Fake session — Running"));
+    assert_eq!(
+        summary.tooltip,
+        format!("Fake session\nRunning · Fake Agent\n{}", fake_dir.display())
+    );
     assert!(
         summary
             .accessible_name

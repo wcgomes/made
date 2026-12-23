@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use crate::integrations::IntegrationRef;
 use made_platform::find_executable_on_path;
 use made_remote::protocol::AuthorityId;
-use made_remote::sessions::{resume_arguments, SessionProgram};
+use made_remote::sessions::{attach_arguments, resume_arguments, SessionProgram};
 use made_terminal::PtyOptions;
 
 /// A stored session a tab is opened for.
@@ -20,6 +20,9 @@ pub struct ResumeSession {
     pub program: SessionProgram,
     /// Its identifier there.
     pub id: String,
+    /// What its program attaches to when the session is running elsewhere;
+    /// without it the session is resumed.
+    pub attach: Option<String>,
 }
 
 /// Which child process a workspace terminal starts.
@@ -98,7 +101,10 @@ impl TerminalTarget {
         if tui.session_program() != Some(session.program) {
             return None;
         }
-        let arguments = resume_arguments(session.program, &session.id)?;
+        let arguments = match &session.attach {
+            Some(attach) => attach_arguments(session.program, attach)?,
+            None => resume_arguments(session.program, &session.id)?,
+        };
         Some(self.pty_options(cwd, path)?.with_args(arguments))
     }
 

@@ -6,4 +6,4 @@
 - [Claude Code](claude-code.md) — OSC 7501, plugin, spool, SSH — Claude Code launch, status protocol, session plugin, and diagnostics.
 - [Codex](codex.md) — OSC 7577, hooks, SSH — Session switches, hook approval, and terminal ownership limits.
 - [Adding an Integration](adding-an-integration.md) — module, trait, rank, PRODUCT — Standard structure and checklist for a new agent integration.
-- [Recent Sessions](recent-sessions.md) — session list, resume, stores — Reading agent session stores and resuming from the Open workspace screen.
+- [Recent Sessions](recent-sessions.md) — session list, active sessions, resume, stores — Reading agent session stores, asking what runs, and resuming, attaching or deleting from the Open workspace screen.

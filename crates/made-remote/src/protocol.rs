@@ -961,6 +961,17 @@ pub fn decode_structured<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(bytes).map_err(|_| ProtocolError::Malformed)
 }
 
+/// The session a launch opens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionResume {
+    pub id: String,
+    /// What its program attaches to when the session is running; without it
+    /// the session is resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach: Option<String>,
+}
+
 /// Closed verbs and their replies. Content-bearing Debug is deliberately opaque.
 /// Each streamed result keeps the request id, identity and an explicit final bit.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -976,7 +987,7 @@ pub enum Operation {
         /// The session of the target's program to resume. Omitted from the
         /// wire when absent, so a plain launch is the frame it always was.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        resume: Option<String>,
+        resume: Option<SessionResume>,
         rows: u16,
         cols: u16,
     },
@@ -1543,9 +1554,15 @@ impl Operation {
             }
             Self::Open {
                 target,
-                resume: Some(id),
+                resume: Some(resume),
                 ..
-            } if *target == LaunchTarget::Shell || !valid_session_id(id) => {
+            } if *target == LaunchTarget::Shell
+                || !valid_session_id(&resume.id)
+                || resume
+                    .attach
+                    .as_ref()
+                    .is_some_and(|id| !valid_session_id(id)) =>
+            {
                 return Err(ProtocolError::Limit);
             }
             Self::Cancel { request_id: 0 }
@@ -2749,7 +2766,12 @@ pub enum BrowseOperation {
     BrowseSessions {
         programs: Vec<SessionProgram>,
     },
-    /// The serialized [`crate::sessions::SessionList`], chunked.
+    /// Ask which sessions of `programs` are active for this server's user.
+    BrowseActiveSessions {
+        programs: Vec<SessionProgram>,
+    },
+    /// The serialized [`crate::sessions::SessionList`], or
+    /// [`crate::sessions::ActiveList`] for active sessions, chunked.
     BrowseSessionsResult {
         offset: u64,
         data: Chunk,
@@ -2766,10 +2788,12 @@ pub enum BrowseOperation {
         path: RemotePath,
         result: ResumeCheck,
     },
-    /// Delete session `id` of `program`, which the user confirmed.
+    /// Delete session `id` of `program`, which the user confirmed, after
+    /// stopping it as `start` says.
     BrowseSessionDelete {
         program: SessionProgram,
         id: String,
+        start: crate::sessions::DeletionStart,
     },
     BrowseSessionDeleted {
         program: SessionProgram,
@@ -2816,7 +2840,7 @@ impl BrowseOperation {
             {
                 return Err(ProtocolError::Limit);
             }
-            Self::BrowseSessions { programs }
+            Self::BrowseSessions { programs } | Self::BrowseActiveSessions { programs }
                 if programs.is_empty()
                     || programs.len() > 5
                     || (1..programs.len()).any(|i| programs[..i].contains(&programs[i])) =>
@@ -2861,6 +2885,7 @@ impl BrowseOperation {
                 | Self::BrowseBranchList { .. }
                 | Self::BrowseWorktreeAdd { .. }
                 | Self::BrowseSessions { .. }
+                | Self::BrowseActiveSessions { .. }
                 | Self::BrowseResumeCheck { .. }
                 | Self::BrowseSessionDelete { .. }
         )
@@ -2924,7 +2949,9 @@ impl BrowseEnvelope {
             ) => a == b,
             (BrowseWorktreeAdd { name: a, .. }, BrowseWorktreeAdded { name: b, .. }) => a == b,
             (BrowseBranchList { path: a }, BrowseBranchListResult { path: b, .. }) => a == b,
-            (BrowseSessions { .. }, BrowseSessionsResult { .. }) => true,
+            (BrowseSessions { .. } | BrowseActiveSessions { .. }, BrowseSessionsResult { .. }) => {
+                true
+            }
             (
                 BrowseResumeCheck {
                     program: a,
@@ -2937,7 +2964,9 @@ impl BrowseEnvelope {
                 },
             ) => a == b && c == d,
             (
-                BrowseSessionDelete { program: a, id: c },
+                BrowseSessionDelete {
+                    program: a, id: c, ..
+                },
                 BrowseSessionDeleted {
                     program: b, id: d, ..
                 },

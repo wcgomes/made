@@ -4743,7 +4743,10 @@ mod recent_sessions {
         frame(Operation::Open {
             directory: path("/project"),
             target,
-            resume: resume.map(str::to_owned),
+            resume: resume.map(|id| SessionResume {
+                id: id.to_owned(),
+                attach: None,
+            }),
             rows: 24,
             cols: 80,
         })
@@ -4779,6 +4782,22 @@ mod recent_sessions {
     }
 
     #[test]
+    fn what_a_program_attaches_to_is_checked_like_a_session() {
+        for (attach, valid) in [("1a2b3c4d", true), ("--help", false), ("a b", false)] {
+            let mut request = open(LaunchTarget::Claude, Some("ses_01"));
+            let Operation::Open {
+                resume: Some(resume),
+                ..
+            } = &mut request.operation
+            else {
+                panic!("an open");
+            };
+            resume.attach = Some(attach.to_owned());
+            assert_eq!(request.validate().is_ok(), valid, "{attach:?}");
+        }
+    }
+
+    #[test]
     fn session_requests_round_trip_and_replies_match_them() {
         let identity = grant();
         let list = browse(
@@ -4796,7 +4815,26 @@ mod recent_sessions {
                 path: path("/project"),
             },
         );
-        for request in [&list, &check] {
+        let active = browse(
+            &identity,
+            2,
+            BrowseOperation::BrowseActiveSessions {
+                programs: vec![SessionProgram::Claude],
+            },
+        );
+        let answer = browse(
+            &identity,
+            2,
+            BrowseOperation::BrowseSessionsResult {
+                offset: 0,
+                data: Chunk::new(b"{}".to_vec()).unwrap(),
+                done: true,
+            },
+        );
+        for request in [&list, &active] {
+            answer.validate_reply(request).unwrap();
+        }
+        for request in [&list, &active, &check] {
             request.validate_request().unwrap();
             assert_eq!(
                 &decode_browse(&encode_browse(request).unwrap()).unwrap(),
@@ -4831,7 +4869,7 @@ mod recent_sessions {
 
     #[test]
     fn a_session_deletion_names_one_valid_session_and_its_answer_the_same() {
-        use made_remote::sessions::SessionDeletion;
+        use made_remote::sessions::{DeletionStart, SessionDeletion};
         let identity = grant();
         let request = |id: &str| {
             browse(
@@ -4840,6 +4878,7 @@ mod recent_sessions {
                 BrowseOperation::BrowseSessionDelete {
                     program: SessionProgram::Codex,
                     id: id.to_owned(),
+                    start: DeletionStart::Background,
                 },
             )
         };

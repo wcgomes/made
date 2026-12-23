@@ -4,11 +4,13 @@
 //! The app runs this for Local and the companion runs it for its server. Each
 //! program's reader takes only the metadata a row shows, never starts the
 //! program and never writes to its store; only a deletion the user confirmed
-//! ([`delete_session`]) changes one. Everything a store says is
-//! untrusted: identifiers are checked, text is sanitized and cut, and reads are
-//! bounded in size and time.
+//! ([`delete_session`]) changes one. Which sessions run now is asked of the
+//! programs themselves ([`read_active`]). Everything a store or a program says
+//! is untrusted: identifiers are checked, text is sanitized and cut, and reads
+//! are bounded in size and time.
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::sanitize::sanitize_display;
 
+mod active;
 mod antigravity;
 mod claude;
 mod codex;
@@ -25,7 +28,11 @@ mod grok;
 mod opencode;
 mod sqlite;
 
-pub use delete::{delete_session, SessionDeletion, DELETE_DEADLINE};
+pub use active::{
+    attach_arguments, read_active, read_active_within, ActiveList, ActiveSession, ActiveStatus,
+    MAX_ACTIVE,
+};
+pub use delete::{delete_session, DeletionStart, SessionDeletion, DELETE_DEADLINE};
 
 /// Most sessions one host lists.
 pub const MAX_SESSIONS: usize = 200;
@@ -120,17 +127,24 @@ impl SessionList {
                 .is_none_or(|home| home.len() <= MAX_DIRECTORY_BYTES)
             && self.records.iter().all(|record| {
                 valid_session_id(&record.id)
-                    && record.directory.len() <= MAX_DIRECTORY_BYTES
-                    && record.directory.starts_with('/')
-                    && !record.directory.contains('\0')
-                    && record.title.as_ref().is_none_or(|title| {
-                        !title.is_empty() && sanitize_display(title, MAX_TITLE_CHARS) == *title
-                    })
-                    && record.branch.as_ref().is_none_or(|branch| {
-                        !branch.is_empty() && sanitize_display(branch, MAX_BRANCH_CHARS) == *branch
-                    })
+                    && is_listed_directory(&record.directory)
+                    && is_shown_text(&record.title, MAX_TITLE_CHARS)
+                    && is_shown_text(&record.branch, MAX_BRANCH_CHARS)
             })
     }
+}
+
+/// Whether a folder that crossed a trust boundary is one a list can have.
+fn is_listed_directory(directory: &str) -> bool {
+    directory.len() <= MAX_DIRECTORY_BYTES
+        && directory.starts_with('/')
+        && !directory.contains('\0')
+}
+
+/// Whether text that crossed a trust boundary is as [`shown_text`] leaves it.
+fn is_shown_text(text: &Option<String>, limit: usize) -> bool {
+    text.as_ref()
+        .is_none_or(|text| !text.is_empty() && sanitize_display(text, limit) == *text)
 }
 
 /// Whether `id` can be passed to a program as a session identifier: 1 to 128
@@ -161,6 +175,7 @@ pub fn resume_arguments(program: SessionProgram, id: &str) -> Option<Vec<OsStrin
 
 /// What a reader may use: the environment the program's direct launch gets,
 /// the user's home and the moment to give up.
+#[derive(Clone)]
 struct ReadContext {
     environment: Environment,
     home: PathBuf,
@@ -175,6 +190,17 @@ impl ReadContext {
         } else {
             Ok(())
         }
+    }
+
+    /// A run of `executable`, which sees only that environment.
+    fn command(&self, executable: &Path) -> Command {
+        let variables = self.environment.vars().iter();
+        let mut command = Command::new(executable);
+        command
+            .env_clear()
+            .envs(variables.map(|(name, value)| (name, value)))
+            .current_dir(&self.home);
+        command
     }
 
     /// The absolute directory `variable` names, else `default` under home.
@@ -239,40 +265,21 @@ pub fn read_sessions_within(
             .collect();
         return list;
     };
-    let deadline = Instant::now() + limit;
-    let (sender, receiver) = mpsc::channel();
-    for (index, program) in programs.iter().copied().enumerate() {
-        let sender = sender.clone();
-        let context = ReadContext {
-            environment: environment.clone(),
-            home: home.clone(),
-            deadline,
-        };
-        // A read stuck in the filesystem outlives the limit on its own thread.
-        let spawned = std::thread::Builder::new()
-            .name("made-sessions".to_owned())
-            .spawn(move || {
-                let _ = sender.send((index, read_program(program, &context)));
-            });
-        drop(spawned);
-    }
-    drop(sender);
-    let mut results: Vec<Option<ProgramResult>> = programs.iter().map(|_| None).collect();
-    while results.iter().any(Option::is_none) {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match receiver.recv_timeout(left) {
-            Ok((index, result)) => results[index] = Some(result),
-            Err(_) => break,
-        }
-    }
+    let context = ReadContext {
+        environment: environment.clone(),
+        home,
+        deadline: Instant::now() + limit,
+    };
+    let results = on_own_threads(&context, programs.to_vec(), |program, context| {
+        read_program(*program, context)
+    });
     for (program, result) in programs.iter().zip(results) {
         match result {
-            Some(Ok((records, more))) => {
+            Ok((records, more)) => {
                 list.records.extend(records);
                 list.truncated |= more;
             }
-            Some(Err(failure)) => list.failures.push((*program, failure)),
-            None => list.failures.push((*program, SourceFailure::TimedOut)),
+            Err(failure) => list.failures.push((*program, failure)),
         }
     }
     list.records.sort_by(|a, b| {
@@ -283,6 +290,39 @@ pub fn read_sessions_within(
     list.truncated |= list.records.len() > MAX_SESSIONS;
     list.records.truncate(MAX_SESSIONS);
     list
+}
+
+/// What `read` gives for each of `sources`, in their order. Each has a thread
+/// of its own, and one that gives nothing by the deadline has timed out.
+fn on_own_threads<S: Send + 'static, T: Send + 'static>(
+    context: &ReadContext,
+    sources: Vec<S>,
+    read: impl Fn(&S, &ReadContext) -> Result<T, SourceFailure> + Clone + Send + 'static,
+) -> Vec<Result<T, SourceFailure>> {
+    let mut results: Vec<Option<_>> = sources.iter().map(|_| None).collect();
+    let (sender, receiver) = mpsc::channel();
+    for (index, source) in sources.into_iter().enumerate() {
+        let (sender, context, read) = (sender.clone(), context.clone(), read.clone());
+        // A read stuck in the filesystem outlives the limit on its own thread.
+        let spawned = std::thread::Builder::new()
+            .name("made-sessions".to_owned())
+            .spawn(move || {
+                let _ = sender.send((index, read(&source, &context)));
+            });
+        drop(spawned);
+    }
+    drop(sender);
+    while results.iter().any(Option::is_none) {
+        let left = context.deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(left) {
+            Ok((index, result)) => results[index] = Some(result),
+            Err(_) => break,
+        }
+    }
+    results
+        .into_iter()
+        .map(|result| result.unwrap_or(Err(SourceFailure::TimedOut)))
+        .collect()
 }
 
 type ProgramResult = Result<(Vec<SessionRecord>, bool), SourceFailure>;
@@ -331,23 +371,29 @@ fn plain_directory(stored: &str) -> Option<String> {
     plain.into_os_string().into_string().ok()
 }
 
+/// Text sanitized and cut to `limit`; `None` when nothing is left to show.
+fn shown_text(value: Option<String>, limit: usize) -> Option<String> {
+    value
+        .map(|value| sanitize_display(value.trim(), limit).trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// The title of a row: a title, else a label, which may start a prompt.
+fn shown_title(title: Option<String>, label: Option<String>) -> Option<String> {
+    shown_text(title, MAX_TITLE_CHARS).or_else(|| shown_text(label, MAX_LABEL_CHARS))
+}
+
 /// Check and sanitize one found session; `None` when it cannot be listed.
 fn clean(program: SessionProgram, session: FoundSession) -> Option<SessionRecord> {
     if !valid_session_id(&session.id) {
         return None;
     }
     let directory = plain_directory(&session.directory)?;
-    let text = |value: Option<String>, limit: usize| {
-        value
-            .map(|value| sanitize_display(value.trim(), limit).trim().to_owned())
-            .filter(|value| !value.is_empty())
-    };
     Some(SessionRecord {
         program,
-        title: text(session.title, MAX_TITLE_CHARS)
-            .or_else(|| text(session.label, MAX_LABEL_CHARS)),
+        title: shown_title(session.title, session.label),
         directory_state: directory_state(Path::new(&directory)),
-        branch: text(session.branch, MAX_BRANCH_CHARS),
+        branch: shown_text(session.branch, MAX_BRANCH_CHARS),
         created_ms: session.created_ms,
         updated_ms: session.updated_ms,
         id: session.id,

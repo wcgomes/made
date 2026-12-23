@@ -599,6 +599,7 @@ fn serve_browse(
 ) -> io::Result<()> {
     let output = &BrowseOutput::new(output);
     let reading_sessions = Arc::new(AtomicBool::new(false));
+    let asking_active = Arc::new(AtomicBool::new(false));
     open.validate_request().map_err(|_| fail())?;
     if open.operation != BrowseOperation::BrowseOpen {
         return Err(fail());
@@ -633,7 +634,8 @@ fn serve_browse(
                 browse_worktree_remove(path, worktree)
             }
             BrowseOperation::BrowseBranchList { path } => browse_branch_list(path),
-            // At most one session read, and one deletion, of the grant runs.
+            // At most one session read, one question about active ones and one
+            // deletion of the grant run.
             BrowseOperation::BrowseSessions { programs } => {
                 let programs = programs.clone();
                 match answer_beside(output, &request, &reading_sessions, move || {
@@ -643,10 +645,19 @@ fn serve_browse(
                     Err(code) => browse_error(code),
                 }
             }
-            BrowseOperation::BrowseSessionDelete { program, id } => {
-                let (program, id) = (*program, id.clone());
+            BrowseOperation::BrowseActiveSessions { programs } => {
+                let programs = programs.clone();
+                match answer_beside(output, &request, &asking_active, move || {
+                    browse_active_sessions(&programs)
+                }) {
+                    Ok(()) => continue,
+                    Err(code) => browse_error(code),
+                }
+            }
+            BrowseOperation::BrowseSessionDelete { program, id, start } => {
+                let (program, id, start) = (*program, id.clone(), *start);
                 match answer_beside(output, &request, deleting_session, move || {
-                    vec![browse_session_delete(program, id)]
+                    vec![browse_session_delete(program, id, start)]
                 }) {
                     Ok(()) => continue,
                     Err(code) => browse_error(code),
@@ -938,8 +949,22 @@ fn browse_branch_list(path: &RemotePath) -> Vec<BrowseOperation> {
 /// The recent sessions of `programs`, as one chunked structured value. Only
 /// metadata leaves this server, and nothing is written or logged.
 fn browse_sessions(programs: &[SessionProgram]) -> Vec<BrowseOperation> {
-    let list = sessions::read_sessions(programs, &Environment::current());
-    let Ok(bytes) = encode_structured(&list, MAX_SESSIONS_WIRE_BYTES) else {
+    browse_session_list(&sessions::read_sessions(programs, &Environment::current()))
+}
+
+/// Which sessions of `programs` are active, each program asked as its launch
+/// on this server finds it.
+fn browse_active_sessions(programs: &[SessionProgram]) -> Vec<BrowseOperation> {
+    let environment = Environment::current();
+    let found: Vec<_> = programs
+        .iter()
+        .filter_map(|program| Some((*program, session_executable(*program, &environment)?)))
+        .collect();
+    browse_session_list(&sessions::read_active(&found, &environment))
+}
+
+fn browse_session_list(list: &impl serde::Serialize) -> Vec<BrowseOperation> {
+    let Ok(bytes) = encode_structured(list, MAX_SESSIONS_WIRE_BYTES) else {
         return browse_error(ErrorCode::Limit);
     };
     let count = bytes.chunks(MAX_CHUNK_BYTES).len();
@@ -988,10 +1013,15 @@ fn session_executable(program: SessionProgram, environment: &Environment) -> Opt
 
 /// Delete session `id` of `program` for this server's user. Nothing the
 /// program prints leaves this server.
-fn browse_session_delete(program: SessionProgram, id: String) -> BrowseOperation {
+fn browse_session_delete(
+    program: SessionProgram,
+    id: String,
+    start: sessions::DeletionStart,
+) -> BrowseOperation {
     let environment = Environment::current();
     let executable = session_executable(program, &environment);
-    let outcome = sessions::delete_session(program, &id, executable.as_deref(), &environment);
+    let outcome =
+        sessions::delete_session(program, &id, start, executable.as_deref(), &environment);
     BrowseOperation::BrowseSessionDeleted {
         program,
         id,
@@ -1083,8 +1113,11 @@ fn daemon() -> io::Result<()> {
     // to a new session. `frontend` checked its folder and program.
     let args = match resume {
         None => args,
-        Some(id) => session_program(*target)
-            .and_then(|program| sessions::resume_arguments(program, id))
+        Some(resume) => session_program(*target)
+            .and_then(|program| match &resume.attach {
+                Some(attach) => sessions::attach_arguments(program, attach),
+                None => sessions::resume_arguments(program, &resume.id),
+            })
             .ok_or_else(fail)?,
     };
     let inputs = PathsInputs::from_env(PlatformFamily::current());

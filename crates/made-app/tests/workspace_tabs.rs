@@ -4988,7 +4988,7 @@ mod tab_presentation_characterization {
             "none",
             &[],
             "Tab: project-alpha",
-            &["×", "<root>"],
+            &["×", "project-alpha", "<root>"],
         )
     }
 
@@ -4998,7 +4998,7 @@ mod tab_presentation_characterization {
             "grok",
             &["idle"],
             "Tab: Grok Build — Idle",
-            &["×", "Idle"],
+            &["×", "Grok Build", "Idle", "<root>"],
         )
     }
 
@@ -5008,7 +5008,7 @@ mod tab_presentation_characterization {
             "claude-code",
             &["busy"],
             "Tab: Claude Code — Window title — Running",
-            &["×", "Window title — Running"],
+            &["×", "Window title", "Running · Claude Code", "<root>"],
         )
     }
 
@@ -5018,7 +5018,7 @@ mod tab_presentation_characterization {
             "opencode",
             &["idle"],
             "Tab: OpenCode — Owned session — Idle",
-            &["×", "Owned session — Idle"],
+            &["×", "Owned session", "Idle · OpenCode", "<root>"],
         )
     }
 
@@ -5080,21 +5080,38 @@ mod tab_presentation_characterization {
             "none",
             &[],
             "Tab: project on SSH host remote-server",
-            &["×", "SSH: remote-server (remote-server)\n/project"],
+            &[
+                "×",
+                "project",
+                "/project",
+                "SSH: remote-server (remote-server)",
+            ],
         );
         let grok = expect(
             "Grok Build",
             "grok",
             &["busy"],
             "Tab: Grok Build on SSH host remote-server — Running",
-            &["×", "SSH: remote-server (remote-server)\nRunning"],
+            &[
+                "×",
+                "Grok Build",
+                "Running",
+                "/project",
+                "SSH: remote-server (remote-server)",
+            ],
         );
         let opencode = expect(
             "Remote",
             "opencode",
             &["busy"],
             "Tab: OpenCode — Remote on SSH host remote-server — Running",
-            &["×", "SSH: remote-server (remote-server)\nRemote — Running"],
+            &[
+                "×",
+                "Remote",
+                "Running · OpenCode",
+                "/project",
+                "SSH: remote-server (remote-server)",
+            ],
         );
         let claude = expect(
             "Remote session",
@@ -5103,7 +5120,10 @@ mod tab_presentation_characterization {
             "Tab: Claude Code — Remote session on SSH host remote-server — Running",
             &[
                 "×",
-                "SSH: remote-server (remote-server)\nRemote session — Running",
+                "Remote session",
+                "Running · Claude Code",
+                "/project",
+                "SSH: remote-server (remote-server)",
             ],
         );
         // (OpenCode active, Claude Code present, Grok open).
@@ -5564,10 +5584,7 @@ fn a_shell_tab_label_follows_cd() {
     wait(&mut model, "projeto café");
     let (name, tooltip) = label(&model);
     assert_eq!(name, "projeto café");
-    assert_eq!(
-        tooltip.as_deref(),
-        Some(target.display().to_string().as_str())
-    );
+    assert_eq!(tooltip, format!("projeto café\n{}", target.display()));
     type_command(model.workspace_mut(id).unwrap(), "cd /");
     wait(&mut model, "/");
     assert_eq!(label(&model).0, "/");

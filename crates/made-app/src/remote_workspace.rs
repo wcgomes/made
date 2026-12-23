@@ -5749,7 +5749,9 @@ use made_remote::protocol::{
     AuthorityId, BrowseEnvelope, BrowseFrameDecoder, BrowseGrant, BrowseIdentity, BrowseOperation,
     BrowseReplyProgress, DirectoryCheck, EntryKind, ResumeCheck, MAX_SESSIONS_WIRE_BYTES,
 };
-use made_remote::sessions::{SessionDeletion, SessionList, SessionProgram, DELETE_DEADLINE};
+use made_remote::sessions::{
+    ActiveList, DeletionStart, SessionDeletion, SessionList, SessionProgram, DELETE_DEADLINE,
+};
 use std::path::PathBuf;
 
 /// How long one browse request may stay unanswered once it is on the wire.
@@ -5904,6 +5906,8 @@ pub enum BrowseEvent {
     /// The recent sessions of the server's user; `None` when the server did
     /// not send a list that passes [`SessionList::is_valid`].
     Sessions { list: Option<SessionList> },
+    /// What is active on the server; `None` when no usable answer came.
+    ActiveSessions { list: Option<ActiveList> },
     /// The check right before session `id` of `program` is resumed; `None`
     /// when the server did not answer it.
     ResumeChecked {
@@ -5946,6 +5950,7 @@ enum BrowsePurpose {
     BranchList(RemotePath),
     AddWorktree(String),
     Sessions,
+    ActiveSessions,
     Resume(SessionProgram, String, RemotePath),
     DeleteSession(SessionProgram, String),
 }
@@ -6160,6 +6165,27 @@ impl RemoteBrowse {
         .map(|_| ())
     }
 
+    /// Ask which sessions of `programs` are active, unless a question waits
+    /// for its answer.
+    pub fn read_active(&mut self, programs: Vec<SessionProgram>) -> Result<(), ProtocolError> {
+        if self.is_reading_active() {
+            return Ok(());
+        }
+        self.send(
+            BrowseOperation::BrowseActiveSessions { programs },
+            BrowsePurpose::ActiveSessions,
+        )
+        .map(|_| ())
+    }
+
+    /// Whether the answer about active sessions is still to come.
+    pub fn is_reading_active(&self) -> bool {
+        self.pending
+            .iter()
+            .chain(&self.queued)
+            .any(|pending| matches!(pending.purpose, BrowsePurpose::ActiveSessions))
+    }
+
     /// Check on the server that session `id` of `program` can be resumed in
     /// `path`, right before it is.
     pub fn check_resume(
@@ -6185,17 +6211,20 @@ impl RemoteBrowse {
             .any(|pending| matches!(pending.purpose, BrowsePurpose::DeleteSession(..)))
     }
 
-    /// Delete session `id` of `program`, which the user confirmed. The server
+    /// Delete session `id` of `program`, which the user confirmed, after
+    /// stopping it as `start` says. The server
     /// answers it beside the other requests.
     pub fn delete_session(
         &mut self,
         program: SessionProgram,
         id: String,
+        start: DeletionStart,
     ) -> Result<u64, ProtocolError> {
         self.send(
             BrowseOperation::BrowseSessionDelete {
                 program,
                 id: id.clone(),
+                start,
             },
             BrowsePurpose::DeleteSession(program, id),
         )
@@ -6493,6 +6522,15 @@ impl RemoteBrowse {
                 .filter(SessionList::is_valid);
                 events.push(BrowseEvent::Sessions { list });
             }
+            BrowsePurpose::ActiveSessions => {
+                let list = made_remote::protocol::decode_structured::<ActiveList>(
+                    &pending.data,
+                    MAX_SESSIONS_WIRE_BYTES,
+                )
+                .ok()
+                .filter(ActiveList::is_valid);
+                events.push(BrowseEvent::ActiveSessions { list });
+            }
             BrowsePurpose::Resume(program, id, path) => {
                 let result = match operation {
                     BrowseOperation::BrowseResumeChecked { result, .. } => Some(*result),
@@ -6725,6 +6763,9 @@ impl RemoteBrowse {
                 },
             }),
             BrowsePurpose::Sessions => events.push(BrowseEvent::Sessions { list: None }),
+            BrowsePurpose::ActiveSessions => {
+                events.push(BrowseEvent::ActiveSessions { list: None });
+            }
             BrowsePurpose::Resume(program, id, path) => events.push(BrowseEvent::ResumeChecked {
                 program,
                 id,

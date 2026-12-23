@@ -3073,20 +3073,71 @@ impl Workbench {
             .and_then(SessionFollowCoordinator::active_session)
     }
 
-    /// Whether this tab is known to have session `id` of `program` open: its
-    /// live program last reported it, or the tab was opened for it and the
-    /// program still runs without having reported another.
+    /// Whether this tab is known to have session `id` of `program` open.
     pub(crate) fn has_session(&self, program: SessionProgram, id: &str) -> bool {
-        match self.reported_session(program) {
-            Some(reported) => reported == id,
-            None => {
-                self.resume
-                    .as_ref()
-                    .is_some_and(|session| session.program == program && session.id == id)
-                    && (self.terminal.as_ref().is_some_and(TerminalPane::is_running)
-                        || self.remote_connecting())
-            }
+        self.open_session(program).is_some_and(|open| open == id)
+    }
+
+    /// The session of `program` this tab is known to have open: the one its
+    /// live program last reported, or the one the tab was opened for while the
+    /// program still runs without having reported another.
+    pub(crate) fn open_session(&self, program: SessionProgram) -> Option<String> {
+        self.reported_session(program).or_else(|| {
+            let session = self.resume.as_ref()?;
+            (session.program == program
+                && (self.terminal.as_ref().is_some_and(TerminalPane::is_running)
+                    || self.remote_connecting()))
+            .then(|| session.id.clone())
+        })
+    }
+
+    /// Whether this tab was opened to attach to session `id`, which runs
+    /// outside it.
+    pub(crate) fn attached_to(&self, id: &str) -> bool {
+        self.resume
+            .as_ref()
+            .is_some_and(|session| session.attach.is_some() && session.id == id)
+    }
+
+    /// The folder a tab names: the one its program works in when it presents
+    /// one, else its shell's; on a server, that server's.
+    pub(crate) fn tab_folder(&self, branded: bool) -> String {
+        let shell = || {
+            self.remote_cwd_label()
+                .unwrap_or_else(|| self.shell_cwd().display().to_string())
+        };
+        if !branded {
+            return shell();
         }
+        match &self.remote {
+            Some(remote) => remote.workspace.root().to_utf8().ok().map(str::to_owned),
+            None => self.explorer_root().map(|root| root.display().to_string()),
+        }
+        .unwrap_or_else(shell)
+    }
+
+    /// The branch checked out in `folder`, or the commit of a detached HEAD,
+    /// when the explorer shows that folder and knows it.
+    pub(crate) fn branch_of(&self, folder: &str) -> Option<String> {
+        if self.tab_folder(true) != folder {
+            return None;
+        }
+        let (branch, commit) = match &self.remote {
+            Some(remote) => {
+                let git = remote.workspace.projection().git_view.as_ref()?;
+                (git.branch.clone(), git.commit.clone())
+            }
+            None => self.explorer.as_ref()?.head(),
+        };
+        branch.or_else(|| commit.map(|commit| format!("Detached at {commit}")))
+    }
+
+    /// Whether closing this tab tells that its program ended: always here, and
+    /// on a server while the tab is connected to it.
+    pub(crate) fn can_confirm_end(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_none_or(|remote| remote.client.is_some())
     }
 
     /// The session of `program` this tab's live program last reported.
@@ -6290,7 +6341,12 @@ impl Workbench {
             remote.session_open,
             directory,
             launch,
-            self.resume.as_ref().map(|session| session.id.clone()),
+            self.resume
+                .as_ref()
+                .map(|session| made_remote::protocol::SessionResume {
+                    id: session.id.clone(),
+                    attach: session.attach.clone(),
+                }),
             rows,
             cols,
         );
@@ -11434,6 +11490,7 @@ mod tests {
         probe.resume = Some(ResumeSession {
             program: SessionProgram::Grok,
             id: "opened-for".to_owned(),
+            attach: None,
         });
         assert!(probe.has_session(SessionProgram::Grok, "opened-for"));
         assert!(!probe.has_session(SessionProgram::Codex, "opened-for"));
@@ -11469,6 +11526,7 @@ mod tests {
         probe.resume = Some(ResumeSession {
             program: SessionProgram::Grok,
             id: "one".to_owned(),
+            attach: None,
         });
         let pid = |probe: &GrokRunningProbe| probe.terminal.as_ref().and_then(TerminalPane::pid);
         let first = pid(&probe);

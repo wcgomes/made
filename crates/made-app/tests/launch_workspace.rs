@@ -1008,10 +1008,84 @@ fn a_listed_session_resumes_with_its_program_in_its_own_folder() {
         // The running tab opened for the session is selected, not doubled.
         let resumed = model.active_workspace_id();
         show_screen(&mut model);
-        model.screen_open_session(index);
+        assert_eq!(
+            model.screen_sessions().unwrap().row(0).unwrap().key.id,
+            format!("session-{index}"),
+            "{label}: it is active"
+        );
+        model.screen_open_session(0);
         assert_eq!(model.active_workspace_id(), resumed, "{label}");
         assert!(!model.start_pending() && !model.is_picker(), "{label}");
         assert_eq!(model.workspace_count(), 2, "{label}");
+        model.shutdown();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_running_session_is_attached_to_and_never_resumed() {
+    use made_remote::sessions::{ActiveList, ActiveSession, ActiveStatus, SessionProgram};
+    if isolated_claude_launch("a_running_session_is_attached_to_and_never_resumed") {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let first = work.path().canonicalize().unwrap();
+    for (program, id, attach, arguments) in [
+        (
+            SessionProgram::Claude,
+            "session-1",
+            Some("1a2b3c4d"),
+            Some(["attach", "1a2b3c4d"]),
+        ),
+        (
+            SessionProgram::Codex,
+            "session-2",
+            Some("session-2"),
+            Some(["resume", "session-2"]),
+        ),
+        (SessionProgram::Claude, "session-1", None, None),
+    ] {
+        let mut model = model_listing_sessions(&first, &first);
+        model.hold_active_sessions(ActiveList {
+            now_ms: 1_000_000,
+            sessions: vec![ActiveSession {
+                program,
+                id: id.to_owned(),
+                attach: attach.map(str::to_owned),
+                background: attach.is_some(),
+                title: None,
+                directory: None,
+                directory_state: None,
+                status: ActiveStatus::Running,
+                since_ms: None,
+            }],
+            failures: Vec::new(),
+        });
+        screen_frame(&mut model);
+        assert_eq!(model.screen_sessions().unwrap().row(0).unwrap().key.id, id);
+        model.screen_open_session(0);
+        model.ensure_workbench();
+        match arguments {
+            Some(arguments) => {
+                assert_eq!(model.workspace_count(), 2, "{program:?}");
+                let options = model.workbench().unwrap().terminal().unwrap().options();
+                assert_eq!(options.args, arguments, "{program:?}");
+
+                // Its tab closes once the program deleted it.
+                show_screen(&mut model);
+                assert!(model.screen_ask_delete_session(0));
+                model.screen_answer_delete_session(true);
+                assert_eq!(model.workspace_count(), 2, "not before it stopped");
+                screen_frame(&mut model);
+                assert_eq!(model.workspace_count(), 1, "{program:?}");
+                assert!(model.is_picker());
+                assert_eq!(model.screen_sessions().unwrap().len(), 4);
+            }
+            None => {
+                assert_eq!(model.workspace_count(), 1, "nothing starts");
+                assert!(model.is_picker());
+            }
+        }
         model.shutdown();
     }
 }
