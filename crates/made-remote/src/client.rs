@@ -2071,6 +2071,7 @@ mod tests {
         let first = client
             .request(
                 Operation::Open {
+                    resume: None,
                     directory: root,
                     target: LaunchTarget::Shell,
                     rows: 24,

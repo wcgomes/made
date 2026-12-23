@@ -238,11 +238,13 @@ pub fn first_operation(
     open: SessionOpen,
     directory: RemotePath,
     target: LaunchTarget,
+    resume: Option<made_remote::protocol::SessionResume>,
     rows: u16,
     cols: u16,
 ) -> Operation {
     match open {
         SessionOpen::New => Operation::Open {
+            resume,
             directory,
             target,
             rows,
@@ -406,6 +408,7 @@ mod tests {
             SessionOpen::New,
             directory.clone(),
             LaunchTarget::Shell,
+            None,
             24,
             80,
         );
@@ -414,6 +417,7 @@ mod tests {
             SessionOpen::Reattach,
             directory,
             LaunchTarget::OpenCode,
+            None,
             24,
             80,
         );

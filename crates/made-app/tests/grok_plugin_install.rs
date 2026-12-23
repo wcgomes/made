@@ -308,8 +308,8 @@ fn expect_install(installed: Option<&str>) {
         .expect("grok terminal");
     assert_eq!(
         terminal.options().args,
-        vec![OsString::from("dashboard")],
-        "a menu-launched Grok child is the absolute path plus dashboard"
+        Vec::<OsString>::new(),
+        "a menu-launched Grok child is the absolute path alone"
     );
     assert!(
         terminal

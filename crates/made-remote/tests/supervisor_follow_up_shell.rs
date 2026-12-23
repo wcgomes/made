@@ -110,6 +110,7 @@ impl Fixture {
             identity.clone(),
             1,
             Operation::Open {
+                resume: None,
                 directory: path(&workspace),
                 target: launch.target,
                 rows: 24,

@@ -1040,28 +1040,35 @@ fn status_corner_center(tab: egui::Rect) -> egui::Pos2 {
     egui::pos2(tab.right() - 10.0, tab.center().y)
 }
 
-/// Session dots painted in the tab's right corner, ordered left to right.
+/// Status dots painted at the tab's right end; a tab may have only one.
 fn tab_session_dots(output: &egui::FullOutput, tab: egui::Rect) -> Vec<egui::epaint::CircleShape> {
-    let corner = status_corner_center(tab);
-    let mut dots: Vec<_> = circle_shapes(output)
+    circle_shapes(output)
         .into_iter()
         .filter(|circle| {
             (circle.radius - 2.0).abs() < 0.1
-                && (circle.center.y - corner.y).abs() < 0.75
-                && circle.center.x <= corner.x + 0.75
-                && circle.center.x >= corner.x - 7.0 * 7.0 - 0.75
+                && (circle.center.y - tab.center().y).abs() < 0.75
+                && circle.center.x <= tab.right()
+                && circle.center.x >= tab.right() - 60.0
         })
-        .collect();
-    dots.sort_by(|left, right| left.center.x.total_cmp(&right.center.x));
-    dots
+        .collect()
 }
 
-/// Center of dot `index` in a right-aligned row of `count` dots.
-fn session_dot_center(tab: egui::Rect, index: usize, count: usize) -> egui::Pos2 {
-    egui::pos2(
-        tab.right() - 10.0 - (count - 1 - index) as f32 * 7.0,
-        tab.center().y,
-    )
+/// The tab's one status dot, in its place and in `tone`.
+fn assert_status_dot(
+    output: &egui::FullOutput,
+    tab: egui::Rect,
+    tone: egui::Color32,
+    label: &str,
+) -> egui::epaint::CircleShape {
+    let dots = tab_session_dots(output, tab);
+    assert_eq!(dots.len(), 1, "{label}: a tab paints exactly one dot");
+    assert!(
+        (dots[0].center - status_corner_center(tab)).length() < 0.75,
+        "{label}: the dot sits at the right end: {:?}",
+        dots[0]
+    );
+    assert_session_dot_color(&dots[0], tone, label);
+    dots[0]
 }
 
 fn session_dot_rgb(dot: &egui::epaint::CircleShape) -> (u8, u8, u8) {
@@ -2237,8 +2244,8 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     let no_session_hover = headless.render();
     let no_session_text = output_text(&no_session_hover);
     assert!(
-        !no_session_text.contains(&alpha_path) && !no_session_text.contains("Sessions:"),
-        "an OpenCode tab with no sessions must show no parent tooltip: {no_session_text}"
+        no_session_text.contains(&alpha_path) && !no_session_text.contains("Sessions:"),
+        "an OpenCode tab with no sessions shows its folder: {no_session_text}"
     );
     headless.render_events(vec![egui::Event::PointerMoved(egui::pos2(
         4.0,
@@ -2270,11 +2277,12 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     let busy_output = headless.render_events_at(Vec::new(), headless.last_time + 0.5);
     let alpha_tab = headless.response(workspace_tab_id(alpha_id)).rect;
     let beta_tab = headless.response(workspace_tab_id(beta_id)).rect;
-    let busy_dots = tab_session_dots(&busy_output, alpha_tab);
-    assert_eq!(
-        busy_dots.len(),
-        2,
-        "busy and idle sessions must each paint one dot"
+    // One session runs and one is idle.
+    let busy_dot = assert_status_dot(
+        &busy_output,
+        alpha_tab,
+        made_app::theme::ACCENT,
+        "the busy dot",
     );
     assert!(
         tab_session_dots(&busy_output, beta_tab).is_empty(),
@@ -2286,14 +2294,14 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
         .find(|tab| tab.id == alpha_id)
         .unwrap();
     assert_eq!(summary.label, "Session 0");
-    assert_eq!(
-        summary.tooltip.as_deref(),
-        Some("Session 0 — Sessions: 1 running, 1 idle")
+    assert!(
+        summary
+            .tooltip
+            .starts_with(&format!("Session 0\nRunning · OpenCode\n{alpha_path}")),
+        "{}",
+        summary.tooltip
     );
-    assert_eq!(
-        summary.accessible_name,
-        "OpenCode — Session 0 — Sessions: 1 running, 1 idle"
-    );
+    assert_eq!(summary.accessible_name, "OpenCode — Session 0 — Running");
 
     let opencode_icon = icon_named("opencode.svg");
     let icon_image = painted_images(&busy_output)
@@ -2329,37 +2337,14 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
         "the label follows the 16px icon and its 6px gap: {:?} in {alpha_tab:?}",
         alpha_label
     );
-    let busy_dot = &busy_dots[0];
-    let idle_dot = &busy_dots[1];
-    assert!(
-        (busy_dot.radius - 2.0).abs() < 0.1 && (idle_dot.radius - 2.0).abs() < 0.1,
-        "session dots must keep the 4px diameter: {busy_dot:?} {idle_dot:?}"
-    );
-    assert!(
-        (busy_dot.center - session_dot_center(alpha_tab, 0, 2)).length() < 0.75
-            && (idle_dot.center - session_dot_center(alpha_tab, 1, 2)).length() < 0.75,
-        "dots must be right-aligned in row order: {busy_dot:?} {idle_dot:?}"
-    );
-    assert_session_dot_color(busy_dot, made_app::theme::ACCENT, "the busy dot");
-    assert_session_dot_color(idle_dot, made_app::theme::TEXT_TERTIARY, "the idle dot");
-    let busy_opacity = session_dot_alpha(busy_dot) as f32 / 255.0;
+    let busy_opacity = session_dot_alpha(&busy_dot) as f32 / 255.0;
     assert!(
         (0.34..=1.0).contains(&busy_opacity),
         "the busy dot opacity must stay between the pulse bounds: {busy_opacity}"
     );
-    assert_eq!(
-        session_dot_alpha(idle_dot),
-        255,
-        "the idle dot must be static"
-    );
-    let last_inset = alpha_tab.right() - (idle_dot.center.x + idle_dot.radius);
-    assert!(
-        (last_inset - 8.0).abs() < 0.75,
-        "the last dot must keep the documented right inset: {last_inset}"
-    );
     assert!(
         busy_dot.center.x - busy_dot.radius >= alpha_label.right() - 0.75,
-        "the dot row must not overlap the label: dot {:?}, label {alpha_label:?}",
+        "the dot must not overlap the label: dot {:?}, label {alpha_label:?}",
         busy_dot.center
     );
     assert!(
@@ -2372,11 +2357,9 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     let period = 1.8_f64;
     let next_period = ((headless.last_time / period).floor() + 1.0) * period;
     let bright_output = headless.render_events_at(Vec::new(), next_period + period * 0.25);
-    let bright_dots = tab_session_dots(&bright_output, alpha_tab);
-    let bright_alpha = session_dot_alpha(&bright_dots[0]);
+    let bright_alpha = session_dot_alpha(&tab_session_dots(&bright_output, alpha_tab)[0]);
     let dim_output = headless.render_events_at(Vec::new(), next_period + period * 0.75);
-    let dim_dots = tab_session_dots(&dim_output, alpha_tab);
-    let dim_alpha = session_dot_alpha(&dim_dots[0]);
+    let dim_alpha = session_dot_alpha(&tab_session_dots(&dim_output, alpha_tab)[0]);
     assert!(
         bright_alpha > dim_alpha,
         "the busy session dot must pulse in opacity: bright {bright_alpha}, dim {dim_alpha}"
@@ -2390,12 +2373,6 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
         (dim_opacity - 0.35).abs() < 0.02,
         "the busy dot must dim to about 0.35 opacity: {dim_opacity}"
     );
-    assert_eq!(
-        session_dot_alpha(&bright_dots[1]),
-        session_dot_alpha(&dim_dots[1]),
-        "non-busy session dots must not pulse"
-    );
-
     let close_target = headless.response(workspace_tab_close_id(alpha_id)).rect;
     assert!(
         close_target.width() >= 24.0 && close_target.height() >= 24.0,
@@ -2408,7 +2385,7 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     );
     assert!(
         (alpha_tab.width() - 141.8).abs() < 0.75,
-        "two dots on the session-title label must keep the base width: {alpha_tab:?}"
+        "the dot must keep the base width: {alpha_tab:?}"
     );
     assert!(
         (initial_alpha_tab.width() - 280.0).abs() < 0.75,
@@ -2482,17 +2459,17 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
         "the shell tab prompt strokes must sit inside its terminal window"
     );
 
-    headless.hover_until_text(workspace_tab_id(alpha_id), "Sessions: 1 running, 1 idle");
+    headless.hover_until_text(workspace_tab_id(alpha_id), "Running");
     headless.advance(0.2);
     let busy_hover = headless.render();
     let busy_text = output_text(&busy_hover);
     assert!(
-        busy_text.contains("Sessions: 1 running, 1 idle"),
-        "the busy tab tooltip must summarize every session: {busy_text}"
+        busy_text.contains("Running") && !busy_text.contains("Sessions:"),
+        "the busy tab tooltip must say the status: {busy_text}"
     );
     assert!(
-        !busy_text.contains(&alpha_path),
-        "the OpenCode tab tooltip must omit the workspace path: {busy_text}"
+        busy_text.contains(&alpha_path),
+        "the OpenCode tab tooltip names the folder: {busy_text}"
     );
     let alpha_tab = headless.response(workspace_tab_id(alpha_id)).rect;
     assert!(
@@ -2538,37 +2515,13 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     headless.advance(0.2);
     let attention_output = headless.render_events_at(Vec::new(), headless.last_time + 0.25);
     let alpha_tab = headless.response(workspace_tab_id(alpha_id)).rect;
-    let attention_dots = tab_session_dots(&attention_output, alpha_tab);
-    assert_eq!(
-        attention_dots.len(),
-        3,
-        "each of attention, idle, and busy must paint one dot"
-    );
-    for (index, dot) in attention_dots.iter().enumerate() {
-        assert!(
-            (dot.center - session_dot_center(alpha_tab, index, 3)).length() < 0.75,
-            "dot {index} must follow session order: {dot:?}"
-        );
-        assert!(
-            (dot.radius - 2.0).abs() < 0.1,
-            "dot {index} must keep the 4px diameter"
-        );
-    }
-    assert_session_dot_color(
-        &attention_dots[0],
+    let attention_dot = assert_status_dot(
+        &attention_output,
+        alpha_tab,
         made_app::theme::WARNING,
-        "the attention dot",
+        "attention outranks running and idle",
     );
-    assert_session_dot_color(
-        &attention_dots[1],
-        made_app::theme::TEXT_TERTIARY,
-        "the idle dot",
-    );
-    assert_session_dot_color(&attention_dots[2], made_app::theme::ACCENT, "the busy dot");
-    assert!(
-        (0.34..=1.0).contains(&(session_dot_alpha(&attention_dots[2]) as f32 / 255.0)),
-        "attention must not suppress the busy dot"
-    );
+    assert_eq!(session_dot_alpha(&attention_dot), 255, "it stands still");
     assert!(
         !text_rects(&attention_output, "×", 55.0)
             .iter()
@@ -2586,8 +2539,8 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     let mid_dots = tab_session_dots(&mid_transition, mid_tab);
     assert_eq!(
         mid_dots.len(),
-        3,
-        "mid-transition must keep the session dots painted"
+        1,
+        "mid-transition must keep the dot painted"
     );
     assert!(
         mid_dots.iter().all(|dot| {
@@ -2629,19 +2582,13 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     headless.advance(0.2);
     let returned = headless.render();
     let returned_tab = headless.response(workspace_tab_id(alpha_id)).rect;
-    let returned_dots = tab_session_dots(&returned, returned_tab);
-    assert_eq!(
-        returned_dots.len(),
-        3,
-        "leaving the tab must fade every session dot back in"
+    let returned_dot = assert_status_dot(
+        &returned,
+        returned_tab,
+        made_app::theme::WARNING,
+        "the returned dot",
     );
-    assert!(
-        returned_dots
-            .iter()
-            .take(2)
-            .all(|dot| session_dot_alpha(dot) == 255),
-        "non-busy dots must return to full opacity"
-    );
+    assert_eq!(session_dot_alpha(&returned_dot), 255);
     assert!(
         !text_rects(&returned, "×", 55.0)
             .iter()
@@ -2649,20 +2596,17 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
         "the close glyph must fade out after leaving the tab"
     );
 
-    headless.hover_until_text(
-        workspace_tab_id(alpha_id),
-        "Sessions: 1 running, 1 needs attention, 1 idle",
-    );
+    headless.hover_until_text(workspace_tab_id(alpha_id), "Needs attention");
     headless.advance(0.2);
     let attention_hover = headless.render();
     let attention_text = output_text(&attention_hover);
     assert!(
-        attention_text.contains("Sessions: 1 running, 1 needs attention, 1 idle"),
-        "the attention tooltip must summarize every session: {attention_text}"
+        attention_text.contains("Needs attention") && !attention_text.contains("Sessions:"),
+        "the tooltip must say the most urgent status: {attention_text}"
     );
     assert!(
-        !attention_text.contains(&alpha_path),
-        "the OpenCode attention tooltip must omit the workspace path: {attention_text}"
+        attention_text.contains(&alpha_path),
+        "the OpenCode attention tooltip names the folder: {attention_text}"
     );
     let alpha_tab = headless.response(workspace_tab_id(alpha_id)).rect;
     assert!(
@@ -2685,7 +2629,7 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
         ("many-busy-5", true, false),
         ("many-busy-6", true, false),
         ("many-busy-7", true, false),
-        ("many-attention-8", false, true),
+        ("many-busy-8", true, false),
     ];
     send_sessions_state(&mut socket, 3, &alpha, &many_sessions);
     headless.pump_until(|model| {
@@ -2704,65 +2648,40 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     headless.advance(0.2);
     let many_output = headless.render_events_at(Vec::new(), headless.last_time + 0.25);
     let alpha_tab = headless.response(workspace_tab_id(alpha_id)).rect;
-    let many_dots = tab_session_dots(&many_output, alpha_tab);
-    assert_eq!(
-        many_dots.len(),
-        8,
-        "only the first eight session dots may be visible"
-    );
-    for (index, dot) in many_dots.iter().enumerate() {
-        assert!(
-            (dot.center - session_dot_center(alpha_tab, index, 8)).length() < 0.75,
-            "capped dot {index} must keep session order: {dot:?}"
-        );
-        assert_session_dot_color(dot, made_app::theme::ACCENT, "a capped busy dot");
-    }
-    assert!(
-        many_dots
-            .iter()
-            .all(|dot| session_dot_rgb(dot) != session_dot_rgb(&attention_dots[0])),
-        "the ninth attention session must stay out of the eight-dot row"
+    assert_status_dot(
+        &many_output,
+        alpha_tab,
+        made_app::theme::ACCENT,
+        "nine running sessions",
     );
     assert!(
-        (alpha_tab.width() - 172.8).abs() < 0.75,
-        "eight dots must grow the OpenCode tab to exactly 172.8px: {alpha_tab:?}"
-    );
-    let many_label = text_rects(&many_output, "Session 0", 55.0)
-        .into_iter()
-        .find(|rect| alpha_tab.contains_rect(*rect))
-        .expect("the capped-dot tab must keep its label");
-    let many_label_area = alpha_tab.right() - 40.0 - 31.0 - many_label.left();
-    assert!(
-        (many_label_area - label_area).abs() < 0.75,
-        "eight dots must grow the tab without shrinking the label: {many_label_area} vs {label_area}"
+        (alpha_tab.width() - 141.8).abs() < 0.75,
+        "sessions must not change the tab's width: {alpha_tab:?}"
     );
     let many_hover = {
-        headless.hover_until_text(
-            workspace_tab_id(alpha_id),
-            "Sessions: 8 running, 1 needs attention",
-        );
+        headless.hover_until_text(workspace_tab_id(alpha_id), "Running");
         headless.advance(0.2);
         headless.render()
     };
     let many_text = output_text(&many_hover);
     assert!(
-        many_text.contains("Sessions: 8 running, 1 needs attention"),
-        "the tooltip summary must count sessions beyond the dot cap: {many_text}"
+        many_text.contains("\nRunning · OpenCode\n"),
+        "the status without a count: {many_text}"
     );
     assert!(
-        !many_text.contains(&alpha_path),
-        "the capped OpenCode tooltip must omit the workspace path: {many_text}"
+        many_text.contains(&alpha_path),
+        "the OpenCode tooltip names the folder: {many_text}"
     );
     let alpha_tab = headless.response(workspace_tab_id(alpha_id)).rect;
     assert!(
         tab_session_dots(&many_hover, alpha_tab).is_empty(),
-        "hover must hide the capped dot row"
+        "hover must hide the dot"
     );
     assert!(
         text_rects(&many_hover, "×", 55.0)
             .iter()
             .any(|rect| alpha_tab.contains_rect(*rect)),
-        "hover must show only the close glyph for the capped dot row"
+        "hover must show only the close glyph"
     );
 
     headless.render_events(vec![egui::Event::PointerMoved(egui::pos2(
@@ -4712,9 +4631,8 @@ fn remote_opencode_tab_shows_local_label_icon_and_session_dots() {
         .unwrap();
     assert_eq!(summary.label, "project");
     assert_eq!(
-        summary.tooltip.as_deref(),
-        Some("SSH: remote-opencode-parity (remote-opencode-parity)\n/project"),
-        "an SSH shell tab's tooltip names the host, then the full remote path"
+        summary.tooltip, "project\n/project\nSSH: remote-opencode-parity (remote-opencode-parity)",
+        "an SSH shell tab's tooltip has the full remote path and the host"
     );
     assert!(
         tab_session_dots(&initial_output, initial_tab).is_empty(),
@@ -4804,31 +4722,20 @@ fn remote_opencode_tab_shows_local_label_icon_and_session_dots() {
         icon_texture(&headless.ctx, opencode_icon),
         "the tab must reuse the vendored opencode.svg bytes"
     );
-    let dots = tab_session_dots(&output, tab);
-    assert_eq!(
-        dots.len(),
-        3,
-        "busy, attention and idle remote sessions each paint one dot"
+    assert_status_dot(
+        &output,
+        tab,
+        made_app::theme::WARNING,
+        "busy, attention and idle",
     );
-    for (index, dot) in dots.iter().enumerate() {
-        assert!(
-            (dot.center - session_dot_center(tab, index, 3)).length() < 0.75,
-            "dots must be right-aligned in row order: {dot:?}"
-        );
-    }
-    assert_session_dot_color(&dots[0], made_app::theme::ACCENT, "the busy dot");
-    assert_session_dot_color(&dots[1], made_app::theme::WARNING, "the attention dot");
-    assert_session_dot_color(&dots[2], made_app::theme::TEXT_TERTIARY, "the idle dot");
 
     headless.hover(workspace_tab_id(remote_id));
     headless.advance(0.2);
     let hovered = output_text(&headless.render());
-    for expected in ["Sessions: 1 running", "1 needs attention", "1 idle"] {
-        assert!(
-            hovered.contains(expected),
-            "the remote OpenCode tab tooltip must summarize its remote sessions: {hovered}"
-        );
-    }
+    assert!(
+        hovered.contains("Needs attention") && !hovered.contains("Sessions:"),
+        "the remote OpenCode tab tooltip must say its status: {hovered}"
+    );
 }
 
 #[test]
@@ -5136,12 +5043,11 @@ fn remote_grok_tab_shows_grok_build_branding_and_dots() {
     headless.advance(0.2);
     let hovered = output_text(&headless.render());
     assert!(
-        hovered.contains("1 idle") && !hovered.contains("/project"),
-        "a branded Grok tab tooltip summarizes sessions and omits the path: {hovered}"
+        hovered.contains("Idle") && hovered.contains("/project"),
+        "a branded Grok tab tooltip says its status and folder: {hovered}"
     );
 
-    // Owned sessions in three states paint the local dots in attachment
-    // order: idle, working (busy tone), attention.
+    // Of owned sessions in three states the tab shows the most urgent.
     push(
         &mut headless,
         GrokSessionSnapshot {
@@ -5164,29 +5070,22 @@ fn remote_grok_tab_shows_grok_build_branding_and_dots() {
     headless.advance(0.3);
     let output = headless.render();
     let tab = headless.response(workspace_tab_id(remote_id)).rect;
-    let dots = tab_session_dots(&output, tab);
-    assert_eq!(dots.len(), 3, "each owned Grok session paints one dot");
-    for (index, dot) in dots.iter().enumerate() {
-        assert!(
-            (dot.center - session_dot_center(tab, index, 3)).length() < 0.75,
-            "dots must be right-aligned in attachment order: {dot:?}"
-        );
-    }
-    assert_session_dot_color(&dots[0], made_app::theme::TEXT_TERTIARY, "the idle dot");
-    assert_session_dot_color(&dots[1], made_app::theme::ACCENT, "the working dot");
-    assert_session_dot_color(&dots[2], made_app::theme::WARNING, "the attention dot");
+    assert_status_dot(
+        &output,
+        tab,
+        made_app::theme::WARNING,
+        "idle, working and attention",
+    );
     headless.hover(workspace_tab_id(remote_id));
     headless.advance(0.2);
     let hovered = output_text(&headless.render());
-    for expected in ["Sessions: 1 running", "1 needs attention", "1 idle"] {
-        assert!(
-            hovered.contains(expected),
-            "the remote Grok tab tooltip must summarize its sessions: {hovered}"
-        );
-    }
     assert!(
-        !hovered.contains("/project"),
-        "a Grok Build tab tooltip must omit the workspace path: {hovered}"
+        hovered.contains("Needs attention") && !hovered.contains("Sessions:"),
+        "the remote Grok tab tooltip must say its status: {hovered}"
+    );
+    assert!(
+        hovered.contains("/project"),
+        "a Grok Build tab tooltip names the folder: {hovered}"
     );
 }
 
@@ -5307,8 +5206,8 @@ fn remote_grok_direct_launch_brands_before_a_session_and_exits() {
     headless.advance(0.2);
     let hovered = output_text(&headless.render());
     assert!(
-        !hovered.contains("/project") && !hovered.contains("Sessions:"),
-        "a sessionless Grok Build tab must omit the workspace path tooltip: {hovered}"
+        hovered.contains("/project") && !hovered.contains("Sessions:"),
+        "a sessionless Grok Build tab names its folder: {hovered}"
     );
 
     // When the grok process is gone and no session remains, the tab returns
@@ -9320,23 +9219,19 @@ fn grok_tab_paints_working_attention_and_idle_dots_with_grok_build() {
     loop {
         headless.render();
         let tab = headless.response(workspace_tab_id(id)).rect;
-        if tab_session_dots(&headless.render(), tab).len() == 3 || Instant::now() >= deadline {
+        if !tab_session_dots(&headless.render(), tab).is_empty() || Instant::now() >= deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(30));
     }
     let idle_output = headless.render();
     let tab = headless.response(workspace_tab_id(id)).rect;
-    let idle_dots = tab_session_dots(&idle_output, tab);
-    assert_eq!(
-        idle_dots.len(),
-        3,
-        "inventory-only sessions must show one idle dot each, and history must not add one"
+    assert_status_dot(
+        &idle_output,
+        tab,
+        made_app::theme::TEXT_TERTIARY,
+        "inventory-only sessions are idle",
     );
-    for dot in &idle_dots {
-        assert_session_dot_color(dot, made_app::theme::TEXT_TERTIARY, "an inventory idle dot");
-        assert!((dot.radius - 2.0).abs() < 0.1, "dot diameter must stay 4px");
-    }
 
     append_grok_hook(&json!({
         "sessionId": "work",
@@ -9358,17 +9253,12 @@ fn grok_tab_paints_working_attention_and_idle_dots_with_grok_build() {
     }));
     let output = headless.render();
     let tab = headless.response(workspace_tab_id(id)).rect;
-    let dots = tab_session_dots(&output, tab);
-    assert_eq!(dots.len(), 3, "each open Grok session paints one dot");
-    assert_session_dot_color(&dots[0], made_app::theme::ACCENT, "the working dot");
-    assert_session_dot_color(&dots[1], made_app::theme::WARNING, "the attention dot");
-    assert_session_dot_color(&dots[2], made_app::theme::TEXT_TERTIARY, "the idle dot");
-    for (index, dot) in dots.iter().enumerate() {
-        assert!(
-            (dot.center - session_dot_center(tab, index, 3)).length() < 0.75,
-            "dot {index} must keep the OpenCode row placement"
-        );
-    }
+    assert_status_dot(
+        &output,
+        tab,
+        made_app::theme::WARNING,
+        "working, attention and idle",
+    );
     let label = text_rects(&output, "Grok Build", 55.0)
         .into_iter()
         .find(|rect| tab.contains_rect(*rect))
@@ -9431,37 +9321,15 @@ fn grok_tab_paints_working_attention_and_idle_dots_with_grok_build() {
         "an open Grok tab must not keep the terminal glyph"
     );
 
-    let period = 1.8_f64;
-    let next_period = ((headless.last_time / period).floor() + 1.0) * period;
-    let bright = session_dot_alpha(
-        &tab_session_dots(
-            &headless.render_events_at(Vec::new(), next_period + period * 0.25),
-            tab,
-        )[0],
-    );
-    let dim = session_dot_alpha(
-        &tab_session_dots(
-            &headless.render_events_at(Vec::new(), next_period + period * 0.75),
-            tab,
-        )[0],
-    );
-    assert!(
-        bright > dim,
-        "the working dot must pulse: bright {bright}, dim {dim}"
-    );
-
     let path = root.display().to_string();
-    let hovered = output_text(&headless.hover_until_text(
-        workspace_tab_id(id),
-        "Sessions: 1 running, 1 needs attention, 1 idle",
-    ));
+    let hovered = output_text(&headless.hover_until_text(workspace_tab_id(id), "Needs attention"));
     assert!(
-        hovered.contains("Sessions: 1 running, 1 needs attention, 1 idle"),
-        "the tooltip must count working, attention, and idle: {hovered}"
+        !hovered.contains("Sessions:"),
+        "the tooltip says only the most urgent status: {hovered}"
     );
     assert!(
-        !hovered.contains(&path),
-        "a Grok Build tab must omit the workspace path: {hovered}"
+        hovered.contains(&path),
+        "a Grok Build tab names its folder: {hovered}"
     );
 
     append_grok_hook(&json!({
@@ -9471,13 +9339,19 @@ fn grok_tab_paints_working_attention_and_idle_dots_with_grok_build() {
         "status": "idle"
     }));
     std::thread::sleep(Duration::from_millis(1100));
+    // Off the tab, whose close glyph would hide the dot.
+    headless.render_events(vec![egui::Event::PointerMoved(egui::pos2(
+        4.0,
+        headless.height - 4.0,
+    ))]);
+    headless.advance(0.3);
     let ended = headless.render();
     let tab = headless.response(workspace_tab_id(id)).rect;
-    let ended_dots = tab_session_dots(&ended, tab);
-    assert_eq!(
-        ended_dots.len(),
-        2,
-        "session end removes that session's dot and inventory must not put it back"
+    assert_status_dot(
+        &ended,
+        tab,
+        made_app::theme::ACCENT,
+        "session end removes that session and inventory must not put it back",
     );
     assert!(
         text_rects(&ended, "Grok Build", 55.0)
@@ -9485,17 +9359,6 @@ fn grok_tab_paints_working_attention_and_idle_dots_with_grok_build() {
             .any(|rect| tab.contains_rect(*rect)),
         "a tab that still has Grok sessions stays labeled Grok Build"
     );
-    assert_session_dot_color(
-        &ended_dots[0],
-        made_app::theme::ACCENT,
-        "work stays working",
-    );
-    assert_session_dot_color(
-        &ended_dots[1],
-        made_app::theme::TEXT_TERTIARY,
-        "idle stays idle",
-    );
-
     append_grok_hook(&json!({
         "sessionId": "idle",
         "cwd": "/tmp/made-grok-missing",
@@ -9504,17 +9367,11 @@ fn grok_tab_paints_working_attention_and_idle_dots_with_grok_build() {
     }));
     let parallel = headless.render();
     let tab = headless.response(workspace_tab_id(id)).rect;
-    let parallel_dots = tab_session_dots(&parallel, tab);
-    assert_eq!(parallel_dots.len(), 2);
-    assert_session_dot_color(
-        &parallel_dots[0],
-        made_app::theme::ACCENT,
-        "another session's event must not change the working dot",
-    );
-    assert_session_dot_color(
-        &parallel_dots[1],
+    assert_status_dot(
+        &parallel,
+        tab,
         made_app::theme::WARNING,
-        "only the idle session becomes attention",
+        "the idle session failed",
     );
 
     append_grok_hook(&json!({
@@ -9674,8 +9531,8 @@ fn running_grok_tui_shows_grok_build_before_a_session_and_reverts_on_exit() {
     headless.advance(0.2);
     let no_session = output_text(&headless.render());
     assert!(
-        !no_session.contains(&path) && !no_session.contains("Sessions:"),
-        "a Grok Build tab with no sessions must show no parent tooltip: {no_session}"
+        no_session.contains(&path) && !no_session.contains("Sessions:"),
+        "a Grok Build tab with no sessions names its folder: {no_session}"
     );
 
     let pid = headless
@@ -9773,13 +9630,11 @@ fn an_opencode_tab_keeps_its_dots_and_root_when_grok_events_arrive() {
     headless.render();
     let output = headless.render();
     let tab = headless.response(workspace_tab_id(id)).rect;
-    let dots = tab_session_dots(&output, tab);
-    assert_eq!(dots.len(), 2, "OpenCode dots must ignore Grok events");
-    assert_session_dot_color(&dots[0], made_app::theme::ACCENT, "the OpenCode busy dot");
-    assert_session_dot_color(
-        &dots[1],
-        made_app::theme::TEXT_TERTIARY,
-        "the OpenCode idle dot",
+    assert_status_dot(
+        &output,
+        tab,
+        made_app::theme::ACCENT,
+        "OpenCode ignores Grok events",
     );
     assert!(
         text_rects(&output, "Session 0", 55.0)
@@ -12318,6 +12173,18 @@ fn rows_are_24px_with_inset_fills_and_the_chevron_follows_state() {
     );
 }
 
+/// Center of the launch bar: the card's in the compact layout, else that of
+/// the folder side, which is its left half.
+fn footer_center(width: f32) -> f32 {
+    let compact = width < 900.0;
+    let (margin, _) = made_app::ui::open_workspace_card_margins(compact);
+    if compact {
+        width / 2.0
+    } else {
+        margin + 1.0 + (width - 2.0 * margin - 2.0) / 4.0
+    }
+}
+
 #[test]
 fn launch_buttons_share_one_quiet_style() {
     if isolated("launch_buttons_share_one_quiet_style") {
@@ -12345,7 +12212,7 @@ fn launch_buttons_share_one_quiet_style() {
             "Terminal first, then catalog order: {rects:?}"
         );
         assert!(
-            ((rects[0].left() + rects[3].right()) / 2.0 - width / 2.0).abs() <= 1.0,
+            ((rects[0].left() + rects[3].right()) / 2.0 - footer_center(width)).abs() <= 1.0,
             "{width}px: buttons are centered in the footer: {rects:?}"
         );
         for (kind, rect) in kinds.iter().zip(&rects) {
@@ -12533,7 +12400,7 @@ fn launch_target_row_is_left_aligned_and_buttons_stay_centered() {
             "{width}px: buttons never wrap"
         );
         assert!(
-            ((rects[0].left() + rects[3].right()) / 2.0 - width / 2.0).abs() <= 1.0,
+            ((rects[0].left() + rects[3].right()) / 2.0 - footer_center(width)).abs() <= 1.0,
             "{width}px: buttons are centered in the footer: {rects:?}"
         );
         let label = text_rects(&output, "Launch in", height)
@@ -13556,19 +13423,19 @@ fn protocol_status_paints_one_busy_dot_with_the_window_title_tooltip() {
     );
     let hovered = fixture.hover_tab("Refactor parser");
     assert!(
-        hovered.contains("Refactor parser — Sessions: 1 running"),
+        hovered.contains("Refactor parser\nRunning · Claude Code"),
         "tooltip is the window title and the summary: {hovered}"
     );
     assert!(
-        !hovered.contains(&fixture.root.display().to_string()),
-        "the tooltip omits the workspace path: {hovered}"
+        hovered.contains(&fixture.root.display().to_string()),
+        "the tooltip names the folder: {hovered}"
     );
     let output = fixture.headless.render();
     let (role, name, _) = accesskit_row_state(&output, workspace_tab_id(fixture.id));
     assert_eq!(role, egui::Role::Tab);
     assert_eq!(
         name.as_deref(),
-        Some("Claude Code — Refactor parser — Sessions: 1 running")
+        Some("Claude Code — Refactor parser — Running")
     );
 }
 
@@ -13659,15 +13526,15 @@ fn hook_only_dots_go_busy_then_attention_and_ignore_the_glyph_title() {
     );
     let hovered = fixture.hover_tab("Claude Code");
     assert!(
-        hovered.contains("Claude Code — Sessions: 1 needs attention"),
+        hovered.contains("Claude Code\nNeeds attention"),
         "the window title is ignored without a protocol status: {hovered}"
     );
     assert!(!hovered.contains("Refactor parser"), "{hovered}");
 
     // A renamed session title arrives with the next prompt.
     fixture.hook(&cwd, "UserPromptSubmit", "working", "foo");
-    let hovered = fixture.hover_tab("foo — Sessions");
-    assert!(hovered.contains("foo — Sessions: 1 running"), "{hovered}");
+    let hovered = fixture.hover_tab("foo\nRunning");
+    assert!(hovered.contains("foo\nRunning"), "{hovered}");
 }
 
 #[cfg(target_os = "linux")]
@@ -13681,9 +13548,9 @@ fn empty_and_hostile_window_titles_fall_back_or_are_sanitized() {
     fixture.emit(b"\x1b]0;\x07");
     fixture.emit(CLAUDE_ESC_WORKING);
     fixture.labeled("Claude Code");
-    let hovered = fixture.hover_tab("Sessions: 1 running");
+    let hovered = fixture.hover_tab("Running");
     assert!(
-        hovered.contains("Claude Code — Sessions: 1 running"),
+        hovered.contains("Claude Code\nRunning"),
         "an empty window title falls back: {hovered}"
     );
 
@@ -13753,7 +13620,12 @@ fn claude_code_takes_over_a_grok_tab_and_hands_it_back() {
     ]);
     let output = fixture.labeled("Grok Build");
     let tab = fixture.tab();
-    assert_eq!(tab_session_dots(&output, tab).len(), 2, "two Grok dots");
+    assert_status_dot(
+        &output,
+        tab,
+        made_app::theme::TEXT_TERTIARY,
+        "two idle Grok sessions",
+    );
 
     fixture.emit(CLAUDE_ESC_WORKING);
     let output = fixture.labeled("Claude Code");
@@ -13761,7 +13633,7 @@ fn claude_code_takes_over_a_grok_tab_and_hands_it_back() {
     assert_eq!(
         tab_session_dots(&output, tab).len(),
         1,
-        "only Claude Code dots while it is present"
+        "only the Claude Code dot while it is present"
     );
     assert!(
         text_rects(&output, "Grok Build", 55.0)
@@ -13775,8 +13647,8 @@ fn claude_code_takes_over_a_grok_tab_and_hands_it_back() {
     let tab = fixture.tab();
     assert_eq!(
         tab_session_dots(&output, tab).len(),
-        2,
-        "the Grok dots return after Claude Code ends"
+        1,
+        "the Grok dot returns after Claude Code ends"
     );
 }
 
@@ -13839,10 +13711,12 @@ fn a_direct_claude_code_tab_is_branded_before_any_status() {
         "no dot before any status or record"
     );
     let id = workspace_tab_id(direct);
-    let hovered = output_text(&headless.hover_until_text(id, "Claude Code"));
+    let folder = headless.model.workspace(direct).unwrap().explorer_root();
+    let folder = folder.expect("a folder").display().to_string();
+    let hovered = output_text(&headless.hover_until_text(id, &folder));
     assert!(
-        !hovered.contains(&root.display().to_string()),
-        "the tooltip is Claude Code without a path: {hovered}"
+        hovered.contains(&format!("Claude Code\n{folder}")),
+        "the tooltip names the program and its folder: {hovered}"
     );
     let output = headless.render();
     let (_, name, _) = accesskit_row_state(&output, id);
@@ -13985,14 +13859,7 @@ fn assert_connected_opencode_tab(fixture: &mut ClaudeFixture, phase: &str) {
             .all(|rect| !tab.contains_rect(*rect)),
         "{phase}: the tab is not labeled Claude Code"
     );
-    let dots = tab_session_dots(&output, tab);
-    assert_eq!(dots.len(), 2, "{phase}: only the OpenCode dots");
-    assert_session_dot_color(&dots[0], made_app::theme::ACCENT, "the OpenCode busy dot");
-    assert_session_dot_color(
-        &dots[1],
-        made_app::theme::TEXT_TERTIARY,
-        "the OpenCode idle dot",
-    );
+    assert_status_dot(&output, tab, made_app::theme::ACCENT, "the OpenCode dot");
     let icon = painted_images(&output)
         .into_iter()
         .find(|image| {
@@ -14735,8 +14602,8 @@ fn ssh_tabs_show_a_host_badge_that_changes_shape_when_disconnected() {
         "a connected SSH tab paints the server glyph"
     );
     assert_eq!(
-        ssh.tooltip.as_deref(),
-        Some("SSH: prod (deploy@prod.example.org:2222)\n/srv/app")
+        ssh.tooltip,
+        "app\n/srv/app\nSSH: prod (deploy@prod.example.org:2222)"
     );
     assert!(
         ssh.accessible_name.contains("on SSH host prod"),
@@ -14752,7 +14619,7 @@ fn ssh_tabs_show_a_host_badge_that_changes_shape_when_disconnected() {
     // The local tab: none of it.
     let plain = summary(local);
     assert_eq!(plain.ssh_badge, None);
-    assert!(!plain.tooltip.unwrap_or_default().contains("SSH:"));
+    assert!(!plain.tooltip.contains("SSH:"));
     assert!(!plain.accessible_name.contains("SSH host"));
     let local_tab = headless.response(workspace_tab_id(local)).rect;
     assert!(ssh_badge_discs(&output, local_tab).is_empty());
@@ -15898,8 +15765,12 @@ fn tab_groups_a_group_tab_shows_the_focused_member_and_the_others_as_icons() {
     // The branded member's plain tab, before grouping.
     let plain = tab_rect(&headless, branded);
     let plain_output = headless.render();
-    let plain_dots = tab_session_dots(&plain_output, plain);
-    assert_eq!(plain_dots.len(), 3);
+    assert_status_dot(
+        &plain_output,
+        plain,
+        made_app::theme::WARNING,
+        "the plain tab",
+    );
 
     group_all(&mut headless.model, &[branded, shell, prod]);
     headless.render();
@@ -15912,15 +15783,12 @@ fn tab_groups_a_group_tab_shows_the_focused_member_and_the_others_as_icons() {
         body.width() >= plain.width() - 0.01 && body.height() == plain.height(),
         "the focused member's portion is at least its plain width: {body:?} vs {plain:?}"
     );
-    let dots = tab_session_dots(&output, body);
-    assert_eq!(
-        dots.len(),
-        3,
-        "its status dots stay at the plain right edge"
+    assert_status_dot(
+        &output,
+        body,
+        made_app::theme::WARNING,
+        "the focused portion",
     );
-    for (index, dot) in dots.iter().enumerate() {
-        assert!((dot.center - session_dot_center(body, index, 3)).length() < 0.75);
-    }
     assert!(
         text_rects(&output, "Busy", 55.0)
             .iter()
@@ -16000,15 +15868,15 @@ fn tab_groups_hovering_a_member_icon_shows_the_full_tooltip() {
     let output = headless.hover_until_text(group_member_icon_id(branded), "SSH:");
     let text = output_text(&output);
     let first = text.find("Busy").expect("the label");
-    let sessions = text.find("Sessions: 1 running").expect("the summary");
+    let sessions = text.find("Needs attention").expect("the status");
     let host = text
         .find("SSH: work (work.example.org)")
         .expect("the host line");
     assert!(first < sessions && sessions < host, "line order: {text}");
     assert_eq!(
-        text.matches("Sessions: 1 running").count(),
+        text.matches("Needs attention").count(),
         1,
-        "the summary is not repeated: {text}"
+        "the status is not repeated: {text}"
     );
     let prod_text =
         output_text(&headless.hover_until_text(group_member_icon_id(prod), "SSH: prod"));
@@ -16024,6 +15892,34 @@ fn tab_groups_hovering_a_member_icon_shows_the_full_tooltip() {
         let (role, name, _) = accesskit_row_state(&output, group_member_icon_id(id));
         assert_eq!(role, egui::Role::Button);
         assert_eq!(name.as_deref(), Some(summary(id).accessible_name.as_str()));
+    }
+}
+
+/// Spec `Only what applies`, and the branch once the tab knows it.
+#[cfg(unix)]
+#[test]
+fn a_shell_tab_tooltip_names_its_folder_and_the_branch_when_there_is_one() {
+    if isolated("a_shell_tab_tooltip_names_its_folder_and_the_branch_when_there_is_one") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    for (name, repository) in [("plain", false), ("repository", true)] {
+        let root = fixture_workspace(temp.path(), name, "main.rs");
+        if repository && !git(&root, &["init", "-q", "-b", "feat/tip"]) {
+            return;
+        }
+        let (mut headless, id) = menu_model(&root, &[]);
+        let mut expected = format!("{name}\n{}", root.display());
+        if repository {
+            expected.push_str("\nfeat/tip");
+        }
+        let tooltip = |model: &made_app::AppModel| {
+            let tabs = made_app::ui::workspace_tab_summaries(model);
+            tabs.into_iter().find(|tab| tab.id == id).unwrap().tooltip
+        };
+        headless.pump_until(|model| tooltip(model) == expected);
+        let shown = output_text(&headless.hover_until_text(workspace_tab_id(id), &expected));
+        assert!(shown.contains(&expected), "{shown}");
     }
 }
 
@@ -19236,9 +19132,8 @@ fn tab_groups_focusing_a_member_swaps_member_order() {
     assert_eq!(headless.model.active_workspace_id(), Some(b));
 }
 
-/// A group whose members differ a lot in label width and in session dots:
-/// short and long local labels, and a remote member with three session dots
-/// (and the only SSH badge).
+/// A group whose members differ a lot in label width: short and long local
+/// labels, and a remote member with sessions (and the only SSH badge).
 fn uneven_group() -> (tempfile::TempDir, Headless, [WorkspaceId; 3]) {
     let temp = tempfile::tempdir().unwrap();
     let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
@@ -19991,7 +19886,9 @@ fn a_new_worktree_is_created_from_the_form_and_selected() {
         headless.model.screen_new_worktree_path(),
         Some(expected.clone())
     );
-    assert!(output_text(&headless.render()).contains(&expected.display().to_string()));
+    // A long path is shortened in its middle; its end stays readable.
+    let end = Path::new("made").join("feat-login").display().to_string();
+    assert!(output_text(&headless.render()).contains(&end));
     headless.click(new_worktree_control_id("create"));
     until_git(&mut headless, |open| {
         open.worktrees().len() == 2 && open.worktree_selection() == Some(1)
@@ -20132,4 +20029,906 @@ fn a_linked_target_defaults_its_branch_and_a_detached_head_chooses_no_base() {
     headless.click(new_worktree_control_id("create"));
     headless.render();
     assert!(!headless.model.screen_worktree_creating());
+}
+
+// ── Recent sessions of the Open workspace screen ───────────────────────────
+
+mod recent_sessions {
+    use super::*;
+    use made_app::integrations::PRODUCT;
+    use made_app::recent_sessions_view::{
+        session_confirm_id, session_filter_id, session_list_id, session_row_height, session_row_id,
+        session_trash_id,
+    };
+    use made_app::ui::side_switch_id;
+    use made_remote::sessions::{
+        ActiveList, ActiveSession, ActiveStatus, DirectoryState, SessionList, SessionProgram,
+        SessionRecord, SourceFailure,
+    };
+
+    const SIZES: [(f32, f32); 4] = [
+        (1280.0, 800.0),
+        (900.0, 600.0),
+        (1920.0, 1200.0),
+        (720.0, 480.0),
+    ];
+
+    fn session(index: usize, program: SessionProgram, title: &str) -> SessionRecord {
+        SessionRecord {
+            program,
+            id: format!("session-{index}"),
+            title: Some(title.to_owned()),
+            directory: "/home/me/repos/made".to_owned(),
+            directory_state: DirectoryState::Ready,
+            branch: Some("main".to_owned()),
+            created_ms: None,
+            updated_ms: 1_000_000_000 - index as i64,
+        }
+    }
+
+    fn sessions(records: Vec<SessionRecord>) -> SessionList {
+        SessionList {
+            now_ms: 1_000_000_000,
+            home: Some("/home/me".to_owned()),
+            records,
+            truncated: false,
+            failures: Vec::new(),
+        }
+    }
+
+    fn five() -> SessionList {
+        sessions(vec![
+            session(0, SessionProgram::Claude, "Alpha"),
+            session(1, SessionProgram::Codex, "Bravo"),
+            session(2, SessionProgram::OpenCode, "Charlie"),
+            session(3, SessionProgram::Grok, "Delta"),
+            session(4, SessionProgram::Antigravity, "Echo"),
+        ])
+    }
+
+    fn screen(start: &Path, (width, height): (f32, f32), list: SessionList) -> Headless {
+        let mut headless = screen_headless(start, width, height, PRODUCT);
+        headless.model.hold_local_sessions(list);
+        headless.render();
+        headless.render();
+        headless
+    }
+
+    fn focused(headless: &Headless) -> Option<egui::Id> {
+        headless.ctx.memory(|memory| memory.focused())
+    }
+
+    fn selection(headless: &Headless) -> Option<usize> {
+        headless.model.screen_sessions().unwrap().selection()
+    }
+
+    fn card(width: f32) -> (f32, f32) {
+        let (margin, _) = made_app::ui::open_workspace_card_margins(width < 900.0);
+        (margin + 1.0, width - margin - 1.0)
+    }
+
+    #[test]
+    fn the_wide_card_is_two_equal_halves() {
+        if isolated("recent_sessions::the_wide_card_is_two_equal_halves") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        for size in [(1280.0, 800.0), (900.0, 600.0), (1920.0, 1200.0)] {
+            let mut headless = screen(temp.path(), size, five());
+            let output = headless.render();
+            let (left, right) = card(size.0);
+            let middle = (left + right) / 2.0;
+            let tree = headless.response(picker_list_id()).rect;
+            let list = headless.response(session_list_id()).rect;
+            assert!(tree.right() <= middle && middle <= list.left(), "{size:?}");
+            assert!(
+                (tree.width() - list.width()).abs() <= 1.5,
+                "{size:?}: {tree:?} {list:?}"
+            );
+            assert!(
+                (tree.top() - list.top()).abs() < 0.5,
+                "{size:?}: one header height"
+            );
+            for (index, title) in ["Alpha", "Bravo", "Charlie", "Delta", "Echo"]
+                .into_iter()
+                .enumerate()
+            {
+                let row = headless.response(session_row_id(index)).rect;
+                assert_eq!(row.height(), session_row_height(false));
+                assert!(list.contains_rect(row), "{size:?}");
+                let shown = text_in_rect(&output, row);
+                for part in [title, "now", "~/repos/made", "main"] {
+                    assert!(shown.contains(part), "{size:?} {part}: {shown}");
+                }
+            }
+            for (text, size) in all_text_sizes(&output) {
+                assert!(size >= 10.0, "{text:?} is {size}px");
+            }
+            for id in [picker_control_id("refresh-sessions"), session_filter_id()] {
+                assert!(headless.response(id).rect.right() <= right);
+            }
+            let refresh = headless
+                .response(picker_control_id("refresh-sessions"))
+                .rect;
+            assert!(refresh.width() >= 24.0 && refresh.height() >= 24.0);
+        }
+    }
+
+    #[test]
+    fn row_text_shortens_without_overlap() {
+        if isolated("recent_sessions::row_text_shortens_without_overlap") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut long = session(0, SessionProgram::Codex, &"Title ".repeat(50));
+        long.directory = format!("/home/me/{}", "folder/".repeat(28));
+        long.branch = Some(format!("branch-{}", "x".repeat(93)));
+        let mut bare = session(1, SessionProgram::Codex, "Bare");
+        bare.branch = None;
+        bare.title = None;
+        for size in SIZES {
+            let mut headless = screen(
+                temp.path(),
+                size,
+                sessions(vec![long.clone(), bare.clone()]),
+            );
+            headless.model.screen_show_sessions(true);
+            headless.render();
+            let output = headless.render();
+            let row = headless.response(session_row_id(0)).rect;
+            let inside = |needle: &str| -> egui::Rect {
+                text_rects(&output, needle, size.1)
+                    .into_iter()
+                    .find(|rect| row.contains(rect.center()))
+                    .unwrap_or_else(|| panic!("{size:?}: {needle}"))
+            };
+            let (title, age) = (inside("Title"), inside("now"));
+            let (folder, branch) = (inside("~/folder"), inside("branch-"));
+            assert!(title.right() < age.left(), "{size:?}: {title:?} {age:?}");
+            assert!(
+                folder.right() < branch.left(),
+                "{size:?}: {folder:?} {branch:?}"
+            );
+            assert!(title.bottom() <= folder.top() + 1.0, "{size:?}: two lines");
+            assert!(branch.width() <= 0.4 * row.width(), "{size:?}");
+            for part in [title, age, folder, branch] {
+                assert!(row.contains_rect(part), "{size:?}: {part:?} in {row:?}");
+            }
+            let second = text_in_rect(&output, headless.response(session_row_id(1)).rect);
+            assert!(second.contains("Untitled session"), "{second}");
+            assert!(!second.contains("main"), "{second}");
+        }
+        let mut headless = screen(temp.path(), SIZES[0], sessions(vec![long.clone()]));
+        let tooltip = output_text(&headless.hover_until_text(session_row_id(0), "Codex: "));
+        assert!(tooltip.contains(&long.directory), "{tooltip}");
+        assert!(
+            tooltip.contains(long.branch.as_deref().unwrap()),
+            "{tooltip}"
+        );
+    }
+
+    #[test]
+    fn the_filter_uses_escape_itself_and_down_goes_to_the_list() {
+        if isolated("recent_sessions::the_filter_uses_escape_itself_and_down_goes_to_the_list") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut headless = screen(temp.path(), SIZES[0], five());
+        headless.focus(session_filter_id());
+        headless.render_events(vec![egui::Event::Text("made codex".to_owned())]);
+        let output = headless.render();
+        assert_eq!(headless.model.screen_sessions().unwrap().len(), 1);
+        assert!(output_text(&output).contains("Bravo"));
+        headless.render_events(vec![egui::Event::Text("zzz".to_owned())]);
+        let shown = output_text(&headless.render());
+        assert!(
+            shown.contains("No sessions match “made codexzzz”"),
+            "{shown}"
+        );
+        headless.press_key(egui::Key::Enter);
+        headless.render();
+        assert_eq!(focused(&headless), Some(session_filter_id()));
+
+        headless.press_key(egui::Key::Escape);
+        headless.render();
+        assert_eq!(headless.model.screen_sessions().unwrap().filter(), "");
+        assert_eq!(headless.model.screen_sessions().unwrap().len(), 5);
+        assert_eq!(focused(&headless), Some(session_filter_id()));
+        headless.press_key(egui::Key::ArrowDown);
+        headless.render();
+        assert_eq!(focused(&headless), Some(session_list_id()));
+        assert_eq!(selection(&headless), Some(0));
+
+        headless.focus(session_filter_id());
+        headless.press_key(egui::Key::Escape);
+        headless.render();
+        assert_ne!(focused(&headless), Some(session_filter_id()));
+        assert!(headless.model.is_picker(), "the screen is still open");
+    }
+
+    #[test]
+    fn the_keyboard_reaches_every_session_and_opens_one() {
+        if isolated("recent_sessions::the_keyboard_reaches_every_session_and_opens_one") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let folder = fs::canonicalize(temp.path()).unwrap();
+        let mut list = sessions(
+            (0..60)
+                .map(|index| {
+                    let mut session = session(index, SessionProgram::OpenCode, "Title");
+                    session.directory = folder.display().to_string();
+                    session
+                })
+                .collect(),
+        );
+        list.truncated = true;
+        let mut headless = screen(temp.path(), SIZES[0], list);
+        headless.focus(launch_id(LaunchKind::Terminal));
+        let mut order = Vec::new();
+        for _ in 0..12 {
+            headless.press_key(egui::Key::Tab);
+            headless.render();
+            order.extend(focused(&headless));
+        }
+        let at = |id: egui::Id| order.iter().position(|other| *other == id).unwrap();
+        let stops = [
+            session_filter_id(),
+            picker_control_id("refresh-sessions"),
+            session_list_id(),
+            session_trash_id(0),
+            picker_control_id("close"),
+        ]
+        .map(at);
+        assert!(
+            stops.windows(2).all(|pair| pair[0] + 1 == pair[1]),
+            "{stops:?}"
+        );
+
+        headless.focus(session_list_id());
+        headless.render();
+        assert_eq!(selection(&headless), Some(0), "focus is always visible");
+        for (key, expected) in [
+            (egui::Key::ArrowDown, 1),
+            (egui::Key::End, 59),
+            (egui::Key::ArrowUp, 58),
+            (egui::Key::End, 59),
+            (egui::Key::Home, 0),
+            (egui::Key::PageUp, 0),
+        ] {
+            headless.press_key(key);
+            let output = headless.render();
+            assert_eq!(selection(&headless), Some(expected), "{key:?}");
+            let list = headless.response(session_list_id()).rect;
+            let row = headless.response(session_row_id(expected)).rect;
+            assert!(list.expand(0.5).contains_rect(row), "{key:?}: in view");
+            if expected == 59 {
+                assert!(output_text(&output).contains("Showing the 200 most recent sessions"));
+            }
+        }
+        headless.press_key(egui::Key::PageDown);
+        headless.render();
+        assert!(selection(&headless).unwrap() > 5);
+        assert_eq!(headless.model.workspace_count(), 0);
+        headless.press_key(egui::Key::Enter);
+        // Only Unix has a stand-in `opencode` to start.
+        if cfg!(unix) {
+            headless.pump_until(|model| model.workspace_count() == 1);
+            assert!(!headless.model.is_picker());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_open_in_a_tab_is_deleted_with_its_tab() {
+        if isolated("recent_sessions::a_session_open_in_a_tab_is_deleted_with_its_tab") {
+            return;
+        }
+        // The stand-in must keep running for its tab to have the session open.
+        let bin = Path::new(&std::env::var_os("HOME").unwrap()).join("bin/opencode");
+        fs::write(bin, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let folder = fs::canonicalize(temp.path()).unwrap();
+        let mut list = sessions(vec![
+            session(0, SessionProgram::OpenCode, "Other"),
+            session(1, SessionProgram::OpenCode, "In a tab"),
+        ]);
+        for record in &mut list.records {
+            record.directory = folder.display().to_string();
+        }
+        let mut headless = screen(temp.path(), SIZES[0], list);
+        headless.model.screen_open_session(1);
+        headless.pump_until(|model| model.workspace_count() == 1);
+        headless.model.begin_new_workspace();
+        headless.render();
+        headless.render();
+        // It is the first row now, as an active one.
+        assert!(headless.model.screen_ask_delete_session(0));
+        headless.render();
+        let shown = output_text(&headless.render());
+        assert!(shown.contains("Stop and delete “In a tab”?"), "{shown}");
+        headless.model.screen_answer_delete_session(false);
+        headless.render();
+        assert_eq!(headless.model.workspace_count(), 1, "the x stops nothing");
+        assert!(headless.model.screen_ask_delete_session(0));
+        headless.model.screen_answer_delete_session(true);
+        assert_eq!(headless.model.workspace_count(), 0, "its tab closed");
+        assert!(headless.model.is_picker(), "the screen stays");
+        headless.render();
+        headless.render();
+        let left = headless.model.screen_sessions().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left.row(0).unwrap().title, "Other");
+        assert_eq!(headless.model.screen_launch_error(), None);
+    }
+
+    fn active(id: usize, program: SessionProgram, status: ActiveStatus) -> ActiveSession {
+        ActiveSession {
+            program,
+            id: format!("session-{id}"),
+            attach: None,
+            background: false,
+            title: None,
+            directory: None,
+            directory_state: None,
+            status,
+            since_ms: None,
+        }
+    }
+
+    fn reported(sessions: Vec<ActiveSession>) -> ActiveList {
+        ActiveList {
+            now_ms: 1_000_000_000,
+            sessions,
+            failures: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn active_sessions_show_first_with_their_status() {
+        if isolated("recent_sessions::active_sessions_show_first_with_their_status") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        for size in SIZES {
+            let mut headless = screen(temp.path(), size, five());
+            headless.model.screen_show_sessions(true);
+            headless.render();
+            let shown = output_text(&headless.render());
+            assert!(!shown.contains("Active sessions"), "{size:?}: {shown}");
+            let mut background = active(3, SessionProgram::Grok, ActiveStatus::Running);
+            background.background = true;
+            headless.model.hold_active_sessions(reported(vec![
+                active(1, SessionProgram::Codex, ActiveStatus::Idle),
+                background,
+                active(4, SessionProgram::Antigravity, ActiveStatus::Attention),
+            ]));
+            headless.render();
+            headless.render();
+            let output = headless.render();
+            let list = headless.response(session_list_id()).rect;
+            let rows: Vec<_> = (0..5)
+                .filter_map(|index| headless.ctx.read_response(session_row_id(index)))
+                .map(|response| response.rect)
+                .collect();
+            let words = [
+                ("Echo", "Needs attention"),
+                ("Delta", "Running"),
+                ("Bravo", "Idle"),
+                ("Alpha", "now"),
+                ("Charlie", "now"),
+            ];
+            assert!(rows.len() >= 3, "{size:?}: {}", rows.len());
+            for (row, (title, word)) in rows.iter().zip(words) {
+                if !list.contains_rect(*row) {
+                    continue;
+                }
+                let text = text_in_rect(&output, *row);
+                assert!(
+                    text.contains(title) && text.contains(word),
+                    "{size:?}: {text}"
+                );
+            }
+            let heading = |text: &str| {
+                text_rects(&output, text, size.1)
+                    .into_iter()
+                    .find(|rect| list.contains_rect(*rect))
+            };
+            let first = heading("Active sessions").expect("the first heading");
+            assert!(first.bottom() <= rows[0].top(), "{size:?}");
+            if let (Some(second), Some(next)) = (heading("Recent sessions"), rows.get(3)) {
+                assert!(rows[2].bottom() <= second.top() && second.bottom() <= next.top());
+            }
+            for (text, size) in all_text_sizes(&output) {
+                assert!(size >= 10.0, "{text:?} is {size}px");
+            }
+
+            // Only what Made can stop has the trash, which leaves the dot.
+            hover(&mut headless, rows[0].center());
+            headless.render();
+            assert!(headless.ctx.read_response(session_trash_id(0)).is_none());
+            hover(&mut headless, rows[1].center());
+            std::thread::sleep(Duration::from_millis(200));
+            headless.render();
+            headless.render();
+            let trash = headless.response(session_trash_id(1)).rect;
+            assert!(rows[1].contains_rect(trash), "{size:?}");
+
+            // One that runs elsewhere opens nothing.
+            headless.model.screen_open_session(0);
+            headless.render();
+            assert_eq!(headless.model.workspace_count(), 0);
+            assert!(headless.model.is_picker());
+        }
+        let mut headless = screen(temp.path(), SIZES[0], five());
+        headless.model.hold_active_sessions(reported(vec![active(
+            1,
+            SessionProgram::Codex,
+            ActiveStatus::Running,
+        )]));
+        headless.render();
+        headless.render();
+        let tooltip = output_text(&headless.hover_until_text(session_row_id(0), "Codex: "));
+        assert!(tooltip.contains("Running outside Made"), "{tooltip}");
+        // The keys cross the headings.
+        headless.focus(session_list_id());
+        headless.render();
+        for expected in 1..5 {
+            headless.press_key(egui::Key::ArrowDown);
+            headless.render();
+            assert_eq!(selection(&headless), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_session_that_starts_running_after_the_question_is_not_deleted() {
+        if isolated(
+            "recent_sessions::a_session_that_starts_running_after_the_question_is_not_deleted",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut headless = screen(temp.path(), SIZES[0], five());
+        assert!(headless.model.screen_ask_delete_session(1));
+        headless.render();
+        let mut running = active(1, SessionProgram::Codex, ActiveStatus::Running);
+        running.background = true;
+        headless.model.hold_active_sessions(reported(vec![running]));
+        headless.render();
+        headless.render();
+        headless.model.screen_answer_delete_session(true);
+        headless.render();
+        let error = headless.model.screen_launch_error().expect("a reason");
+        assert!(error.contains("it is running"), "{error}");
+        assert_eq!(headless.model.screen_sessions().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn a_double_click_opens_one_tab_and_a_missing_folder_none() {
+        if isolated("recent_sessions::a_double_click_opens_one_tab_and_a_missing_folder_none") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let folder = fs::canonicalize(temp.path()).unwrap();
+        let mut gone = session(0, SessionProgram::OpenCode, "Gone");
+        gone.directory_state = DirectoryState::Missing;
+        let mut ready = session(1, SessionProgram::OpenCode, "Ready");
+        ready.directory = folder.display().to_string();
+        let mut headless = screen(temp.path(), SIZES[0], sessions(vec![gone, ready]));
+        let row = headless.response(session_row_id(0)).rect;
+        let shown = text_in_rect(&headless.render(), row);
+        assert!(
+            shown.contains("Folder not found") && !shown.contains("main"),
+            "{shown}"
+        );
+        headless.click(session_row_id(0));
+        headless.press_key(egui::Key::Enter);
+        headless.render();
+        assert!(headless.model.is_picker());
+        assert!(!headless.model.start_pending());
+        assert!(headless.model.screen_visible_notices().is_empty());
+
+        let at = headless.response(session_row_id(1)).rect.center();
+        headless.render_events(vec![
+            egui::Event::PointerMoved(at),
+            pointer_button(at, true),
+            pointer_button(at, false),
+            pointer_button(at, true),
+            pointer_button(at, false),
+        ]);
+        // Only Unix has a stand-in `opencode` to start.
+        if cfg!(unix) {
+            headless.pump_until(|model| model.workspace_count() > 0);
+        }
+        for _ in 0..5 {
+            headless.render();
+        }
+        assert_eq!(headless.model.workspace_count(), usize::from(cfg!(unix)));
+    }
+
+    #[test]
+    fn failures_are_named_only_on_the_sessions_side() {
+        if isolated("recent_sessions::failures_are_named_only_on_the_sessions_side") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut partial = five();
+        partial.failures = vec![(SessionProgram::Codex, SourceFailure::UnrecognizedFormat)];
+        let mut nothing = partial.clone();
+        nothing.records.clear();
+        for (list, rows) in [(partial, true), (nothing, false)] {
+            let mut headless = screen(temp.path(), SIZES[0], list);
+            let shown = output_text(&headless.render());
+            assert!(
+                shown.contains("Could not read sessions from Codex"),
+                "{shown}"
+            );
+            assert_eq!(shown.contains("Alpha"), rows);
+            assert!(!shown.contains("No recent sessions"), "{shown}");
+            assert!(headless.model.screen_visible_notices().is_empty());
+            let line = headless.response(picker_control_id("sessions-failed")).rect;
+            if rows {
+                let list = headless.response(session_list_id()).rect;
+                assert!(list.bottom() <= line.top(), "below the rows");
+            }
+        }
+    }
+
+    #[test]
+    fn the_compact_card_shows_one_side_at_a_time() {
+        if isolated("recent_sessions::the_compact_card_shows_one_side_at_a_time") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("child")).unwrap();
+        let mut headless = screen(temp.path(), SIZES[3], five());
+        let shown = output_text(&headless.render());
+        assert!(
+            shown.contains("child") && !shown.contains("Alpha"),
+            "{shown}"
+        );
+        let switch = headless.response(side_switch_id(true)).rect;
+        assert_eq!(switch.height(), 24.0);
+        let host = headless.response(made_app::ui::open_workspace_host_id(HostId::Local));
+        assert!(switch.bottom() <= host.rect.top(), "in the brand row");
+
+        // By keyboard: the arrow moves to the other segment, Enter shows it.
+        headless.focus(side_switch_id(false));
+        headless.press_key(egui::Key::ArrowRight);
+        headless.render();
+        assert_eq!(focused(&headless), Some(side_switch_id(true)));
+        headless.press_key(egui::Key::Enter);
+        let shown = output_text(&headless.render());
+        assert!(
+            shown.contains("Alpha") && !shown.contains("child"),
+            "{shown}"
+        );
+        headless.press_key(egui::Key::Tab);
+        headless.render();
+        assert_eq!(
+            focused(&headless),
+            Some(made_app::ui::open_workspace_host_id(HostId::Local))
+        );
+
+        // No key acts on the hidden side.
+        let folder = headless.model.screen_selection();
+        headless
+            .ctx
+            .memory_mut(|memory| memory.surrender_focus(memory.focused().unwrap()));
+        headless.press_key_with_modifiers(egui::Key::Enter, egui::Modifiers::COMMAND);
+        headless.press_key(egui::Key::ArrowDown);
+        headless.press_key(egui::Key::Backspace);
+        headless.render();
+        assert!(headless.model.is_picker() && !headless.model.start_pending());
+        assert_eq!(headless.model.screen_selection(), folder);
+
+        // The filter and the chosen side survive switching and resizing.
+        headless.focus(session_filter_id());
+        headless.render_events(vec![egui::Event::Text("codex".to_owned())]);
+        headless.click(side_switch_id(false));
+        assert!(output_text(&headless.render()).contains("child"));
+        headless.click(side_switch_id(true));
+        assert!(output_text(&headless.render()).contains("Bravo"));
+        headless.width = 1280.0;
+        headless.height = 800.0;
+        let shown = output_text(&headless.render());
+        assert!(
+            shown.contains("Bravo") && shown.contains("child"),
+            "{shown}"
+        );
+        headless.width = 720.0;
+        headless.height = 480.0;
+        let shown = output_text(&headless.render());
+        assert!(
+            shown.contains("Bravo") && !shown.contains("child"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_hovered_session_offers_its_trash_and_confirms_in_the_row() {
+        if isolated("recent_sessions::a_hovered_session_offers_its_trash_and_confirms_in_the_row") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        for size in SIZES {
+            let mut list = five();
+            // One whose folder is gone can be deleted too.
+            list.records[1].directory_state = DirectoryState::Missing;
+            let mut headless = screen(temp.path(), size, list);
+            headless.model.screen_show_sessions(true);
+            headless.render();
+            let absent = |headless: &Headless, index| {
+                headless
+                    .ctx
+                    .read_response(session_trash_id(index))
+                    .is_none()
+            };
+            assert!(absent(&headless, 1), "{size:?}: no trash at rest");
+            let row = headless.response(session_row_id(1)).rect;
+            let title = |output: &egui::FullOutput| {
+                text_rects(output, "Bravo", size.1)
+                    .into_iter()
+                    .find(|rect| row.contains(rect.center()))
+                    .unwrap()
+            };
+            let before = title(&headless.render());
+            hover(&mut headless, row.center());
+            std::thread::sleep(Duration::from_millis(200));
+            headless.render();
+            let output = headless.render();
+            assert_eq!(title(&output), before, "{size:?}: the title stays");
+            let trash = headless.response(session_trash_id(1)).rect;
+            assert!(row.contains_rect(trash), "{size:?}: {trash:?} in {row:?}");
+            assert!(trash.width() >= 24.0 && trash.height() >= 24.0);
+            assert!((trash.center().y - row.center().y).abs() < 0.6);
+            for part in ["~/repos", "Folder not found"] {
+                for rect in text_rects(&output, part, size.1) {
+                    assert!(!rect.intersects(trash), "{size:?}: {part}");
+                }
+            }
+            assert!(absent(&headless, 0), "{size:?}: only the row pointed at");
+
+            // The trash asks, and the row opens nothing meanwhile.
+            headless.click(session_trash_id(1));
+            let output = headless.render();
+            assert!(headless.model.screen_session_confirming());
+            let question = *text_rects(&output, "Delete “Bravo”?", size.1)
+                .first()
+                .expect("the question is painted");
+            let check = headless.response(session_confirm_id("confirm")).rect;
+            let cancel = headless.response(session_confirm_id("cancel")).rect;
+            assert!((check.left() - question.right() - 8.0).abs() < 1.5);
+            assert!(check.right() <= cancel.left() && row.contains_rect(check.union(cancel)));
+            assert_eq!(focused(&headless), Some(session_confirm_id("confirm")));
+
+            // Neither does Enter with the keyboard back on the list.
+            headless.focus(session_list_id());
+            headless.press_key(egui::Key::Enter);
+            headless.render();
+            assert!(headless.model.screen_session_confirming());
+            assert_eq!(headless.model.workspace_count(), 0);
+
+            // The x and Escape give the keyboard back, and the screen stays.
+            headless.click(session_confirm_id("cancel"));
+            headless.render();
+            assert!(!headless.model.screen_session_confirming());
+            assert_eq!(focused(&headless), Some(session_list_id()));
+            assert_eq!(selection(&headless), Some(1));
+            headless.press_key(egui::Key::Delete);
+            headless.render();
+            assert!(headless.model.screen_session_confirming());
+            headless.escape_down();
+            headless.render();
+            assert!(!headless.model.screen_session_confirming());
+            assert!(headless.model.is_picker());
+            assert_eq!(headless.model.screen_sessions().unwrap().len(), 5);
+
+            // The check deletes that session alone; the next row takes over.
+            headless.press_key(egui::Key::Delete);
+            headless.render();
+            let_the_confirmation_arm(&mut headless);
+            headless.click(session_confirm_id("confirm"));
+            headless.render();
+            let shown = output_text(&headless.render());
+            assert!(!shown.contains("Bravo"), "{shown}");
+            for kept in ["Alpha", "Charlie", "Delta", "Echo"] {
+                assert!(shown.contains(kept), "{size:?} {kept}: {shown}");
+            }
+            assert_eq!(selection(&headless), Some(1));
+            assert_eq!(focused(&headless), Some(session_list_id()));
+            assert_eq!(headless.model.screen_launch_error(), None);
+            assert_eq!(headless.model.workspace_count(), 0);
+        }
+    }
+
+    #[test]
+    fn the_last_match_deleted_leaves_the_keyboard_to_the_filter() {
+        if isolated("recent_sessions::the_last_match_deleted_leaves_the_keyboard_to_the_filter") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut headless = screen(temp.path(), SIZES[0], five());
+        let filter = |headless: &mut Headless, text: &str| {
+            let sessions = headless.model.screen_sessions_mut().unwrap();
+            sessions.set_filter(text);
+        };
+        filter(&mut headless, "bravo");
+        headless.render();
+        assert!(headless.model.screen_ask_delete_session(0));
+        headless.model.screen_answer_delete_session(true);
+        headless.render();
+        headless.render();
+        headless.focus(session_filter_id());
+        filter(&mut headless, "");
+        headless.render();
+        headless.render();
+        assert_eq!(headless.model.screen_sessions().unwrap().len(), 4);
+        assert_eq!(focused(&headless), Some(session_filter_id()));
+    }
+
+    #[test]
+    fn escape_ignores_a_question_on_the_side_that_is_hidden() {
+        if isolated("recent_sessions::escape_ignores_a_question_on_the_side_that_is_hidden") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut headless = screen(temp.path(), (720.0, 480.0), five());
+        open_workspace(&mut headless.model, temp.path());
+        headless.model.begin_new_workspace();
+        headless.render();
+        headless.model.screen_show_sessions(true);
+        headless.render();
+        assert!(headless.model.screen_ask_delete_session(1));
+        headless.render();
+        headless.model.screen_show_sessions(false);
+        headless.render();
+        headless.escape_down();
+        headless.render();
+        assert!(!headless.model.is_picker(), "Escape closes the screen");
+        assert!(!headless.model.screen_session_confirming());
+    }
+
+    #[test]
+    fn a_question_ends_when_its_row_leaves_the_list() {
+        if isolated("recent_sessions::a_question_ends_when_its_row_leaves_the_list") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut headless = screen(temp.path(), SIZES[0], five());
+        assert!(headless.model.screen_ask_delete_session(1));
+        headless.render();
+        headless
+            .model
+            .screen_sessions_mut()
+            .unwrap()
+            .set_filter("alpha");
+        headless.render();
+        assert!(!headless.model.screen_session_confirming());
+        headless.model.screen_answer_delete_session(true);
+        headless.model.screen_sessions_mut().unwrap().set_filter("");
+        headless.render();
+        assert_eq!(headless.model.screen_sessions().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn without_an_agent_the_folder_side_takes_the_whole_card() {
+        if isolated("recent_sessions::without_an_agent_the_folder_side_takes_the_whole_card") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        for size in SIZES {
+            let mut headless = screen_headless(temp.path(), size.0, size.1, &[]);
+            headless.model.hold_local_sessions(five());
+            headless.model.screen_show_sessions(true);
+            headless.render();
+            let shown = output_text(&headless.render());
+            for absent in ["Recent sessions", "Alpha", "No supported agent"] {
+                assert!(!shown.contains(absent), "{size:?}: {shown}");
+            }
+            let (left, right) = card(size.0);
+            let tree = headless.response(picker_list_id()).rect;
+            assert!(
+                tree.left() - left < 16.0 && right - tree.right() < 16.0,
+                "{size:?}: {tree:?}"
+            );
+            for id in [
+                session_filter_id(),
+                session_list_id(),
+                side_switch_id(true),
+                picker_control_id("refresh-sessions"),
+            ] {
+                assert!(headless.ctx.read_response(id).is_none(), "{size:?}");
+            }
+            headless.focus(launch_id(LaunchKind::Terminal));
+            headless.press_key(egui::Key::Tab);
+            headless.render();
+            assert_eq!(focused(&headless), Some(picker_control_id("close")));
+            headless
+                .ctx
+                .memory_mut(|memory| memory.surrender_focus(picker_control_id("close")));
+            headless.press_key_with_modifiers(egui::Key::Enter, egui::Modifiers::COMMAND);
+            headless.pump_until(|model| model.workspace_count() == 1);
+        }
+    }
+
+    #[test]
+    fn six_launch_buttons_fit_the_folder_side() {
+        if isolated("recent_sessions::six_launch_buttons_fit_the_folder_side") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let Some(repo) = repo_with_worktrees(temp.path()) else {
+            return;
+        };
+        for size in [
+            (1280.0, 800.0),
+            (900.0, 600.0),
+            (900.0, 480.0),
+            (1920.0, 1200.0),
+            (720.0, 480.0),
+            (480.0, 480.0),
+        ] {
+            let mut headless = screen(temp.path(), size, five());
+            let kinds: Vec<LaunchKind> = headless
+                .model
+                .open_workspace()
+                .unwrap()
+                .launch_buttons()
+                .iter()
+                .map(|button| button.kind)
+                .collect();
+            assert_eq!(kinds.len(), 6);
+            let rects = |headless: &Headless| -> Vec<egui::Rect> {
+                kinds
+                    .iter()
+                    .map(|kind| headless.response(launch_id(*kind)).rect)
+                    .collect()
+            };
+            let before = rects(&headless);
+            let (left, right) = card(size.0);
+            let right = if size.0 < 900.0 {
+                right
+            } else {
+                (left + right) / 2.0
+            };
+            for (index, rect) in before.iter().enumerate() {
+                assert!(
+                    rect.left() >= left && rect.right() <= right,
+                    "{size:?}: {rect:?}"
+                );
+                assert!(rect.width() >= 24.0 && rect.height() >= 24.0, "{size:?}");
+                assert!(rect.bottom() <= size.1, "{size:?}");
+                assert!(
+                    before[..index].iter().all(|other| !other.intersects(*rect)),
+                    "{size:?}: no overlap"
+                );
+            }
+            let lines = before
+                .iter()
+                .filter(|rect| (rect.top() - before[0].top()).abs() < 0.5)
+                .count();
+            assert!(
+                lines == 6 || lines == 3,
+                "{size:?}: one line or two halves, {lines}"
+            );
+            let tree = headless.response(picker_list_id()).rect;
+            assert!(tree.height() >= 4.0 * 24.0, "{size:?}: {tree:?}");
+
+            // The buttons keep their form in a repository and with its form open.
+            headless
+                .model
+                .screen_navigate(repo.to_str().unwrap())
+                .unwrap();
+            until_git(&mut headless, |open| open.worktrees_shown());
+            let widths = |rects: &[egui::Rect]| -> Vec<f32> {
+                rects.iter().map(|rect| rect.width()).collect()
+            };
+            assert_eq!(rects(&headless), before, "{size:?}: worktrees");
+            headless.model.screen_toggle_new_worktree();
+            headless.render();
+            headless.render();
+            assert_eq!(widths(&rects(&headless)), widths(&before), "{size:?}: form");
+        }
+    }
 }

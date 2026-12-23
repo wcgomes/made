@@ -961,6 +961,11 @@ fn bash_available() -> bool {
 /// Open `root` as a workspace, open its first file and type `text` into it.
 fn workspace_with_unsaved_edits(app: &mut AppHarness, root: &Path, text: &str) -> WorkspaceId {
     let id = app.open_workspace(root);
+    edit_first_file(app, id, text);
+    id
+}
+
+fn edit_first_file(app: &mut AppHarness, id: WorkspaceId, text: &str) {
     app.wait_ready(id);
     app.model.switch_workspace(id);
     app.open_row(id, 0);
@@ -970,7 +975,65 @@ fn workspace_with_unsaved_edits(app: &mut AppHarness, root: &Path, text: &str) -
     app.type_text(text);
     app.settle();
     assert!(app.explorer(id).has_unsaved_edits());
-    id
+}
+
+#[cfg(unix)]
+#[test]
+fn a_session_whose_tab_has_unsaved_edits_is_neither_stopped_nor_deleted() {
+    if isolated("a_session_whose_tab_has_unsaved_edits_is_neither_stopped_nor_deleted") {
+        return;
+    }
+    use made_remote::sessions::{DirectoryState, SessionList, SessionProgram, SessionRecord};
+    use std::os::unix::fs::PermissionsExt;
+    let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::write(bin.join("opencode"), "#!/bin/sh\nexec sleep 600\n").unwrap();
+    fs::set_permissions(bin.join("opencode"), fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    let temp = tempfile::tempdir().unwrap();
+    let root = workspace(temp.path(), "a", &[("a.txt", b"alpha\n")]);
+    let options =
+        made_app::AppOptions::new().with_compatible_tuis(made_app::integrations::PRODUCT.to_vec());
+    let picker = made_app::workspace::WorkspaceLaunch::waiting_for_picker();
+    let model = made_app::AppModel::from_launch(picker, options);
+    let mut app = AppHarness::new(model, 1280.0, 800.0);
+    app.model.hold_local_sessions(SessionList {
+        now_ms: 1_000_000,
+        home: None,
+        records: vec![SessionRecord {
+            program: SessionProgram::OpenCode,
+            id: "ses_1".to_owned(),
+            title: Some("Edited".to_owned()),
+            directory: root.display().to_string(),
+            directory_state: DirectoryState::Ready,
+            branch: None,
+            created_ms: None,
+            updated_ms: 1_000_000,
+        }],
+        truncated: false,
+        failures: Vec::new(),
+    });
+    app.pump_until(|app| {
+        app.model
+            .screen_sessions()
+            .is_some_and(|sessions| sessions.len() == 1)
+    });
+    app.model.screen_open_session(0);
+    app.pump_until(|app| app.model.workspace_count() == 1);
+    let id = app.model.active_workspace_id().unwrap();
+    edit_first_file(&mut app, id, "edited");
+
+    app.model.begin_new_workspace();
+    app.settle();
+    assert_eq!(app.model.screen_sessions().unwrap().active_len(), 1);
+    assert!(app.model.screen_ask_delete_session(0));
+    app.model.screen_answer_delete_session(true);
+    app.settle();
+    let error = app.model.screen_launch_error().expect("a reason");
+    assert!(error.contains("unsaved edits"), "{error}");
+    assert_eq!(app.model.screen_sessions().unwrap().len(), 1);
+    assert!(app.explorer(id).has_unsaved_edits());
+    assert!(app.workbench(id).terminal().unwrap().is_running());
 }
 
 fn pane_id(app: &AppHarness, id: WorkspaceId) -> String {

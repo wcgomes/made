@@ -18,17 +18,26 @@ getrandom = "0.4"
 # find paths of a discard that a filesystem may fold into one name.
 icu_casemap = { version = "2", default-features = false, features = ["compiled_data"] }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+# Times in session stores (RFC 3339 text).
+jiff = { version = "1", default-features = false, features = ["std"] }
 made-platform = { path = "../made-platform", default-features = false }
 made-terminal = { path = "../made-terminal" }
 made-explorer = { path = "../made-explorer" }
 made-bridge = { path = "../made-bridge" }
 made-codex-hook = { path = "../made-codex-hook" }
+# Read-only access to the session databases of agent programs. SQLite is
+# compiled in, so the companion needs no library on its server.
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Content of the working files recorded while a discard's question is open.
 sha2 = "0.10"
 thiserror = "2"
+# The local server of Codex speaks WebSocket over its Unix socket. The same
+# version the bridge already uses.
+tungstenite = "0.30"
+# `file:` URIs of session folders and databases.
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"
-tungstenite = "0.30"

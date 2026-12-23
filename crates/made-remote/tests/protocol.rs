@@ -641,6 +641,7 @@ fn grok_launch_target_is_additive_and_major_stays_one() {
     )
     .is_err());
     assert!(frame(Operation::Open {
+        resume: None,
         directory: path("/project"),
         target: LaunchTarget::Grok,
         rows: 24,
@@ -971,6 +972,7 @@ fn claude_launch_target_is_additive_and_keeps_existing_encodings() {
         assert_eq!(serde_json::from_str::<LaunchTarget>(text).unwrap(), target);
     }
     assert!(frame(Operation::Open {
+        resume: None,
         directory: path("/project"),
         target: LaunchTarget::Claude,
         rows: 24,
@@ -4767,4 +4769,237 @@ fn codex_state_is_additive_and_rejects_unsanitized_session_metadata() {
     assert!(response(&asked, Operation::CodexSnapshot { snapshot })
         .validate()
         .is_err());
+}
+
+// ── Recent sessions (open-workspace-recent-sessions) ──
+
+mod recent_sessions {
+    use super::*;
+    use made_remote::sessions::SessionProgram;
+
+    fn grant() -> BrowseIdentity {
+        BrowseIdentity {
+            authority: AuthorityId([5; 16]),
+            grant: BrowseGrant::random().unwrap(),
+            epoch: 1,
+        }
+    }
+
+    fn open(target: LaunchTarget, resume: Option<&str>) -> WireEnvelope {
+        frame(Operation::Open {
+            directory: path("/project"),
+            target,
+            resume: resume.map(|id| SessionResume {
+                id: id.to_owned(),
+                attach: None,
+            }),
+            rows: 24,
+            cols: 80,
+        })
+    }
+
+    #[test]
+    fn a_plain_open_is_unchanged() {
+        let plain = encode(&open(LaunchTarget::Claude, None)).unwrap();
+        assert!(!plain.windows(6).any(|window| window == b"resume"));
+    }
+
+    #[test]
+    fn a_resume_names_one_valid_session_of_a_program() {
+        for target in [
+            LaunchTarget::Claude,
+            LaunchTarget::Codex,
+            LaunchTarget::Grok,
+            LaunchTarget::OpenCode,
+            LaunchTarget::Antigravity,
+        ] {
+            let request = open(target, Some("ses_01-ab"));
+            let bytes = encode(&request).unwrap();
+            let (_, decoded) = FrameDecoder::new().push(&bytes).unwrap();
+            assert_eq!(decoded, Some(request));
+        }
+        let long = "a".repeat(129);
+        for id in ["", "--help", "a b", "../x", "a;b", "a\n", long.as_str()] {
+            assert!(open(LaunchTarget::Claude, Some(id)).validate().is_err());
+        }
+        assert!(open(LaunchTarget::Shell, Some("ses_01"))
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn what_a_program_attaches_to_is_checked_like_a_session() {
+        for (attach, valid) in [("1a2b3c4d", true), ("--help", false), ("a b", false)] {
+            let mut request = open(LaunchTarget::Claude, Some("ses_01"));
+            let Operation::Open {
+                resume: Some(resume),
+                ..
+            } = &mut request.operation
+            else {
+                panic!("an open");
+            };
+            resume.attach = Some(attach.to_owned());
+            assert_eq!(request.validate().is_ok(), valid, "{attach:?}");
+        }
+    }
+
+    #[test]
+    fn session_requests_round_trip_and_replies_match_them() {
+        let identity = grant();
+        let list = browse(
+            &identity,
+            2,
+            BrowseOperation::BrowseSessions {
+                programs: vec![SessionProgram::Claude, SessionProgram::Codex],
+            },
+        );
+        let check = browse(
+            &identity,
+            3,
+            BrowseOperation::BrowseResumeCheck {
+                program: SessionProgram::Codex,
+                path: path("/project"),
+            },
+        );
+        let active = browse(
+            &identity,
+            2,
+            BrowseOperation::BrowseActiveSessions {
+                program: SessionProgram::Claude,
+            },
+        );
+        let answer = browse(
+            &identity,
+            2,
+            BrowseOperation::BrowseSessionsResult {
+                offset: 0,
+                data: Chunk::new(b"{}".to_vec()).unwrap(),
+                done: true,
+            },
+        );
+        for request in [&list, &active] {
+            answer.validate_reply(request).unwrap();
+        }
+        for request in [&list, &active, &check] {
+            request.validate_request().unwrap();
+            assert_eq!(
+                &decode_browse(&encode_browse(request).unwrap()).unwrap(),
+                request
+            );
+        }
+        for (program, folder, valid) in [
+            (SessionProgram::Codex, "/project", true),
+            (SessionProgram::Claude, "/project", false),
+            (SessionProgram::Codex, "/other", false),
+        ] {
+            let reply = browse(
+                &identity,
+                3,
+                BrowseOperation::BrowseResumeChecked {
+                    program,
+                    path: path(folder),
+                    result: ResumeCheck::Ready,
+                },
+            );
+            assert_eq!(reply.validate_reply(&check).is_ok(), valid);
+            assert!(reply.validate_reply(&list).is_err());
+        }
+        for programs in [vec![], vec![SessionProgram::Claude, SessionProgram::Claude]] {
+            assert!(
+                browse(&identity, 4, BrowseOperation::BrowseSessions { programs })
+                    .validate_request()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_deletion_names_one_valid_session_and_its_answer_the_same() {
+        use made_remote::sessions::{DeletionStart, SessionDeletion};
+        let identity = grant();
+        let request = |id: &str| {
+            browse(
+                &identity,
+                2,
+                BrowseOperation::BrowseSessionDelete {
+                    program: SessionProgram::Codex,
+                    id: id.to_owned(),
+                    start: DeletionStart::Background,
+                },
+            )
+        };
+        let answer = |program, id: &str| {
+            browse(
+                &identity,
+                2,
+                BrowseOperation::BrowseSessionDeleted {
+                    program,
+                    id: id.to_owned(),
+                    outcome: SessionDeletion::Deleted,
+                },
+            )
+        };
+        let asked = request("one");
+        asked.validate_request().unwrap();
+        for id in ["", "--force", "../x", "a b"] {
+            assert!(request(id).validate_request().is_err(), "{id:?}");
+        }
+        answer(SessionProgram::Codex, "one")
+            .validate_reply(&asked)
+            .unwrap();
+        for other in [
+            answer(SessionProgram::Codex, "two"),
+            answer(SessionProgram::Claude, "one"),
+        ] {
+            assert!(other.validate_reply(&asked).is_err());
+        }
+        assert!(answer(SessionProgram::Codex, "one")
+            .validate_request()
+            .is_err());
+    }
+
+    #[test]
+    fn a_session_list_stream_is_contiguous_and_bounded() {
+        let identity = grant();
+        let request = browse(
+            &identity,
+            2,
+            BrowseOperation::BrowseSessions {
+                programs: vec![SessionProgram::Claude],
+            },
+        );
+        let part = |offset, size, done| {
+            browse(
+                &identity,
+                2,
+                BrowseOperation::BrowseSessionsResult {
+                    offset,
+                    data: Chunk::new(vec![b' '; size]).unwrap(),
+                    done,
+                },
+            )
+        };
+        let mut progress = BrowseReplyProgress::new(request.clone()).unwrap();
+        progress.accept(&part(0, 10, false)).unwrap();
+        assert!(progress.finish().is_err());
+        progress.accept(&part(10, 0, true)).unwrap();
+        progress.finish().unwrap();
+
+        let mut gap = BrowseReplyProgress::new(request.clone()).unwrap();
+        gap.accept(&part(0, 10, false)).unwrap();
+        assert!(gap.accept(&part(11, 1, true)).is_err());
+
+        let mut idle = BrowseReplyProgress::new(request.clone()).unwrap();
+        assert!(idle.accept(&part(0, 0, false)).is_err());
+
+        let mut endless = BrowseReplyProgress::new(request).unwrap();
+        let mut offset = 0;
+        while offset < MAX_SESSIONS_WIRE_BYTES {
+            endless
+                .accept(&part(offset, MAX_CHUNK_BYTES, false))
+                .unwrap();
+            offset += MAX_CHUNK_BYTES as u64;
+        }
+        assert!(endless.accept(&part(offset, 1, true)).is_err());
+    }
 }

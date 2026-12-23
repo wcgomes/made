@@ -20,8 +20,9 @@ pub const CHILD_ENV: &str = "MADE_ISOLATED_HOME_CHILD";
 
 /// Variables that would lead the child back to the developer's own data or
 /// shell.
-const REMOVED_ENV: [&str; 4] = [
+const REMOVED_ENV: [&str; 5] = [
     "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
     "GROK_HOME",
     "OPENCODE_CLI_CONFIG_CONTENT",
     made_platform::SHELL_ENV,

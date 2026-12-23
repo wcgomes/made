@@ -286,6 +286,15 @@ fn launch_contribution(launch: &ClaudeLaunchEnv) -> EnvContribution {
 }
 
 impl TabState for ClaudeTabState {
+    fn reported_session(&self) -> Option<String> {
+        self.tab()?.session_id().map(str::to_owned)
+    }
+
+    /// An earlier session of the tab can be the one used last.
+    fn reported_dot(&self, dots: usize) -> Option<usize> {
+        self.tab()?.latest_dot().filter(|dot| *dot < dots)
+    }
+
     fn row(&self, remote: bool) -> Option<RowReport> {
         Some(self.diagnostics(remote).into())
     }

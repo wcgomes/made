@@ -331,8 +331,14 @@ fn binaries(root: &Path) -> Vec<(String, String, Vec<String>)> {
             loop {
                 let (declared, rest): (Vec<_>, Vec<_>) = modules.into_iter().partition(|module| {
                     let name = module.parent().unwrap().file_name().unwrap();
-                    let declaration = format!("mod {};", name.to_string_lossy());
-                    sources.iter().any(|source| source.contains(&declaration))
+                    let name = name.to_string_lossy();
+                    // By its name, or by its path under another one.
+                    let declarations = [format!("mod {name};"), format!("/{name}/mod.rs\"]")];
+                    sources.iter().any(|source| {
+                        declarations
+                            .iter()
+                            .any(|declaration| source.contains(declaration))
+                    })
                 });
                 if declared.is_empty() {
                     break;

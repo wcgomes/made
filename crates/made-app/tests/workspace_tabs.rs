@@ -2985,8 +2985,8 @@ fn menu_launched_grok_gets_no_plugin_config_and_opencode_still_does() {
         );
         assert_eq!(
             grok_terminal.options().args,
-            vec![std::ffi::OsString::from("dashboard")],
-            "a menu-launched Grok child is the absolute path plus dashboard"
+            Vec::<std::ffi::OsString>::new(),
+            "a menu-launched Grok child is the absolute path alone"
         );
     }
     let argv0 = wait_for_capture(&PathBuf::from(
@@ -3238,8 +3238,8 @@ fn failed_plugin_install_still_starts_grok_and_records_hooks_unavailable() {
         .expect("grok child");
     assert_eq!(
         terminal.options().args,
-        vec![std::ffi::OsString::from("dashboard")],
-        "a menu-launched Grok child is the absolute path plus dashboard"
+        Vec::<std::ffi::OsString>::new(),
+        "a menu-launched Grok child is the absolute path alone"
     );
     assert!(
         terminal
@@ -3267,7 +3267,7 @@ fn failed_plugin_install_still_starts_grok_and_records_hooks_unavailable() {
     loop {
         model.logic(&ctx);
         let text = std::fs::read_to_string(&launch_path).unwrap_or_default();
-        if text.lines().any(|line| line == "args:") {
+        if text.lines().filter(|line| *line == "args:").count() == 2 {
             break;
         }
         assert!(
@@ -3277,13 +3277,14 @@ fn failed_plugin_install_still_starts_grok_and_records_hooks_unavailable() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let launches = std::fs::read_to_string(&launch_path).unwrap();
-    assert!(
-        launches.lines().any(|line| line == "args:dashboard"),
-        "menu grok must receive dashboard: {launches}"
-    );
-    assert!(
-        launches.lines().any(|line| line == "args:"),
-        "a shell-typed grok must not be given dashboard: {launches}"
+    let starts: Vec<_> = launches
+        .lines()
+        .filter(|line| line.starts_with("args:"))
+        .collect();
+    assert_eq!(
+        starts,
+        ["args:", "args:"],
+        "the menu's grok and the typed one get no argument: {launches}"
     );
     std::fs::write(&release, b"release").unwrap();
     let failed = Instant::now() + Duration::from_secs(6);
@@ -4988,7 +4989,7 @@ mod tab_presentation_characterization {
             "none",
             &[],
             "Tab: project-alpha",
-            &["×", "<root>"],
+            &["×", "project-alpha", "<root>"],
         )
     }
 
@@ -4997,8 +4998,8 @@ mod tab_presentation_characterization {
             "Grok Build",
             "grok",
             &["idle"],
-            "Tab: Grok Build — Sessions: 1 idle",
-            &["×", "Sessions: 1 idle"],
+            "Tab: Grok Build — Idle",
+            &["×", "Grok Build", "Idle", "<root>"],
         )
     }
 
@@ -5007,8 +5008,8 @@ mod tab_presentation_characterization {
             "Window title",
             "claude-code",
             &["busy"],
-            "Tab: Claude Code — Window title — Sessions: 1 running",
-            &["×", "Window title — Sessions: 1 running"],
+            "Tab: Claude Code — Window title — Running",
+            &["×", "Window title", "Running · Claude Code", "<root>"],
         )
     }
 
@@ -5017,8 +5018,8 @@ mod tab_presentation_characterization {
             "Owned session",
             "opencode",
             &["idle"],
-            "Tab: OpenCode — Owned session — Sessions: 1 idle",
-            &["×", "Owned session — Sessions: 1 idle"],
+            "Tab: OpenCode — Owned session — Idle",
+            &["×", "Owned session", "Idle · OpenCode", "<root>"],
         )
     }
 
@@ -5080,36 +5081,50 @@ mod tab_presentation_characterization {
             "none",
             &[],
             "Tab: project on SSH host remote-server",
-            &["×", "SSH: remote-server (remote-server)\n/project"],
+            &[
+                "×",
+                "project",
+                "/project",
+                "SSH: remote-server (remote-server)",
+            ],
         );
         let grok = expect(
             "Grok Build",
             "grok",
             &["busy"],
-            "Tab: Grok Build on SSH host remote-server — Sessions: 1 running",
+            "Tab: Grok Build on SSH host remote-server — Running",
             &[
                 "×",
-                "SSH: remote-server (remote-server)\nSessions: 1 running",
+                "Grok Build",
+                "Running",
+                "/project",
+                "SSH: remote-server (remote-server)",
             ],
         );
         let opencode = expect(
             "Remote",
             "opencode",
             &["busy"],
-            "Tab: OpenCode — Remote on SSH host remote-server — Sessions: 1 running",
+            "Tab: OpenCode — Remote on SSH host remote-server — Running",
             &[
                 "×",
-                "SSH: remote-server (remote-server)\nRemote — Sessions: 1 running",
+                "Remote",
+                "Running · OpenCode",
+                "/project",
+                "SSH: remote-server (remote-server)",
             ],
         );
         let claude = expect(
             "Remote session",
             "claude-code",
             &["busy"],
-            "Tab: Claude Code — Remote session on SSH host remote-server — Sessions: 1 running",
+            "Tab: Claude Code — Remote session on SSH host remote-server — Running",
             &[
                 "×",
-                "SSH: remote-server (remote-server)\nRemote session — Sessions: 1 running",
+                "Remote session",
+                "Running · Claude Code",
+                "/project",
+                "SSH: remote-server (remote-server)",
             ],
         );
         // (OpenCode active, Claude Code present, Grok open).
@@ -5570,10 +5585,7 @@ fn a_shell_tab_label_follows_cd() {
     wait(&mut model, "projeto café");
     let (name, tooltip) = label(&model);
     assert_eq!(name, "projeto café");
-    assert_eq!(
-        tooltip.as_deref(),
-        Some(target.display().to_string().as_str())
-    );
+    assert_eq!(tooltip, format!("projeto café\n{}", target.display()));
     type_command(model.workspace_mut(id).unwrap(), "cd /");
     wait(&mut model, "/");
     assert_eq!(label(&model).0, "/");

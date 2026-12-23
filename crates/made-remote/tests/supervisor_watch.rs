@@ -99,6 +99,7 @@ impl Companion {
             identity.clone(),
             1,
             Operation::Open {
+                resume: None,
                 directory: rp(&workspace),
                 target: LaunchTarget::OpenCode,
                 rows: 24,

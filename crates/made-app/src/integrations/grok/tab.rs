@@ -361,6 +361,14 @@ impl GrokTabState {
 }
 
 impl TabState for GrokTabState {
+    fn reported_session(&self) -> Option<String> {
+        self.sessions
+            .iter()
+            .filter(|session| !session.opened_at.is_empty())
+            .max_by(|left, right| left.opened_at.cmp(&right.opened_at))
+            .map(|session| session.id.clone())
+    }
+
     fn row(&self, _remote: bool) -> Option<RowReport> {
         Some(self.diagnostics().into())
     }

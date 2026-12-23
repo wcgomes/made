@@ -12,17 +12,22 @@ use made_remote::{
     integration::{resolve_config, Integration},
     launch,
     protocol::*,
+    sessions::{self, SessionProgram},
     supervisor::{
         self, read_envelope, write_envelope, ChildLaunch, Endpoint, FollowUpShell, Supervisor,
     },
 };
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -189,7 +194,7 @@ fn frontend() -> io::Result<()> {
     // browse grant is served here and never reaches the tab path below.
     let payload = read_payload(&mut stdin)?.ok_or_else(fail)?;
     if let Ok(open) = serde_json::from_slice::<BrowseEnvelope>(&payload) {
-        return browse(&open, &mut stdin, &mut io::stdout().lock());
+        return browse(&open, &mut stdin, io::stdout());
     }
     let first: WireEnvelope = serde_json::from_slice(&payload).map_err(|_| fail())?;
     first.validate().map_err(|_| fail())?;
@@ -198,8 +203,21 @@ fn frontend() -> io::Result<()> {
         &paths.data_dir,
         &first.identity,
     ))?;
-    match first.operation {
-        Operation::Open { .. } => {
+    match &first.operation {
+        Operation::Open {
+            directory,
+            target,
+            resume,
+            ..
+        } => {
+            // Refused here, before anything exists: the desktop then gets an
+            // immediate failure instead of waiting for an endpoint.
+            if resume.is_some()
+                && session_program(*target)
+                    .is_none_or(|program| check_resume(program, directory) != ResumeCheck::Ready)
+            {
+                return Err(fail());
+            }
             // Absence or presence of tmux does not change this step.
             let _ = capabilities()?;
             // Atomic create, never restart/replace a lost existing session.
@@ -556,13 +574,34 @@ fn read_payload(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
 /// session and ends on `BrowseClose` or end of input. No runtime directory,
 /// supervisor, socket or file is created, no file content is read, and nothing a
 /// tab owns is reachable from here. Its only writes are the removal of a linked
-/// worktree that the user confirmed and the addition of a worktree the user
-/// asked for.
+/// worktree or a session that the user confirmed and the addition of a worktree
+/// the user asked for. Requests are answered in turn, except that a session list
+/// is read, and a session deleted, beside them: neither holds up browsing.
 fn browse(
     open: &BrowseEnvelope,
     input: &mut impl Read,
-    output: &mut impl io::Write,
+    output: impl io::Write + Send + 'static,
 ) -> io::Result<()> {
+    let deleting_session = Arc::new(AtomicBool::new(false));
+    let result = serve_browse(open, input, output, &deleting_session);
+    // This process carries a confirmed deletion to its end, which has a limit
+    // of its own, even when the grant ends first.
+    let deadline = Instant::now() + sessions::DELETE_DEADLINE + Duration::from_secs(1);
+    while deleting_session.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    result
+}
+
+fn serve_browse(
+    open: &BrowseEnvelope,
+    input: &mut impl Read,
+    output: impl io::Write + Send + 'static,
+    deleting_session: &Arc<AtomicBool>,
+) -> io::Result<()> {
+    let output = &BrowseOutput::new(output);
+    let reading_sessions = Arc::new(AtomicBool::new(false));
+    let mut asking_active: HashMap<SessionProgram, Arc<AtomicBool>> = HashMap::new();
     open.validate_request().map_err(|_| fail())?;
     if open.operation != BrowseOperation::BrowseOpen {
         return Err(fail());
@@ -583,7 +622,9 @@ fn browse(
         }
         let replies = match &request.operation {
             BrowseOperation::BrowseClose => {
-                return write_browse(output, &request, BrowseOperation::BrowseClosed);
+                write_browse(output, &request, BrowseOperation::BrowseClosed)?;
+                output.close();
+                return Ok(());
             }
             BrowseOperation::BrowseList { path } => browse_list(path),
             BrowseOperation::BrowseCheck { path } => vec![BrowseOperation::BrowseChecked {
@@ -595,6 +636,43 @@ fn browse(
                 browse_worktree_remove(path, worktree)
             }
             BrowseOperation::BrowseBranchList { path } => browse_branch_list(path),
+            // At most one session read, one question to each program about
+            // active ones and one deletion of the grant run.
+            BrowseOperation::BrowseSessions { programs } => {
+                let programs = programs.clone();
+                match answer_beside(output, &request, &reading_sessions, move || {
+                    browse_sessions(&programs)
+                }) {
+                    Ok(()) => continue,
+                    Err(code) => browse_error(code),
+                }
+            }
+            BrowseOperation::BrowseActiveSessions { program } => {
+                let program = *program;
+                let asking = asking_active.entry(program).or_default();
+                match answer_beside(output, &request, asking, move || {
+                    browse_active_sessions(program)
+                }) {
+                    Ok(()) => continue,
+                    Err(code) => browse_error(code),
+                }
+            }
+            BrowseOperation::BrowseSessionDelete { program, id, start } => {
+                let (program, id, start) = (*program, id.clone(), *start);
+                match answer_beside(output, &request, deleting_session, move || {
+                    vec![browse_session_delete(program, id, start)]
+                }) {
+                    Ok(()) => continue,
+                    Err(code) => browse_error(code),
+                }
+            }
+            BrowseOperation::BrowseResumeCheck { program, path } => {
+                vec![BrowseOperation::BrowseResumeChecked {
+                    program: *program,
+                    path: path.clone(),
+                    result: check_resume(*program, path),
+                }]
+            }
             BrowseOperation::BrowseWorktreeAdd { path, name, base } => {
                 browse_worktree_add(path, name, base)
             }
@@ -608,14 +686,76 @@ fn browse(
     Ok(())
 }
 
+/// Answer `request` with what `work` gives on a thread of its own, unless
+/// `busy` says that such a request is still being answered.
+fn answer_beside(
+    output: &BrowseOutput<impl io::Write + Send + 'static>,
+    request: &BrowseEnvelope,
+    busy: &Arc<AtomicBool>,
+    work: impl FnOnce() -> Vec<BrowseOperation> + Send + 'static,
+) -> Result<(), ErrorCode> {
+    if busy.swap(true, Ordering::AcqRel) {
+        return Err(ErrorCode::InvalidRequest);
+    }
+    let answer = {
+        let (output, request, busy) = (output.clone(), request.clone(), Arc::clone(busy));
+        move || {
+            let replies = work();
+            // Before the answer, which lets the client ask again.
+            busy.store(false, Ordering::Release);
+            for reply in replies {
+                if write_browse(&output, &request, reply).is_err() {
+                    return;
+                }
+            }
+        }
+    };
+    thread::Builder::new()
+        .name("made-browse-sessions".to_owned())
+        .spawn(answer)
+        .map(|_| ())
+        .map_err(|_| {
+            busy.store(false, Ordering::Release);
+            ErrorCode::Unavailable
+        })
+}
+
+/// Where the replies of a browse grant go, one whole frame at a time. Nothing
+/// is written once it is closed.
+struct BrowseOutput<W>(Arc<Mutex<Option<W>>>);
+
+impl<W> Clone for BrowseOutput<W> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<W: io::Write> BrowseOutput<W> {
+    fn new(output: W) -> Self {
+        Self(Arc::new(Mutex::new(Some(output))))
+    }
+
+    fn write(&self, frame: &[u8]) -> io::Result<()> {
+        let mut output = self.0.lock().map_err(|_| fail())?;
+        let output = output.as_mut().ok_or_else(fail)?;
+        output.write_all(frame)?;
+        output.flush()
+    }
+
+    fn close(&self) {
+        if let Ok(mut output) = self.0.lock() {
+            *output = None;
+        }
+    }
+}
+
 fn write_browse(
-    output: &mut impl io::Write,
+    output: &BrowseOutput<impl io::Write>,
     request: &BrowseEnvelope,
     operation: BrowseOperation,
 ) -> io::Result<()> {
     let reply = BrowseEnvelope::new(request.identity.clone(), request.request_id, operation);
-    output.write_all(&encode_browse(&reply).map_err(|_| fail())?)?;
-    output.flush()
+    output.write(&encode_browse(&reply).map_err(|_| fail())?)
 }
 
 /// This helper user's home, from its own environment as every other helper
@@ -809,6 +949,101 @@ fn browse_branch_list(path: &RemotePath) -> Vec<BrowseOperation> {
     replies
 }
 
+/// The recent sessions of `programs`, as one chunked structured value. Only
+/// metadata leaves this server, and nothing is written or logged.
+fn browse_sessions(programs: &[SessionProgram]) -> Vec<BrowseOperation> {
+    browse_session_list(&sessions::read_sessions(programs, &Environment::current()))
+}
+
+/// Which sessions of `program` are active, asked as its launch on this server
+/// finds it.
+fn browse_active_sessions(program: SessionProgram) -> Vec<BrowseOperation> {
+    let environment = Environment::current();
+    let found: Vec<_> = session_executable(program, &environment)
+        .map(|executable| (program, executable))
+        .into_iter()
+        .collect();
+    browse_session_list(&sessions::read_active(&found, &environment))
+}
+
+fn browse_session_list(list: &impl serde::Serialize) -> Vec<BrowseOperation> {
+    let Ok(bytes) = encode_structured(list, MAX_SESSIONS_WIRE_BYTES) else {
+        return browse_error(ErrorCode::Limit);
+    };
+    let count = bytes.chunks(MAX_CHUNK_BYTES).len();
+    let mut replies = Vec::with_capacity(count);
+    let mut offset = 0;
+    for (index, piece) in bytes.chunks(MAX_CHUNK_BYTES).enumerate() {
+        let Ok(data) = Chunk::new(piece.to_vec()) else {
+            return browse_error(ErrorCode::Limit);
+        };
+        replies.push(BrowseOperation::BrowseSessionsResult {
+            offset,
+            data,
+            done: index + 1 == count,
+        });
+        offset += piece.len() as u64;
+    }
+    replies
+}
+
+/// Whether a session of `program` can be resumed in `path` now.
+fn check_resume(program: SessionProgram, path: &RemotePath) -> ResumeCheck {
+    match check_directory(path) {
+        DirectoryCheck::Directory { .. } => {}
+        DirectoryCheck::Missing | DirectoryCheck::NotDirectory => {
+            return ResumeCheck::FolderMissing
+        }
+        DirectoryCheck::Unreadable => return ResumeCheck::FolderUnreadable,
+    }
+    if session_executable(program, &Environment::current()).is_some() {
+        ResumeCheck::Ready
+    } else {
+        ResumeCheck::ProgramMissing
+    }
+}
+
+/// `program` as its launch on this server finds it.
+fn session_executable(program: SessionProgram, environment: &Environment) -> Option<PathBuf> {
+    match program {
+        SessionProgram::Antigravity => antigravity::detect_antigravity(environment),
+        SessionProgram::Claude => grok::detect_on_path(environment, "claude"),
+        SessionProgram::Codex => codex::detect_codex(environment),
+        SessionProgram::Grok => grok::detect_grok(environment),
+        SessionProgram::OpenCode => find("opencode").ok(),
+    }
+}
+
+/// Delete session `id` of `program` for this server's user. Nothing the
+/// program prints leaves this server.
+fn browse_session_delete(
+    program: SessionProgram,
+    id: String,
+    start: sessions::DeletionStart,
+) -> BrowseOperation {
+    let environment = Environment::current();
+    let executable = session_executable(program, &environment);
+    let outcome =
+        sessions::delete_session(program, &id, start, executable.as_deref(), &environment);
+    BrowseOperation::BrowseSessionDeleted {
+        program,
+        id,
+        outcome,
+    }
+}
+
+/// The program whose session a launch target resumes; a shell has none.
+fn session_program(target: LaunchTarget) -> Option<SessionProgram> {
+    match target {
+        LaunchTarget::Shell => None,
+        LaunchTarget::OpenCode => Some(SessionProgram::OpenCode),
+        LaunchTarget::Grok => Some(SessionProgram::Grok),
+        LaunchTarget::Antigravity => Some(SessionProgram::Antigravity),
+        LaunchTarget::Codex => Some(SessionProgram::Codex),
+        LaunchTarget::Claude => Some(SessionProgram::Claude),
+    }
+}
+
 /// Add a worktree with a new branch to the repository at `path`. The runner
 /// derives the path itself and accepts only a base the repository lists.
 fn browse_worktree_add(
@@ -831,7 +1066,10 @@ fn browse_worktree_add(
 fn daemon() -> io::Result<()> {
     let first = read_envelope(&mut io::stdin().lock())?;
     let Operation::Open {
-        directory, target, ..
+        directory,
+        target,
+        resume,
+        ..
     } = &first.operation
     else {
         return Err(fail());
@@ -849,12 +1087,12 @@ fn daemon() -> io::Result<()> {
     let (program, args) = match target {
         LaunchTarget::Shell => (shell_program.clone(), shell.args),
         LaunchTarget::OpenCode => (find("opencode")?, Vec::new()),
-        // Direct Grok launch: the detected absolute grok with the single
-        // `dashboard` argument. No shell first, no plugin configuration, no
-        // bridge, no composed OpenCode config.
+        // Direct Grok launch: the detected absolute grok with no arguments, a
+        // conversation in the tab's folder. No shell first, no plugin
+        // configuration, no bridge, no composed OpenCode config.
         LaunchTarget::Grok => {
             let program = grok::detect_grok(&environment).ok_or_else(fail)?;
-            (program, vec![OsString::from("dashboard")])
+            (program, Vec::new())
         }
         // Direct Antigravity CLI launch: detected absolute `agy` with no
         // arguments, no shell first, no bridge, and no injected plugin env.
@@ -873,6 +1111,17 @@ fn daemon() -> io::Result<()> {
             let program = grok::detect_on_path(&environment, "claude").ok_or_else(fail)?;
             (program, Vec::new())
         }
+    };
+    // A resume replaces the program's launch arguments and never falls back
+    // to a new session. `frontend` checked its folder and program.
+    let args = match resume {
+        None => args,
+        Some(resume) => session_program(*target)
+            .and_then(|program| match &resume.attach {
+                Some(attach) => sessions::attach_arguments(program, attach),
+                None => sessions::resume_arguments(program, &resume.id),
+            })
+            .ok_or_else(fail)?,
     };
     let inputs = PathsInputs::from_env(PlatformFamily::current());
     let home = inputs.home.ok_or_else(fail)?;

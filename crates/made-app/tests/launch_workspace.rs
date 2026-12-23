@@ -486,7 +486,7 @@ fn the_claude_code_target_starts_the_detected_absolute_path_with_no_arguments() 
     let grok = TerminalTarget::Tui(GROK)
         .pty_options("/tmp", &path)
         .unwrap();
-    assert_eq!(grok.args, vec![OsString::from("dashboard")]);
+    assert!(grok.args.is_empty());
     assert_eq!(
         TerminalTarget::Tui(CLAUDE_CODE).program_label(),
         "Claude Code"
@@ -508,7 +508,7 @@ fn isolated_claude_launch(name: &str) -> bool {
     let home = tempfile::tempdir().unwrap();
     let bin = home.path().join("bin");
     fs::create_dir(&bin).unwrap();
-    for program in ["claude", "grok", "opencode"] {
+    for program in ["agy", "claude", "codex", "grok", "opencode"] {
         let path = bin.join(program);
         fs::write(
             &path,
@@ -641,7 +641,7 @@ fn real_workbenches_carry_the_plugin_environment_only_for_shell_and_claude_code(
             "an inherited spool binding is stripped from {target:?}"
         );
         if target == TerminalTarget::Tui(GROK) {
-            assert_eq!(options.args, vec![OsString::from("dashboard")]);
+            assert!(options.args.is_empty());
             assert!(env_of(&options.env, made_bridge::config::CONFIG_CONTENT_ENV).is_none());
         }
         other.shutdown();
@@ -894,6 +894,233 @@ fn open_workspace_launches_start_in_the_chosen_folder_and_change_only_the_cwd() 
         );
         model.shutdown();
     }
+}
+
+/// The Open workspace screen over one running tab, listing one stored session
+/// per program, all in `folder`. No session store is read.
+#[cfg(unix)]
+fn model_listing_sessions(first: &Path, folder: &Path) -> made_app::AppModel {
+    use made_remote::sessions::{DirectoryState, SessionList, SessionProgram, SessionRecord};
+    let mut model = made_app::AppModel::from_launch(
+        WorkspaceLaunch::waiting_for_picker(),
+        made_app::AppOptions::new().with_compatible_tuis(made_app::integrations::PRODUCT.to_vec()),
+    );
+    model.open_plan(LaunchPlan::open(first, WorkspaceSource::Picker).unwrap());
+    model.ensure_workbench();
+    let records = [
+        SessionProgram::Antigravity,
+        SessionProgram::Claude,
+        SessionProgram::Codex,
+        SessionProgram::Grok,
+        SessionProgram::OpenCode,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(age, program)| SessionRecord {
+        program,
+        id: format!("session-{age}"),
+        title: Some(format!("Title {age}")),
+        directory: folder.to_str().unwrap().to_owned(),
+        directory_state: DirectoryState::Ready,
+        branch: None,
+        created_ms: None,
+        updated_ms: 1_000_000 - age as i64,
+    })
+    .collect();
+    model.hold_local_sessions(SessionList {
+        now_ms: 1_000_000,
+        home: None,
+        records,
+        truncated: false,
+        failures: Vec::new(),
+    });
+    show_screen(&mut model);
+    model
+}
+
+/// Open the Open workspace screen and let it settle for a frame.
+#[cfg(unix)]
+fn show_screen(model: &mut made_app::AppModel) {
+    model.begin_new_workspace();
+    screen_frame(model);
+    assert_eq!(model.screen_sessions().unwrap().len(), 5);
+}
+
+#[cfg(unix)]
+fn screen_frame(model: &mut made_app::AppModel) {
+    let ctx = eframe::egui::Context::default();
+    let mut output = ctx.run_ui(eframe::egui::RawInput::default(), |ui| model.ui(ui));
+    output.textures_delta.clear();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_listed_session_resumes_with_its_program_in_its_own_folder() {
+    if isolated_claude_launch("a_listed_session_resumes_with_its_program_in_its_own_folder") {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let first = work.path().canonicalize().unwrap();
+    let api = first.join("api");
+    fs::create_dir(&api).unwrap();
+    for (index, tui, resume) in [
+        (0, made_app::integrations::ANTIGRAVITY, "--conversation"),
+        (1, CLAUDE_CODE, "--resume"),
+        (2, made_app::integrations::CODEX, "resume"),
+        (3, GROK, "--resume"),
+        (4, OPENCODE, "--session"),
+    ] {
+        let label = tui.descriptor().label;
+        let mut reference = made_app::AppModel::from_launch(
+            WorkspaceLaunch::waiting_for_picker(),
+            made_app::AppOptions::new(),
+        );
+        reference.begin_tui_workspace_in(tui, &api).unwrap();
+        reference.ensure_workbench();
+        let without_args = |record: String| {
+            record
+                .lines()
+                .filter(|line| !line.starts_with("args: "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let expected = without_args(launch_record(&reference, &api));
+        reference.shutdown();
+
+        let mut model = model_listing_sessions(&first, &api);
+        model.screen_open_session(index);
+        model.screen_open_session(index);
+        model.ensure_workbench();
+        assert_eq!(model.workspace_count(), 2, "{label}: one new tab");
+        assert_eq!(
+            without_args(launch_record(&model, &api)),
+            expected,
+            "{label}"
+        );
+        let options = model.workbench().unwrap().terminal().unwrap().options();
+        assert_eq!(
+            options.args,
+            [resume, &format!("session-{index}")],
+            "{label}"
+        );
+        assert_eq!(options.cwd, api, "{label}");
+
+        // The running tab opened for the session is selected, not doubled.
+        let resumed = model.active_workspace_id();
+        show_screen(&mut model);
+        assert_eq!(
+            model.screen_sessions().unwrap().row(0).unwrap().key.id,
+            format!("session-{index}"),
+            "{label}: it is active"
+        );
+        model.screen_open_session(0);
+        assert_eq!(model.active_workspace_id(), resumed, "{label}");
+        assert!(!model.start_pending() && !model.is_picker(), "{label}");
+        assert_eq!(model.workspace_count(), 2, "{label}");
+        model.shutdown();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_running_session_is_attached_to_and_never_resumed() {
+    use made_remote::sessions::{ActiveList, ActiveSession, ActiveStatus, SessionProgram};
+    if isolated_claude_launch("a_running_session_is_attached_to_and_never_resumed") {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let first = work.path().canonicalize().unwrap();
+    for (program, id, attach, arguments) in [
+        (
+            SessionProgram::Claude,
+            "session-1",
+            Some("1a2b3c4d"),
+            Some(["attach", "1a2b3c4d"]),
+        ),
+        (
+            SessionProgram::Codex,
+            "session-2",
+            Some("session-2"),
+            Some(["resume", "session-2"]),
+        ),
+        (SessionProgram::Claude, "session-1", None, None),
+    ] {
+        let mut model = model_listing_sessions(&first, &first);
+        model.hold_active_sessions(ActiveList {
+            now_ms: 1_000_000,
+            sessions: vec![ActiveSession {
+                program,
+                id: id.to_owned(),
+                attach: attach.map(str::to_owned),
+                background: attach.is_some(),
+                title: None,
+                directory: None,
+                directory_state: None,
+                status: ActiveStatus::Running,
+                since_ms: None,
+            }],
+            failures: Vec::new(),
+        });
+        screen_frame(&mut model);
+        assert_eq!(model.screen_sessions().unwrap().row(0).unwrap().key.id, id);
+        model.screen_open_session(0);
+        model.ensure_workbench();
+        match arguments {
+            Some(arguments) => {
+                assert_eq!(model.workspace_count(), 2, "{program:?}");
+                let options = model.workbench().unwrap().terminal().unwrap().options();
+                assert_eq!(options.args, arguments, "{program:?}");
+
+                // Its tab closes once the program deleted it.
+                show_screen(&mut model);
+                assert!(model.screen_ask_delete_session(0));
+                model.screen_answer_delete_session(true);
+                assert_eq!(model.workspace_count(), 2, "not before it stopped");
+                screen_frame(&mut model);
+                assert_eq!(model.workspace_count(), 1, "{program:?}");
+                assert!(model.is_picker());
+                assert_eq!(model.screen_sessions().unwrap().len(), 4);
+            }
+            None => {
+                assert_eq!(model.workspace_count(), 1, "nothing starts");
+                assert!(model.is_picker());
+            }
+        }
+        model.shutdown();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_session_whose_folder_is_gone_starts_nothing_and_uses_no_other_folder() {
+    if isolated_claude_launch(
+        "a_session_whose_folder_is_gone_starts_nothing_and_uses_no_other_folder",
+    ) {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let first = work.path().canonicalize().unwrap();
+    let api = first.join("api");
+    fs::create_dir(&api).unwrap();
+    let mut model = model_listing_sessions(&first, &api);
+    fs::remove_dir(&api).unwrap();
+    model.screen_open_session(1);
+    assert!(model.is_picker(), "the screen stays open");
+    assert!(!model.start_pending());
+    assert!(model.screen_launch_error().is_some());
+    assert_eq!(model.workspace_count(), 1);
+
+    // The folder goes away after the check, right before the start.
+    fs::create_dir(&api).unwrap();
+    model.screen_open_session(1);
+    fs::remove_dir(&api).unwrap();
+    model.ensure_workbench();
+    let workbench = model.workbench().unwrap();
+    assert!(
+        workbench.terminal().is_none(),
+        "a session is never resumed in the fallback folder"
+    );
+    model.shutdown();
 }
 
 #[test]

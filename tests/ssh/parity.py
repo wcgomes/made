@@ -647,7 +647,7 @@ class GrokFixture:
         return prefix + ' ' + shlex.quote(str(self.binary)) + ' ' + mode
 
     def argv(self):
-        return [line for line in self.scripts['argv_log'].read_text().splitlines() if line]
+        return self.scripts['argv_log'].read_text().splitlines()
 
     def env_lines(self):
         return [line for line in self.scripts['env_log'].read_text().splitlines() if line]
@@ -1057,8 +1057,8 @@ def grok_detection_probe(h, fx, workspace, mutation=False):
 
 
 def grok_direct_launch(h, fx, workspace, mutation=False):
-    """Direct Grok SSH launch: the detected grok with the single argument
-    dashboard, sessionless running indication, no plugin environment, and no
+    """Direct Grok SSH launch: the detected grok with no
+    argument, sessionless running indication, no plugin environment, and no
     OpenCode integration on the tab. Mutation: grok absent from PATH."""
     require_supervisor(fx, h, workspace)
     tab = GrokTab(h, fx, workspace, target='Grok', grok=not mutation)
@@ -1068,8 +1068,8 @@ def grok_direct_launch(h, fx, workspace, mutation=False):
         if marker_text_ish(tab.terminal.decode('utf-8', 'replace'),
                            'MADE_FIXTURE_SESSION') is not None:
             raise AssertionError('a sessionless launch invented an inventory row')
-        if fx.argv() != ['dashboard']:
-            raise AssertionError(f'direct launch argv is not exactly dashboard: {fx.argv()}')
+        if fx.argv() != ['']:
+            raise AssertionError(f'direct launch argv is not empty: {fx.argv()}')
         if fx.env_lines() != ['GROK_HOME=']:
             raise AssertionError(f'the launch child saw a redirected GROK_HOME: {fx.env_lines()}')
         snapshot, _ = tab.state()
@@ -1081,7 +1081,7 @@ def grok_direct_launch(h, fx, workspace, mutation=False):
             raise AssertionError('remote cleanup unconfirmed')
         if pid_alive(h, pid):
             raise AssertionError('the directly launched grok survived Close')
-        return (f'Open/Grok launched the detected grok with argv [dashboard] (pid {pid}), '
+        return (f'Open/Grok launched the detected grok with no argument (pid {pid}), '
                 f'sessionless running indication, empty GROK_HOME in the child env, clean close; '
                 f'Grok Build branding is desktop model-level. {GROK_BOUNDARY}')
     finally:
@@ -1139,10 +1139,10 @@ def grok_manual_launch(h, fx, workspace, mutation=False):
         snapshot, _ = tab.state()
         if snapshot['running']:
             raise AssertionError('a shell tab must never claim a running grok child')
-        tab.type("grok dashboard\n")
+        tab.type("grok\n")
         tab.wait_terminal(r'MADE_FIXTURE_SESSION:\S+')
         manual_pid = tab.wait_pid()
-        if fx.argv() != ['dashboard']:
+        if fx.argv() != ['']:
             raise AssertionError(f'typed grok argv was altered or extra: {fx.argv()}')
         snapshot, _ = tab.wait_state(lambda s: 'manual-1' in session_ids(s), timeout=12)
         if snapshot['running']:
@@ -1158,7 +1158,7 @@ def grok_manual_launch(h, fx, workspace, mutation=False):
             raise AssertionError('remote cleanup unconfirmed')
         if manual_pid is None or pid_alive(h, manual_pid):
             raise AssertionError('Close left the manually launched grok alive')
-        return ('typed `grok dashboard` in the real remote shell: argv untouched, the session '
+        return ('typed `grok` in the real remote shell: argv untouched, the session '
                 f'follows with an idle dot, running stays false, no hook events without '
                 f'consent, close reaps pid {manual_pid}; ' + GROK_BOUNDARY)
     finally:
@@ -1291,7 +1291,7 @@ def grok_consent_refused(h, fx, workspace, mutation=False):
         remote_append(h, fx.status_file,
                       hook_line('ref-1', '/ref', 'UserPromptSubmit', 'working', pid=pid))
         tab.expect_no_events(2.0)
-        if fx.argv() != ['dashboard']:
+        if fx.argv() != ['']:
             raise AssertionError(f'an unexpected child ran although staging consent was refused: {fx.argv()}')
         if remote_exists(h, fx.installed_manifest):
             raise AssertionError('a staging-refused run installed grok-made')

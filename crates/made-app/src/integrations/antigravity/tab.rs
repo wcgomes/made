@@ -164,6 +164,10 @@ impl AntigravityTabState {
 }
 
 impl TabState for AntigravityTabState {
+    fn reported_session(&self) -> Option<String> {
+        Some(self.tab.as_ref()?.latest_id()?.to_owned())
+    }
+
     fn row(&self, remote: bool) -> Option<RowReport> {
         Some(self.effective_diagnostics(remote))
     }

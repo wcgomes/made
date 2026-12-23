@@ -242,6 +242,10 @@ enum ScreenCommand {
     Expand,
     Collapse,
     ToggleSelected,
+    ShowSessions(bool),
+    OpenSession(usize),
+    AskDeleteSession(usize),
+    AnswerDeleteSession(bool),
     SaveForm,
     CancelForm,
     Removal(bool),
@@ -252,6 +256,11 @@ enum ScreenCommand {
     DismissFailure,
     DismissNotice(crate::app::ScreenNotice),
     Close,
+}
+
+/// Set for one frame when a text field used Escape itself.
+fn field_escape_id() -> egui::Id {
+    egui::Id::unique("made-field-escape")
 }
 
 fn address_draft_id() -> egui::Id {
@@ -419,7 +428,7 @@ fn counts_summary(counts: &crate::open_workspace::CountsState) -> Option<String>
 }
 
 /// Middle-ellipsize `text` to fit `width` in `font`.
-fn middle_ellipsized(ui: &Ui, text: &str, font: &FontId, width: f32) -> String {
+pub(crate) fn middle_ellipsized(ui: &Ui, text: &str, font: &FontId, width: f32) -> String {
     let full = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT_PRIMARY)
@@ -483,6 +492,14 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
     let brand = egui::Rect::from_min_size(card.min, egui::vec2(card.width(), brand_height));
     theme::paint_glass_card_header(ui, brand, layout, native_backdrop_applied);
     theme::paint_card_border(ui, card, layout);
+    // The compact layout has room for one side; its switch comes first in the
+    // Tab order.
+    // A host without agents has no sessions side to switch to or to split for.
+    let offered = model.screen_sessions_offered();
+    let switch = (compact && offered).then(|| side_switch_ui(model, ui, brand, &mut command));
+    let split = !compact && offered;
+    let sessions_shown = split || (offered && model.screen_sessions_shown());
+    let folder_shown = split || !sessions_shown;
 
     // Host bar.
     let host_pad_y = if compact { 6.0 } else { 8.0 };
@@ -506,9 +523,6 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
     );
     body_ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
-    let (target_row, launch_gap, button_row, launch_top, launch_bottom) =
-        launch_area_metrics(compact);
-    let launch_height = launch_top + target_row + launch_gap + button_row + launch_bottom + 1.0;
     let worktrees_shown = model
         .open_workspace()
         .is_some_and(crate::open_workspace::OpenWorkspace::worktrees_shown);
@@ -522,9 +536,35 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
     let min_tree = 4.0 * OPEN_WORKSPACE_ROW_HEIGHT + 2.0 * tree_pad;
     let form_height = new_worktree_form_height(model);
     let min_rows = if form_height > 0.0 { 1.0 } else { 2.0 };
+    let side_width = if split {
+        (body.width() / 2.0).floor()
+    } else {
+        body.width()
+    };
+    // Least height of everything above the launch bar with the worktree list
+    // and the New worktree form open, whatever is shown now.
+    let busiest = toolbar_height
+        + min_tree
+        + 1.0
+        + wt_head
+        + wt_pad
+        + NEW_WORKTREE_FORM_HEIGHT
+        + OPEN_WORKSPACE_ROW_HEIGHT
+        + 1.0;
+    let launch_form = launch_form(
+        model,
+        ui,
+        compact,
+        side_width - 2.0 * pad_x,
+        body.height() - busiest,
+    );
+    let launch_height = launch_form.height(compact);
+    let notices = screen_notices(model);
+    let notices_height = notices_height(layout, &notices);
 
-    // Transient panels above the folder area: form, removal, prompt, report.
+    // Transient panels above the sides: form, removal, prompt, report.
     let panels_budget = (body.height()
+        - notices_height
         - launch_height
         - toolbar_height
         - min_tree
@@ -543,57 +583,211 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
             screen_panels(model, ui, layout, selected_host, &mut command);
         });
 
-    toolbar_ui(
-        model,
-        &mut body_ui,
-        layout,
-        toolbar_height,
-        pad_x,
-        &mut command,
+    if !notices.is_empty() {
+        notices_ui(&mut body_ui, layout, pad_x, &notices, &mut command);
+        body_ui.add_space(NOTICE_GAP);
+        separator(ui, body_ui.cursor().top());
+    }
+
+    let sides = egui::Rect::from_min_max(
+        egui::pos2(body.left(), body_ui.cursor().top().min(body.bottom())),
+        body.max,
     );
-    let remaining = body_ui.available_height();
-    let wt_rows_space = if worktrees_shown {
-        let natural = worktree_count as f32 * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0);
-        let max = (remaining - launch_height - min_tree - 1.0 - wt_head - wt_pad - form_height)
-            .max(min_rows * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0));
-        natural
-            .min(max)
-            .min(6.0 * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0))
+    let (folder_side, sessions_side) = if split {
+        sides.split_left_right_at_x(sides.left() + side_width)
     } else {
-        0.0
+        (sides, sides)
     };
-    let wt_height = if worktrees_shown {
-        1.0 + wt_head + wt_pad + form_height + wt_rows_space
-    } else {
-        0.0
-    };
-    let tree_height = (remaining - launch_height - wt_height).max(OPEN_WORKSPACE_ROW_HEIGHT);
-    folder_area_ui(
-        model,
-        &mut body_ui,
-        layout,
-        tree_height,
-        tree_pad,
-        &mut command,
-    );
-    if worktrees_shown {
-        worktrees_ui(
+    if folder_shown {
+        let mut side = ui.new_child(
+            UiBuilder::new()
+                .max_rect(folder_side)
+                .layout(egui::Layout::top_down(Align::Min)),
+        );
+        side.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        toolbar_ui(
             model,
-            &mut body_ui,
+            &mut side,
             layout,
-            wt_head,
-            form_height,
-            wt_rows_space,
+            toolbar_height,
+            pad_x,
             &mut command,
         );
+        let remaining = side.available_height();
+        let wt_rows_space = if worktrees_shown {
+            let natural = worktree_count as f32 * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0);
+            let max = (remaining - launch_height - min_tree - 1.0 - wt_head - wt_pad - form_height)
+                .max(min_rows * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0));
+            natural
+                .min(max)
+                .min(6.0 * (OPEN_WORKSPACE_ROW_HEIGHT + 1.0))
+        } else {
+            0.0
+        };
+        let wt_height = if worktrees_shown {
+            1.0 + wt_head + wt_pad + form_height + wt_rows_space
+        } else {
+            0.0
+        };
+        let tree_height = (remaining - launch_height - wt_height).max(OPEN_WORKSPACE_ROW_HEIGHT);
+        folder_area_ui(
+            model,
+            &mut side,
+            layout,
+            tree_height,
+            tree_pad,
+            &mut command,
+        );
+        if worktrees_shown {
+            worktrees_ui(
+                model,
+                &mut side,
+                layout,
+                wt_head,
+                form_height,
+                wt_rows_space,
+                &mut command,
+            );
+        }
+        launch_bar_ui(model, &mut side, layout, pad_x, launch_form, &mut command);
     }
-    launch_bar_ui(model, &mut body_ui, layout, pad_x, &mut command);
+    if sessions_shown {
+        let output = crate::recent_sessions_view::sessions_side_ui(
+            model,
+            ui,
+            layout,
+            sessions_side,
+            toolbar_height,
+            !folder_shown,
+        );
+        if output.escape_used {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(field_escape_id(), true));
+        }
+        if command.is_none() {
+            command = output
+                .answer_delete
+                .map(ScreenCommand::AnswerDeleteSession)
+                .or(output.ask_delete.map(ScreenCommand::AskDeleteSession))
+                .or(output.open.map(ScreenCommand::OpenSession));
+        }
+    }
+    if split {
+        ui.painter().line_segment(
+            [
+                egui::pos2(sessions_side.left() + 0.5, sides.top()),
+                egui::pos2(sessions_side.left() + 0.5, sides.bottom()),
+            ],
+            Stroke::new(1.0, theme::BORDER_HEADER),
+        );
+    }
 
     // Brand row controls last: Close ends the Tab order.
-    brand_row_ui(ui, layout, brand, pad_x, &mut command);
+    brand_row_ui(ui, layout, brand, pad_x, switch, &mut command);
 
-    screen_keyboard(model, ui, &mut command);
+    screen_keyboard(model, ui, (folder_shown, sessions_shown), &mut command);
     apply_screen_command(model, ui, command);
+}
+
+/// Stable id for a segment of the compact layout's switch between the folder
+/// side and the sessions side.
+pub fn side_switch_id(sessions: bool) -> egui::Id {
+    egui::Id::unique(("made-side-switch", sessions))
+}
+
+/// The compact layout's switch, centered in the brand row. Returns its place.
+fn side_switch_ui(
+    model: &AppModel,
+    ui: &mut Ui,
+    brand: egui::Rect,
+    command: &mut Option<ScreenCommand>,
+) -> egui::Rect {
+    const HEIGHT: f32 = 24.0;
+    const PAD: f32 = 14.0;
+    let font = FontId::proportional(theme::BODY_SIZE);
+    let segments = [(false, "Folder"), (true, "Recent sessions")];
+    let widths = segments.map(|(_, label)| {
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), font.clone(), theme::TEXT_PRIMARY)
+            .size()
+            .x
+            .ceil()
+            + 2.0 * PAD
+    });
+    let switch = egui::Rect::from_center_size(
+        brand.center().round(),
+        egui::vec2(widths[0] + widths[1], HEIGHT),
+    );
+    let step = ui.input(|input| {
+        (
+            input.key_pressed(egui::Key::ArrowLeft),
+            input.key_pressed(egui::Key::ArrowRight),
+        )
+    });
+    for (sessions, _) in segments {
+        let toward = if sessions { step.0 } else { step.1 };
+        ui.memory_mut(|memory| {
+            if toward && memory.has_focus(side_switch_id(sessions)) {
+                memory.request_focus(side_switch_id(!sessions));
+            }
+        });
+    }
+    let shown = model.screen_sessions_shown();
+    let mut left = switch.left();
+    for ((sessions, label), width) in segments.into_iter().zip(widths) {
+        let id = side_switch_id(sessions);
+        let rect =
+            egui::Rect::from_min_size(egui::pos2(left, switch.top()), egui::vec2(width, HEIGHT));
+        left += width;
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    tab: false,
+                    horizontal_arrows: true,
+                    vertical_arrows: false,
+                    escape: false,
+                },
+            );
+        });
+        let response = ui.interact(rect, id, Sense::click());
+        let selected = shown == sessions;
+        let fill = if selected {
+            theme::BG_SELECTED
+        } else if response.hovered() {
+            theme::BG_HOVER
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            font.clone(),
+            if selected || response.hovered() {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            },
+        );
+        response
+            .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+        if response.has_focus() {
+            theme::paint_focus_ring(ui, rect, CornerRadius::same(6), theme::BG_CARD);
+        }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let keyboard = response.has_focus()
+            && ui.input(|input| {
+                input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+            });
+        if response.clicked() || keyboard {
+            *command = Some(ScreenCommand::ShowSessions(sessions));
+        }
+    }
+    switch
 }
 
 fn brand_row_ui(
@@ -601,6 +795,7 @@ fn brand_row_ui(
     layout: &Layout,
     rect: egui::Rect,
     pad_x: f32,
+    switch: Option<egui::Rect>,
     command: &mut Option<ScreenCommand>,
 ) {
     let mut row = ui.new_child(
@@ -614,13 +809,18 @@ fn brand_row_ui(
     row.spacing_mut().item_spacing.x = 8.0;
     theme::wordmark_brand(&mut row);
     row.label(theme::micro(APP_VERSION));
-    let (divider, _) = row.allocate_exact_size(egui::vec2(1.0, 14.0), Sense::hover());
-    row.painter().rect_filled(divider, 0.0, theme::BORDER);
-    row.label(
-        RichText::new("Open workspace")
-            .font(FontId::proportional(13.0))
-            .color(theme::TEXT_PRIMARY),
+    let title = row.painter().layout_no_wrap(
+        "Open workspace".to_owned(),
+        FontId::proportional(13.0),
+        theme::TEXT_PRIMARY,
     );
+    // The title gives way to the switch.
+    let title_right = row.cursor().left() + 1.0 + 8.0 + title.size().x + 12.0;
+    if switch.is_none_or(|switch| title_right <= switch.left()) {
+        let (divider, _) = row.allocate_exact_size(egui::vec2(1.0, 14.0), Sense::hover());
+        row.painter().rect_filled(divider, 0.0, theme::BORDER);
+        row.label(title);
+    }
     row.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let close = theme::icon_action(
@@ -1456,7 +1656,7 @@ fn toolbar_ui(
         draft = target.clone();
         model.screen_clear_address_error();
         bar.ctx()
-            .data_mut(|data| data.insert_temp(egui::Id::unique("made-address-escape"), true));
+            .data_mut(|data| data.insert_temp(field_escape_id(), true));
     }
     bar.ctx()
         .data_mut(|data| data.insert_temp(address_draft_id(), draft));
@@ -1492,6 +1692,138 @@ fn toolbar_ui(
     );
 }
 
+/// Space above each notice, and below the last one of the notice line.
+const NOTICE_GAP: f32 = 6.0;
+
+/// One line of the screen's notices.
+struct ScreenNoticeLine {
+    fill: Color32,
+    tone: Color32,
+    text: String,
+    dismiss: Option<NoticeDismiss>,
+}
+
+impl ScreenNoticeLine {
+    fn error(text: String, dismiss: NoticeDismiss) -> Self {
+        Self {
+            fill: theme::ERROR_TINT,
+            tone: theme::ERROR,
+            text,
+            dismiss: Some(dismiss),
+        }
+    }
+
+    /// A notice line never renders empty.
+    fn has_text(&self) -> bool {
+        !self.text.trim().is_empty()
+    }
+}
+
+/// A folder of this computer that could not be listed, which its tree tells.
+fn local_tree_notice(model: &AppModel) -> Option<(crate::app::ScreenNotice, String)> {
+    let local = model
+        .open_workspace()
+        .is_some_and(|open| open.selected_host() == crate::open_workspace::HostId::Local);
+    model
+        .screen_visible_notices()
+        .into_iter()
+        .find(|(kind, _)| local && *kind == crate::app::ScreenNotice::Tree)
+}
+
+/// The notice line above both sides: what failed on the host, in the address
+/// bar or in a launch.
+fn screen_notices(model: &mut AppModel) -> Vec<ScreenNoticeLine> {
+    let mut notices = Vec::new();
+    if let Some(failure) = model.screen_connection_failure() {
+        notices.push(ScreenNoticeLine::error(
+            sanitize_display(failure, 600),
+            NoticeDismiss::Failure,
+        ));
+    }
+    if let Some((tested, report)) = model.screen_test_report() {
+        let report = sanitize_display(report, 600);
+        let name = model
+            .screen_hosts()
+            .into_iter()
+            .find(|host| host.id == crate::open_workspace::HostId::Ssh(tested))
+            .map(|host| sanitize_display(&host.name, 128))
+            .unwrap_or_default();
+        notices.push(ScreenNoticeLine::error(
+            if name.is_empty() {
+                report
+            } else {
+                format!("{name}: {report}")
+            },
+            NoticeDismiss::Report,
+        ));
+    }
+    let in_tree = local_tree_notice(model).map(|(kind, _)| kind);
+    for (kind, text) in model.screen_visible_notices() {
+        if in_tree == Some(kind) {
+            continue;
+        }
+        let text = match kind {
+            crate::app::ScreenNotice::Address => format!(
+                "{} · Press Esc to restore {}.",
+                text,
+                sanitize_display(&picker_current_target(model).unwrap_or_default(), 300)
+            ),
+            _ => sanitize_display(&text, 600),
+        };
+        notices.push(ScreenNoticeLine::error(text, NoticeDismiss::Notice(kind)));
+    }
+    notices.retain(ScreenNoticeLine::has_text);
+    notices
+}
+
+fn notice_height(layout: &Layout) -> f32 {
+    if layout.compact {
+        26.0
+    } else {
+        30.0
+    }
+}
+
+/// Height of the notice line with its gaps; nothing without notices.
+fn notices_height(layout: &Layout, notices: &[ScreenNoticeLine]) -> f32 {
+    if notices.is_empty() {
+        0.0
+    } else {
+        notices.len() as f32 * (NOTICE_GAP + notice_height(layout)) + NOTICE_GAP
+    }
+}
+
+fn notices_ui(
+    ui: &mut Ui,
+    layout: &Layout,
+    pad_x: f32,
+    notices: &[ScreenNoticeLine],
+    command: &mut Option<ScreenCommand>,
+) {
+    for notice in notices {
+        ui.add_space(NOTICE_GAP);
+        let area = ui.available_rect_before_wrap();
+        let mut strip = ui.new_child(
+            UiBuilder::new()
+                .max_rect(area.shrink2(egui::vec2(pad_x, 0.0)))
+                .layout(egui::Layout::top_down(Align::Min)),
+        );
+        let id = notice.dismiss.map(NoticeDismiss::id);
+        if notice_strip(
+            &mut strip,
+            layout,
+            notice.fill,
+            notice.tone,
+            &notice.text,
+            &notice.text,
+            id,
+        ) {
+            *command = notice.dismiss.map(NoticeDismiss::command);
+        }
+        ui.add_space(notice_height(layout));
+    }
+}
+
 fn folder_area_ui(
     model: &mut AppModel,
     ui: &mut Ui,
@@ -1509,47 +1841,12 @@ fn folder_area_ui(
     );
     area_ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
     let pad_x = if layout.compact { 10.0 } else { 12.0 };
-    // Fill, tone, text, tooltip and the dismiss control with its command.
-    let mut notices: Vec<(Color32, Color32, String, String, Option<NoticeDismiss>)> = Vec::new();
-    let mut error = |text: String, dismiss: NoticeDismiss| {
-        notices.push((
-            theme::ERROR_TINT,
-            theme::ERROR,
-            text.clone(),
-            text,
-            Some(dismiss),
+    let mut notices = Vec::new();
+    if let Some((_, text)) = local_tree_notice(model) {
+        notices.push(ScreenNoticeLine::error(
+            sanitize_display(&text, 600),
+            NoticeDismiss::Notice(crate::app::ScreenNotice::Tree),
         ));
-    };
-    if let Some(failure) = model.screen_connection_failure() {
-        error(sanitize_display(failure, 600), NoticeDismiss::Failure);
-    }
-    if let Some((tested, report)) = model.screen_test_report() {
-        let name = model
-            .screen_hosts()
-            .into_iter()
-            .find(|host| host.id == crate::open_workspace::HostId::Ssh(tested))
-            .map(|host| sanitize_display(&host.name, 128))
-            .unwrap_or_default();
-        let report = sanitize_display(report, 600);
-        error(
-            if name.is_empty() {
-                report
-            } else {
-                format!("{name}: {report}")
-            },
-            NoticeDismiss::Report,
-        );
-    }
-    for (kind, text) in model.screen_visible_notices() {
-        let text = match kind {
-            crate::app::ScreenNotice::Address => format!(
-                "{} · Press Esc to restore {}.",
-                text,
-                sanitize_display(&picker_current_target(model).unwrap_or_default(), 300)
-            ),
-            _ => sanitize_display(&text, 600),
-        };
-        error(text, NoticeDismiss::Notice(kind));
     }
     let truncated = model.screen_truncated();
     if truncated > 0 {
@@ -1568,34 +1865,15 @@ fn folder_area_ui(
                 crate::workspace_picker::MAX_PICKER_ENTRIES
             )
         };
-        notices.push((
-            theme::WARNING_TINT,
-            theme::WARNING,
-            text.clone(),
+        notices.push(ScreenNoticeLine {
+            fill: theme::WARNING_TINT,
+            tone: theme::WARNING,
             text,
-            None,
-        ));
+            dismiss: None,
+        });
     }
-    // A notice line never renders empty.
-    notices.retain(|(_, _, text, ..)| !text.trim().is_empty());
-    for (fill, tone, text, tooltip, dismiss) in &notices {
-        area_ui.add_space(6.0);
-        let mut strip = area_ui.new_child(
-            UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(
-                    egui::pos2(area.left() + pad_x, area_ui.cursor().top()),
-                    egui::pos2(area.right() - pad_x, area.bottom()),
-                ))
-                .layout(egui::Layout::top_down(Align::Min)),
-        );
-        let id = dismiss.map(NoticeDismiss::id);
-        if notice_strip(&mut strip, layout, *fill, *tone, text, tooltip, id) {
-            if let Some(dismiss) = dismiss {
-                *command = Some(dismiss.command());
-            }
-        }
-        area_ui.add_space(strip.min_rect().height());
-    }
+    notices.retain(ScreenNoticeLine::has_text);
+    notices_ui(&mut area_ui, layout, pad_x, &notices, command);
     let list_rect = egui::Rect::from_min_max(
         egui::pos2(
             area.left() + (if layout.compact { 6.0 } else { 8.0 }),
@@ -2197,13 +2475,16 @@ fn worktrees_ui(
     }
 }
 
+/// Height of the New worktree form without a reason line.
+const NEW_WORKTREE_FORM_HEIGHT: f32 = 106.0;
+
 /// The New worktree form's height inside the Worktrees section, 0 when it is
 /// closed: a row of fields, a row with the path and the actions, and a reason
 /// line under the name when it is refused.
 fn new_worktree_form_height(model: &mut AppModel) -> f32 {
     match model.worktree_create() {
         Some(create) if create.is_open() => {
-            106.0
+            NEW_WORKTREE_FORM_HEIGHT
                 + if create.name_problem().is_some() {
                     16.0
                 } else {
@@ -2461,16 +2742,79 @@ const NEW_WORKTREE_BASE_WIDTH: f32 = 220.0;
 /// The height of the New worktree `Branch` field and `From` control.
 const NEW_WORKTREE_FIELD_HEIGHT: f32 = 26.0;
 
+/// Space between launch buttons and between their lines.
+const LAUNCH_BUTTON_GAP: f32 = 6.0;
+
+/// How the launch buttons share the footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchForm {
+    /// All on one line.
+    Line,
+    /// On two lines, with this many on the first.
+    TwoLines(usize),
+    /// On one line, the programs as icons.
+    Icons,
+}
+
+impl LaunchForm {
+    fn height(self, compact: bool) -> f32 {
+        let (target_row, gap, button_row, top, bottom) = launch_area_metrics(compact);
+        let second = match self {
+            Self::TwoLines(_) => LAUNCH_BUTTON_GAP + button_row,
+            Self::Line | Self::Icons => 0.0,
+        };
+        1.0 + top + target_row + gap + button_row + second + bottom
+    }
+
+    /// Whether the button of `kind` shows only its icon.
+    fn hides_label(self, kind: crate::open_workspace::LaunchKind) -> bool {
+        self == Self::Icons && kind != crate::open_workspace::LaunchKind::Terminal
+    }
+}
+
+/// The form for a footer `width` wide that can be `room` tall. It follows from
+/// the window and the detected programs alone, so the buttons keep it while
+/// the user browses.
+fn launch_form(model: &AppModel, ui: &Ui, compact: bool, width: f32, room: f32) -> LaunchForm {
+    let (_, _, button_row, _, _) = launch_area_metrics(compact);
+    let widths: Vec<f32> = model
+        .open_workspace()
+        .map(|open| open.launch_buttons())
+        .unwrap_or_default()
+        .iter()
+        .map(|button| theme::launch_button_width(ui, button.kind.label(), button_row, false))
+        .collect();
+    let fits = |line: &[f32]| launch_line_width(line) <= width;
+    if fits(&widths) {
+        return LaunchForm::Line;
+    }
+    let half = widths.len().div_ceil(2);
+    let first = (half..widths.len()).find(|first| fits(&widths[*first..]));
+    match first {
+        Some(first)
+            if fits(&widths[..first]) && LaunchForm::TwoLines(first).height(compact) <= room =>
+        {
+            LaunchForm::TwoLines(first)
+        }
+        _ => LaunchForm::Icons,
+    }
+}
+
+fn launch_line_width(widths: &[f32]) -> f32 {
+    widths.iter().sum::<f32>() + LAUNCH_BUTTON_GAP * widths.len().saturating_sub(1) as f32
+}
+
 fn launch_bar_ui(
     model: &mut AppModel,
     ui: &mut Ui,
     layout: &Layout,
     pad_x: f32,
+    form: LaunchForm,
     command: &mut Option<ScreenCommand>,
 ) {
     let compact = layout.compact;
-    let (target_row, gap, button_row, top, bottom) = launch_area_metrics(compact);
-    let height = 1.0 + top + target_row + gap + button_row + bottom;
+    let (target_row, gap, button_row, top, _) = launch_area_metrics(compact);
+    let height = form.height(compact);
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
     ui.painter().line_segment(
@@ -2609,30 +2953,6 @@ fn launch_bar_ui(
         }
     }
 
-    // Button row: centered in the footer, Terminal first; the path never
-    // moves it.
-    let labels: Vec<(crate::open_workspace::LaunchButton, f32)> = buttons
-        .iter()
-        .map(|button| {
-            (
-                *button,
-                theme::launch_button_width(ui, button.kind.label(), button_row),
-            )
-        })
-        .collect();
-    let total: f32 = labels.iter().map(|(_, width)| width).sum::<f32>()
-        + 6.0 * labels.len().saturating_sub(1) as f32;
-    let inner_left = rect.left() + pad_x;
-    let left = ((rect.center().x - total / 2.0).round()).max(inner_left);
-    let mut row = ui.new_child(
-        UiBuilder::new()
-            .max_rect(egui::Rect::from_min_size(
-                egui::pos2(left, target_rect.bottom() + gap),
-                egui::vec2((rect.right() - pad_x - left).max(total), button_row),
-            ))
-            .layout(egui::Layout::left_to_right(Align::Center)),
-    );
-    row.spacing_mut().item_spacing.x = 6.0;
     let ids: Vec<egui::Id> = buttons
         .iter()
         .map(|button| launch_button_id(button.kind))
@@ -2654,61 +2974,114 @@ fn launch_bar_ui(
                 .memory_mut(|memory| memory.request_focus(ids[next]));
         }
     }
-    for (button, _) in labels {
-        let id = launch_button_id(button.kind);
-        row.memory_mut(|memory| {
-            memory.set_focus_lock_filter(
-                id,
-                egui::EventFilter {
-                    tab: false,
-                    horizontal_arrows: true,
-                    vertical_arrows: false,
-                    escape: false,
-                },
-            );
-        });
-        let leading = match button.kind {
-            crate::open_workspace::LaunchKind::Terminal => {
-                theme::MenuLeading::Glyph(theme::IconGlyph::Terminal)
-            }
-            crate::open_workspace::LaunchKind::Tui(tui) => mark_leading(tui.descriptor().mark),
-        };
-        let tooltip = match (button.disabled_reason, &path) {
-            (Some(reason), _) => reason.to_owned(),
-            (None, Some(path)) => {
-                let base = format!("Open {} in {}", button.kind.label(), path);
-                if button.kind == crate::open_workspace::LaunchKind::Terminal {
-                    format!("{base} (Cmd/Ctrl+Enter)")
-                } else {
-                    base
-                }
-            }
-            (None, None) => button.kind.label().to_owned(),
-        };
-        let action = theme::launch_action(
-            &mut row,
-            id,
-            leading,
-            button.kind.label(),
-            button_row,
-            button.enabled,
-            &tooltip,
+    // Button lines: centered in the footer, Terminal first; the path never
+    // moves them.
+    let split = match form {
+        LaunchForm::TwoLines(first) => first.min(buttons.len()),
+        LaunchForm::Line | LaunchForm::Icons => buttons.len(),
+    };
+    let (first, second) = buttons.split_at(split);
+    let mut line_top = target_rect.bottom() + gap;
+    for line in [first, second] {
+        let widths: Vec<f32> = line
+            .iter()
+            .map(|button| {
+                theme::launch_button_width(
+                    ui,
+                    button.kind.label(),
+                    button_row,
+                    form.hides_label(button.kind),
+                )
+            })
+            .collect();
+        let total = launch_line_width(&widths);
+        let left = ((rect.center().x - total / 2.0).round()).max(rect.left() + pad_x);
+        let mut row = ui.new_child(
+            UiBuilder::new()
+                .max_rect(egui::Rect::from_min_size(
+                    egui::pos2(left, line_top),
+                    egui::vec2((rect.right() - pad_x - left).max(total), button_row),
+                ))
+                .layout(egui::Layout::left_to_right(Align::Center)),
         );
-        if action.activated {
-            *command = Some(ScreenCommand::Launch(button.kind));
+        row.spacing_mut().item_spacing.x = LAUNCH_BUTTON_GAP;
+        for button in line {
+            launch_button_ui(&mut row, button, form, button_row, path.as_deref(), command);
         }
+        line_top += button_row + LAUNCH_BUTTON_GAP;
     }
 }
 
-fn screen_keyboard(model: &AppModel, ui: &mut Ui, command: &mut Option<ScreenCommand>) {
+fn launch_button_ui(
+    row: &mut Ui,
+    button: &crate::open_workspace::LaunchButton,
+    form: LaunchForm,
+    height: f32,
+    path: Option<&str>,
+    command: &mut Option<ScreenCommand>,
+) {
+    let id = launch_button_id(button.kind);
+    row.memory_mut(|memory| {
+        memory.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                tab: false,
+                horizontal_arrows: true,
+                vertical_arrows: false,
+                escape: false,
+            },
+        );
+    });
+    let leading = match button.kind {
+        crate::open_workspace::LaunchKind::Terminal => {
+            theme::MenuLeading::Glyph(theme::IconGlyph::Terminal)
+        }
+        crate::open_workspace::LaunchKind::Tui(tui) => mark_leading(tui.descriptor().mark),
+    };
+    let tooltip = match (button.disabled_reason, path) {
+        (Some(reason), _) => reason.to_owned(),
+        (None, Some(path)) => {
+            let base = format!("Open {} in {}", button.kind.label(), path);
+            if button.kind == crate::open_workspace::LaunchKind::Terminal {
+                format!("{base} (Cmd/Ctrl+Enter)")
+            } else {
+                base
+            }
+        }
+        (None, None) => button.kind.label().to_owned(),
+    };
+    let action = theme::launch_action(
+        row,
+        id,
+        leading,
+        theme::LaunchLabel {
+            text: button.kind.label(),
+            icon_only: form.hides_label(button.kind),
+        },
+        height,
+        button.enabled,
+        &tooltip,
+    );
+    if action.activated {
+        *command = Some(ScreenCommand::Launch(button.kind));
+    }
+}
+
+/// Keys of the screen that no control took. While the folder side is hidden,
+/// none acts on it.
+fn screen_keyboard(
+    model: &AppModel,
+    ui: &mut Ui,
+    (folder_shown, sessions_shown): (bool, bool),
+    command: &mut Option<ScreenCommand>,
+) {
     let ctx = ui.ctx().clone();
     let focused = ctx.memory(|memory| memory.focused());
-    let address_escape = ctx.data_mut(|data| {
-        data.remove_temp::<bool>(egui::Id::unique("made-address-escape"))
-            .unwrap_or(false)
-    });
+    let field_escape =
+        ctx.data_mut(|data| data.remove_temp::<bool>(field_escape_id()).unwrap_or(false));
     let text_focused = focused.is_some_and(|id| {
         id == picker_path_id()
+            || id == crate::recent_sessions_view::session_filter_id()
             || id == ssh_field_id("screen-prompt")
             || [
                 crate::ssh_servers::HostField::Name,
@@ -2721,7 +3094,7 @@ fn screen_keyboard(model: &AppModel, ui: &mut Ui, command: &mut Option<ScreenCom
             .into_iter()
             .any(|field| host_form_field_id(field) == id)
     });
-    let tree_keys = focused.is_none() || focused == Some(picker_list_id());
+    let tree_keys = folder_shown && (focused.is_none() || focused == Some(picker_list_id()));
     // Backspace belongs to folder navigation: the tree and its Up/Refresh
     // toolbar, never the host bar, launch bar or other controls.
     let folder_keys = tree_keys
@@ -2743,7 +3116,7 @@ fn screen_keyboard(model: &AppModel, ui: &mut Ui, command: &mut Option<ScreenCom
             // launch button; a text field or another action owning this Enter
             // (Navigate, Save, a prompt or consent answer) is left alone.
             let free = command.is_none() || matches!(command, Some(ScreenCommand::Launch(_)));
-            if !text_focused && free {
+            if folder_shown && !text_focused && free {
                 *command = Some(ScreenCommand::Launch(
                     crate::open_workspace::LaunchKind::Terminal,
                 ));
@@ -2751,7 +3124,7 @@ fn screen_keyboard(model: &AppModel, ui: &mut Ui, command: &mut Option<ScreenCom
             continue;
         }
         if key == egui::Key::Escape {
-            if address_escape
+            if field_escape
                 || text_focused
                 || egui::Popup::is_any_open(&ctx)
                 || overflow_list_shown(&ctx)
@@ -2763,11 +3136,16 @@ fn screen_keyboard(model: &AppModel, ui: &mut Ui, command: &mut Option<ScreenCom
             {
                 // Escape on a dismiss control closes only its notice.
                 *command = Some(dismiss.command());
-            } else if model.screen_worktree_confirming().is_some() {
+            } else if sessions_shown && model.screen_session_confirming() {
+                *command = Some(ScreenCommand::AnswerDeleteSession(false));
+            } else if folder_shown && model.screen_worktree_confirming().is_some() {
                 *command = Some(ScreenCommand::AnswerDeleteWorktree(false));
-            } else if model.screen_worktree_creating() && model.screen_new_worktree_open() {
+            } else if folder_shown
+                && model.screen_worktree_creating()
+                && model.screen_new_worktree_open()
+            {
                 // The form stays while git creates the worktree.
-            } else if model.screen_new_worktree_open() {
+            } else if folder_shown && model.screen_new_worktree_open() {
                 *command = Some(ScreenCommand::CloseNewWorktree);
             } else if model.screen_form().is_some() {
                 *command = Some(ScreenCommand::CancelForm);
@@ -2832,6 +3210,14 @@ fn apply_screen_command(model: &mut AppModel, ui: &Ui, command: Option<ScreenCom
         ScreenCommand::Expand => model.screen_expand(),
         ScreenCommand::Collapse => model.screen_collapse(),
         ScreenCommand::ToggleSelected => model.screen_toggle_selected(),
+        ScreenCommand::ShowSessions(shown) => model.screen_show_sessions(shown),
+        ScreenCommand::OpenSession(index) => model.screen_open_session(index),
+        ScreenCommand::AskDeleteSession(index) => {
+            model.screen_ask_delete_session(index);
+        }
+        ScreenCommand::AnswerDeleteSession(confirm) => {
+            model.screen_answer_delete_session(confirm);
+        }
         ScreenCommand::SaveForm => {
             model.screen_save_form();
         }
@@ -2919,23 +3305,14 @@ const WORKSPACE_TAB_RIGHT_EDGE_ALLOWANCE: f32 = 14.0;
 /// Fixed text growth kept beyond the old layout after the icon slot and
 /// right-edge allowance.
 const WORKSPACE_TAB_TEXT_GROWTH: f32 = 12.0;
-/// Corner inset for the right-aligned session status dots.
+/// Corner inset of the status dot.
 const WORKSPACE_TAB_STATUS_CORNER_INSET: f32 = 10.0;
-/// Session status dot radius for a 4px diameter.
+/// Status dot radius for a 4px diameter.
 const WORKSPACE_TAB_STATUS_DOT_RADIUS: f32 = 2.0;
-/// Gap between session status dots.
-const WORKSPACE_TAB_STATUS_DOT_GAP: f32 = 3.0;
-/// Gap kept between the dot row and the label.
-const WORKSPACE_TAB_STATUS_LABEL_GAP: f32 = 8.0;
-/// Maximum number of session status dots shown on one tab.
-const WORKSPACE_TAB_MAX_SESSION_DOTS: usize = 8;
-/// Existing right padding: close target plus its retained allowance.
-const WORKSPACE_TAB_RIGHT_PADDING: f32 =
-    WORKSPACE_TAB_CLOSE_SLOT + WORKSPACE_TAB_RIGHT_EDGE_ALLOWANCE;
 /// Gentle busy pulse: 1.8s period and a 0.35 minimum opacity.
 const WORKSPACE_TAB_BUSY_PULSE_PERIOD: f64 = 1.8;
 const WORKSPACE_TAB_BUSY_PULSE_MIN: f32 = 0.35;
-/// Crossfade time between session dots and the close glyph.
+/// Crossfade time between the status dot and the close glyph.
 const WORKSPACE_TAB_CLOSE_FADE_TIME: f32 = 0.15;
 
 fn fade_color(color: Color32, opacity: f32) -> Color32 {
@@ -2959,33 +3336,9 @@ fn workspace_busy_status_alpha(time: f64) -> u8 {
     (opacity * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
-fn workspace_tab_visible_session_count(sessions: &[SessionActivity]) -> usize {
-    sessions.len().min(WORKSPACE_TAB_MAX_SESSION_DOTS)
-}
-
-fn workspace_tab_dot_row_width(session_count: usize) -> f32 {
-    let shown = session_count.min(WORKSPACE_TAB_MAX_SESSION_DOTS);
-    if shown == 0 {
-        0.0
-    } else {
-        shown as f32 * WORKSPACE_TAB_STATUS_DOT_RADIUS * 2.0
-            + (shown - 1) as f32 * WORKSPACE_TAB_STATUS_DOT_GAP
-    }
-}
-
-/// Extra right-side room needed once the session dots outgrow the existing
-/// close-target padding. Zero up to three dots.
-fn workspace_tab_dot_excess(session_count: usize) -> f32 {
-    let row_width = workspace_tab_dot_row_width(session_count);
-    if row_width == 0.0 {
-        return 0.0;
-    }
-    (WORKSPACE_TAB_STATUS_CORNER_INSET + row_width + WORKSPACE_TAB_STATUS_LABEL_GAP
-        - WORKSPACE_TAB_RIGHT_PADDING)
-        .max(0.0)
-}
-
-fn workspace_tab_base_width(label: &str, layout: &Layout) -> f32 {
+/// A tab's width before the strip runs short. The status dot fits the room every
+/// tab keeps for its close target, so it adds none.
+fn workspace_tab_width(label: &str, layout: &Layout) -> f32 {
     let chars = label.chars().count() as f32;
     (chars * 6.2
         + 38.0
@@ -2993,27 +3346,23 @@ fn workspace_tab_base_width(label: &str, layout: &Layout) -> f32 {
         + WORKSPACE_TAB_RIGHT_EDGE_ALLOWANCE
         + WORKSPACE_TAB_TEXT_GROWTH)
         .clamp(
-            if layout.compact { 84.0 } else { 96.0 },
+            workspace_tab_min_width(layout),
             if layout.compact { 230.0 } else { 280.0 },
         )
 }
 
-fn workspace_tab_width(label: &str, layout: &Layout, session_count: usize) -> f32 {
-    workspace_tab_base_width(label, layout) + workspace_tab_dot_excess(session_count)
+/// The narrowest a tab gets.
+fn workspace_tab_min_width(layout: &Layout) -> f32 {
+    if layout.compact {
+        84.0
+    } else {
+        96.0
+    }
 }
 
-/// The narrowest a tab gets: the minimum label width of the layout, plus the
-/// room its session dots need.
-fn workspace_tab_min_width(layout: &Layout, session_count: usize) -> f32 {
-    (if layout.compact { 84.0 } else { 96.0 }) + workspace_tab_dot_excess(session_count)
-}
-
-/// Text width left after the close slot, right-edge allowance, icon slot, and
-/// any extra room reserved for the session dot row. The label area itself
-/// stays unchanged as dots appear, so the row never overlaps it.
-fn workspace_tab_label_width(width: f32, session_count: usize) -> f32 {
-    let base_width = width - workspace_tab_dot_excess(session_count);
-    (base_width
+/// Text width left after the close slot, right-edge allowance and icon slot.
+fn workspace_tab_label_width(width: f32) -> f32 {
+    (width
         - WORKSPACE_TAB_INSET
         - WORKSPACE_TAB_CLOSE_SLOT
         - WORKSPACE_TAB_RIGHT_EDGE_ALLOWANCE
@@ -3021,39 +3370,18 @@ fn workspace_tab_label_width(width: f32, session_count: usize) -> f32 {
         .max(8.0)
 }
 
-/// Non-color summary across all open sessions. Counts include sessions beyond
-/// the eight-dot visual cap.
-fn sessions_summary(sessions: &[SessionActivity]) -> Option<String> {
-    if sessions.is_empty() {
-        return None;
+/// What a status dot says in words.
+pub(crate) fn status_word(activity: SessionActivity) -> &'static str {
+    match activity {
+        SessionActivity::Attention => "Needs attention",
+        SessionActivity::Busy => "Running",
+        SessionActivity::Idle => "Idle",
     }
-    let busy = sessions
-        .iter()
-        .filter(|activity| **activity == SessionActivity::Busy)
-        .count();
-    let attention = sessions
-        .iter()
-        .filter(|activity| **activity == SessionActivity::Attention)
-        .count();
-    let idle = sessions
-        .iter()
-        .filter(|activity| **activity == SessionActivity::Idle)
-        .count();
-    let mut parts = Vec::new();
-    if busy > 0 {
-        parts.push(format!("{busy} running"));
-    }
-    if attention > 0 {
-        parts.push(if attention == 1 {
-            "1 needs attention".to_owned()
-        } else {
-            format!("{attention} need attention")
-        });
-    }
-    if idle > 0 {
-        parts.push(format!("{idle} idle"));
-    }
-    Some(format!("Sessions: {}", parts.join(", ")))
+}
+
+/// The word for the most urgent of a tab's sessions.
+fn sessions_status_word(sessions: &[SessionActivity]) -> Option<&'static str> {
+    most_urgent_status(sessions).map(status_word)
 }
 
 /// The vendored icon of a mark name, resolved once per name.
@@ -3073,7 +3401,7 @@ fn vendored_mark(name: &'static str) -> crate::explorer_icons::IconId {
 }
 
 /// The menu leading image of an integration's declared mark.
-fn mark_leading(mark: Mark) -> theme::MenuLeading {
+pub(crate) fn mark_leading(mark: Mark) -> theme::MenuLeading {
     match mark {
         Mark::Vendored(name) => {
             let icon = vendored_mark(name);
@@ -3086,18 +3414,18 @@ fn mark_leading(mark: Mark) -> theme::MenuLeading {
     }
 }
 
-/// Accessible tab name, including the non-color session summary when present.
-fn workspace_tab_accessible_label(label: &str, summary: Option<&str>) -> String {
+/// Accessible tab name, including the status in words when present.
+fn workspace_tab_accessible_label(label: &str, status: Option<&str>) -> String {
     let label = sanitize_display(label, 300);
-    match summary {
-        Some(summary) => format!("{label} — {summary}"),
+    match status {
+        Some(status) => format!("{label} — {status}"),
         None => label,
     }
 }
 
 /// The accessible name of a tab: a branded tab names its program, then the
 /// session title its label shows; a shell tab names its label.
-fn workspace_tab_name(tab: &WorkspaceTabInfo, summary: Option<&str>) -> String {
+fn workspace_tab_name(tab: &WorkspaceTabInfo, status: Option<&str>) -> String {
     let label = match &tab.brand {
         Some(brand) => match &brand.shown {
             Some(title) => format!("{} — {title}", brand.entry.descriptor().label),
@@ -3109,7 +3437,7 @@ fn workspace_tab_name(tab: &WorkspaceTabInfo, summary: Option<&str>) -> String {
         Some(host) => format!("{label} on SSH host {}", sanitize_display(&host.name, 128)),
         None => label,
     };
-    workspace_tab_accessible_label(&label, summary)
+    workspace_tab_accessible_label(&label, status)
 }
 
 /// Choose bounded visible tab indices while keeping the active tab visible.
@@ -3177,8 +3505,10 @@ fn bounded_tab_indices(
 struct WorkspaceTabInfo {
     id: WorkspaceId,
     label: String,
-    path: std::path::PathBuf,
-    remote_path: Option<String>,
+    /// The folder the tab is in, on its host: its program's, else its shell's.
+    path: String,
+    /// The branch checked out there, or the commit of a detached HEAD.
+    branch: Option<String>,
     /// The SSH host of a remote tab: its badge, tooltip line and accessible
     /// name.
     ssh: Option<TabHost>,
@@ -3216,9 +3546,9 @@ pub fn member_status_dot_center(icon_rect: egui::Rect) -> egui::Pos2 {
     egui::pos2(icon_rect.right() - 1.5, icon_rect.top() + 1.5)
 }
 
-/// Highest-priority activity across a collapsed member's sessions:
+/// The most urgent activity across a tab's sessions:
 /// `Attention` > `Busy` > `Idle`.
-fn member_icon_session_status(sessions: &[SessionActivity]) -> Option<SessionActivity> {
+fn most_urgent_status(sessions: &[SessionActivity]) -> Option<SessionActivity> {
     let mut best = None;
     for activity in sessions {
         match activity {
@@ -3232,43 +3562,39 @@ fn member_icon_session_status(sessions: &[SessionActivity]) -> Option<SessionAct
     best
 }
 
-/// Paint the summarized session/agent status dot with a cutout ring at the
-/// top-right corner of a collapsed member icon, without allocating extra width.
+/// Paint a status dot, `fade` opaque: running pulses, the others stand still.
+pub(crate) fn paint_status_dot(ui: &Ui, center: egui::Pos2, activity: SessionActivity, fade: f32) {
+    let color = match activity {
+        SessionActivity::Idle => theme::TEXT_TERTIARY,
+        SessionActivity::Attention => theme::WARNING,
+        SessionActivity::Busy => {
+            ui.request_repaint();
+            let alpha = workspace_busy_status_alpha(ui.input(|input| input.time));
+            fade_color(theme::ACCENT, f32::from(alpha) / 255.0)
+        }
+    };
+    ui.painter().circle_filled(
+        center,
+        WORKSPACE_TAB_STATUS_DOT_RADIUS,
+        fade_color(color, fade),
+    );
+}
+
+/// Paint a tab's status dot with a cutout ring at the top-right corner of a
+/// collapsed member icon, without allocating extra width.
 fn paint_member_icon_status_dot(
-    ui: &mut Ui,
+    ui: &Ui,
     icon_rect: egui::Rect,
     sessions: &[SessionActivity],
     cutout: Color32,
 ) {
-    let Some(activity) = member_icon_session_status(sessions) else {
+    let Some(activity) = most_urgent_status(sessions) else {
         return;
     };
     let center = member_status_dot_center(icon_rect);
     ui.painter()
         .circle_filled(center, WORKSPACE_TAB_STATUS_DOT_RADIUS + 1.0, cutout);
-    match activity {
-        SessionActivity::Idle => {
-            ui.painter().circle_filled(
-                center,
-                WORKSPACE_TAB_STATUS_DOT_RADIUS,
-                theme::TEXT_TERTIARY,
-            );
-        }
-        SessionActivity::Attention => {
-            ui.painter()
-                .circle_filled(center, WORKSPACE_TAB_STATUS_DOT_RADIUS, theme::WARNING);
-        }
-        SessionActivity::Busy => {
-            let [r, g, b, _] = theme::ACCENT.to_srgba_unmultiplied();
-            let alpha = workspace_busy_status_alpha(ui.input(|input| input.time));
-            ui.painter().circle_filled(
-                center,
-                WORKSPACE_TAB_STATUS_DOT_RADIUS,
-                Color32::from_rgba_unmultiplied(r, g, b, alpha),
-            );
-            ui.request_repaint();
-        }
-    }
+    paint_status_dot(ui, center, activity, 1.0);
 }
 
 /// The SSH host a workspace tab is bound to.
@@ -3355,6 +3681,16 @@ fn remote_tab_brand(
         None
     }
 }
+
+/// The programs of a remote tab that present from its server state.
+fn remote_tab_programs(workbench: &Workbench) -> Vec<(IntegrationRef, Presentation)> {
+    let grok = Presentation {
+        dots: workbench.remote_grok_activities(),
+        title: None,
+    };
+    let grok = (!grok.dots.is_empty()).then_some((crate::integrations::GROK, grok));
+    tab_brand(workbench).into_iter().chain(grok).collect()
+}
 // END remote-path
 
 /// The tab of one workspace.
@@ -3401,6 +3737,83 @@ fn branded_session_title(
         .filter(|title| title != entry.descriptor().label)
 }
 
+/// Every program that runs in a tab with what it presents, not only the one
+/// that brands it.
+fn tab_programs(workbench: &Workbench) -> Vec<(IntegrationRef, Presentation)> {
+    let list = workbench.integrations();
+    let mut found: Vec<_> = (0..list.len())
+        .filter_map(|index| Some((list[index], workbench.presentation_of(index)?)))
+        .collect();
+    if workbench.is_remote() {
+        for (entry, presentation) in remote_tab_programs(workbench) {
+            if !found.iter().any(|(known, _)| *known == entry) {
+                found.push((entry, presentation));
+            }
+        }
+    }
+    found
+}
+
+/// How many sessions other than `id` of `program` are active in a tab. A
+/// program that lists stored sessions too counts its open one and those that
+/// are not idle; every session another program presents is open there.
+pub(crate) fn other_active_sessions(
+    workbench: &Workbench,
+    program: made_remote::sessions::SessionProgram,
+    id: &str,
+) -> usize {
+    let mut others = 0;
+    for (entry, presentation) in tab_programs(workbench) {
+        let own = entry.session_program() == Some(program);
+        others += if entry.follow() == crate::integrations::FollowKind::SessionChannel {
+            let map = workbench.session_map();
+            map.rows()
+                .iter()
+                .filter(|row| {
+                    let open = Some(row.session_id.as_str()) == map.active_session_id();
+                    (open || row.activity() != SessionActivity::Idle)
+                        && !(own && row.session_id == id)
+                })
+                .count()
+        } else {
+            // A program that names no session shows the one it was opened for.
+            let shows_it = own
+                && workbench
+                    .open_session(program)
+                    .is_none_or(|open| open == id);
+            presentation.dots.len().saturating_sub(shows_it.into())
+        };
+    }
+    others
+}
+
+/// How the session of `program` that `workbench` has open stands there: its
+/// status and its title.
+pub(crate) fn tab_session_state(
+    workbench: &Workbench,
+    program: made_remote::sessions::SessionProgram,
+) -> (Option<SessionActivity>, Option<String>) {
+    let Some((entry, presentation)) = tab_programs(workbench)
+        .into_iter()
+        .find(|(entry, _)| entry.session_program() == Some(program))
+    else {
+        return (None, None);
+    };
+    let title = branded_session_title(workbench, entry, &presentation);
+    let status = if entry.follow() == crate::integrations::FollowKind::SessionChannel {
+        let map = workbench.session_map();
+        map.rows()
+            .iter()
+            .find(|row| Some(row.session_id.as_str()) == map.active_session_id())
+            .map(|row| row.activity())
+    } else {
+        workbench
+            .reported_dot(entry, presentation.dots.len())
+            .and_then(|dot| presentation.dots.get(dot).copied())
+    };
+    (status, title)
+}
+
 /// The label of a workspace tab: a branded tab names its active session,
 /// falling back to the program's catalog label; a shell tab names its
 /// shell's current directory (the remote cwd for an SSH tab).
@@ -3417,8 +3830,6 @@ pub(crate) fn workspace_tab_label(workbench: &Workbench) -> String {
 }
 
 fn workspace_tab_info(id: WorkspaceId, workbench: &Workbench) -> WorkspaceTabInfo {
-    let path = workbench.shell_cwd().to_path_buf();
-    let remote_path = workbench.remote_cwd_label();
     let label = workspace_tab_label(workbench);
     let branded = tab_brand(workbench);
     // Session dots follow the brand, so stale rows cannot paint status after a
@@ -3437,11 +3848,12 @@ fn workspace_tab_info(id: WorkspaceId, workbench: &Workbench) -> WorkspaceTabInf
         }
         None => (None, Vec::new()),
     };
+    let path = workbench.tab_folder(brand.is_some());
     WorkspaceTabInfo {
         id,
         label,
+        branch: workbench.branch_of(&path),
         path,
-        remote_path,
         ssh: workbench.remote_host().map(|(name, address)| TabHost {
             name,
             address,
@@ -3454,44 +3866,201 @@ fn workspace_tab_info(id: WorkspaceId, workbench: &Workbench) -> WorkspaceTabInf
     }
 }
 
-/// The content line of a workspace tab's tooltip, without any SSH host prefix.
-fn workspace_tab_tooltip_content(tab: &WorkspaceTabInfo, summary: Option<&str>) -> Option<String> {
-    match &tab.brand {
-        Some(TabBrand {
-            title: Some(title), ..
-        }) => Some(match summary {
-            Some(summary) => format!("{title} — {summary}"),
-            None => title.clone(),
-        }),
-        Some(_) => summary.map(str::to_owned),
-        None if !tab.sessions.is_empty() => summary.map(str::to_owned),
-        None => Some(match &tab.remote_path {
-            Some(path) => sanitize_display(path, 900),
-            None => sanitize_display(&tab.path.display().to_string(), 900),
-        }),
+/// What the tooltip of a tab, or of a member icon, says: one fact per line.
+struct TabTooltip {
+    /// The session, folder or file.
+    title: String,
+    /// The most urgent status of the tab's sessions.
+    status: Option<SessionActivity>,
+    /// What stands beside the status: the program, when the title is not its
+    /// name, or how a file is shown.
+    note: Option<String>,
+    path: String,
+    branch: Option<String>,
+    /// Name and address.
+    ssh: Option<(String, String)>,
+}
+
+impl TabTooltip {
+    fn new(tab: &WorkspaceTabInfo, member: TabMember) -> Self {
+        let ssh = tab.ssh.as_ref().map(|host| {
+            (
+                sanitize_display(&host.name, 128),
+                sanitize_display(&host.address, 300),
+            )
+        });
+        if let (TabMember::File(_), Some(file)) = (member, &tab.file_member) {
+            return Self {
+                title: sanitize_display(&file.label, 80),
+                status: None,
+                note: Some(if file.dirty {
+                    format!("{} · Unsaved changes", file.mode)
+                } else {
+                    file.mode.to_owned()
+                }),
+                path: sanitize_display(&file.path, 900),
+                branch: None,
+                ssh,
+            };
+        }
+        let program = tab
+            .brand
+            .as_ref()
+            .map(|brand| brand.entry.descriptor().label);
+        let title = match &tab.brand {
+            Some(TabBrand {
+                title: Some(title), ..
+            }) => title.clone(),
+            _ => tab.label.clone(),
+        };
+        Self {
+            note: program
+                .filter(|program| *program != title)
+                .map(str::to_owned),
+            title,
+            status: most_urgent_status(&tab.sessions),
+            path: sanitize_display(&tab.path, 900),
+            branch: tab
+                .branch
+                .as_deref()
+                .map(|branch| sanitize_display(branch, 200)),
+            ssh,
+        }
+    }
+
+    fn text(&self) -> String {
+        let status = self.status.as_ref().map(|status| status_word(*status));
+        let facts: Vec<&str> = status.into_iter().chain(self.note.as_deref()).collect();
+        let mut lines = vec![self.title.clone()];
+        lines.extend((!facts.is_empty()).then(|| facts.join(" · ")));
+        lines.extend((!self.path.is_empty()).then(|| self.path.clone()));
+        lines.extend(self.branch.clone());
+        lines.extend(
+            self.ssh
+                .as_ref()
+                .map(|(name, address)| format!("SSH: {name} ({address})")),
+        );
+        lines.join("\n")
     }
 }
 
-/// The tooltip of a workspace tab: a branded tab names its session and the
-/// sessions' summary and never the path; an unbranded tab with sessions shows
-/// the summary, and one without shows its path.
-fn workspace_tab_tooltip(tab: &WorkspaceTabInfo, summary: Option<&str>) -> Option<String> {
-    let content = workspace_tab_tooltip_content(tab, summary);
-    // An SSH tab names its host first.
-    match &tab.ssh {
-        Some(host) => {
-            let line = format!(
-                "SSH: {} ({})",
-                sanitize_display(&host.name, 128),
-                sanitize_display(&host.address, 300)
-            );
-            Some(match content {
-                Some(content) => format!("{line}\n{content}"),
-                None => line,
-            })
-        }
-        None => content,
+const TAB_TOOLTIP_WIDTH: f32 = 420.0;
+const TAB_TOOLTIP_ICON: f32 = 16.0;
+
+/// The tooltip of `member` of `tab`: the title beside the tab's own icon, then
+/// its status, folder, branch and SSH host, each with its mark and color.
+fn tab_tooltip_ui(ui: &mut Ui, tab: &WorkspaceTabInfo, member: TabMember) {
+    let tooltip = TabTooltip::new(tab, member);
+    ui.set_max_width(TAB_TOOLTIP_WIDTH);
+    ui.spacing_mut().item_spacing.y = 5.0;
+    let fill = ui.visuals().window_fill();
+    let bold = tooltip_bold_font(ui.ctx(), theme::TAB_SELECTED_FONT_SIZE);
+    let small = FontId::proportional(theme::BUTTON_SIZE);
+    let run = |text: &str, font: &FontId, color| {
+        (
+            text.to_owned(),
+            egui::TextFormat::simple(font.clone(), color),
+        )
+    };
+    tooltip_line(
+        ui,
+        vec![run(&tooltip.title, &bold, theme::TEXT_PRIMARY)],
+        |ui, icon| paint_member_leading(ui, icon, member, tab, theme::TEXT_SECONDARY, fill),
+    );
+    let mut facts = Vec::new();
+    if let Some(status) = tooltip.status {
+        let color = match status {
+            SessionActivity::Attention => theme::WARNING,
+            SessionActivity::Busy => theme::ACCENT,
+            SessionActivity::Idle => theme::TEXT_SECONDARY,
+        };
+        facts.push(run(status_word(status), &small, color));
     }
+    if let Some(note) = &tooltip.note {
+        if !facts.is_empty() {
+            facts.push(run(" · ", &small, theme::TEXT_TERTIARY));
+        }
+        facts.push(run(note, &small, theme::TEXT_TERTIARY));
+    }
+    if !facts.is_empty() {
+        tooltip_line(ui, facts, |ui, icon| {
+            if let Some(status) = tooltip.status {
+                paint_status_dot(ui, icon.center(), status, 1.0);
+            }
+        });
+    }
+    if !tooltip.path.is_empty() {
+        // The folder's own name stands out from what leads to it.
+        let name = tooltip
+            .path
+            .trim_end_matches(['/', '\\'])
+            .rfind(['/', '\\'])
+            .map_or(0, |separator| separator + 1);
+        let (parent, name) = tooltip.path.split_at(name);
+        let runs = vec![
+            run(parent, &small, theme::TEXT_TERTIARY),
+            run(name, &small, theme::TEXT_PRIMARY),
+        ];
+        tooltip_line(ui, runs, |ui, icon| {
+            let kind = made_explorer::EntryKind::Directory;
+            if let Some(folder) = crate::explorer_icons::resolve("", kind, false) {
+                crate::explorer_view::paint_entry_icon(ui, icon.center(), folder);
+            }
+        });
+    }
+    if let Some(branch) = &tooltip.branch {
+        tooltip_line(ui, vec![run(branch, &small, theme::INFO)], |ui, icon| {
+            theme::paint_icon(ui.painter(), icon, theme::IconGlyph::Branch, theme::INFO);
+        });
+    }
+    if let Some((name, address)) = &tooltip.ssh {
+        let bold = tooltip_bold_font(ui.ctx(), theme::BUTTON_SIZE);
+        let runs = vec![
+            run("SSH: ", &bold, theme::ACCENT),
+            run(name, &bold, theme::TEXT_PRIMARY),
+            run(&format!(" ({address})"), &small, theme::TEXT_TERTIARY),
+        ];
+        tooltip_line(ui, runs, |ui, icon| {
+            theme::paint_icon(ui.painter(), icon, theme::IconGlyph::Servers, theme::ACCENT);
+        });
+    }
+}
+
+/// One line of a tooltip: a mark in the icon column, then `runs`, wrapped
+/// beside it.
+fn tooltip_line(
+    ui: &mut Ui,
+    runs: Vec<(String, egui::TextFormat)>,
+    paint_mark: impl FnOnce(&Ui, egui::Rect),
+) {
+    const GAP: f32 = 8.0;
+    let left = TAB_TOOLTIP_ICON + GAP;
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = TAB_TOOLTIP_WIDTH - left;
+    for (text, format) in &runs {
+        job.append(text, 0.0, format.clone());
+    }
+    let text = job.text.clone();
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let first_row = galley.rows.first().map_or(0.0, |row| row.rect().height());
+    let size = egui::vec2(
+        left + galley.size().x,
+        galley.size().y.max(TAB_TOOLTIP_ICON),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
+    // The mark is centered on the first row; a row lower than it is too.
+    let row = first_row.max(TAB_TOOLTIP_ICON);
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + TAB_TOOLTIP_ICON / 2.0, rect.top() + row / 2.0),
+        egui::Vec2::splat(TAB_TOOLTIP_ICON),
+    );
+    paint_mark(ui, icon);
+    ui.painter().galley(
+        egui::pos2(rect.left() + left, rect.top() + (row - first_row) / 2.0),
+        galley,
+        theme::TEXT_SECONDARY,
+    );
 }
 
 fn tooltip_bold_font(ctx: &egui::Context, size: f32) -> FontId {
@@ -3500,52 +4069,6 @@ fn tooltip_bold_font(ctx: &egui::Context, size: f32) -> FontId {
         bold
     } else {
         FontId::proportional(size)
-    }
-}
-
-fn append_ssh_tooltip_header(job: &mut egui::text::LayoutJob, ctx: &egui::Context, host: &TabHost) {
-    let bold = tooltip_bold_font(ctx, 12.0);
-    let regular = FontId::proportional(12.0);
-    job.append(
-        "SSH: ",
-        0.0,
-        egui::TextFormat::simple(bold.clone(), theme::ACCENT),
-    );
-    job.append(
-        &sanitize_display(&host.name, 128),
-        0.0,
-        egui::TextFormat::simple(bold, theme::TEXT_PRIMARY),
-    );
-    job.append(
-        &format!(" ({})", sanitize_display(&host.address, 300)),
-        0.0,
-        egui::TextFormat::simple(regular, theme::TEXT_TERTIARY),
-    );
-}
-
-fn workspace_tab_tooltip_job(
-    ctx: &egui::Context,
-    tab: &WorkspaceTabInfo,
-    summary: Option<&str>,
-) -> Option<egui::text::LayoutJob> {
-    let content = workspace_tab_tooltip_content(tab, summary);
-    let regular = FontId::proportional(12.0);
-    match &tab.ssh {
-        Some(host) => {
-            let mut job = egui::text::LayoutJob::default();
-            append_ssh_tooltip_header(&mut job, ctx, host);
-            if let Some(content) = content {
-                job.append(
-                    &format!("\n{content}"),
-                    0.0,
-                    egui::TextFormat::simple(regular, theme::TEXT_SECONDARY),
-                );
-            }
-            Some(job)
-        }
-        None => content.map(|content| {
-            egui::text::LayoutJob::simple(content, regular, theme::TEXT_SECONDARY, f32::INFINITY)
-        }),
     }
 }
 
@@ -3562,10 +4085,10 @@ pub struct TabSummary {
     pub label: String,
     /// The mark painted in the tab, or `None` for the terminal glyph.
     pub mark: Option<Mark>,
-    /// Session status dots.
-    pub dots: Vec<SessionActivity>,
-    /// Tooltip, or `None` when the tab has none.
-    pub tooltip: Option<String>,
+    /// The status dot.
+    pub dot: Option<SessionActivity>,
+    /// The lines of the tooltip.
+    pub tooltip: String,
     /// Accessible name of the tab.
     pub accessible_name: String,
     /// The SSH host badge: `None` on a local tab, else the host bar state
@@ -3597,25 +4120,23 @@ pub fn workspace_tab_summaries(model: &AppModel) -> Vec<TabSummary> {
         .filter_map(|(member, group, focused)| {
             let id = member.workspace();
             let tab = workspace_tab_info(id, model.workspace(id)?);
-            let summary = sessions_summary(&tab.sessions);
-            let (mark, tooltip, accessible_name, dots, label) = match member {
+            let status = sessions_status_word(&tab.sessions);
+            let tooltip = TabTooltip::new(&tab, member).text();
+            let (mark, accessible_name, dot, label) = match member {
                 TabMember::Workspace(_) => (
                     tab.brand
                         .as_ref()
                         .map(|brand| brand.entry.descriptor().mark),
-                    workspace_tab_tooltip(&tab, summary.as_deref()),
-                    workspace_tab_name(&tab, summary.as_deref()),
-                    tab.sessions.clone(),
+                    workspace_tab_name(&tab, status),
+                    most_urgent_status(&tab.sessions),
                     tab.label.clone(),
                 ),
                 TabMember::File(_) => {
                     let file = tab.file_member.as_ref()?;
-                    let tooltip = format!("{}\n{}", sanitize_display(&file.path, 220), file.mode);
                     (
                         None,
-                        Some(tooltip),
                         file_member_accessible_name(file, tab.ssh.as_ref()),
-                        Vec::new(),
+                        None,
                         file.label.clone(),
                     )
                 }
@@ -3629,7 +4150,7 @@ pub fn workspace_tab_summaries(model: &AppModel) -> Vec<TabSummary> {
                 tooltip,
                 accessible_name,
                 ssh_badge: tab.ssh.as_ref().map(|host| host.state),
-                dots,
+                dot,
                 label,
             })
         })
@@ -4776,17 +5297,17 @@ impl SlotPlan {
         // The focused portion fits the widest member, so a swap never
         // changes the slot's width or shifts its icon cells.
         let plain_of = |member: TabMember, tab: &WorkspaceTabInfo| match member {
-            TabMember::Workspace(_) => workspace_tab_width(&tab.label, layout, tab.sessions.len()),
+            TabMember::Workspace(_) => workspace_tab_width(&tab.label, layout),
             TabMember::File(_) => tab
                 .file_member
                 .as_ref()
-                .map_or(0.0, |file| workspace_tab_width(&file.label, layout, 0)),
+                .map_or(0.0, |file| workspace_tab_width(&file.label, layout)),
         };
         let plain_min_of = |member: TabMember, tab: &WorkspaceTabInfo| match member {
-            TabMember::Workspace(_) => workspace_tab_min_width(layout, tab.sessions.len()),
+            TabMember::Workspace(_) => workspace_tab_min_width(layout),
             TabMember::File(_) => {
                 if tab.file_member.is_some() {
-                    workspace_tab_min_width(layout, 0)
+                    workspace_tab_min_width(layout)
                 } else {
                     0.0
                 }
@@ -5365,11 +5886,11 @@ fn paint_ghost_icon(
 /// The plain-tab width of one member's presentation.
 fn member_plain_width(member: TabMember, tab: &WorkspaceTabInfo, layout: &Layout) -> f32 {
     match member {
-        TabMember::Workspace(_) => workspace_tab_width(&tab.label, layout, tab.sessions.len()),
+        TabMember::Workspace(_) => workspace_tab_width(&tab.label, layout),
         TabMember::File(_) => tab
             .file_member
             .as_ref()
-            .map_or(0.0, |file| workspace_tab_width(&file.label, layout, 0)),
+            .map_or(0.0, |file| workspace_tab_width(&file.label, layout)),
     }
 }
 
@@ -5444,7 +5965,7 @@ fn paint_drag_ghost(
     );
     paint_member_label(&ui, plain, face.member, face.tab, true, theme::TEXT_PRIMARY);
     if matches!(face.member, TabMember::Workspace(_)) {
-        paint_workspace_tab_session_dots(&mut ui, plain, &face.tab.sessions, 1.0);
+        paint_workspace_tab_status_dot(&ui, plain, &face.tab.sessions, 1.0);
     }
     let mut x = plain.right();
     for icon in &face.icons {
@@ -5780,21 +6301,14 @@ fn paint_file_tab_leading(
     }
 }
 
-/// Paint a tab's label text inside its plain portion with explicit session-dot count.
-fn paint_tab_label_text(
-    ui: &Ui,
-    plain: egui::Rect,
-    label: &str,
-    session_count: usize,
-    active: bool,
-    color: Color32,
-) {
+/// Paint a tab's label text inside its plain portion.
+fn paint_tab_label_text(ui: &Ui, plain: egui::Rect, label: &str, active: bool, color: Color32) {
     let font = FontId::proportional(if active {
         theme::TAB_SELECTED_FONT_SIZE
     } else {
         theme::TAB_FONT_SIZE
     });
-    let label_width = workspace_tab_label_width(plain.width(), session_count);
+    let label_width = workspace_tab_label_width(plain.width());
     let job = theme::ellipsized_job(sanitize_display(label, 80), font, color, label_width);
     let galley = ui.painter().layout_job(job);
     ui.painter().galley(
@@ -5805,46 +6319,6 @@ fn paint_tab_label_text(
         galley,
         color,
     );
-}
-
-/// Styled tooltip for a coupled file or diff member (both focused tab and
-/// unfocused companion icon).
-fn file_member_tooltip_job(
-    ctx: &egui::Context,
-    file: &crate::workbench::FileTabMember,
-    ssh: Option<&TabHost>,
-) -> egui::text::LayoutJob {
-    let regular = FontId::proportional(12.0);
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        &sanitize_display(&file.label, 80),
-        0.0,
-        egui::TextFormat::simple(regular.clone(), theme::TEXT_PRIMARY),
-    );
-    let status = if file.dirty {
-        format!("\n{} · Unsaved changes", file.mode)
-    } else {
-        format!("\n{}", file.mode)
-    };
-    job.append(
-        &status,
-        0.0,
-        egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
-    );
-    if let Some(host) = ssh {
-        job.append(
-            "\n",
-            0.0,
-            egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
-        );
-        append_ssh_tooltip_header(&mut job, ctx, host);
-    }
-    job.append(
-        &format!("\n{}", sanitize_display(&file.path, 220)),
-        0.0,
-        egui::TextFormat::simple(regular, theme::TEXT_SECONDARY),
-    );
-    job
 }
 
 /// Accessible name for a coupled file or diff member.
@@ -5914,27 +6388,9 @@ fn member_icon_ui(
         paint_member_icon_status_dot(ui, icon_rect, &tab.sessions, backdrop);
     }
     ui.set_clip_rect(outer_clip);
-    let (accessible, tooltip) = match member {
-        TabMember::Workspace(_) => {
-            let summary = sessions_summary(&tab.sessions);
-            (
-                workspace_tab_name(tab, summary.as_deref()),
-                member_icon_tooltip_job(ui.ctx(), tab, summary.as_deref()),
-            )
-        }
-        TabMember::File(_) => match tab.file_member.as_ref() {
-            Some(file) => (
-                file_member_accessible_name(file, tab.ssh.as_ref()),
-                file_member_tooltip_job(ui.ctx(), file, tab.ssh.as_ref()),
-            ),
-            None => {
-                let summary = sessions_summary(&tab.sessions);
-                (
-                    workspace_tab_name(tab, summary.as_deref()),
-                    member_icon_tooltip_job(ui.ctx(), tab, summary.as_deref()),
-                )
-            }
-        },
+    let accessible = match (member, &tab.file_member) {
+        (TabMember::File(_), Some(file)) => file_member_accessible_name(file, tab.ssh.as_ref()),
+        _ => workspace_tab_name(tab, sessions_status_word(&tab.sessions)),
     };
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, accessible.clone()));
@@ -5963,7 +6419,7 @@ fn member_icon_ui(
         }
     }
     tab_context_menu(&response, tab, member, Some(group), frame);
-    response.on_hover_text(tooltip);
+    response.on_hover_ui(|ui| tab_tooltip_ui(ui, tab, member));
     ui.set_opacity(outer_opacity);
     if focused {
         theme::paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(4));
@@ -5978,7 +6434,7 @@ fn paint_tab_label(
     active: bool,
     color: Color32,
 ) {
-    paint_tab_label_text(ui, plain, &tab.label, tab.sessions.len(), active, color);
+    paint_tab_label_text(ui, plain, &tab.label, active, color);
 }
 
 /// Paint one member's leading icon: its workspace program mark/terminal
@@ -6014,7 +6470,7 @@ fn paint_member_label(
     match member {
         TabMember::Workspace(_) => paint_tab_label(ui, plain, tab, active, color),
         TabMember::File(_) => match tab.file_member.as_ref() {
-            Some(file) => paint_tab_label_text(ui, plain, &file.label, 0, active, color),
+            Some(file) => paint_tab_label_text(ui, plain, &file.label, active, color),
             None => paint_tab_label(ui, plain, tab, active, color),
         },
     }
@@ -6178,98 +6634,19 @@ fn keyboard_activation(ui: &Ui, response: &egui::Response) -> bool {
         })
 }
 
-/// The tooltip of a member icon: the member's label, its session summary, then
-/// the lines its plain tab tooltip shows, without the summary again.
-fn member_icon_tooltip_job(
-    ctx: &egui::Context,
-    tab: &WorkspaceTabInfo,
-    summary: Option<&str>,
-) -> egui::text::LayoutJob {
-    let regular = FontId::proportional(12.0);
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        &sanitize_display(&tab.label, 80),
-        0.0,
-        egui::TextFormat::simple(regular.clone(), theme::TEXT_PRIMARY),
-    );
-    if let Some(summary) = summary {
-        job.append(
-            &format!("\n{summary}"),
-            0.0,
-            egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
-        );
-    }
-    if let Some(host) = &tab.ssh {
-        job.append(
-            "\n",
-            0.0,
-            egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
-        );
-        append_ssh_tooltip_header(&mut job, ctx, host);
-    }
-    if let Some(content) = workspace_tab_tooltip_content(tab, None) {
-        job.append(
-            &format!("\n{content}"),
-            0.0,
-            egui::TextFormat::simple(regular, theme::TEXT_SECONDARY),
-        );
-    }
-    job
-}
-
-fn paint_workspace_tab_session_dots(
-    ui: &mut Ui,
+/// Paint a tab's one status dot at its right end, `fade` opaque.
+fn paint_workspace_tab_status_dot(
+    ui: &Ui,
     tab: egui::Rect,
     sessions: &[SessionActivity],
     fade: f32,
 ) {
-    let shown = workspace_tab_visible_session_count(sessions);
-    if shown == 0 || fade <= 0.0 {
-        return;
-    }
-    let fade = fade.clamp(0.0, 1.0);
-    let busy_alpha = workspace_busy_status_alpha(ui.input(|input| input.time)) as f32 * fade;
-    let mut has_busy = false;
-    for (index, activity) in sessions.iter().take(shown).enumerate() {
-        let offset = (shown - 1 - index) as f32
-            * (WORKSPACE_TAB_STATUS_DOT_RADIUS * 2.0 + WORKSPACE_TAB_STATUS_DOT_GAP);
+    if let Some(activity) = most_urgent_status(sessions).filter(|_| fade > 0.0) {
         let center = egui::pos2(
-            tab.right() - WORKSPACE_TAB_STATUS_CORNER_INSET - offset,
+            tab.right() - WORKSPACE_TAB_STATUS_CORNER_INSET,
             tab.center().y,
         );
-        match activity {
-            SessionActivity::Idle => {
-                ui.painter().circle_filled(
-                    center,
-                    WORKSPACE_TAB_STATUS_DOT_RADIUS,
-                    fade_color(theme::TEXT_TERTIARY, fade),
-                );
-            }
-            SessionActivity::Attention => {
-                ui.painter().circle_filled(
-                    center,
-                    WORKSPACE_TAB_STATUS_DOT_RADIUS,
-                    fade_color(theme::WARNING, fade),
-                );
-            }
-            SessionActivity::Busy => {
-                has_busy = true;
-                let [r, g, b, _] = theme::ACCENT.to_srgba_unmultiplied();
-                ui.painter().circle_filled(
-                    center,
-                    WORKSPACE_TAB_STATUS_DOT_RADIUS,
-                    Color32::from_rgba_unmultiplied(
-                        r,
-                        g,
-                        b,
-                        busy_alpha.round().clamp(0.0, 255.0) as u8,
-                    ),
-                );
-            }
-        }
-    }
-    if has_busy {
-        ui.request_repaint();
+        paint_status_dot(ui, center, activity, fade);
     }
 }
 
@@ -6381,11 +6758,11 @@ fn workspace_tab_ui(
         stroke,
         StrokeKind::Inside,
     );
-    let session_summary = sessions_summary(&tab.sessions);
+    let status = sessions_status_word(&tab.sessions);
     response.widget_info(|| {
         let name = match focused_file {
             Some(file) => file_member_accessible_name(file, tab.ssh.as_ref()),
-            None => workspace_tab_name(tab, session_summary.as_deref()),
+            None => workspace_tab_name(tab, status),
         };
         egui::WidgetInfo::selected(egui::Role::Tab, true, active, name)
     });
@@ -6430,9 +6807,9 @@ fn workspace_tab_ui(
             paint_member_label(ui, plain, focused_member, tab, active, color);
         }
     }
-    let dots_fade = 1.0 - close_reveal;
-    if !file_focused && dots_fade > 0.0 {
-        paint_workspace_tab_session_dots(ui, plain, &tab.sessions, dots_fade);
+    let dot_fade = 1.0 - close_reveal;
+    if !file_focused && dot_fade > 0.0 {
+        paint_workspace_tab_status_dot(ui, plain, &tab.sessions, dot_fade);
     }
     if close_reveal > 0.0 {
         let close_color = if close_hovered {
@@ -6507,18 +6884,14 @@ fn workspace_tab_ui(
         theme::paint_inside_focus_ring(ui.painter(), close_rect.shrink(1.0), CornerRadius::same(4));
     }
     ui.set_opacity(outer_opacity);
-    // A branded tab omits the workspace path. With no sessions the summary is
-    // empty, so the tab has no parent tooltip.
-    let tooltip = match focused_file {
-        Some(file) => Some(file_member_tooltip_job(ui.ctx(), file, tab.ssh.as_ref())),
-        None => workspace_tab_tooltip_job(ui.ctx(), tab, session_summary.as_deref()),
-    };
     let tab_response = if close_hovered {
         response
-    } else if let Some(tooltip) = tooltip {
-        response.on_hover_text(tooltip)
     } else {
-        response
+        let shown = match focused_file {
+            Some(_) => TabMember::File(tab.id),
+            None => TabMember::Workspace(tab.id),
+        };
+        response.on_hover_ui(|ui| tab_tooltip_ui(ui, tab, shown))
     };
     tab_context_menu(
         &tab_response,
@@ -7358,6 +7731,17 @@ impl Workbench {
             if !self.open_remote_shell() && !self.reconnect_remote() {
                 self.set_notice("The SSH session is not available to open a shell.");
             }
+            return;
+        }
+        let problem = self
+            .terminal
+            .as_ref()
+            .and_then(|terminal| self.resume_problem(&terminal.options().cwd));
+        if let Some(detail) = problem {
+            self.diag
+                .log_mut()
+                .record(crate::diagnostics::LogLevel::Error, detail.clone());
+            self.set_notice(detail);
             return;
         }
         if let Some(terminal) = self.terminal.as_mut() {
@@ -9136,7 +9520,7 @@ fn notice_strip(
     tooltip: &str,
     dismiss: Option<egui::Id>,
 ) -> bool {
-    let height = if layout.compact { 26.0 } else { 30.0 };
+    let height = notice_height(layout);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
     ui.painter().rect(
@@ -9325,7 +9709,9 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(raw, |ui| screen_keyboard(&model, ui, command));
+            let mut output = ctx.run_ui(raw, |ui| {
+                screen_keyboard(&model, ui, (true, false), command)
+            });
             output.textures_delta.clear();
         };
         // Another action owns this Enter: it is not replaced by a launch.
@@ -10012,52 +10398,19 @@ mod tests {
 
     #[test]
     fn workspace_tab_width_keeps_long_labels_wider_than_before() {
-        assert_eq!(workspace_tab_dot_excess(0), 0.0);
-        assert_eq!(workspace_tab_dot_excess(3), 0.0);
-        assert_eq!(workspace_tab_dot_excess(4), 3.0);
-        assert_eq!(workspace_tab_dot_excess(8), 31.0);
-        assert_eq!(
-            workspace_tab_dot_excess(9),
-            31.0,
-            "the eighth dot caps the width excess"
-        );
-
-        for (width, height, base_max, expected_max, old_label) in [
-            (720.0, 480.0, 230.0, 261.0, 114.0),
-            (1280.0, 800.0, 280.0, 311.0, 154.0),
-        ] {
+        for (width, height, max, old_label) in
+            [(720.0, 480.0, 230.0, 114.0), (1280.0, 800.0, 280.0, 154.0)]
+        {
             let layout = Layout::for_window(width, height);
             let long_label = "workspace-with-a-long-label-that-clamps";
-            assert!(
-                (workspace_tab_base_width(long_label, &layout) - base_max).abs() < f32::EPSILON,
-                "{width}px: long label base must clamp at exactly {base_max}"
-            );
-            let tab_width = workspace_tab_width(long_label, &layout, 8);
-            assert!(
-                (tab_width - expected_max).abs() < f32::EPSILON,
-                "{width}px: eight dots must clamp at exactly {expected_max}: {tab_width}"
-            );
-            let label_width = workspace_tab_label_width(tab_width, 8);
-            let base_label_width =
-                workspace_tab_label_width(workspace_tab_base_width(long_label, &layout), 0);
-            assert!(
-                (label_width - base_label_width).abs() < f32::EPSILON,
-                "{width}px: eight dots must not shrink the label area: {label_width} vs {base_label_width}"
-            );
-            assert!(
-                label_width - old_label >= 12.0 - f32::EPSILON,
-                "{width}px: eight dots must leave at least 12px more text: {label_width} vs {old_label}"
-            );
+            let tab_width = workspace_tab_width(long_label, &layout);
+            assert!((tab_width - max).abs() < f32::EPSILON, "{tab_width}");
+            assert!(workspace_tab_label_width(tab_width) - old_label >= 12.0 - f32::EPSILON);
 
             let typical_label = "typical-label";
-            let chars = typical_label.chars().count() as f32;
-            let typical_width = workspace_tab_width(typical_label, &layout, 8);
-            let old_typical_label = chars * 6.2 + 38.0 - 36.0;
-            let typical_label_width = workspace_tab_label_width(typical_width, 8);
-            assert!(
-                typical_label_width - old_typical_label >= 12.0 - f32::EPSILON,
-                "{width}px: a typical label must gain at least 12px of text: {typical_label_width} vs {old_typical_label}"
-            );
+            let old_typical_label = typical_label.chars().count() as f32 * 6.2 + 38.0 - 36.0;
+            let typical = workspace_tab_label_width(workspace_tab_width(typical_label, &layout));
+            assert!(typical - old_typical_label >= 12.0 - f32::EPSILON);
         }
     }
 
@@ -10082,58 +10435,18 @@ mod tests {
     }
 
     #[test]
-    fn workspace_tab_accessible_name_includes_session_summary() {
-        let busy = sessions_summary(&[SessionActivity::Busy, SessionActivity::Idle])
-            .expect("busy summary");
-        assert_eq!(busy, "Sessions: 1 running, 1 idle");
-
-        let attention = sessions_summary(&[
-            SessionActivity::Attention,
-            SessionActivity::Idle,
-            SessionActivity::Busy,
-        ])
-        .expect("attention summary");
-        assert_eq!(attention, "Sessions: 1 running, 1 needs attention, 1 idle");
+    fn a_tab_names_only_its_most_urgent_status() {
+        use SessionActivity::{Attention, Busy, Idle};
+        assert_eq!(sessions_status_word(&[]), None);
+        assert_eq!(sessions_status_word(&[Idle, Busy]), Some("Running"));
+        assert_eq!(sessions_status_word(&[Busy; 9]), Some("Running"));
+        let attention = sessions_status_word(&[Busy, Attention, Idle, Attention]);
+        assert_eq!(attention, Some("Needs attention"));
         assert_eq!(
-            sessions_summary(&[SessionActivity::Attention]),
-            Some("Sessions: 1 needs attention".to_owned())
-        );
-        assert_eq!(
-            sessions_summary(&[
-                SessionActivity::Attention,
-                SessionActivity::Attention,
-                SessionActivity::Busy,
-            ]),
-            Some("Sessions: 1 running, 2 need attention".to_owned())
-        );
-        assert_eq!(
-            sessions_summary(&[SessionActivity::Busy; 9]),
-            Some("Sessions: 9 running".to_owned()),
-            "the summary counts sessions beyond the eight painted dots"
-        );
-        assert_eq!(sessions_summary(&[]), None);
-
-        let accessible = workspace_tab_accessible_label("OpenCode", Some(&attention));
-        assert_eq!(accessible, format!("OpenCode — {attention}"));
-        assert!(
-            accessible.contains("OpenCode — Sessions: 1 running"),
-            "{accessible}"
-        );
-        assert!(
-            accessible.contains("1 needs attention"),
-            "attention summary missing: {accessible}"
+            workspace_tab_accessible_label("OpenCode", attention),
+            "OpenCode — Needs attention"
         );
         assert_eq!(workspace_tab_accessible_label("alpha", None), "alpha");
-        assert_eq!(
-            workspace_tab_accessible_label(GROK.descriptor().label, Some(&attention)),
-            format!("Grok Build — {attention}"),
-            "a branded Grok tab uses Grok Build and the same session summary"
-        );
-        assert_eq!(
-            workspace_tab_accessible_label("project-alpha", Some(&attention)),
-            format!("project-alpha — {attention}"),
-            "a tab with Grok closed keeps the folder name and the same session summary"
-        );
     }
 
     #[test]
@@ -10225,39 +10538,94 @@ mod tests {
     }
 
     #[test]
-    fn ssh_tab_tooltip_job_highlights_ssh_prefix_and_server_name() {
+    fn a_tab_tooltip_tells_each_fact_on_its_own_line_mark_and_color() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        let tab = WorkspaceTabInfo {
+        egui_extras::install_image_loaders(&ctx);
+        let mut tab = WorkspaceTabInfo {
             id: WorkspaceId(1),
-            label: "app".to_owned(),
-            path: std::path::PathBuf::from("/srv/app"),
-            remote_path: Some("/srv/app".to_owned()),
+            label: "Fix login".to_owned(),
+            path: "/srv/app".to_owned(),
+            branch: Some("feat/login".to_owned()),
             ssh: Some(TabHost {
                 name: "prod".to_owned(),
                 address: "deploy@prod.example.org:2222".to_owned(),
                 state: None,
             }),
-            brand: None,
-            sessions: Vec::new(),
+            brand: Some(TabBrand {
+                entry: crate::integrations::CLAUDE_CODE,
+                title: Some("Fix login".to_owned()),
+                shown: Some("Fix login".to_owned()),
+            }),
+            sessions: vec![SessionActivity::Idle, SessionActivity::Attention],
             launch_kinds: Vec::new(),
             file_member: None,
         };
-        let mut job = None;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            job = workspace_tab_tooltip_job(ui.ctx(), &tab, None);
-        });
-        output.textures_delta.clear();
-        let job = job.expect("ssh tooltip");
+        let member = TabMember::Workspace(tab.id);
+        // Each painted run with its color, and the left edge of its line.
+        let painted = |tab: &WorkspaceTabInfo| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                tab_tooltip_ui(ui, tab, member);
+            });
+            output.textures_delta.clear();
+            let mut lines = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    let job = &text.galley.job;
+                    let runs: Vec<_> = job
+                        .sections
+                        .iter()
+                        .map(|run| {
+                            let range = run.byte_range.start.0..run.byte_range.end.0;
+                            (job.text[range].to_owned(), run.format.color)
+                        })
+                        .collect();
+                    lines.push((text.pos.x, runs));
+                }
+            }
+            lines
+        };
+        let run = |text: &str, color| (text.to_owned(), color);
+        let lines = painted(&tab);
+        let told: Vec<_> = lines.iter().map(|(_, runs)| runs.clone()).collect();
         assert_eq!(
-            job.text,
-            "SSH: prod (deploy@prod.example.org:2222)\n/srv/app"
+            told,
+            [
+                vec![run("Fix login", theme::TEXT_PRIMARY)],
+                vec![
+                    run("Needs attention", theme::WARNING),
+                    // Runs of one color are joined.
+                    run(" · Claude Code", theme::TEXT_TERTIARY),
+                ],
+                vec![
+                    run("/srv/", theme::TEXT_TERTIARY),
+                    run("app", theme::TEXT_PRIMARY),
+                ],
+                vec![run("feat/login", theme::INFO)],
+                vec![
+                    run("SSH: ", theme::ACCENT),
+                    run("prod", theme::TEXT_PRIMARY),
+                    run(" (deploy@prod.example.org:2222)", theme::TEXT_TERTIARY),
+                ],
+            ]
         );
-        assert!(job.sections.len() >= 4);
-        assert_eq!(job.sections[0].format.color, theme::ACCENT);
-        assert_eq!(job.sections[1].format.color, theme::TEXT_PRIMARY);
-        assert_eq!(job.sections[2].format.color, theme::TEXT_TERTIARY);
-        assert_eq!(job.sections[3].format.color, theme::TEXT_SECONDARY);
+        let left = lines[0].0;
+        assert!(lines.iter().all(|(x, _)| (x - left).abs() < 0.5));
+        assert_eq!(
+            TabTooltip::new(&tab, member).text(),
+            "Fix login\nNeeds attention · Claude Code\n/srv/app\nfeat/login\n\
+             SSH: prod (deploy@prod.example.org:2222)"
+        );
+
+        // A plain local tab says only what it has.
+        tab.brand = None;
+        tab.sessions.clear();
+        tab.ssh = None;
+        tab.branch = None;
+        tab.label = "/".to_owned();
+        tab.path = "/".to_owned();
+        assert_eq!(TabTooltip::new(&tab, member).text(), "/\n/");
+        assert_eq!(painted(&tab).len(), 2);
     }
 
     #[test]
@@ -10310,8 +10678,8 @@ mod tests {
         let make_tab = |is_diff: bool, dirty: bool| WorkspaceTabInfo {
             id: WorkspaceId(1),
             label: "made".to_owned(),
-            path: std::path::PathBuf::from("/repo/made"),
-            remote_path: None,
+            path: "/repo/made".to_owned(),
+            branch: None,
             ssh: None,
             brand: None,
             sessions: Vec::new(),
@@ -10362,19 +10730,10 @@ mod tests {
         assert_eq!(plan_term.shown, 1, "file companion icon is shown");
 
         // Tooltip and accessible name for file and diff members.
-        let mut tooltip = None;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            tooltip = Some(file_member_tooltip_job(
-                ui.ctx(),
-                file_focused_tab.file_member.as_ref().unwrap(),
-                None,
-            ));
-        });
-        output.textures_delta.clear();
-        let tooltip = tooltip.unwrap();
-        assert!(tooltip.text.contains("README.md"));
-        assert!(tooltip.text.contains("EDITOR · Unsaved changes"));
-        assert!(tooltip.text.contains("/repo/made/README.md"));
+        assert_eq!(
+            TabTooltip::new(&file_focused_tab, TabMember::File(WorkspaceId(1))).text(),
+            "README.md\nEDITOR · Unsaved changes\n/repo/made/README.md"
+        );
 
         let diff_tab = make_tab(true, false);
         assert_eq!(
@@ -10560,8 +10919,8 @@ mod tests {
         let tab_a = WorkspaceTabInfo {
             id: WorkspaceId(1),
             label: "alpha".to_owned(),
-            path: std::path::PathBuf::from("/repo"),
-            remote_path: None,
+            path: "/repo".to_owned(),
+            branch: None,
             ssh: None,
             brand: None,
             sessions: Vec::new(),
@@ -10571,8 +10930,8 @@ mod tests {
         let tab_b = WorkspaceTabInfo {
             id: WorkspaceId(2),
             label: "beta".to_owned(),
-            path: std::path::PathBuf::from("/beta"),
-            remote_path: None,
+            path: "/beta".to_owned(),
+            branch: None,
             ssh: None,
             brand: None,
             sessions: Vec::new(),
@@ -10625,7 +10984,7 @@ mod tests {
         let tight_plan = SlotPlan::new(
             &group_view,
             &layout,
-            workspace_tab_min_width(&layout, 0) + 24.0,
+            workspace_tab_min_width(&layout) + 24.0,
         );
         assert!(tight_plan.shown < group_view.others.len());
 
@@ -10825,17 +11184,17 @@ mod tests {
 
     #[test]
     fn collapsed_member_icon_shows_top_right_status_dot_without_growing_width() {
-        assert_eq!(member_icon_session_status(&[]), None);
+        assert_eq!(most_urgent_status(&[]), None);
         assert_eq!(
-            member_icon_session_status(&[SessionActivity::Idle]),
+            most_urgent_status(&[SessionActivity::Idle]),
             Some(SessionActivity::Idle)
         );
         assert_eq!(
-            member_icon_session_status(&[SessionActivity::Idle, SessionActivity::Busy]),
+            most_urgent_status(&[SessionActivity::Idle, SessionActivity::Busy]),
             Some(SessionActivity::Busy)
         );
         assert_eq!(
-            member_icon_session_status(&[
+            most_urgent_status(&[
                 SessionActivity::Idle,
                 SessionActivity::Busy,
                 SessionActivity::Attention,
@@ -10855,8 +11214,8 @@ mod tests {
                 WorkspaceTabInfo {
                     id: WorkspaceId(id),
                     label: label.to_owned(),
-                    path: std::path::PathBuf::from(format!("/{label}")),
-                    remote_path: None,
+                    path: format!("/{label}"),
+                    branch: None,
                     ssh: None,
                     brand: None,
                     sessions,

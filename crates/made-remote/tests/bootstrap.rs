@@ -14,6 +14,7 @@ fn frontend_handshake_is_bounded_versioned_and_secret_is_not_a_runtime_locator()
         identity.clone(),
         1,
         Operation::Open {
+            resume: None,
             directory: RemotePath::new(b"/project".to_vec()).unwrap(),
             target: LaunchTarget::Shell,
             rows: 24,

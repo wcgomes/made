@@ -912,6 +912,22 @@ fn parse_hook_line(line: &str) -> Option<ParsedHookLine> {
     Some((kind, session_id, pid, cwd, activity))
 }
 
+/// What each process last reported of each session in `log`, a part of a hook
+/// log that starts at a line: `None` for a session it ended. Lines that name
+/// no process, as old plugins wrote, tell nothing here: they may come from an
+/// earlier run of the session.
+pub(crate) fn reported_activities(log: &[u8]) -> HashMap<(String, u32), Option<GrokActivity>> {
+    let complete = log.split_inclusive(|byte| *byte == b'\n');
+    complete
+        .filter(|line| line.ends_with(b"\n"))
+        .filter_map(|line| parse_hook_line(std::str::from_utf8(line).ok()?))
+        .filter_map(|(kind, session_id, pid, _, activity)| {
+            let activity = (kind != GrokEventKind::SessionEnd).then_some(activity);
+            Some(((session_id, pid?), activity))
+        })
+        .collect()
+}
+
 /// `Stop` is the in-session pause family: the stop hook itself, the idle and
 /// permission notices, and the question tool boundaries. The activity field
 /// carries the precise status; only SessionStart, Prompt, Error, Cancel and

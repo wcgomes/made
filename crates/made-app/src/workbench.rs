@@ -22,6 +22,7 @@ use made_explorer::root_switch::RootGeneration;
 use made_platform::{
     host_platform, AppPaths, LogIssue, LogIssueSeverity, Platform, PlatformFamily, PtySize,
 };
+use made_remote::sessions::SessionProgram;
 
 use crate::app::WorkspaceId;
 use crate::branch_switcher::BranchRequest;
@@ -50,7 +51,7 @@ use crate::session_follow::{SessionFollowCoordinator, SessionFollowUpdate};
 use crate::session_map::{SessionActivity, SessionMap};
 use crate::terminal_view::{TerminalPane, DEFAULT_COLS, DEFAULT_ROWS};
 use crate::theme::EXPLORER_DEFAULT_WIDTH_WIDE;
-use crate::tui::TerminalTarget;
+use crate::tui::{ResumeSession, TerminalTarget};
 use crate::wake::AppWake;
 use crate::workspace::{fallback_terminal_cwd, LaunchPlan, WorkspaceError};
 use crate::worktree::{
@@ -382,7 +383,7 @@ struct RemoteTab {
     // BEGIN remote-path (AIA-02)
     opencode: bool,
     /// Whether the remote launch target is Grok: the first frame opens
-    /// `grok dashboard` through LaunchTarget::Grok.
+    /// `grok` through LaunchTarget::Grok.
     grok: bool,
     /// Whether the remote launch target is Claude Code: the first frame opens
     /// the companion's direct `LaunchTarget::Claude`.
@@ -1160,6 +1161,8 @@ fn drop_remote_file(
 struct Origin {
     remote: Option<RemoteTab>,
     wake: AppWake,
+    /// The stored session the tab is opened for.
+    resume: Option<ResumeSession>,
 }
 
 impl Origin {
@@ -1167,6 +1170,7 @@ impl Origin {
         Self {
             remote: None,
             wake: AppWake::new(),
+            resume: None,
         }
     }
 }
@@ -1178,6 +1182,9 @@ pub struct Workbench {
     pub(crate) workspace_error: Option<WorkspaceError>,
     pub(crate) terminal_cwd: PathBuf,
     pub(crate) terminal_target: TerminalTarget,
+    /// The stored session this tab was opened for, until its program gives way
+    /// to a shell.
+    resume: Option<ResumeSession>,
     pub(crate) paths: Option<AppPaths>,
     pub(crate) config_failure: Option<String>,
     pub(crate) diag: Diagnostics,
@@ -1393,6 +1400,30 @@ impl Workbench {
         )
     }
 
+    /// [`Self::start_in`] for a tab opened for the stored session `resume`: its
+    /// program resumes it in the plan's folder and is never retried elsewhere.
+    pub(crate) fn start_resuming_in(
+        integrations: IntegrationList,
+        plan: LaunchPlan,
+        terminal_target: TerminalTarget,
+        resume: ResumeSession,
+        started_at: Instant,
+    ) -> Self {
+        let cwd = plan.terminal_cwd().to_path_buf();
+        Self::start_with(
+            integrations,
+            Some(plan),
+            None,
+            cwd,
+            terminal_target,
+            started_at,
+            Origin {
+                resume: Some(resume),
+                ..Origin::local()
+            },
+        )
+    }
+
     /// Open a remote tab without starting a host shell, bridge, or explorer.
     ///
     /// Connection continues on a worker. Failure stays on this tab.
@@ -1402,7 +1433,7 @@ impl Workbench {
         target: TerminalTarget,
         started_at: Instant,
     ) -> Result<Self, String> {
-        Self::start_remote_in(PRODUCT, snapshot, directory, target, started_at)
+        Self::start_remote_in(PRODUCT, snapshot, directory, target, None, started_at)
     }
 
     /// [`Self::start_remote`] over a given integration list instead of the
@@ -1413,6 +1444,7 @@ impl Workbench {
         snapshot: crate::ssh_servers::ServerSnapshot,
         directory: made_remote::protocol::RemotePath,
         target: TerminalTarget,
+        resume: Option<ResumeSession>,
         started_at: Instant,
     ) -> Result<Self, String> {
         let wake = AppWake::new();
@@ -1445,6 +1477,7 @@ impl Workbench {
             Origin {
                 remote: Some(remote),
                 wake,
+                resume,
             },
         ))
     }
@@ -1539,7 +1572,7 @@ impl Workbench {
             Instant::now(),
             Origin {
                 remote: Some(remote),
-                wake: AppWake::new(),
+                ..Origin::local()
             },
         )
     }
@@ -1553,7 +1586,11 @@ impl Workbench {
         started_at: Instant,
         origin: Origin,
     ) -> Self {
-        let Origin { remote, wake } = origin;
+        let Origin {
+            remote,
+            wake,
+            resume,
+        } = origin;
         let is_remote = remote.is_some();
         let remote_sync = crate::git_sync::RemoteSyncTab::new(wake.clone());
         let platform = host_platform();
@@ -1624,6 +1661,7 @@ impl Workbench {
             workspace_error,
             terminal_cwd,
             terminal_target,
+            resume,
             paths: app_paths,
             config_failure: None,
             diag,
@@ -1852,17 +1890,39 @@ impl Workbench {
         }
     }
 
+    /// Why this tab's session, if it was opened for one, cannot start in
+    /// `folder` now.
+    pub(crate) fn resume_problem(&self, folder: &Path) -> Option<String> {
+        (self.resume.is_some() && !usable_directory(folder)).then(|| {
+            format!(
+                "{} was not started: the session's folder is no longer available",
+                self.terminal_target.program_label()
+            )
+        })
+    }
+
     fn start_terminal(&mut self) {
         // Remote tabs already return before this function. If it is reached,
         // do not start a host PTY or inject the local OpenCode plugin.
         if self.terminal_target.is_remote() {
             return;
         }
+        // A pseudo-terminal whose folder is gone starts in the home folder
+        // without an error, and a session belongs to its own folder.
+        if let Some(detail) = self.resume_problem(&self.terminal_cwd) {
+            self.diag.log_mut().record(LogLevel::Error, detail.clone());
+            self.terminal_error = Some(detail);
+            return;
+        }
         // One PATH snapshot serves the primary spawn and the fallback retry, so
         // a TUI resolves to the same executable for both.
         let path = std::env::var_os("PATH").unwrap_or_default();
         let cwd = self.terminal_cwd.clone();
-        let Some(options) = self.terminal_target.pty_options(cwd, &path) else {
+        let options = match &self.resume {
+            Some(session) => self.terminal_target.resume_pty_options(cwd, &path, session),
+            None => self.terminal_target.pty_options(cwd, &path),
+        };
+        let Some(options) = options else {
             let detail = format!(
                 "{} is not available on PATH",
                 self.terminal_target.program_label()
@@ -1903,9 +1963,10 @@ impl Workbench {
             }
             Err(first_error) => {
                 // The workspace may have disappeared between validation and
-                // spawn. Retry once in the documented safe fallback directory.
+                // spawn. Retry once in the documented safe fallback directory,
+                // except for a session, which belongs to its own folder.
                 let fallback = fallback_terminal_cwd();
-                if fallback != self.terminal_cwd {
+                if self.resume.is_none() && fallback != self.terminal_cwd {
                     if let Some(retry) = self.terminal_target.pty_options(fallback.clone(), &path) {
                         let retry =
                             launch_pty_options(&self.platform, retry, options.size, &contributions);
@@ -2061,6 +2122,7 @@ impl Workbench {
         );
         self.teardown_tab_states();
         self.terminal_target = TerminalTarget::Shell;
+        self.resume = None;
         self.terminal_cwd = cwd;
         self.last_osc7_cwd = None;
         self.integration.set_terminal_cwd(&self.terminal_cwd);
@@ -3053,6 +3115,116 @@ impl Workbench {
         self.follow
             .as_ref()
             .and_then(SessionFollowCoordinator::active_session)
+    }
+
+    /// Whether this tab is known to have session `id` of `program` open.
+    pub(crate) fn has_session(&self, program: SessionProgram, id: &str) -> bool {
+        self.open_session(program).is_some_and(|open| open == id)
+    }
+
+    /// The session of `program` this tab is known to have open: the one its
+    /// live program last reported, or the one the tab was opened for while the
+    /// program still runs without having reported another.
+    pub(crate) fn open_session(&self, program: SessionProgram) -> Option<String> {
+        self.reported_session(program).or_else(|| {
+            let session = self.resume.as_ref()?;
+            (session.program == program
+                && (self.terminal.as_ref().is_some_and(TerminalPane::is_running)
+                    || self.remote_connecting()))
+            .then(|| session.id.clone())
+        })
+    }
+
+    /// Whether this tab was opened to attach to session `id`, which runs
+    /// outside it.
+    pub(crate) fn attached_to(&self, id: &str) -> bool {
+        self.resume
+            .as_ref()
+            .is_some_and(|session| session.attach.is_some() && session.id == id)
+    }
+
+    /// The folder a tab names: the one its program works in when it presents
+    /// one, else its shell's; on a server, that server's.
+    pub(crate) fn tab_folder(&self, branded: bool) -> String {
+        let shell = || {
+            self.remote_cwd_label()
+                .unwrap_or_else(|| self.shell_cwd().display().to_string())
+        };
+        if !branded {
+            return shell();
+        }
+        match &self.remote {
+            Some(remote) => remote.workspace.root().to_utf8().ok().map(str::to_owned),
+            None => self.explorer_root().map(|root| root.display().to_string()),
+        }
+        .unwrap_or_else(shell)
+    }
+
+    /// The branch checked out in `folder`, or the commit of a detached HEAD,
+    /// when the explorer shows that folder and knows it.
+    pub(crate) fn branch_of(&self, folder: &str) -> Option<String> {
+        if self.tab_folder(true) != folder {
+            return None;
+        }
+        let (branch, commit) = match &self.remote {
+            Some(remote) => {
+                let git = remote.workspace.projection().git_view.as_ref()?;
+                (git.branch.clone(), git.commit.clone())
+            }
+            None => self.explorer.as_ref()?.head(),
+        };
+        branch.or_else(|| commit.map(|commit| format!("Detached at {commit}")))
+    }
+
+    /// Whether closing this tab tells that its program ended: always here, and
+    /// on a server while the tab is connected to it.
+    pub(crate) fn can_confirm_end(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_none_or(|remote| remote.client.is_some())
+    }
+
+    /// Which of the `dots` that `entry` presents is its reported session's.
+    pub(crate) fn reported_dot(
+        &self,
+        entry: crate::integrations::IntegrationRef,
+        dots: usize,
+    ) -> Option<usize> {
+        let index = self.integrations.iter().position(|known| *known == entry)?;
+        self.tab_states.get(index)?.reported_dot(dots)
+    }
+
+    /// The session of `program` this tab's live program last reported.
+    fn reported_session(&self, program: SessionProgram) -> Option<String> {
+        let index = self
+            .integrations
+            .iter()
+            .position(|entry| entry.session_program() == Some(program))?;
+        if let Some(remote) = self.remote.as_ref() {
+            let projection = remote.workspace.projection();
+            // BEGIN remote-path (AIA-02)
+            match program {
+                SessionProgram::Grok => {
+                    return projection
+                        .grok
+                        .as_ref()?
+                        .sessions
+                        .iter()
+                        .max_by_key(|session| session.opened_at)
+                        .map(|session| session.session_id.clone())
+                }
+                SessionProgram::OpenCode => {
+                    return projection.sessions.as_ref()?.active_session_id.clone()
+                }
+                _ => {}
+            }
+            // END remote-path
+        } else if self.integrations[index].follow() == FollowKind::SessionChannel {
+            return self
+                .active_session()
+                .map(|session| session.session_id.clone());
+        }
+        self.tab_states.get(index)?.reported_session()
     }
 
     /// The pane's URL confirmation card, if one is showing.
@@ -6337,6 +6509,12 @@ impl Workbench {
             remote.session_open,
             directory,
             launch,
+            self.resume
+                .as_ref()
+                .map(|session| made_remote::protocol::SessionResume {
+                    id: session.id.clone(),
+                    attach: session.attach.clone(),
+                }),
             rows,
             cols,
         );
@@ -7439,6 +7617,7 @@ impl Workbench {
         );
         self.teardown_tab_states();
         self.terminal_target = TerminalTarget::RemoteShell { authority };
+        self.resume = None;
         if let Some(remote) = self.remote.as_mut() {
             // Whichever answer told the tab, the terminal's child is a new one:
             // a reset can have discarded the `ShellStarted` that does this
@@ -11367,6 +11546,7 @@ mod tests {
             workspace_error: None,
             terminal_cwd: cwd.clone(),
             terminal_target: target,
+            resume: None,
             paths: None,
             config_failure: None,
             diag: Diagnostics::unavailable("grok running probe"),
@@ -11482,6 +11662,103 @@ mod tests {
             activity: SessionActivity::Idle,
             touched: Instant::now(),
         }
+    }
+
+    impl Workbench {
+        /// Have Grok sessions `ids` open in this tab, in that order.
+        pub(crate) fn hold_grok_sessions(&mut self, ids: &[&str]) {
+            let state =
+                crate::integrations::grok::tab_state_mut(self.integrations, &mut self.tab_states);
+            let session =
+                |(at, id): (usize, &&str)| crate::integrations::grok::tab::GrokLiveSession {
+                    id: (*id).to_owned(),
+                    cwd: PathBuf::from("/"),
+                    opened_at: format!("2024-01-01T00:00:0{at}Z"),
+                    activity: crate::session_map::SessionActivity::Idle,
+                    touched: Instant::now(),
+                };
+            *state.expect("Grok").sessions_mut() = ids.iter().enumerate().map(session).collect();
+        }
+    }
+
+    #[test]
+    fn a_tab_has_the_session_its_program_last_reported() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_tab_has_the_session_its_program_last_reported",
+        ) {
+            return;
+        }
+        let mut probe = GrokRunningProbe::with_living_shell();
+        probe.terminal_target = TerminalTarget::Tui(GROK);
+        probe.resume = Some(ResumeSession {
+            program: SessionProgram::Grok,
+            id: "opened-for".to_owned(),
+            attach: None,
+        });
+        assert!(probe.has_session(SessionProgram::Grok, "opened-for"));
+        assert!(!probe.has_session(SessionProgram::Codex, "opened-for"));
+        for (id, opened_at) in [
+            ("first", "2024-01-01T00:00:01Z"),
+            ("last", "2024-01-01T00:00:02Z"),
+        ] {
+            probe
+                .grok_state_mut()
+                .sessions_mut()
+                .push(hook_or_inventory_session(id, opened_at));
+        }
+        assert!(probe.has_session(SessionProgram::Grok, "last"));
+        assert!(!probe.has_session(SessionProgram::Grok, "first"));
+        assert!(!probe.has_session(SessionProgram::Grok, "opened-for"));
+
+        // Its status is its own, and the earlier one still counts, idle or not.
+        let others = |probe: &GrokRunningProbe, program, id: &str| {
+            crate::ui::other_active_sessions(probe, program, id)
+        };
+        for activity in [SessionActivity::Busy, SessionActivity::Idle] {
+            probe.grok_state_mut().sessions_mut()[0].activity = activity;
+            probe.grok_state_mut().sessions_mut()[1].activity = SessionActivity::Idle;
+            let (status, _) = crate::ui::tab_session_state(&probe, SessionProgram::Grok);
+            assert_eq!(status, Some(SessionActivity::Idle));
+            assert_eq!(others(&probe, SessionProgram::Grok, "last"), 1);
+        }
+        // So do those of another program than the one in question.
+        assert_eq!(others(&probe, SessionProgram::Codex, "last"), 2);
+        probe.grok_state_mut().sessions_mut().remove(0);
+        assert_eq!(others(&probe, SessionProgram::Grok, "last"), 0);
+    }
+
+    #[test]
+    fn a_resumed_session_never_restarts_outside_its_folder() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_resumed_session_never_restarts_outside_its_folder",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("work");
+        std::fs::create_dir(&folder).unwrap();
+        let terminal =
+            TerminalPane::spawn(&host_platform(), made_terminal::PtyOptions::new(&folder)).unwrap();
+        let mut probe = GrokRunningProbe {
+            workbench: idle_workbench(TerminalTarget::Tui(GROK), Some(terminal)),
+        };
+        probe.resume = Some(ResumeSession {
+            program: SessionProgram::Grok,
+            id: "one".to_owned(),
+            attach: None,
+        });
+        let pid = |probe: &GrokRunningProbe| probe.terminal.as_ref().and_then(TerminalPane::pid);
+        let first = pid(&probe);
+        std::fs::remove_dir(&folder).unwrap();
+        probe.restart_terminal();
+        assert_eq!(pid(&probe), first, "nothing was started");
+        assert!(probe
+            .notice()
+            .unwrap()
+            .contains("folder is no longer available"));
+        std::fs::create_dir(&folder).unwrap();
+        probe.restart_terminal();
+        assert_ne!(pid(&probe), first);
     }
 
     #[test]
@@ -12153,6 +12430,7 @@ mod tests {
                     crate::remote_session::SessionOpen::New,
                     root.clone(),
                     made_remote::protocol::LaunchTarget::Shell,
+                    None,
                     24,
                     80,
                 ),
@@ -12335,6 +12613,7 @@ mod tests {
                     crate::remote_session::SessionOpen::New,
                     root.clone(),
                     made_remote::protocol::LaunchTarget::Shell,
+                    None,
                     24,
                     80,
                 ),
@@ -12838,6 +13117,7 @@ mod tests {
                 let id = client
                     .request(
                         Operation::Open {
+                            resume: None,
                             directory: self.root.clone(),
                             target: LaunchTarget::Shell,
                             rows: 24,
@@ -13853,6 +14133,8 @@ mod tests {
                 active_snapshot(1, "/session"),
                 &session_root,
             );
+            assert!(bench.workbench.has_session(SessionProgram::OpenCode, "one"));
+            assert!(!bench.workbench.has_session(SessionProgram::OpenCode, "two"));
             let snapshot = bench.workbench.diagnostics_snapshot();
             assert_eq!(snapshot.status_label, "connected");
             assert_eq!(snapshot.reason_code, "connected");
@@ -14197,6 +14479,8 @@ mod tests {
                 ),
             );
             assert!(bench.workbench.claude_tab().unwrap().present());
+            assert!(bench.workbench.has_session(SessionProgram::Grok, "a"));
+            assert!(!bench.workbench.has_session(SessionProgram::Grok, "b"));
             assert_eq!(
                 brand(&bench),
                 Some("claude-code"),
@@ -15600,8 +15884,8 @@ mod tests {
         }
 
         #[test]
-        fn remote_grok_launch_sends_the_grok_dashboard_open() {
-            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_grok_launch_sends_the_grok_dashboard_open") {
+        fn remote_grok_launch_sends_the_grok_open() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_grok_launch_sends_the_grok_open") {
                 return;
             }
             use made_remote::protocol::LaunchTarget;
@@ -15609,7 +15893,7 @@ mod tests {
             let mut bench = remote_bench();
             // The Grok SSH launch target routes the first frame through
             // LaunchTarget::Grok; the companion then starts the detected
-            // absolute grok with the single argument `dashboard`.
+            // absolute grok with no arguments.
             bench.workbench.remote.as_mut().unwrap().grok = true;
             bench.workbench.remote.as_mut().unwrap().client = None;
             bench.workbench.remote.as_mut().unwrap().attach_request = None;
@@ -25250,6 +25534,7 @@ mod tests {
                 bench.identity.clone(),
                 1,
                 Operation::Open {
+                    resume: None,
                     directory: root.clone(),
                     target: launch,
                     rows: 24,
@@ -25841,6 +26126,7 @@ mod tests {
                 bench.identity.clone(),
                 1,
                 Operation::Open {
+                    resume: None,
                     directory: bench.root.clone(),
                     target: LaunchTarget::Shell,
                     rows: 24,

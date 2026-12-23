@@ -22,6 +22,7 @@ pub mod integration;
 pub mod launch;
 pub mod protocol;
 pub mod sanitize;
+pub mod sessions;
 pub mod supervisor;
 mod sync_server;
 pub use protocol::*;

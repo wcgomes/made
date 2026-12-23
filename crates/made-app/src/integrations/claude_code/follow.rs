@@ -1189,6 +1189,11 @@ impl ClaudeTab {
         (!session.cwd.is_empty()).then(|| session.cwd.clone())
     }
 
+    /// The identifier of the tab's current session.
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        self.latest().map(|index| self.sessions[index].id.as_str())
+    }
+
     /// The outermost live session that `index` runs under, or `index` itself.
     /// A remote session the server marks nested carries no ancestry here: it
     /// goes with the tab's current session.
@@ -1275,6 +1280,19 @@ impl ClaudeTab {
                 }
             })
             .collect()
+    }
+
+    /// Which of [`Self::dots`] is the lineage of the most recent session.
+    pub(crate) fn latest_dot(&self) -> Option<usize> {
+        let Some(latest) = self.latest() else {
+            return self.protocol.map(|_| 0);
+        };
+        let latest = self.lineage_root(latest);
+        Some(
+            (0..latest)
+                .filter(|index| self.lineage_root(*index) == *index)
+                .count(),
+        )
     }
 
     /// The tooltip title: the terminal's window title, read only while a

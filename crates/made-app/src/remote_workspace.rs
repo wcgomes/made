@@ -5789,7 +5789,10 @@ use crate::workspace_picker::AddressError;
 use made_platform::ssh_askpass::{PromptAnswer, PromptRequest};
 use made_remote::protocol::{
     AuthorityId, BrowseEnvelope, BrowseFrameDecoder, BrowseGrant, BrowseIdentity, BrowseOperation,
-    BrowseReplyProgress, DirectoryCheck, EntryKind,
+    BrowseReplyProgress, DirectoryCheck, EntryKind, ResumeCheck, MAX_SESSIONS_WIRE_BYTES,
+};
+use made_remote::sessions::{
+    ActiveList, DeletionStart, SessionDeletion, SessionList, SessionProgram, DELETE_DEADLINE,
 };
 use std::path::PathBuf;
 
@@ -5800,6 +5803,10 @@ pub const BROWSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// How long the removal or addition of a worktree may stay unanswered: a
 /// large one takes a while to delete or check out.
 pub const WORKTREE_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How long the deletion of a session may stay unanswered: the server's own
+/// limit and the way back.
+const SESSION_DELETE_TIMEOUT: std::time::Duration = DELETE_DEADLINE.saturating_add(BROWSE_TIMEOUT);
 
 /// Most working trees one repository read shows. Later and duplicate entries
 /// of the server's list are dropped; [`RemoteBrowse::git_truncated`] reports
@@ -5938,6 +5945,28 @@ pub enum BrowseEvent {
         name: String,
         outcome: made_remote::git_worktree::WorktreeAddition,
     },
+    /// The recent sessions of the server's user; `None` when the server did
+    /// not send a list that passes [`SessionList::is_valid`].
+    Sessions { list: Option<SessionList> },
+    /// What is active on the server; `None` when no usable answer came.
+    ActiveSessions {
+        program: SessionProgram,
+        list: Option<ActiveList>,
+    },
+    /// The check right before session `id` of `program` is resumed; `None`
+    /// when the server did not answer it.
+    ResumeChecked {
+        program: SessionProgram,
+        id: String,
+        path: RemotePath,
+        result: Option<ResumeCheck>,
+    },
+    /// The deletion of session `id` of `program` ended.
+    SessionDeleted {
+        program: SessionProgram,
+        id: String,
+        outcome: SessionDeletion,
+    },
     /// The grant ended; no tab was affected.
     Ended,
 }
@@ -5965,6 +5994,21 @@ enum BrowsePurpose {
     RemoveWorktree(RemotePath),
     BranchList(RemotePath),
     AddWorktree(String),
+    Sessions,
+    ActiveSessions(SessionProgram),
+    Resume(SessionProgram, String, RemotePath),
+    DeleteSession(SessionProgram, String),
+}
+
+impl BrowsePurpose {
+    /// How long a request may stay on the wire.
+    fn timeout(&self) -> std::time::Duration {
+        match self {
+            Self::RemoveWorktree(_) | Self::AddWorktree(_) => WORKTREE_REMOVE_TIMEOUT,
+            Self::DeleteSession(..) => SESSION_DELETE_TIMEOUT,
+            _ => BROWSE_TIMEOUT,
+        }
+    }
 }
 
 struct BrowsePending {
@@ -6152,6 +6196,87 @@ impl RemoteBrowse {
         )
     }
 
+    /// Read the recent sessions of `programs`. At most one read is
+    /// unanswered: another request while it runs is dropped.
+    pub fn read_sessions(&mut self, programs: Vec<SessionProgram>) -> Result<(), ProtocolError> {
+        let is_read = |pending: &BrowsePending| matches!(pending.purpose, BrowsePurpose::Sessions);
+        if self.pending.iter().any(is_read) || self.queued.iter().any(is_read) {
+            return Ok(());
+        }
+        self.send(
+            BrowseOperation::BrowseSessions { programs },
+            BrowsePurpose::Sessions,
+        )
+        .map(|_| ())
+    }
+
+    /// Ask which sessions of `programs` are active, each program on its own so
+    /// that none waits for another, unless a question waits for its answer.
+    pub fn read_active(&mut self, programs: &[SessionProgram]) -> Result<(), ProtocolError> {
+        if self.is_reading_active() {
+            return Ok(());
+        }
+        for program in programs {
+            self.send(
+                BrowseOperation::BrowseActiveSessions { program: *program },
+                BrowsePurpose::ActiveSessions(*program),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether an answer about active sessions is still to come.
+    pub fn is_reading_active(&self) -> bool {
+        self.pending
+            .iter()
+            .chain(&self.queued)
+            .any(|pending| matches!(pending.purpose, BrowsePurpose::ActiveSessions(_)))
+    }
+
+    /// Check on the server that session `id` of `program` can be resumed in
+    /// `path`, right before it is.
+    pub fn check_resume(
+        &mut self,
+        program: SessionProgram,
+        id: String,
+        path: RemotePath,
+    ) -> Result<u64, ProtocolError> {
+        self.send(
+            BrowseOperation::BrowseResumeCheck {
+                program,
+                path: path.clone(),
+            },
+            BrowsePurpose::Resume(program, id, path),
+        )
+    }
+
+    /// Whether the answer to a session deletion is still to come.
+    pub fn is_deleting_session(&self) -> bool {
+        self.pending
+            .iter()
+            .chain(&self.queued)
+            .any(|pending| matches!(pending.purpose, BrowsePurpose::DeleteSession(..)))
+    }
+
+    /// Delete session `id` of `program`, which the user confirmed, after
+    /// stopping it as `start` says. The server
+    /// answers it beside the other requests.
+    pub fn delete_session(
+        &mut self,
+        program: SessionProgram,
+        id: String,
+        start: DeletionStart,
+    ) -> Result<u64, ProtocolError> {
+        self.send(
+            BrowseOperation::BrowseSessionDelete {
+                program,
+                id: id.clone(),
+                start,
+            },
+            BrowsePurpose::DeleteSession(program, id),
+        )
+    }
+
     /// Read the branch list of the repository at `directory` for the New
     /// worktree form.
     pub fn read_branches(&mut self, directory: RemotePath) -> Result<u64, ProtocolError> {
@@ -6229,7 +6354,7 @@ impl RemoteBrowse {
         self.pending
             .iter()
             .filter(|pending| !(self.open_paused && matches!(pending.purpose, BrowsePurpose::Open)))
-            .map(|pending| pending.sent + BROWSE_TIMEOUT)
+            .map(|pending| pending.sent + pending.purpose.timeout())
             .min()
     }
 
@@ -6255,11 +6380,7 @@ impl RemoteBrowse {
         while index < self.pending.len() {
             let paused =
                 self.open_paused && matches!(self.pending[index].purpose, BrowsePurpose::Open);
-            let limit = if is_removal(&self.pending[index]) {
-                WORKTREE_REMOVE_TIMEOUT
-            } else {
-                BROWSE_TIMEOUT
-            };
+            let limit = self.pending[index].purpose.timeout();
             if !paused && now.saturating_duration_since(self.pending[index].sent) >= limit {
                 let pending = self.pending.remove(index);
                 self.fail(pending.purpose, &mut events);
@@ -6297,7 +6418,8 @@ impl RemoteBrowse {
                 pending.truncated = *truncated;
             }
             BrowseOperation::BrowseGitResult { data, .. }
-            | BrowseOperation::BrowseBranchListResult { data, .. } => {
+            | BrowseOperation::BrowseBranchListResult { data, .. }
+            | BrowseOperation::BrowseSessionsResult { data, .. } => {
                 pending.data.extend_from_slice(data.as_bytes());
             }
             _ => {}
@@ -6437,6 +6559,46 @@ impl RemoteBrowse {
                     Ok(read) => events.push(BrowseEvent::Branches { path, read }),
                     Err(_) => self.fail(BrowsePurpose::BranchList(path), events),
                 }
+            }
+            BrowsePurpose::Sessions => {
+                let list = made_remote::protocol::decode_structured::<SessionList>(
+                    &pending.data,
+                    MAX_SESSIONS_WIRE_BYTES,
+                )
+                .ok()
+                .filter(SessionList::is_valid);
+                events.push(BrowseEvent::Sessions { list });
+            }
+            BrowsePurpose::ActiveSessions(program) => {
+                let list = made_remote::protocol::decode_structured::<ActiveList>(
+                    &pending.data,
+                    MAX_SESSIONS_WIRE_BYTES,
+                )
+                .ok()
+                .filter(ActiveList::is_valid);
+                events.push(BrowseEvent::ActiveSessions { program, list });
+            }
+            BrowsePurpose::Resume(program, id, path) => {
+                let result = match operation {
+                    BrowseOperation::BrowseResumeChecked { result, .. } => Some(*result),
+                    _ => None,
+                };
+                events.push(BrowseEvent::ResumeChecked {
+                    program,
+                    id,
+                    path,
+                    result,
+                });
+            }
+            BrowsePurpose::DeleteSession(program, id) => {
+                let BrowseOperation::BrowseSessionDeleted { outcome, .. } = operation else {
+                    return self.fail(BrowsePurpose::DeleteSession(program, id), events);
+                };
+                events.push(BrowseEvent::SessionDeleted {
+                    program,
+                    id,
+                    outcome: *outcome,
+                });
             }
             BrowsePurpose::List(path) => {
                 if !self.root.as_ref().is_some_and(|root| path.is_within(root)) {
@@ -6647,6 +6809,26 @@ impl RemoteBrowse {
                     reason: "The server did not send the branch list.".to_owned(),
                 },
             }),
+            BrowsePurpose::Sessions => events.push(BrowseEvent::Sessions { list: None }),
+            BrowsePurpose::ActiveSessions(program) => {
+                events.push(BrowseEvent::ActiveSessions {
+                    program,
+                    list: None,
+                });
+            }
+            BrowsePurpose::Resume(program, id, path) => events.push(BrowseEvent::ResumeChecked {
+                program,
+                id,
+                path,
+                result: None,
+            }),
+            BrowsePurpose::DeleteSession(program, id) => {
+                events.push(BrowseEvent::SessionDeleted {
+                    program,
+                    id,
+                    outcome: SessionDeletion::NoAnswer,
+                });
+            }
             BrowsePurpose::Address(requested) => events.push(BrowseEvent::AddressChecked {
                 requested,
                 result: Err(AddressError::NotReadable),
