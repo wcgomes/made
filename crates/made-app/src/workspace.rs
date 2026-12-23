@@ -261,11 +261,7 @@ impl WorkspaceRoot {
             return Err(WorkspaceError::from_io(requested, &error));
         }
 
-        let display_name = canonical
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| canonical.display().to_string());
+        let display_name = folder_name(&canonical);
 
         Ok(Self {
             path: canonical,
@@ -296,6 +292,13 @@ impl WorkspaceRoot {
     }
 }
 
+fn folder_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 /// The state needed to open the workspace surfaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchPlan {
@@ -303,6 +306,9 @@ pub struct LaunchPlan {
     pub workspace: WorkspaceRoot,
     /// Canonical explorer root. Equal to `workspace.path()`.
     pub explorer_root: PathBuf,
+    /// The home folder, where the program of a stored session starts when the
+    /// session's own folder, the explorer root, no longer exists.
+    pub stand_in: Option<PathBuf>,
 }
 
 impl LaunchPlan {
@@ -313,12 +319,45 @@ impl LaunchPlan {
         Ok(Self {
             workspace,
             explorer_root,
+            stand_in: None,
+        })
+    }
+
+    /// The plan of a stored session's tab. A folder that no longer exists
+    /// stays the explorer root, and the program starts in the home folder.
+    pub fn for_session(path: &Path) -> Result<Self, WorkspaceError> {
+        let error = match Self::open(path, WorkspaceSource::Picker) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    WorkspaceErrorKind::Missing | WorkspaceErrorKind::NotADirectory
+                ) =>
+            {
+                error
+            }
+            opened => return opened,
+        };
+        if !path.is_absolute() {
+            return Err(error);
+        }
+        let home = made_platform::host_platform()
+            .home_dir()
+            .map_err(home_directory_error)?;
+        Ok(Self {
+            workspace: WorkspaceRoot {
+                path: path.to_path_buf(),
+                requested: path.to_path_buf(),
+                display_name: folder_name(path),
+                source: WorkspaceSource::Picker,
+            },
+            explorer_root: path.to_path_buf(),
+            stand_in: Some(home),
         })
     }
 
     /// Initial shell working directory.
     pub fn terminal_cwd(&self) -> &Path {
-        &self.explorer_root
+        self.stand_in.as_deref().unwrap_or(&self.explorer_root)
     }
 }
 

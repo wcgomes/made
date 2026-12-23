@@ -3970,7 +3970,11 @@ impl ExplorerPane {
                 source_control_rings: rings,
                 sync_carets: carets,
                 sync: sync_view.clone(),
-                root_unavailable: self.root_unavailable.clone(),
+                // Without a listing to keep, the tree itself says why.
+                root_unavailable: self
+                    .root_unavailable
+                    .clone()
+                    .filter(|_| self.root_error.is_none()),
                 tree,
                 git,
                 scroll_to_selection,
@@ -7205,12 +7209,27 @@ fn preview_kind_heading(kind: PreviewKind) -> &'static str {
 }
 
 fn root_error_message(path: &Path, error: &PathError) -> String {
+    if let PathError::InvalidRoot { source, .. } = error {
+        if matches!(
+            source.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ) {
+            return folder_gone_message(&path.display().to_string());
+        }
+    }
     sanitize_display(
         &format!(
             "The explorer cannot open {}: {error}",
             sanitize_display(&path.display().to_string(), 512)
         ),
         700,
+    )
+}
+
+fn folder_gone_message(path: &str) -> String {
+    format!(
+        "This folder no longer exists: {}",
+        sanitize_display(path, 512)
     )
 }
 
@@ -7448,6 +7467,10 @@ pub fn remote_explorer_ui_with(
     let root_failed = matches!(projection.root_state, Freshness::Unavailable(_));
     let tree = if git_open {
         ExplorerTreeBody::Empty
+    } else if projection.root_gone && root_failed && allow_root_retry {
+        ExplorerTreeBody::Error(folder_gone_message(&remote_path_text(
+            projection.requested_root.as_ref().unwrap_or(header_root),
+        )))
     } else if root_failed {
         // A failed pre-flight SSH stage or attach never painted data. Show the
         // bounded failure instead of a spinner or a partial/stale tree.
@@ -11522,6 +11545,7 @@ mod tests {
             source: RootSource::Launch,
             requested_root: None,
             root_state: Freshness::Current,
+            root_gone: false,
             directories,
             expanded: std::collections::HashSet::from([src]),
             selected: Some(RemotePath::new(b"/home/vscode/README.md".to_vec()).unwrap()),
@@ -11658,6 +11682,15 @@ mod tests {
             connected.contains("Retry"),
             "a connected root failure keeps its retry action: {connected:?}"
         );
+
+        // A session's folder that was gone is said to be, and only while the
+        // connection is not what failed.
+        projection.root_gone = true;
+        let gone = output_text(&remote_render_with_retry(&projection, &root, true));
+        assert!(gone.contains("This folder no longer exists"), "{gone:?}");
+        assert!(!gone.contains("SSH attempt failed"), "{gone:?}");
+        let lost = output_text(&remote_render_with_retry(&projection, &root, false));
+        assert!(!lost.contains("no longer exists"), "{lost:?}");
     }
 
     #[test]
@@ -12069,6 +12102,7 @@ mod tests {
             source: RootSource::Launch,
             requested_root: None,
             root_state: Freshness::Current,
+            root_gone: false,
             directories,
             expanded,
             selected: None,

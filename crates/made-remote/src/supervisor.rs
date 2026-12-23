@@ -1078,6 +1078,8 @@ pub struct Supervisor {
     url_gate: UrlRateGate,
     shell_plan: Option<ShellLaunchPlan>,
     shell_cwd: Option<RemotePath>,
+    /// Where the program started when the launch folder was gone.
+    stand_in: Option<RemotePath>,
     /// A validated report has arrived, so a reattach must restore it: the
     /// client forgets the shell root with each new epoch.
     cwd_reported: bool,
@@ -1257,6 +1259,7 @@ impl Supervisor {
     ) -> Result<Self, ErrorCode> {
         let Operation::Open {
             directory,
+            resume,
             rows,
             cols,
             ..
@@ -1265,7 +1268,14 @@ impl Supervisor {
             return Err(ErrorCode::InvalidRequest);
         };
         first.validate().map_err(|_| ErrorCode::InvalidRequest)?;
-        let filesystem = Filesystem::new(directory, first.identity.generation)?;
+        // A resumed session whose folder is gone was given the home folder. It
+        // is what the explorer is guarded by until the tab selects a root.
+        let native = crate::filesystem::native(directory)?;
+        let stand_in = (resume.is_some() && launch.cwd != native)
+            .then(|| crate::filesystem::remote(&launch.cwd))
+            .transpose()?;
+        let start = stand_in.as_ref().unwrap_or(directory);
+        let filesystem = Filesystem::new(start, first.identity.generation)?;
         let uploads = Uploads::new(data.join("remote/clipboard-images"))?;
         let cwd_sink = CwdReportSink::new(&runtime).map_err(io_error)?;
         let mut launch = launch;
@@ -1492,7 +1502,8 @@ impl Supervisor {
             url_open,
             url_gate: UrlRateGate::new(URL_REQUEST_WINDOW),
             shell_plan,
-            shell_cwd: Some(directory.clone()),
+            shell_cwd: Some(start.clone()),
+            stand_in: stand_in.clone(),
             cwd_reported: false,
             pty_size: (*rows, *cols),
             shell_target: matches!(
@@ -2559,7 +2570,8 @@ impl Supervisor {
     /// Start the remote interactive shell in this terminal after the launch
     /// child exited, keeping the screen and scrollback it left. The shell runs
     /// at the terminal's current size in `directory`, or in `fallback` when
-    /// that is not a usable directory on this server; the directory it starts
+    /// that is not a usable directory on this server, or where the program
+    /// was started when both are gone; the directory it starts
     /// in is returned. The child's last output and the reset of the modes it
     /// may have left set reach the client before the shell's own output.
     fn start_follow_up_shell(
@@ -2580,6 +2592,7 @@ impl Supervisor {
             .ok_or(ErrorCode::Unavailable)?;
         let (path, cwd) = [directory, fallback]
             .into_iter()
+            .chain(self.stand_in.as_ref())
             .find_map(|candidate| {
                 let native = crate::filesystem::native(candidate).ok()?;
                 fs::metadata(&native)

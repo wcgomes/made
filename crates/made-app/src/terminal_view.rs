@@ -1540,6 +1540,11 @@ impl TerminalPane {
         }
     }
 
+    /// The folder the next [`Self::relaunch`] starts in.
+    pub(crate) fn set_launch_folder(&mut self, folder: PathBuf) {
+        self.options.cwd = folder;
+    }
+
     /// Relaunch the shell with the same options after it exited.
     pub fn relaunch(
         &mut self,

@@ -1474,3 +1474,80 @@ fn root_source_identifiers_are_stable() {
     assert_eq!(RootSource::Agent(CLAUDE_CODE).as_str(), "claude-code");
     assert_eq!(RootSource::Agent(GROK).as_str(), "grok");
 }
+
+/// The plan of a session whose folder `gone` no longer exists, started in
+/// `home` instead.
+fn missing_folder_plan(gone: &Path, home: &Path) -> made_app::workspace::LaunchPlan {
+    use made_app::workspace::{LaunchPlan, WorkspaceSource};
+    let mut plan = LaunchPlan::open(gone, WorkspaceSource::Picker).unwrap();
+    fs::remove_dir_all(gone).unwrap();
+    plan.stand_in = Some(home.to_path_buf());
+    plan
+}
+
+#[test]
+fn a_missing_session_folder_stays_the_root_until_the_program_goes_elsewhere() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = fixture_dir(&temp, "home");
+    let other = fixture_dir(&temp, "other");
+    let gone = fixture_dir(&temp, "gone");
+    let plan = missing_folder_plan(&gone, &home);
+    assert_eq!(plan.terminal_cwd(), home);
+    let mut follow = SessionFollowCoordinator::from_launch_plan(&plan).unwrap();
+    assert_eq!(follow.current_root(), gone);
+
+    // Where the program was started is not a navigation, whoever says it.
+    for entry in [CLAUDE_CODE, GROK] {
+        let outcome = follow.follow_directory(entry, Some(&home));
+        assert!(!outcome.root_switched);
+        assert!(!follow.follow_directory(entry, Some(&gone)).root_switched);
+    }
+    assert!(!follow.follow_shell_cwd(&home).unwrap().root_switched);
+    let view = snapshot_with_view(None, vec![], Some(&home), 1);
+    assert!(!follow.apply_snapshot(view).root_switched);
+    let own = snapshot(Some("s"), vec![session("s", "S", &gone, None)], 2);
+    assert!(follow.apply_snapshot(own).update.is_unavailable());
+    assert_eq!(follow.current_root(), gone);
+    follow.release_active_session();
+    assert_eq!(follow.current_root(), gone);
+
+    // Another folder is, and after it the home folder is as well.
+    assert!(
+        follow
+            .follow_directory(CLAUDE_CODE, Some(&other))
+            .root_switched
+    );
+    assert_eq!(follow.current_root(), other);
+    follow.follow_directory(CLAUDE_CODE, Some(&home));
+    assert_eq!(follow.current_root(), home);
+}
+
+#[test]
+fn an_opencode_session_in_the_home_folder_is_followed_from_a_missing_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = fixture_dir(&temp, "home");
+    let gone = fixture_dir(&temp, "gone");
+    let plan = missing_folder_plan(&gone, &home);
+    let mut follow = SessionFollowCoordinator::from_launch_plan(&plan).unwrap();
+    let chosen = snapshot(Some("h"), vec![session("h", "H", &home, None)], 1);
+    assert!(follow.apply_snapshot(chosen).root_switched);
+    assert_eq!(follow.current_root(), home);
+}
+
+#[test]
+fn a_session_folder_that_is_back_is_installed_again_when_reported() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = fixture_dir(&temp, "home");
+    for entry in [CLAUDE_CODE, GROK] {
+        let gone = fixture_dir(&temp, "gone");
+        let plan = missing_folder_plan(&gone, &home);
+        let mut follow = SessionFollowCoordinator::from_launch_plan(&plan).unwrap();
+        follow.follow_directory(entry, Some(&home));
+        let before = follow.generation();
+        fs::create_dir(&gone).unwrap();
+        let outcome = follow.follow_directory(entry, Some(&gone));
+        assert!(outcome.root_switched && outcome.generation != before);
+        assert_eq!(follow.current_root(), gone);
+        assert!(!follow.follow_directory(entry, Some(&gone)).root_switched);
+    }
+}

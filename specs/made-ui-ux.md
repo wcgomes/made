@@ -1156,9 +1156,11 @@ A resume launch MUST be the program's direct launch in everything but its argume
 
 When a tab of the same host is known to have that session open, Made MUST select that tab and close the screen instead of starting the session a second time. A tab is known to have it when its live program last reported that session, or when the tab was opened for that session and its program is still running and has not reported another one. When Made cannot know, it MUST start the session and leave any conflict to the program's own message in the terminal.
 
-The folder MUST be checked on its host before the program starts. A session whose folder is missing or unreadable when the list is read MUST be shown with reduced opacity, with `Folder not found` or `Folder is not readable` in place of its branch, and MUST NOT be activatable; it stays selectable by keyboard so its reason can be read. When the folder disappears after the list was read, or the program is no longer found, activating the row MUST keep the screen open with the reason in the notice line, start nothing, and never fall back to another folder, host or a new session. Made MUST NOT switch branches, create folders or worktrees or otherwise prepare the folder for a resume.
+The folder MUST be checked on its host before the program starts. A session whose folder no longer exists MUST open like any other, since its program finds it by its identifier: the program starts in the home folder of that host's user, the session's folder stays the explorer root, and Made MUST NOT start it in any other folder, on another host or as a new session. This MUST hold also when the folder disappeared after the list was read, as found by the check before the launch. Its row MUST be shown at full strength, with `Folder not found` after a warning glyph in place of its branch, and that second line in `WARNING` instead of `TEXT_TERTIARY`, so that it does not rely on color alone; the folder starts where it does in every other row. A session whose folder exists but is not readable MUST be shown with reduced opacity, with `Folder is not readable` in place of its branch, and MUST NOT be activatable; it stays selectable by keyboard so its reason can be read. When the folder became unreadable after the list was read, or the program is no longer found, activating the row MUST keep the screen open with the reason in the notice line and start nothing. Made MUST NOT switch branches, create folders or worktrees or otherwise prepare the folder for a resume.
 
-Made MUST NOT resume a session on its own: not at startup, not on reconnect and not when a tab's program ends. When the user chooses the existing restart action of an ended tab that was opened for a session, it MUST start that same session again in the same folder.
+The rest of this paragraph applies to a tab whose session's folder was missing when its program was started or restarted; a folder removed while the program runs is handled as in any other tab. While that folder does not exist, the explorer MUST say `This folder no longer exists` with its path and offer Retry, and MUST NOT show another folder's content in its place. That the program runs in the home folder where it was started is not a navigation and MUST NOT move the explorer, whatever the follow rules of that program say; an OpenCode session that itself belongs to the home folder is one and MUST be followed. Once the program reports another folder the explorer MUST follow it as in any tab, from then on also into the home folder. When the session's folder exists again, Retry MUST show it. On Local the program's next report of it MUST show it too; on an SSH host a report MUST do so when it differs from that program's last one, or comes with a Grok Build prompt, and an OpenCode session needs Retry. When the program ends and a shell takes its place, the shell MUST start in a folder that exists, the home folder when the tab never left the missing one, and the explorer MUST follow it there.
+
+Made MUST NOT resume a session on its own: not at startup, not on reconnect and not when a tab's program ends. When the user chooses the existing restart action of an ended tab that was opened for a session, it MUST start that same session again in the same folder, or in the home folder as above while that one does not exist, and MUST start nothing when it is not readable. A tab of an SSH host has no such restart.
 
 #### Scenario: Resuming each program's session
 
@@ -1174,9 +1176,27 @@ Made MUST NOT resume a session on its own: not at startup, not on reconnect and 
 
 #### Scenario: Missing folder
 
-- Given a session whose folder was deleted before the list was read, and one whose folder is deleted after
-- When the user clicks the first and then the second
-- Then the first is dimmed with `Folder not found` and does nothing, and the second keeps the screen open with the reason in the notice line; no process starts and no other folder is used
+- Given a session of each of the five programs whose folder was deleted before the list was read, and one whose folder is deleted after, on Local and on an SSH host
+- When the user clicks each row
+- Then the rows of the first are at full strength with a warning glyph beside `Folder not found`, each click opens one tab whose program resumes that session from the home folder, the explorer says that the session's folder no longer exists, and no folder is created
+
+#### Scenario: Navigation from a missing folder
+
+- Given a tab opened for a session whose folder no longer exists, whose program reports the home folder it was started in
+- When the program then goes to another folder, and afterwards to the home folder
+- Then the explorer keeps saying that the session's folder no longer exists until the program is in the other folder, and then shows that folder and afterwards the home folder
+
+#### Scenario: Unreadable folder
+
+- Given a session whose folder exists and cannot be read
+- When the user clicks its row
+- Then the row is dimmed with `Folder is not readable`, nothing starts and the screen stays open
+
+#### Scenario: The program of a missing folder ends
+
+- Given a tab opened for a session whose folder no longer exists, on Local and on an SSH host
+- When its program exits cleanly, and another such Local tab, whose program ended otherwise, is restarted after its folder was created again
+- Then in the first a shell starts in the home folder and the explorer shows that folder, and in the second the session starts in its own folder
 
 #### Scenario: Hostile identifiers
 
@@ -3574,7 +3594,7 @@ The tooltip of a workspace tab, and of a member icon, MUST tell its facts one pe
 4. the branch checked out there, or `Detached at <commit>`, in `INFO` beside a branch mark, when the tab already knows it for that folder; Made MUST NOT read a repository for the tooltip;
 5. on an SSH tab, `SSH: <name> (<address>)` beside the server mark, the name in bold and the address quiet.
 
-No line MUST say something by color alone. Long text MUST wrap beside its mark within about 420px, and every text MUST be sanitized. A file or diff member says its name, its mode with `Unsaved changes`, its path and its SSH host the same way. The tooltip gives way to the close button's as before. Where another requirement says what such a tooltip contains, in which order or on which line, or that it omits the path or is absent, this requirement replaces it; accessible names are unchanged.
+No line MUST say something by color alone. Long text MUST wrap beside its mark within about 560px, and every text MUST be sanitized. A file or diff member says its name, its mode with `Unsaved changes`, its path and its SSH host the same way. The tooltip gives way to the close button's as before. Where another requirement says what such a tooltip contains, in which order or on which line, or that it omits the path or is absent, this requirement replaces it; accessible names are unchanged.
 
 #### Scenario: Everything about a tab at a glance
 - Given an SSH tab where Claude Code works in `/srv/app` on branch `feat/login`, with session `Fix login` waiting for the user

@@ -13,9 +13,12 @@ use crate::git_discard_view::{
 };
 use made_remote::sessions::ActiveStatus;
 
-use crate::recent_sessions::{age_text, now_ms, RecentSessions, SessionRow, HEADING_ROWS};
+use crate::recent_sessions::{
+    age_text, full_time, now_ms, RecentSessions, SessionRow, HEADING_ROWS,
+};
 use crate::session_map::SessionActivity;
 use crate::theme::{self, IconGlyph, Layout, MenuLeading};
+use crate::tooltip;
 use crate::ui::{mark_leading, middle_ellipsized, paint_status_dot, picker_control_id};
 
 /// Widest the filter field grows.
@@ -360,7 +363,78 @@ fn failure_ui(ui: &mut Ui, line: egui::Rect, pad_x: f32, text: &str, reasons: &s
     let response = ui.interact(line, picker_control_id("sessions-failed"), Sense::hover());
     let label = format!("{text}\n{reasons}");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label.clone()));
-    response.on_hover_text(label);
+    response.on_hover_ui(|ui| {
+        tooltip::begin(ui);
+        tooltip::title(ui, text, |ui, icon| {
+            theme::paint_icon(ui.painter(), icon, IconGlyph::Warning, theme::WARNING);
+        });
+        for reason in reasons.lines() {
+            tooltip::note(ui, reason);
+        }
+    });
+}
+
+/// The status of an active row as a tab's dot shows it.
+fn row_activity(row: &SessionRow) -> Option<SessionActivity> {
+    row.active.as_ref().map(|active| match active.status {
+        ActiveStatus::Attention => SessionActivity::Attention,
+        ActiveStatus::Running => SessionActivity::Busy,
+        ActiveStatus::Idle | ActiveStatus::Open => SessionActivity::Idle,
+    })
+}
+
+/// The tooltip of a row: everything it stands for.
+fn row_tooltip_ui(ui: &mut Ui, row: &SessionRow) {
+    let program = row.tui.descriptor();
+    tooltip::begin(ui);
+    tooltip::title(ui, &row.title, |ui, icon| {
+        tooltip::paint_mark(ui, icon, program.mark);
+    });
+    let status = row_activity(row).zip(row.status_word());
+    let note = match row.status_word() {
+        Some(word) if status.is_none() => format!("{word} · {}", program.label),
+        _ => program.label.to_owned(),
+    };
+    tooltip::status(ui, status, Some(&note));
+    tooltip::path(ui, &row.directory_text());
+    if let Some(problem) = row.problem() {
+        tooltip::warning(ui, problem);
+    }
+    if let Some(branch) = &row.branch {
+        tooltip::branch(ui, branch);
+    }
+    if let Some(reason) = row.outside_made() {
+        tooltip::warning(ui, reason);
+    }
+    if row.updated_ms != 0 {
+        tooltip::time(ui, &full_time(row.updated_ms, &TimeZone::system()));
+    }
+}
+
+/// The tooltip of a row that asks whether to delete its session.
+fn delete_tooltip_ui(ui: &mut Ui, row: &SessionRow, stops: bool) {
+    let program = row.tui.descriptor();
+    tooltip::begin(ui);
+    let title = if stops {
+        format!("Stop and delete “{}”?", row.title)
+    } else {
+        format!("Delete “{}”?", row.title)
+    };
+    tooltip::title(ui, &title, |ui, icon| {
+        theme::paint_icon(ui.painter(), icon, IconGlyph::Trash, theme::ERROR);
+    });
+    let what = if stops {
+        format!("Stopped and permanently deleted from {}", program.label)
+    } else {
+        format!("Permanently deleted from {}", program.label)
+    };
+    tooltip::text(ui, &what, theme::TEXT_SECONDARY, |ui, icon| {
+        tooltip::paint_mark(ui, icon, program.mark);
+    });
+    if stops && row.active.as_ref().is_some_and(|active| active.in_tab) {
+        tooltip::note(ui, "Its tab closes");
+    }
+    tooltip::warning(ui, "This cannot be undone");
 }
 
 fn list_ui(
@@ -639,7 +713,7 @@ fn row_ui(
     let confirm_reveal = row_button_reveal(ui, buttons.with("confirm"), confirming);
 
     let mut content = ui.new_child(UiBuilder::new().max_rect(fill));
-    if !usable && row.problem().is_some() && !confirming {
+    if !usable && row.problem().is_some() && !row.folder_missing() && !confirming {
         content.multiply_opacity(theme::LAUNCH_DISABLED_OPACITY);
     }
     let mark = egui::Rect::from_center_size(
@@ -683,11 +757,7 @@ fn row_ui(
         let age_left = right - age.size().x;
         // An active row's word follows its status dot, which stays when the
         // trash takes the word's place.
-        let status = row.active.as_ref().map(|active| match active.status {
-            ActiveStatus::Attention => SessionActivity::Attention,
-            ActiveStatus::Running => SessionActivity::Busy,
-            ActiveStatus::Idle | ActiveStatus::Open => SessionActivity::Idle,
-        });
+        let status = row_activity(row);
         let age_left = match status.filter(|_| !state.running) {
             Some(status) => {
                 let dot = (age_left - 8.0).min(slot.left() - 6.0);
@@ -750,7 +820,13 @@ fn row_ui(
             description.clone(),
         )
     });
-    response.on_hover_text(description);
+    response.on_hover_ui(|ui| {
+        if confirming {
+            delete_tooltip_ui(ui, row, stops);
+        } else {
+            row_tooltip_ui(ui, row);
+        }
+    });
 
     if !show_trash {
         fade_row_glyph(ui, slot, IconGlyph::Trash, trash_reveal);
@@ -820,15 +896,25 @@ fn row_ui(
     clicked
 }
 
-/// The quiet second line: the folder, then the branch or why the session
-/// cannot be opened. The folder gives way first.
+/// The quiet second line: the folder, then the branch or what is wrong with
+/// the folder. The folder gives way first. One that no longer exists has the
+/// warning color, and a warning glyph before what is wrong.
 fn detail_ui(ui: &Ui, left: f32, right: f32, y: f32, row: &SessionRow) {
     const ICON: f32 = 14.0;
-    let color = theme::TEXT_TERTIARY;
+    let color = if row.folder_missing() {
+        theme::WARNING
+    } else {
+        theme::TEXT_TERTIARY
+    };
+    let icon_at = |x: f32| egui::Rect::from_center_size(egui::pos2(x, y), egui::Vec2::splat(10.0));
     let folder_font = FontId::monospace(DETAIL_SIZE);
     let width = right - left;
     let (text, font, icon, limit) = match (row.problem(), &row.branch) {
-        (Some(problem), _) => (problem, FontId::proportional(DETAIL_SIZE), 0.0, width),
+        (Some(problem), _) => {
+            let icon = if row.folder_missing() { ICON } else { 0.0 };
+            let font = FontId::proportional(DETAIL_SIZE);
+            (problem, font, icon, width - icon)
+        }
         (None, Some(branch)) => (
             branch.as_str(),
             folder_font.clone(),
@@ -861,12 +947,12 @@ fn detail_ui(ui: &Ui, left: f32, right: f32, y: f32, row: &SessionRow) {
     };
     let mut x = left + folder.size().x + PART_GAP;
     if icon > 0.0 {
-        theme::paint_icon(
-            ui.painter(),
-            egui::Rect::from_center_size(egui::pos2(x + 5.0, y), egui::Vec2::splat(10.0)),
-            IconGlyph::Branch,
-            color,
-        );
+        let glyph = if row.folder_missing() {
+            IconGlyph::Warning
+        } else {
+            IconGlyph::Branch
+        };
+        theme::paint_icon(ui.painter(), icon_at(x + 5.0), glyph, color);
         x += icon;
     }
     theme::paint_ellipsized_centered(ui.painter(), x, y, text, font, color, trailing + 1.0);

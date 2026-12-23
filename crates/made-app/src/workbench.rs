@@ -1401,7 +1401,7 @@ impl Workbench {
     }
 
     /// [`Self::start_in`] for a tab opened for the stored session `resume`: its
-    /// program resumes it in the plan's folder and is never retried elsewhere.
+    /// program resumes it where the plan says and is never retried elsewhere.
     pub(crate) fn start_resuming_in(
         integrations: IntegrationList,
         plan: LaunchPlan,
@@ -1409,6 +1409,8 @@ impl Workbench {
         resume: ResumeSession,
         started_at: Instant,
     ) -> Self {
+        // The folder may have gone since the plan was made.
+        let plan = LaunchPlan::for_session(&plan.explorer_root).unwrap_or(plan);
         let cwd = plan.terminal_cwd().to_path_buf();
         Self::start_with(
             integrations,
@@ -1890,15 +1892,58 @@ impl Workbench {
         }
     }
 
-    /// Why this tab's session, if it was opened for one, cannot start in
-    /// `folder` now.
-    pub(crate) fn resume_problem(&self, folder: &Path) -> Option<String> {
-        (self.resume.is_some() && !usable_directory(folder)).then(|| {
-            format!(
-                "{} was not started: the session's folder is no longer available",
+    /// Where the session this tab was opened for starts now: its own folder,
+    /// or the home folder while that one is gone. `None` for any other tab,
+    /// else why it cannot start. A pseudo-terminal whose folder is gone would
+    /// start elsewhere without an error.
+    pub(crate) fn resume_folder(&mut self) -> Option<Result<PathBuf, String>> {
+        use made_remote::sessions::{directory_state, DirectoryState};
+        self.resume.as_ref()?;
+        let folder = self
+            .plan
+            .as_ref()
+            .map_or(&self.terminal_cwd, |plan| &plan.explorer_root)
+            .clone();
+        match directory_state(&folder) {
+            DirectoryState::Ready => {
+                if let Some(plan) = self.plan.as_mut() {
+                    plan.stand_in = None;
+                }
+                let back = self.follow.as_mut().and_then(|follow| {
+                    follow.set_terminal_cwd(&folder);
+                    follow.leave_stand_in()
+                });
+                if let Some(outcome) = back.filter(|outcome| outcome.root_switched) {
+                    self.switch_root(outcome.root, outcome.generation, RootSwitchOrigin::Session);
+                }
+                return Some(Ok(folder));
+            }
+            DirectoryState::Missing => {}
+            DirectoryState::Unreadable => {
+                return Some(Err(format!(
+                    "{} was not started: the session's folder is not readable",
+                    self.terminal_target.program_label()
+                )))
+            }
+        }
+        let Ok(home) = self.platform.home_dir() else {
+            return Some(Err(format!(
+                "{} was not started: the session's folder no longer exists and the home folder is not available",
                 self.terminal_target.program_label()
-            )
-        })
+            )));
+        };
+        if let Some(plan) = self.plan.as_mut() {
+            plan.stand_in = Some(home.clone());
+        }
+        let moved = self.follow.as_mut().and_then(|follow| {
+            follow
+                .hold_stand_in(&folder, &home)
+                .then(|| follow.generation())
+        });
+        if let Some(generation) = moved {
+            self.switch_root(folder, generation, RootSwitchOrigin::Session);
+        }
+        Some(Ok(home))
     }
 
     fn start_terminal(&mut self) {
@@ -1907,12 +1952,17 @@ impl Workbench {
         if self.terminal_target.is_remote() {
             return;
         }
-        // A pseudo-terminal whose folder is gone starts in the home folder
-        // without an error, and a session belongs to its own folder.
-        if let Some(detail) = self.resume_problem(&self.terminal_cwd) {
-            self.diag.log_mut().record(LogLevel::Error, detail.clone());
-            self.terminal_error = Some(detail);
-            return;
+        match self.resume_folder() {
+            Some(Ok(folder)) => {
+                self.terminal_cwd = folder;
+                self.integration.set_terminal_cwd(&self.terminal_cwd);
+            }
+            Some(Err(detail)) => {
+                self.diag.log_mut().record(LogLevel::Error, detail.clone());
+                self.terminal_error = Some(detail);
+                return;
+            }
+            None => {}
         }
         // One PATH snapshot serves the primary spawn and the fallback retry, so
         // a TUI resolves to the same executable for both.
@@ -1964,7 +2014,7 @@ impl Workbench {
             Err(first_error) => {
                 // The workspace may have disappeared between validation and
                 // spawn. Retry once in the documented safe fallback directory,
-                // except for a session, which belongs to its own folder.
+                // except for a session, whose folder was chosen just above.
                 let fallback = fallback_terminal_cwd();
                 if self.resume.is_none() && fallback != self.terminal_cwd {
                     if let Some(retry) = self.terminal_target.pty_options(fallback.clone(), &path) {
@@ -2128,7 +2178,9 @@ impl Workbench {
         self.integration.set_terminal_cwd(&self.terminal_cwd);
         let released = self.follow.as_mut().map(|follow| {
             follow.set_terminal_cwd(&self.terminal_cwd);
-            follow.follow_directory(tui, None)
+            follow
+                .leave_stand_in()
+                .unwrap_or_else(|| follow.follow_directory(tui, None))
         });
         if let Some(outcome) = released {
             if outcome.root_switched || self.explorer_generation_mismatch(outcome.generation) {
@@ -3574,6 +3626,24 @@ impl Workbench {
         self.remote
             .as_ref()
             .map(|remote| remote.snapshot.server().metadata().display_name.clone())
+    }
+
+    /// The folder this remote tab was opened for is gone on the server, which
+    /// starts the program in `home`.
+    pub(crate) fn mark_remote_folder_missing(
+        &mut self,
+        home: Option<made_remote::protocol::RemotePath>,
+    ) {
+        if let Some(remote) = self.remote.as_mut() {
+            remote.workspace.mark_launch_missing(home);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remote_missing_launch(
+        &self,
+    ) -> Option<Option<&made_remote::protocol::RemotePath>> {
+        self.remote.as_ref()?.workspace.missing_launch()
     }
 
     /// The remote shell's current directory, or the remote root before the
@@ -5736,6 +5806,11 @@ impl Workbench {
                         open,
                         crate::diff_view::CommitFileMode::Changes,
                     ));
+                }
+                crate::explorer_view::RemoteExplorerAction::RetryRoot
+                    if remote.workspace.projection().root_gone =>
+                {
+                    let _ = remote.workspace.retry_gone_root();
                 }
                 crate::explorer_view::RemoteExplorerAction::RetryRoot => {
                     let root = remote
@@ -11728,9 +11803,9 @@ mod tests {
     }
 
     #[test]
-    fn a_resumed_session_never_restarts_outside_its_folder() {
+    fn a_resumed_session_restarts_in_its_folder_or_else_in_the_home_folder() {
         if crate::isolated_home::isolated(
-            "workbench::tests::a_resumed_session_never_restarts_outside_its_folder",
+            "workbench::tests::a_resumed_session_restarts_in_its_folder_or_else_in_the_home_folder",
         ) {
             return;
         }
@@ -11749,16 +11824,46 @@ mod tests {
         });
         let pid = |probe: &GrokRunningProbe| probe.terminal.as_ref().and_then(TerminalPane::pid);
         let first = pid(&probe);
+        let cwd = |probe: &GrokRunningProbe| probe.terminal.as_ref().unwrap().options().cwd.clone();
+        probe.terminal_cwd.clone_from(&folder);
         std::fs::remove_dir(&folder).unwrap();
         probe.restart_terminal();
-        assert_eq!(pid(&probe), first, "nothing was started");
-        assert!(probe
-            .notice()
-            .unwrap()
-            .contains("folder is no longer available"));
+        let second = pid(&probe);
+        assert_ne!(second, first);
+        assert_eq!(cwd(&probe), host_platform().home_dir().unwrap());
         std::fs::create_dir(&folder).unwrap();
         probe.restart_terminal();
-        assert_ne!(pid(&probe), first);
+        assert_ne!(pid(&probe), second);
+        assert_eq!(cwd(&probe), folder, "its own folder is back");
+
+        // With a plan: the explorer goes back to the session's folder too.
+        let elsewhere = temp.path().canonicalize().unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let plan = LaunchPlan::for_session(&folder).unwrap();
+        let mut follow = SessionFollowCoordinator::from_launch_plan(&plan).unwrap();
+        follow.follow_directory(GROK, Some(&elsewhere));
+        probe.plan = Some(plan);
+        probe.follow = Some(follow);
+        std::fs::remove_dir(&folder).unwrap();
+        probe.restart_terminal();
+        let home = host_platform().home_dir().unwrap();
+        assert_eq!(cwd(&probe), home);
+        assert_eq!(probe.explorer_root(), Some(folder.as_path()));
+        assert_eq!(probe.plan.as_ref().unwrap().terminal_cwd(), home);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let closed = temp.path().join("closed");
+            std::fs::create_dir(&closed).unwrap();
+            probe.plan.as_mut().unwrap().explorer_root = closed.join("inside");
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let before = pid(&probe);
+            probe.restart_terminal();
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(pid(&probe), before, "nothing was started");
+            assert!(probe.notice().unwrap().contains("not readable"));
+        }
     }
 
     #[test]

@@ -2712,7 +2712,8 @@ pub enum DirectoryCheck {
     NotDirectory,
 }
 
-/// What stands in the way of resuming a listed session.
+/// What was found when a listed session is about to be resumed. A missing
+/// folder does not stop it; the other findings do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResumeCheck {
     Ready,
