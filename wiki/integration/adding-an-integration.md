@@ -36,6 +36,7 @@ Files are added only when the integration has that concern. Code used by two or 
 - `follow`: `FollowKind::None`, `SessionChannel` or `Directory(FollowPolicy)`.
 - `env_policy`: where launch variables go and which are stripped.
 - `new_app_state` and `new_tab_state`: optional runtime state (see State slots).
+- `session_program`: the program whose stored sessions the Open workspace screen lists and resumes; its reader is in `made-remote` ([Recent sessions](recent-sessions.md)).
 - `polls_remote_tabs`, `diagnostics`, `configures_launch`, `supports_peer_version`.
 
 ## Precedence by rank
