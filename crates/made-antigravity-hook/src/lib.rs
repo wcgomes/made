@@ -22,7 +22,7 @@ const MAX_ID_BYTES: usize = 128;
 /// Maximum length of a recorded directory string.
 const MAX_CWD_BYTES: usize = 1024;
 
-/// Metadata-only fields extracted from an Antigravity CLI hook payload.
+/// Metadata-only fields extracted from an Antigravity hook payload.
 ///
 /// Unknown and sensitive fields (`lastUserInput`, `transcriptPath`,
 /// `artifactDirectoryPath`, `modelName`, tool arguments/results) are dropped
@@ -161,7 +161,7 @@ pub fn read_event_with(
     }
 }
 
-/// Shared per-user Antigravity CLI hook event log path:
+/// Shared per-user Antigravity hook event log path:
 /// `<data_dir>/antigravity/status.jsonl`, matching `AppPaths::data_dir()`.
 pub fn log_path_from(
     home: Option<&Path>,

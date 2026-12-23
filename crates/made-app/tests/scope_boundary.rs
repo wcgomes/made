@@ -116,7 +116,7 @@ fn there_is_no_chat_ui_or_other_agent_integration() {
     }
     let sources = integration_sources();
     for (path, source) in &sources {
-        // Antigravity CLI installs its plugin under the vendor's `.gemini`
+        // Antigravity installs its plugin under the vendor's `.gemini`
         // config directory inside `installed_plugin_dir`; strip only that
         // exact literal line so any other mention still fails.
         let filtered = if path.ends_with("integrations/antigravity/plugin.rs") {

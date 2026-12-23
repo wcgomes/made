@@ -443,7 +443,7 @@ pub struct AppModel {
     /// How many automatic installs were started per authority, observable by
     /// tests that assert the trigger without an SSH server.
     remote_grok_install_requests: Vec<(made_remote::protocol::AuthorityId, u32)>,
-    /// Automatic remote Antigravity CLI plugin installs (SSH-14).
+    /// Automatic remote Antigravity plugin installs (SSH-14).
     remote_antigravity_installs: Vec<(made_remote::protocol::AuthorityId, RemoteGrokInstallState)>,
     remote_antigravity_install_attempts: Vec<(
         made_remote::protocol::AuthorityId,

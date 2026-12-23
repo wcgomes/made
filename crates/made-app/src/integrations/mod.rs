@@ -52,7 +52,7 @@ pub type IntegrationRef = &'static dyn Integration;
 /// A list of integrations in catalog order.
 pub type IntegrationList = &'static [IntegrationRef];
 
-/// Antigravity CLI.
+/// Antigravity.
 pub const ANTIGRAVITY: IntegrationRef = &antigravity::Antigravity;
 
 /// OpenCode v2.
@@ -64,7 +64,7 @@ pub const GROK: IntegrationRef = &grok::Grok;
 /// Claude Code.
 pub const CLAUDE_CODE: IntegrationRef = &claude_code::ClaudeCode;
 
-/// Codex CLI.
+/// Codex.
 pub const CODEX: IntegrationRef = &codex::Codex;
 
 /// The product's integrations, in alphabetical catalog (menu) order. The only

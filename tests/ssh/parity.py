@@ -1876,7 +1876,7 @@ def native_codex_hook_path(companion):
 
 
 def native_antigravity_hook_path(companion):
-    """The native Antigravity CLI hook the host target ships, found beside the
+    """The native Antigravity hook the host target ships, found beside the
     companion's own staged package (the CI artifact) or in a local cargo build."""
     companion = pathlib.Path(companion)
     candidates = [

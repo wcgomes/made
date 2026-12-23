@@ -319,7 +319,7 @@ fn delete(
 }
 
 /// Whether `program` ended well and still has session `id` in its store:
-/// Antigravity CLI, for one, skips a conversation that is open elsewhere and
+/// Antigravity, for one, skips a conversation that is open elsewhere and
 /// exits with success. `None` when the store cannot be read.
 fn kept_silently(program: SessionProgram, id: &str, context: &ReadContext) -> Option<bool> {
     let left = context.deadline.saturating_duration_since(Instant::now());

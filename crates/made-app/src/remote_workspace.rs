@@ -148,7 +148,7 @@ pub struct WorkspaceProjection {
     pub grok: Option<GrokSessionSnapshot>,
     /// Owned remote Claude Code sessions, relayed by the companion.
     pub claude: Option<ClaudeSessionSnapshot>,
-    /// Owned remote Antigravity CLI sessions, relayed by the companion (SSH-14).
+    /// Owned remote Antigravity sessions, relayed by the companion (SSH-14).
     pub antigravity: Option<AntigravitySessionSnapshot>,
     pub codex: Option<CodexSessionSnapshot>,
     pub mode: ExplorerMode,
@@ -3032,7 +3032,7 @@ impl RemoteWorkspace {
         Ok(())
     }
 
-    /// Accept a relayed Antigravity CLI snapshot or event (SSH-14).
+    /// Accept a relayed Antigravity snapshot or event (SSH-14).
     pub fn accept_antigravity(&mut self, frame: WireEnvelope) -> Result<(), ProtocolError> {
         if self.connection != ConnectionState::Connected
             || frame.identity.authority != self.identity.authority
@@ -3072,7 +3072,7 @@ impl RemoteWorkspace {
         Ok(())
     }
 
-    /// Whether the staged Antigravity CLI package is available for this tab.
+    /// Whether the staged Antigravity package is available for this tab.
     pub fn antigravity_hooks_available(&self) -> Option<bool> {
         self.projection
             .antigravity

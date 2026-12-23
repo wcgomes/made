@@ -1,10 +1,10 @@
 <!--
-  Official Google Antigravity mark used as the Antigravity CLI mark.
+  Official Google Antigravity mark.
   Source: https://antigravity.google/favicon.svg (fetched 2026-12-20).
   Favicon background circle and prefers-color-scheme style removed so the
   official colored mark renders transparently on Made's surfaces; viewBox
   cropped around the mark (8 10 96 96).
-  License: Google trademark and artwork, used only to identify Antigravity CLI
+  License: Google trademark and artwork, used only to identify Antigravity
   in the launch bar, host bar, and workspace tab, as claude-code.svg and
   grok.svg do. Not covered by Made's license.
 -->

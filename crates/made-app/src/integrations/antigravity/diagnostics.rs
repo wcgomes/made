@@ -1,4 +1,4 @@
-//! Antigravity CLI app-wide state and diagnostics row wording.
+//! Antigravity app-wide state and diagnostics row wording.
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -11,7 +11,7 @@ use super::plugin::{spawn_ensure, EnsureOutcome};
 use crate::diagnostics::DiagnosticsPill;
 use crate::integrations::{AppCtx, AppInit, AppState, RowReport, WorkspaceTabs, ANTIGRAVITY};
 
-/// Grace period after Antigravity CLI becomes present before missing channels
+/// Grace period after Antigravity becomes present before missing channels
 /// degrade from starting to unavailable.
 pub(crate) const ANTIGRAVITY_GRACE: Duration = Duration::from_secs(10);
 
@@ -54,7 +54,7 @@ pub(crate) struct AntigravityDiagnosticsInputs<'a> {
     pub(crate) hook_event_age: Option<Duration>,
 }
 
-/// Compute the exact Antigravity CLI diagnostics row per spec.
+/// Compute the exact Antigravity diagnostics row per spec.
 pub(crate) fn diagnostics_row(inputs: &AntigravityDiagnosticsInputs<'_>) -> RowReport {
     use DiagnosticsPill::{Degraded, Inactive, Ready};
     const HOOKS: &str = "Antigravity session-status hooks are unavailable.";
@@ -126,7 +126,7 @@ pub(crate) fn diagnostics_row(inputs: &AntigravityDiagnosticsInputs<'_>) -> RowR
     }
 }
 
-/// App-wide state for Antigravity CLI detection and one-shot plugin install.
+/// App-wide state for Antigravity detection and one-shot plugin install.
 pub(crate) struct AntigravityAppState {
     phase: AntigravityPhase,
     detecting: bool,

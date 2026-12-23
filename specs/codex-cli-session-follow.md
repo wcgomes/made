@@ -1,4 +1,4 @@
-# Codex CLI Session Follow Specification
+# Codex Session Follow Specification
 
 ## Purpose
 

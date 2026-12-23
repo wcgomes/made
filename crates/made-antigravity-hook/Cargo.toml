@@ -1,6 +1,6 @@
 [package]
 name = "made-antigravity-hook"
-description = "Native Antigravity CLI session-status hook for the antigravity-made plugin"
+description = "Native Antigravity session-status hook for the antigravity-made plugin"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

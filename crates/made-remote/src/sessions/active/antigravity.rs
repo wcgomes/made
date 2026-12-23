@@ -1,4 +1,4 @@
-//! Antigravity CLI: the marker that the process with a conversation open keeps
+//! Antigravity: the marker that the process with a conversation open keeps
 //! locked, and the state in the conversation's summary. The marker stays on
 //! disk afterwards, so only its lock counts.
 use std::collections::HashMap;

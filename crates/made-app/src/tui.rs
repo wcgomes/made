@@ -45,7 +45,7 @@ pub enum TerminalTarget {
     /// arguments. Never substituted with a host binary and never given a
     /// plugin, environment or remote write.
     RemoteClaude { authority: AuthorityId },
-    /// Remote Antigravity CLI on a saved server, started directly with no
+    /// Remote Antigravity on a saved server, started directly with no
     /// arguments. Never substituted with a host binary and never given an
     /// injected plugin environment.
     RemoteAntigravity { authority: AuthorityId },

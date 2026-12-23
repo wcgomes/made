@@ -1095,7 +1095,7 @@ fn daemon() -> io::Result<()> {
             let program = grok::detect_grok(&environment).ok_or_else(fail)?;
             (program, Vec::new())
         }
-        // Direct Antigravity CLI launch: detected absolute `agy` with no
+        // Direct Antigravity launch: detected absolute `agy` with no
         // arguments, no shell first, no bridge, and no injected plugin env.
         LaunchTarget::Codex => {
             let program = codex::detect_codex(&environment).ok_or_else(fail)?;

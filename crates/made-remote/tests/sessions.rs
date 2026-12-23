@@ -1736,7 +1736,7 @@ fn the_other_programs_run_their_own_deletion() {
     }
 }
 
-/// Antigravity CLI skips a conversation that is open elsewhere and still exits
+/// Antigravity skips a conversation that is open elsewhere and still exits
 /// with success.
 #[cfg(unix)]
 #[test]

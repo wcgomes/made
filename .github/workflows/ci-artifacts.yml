@@ -78,7 +78,7 @@ jobs:
       - name: Build the native Claude Code hook
         run: cargo build -p made-claude-hook --locked --release --target ${{ matrix.target }}
 
-      - name: Build the native Antigravity CLI hook
+      - name: Build the native Antigravity hook
         run: cargo build -p made-antigravity-hook --locked --release --target ${{ matrix.target }}
 
       - name: Build the native Codex hook
