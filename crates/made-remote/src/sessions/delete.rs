@@ -151,13 +151,13 @@ fn delete_session_within(
 }
 
 #[cfg(test)]
-#[cfg(unix)]
 mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
+    #[cfg(unix)]
     #[test]
     fn a_program_that_never_ends_is_stopped_at_the_limit() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
         let home = tempfile::tempdir().unwrap();
         let program = home.path().join("codex");
         std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
