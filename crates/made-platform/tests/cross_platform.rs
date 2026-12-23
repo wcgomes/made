@@ -396,19 +396,19 @@ fn session_follow_data_model_is_shared_across_targets() {
 #[test]
 fn supported_targets_are_documented_and_covered_by_ci() {
     let root = repo_root();
-    let readme = read(root.join("README.md"));
+    let building = read(root.join("BUILDING.md"));
     let architecture = read(root.join("wiki/architecture.md"));
 
     for target in SUPPORTED_TARGETS {
         assert!(
-            readme.contains(target),
-            "README.md must document the supported target identifier {target}"
+            building.contains(target),
+            "BUILDING.md must document the supported target identifier {target}"
         );
     }
     for phrase in ["X11", "Wayland", "native OpenCode"] {
         assert!(
-            readme.contains(phrase),
-            "README.md must document the {phrase} delivery constraint"
+            building.contains(phrase),
+            "BUILDING.md must document the {phrase} delivery constraint"
         );
     }
     for phrase in ["macOS arm64", "Linux x64 on X11 and Wayland", "Windows x64"] {
