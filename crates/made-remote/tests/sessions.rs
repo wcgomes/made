@@ -849,6 +849,18 @@ fn folders_that_are_gone_or_not_absolute() {
 }
 
 #[test]
+fn unlistable_folders_never_crowd_out_a_session() {
+    let host = Host::new();
+    let work = host.work();
+    let store = host.codex();
+    codex_thread(&store, "listed", 1, &work);
+    for index in 0..210 {
+        codex_thread(&store, &format!("odd{index}"), 2, &format!("{work}/../x"));
+    }
+    assert_eq!(host.ids(Codex), ["listed"]);
+}
+
+#[test]
 fn folders_are_listed_in_the_plain_form_the_protocol_takes() {
     let host = Host::new();
     let work = host.work();

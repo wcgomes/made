@@ -23,7 +23,10 @@ use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -578,6 +581,7 @@ fn browse(
     output: impl io::Write + Send + 'static,
 ) -> io::Result<()> {
     let output = &BrowseOutput::new(output);
+    let reading_sessions = Arc::new(AtomicBool::new(false));
     open.validate_request().map_err(|_| fail())?;
     if open.operation != BrowseOperation::BrowseOpen {
         return Err(fail());
@@ -612,12 +616,22 @@ fn browse(
                 browse_worktree_remove(path, worktree)
             }
             BrowseOperation::BrowseBranchList { path } => browse_branch_list(path),
+            // At most one session read of the grant runs.
+            BrowseOperation::BrowseSessions { .. }
+                if reading_sessions.swap(true, Ordering::AcqRel) =>
+            {
+                browse_error(ErrorCode::InvalidRequest)
+            }
             BrowseOperation::BrowseSessions { programs } => {
                 let programs = programs.clone();
                 let answer = {
                     let (output, request) = (output.clone(), request.clone());
+                    let reading_sessions = Arc::clone(&reading_sessions);
                     move || {
-                        for reply in browse_sessions(&programs) {
+                        let replies = browse_sessions(&programs);
+                        // Before the answer, which lets the client ask again.
+                        reading_sessions.store(false, Ordering::Release);
+                        for reply in replies {
                             if write_browse(&output, &request, reply).is_err() {
                                 return;
                             }
@@ -630,6 +644,7 @@ fn browse(
                 if started.is_ok() {
                     continue;
                 }
+                reading_sessions.store(false, Ordering::Release);
                 browse_error(ErrorCode::Unavailable)
             }
             BrowseOperation::BrowseResumeCheck { program, path } => {

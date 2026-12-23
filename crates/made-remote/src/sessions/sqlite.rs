@@ -12,8 +12,8 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Row};
 use url::Url;
 
 use super::{
-    to_ms, valid_session_id, FoundSession, FoundSessions, ReadContext, SourceFailure,
-    MAX_DIRECTORY_BYTES, MAX_SESSIONS,
+    plain_directory, to_ms, valid_session_id, FoundSession, FoundSessions, ReadContext,
+    SourceFailure, MAX_DIRECTORY_BYTES, MAX_SESSIONS,
 };
 use crate::sanitize::is_format_control;
 
@@ -75,13 +75,14 @@ pub(super) fn parse_time(text: &str) -> Option<i64> {
 impl FoundSessions {
     /// Add the next session, newest first, unless it can never be listed.
     /// Returns whether another one is wanted.
-    pub(super) fn add(&mut self, session: FoundSession) -> bool {
-        if !valid_session_id(&session.id)
-            || session.directory.len() > MAX_DIRECTORY_BYTES
-            || !Path::new(&session.directory).is_absolute()
-        {
+    pub(super) fn add(&mut self, mut session: FoundSession) -> bool {
+        let Some(directory) = plain_directory(&session.directory) else {
+            return true;
+        };
+        if !valid_session_id(&session.id) {
             return true;
         }
+        session.directory = directory;
         if self.sessions.len() == MAX_SESSIONS {
             self.more = true;
             return false;

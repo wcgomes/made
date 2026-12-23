@@ -403,6 +403,10 @@ fn a_stalled_store_never_holds_up_browsing() {
     };
     let mut grant = Grant::open(&host);
     let reading = grant.send(sessions());
+    let second = grant.send(sessions());
+    let refused = grant.reply();
+    assert_eq!(refused.request_id, second, "one read at a time");
+    assert!(matches!(refused.operation, BrowseOperation::Error { .. }));
     for _ in 0..3 {
         let path = remote(&host.work);
         let listing = grant.send(BrowseOperation::BrowseList { path });
