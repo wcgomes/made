@@ -73,6 +73,7 @@ Module boundaries in `made-app`:
 | [`rendered_images.rs`](../crates/made-app/src/rendered_images.rs), [`isolated_render.rs`](../crates/made-app/src/isolated_render.rs) | Images of a rendered document (one `DocumentImages` entry per source, which can serve several places at different widths, drawn at the largest asked) and SVG/font drawing in a bounded child process ([Security](security.md#untrusted-drawings)). |
 | [`explorer_file_ops.rs`](../crates/made-app/src/explorer_file_ops.rs) | Create/rename/move/delete flow: confirmation choice (trash, git-recoverable or permanent), off-thread execution, stale-result gating. |
 | [`diff_view.rs`](../crates/made-app/src/diff_view.rs), [`branch_switcher.rs`](../crates/made-app/src/branch_switcher.rs) | Git change diff (unified/side-by-side) and the branch list popup; the workbench runs their reads and writes off the UI thread through `worktree::BranchOps`. |
+| [`commit_history_view.rs`](../crates/made-app/src/commit_history_view.rs), [`commit_graph.rs`](../crates/made-app/src/commit_graph.rs) | `COMMITS` section of the git view and its lane layout. One `CommitHistory` decides what to read and when for both transports; `worktree::GitHistoryReads` (local) and `Workbench::sync_remote_history` (SSH) only run it. A commit's file is a `DiffTarget` with a commit, shown by the diff view. |
 | [`remote_file_view.rs`](../crates/made-app/src/remote_file_view.rs) | The same file view for SSH tabs; saves and operations leave as requests the companion executes. |
 | [`integrations/`](../crates/made-app/src/integrations/mod.rs) | The `Integration` trait, descriptors, ranks, the static `PRODUCT` list and one module per integration (`opencode`, `grok`, `claude_code`) plus `shared` helpers. The core iterates the list at every seam. See [Adding an integration](integration/adding-an-integration.md). |
 | [`session_follow.rs`](../crates/made-app/src/session_follow.rs) | Root precedence by declared integration rank, follow policy application, generations, unavailable roots. |
@@ -156,7 +157,7 @@ Explorer selection -> canonical path guard -> loader/refresh -> full-left file v
 | Terminal screen/render model | `made-terminal::emulation` | `made-app::render`, terminal view |
 | Platform capabilities, launch plans, app paths, backdrop status | `made-platform` | `made-terminal`, `made-app` |
 | OpenCode config composition and no-write guard | `made-bridge::config`, `config_guard` | app launch path |
-| Git status, diff, branch list, branch writes and discard writes; porcelain path prefix | `made-app::worktree` over `made-remote::git` | source-control view, diff view, branch switcher |
+| Git status, diff, commit history, branch list, branch writes and discard writes; porcelain path prefix | `made-app::worktree` over `made-remote::git` | source-control view, commit list, diff view, branch switcher |
 
 `made-explorer` receives an already-validated canonical path plus a generation token, not an app-owned `WorkspaceRoot`. `made-app` keeps the richer root/source/display model.
 

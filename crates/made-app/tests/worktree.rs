@@ -1441,7 +1441,7 @@ mod diff_reads {
             GitCommand::DiffWorkingTree,
             GitCommand::DiffUntracked,
         ];
-        assert_eq!(GitCommand::ALL.len(), 25);
+        assert_eq!(GitCommand::ALL.len(), 31);
         assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
         for command in diffs {
             assert!(is_read_only_git_args(command.args()), "{}", command.label());
@@ -1465,7 +1465,9 @@ mod diff_reads {
                     "remote",
                     "ls-files",
                     "restore",
-                    "cat-file"
+                    "cat-file",
+                    "show-ref",
+                    "diff-tree"
                 ]
                 .contains(&verb),
                 "{args:?}"

@@ -81,6 +81,72 @@ const DIFF_UNTRACKED_ARGS: &[&str] = &[
     "--",
     "/dev/null",
 ];
+// One file as a commit changed it, and one file on disk against a commit. The
+// commits (full object ids or the empty tree, never text of a user) follow the
+// template as operands, then `--` and the literal file path.
+const DIFF_COMMITS_ARGS: &[&str] = &[
+    "diff",
+    "-M",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=3",
+    "--ignore-submodules=dirty",
+    "--submodule=short",
+];
+const DIFF_COMMIT_WORKING_TREE_ARGS: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=3",
+    "--ignore-submodules=dirty",
+    "--submodule=short",
+];
+// Commit list: everything reachable from `HEAD`, the branches, the
+// remote-tracking branches and the tags already in the repository; nothing is
+// fetched. `HEAD` of a branch without commits is ignored. The reference
+// patterns beat `log.excludeDecoration`. A record is six NUL-terminated
+// fields. `--max-count=<n>` and `--` follow.
+const COMMIT_LOG_ARGS: &[&str] = &[
+    "log",
+    "-z",
+    "--topo-order",
+    "--encoding=UTF-8",
+    "--no-show-signature",
+    "--no-color",
+    "--decorate=full",
+    "--decorate-refs=HEAD",
+    "--decorate-refs=refs/heads/",
+    "--decorate-refs=refs/remotes/",
+    "--decorate-refs=refs/tags/",
+    "--format=%H%x00%P%x00%an%x00%ai%x00%D%x00%s",
+    "--ignore-missing",
+    "HEAD",
+    "--branches",
+    "--remotes",
+    "--tags",
+];
+// Every reference and `HEAD` with its object id. Exits 1 when there is none.
+const REFERENCES_ARGS: &[&str] = &["show-ref", "--head"];
+// The files that differ between two trees, as raw NUL-terminated records with
+// renames found. Plumbing: user interface settings do not apply. The two trees
+// and `--` follow.
+const COMMIT_FILES_ARGS: &[&str] = &[
+    "diff-tree",
+    "-r",
+    "-z",
+    "-M",
+    "--raw",
+    "--no-ext-diff",
+    "--ignore-submodules=dirty",
+];
+// The current folder relative to the top level, ending in `/`; empty there.
+const PATH_PREFIX_ARGS: &[&str] = &["rev-parse", "--show-prefix"];
 // Branch list: local heads and remote-tracking refs with the symbolic target
 // of a symbolic ref (a remote's `HEAD`) and each branch's upstream. Reads only
 // refs already in the repository; nothing is fetched. A record is
@@ -359,6 +425,12 @@ pub const READ_ONLY_GIT_ARGUMENTS: &[&[&str]] = &[
     RESTORE_USAGE_ARGS,
     OBJECT_CHECK_ARGS,
     OBJECT_CONTENT_ARGS,
+    DIFF_COMMITS_ARGS,
+    DIFF_COMMIT_WORKING_TREE_ARGS,
+    COMMIT_LOG_ARGS,
+    REFERENCES_ARGS,
+    COMMIT_FILES_ARGS,
+    PATH_PREFIX_ARGS,
 ];
 
 /// Read-only git command surface.
@@ -449,11 +521,29 @@ pub enum GitCommand {
     /// `cat-file blob`: the raw content of the one file object whose validated
     /// id follows.
     ObjectContent,
+    /// `diff -M ...`: one file between two commits. Run through
+    /// [`GitRunner::read_diff`], which appends the commit ids, `--` and the
+    /// file.
+    DiffCommits,
+    /// `diff ...`: the working-tree file against one commit, appended with `--`
+    /// and the file by [`GitRunner::read_diff`].
+    /// Follows the filter-driver rules of [`Self::Status`].
+    DiffCommitWorkingTree,
+    /// `log -z --topo-order ... HEAD --branches --remotes --tags`: the commit
+    /// list. Run through [`GitRunner::read_history`].
+    CommitLog,
+    /// `show-ref --head`: every reference with its object id.
+    References,
+    /// `diff-tree -r -z -M --raw`: the files a commit changed. Run through
+    /// [`GitRunner::read_history`].
+    CommitFiles,
+    /// `rev-parse --show-prefix`: the folder relative to the top level.
+    PathPrefix,
 }
 
 impl GitCommand {
     /// Every command the module can run.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 31] = [
         Self::ShowToplevel,
         Self::Branch,
         Self::GitDir,
@@ -479,6 +569,12 @@ impl GitCommand {
         Self::RestoreUsage,
         Self::ObjectCheck,
         Self::ObjectContent,
+        Self::DiffCommits,
+        Self::DiffCommitWorkingTree,
+        Self::CommitLog,
+        Self::References,
+        Self::CommitFiles,
+        Self::PathPrefix,
     ];
 
     /// Fixed argument vector for this command.
@@ -509,6 +605,12 @@ impl GitCommand {
             Self::RestoreUsage => RESTORE_USAGE_ARGS,
             Self::ObjectCheck => OBJECT_CHECK_ARGS,
             Self::ObjectContent => OBJECT_CONTENT_ARGS,
+            Self::DiffCommits => DIFF_COMMITS_ARGS,
+            Self::DiffCommitWorkingTree => DIFF_COMMIT_WORKING_TREE_ARGS,
+            Self::CommitLog => COMMIT_LOG_ARGS,
+            Self::References => REFERENCES_ARGS,
+            Self::CommitFiles => COMMIT_FILES_ARGS,
+            Self::PathPrefix => PATH_PREFIX_ARGS,
         }
     }
 
@@ -530,7 +632,11 @@ impl GitCommand {
     pub(crate) const fn compares_working_tree(self) -> bool {
         matches!(
             self,
-            Self::Status | Self::DiffWorkingTree | Self::DiffUntracked | Self::RecoverStatus
+            Self::Status
+                | Self::DiffWorkingTree
+                | Self::DiffUntracked
+                | Self::DiffCommitWorkingTree
+                | Self::RecoverStatus
         )
     }
 
@@ -562,6 +668,12 @@ impl GitCommand {
             Self::RestoreUsage => "restore-usage",
             Self::ObjectCheck => "object-check",
             Self::ObjectContent => "object-content",
+            Self::DiffCommits => "diff-commits",
+            Self::DiffCommitWorkingTree => "diff-commit-working-tree",
+            Self::CommitLog => "commit-log",
+            Self::References => "references",
+            Self::CommitFiles => "commit-files",
+            Self::PathPrefix => "path-prefix",
         }
     }
 }
@@ -2422,7 +2534,9 @@ pub const COPY_LETTER: char = 'P';
 /// Kind of change used by folder dots and row color.
 ///
 /// Declaration order is the tooltip order for a mixed folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum ChangeKind {
     /// Untracked path or staged addition.
     New,
@@ -2707,7 +2821,7 @@ pub fn parse_porcelain_v1_z(output: impl AsRef<[u8]>) -> Vec<PorcelainRecord> {
 }
 /// The path git named by `bytes`: exactly that name where the host's names can
 /// hold it, otherwise a readable stand-in that names no file.
-fn shown_path(bytes: &[u8]) -> PathBuf {
+pub(crate) fn shown_path(bytes: &[u8]) -> PathBuf {
     made_platform::os_string_from_bytes(bytes)
         .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned().into())
         .into()

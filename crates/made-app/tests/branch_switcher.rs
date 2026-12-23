@@ -203,10 +203,12 @@ impl GitPane {
 }
 
 /// The painted vertical position of the first text equal to `needle`.
+/// The list hangs over the pane, so its text is painted after the header's and
+/// the commit labels'.
 fn y_of(output: &egui::FullOutput, needle: &str) -> f32 {
     positions(output)
         .into_iter()
-        .find(|(text, _)| text == needle)
+        .rfind(|(text, _)| text == needle)
         .unwrap_or_else(|| panic!("{needle} is painted"))
         .1
         .y
@@ -1347,6 +1349,10 @@ fn the_list_offers_only_switch_create_and_delete() {
     let output = pane.settle();
 
     for (label, _) in positions(&output) {
+        // The title of the commit list, which only reads.
+        if label == "COMMITS" {
+            continue;
+        }
         let label = label.to_lowercase();
         for banned in [
             "fetch", "pull", "push", "force", "stash", "reset", "merge", "rebase", "commit",

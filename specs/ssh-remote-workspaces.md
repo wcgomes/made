@@ -957,3 +957,21 @@ Remote Antigravity CLI on a saved SSH server MUST mirror the local contract. `PR
 - Given `tests/ssh/parity.py` runs with a fixture `agy` binary over a loopback `sshd`
 - When the Antigravity CLI parity scenarios execute
 - Then detection, 18-artifact staging/update replacement, install idempotence, direct launch, metadata-only event relay, ownership isolation, clean exit to shell, and teardown with zero orphan processes all pass
+
+### Requirement: Remote commit history (SSH-15)
+`Commit history section`, `Commit graph`, `Commit files`, `Commit file view` and `Commit history reads` MUST apply to remote workspaces, read on the server for the selected remote root only, as part of the closed operation surface of SSH-04. With a companion helper that does not support them, the section MUST show `Commit history unavailable` with the program-neutral reason, no such request MUST be sent, and the rest of the git view MUST keep working. After a lost connection the last list MUST stay and MUST be read again after the reconnect. A history read not answered within the client's bound counts as failed under `When the commit list is read`, and a commit file's diff follows the rest rules of SSH-04. A slow history read MUST NOT delay the terminal.
+
+#### Scenario: Same history over SSH
+- Given one repository opened locally and over SSH
+- When the user lists commits, expands one and opens a file in each view
+- Then both show the same rows, files and content
+
+#### Scenario: Older helper
+- Given a server whose helper predates commit history
+- When the git view shows
+- Then the section shows the reason, and changes, diffs and branches work as before
+
+#### Scenario: Connection lost
+- Given a shown list with an expanded commit over SSH
+- When the connection drops, a commit is made on the server, and the connection returns
+- Then the list stays while disconnected, and shows the new commit after the reconnect with the commit still expanded
