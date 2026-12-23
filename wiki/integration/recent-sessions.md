@@ -1,6 +1,6 @@
 # Recent Sessions
 
-The Open workspace screen lists the sessions of the detected agent CLIs of the selected host and resumes one in its folder. Contract: `Open Workspace Recent Sessions`, `Open Workspace Session Resume` and `Session list reading boundary` in the [change spec](../../specs/changes/open-workspace-recent-sessions/spec.md); probed store formats are in its [tasks](../../specs/changes/open-workspace-recent-sessions/tasks.md).
+The Open workspace screen lists the sessions of the detected agent CLIs of the selected host and resumes one in its folder. Contract: `Open Workspace Recent Sessions`, `Open Workspace Session Resume`, `Open Workspace Session Deletion` and `Session list reading boundary` in the [change spec](../../specs/changes/open-workspace-recent-sessions/spec.md); probed store formats are in its [tasks](../../specs/changes/open-workspace-recent-sessions/tasks.md).
 
 ## Where things are
 
@@ -11,7 +11,7 @@ The Open workspace screen lists the sessions of the detected agent CLIs of the s
 
 - The stores are undocumented internal formats that hold conversations. The user approved reading them for listing metadata only; the readers write nothing. The start of the first prompt appears only as the label of an untitled session.
 - A format change is expected to happen: that program alone reports a failure and the others stay listed.
-- Deleting was first left out and then asked for by the user; archiving stays out, since only Codex has a command for it. Four programs delete with their own command. Claude Code has none, so Made removes the two paths that `deleteSession` of Anthropic's Agent SDK removes, and nothing more.
+- Deleting was first left out and then asked for by the user; archiving stays out, since only Codex has a command for it. Four programs delete with their own command. Claude Code has none, so Made removes the two paths that `deleteSession` of Anthropic's Agent SDK removes, and nothing more, but the conversation file last: it is what lists the session, so a deletion cut short can be repeated.
 
 ## Constraints learned
 

@@ -1552,35 +1552,52 @@ fn conversations_never_surface_and_stores_stay_as_they_were() {
 
 // Deleting.
 
+/// Identifiers of the shape Claude Code and Codex use.
+const ONE: &str = "00000000-0000-4000-8000-000000000001";
+const TWO: &str = "00000000-0000-4000-8000-000000000002";
+
 #[test]
 fn claude_deletes_one_conversation_and_its_folder_alone() {
     let host = Host::new();
     let work = host.work();
-    for id in ["gone", "kept"] {
+    for id in [ONE, TWO] {
         host.claude(id, 1, &[user(&work, 1, "prompt", json!({}))]);
         let data = host.claude_file(id).with_extension("").join("subagents");
         fs::create_dir_all(&data).unwrap();
         fs::write(data.join("agent.jsonl"), "{}").unwrap();
     }
     // The same session under another project folder, as after a move.
-    let copy = host.claude_root().join("projects/-moved/gone.jsonl");
+    let copy = host
+        .claude_root()
+        .join(format!("projects/-moved/{ONE}.jsonl"));
     write_lines(&copy, 0, &[user(&work, 1, "prompt", json!({}))]);
-    fs::write(host.claude_root().join("projects/-moved/gone.txt"), "x").unwrap();
+    fs::write(
+        host.claude_root()
+            .join(format!("projects/-moved/{ONE}.txt")),
+        "x",
+    )
+    .unwrap();
     let mut expected = files(&host.home);
     expected.retain(|path, _| {
         *path != copy
-            && *path != host.claude_file("gone")
-            && !path.starts_with(host.claude_file("gone").with_extension(""))
+            && *path != host.claude_file(ONE)
+            && !path.starts_with(host.claude_file(ONE).with_extension(""))
     });
 
     let delete = |id: &str| delete_session(Claude, id, None, &host.environment());
-    assert_eq!(delete("gone"), SessionDeletion::Deleted);
+    assert_eq!(delete(ONE), SessionDeletion::Deleted);
     assert_eq!(files(&host.home), expected);
-    assert!(!host.claude_file("gone").with_extension("").exists());
-    assert_eq!(host.ids(Claude), ["kept"]);
+    assert!(!host.claude_file(ONE).with_extension("").exists());
+    assert_eq!(host.ids(Claude), [TWO]);
 
-    assert_eq!(delete("gone"), SessionDeletion::Failed, "nothing is left");
-    for id in HOSTILE_IDS {
+    assert_eq!(delete(ONE), SessionDeletion::Failed, "nothing is left");
+    // A stray file does not make a project's own folder a session.
+    host.claude("memory", 1, &[user(&work, 1, "prompt", json!({}))]);
+    let memory = host.claude_file("memory").with_extension("");
+    fs::create_dir_all(&memory).unwrap();
+    fs::write(memory.join("notes.md"), "x").unwrap();
+    let expected = files(&host.home);
+    for id in HOSTILE_IDS.into_iter().chain(["memory"]) {
         assert_eq!(delete(id), SessionDeletion::Failed, "{id:?}");
     }
     assert_eq!(files(&host.home), expected);
@@ -1590,23 +1607,64 @@ fn claude_deletes_one_conversation_and_its_folder_alone() {
 #[test]
 fn a_deletion_never_follows_a_link() {
     use std::os::unix::fs::symlink;
+    const LINKED: &str = "00000000-0000-4000-8000-000000000003";
+    const INSIDE: &str = "00000000-0000-4000-8000-000000000004";
     let host = Host::new();
     let outside = host.root.join("outside");
+    // Beside the projects, still in the program's own folder.
+    let inside = host.claude_root().join("keep");
     fs::create_dir_all(outside.join("data")).unwrap();
-    for file in ["linked.jsonl", "file.jsonl", "data/keep"] {
+    fs::create_dir_all(&inside).unwrap();
+    for file in [&format!("{LINKED}.jsonl"), "file.jsonl", "data/keep"] {
         fs::write(outside.join(file), "x").unwrap();
     }
-    host.claude("folder", 1, &[user(&host.work(), 1, "p", json!({}))]);
+    fs::write(inside.join(format!("{INSIDE}.jsonl")), "x").unwrap();
+    host.claude(ONE, 1, &[user(&host.work(), 1, "p", json!({}))]);
     let project = host.claude_root().join("projects");
-    symlink(outside.join("data"), project.join("-work/folder")).unwrap();
-    symlink(outside.join("file.jsonl"), project.join("-work/file.jsonl")).unwrap();
+    symlink(outside.join("data"), project.join(format!("-work/{ONE}"))).unwrap();
+    symlink(
+        outside.join("file.jsonl"),
+        project.join(format!("-work/{TWO}.jsonl")),
+    )
+    .unwrap();
     symlink(&outside, project.join("-linked")).unwrap();
-    let before = files(&outside);
+    symlink(&inside, project.join("-inside")).unwrap();
+    let before = (files(&outside), files(&inside));
     let delete = |id: &str| delete_session(Claude, id, None, &host.environment());
-    assert_eq!(delete("linked"), SessionDeletion::Failed);
-    assert_eq!(delete("file"), SessionDeletion::Failed);
-    assert_eq!(delete("folder"), SessionDeletion::Deleted);
-    assert_eq!(files(&outside), before);
+    assert_eq!(delete(LINKED), SessionDeletion::Failed);
+    assert_eq!(delete(INSIDE), SessionDeletion::Failed);
+    assert_eq!(delete(TWO), SessionDeletion::Failed);
+    assert_eq!(delete(ONE), SessionDeletion::Deleted);
+    assert_eq!((files(&outside), files(&inside)), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_claude_deletion_that_removes_a_part_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = Host::new();
+    let work = host.work();
+    host.claude(ONE, 1, &[user(&work, 1, "prompt", json!({}))]);
+    let locked = host.claude_root().join("projects/-locked");
+    write_lines(
+        &locked.join(format!("{ONE}.jsonl")),
+        0,
+        &[user(&work, 1, "prompt", json!({}))],
+    );
+    let mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o555);
+    if fs::write(locked.join("probe"), "").is_ok() {
+        // Root ignores the mode, so nothing can be made to fail.
+        mode(0o755);
+        return;
+    }
+    let delete = || delete_session(Claude, ONE, None, &host.environment());
+    let (first, second) = (delete(), delete());
+    mode(0o755);
+    assert_eq!(first, SessionDeletion::Incomplete, "one copy is gone");
+    assert_eq!(second, SessionDeletion::Failed, "nothing more was removed");
+    assert_eq!(host.ids(Claude), [ONE], "it is still listed");
+    assert_eq!(delete(), SessionDeletion::Deleted);
 }
 
 #[cfg(unix)]
@@ -1628,19 +1686,21 @@ fn the_other_programs_run_their_own_deletion() {
     environment.set("PATH", "/usr/bin:/bin");
     environment.set("GIVEN", "yes");
     let cases = [
-        (Antigravity, "4|conversations clean --yes one"),
-        (Codex, "3|delete --force one"),
-        (Grok, "3|sessions delete one"),
-        (OpenCode, "3|session delete one"),
+        (Antigravity, "4|conversations clean --yes ID"),
+        (Codex, "3|delete --force ID"),
+        (Grok, "3|sessions delete ID"),
+        (OpenCode, "3|session delete ID"),
     ];
     let home = fs::canonicalize(&host.home).unwrap();
     let mut expected = String::new();
     for (each, arguments) in cases {
-        let outcome = delete_session(each, "one", Some(&program), &environment);
+        let outcome = delete_session(each, ONE, Some(&program), &environment);
         assert_eq!(outcome, SessionDeletion::Deleted, "{each:?}");
+        let arguments = arguments.replace("ID", ONE);
         expected += &format!("{}|{arguments}|yes|/usr/bin:/bin\n", home.display());
     }
-    for id in HOSTILE_IDS {
+    // Codex would take a word for a session's title.
+    for id in HOSTILE_IDS.into_iter().chain(["title"]) {
         assert_eq!(
             delete_session(Codex, id, Some(&program), &environment),
             SessionDeletion::Failed
@@ -1652,12 +1712,12 @@ fn the_other_programs_run_their_own_deletion() {
     );
     script(1);
     assert_eq!(
-        delete_session(Codex, "one", Some(&program), &environment),
+        delete_session(Codex, ONE, Some(&program), &environment),
         SessionDeletion::Failed
     );
     for missing in [None, Some(host.root.join("absent"))] {
         assert_eq!(
-            delete_session(Codex, "one", missing.as_deref(), &environment),
+            delete_session(Codex, ONE, missing.as_deref(), &environment),
             SessionDeletion::ProgramMissing
         );
     }

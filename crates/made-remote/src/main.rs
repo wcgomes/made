@@ -580,9 +580,25 @@ fn browse(
     input: &mut impl Read,
     output: impl io::Write + Send + 'static,
 ) -> io::Result<()> {
+    let deleting_session = Arc::new(AtomicBool::new(false));
+    let result = serve_browse(open, input, output, &deleting_session);
+    // This process carries a confirmed deletion to its end, which has a limit
+    // of its own, even when the grant ends first.
+    let deadline = Instant::now() + sessions::DELETE_DEADLINE + Duration::from_secs(1);
+    while deleting_session.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    result
+}
+
+fn serve_browse(
+    open: &BrowseEnvelope,
+    input: &mut impl Read,
+    output: impl io::Write + Send + 'static,
+    deleting_session: &Arc<AtomicBool>,
+) -> io::Result<()> {
     let output = &BrowseOutput::new(output);
     let reading_sessions = Arc::new(AtomicBool::new(false));
-    let deleting_session = Arc::new(AtomicBool::new(false));
     open.validate_request().map_err(|_| fail())?;
     if open.operation != BrowseOperation::BrowseOpen {
         return Err(fail());
@@ -629,7 +645,7 @@ fn browse(
             }
             BrowseOperation::BrowseSessionDelete { program, id } => {
                 let (program, id) = (*program, id.clone());
-                match answer_beside(output, &request, &deleting_session, move || {
+                match answer_beside(output, &request, deleting_session, move || {
                     vec![browse_session_delete(program, id)]
                 }) {
                     Ok(()) => continue,

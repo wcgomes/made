@@ -6177,6 +6177,14 @@ impl RemoteBrowse {
         )
     }
 
+    /// Whether the answer to a session deletion is still to come.
+    pub fn is_deleting_session(&self) -> bool {
+        self.pending
+            .iter()
+            .chain(&self.queued)
+            .any(|pending| matches!(pending.purpose, BrowsePurpose::DeleteSession(..)))
+    }
+
     /// Delete session `id` of `program`, which the user confirmed. The server
     /// answers it beside the other requests.
     pub fn delete_session(

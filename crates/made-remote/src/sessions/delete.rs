@@ -23,7 +23,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(25);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionDeletion {
     Deleted,
-    /// The session is gone, but some of its data could not be removed.
+    /// Some of the session was deleted and some could not be removed.
     Incomplete,
     /// The program was not found; nothing was deleted.
     ProgramMissing,
@@ -33,11 +33,29 @@ pub enum SessionDeletion {
     NoAnswer,
 }
 
+/// Whether `id` can only name one session of `program`. Codex and Claude Code
+/// name theirs by UUID; another word could be a session's title, or a folder
+/// that belongs to no session.
+fn names_one_session(program: SessionProgram, id: &str) -> bool {
+    let uuid = || {
+        id.len() == 36
+            && id.bytes().enumerate().all(|(at, byte)| match at {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            })
+    };
+    valid_session_id(id)
+        && match program {
+            SessionProgram::Claude | SessionProgram::Codex => uuid(),
+            SessionProgram::Antigravity | SessionProgram::Grok | SessionProgram::OpenCode => true,
+        }
+}
+
 /// The arguments that make `program` delete session `id` without asking again.
 /// `None` for a program without such a command and for an identifier that must
 /// not reach a command line.
 fn delete_arguments(program: SessionProgram, id: &str) -> Option<Vec<OsString>> {
-    if !valid_session_id(id) {
+    if !names_one_session(program, id) {
         return None;
     }
     let options: &[&str] = match program {
@@ -70,7 +88,7 @@ fn delete_session_within(
     environment: &Environment,
     limit: Duration,
 ) -> SessionDeletion {
-    let Some(home) = home_directory(environment).filter(|_| valid_session_id(id)) else {
+    let Some(home) = home_directory(environment).filter(|_| names_one_session(program, id)) else {
         return SessionDeletion::Failed;
     };
     let deadline = Instant::now() + limit;
@@ -132,7 +150,8 @@ fn delete_session_within(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -148,7 +167,7 @@ mod tests {
         let started = Instant::now();
         let outcome = delete_session_within(
             SessionProgram::Codex,
-            "one",
+            "00000000-0000-4000-8000-000000000001",
             Some(&program),
             &environment,
             Duration::from_millis(300),

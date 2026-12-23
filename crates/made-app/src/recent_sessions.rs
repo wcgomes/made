@@ -613,14 +613,14 @@ pub(crate) fn deletion_problem(label: &str, outcome: SessionDeletion) -> Option<
     Some(match outcome {
         SessionDeletion::Deleted => return None,
         SessionDeletion::Incomplete => {
-            "The session was deleted, but some of its data could not be removed.".to_owned()
+            "The session was only partly deleted: some of its data could not be removed.".to_owned()
         }
         SessionDeletion::ProgramMissing => {
             format!("Session not deleted: {label} was not found.")
         }
         SessionDeletion::Failed => format!("Session not deleted: {label} could not delete it."),
         SessionDeletion::NoAnswer => {
-            format!("{label} did not say in time whether it deleted the session.")
+            format!("It is not known whether {label} deleted the session: no answer came.")
         }
     })
 }

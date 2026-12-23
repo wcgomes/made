@@ -34,7 +34,7 @@ Made only makes outbound network requests in the following cases:
 - To list your recent sessions, the Open workspace screen reads the session stores that Antigravity CLI, Claude Code, Codex, Grok Build and OpenCode keep for your user, and only those of the agents found on the selected host.
   - It takes each session's identifier, title, folder, branch, times, and archived or subagent markers. For a session without a title it takes the short label the agent itself would show, which can be the start of your first prompt. Everything else in those stores is discarded as it is read.
   - Made deletes a session only when you confirm it on its row. It then runs that agent's own delete command, or, for Claude Code, which has none, removes that session's conversation file and data folder. This cannot be undone.
-  - Stores are read when the screen opens, when you change host or press Refresh, and never changed. The list stays in memory while the screen is open and is not written to disk or logs.
+  - Stores are read when the screen opens, when you change host or press Refresh, and after a deletion. Reading never changes them. The list stays in memory while the screen is open and is not written to disk or logs.
   - For an SSH host, Made's helper reads the stores on that server and the list travels only over that SSH connection.
 - Optional third-party CLI agents (such as Antigravity CLI, Claude Code, Grok Build, and OpenCode) are run inside your terminal and are governed by their own privacy policies.
 

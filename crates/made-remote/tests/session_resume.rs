@@ -485,3 +485,46 @@ fn a_confirmed_session_is_deleted_beside_browsing() {
     );
     assert_eq!(host.starts().len(), 1, "claude was not run");
 }
+
+#[test]
+fn a_running_deletion_outlives_its_grant() {
+    for close in [true, false] {
+        let host = Host::new(&[]);
+        let codex = host.home.join("bin/codex");
+        fs::write(
+            &codex,
+            "#!/bin/sh\n: > \"$HOME/begun\"\nwhile [ ! -e \"$HOME/go\" ]; do sleep 0.05; done\necho end >> \"$HOME/starts\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut grant = Grant::open(&host);
+        grant.send(BrowseOperation::BrowseSessionDelete {
+            program: SessionProgram::Codex,
+            id: SESSION.to_owned(),
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !host.home.join("begun").exists() {
+            assert!(std::time::Instant::now() < deadline, "it starts");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if close {
+            grant.send(BrowseOperation::BrowseClose);
+            assert_eq!(grant.reply().operation, BrowseOperation::BrowseClosed);
+        }
+        let Grant {
+            mut child,
+            stdin,
+            stdout,
+            ..
+        } = grant;
+        drop((stdin, stdout));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(child.try_wait().unwrap().is_none(), "it left the deletion");
+        fs::write(host.home.join("go"), "").unwrap();
+        while child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "it ends");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(host.starts(), ["end"]);
+    }
+}

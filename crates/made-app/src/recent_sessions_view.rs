@@ -90,10 +90,7 @@ pub(crate) fn sessions_side_ui(
     let host = model
         .open_workspace()
         .map(crate::open_workspace::OpenWorkspace::selected_host);
-    let mut delete = model
-        .session_delete()
-        .map(std::mem::take)
-        .unwrap_or_default();
+    let mut delete = std::mem::take(model.session_delete());
     if let Some(sessions) = model.screen_sessions_mut() {
         let running = host.and_then(|host| {
             (0..sessions.len()).find(|index| {
@@ -117,9 +114,7 @@ pub(crate) fn sessions_side_ui(
             &mut output,
         );
     }
-    if let Some(slot) = model.session_delete() {
-        *slot = delete;
-    }
+    *model.session_delete() = delete;
     output
 }
 
@@ -370,6 +365,8 @@ fn list_ui(
     output: &mut SessionsOutput,
 ) {
     if sessions.is_empty() || rect.height() < 1.0 {
+        // No list to give the keyboard back to, now or later.
+        states.delete.restore_focus = false;
         return;
     }
     let row_height = session_row_height(layout.compact);

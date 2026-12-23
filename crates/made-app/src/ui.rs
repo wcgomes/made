@@ -685,7 +685,7 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
     // Brand row controls last: Close ends the Tab order.
     brand_row_ui(ui, layout, brand, pad_x, switch, &mut command);
 
-    screen_keyboard(model, ui, folder_shown, &mut command);
+    screen_keyboard(model, ui, (folder_shown, sessions_shown), &mut command);
     apply_screen_command(model, ui, command);
 }
 
@@ -3072,7 +3072,7 @@ fn launch_button_ui(
 fn screen_keyboard(
     model: &AppModel,
     ui: &mut Ui,
-    folder_shown: bool,
+    (folder_shown, sessions_shown): (bool, bool),
     command: &mut Option<ScreenCommand>,
 ) {
     let ctx = ui.ctx().clone();
@@ -3136,7 +3136,7 @@ fn screen_keyboard(
             {
                 // Escape on a dismiss control closes only its notice.
                 *command = Some(dismiss.command());
-            } else if model.screen_session_confirming() {
+            } else if sessions_shown && model.screen_session_confirming() {
                 *command = Some(ScreenCommand::AnswerDeleteSession(false));
             } else if folder_shown && model.screen_worktree_confirming().is_some() {
                 *command = Some(ScreenCommand::AnswerDeleteWorktree(false));
@@ -9722,7 +9722,9 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(raw, |ui| screen_keyboard(&model, ui, true, command));
+            let mut output = ctx.run_ui(raw, |ui| {
+                screen_keyboard(&model, ui, (true, false), command)
+            });
             output.textures_delta.clear();
         };
         // Another action owns this Enter: it is not replaced by a launch.

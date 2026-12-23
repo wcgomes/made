@@ -20667,6 +20667,13 @@ mod recent_sessions {
             assert!(check.right() <= cancel.left() && row.contains_rect(check.union(cancel)));
             assert_eq!(focused(&headless), Some(session_confirm_id("confirm")));
 
+            // Neither does Enter with the keyboard back on the list.
+            headless.focus(session_list_id());
+            headless.press_key(egui::Key::Enter);
+            headless.render();
+            assert!(headless.model.screen_session_confirming());
+            assert_eq!(headless.model.workspace_count(), 0);
+
             // The x and Escape give the keyboard back, and the screen stays.
             headless.click(session_confirm_id("cancel"));
             headless.render();
@@ -20698,6 +20705,53 @@ mod recent_sessions {
             assert_eq!(headless.model.screen_launch_error(), None);
             assert_eq!(headless.model.workspace_count(), 0);
         }
+    }
+
+    #[test]
+    fn the_last_match_deleted_leaves_the_keyboard_to_the_filter() {
+        if isolated("recent_sessions::the_last_match_deleted_leaves_the_keyboard_to_the_filter") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut headless = screen(temp.path(), SIZES[0], five());
+        let filter = |headless: &mut Headless, text: &str| {
+            let sessions = headless.model.screen_sessions_mut().unwrap();
+            sessions.set_filter(text);
+        };
+        filter(&mut headless, "bravo");
+        headless.render();
+        assert!(headless.model.screen_ask_delete_session(0));
+        headless.model.screen_answer_delete_session(true);
+        headless.render();
+        headless.render();
+        headless.focus(session_filter_id());
+        filter(&mut headless, "");
+        headless.render();
+        headless.render();
+        assert_eq!(headless.model.screen_sessions().unwrap().len(), 4);
+        assert_eq!(focused(&headless), Some(session_filter_id()));
+    }
+
+    #[test]
+    fn escape_ignores_a_question_on_the_side_that_is_hidden() {
+        if isolated("recent_sessions::escape_ignores_a_question_on_the_side_that_is_hidden") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut headless = screen(temp.path(), (720.0, 480.0), five());
+        open_workspace(&mut headless.model, temp.path());
+        headless.model.begin_new_workspace();
+        headless.render();
+        headless.model.screen_show_sessions(true);
+        headless.render();
+        assert!(headless.model.screen_ask_delete_session(1));
+        headless.render();
+        headless.model.screen_show_sessions(false);
+        headless.render();
+        headless.escape_down();
+        headless.render();
+        assert!(!headless.model.is_picker(), "Escape closes the screen");
+        assert!(!headless.model.screen_session_confirming());
     }
 
     #[test]

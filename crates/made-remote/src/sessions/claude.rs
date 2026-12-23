@@ -202,10 +202,11 @@ pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure
     Ok(found)
 }
 
-/// Remove session `id`: its conversation file and then the folder of the same
-/// name beside it, in every project folder that holds that file. This is what
+/// Remove session `id`: the folder of its name and the conversation file beside
+/// it, in every project folder that holds that file. These are what
 /// `deleteSession` of Anthropic's Agent SDK removes, as Claude Code has no
-/// command for it. A link is neither followed nor counted as the session.
+/// command for it. The file, which lists the session, goes last, so that a
+/// removal cut short can be asked for again. No link is followed or removed.
 pub(super) fn delete(context: &ReadContext, id: &str) -> SessionDeletion {
     let Ok(Some(root)) = data_root(&context.data_directory("CLAUDE_CONFIG_DIR", ".claude")) else {
         return SessionDeletion::Failed;
@@ -213,33 +214,31 @@ pub(super) fn delete(context: &ReadContext, id: &str) -> SessionDeletion {
     let Ok(projects) = confined(&root, &root.join("projects")).and_then(fs::read_dir) else {
         return SessionDeletion::Failed;
     };
-    let mut found = false;
-    let mut kept = false;
+    let mut removed = false;
     let mut left = false;
     for project in projects.flatten() {
-        let Ok(project) = confined(&root, &project.path()) else {
+        if !project.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
-        };
-        let conversation = project.join(format!("{id}.jsonl"));
+        }
+        let conversation = project.path().join(format!("{id}.jsonl"));
         if !fs::symlink_metadata(&conversation).is_ok_and(|at| at.is_file()) {
             continue;
         }
-        found = true;
-        if fs::remove_file(&conversation).is_err() {
-            kept = true;
-            continue;
-        }
-        let data = project.join(id);
+        let data = project.path().join(id);
         if fs::symlink_metadata(&data).is_ok_and(|at| at.is_dir()) {
+            // A failure may come after part of it is gone.
+            removed = true;
             left |= fs::remove_dir_all(&data).is_err();
         }
+        match fs::remove_file(&conversation) {
+            Ok(()) => removed = true,
+            Err(_) => left = true,
+        }
     }
-    if !found || kept {
-        SessionDeletion::Failed
-    } else if left {
-        SessionDeletion::Incomplete
-    } else {
-        SessionDeletion::Deleted
+    match (removed, left) {
+        (true, false) => SessionDeletion::Deleted,
+        (true, true) => SessionDeletion::Incomplete,
+        (false, _) => SessionDeletion::Failed,
     }
 }
 
