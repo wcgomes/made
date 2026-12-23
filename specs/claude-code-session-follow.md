@@ -400,7 +400,7 @@ A background session opened from Claude Code's agent view runs under Claude Code
 
 ### Requirement: Claude Code tab presentation
 
-While OpenCode is not active in a tab and Claude Code is present there, the tab MUST use the Claude Code program label of `Brand and Workspace Tabs` (the hook-derived sanitized session title, else `Claude Code`) and paint the Claude Code mark in its 16px leading icon slot, even before any session or status exists, and Grok Build presentation MUST yield to it. The Claude Code mark MUST be the official Claude Code mark, shipped as an app asset and painted at 16px in its official colors with the same treatment as the official Grok mark, without redrawing or tinting, and it MUST be the same asset the `+` menu row paints. The tab MUST paint one status dot per lineage of live owned Claude Code sessions, or exactly one dot when Claude Code is present with a protocol status and no live owned session, where a session that runs under another live owned session of the tab (its process descends from that session's process, such as a `claude -p` Claude Code starts, or the forked session and spare session of the daemon Claude Code continues a conversation in) belongs to that session's lineage and shares its dot, using the same size, placement, cap of eight, pulse, colors, tooltip summary and accessible-name summary as OpenCode session dots. A dot's status MUST be the tab's protocol status when one is set, applied to the lineage of the tab's most recent live owned session, otherwise the most urgent hook-derived status (attention, then busy, then idle) among the lineage's sessions, leaving out a session after which a session running under it was active (the conversation moved on, as from the client Claude Code leaves behind when its daemon takes a conversation over), otherwise idle; busy is busy, attention and error are attention, and idle is idle. A finished turn MUST show idle. The tooltip MUST omit the workspace path and MUST be the session title, followed by ` — ` and the session summary when dots exist, where the session title is the first of these that is non-empty: the terminal's window title, which is the title the program in that tab sets for its own terminal and never the OS window title, read only while a Claude Code protocol status is live in that tab; the most recent session title carried by an owned record of the tab's most recent live owned session; `Claude Code`. The window title is untrusted and MUST be sanitized by replacing control characters and newlines with spaces and removing bidirectional and format control characters and truncated to at most 120 characters. The accessible name MUST be `Claude Code`, then ` — ` and the session title when the label shows one, then ` — ` and the session summary when dots exist. When Claude Code is no longer present and no Grok Build presentation applies, the label, tooltip and leading icon MUST return to the shell label, full-path tooltip and terminal glyph, and its dots MUST be removed. If OpenCode is active, the label, leading icon and dots MUST stay OpenCode's even while Claude Code is present. A terminal window title applies only to its own tab: the OS window title MUST always be `Made` and MUST NOT be derived from any tab's terminal title, any status or the workspace.
+While OpenCode is not active in a tab and Claude Code is present there, the tab MUST use the Claude Code program label of `Brand and Workspace Tabs` (the hook-derived sanitized session title, else `Claude Code`) and paint the Claude Code mark in its 16px leading icon slot, even before any session or status exists, and Grok Build presentation MUST yield to it. The Claude Code mark MUST be the official Claude Code mark, shipped as an app asset and painted at 16px in its official colors with the same treatment as the official Grok mark, without redrawing or tinting, and it MUST be the same asset the `+` menu row paints. The tab MUST paint exactly one status dot when it has a live owned Claude Code session or Claude Code is present with a protocol status, for the most urgent status among the lineages of its live owned sessions, or for the protocol status when it has none, where a session that runs under another live owned session of the tab (its process descends from that session's process, such as a `claude -p` Claude Code starts, or the forked session and spare session of the daemon Claude Code continues a conversation in) belongs to that session's lineage, using the same size, placement, pulse, colors, tooltip word and accessible-name word as the OpenCode status dot. A lineage's status MUST be the tab's protocol status when one is set, applied to the lineage of the tab's most recent live owned session, otherwise the most urgent hook-derived status (attention, then busy, then idle) among the lineage's sessions, leaving out a session after which a session running under it was active (the conversation moved on, as from the client Claude Code leaves behind when its daemon takes a conversation over), otherwise idle; busy is busy, attention and error are attention, and idle is idle. A finished turn MUST show idle. The tooltip MUST be as `Workspace tab tooltip` of `specs/made-ui-ux.md` defines, where the session title is the first of these that is non-empty: the terminal's window title, which is the title the program in that tab sets for its own terminal and never the OS window title, read only while a Claude Code protocol status is live in that tab; the most recent session title carried by an owned record of the tab's most recent live owned session; `Claude Code`. The window title is untrusted and MUST be sanitized by replacing control characters and newlines with spaces and removing bidirectional and format control characters and truncated to at most 120 characters. The accessible name MUST be `Claude Code`, then ` — ` and the session title when the label shows one, then ` — ` and the status word when the dot exists. When Claude Code is no longer present and no Grok Build presentation applies, the label, tooltip and leading icon MUST return to the shell label, shell tooltip and terminal glyph, and its dot MUST be removed. If OpenCode is active, the label, leading icon and dot MUST stay OpenCode's even while Claude Code is present. A terminal window title applies only to its own tab: the OS window title MUST always be `Made` and MUST NOT be derived from any tab's terminal title, any status or the workspace.
 
 #### Scenario: OS window title stays Made
 
@@ -418,9 +418,9 @@ While OpenCode is not active in a tab and Claude Code is present there, the tab 
 
 - Given a live owned Claude Code session, a protocol emission with state `working`, and Claude Code setting its window title to `Refactor parser`
 - When the tab is displayed
-- Then it shows one pulsing busy dot, the tooltip is `Refactor parser — Sessions: 1 running`, and the accessible name is `Claude Code — Sessions: 1 running`
+- Then it shows one pulsing busy dot, the tooltip is `Refactor parser — Running`, and the accessible name is `Claude Code — Running`
 
-#### Scenario: Hook-only dots
+#### Scenario: Hook-only dot
 
 - Given a live owned Claude Code session started with `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1`
 - When the user submits a prompt and Claude Code later requests a permission
@@ -454,13 +454,13 @@ While OpenCode is not active in a tab and Claude Code is present there, the tab 
 
 - Given a shell tab branded `Claude Code` with no open Grok session
 - When Claude Code exits and the shell is back at its prompt
-- Then the tab returns to the shell label, full-path tooltip and terminal glyph, and its Claude Code dots are removed
+- Then the tab returns to the shell label, full-path tooltip and terminal glyph, and its Claude Code dot is removed
 
 #### Scenario: Claude Code outranks Grok presentation
 
-- Given a shell tab with two open Grok sessions showing `Grok Build` and Grok dots
+- Given a shell tab with two open Grok sessions showing `Grok Build` and one Grok dot
 - When the user starts Claude Code in that tab and later exits it
-- Then while Claude Code is present the tab shows `Claude Code`, the Claude Code mark and only Claude Code dots, and after it exits the tab returns to `Grok Build`, the official Grok mark and the Grok dots
+- Then while Claude Code is present the tab shows `Claude Code`, the Claude Code mark and only the Claude Code dot, and after it exits the tab returns to `Grok Build`, the official Grok mark and the Grok dot
 
 ### Requirement: Claude Code channel fallback
 
@@ -604,7 +604,7 @@ Made MUST observe Claude Code only through the structured status-protocol emissi
 
 ### Requirement: Existing integrations unchanged
 
-OpenCode and Grok behavior defined by `specs/opencode-session-follow.md` and `specs/grok-session-follow.md` MUST stay unchanged except where this delta states Claude Code precedence: OpenCode launch, launch injection, follow, dots and diagnostics, and Grok launch with its `dashboard` argument, plugin install, inventory, hooks, dots and diagnostics. Directly launched OpenCode and Grok tabs MUST NOT receive Made's Claude Code plugin entry. The only Made output caused by status-protocol sequences from OpenCode, Grok or any other program MUST be the capability reply to a probe, and their other protocol emissions MUST NOT change Made state.
+OpenCode and Grok behavior defined by `specs/opencode-session-follow.md` and `specs/grok-session-follow.md` MUST stay unchanged except where this delta states Claude Code precedence: OpenCode launch, launch injection, follow, dots and diagnostics, and Grok launch, plugin install, inventory, hooks, dots and diagnostics. Directly launched OpenCode and Grok tabs MUST NOT receive Made's Claude Code plugin entry. The only Made output caused by status-protocol sequences from OpenCode, Grok or any other program MUST be the capability reply to a probe, and their other protocol emissions MUST NOT change Made state.
 
 #### Scenario: OpenCode tab unchanged
 
@@ -616,7 +616,7 @@ OpenCode and Grok behavior defined by `specs/opencode-session-follow.md` and `sp
 
 - Given Grok launched from the menu or typed in a shell tab, with no Claude Code present
 - When Grok sessions start, receive prompts, wait on questions and end
-- Then the `dashboard` launch, plugin install, inventory, hook dots, explorer follow, label, mark and diagnostics behave as before this change, and the Grok launch environment has no Made Claude Code plugin entry
+- Then the Grok launch, plugin install, inventory, hook dots, explorer follow, label, mark and diagnostics behave as before this change, and the Grok launch environment has no Made Claude Code plugin entry
 
 #### Scenario: Other programs' protocol emissions
 

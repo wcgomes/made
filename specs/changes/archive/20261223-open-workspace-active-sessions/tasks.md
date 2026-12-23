@@ -86,4 +86,4 @@ pub enum DeletionStart { Inactive, Background, TabClosed }
 - [x] Every scenario of `spec.md` has a passing test; fmt, clippy and the full suite pass.
 
 ## 5. Delivery
-- [ ] 5.1 `PRIVACY.md`, `README.md`, wiki; fresh review (security, data, performance, experience); `verify`; ask before `archive`. (executor: main)
+- [x] 5.1 `PRIVACY.md`, `README.md`, wiki; fresh review (security, data, performance, experience); `verify`; ask before `archive`. (executor: main)

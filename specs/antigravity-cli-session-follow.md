@@ -84,7 +84,7 @@ After local metadata-only `PATH` detection finds `agy`, Made MUST run a one-shot
 - Then `agy` still launches normally and the Antigravity CLI diagnostics row reports hooks unavailable
 
 ### Requirement: Antigravity CLI explorer follow, tab presentation, and diagnostics
-A tab owns an Antigravity CLI hook record only when live process ancestry ties the record's `pids` chain (within 32 hops) to the tab's root pid; records from an external `agy` or a detached `Shared Server` whose ancestry does not reach the tab are ignored (accepted limitation). When `root_conversation_id` is non-empty and differs from `conversation_id`, the session is marked `nested` and joins its root conversation's dot lineage (matching Claude Code's `nested` dot rule). Each live owned session's directory follows its latest hook record's usable directory and feeds the follow coordinator under `Rank(250)` with `FollowPolicy { on_unusable: Reject("Antigravity CLI directory is not usable"), under_session_channel: Retain, under_higher_directory: Retain }`. While OpenCode is not active and Claude Code is not present, an Antigravity CLI tab (live direct launch, live owned hook session, or live `app=antigravity` OSC 7501 status) MUST paint the 16px official colored `antigravity.svg` mark, display the sanitized bounded OSC 7501 `title` (else `Antigravity CLI`), and render one status dot per live owned session lineage (OSC 7501 status wins for the tab's current session lineage; hook fallback otherwise). The revealed About diagnostics MUST show one `Antigravity CLI` row in catalog order (before `Claude Code`, `Grok Build`, and `OpenCode`), and the copied report lines MUST use keys `antigravity status` and `antigravity` (with smoke marker `antigravity=<state>`). The first applicable diagnostics state wins, using these exact sentences and pills (`ANTIGRAVITY_GRACE` = 10 s; remote `waiting for status` uses `live_at_attach && live_session && !protocol_observed && hook_event_age.is_none_or(|age| age < ANTIGRAVITY_GRACE)`):
+A tab owns an Antigravity CLI hook record only when live process ancestry ties the record's `pids` chain (within 32 hops) to the tab's root pid; records from an external `agy` or a detached `Shared Server` whose ancestry does not reach the tab are ignored (accepted limitation). When `root_conversation_id` is non-empty and differs from `conversation_id`, the session is marked `nested` and joins its root conversation's lineage (matching Claude Code's `nested` rule). Each live owned session's directory follows its latest hook record's usable directory and feeds the follow coordinator under `Rank(250)` with `FollowPolicy { on_unusable: Reject("Antigravity CLI directory is not usable"), under_session_channel: Retain, under_higher_directory: Retain }`. While OpenCode is not active and Claude Code is not present, an Antigravity CLI tab (live direct launch, live owned hook session, or live `app=antigravity` OSC 7501 status) MUST paint the 16px official colored `antigravity.svg` mark, display the sanitized bounded OSC 7501 `title` (else `Antigravity CLI`), and render exactly one status dot, for the most urgent status among its live owned session lineages (OSC 7501 status wins for the tab's current session lineage; hook fallback otherwise). The revealed About diagnostics MUST show one `Antigravity CLI` row in catalog order (before `Claude Code`, `Grok Build`, and `OpenCode`), and the copied report lines MUST use keys `antigravity status` and `antigravity` (with smoke marker `antigravity=<state>`). The first applicable diagnostics state wins, using these exact sentences and pills (`ANTIGRAVITY_GRACE` = 10 s; remote `waiting for status` uses `live_at_attach && live_session && !protocol_observed && hook_event_age.is_none_or(|age| age < ANTIGRAVITY_GRACE)`):
 - Checking: `Inactive` — `Checking for Antigravity CLI.`
 - Not on PATH (or explicit catalog without detection): `Inactive` — `Antigravity CLI is not on PATH.`
 - Remote transport down: `Inactive` — `Antigravity CLI remote status unavailable.`
@@ -109,15 +109,15 @@ A tab owns an Antigravity CLI hook record only when live process ancestry ties t
 - When the tab renders
 - Then the leading slot paints `antigravity.svg`, the label is `Fix login`, and the status dot reflects busy
 
-#### Scenario: Nested conversation shares root dot
+#### Scenario: Nested conversation shares root status
 - Given a live owned hook record has `conversation_id: "child-1"` and `root_conversation_id: "root-1"` alongside live owned session `"root-1"`
-- When the tab computes its status dots
-- Then both share one lineage dot
+- When the tab computes its status
+- Then both count as one lineage
 
 #### Scenario: Unowned hook record is ignored
 - Given an `agy` instance running outside the tab (or under a detached `Shared Server`) writes a valid metadata line to `status.jsonl`
 - When the tab ingests new lines
-- Then the tab ignores that record and neither its explorer root nor its dots change
+- Then the tab ignores that record and neither its explorer root nor its dot changes
 
 #### Scenario: Diagnostics row states and ordering
 - Given About diagnostics are revealed

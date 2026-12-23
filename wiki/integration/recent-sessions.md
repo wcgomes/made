@@ -1,6 +1,6 @@
 # Recent Sessions
 
-The Open workspace screen lists the sessions of the detected agent CLIs of the selected host, the active ones first, and resumes one in its folder or attaches to it. Contract: `Open Workspace Recent Sessions`, `Open Workspace Session Resume`, `Open Workspace Session Deletion` and `Session list reading boundary` in [`made-ui-ux.md`](../../specs/made-ui-ux.md); probed store formats are in its [tasks](../../specs/changes/archive/20261222-open-workspace-recent-sessions/tasks.md). Active sessions: [`open-workspace-active-sessions`](../../specs/changes/open-workspace-active-sessions/spec.md), whose [tasks](../../specs/changes/open-workspace-active-sessions/tasks.md) hold what each program's listing, attach and stop were observed to do.
+The Open workspace screen lists the sessions of the detected agent CLIs of the selected host, the active ones first, and resumes one in its folder or attaches to it. Contract: `Open Workspace Recent Sessions`, `Open Workspace Session Resume`, `Open Workspace Session Deletion` and `Session list reading boundary` in [`made-ui-ux.md`](../../specs/made-ui-ux.md); probed store formats are in its [tasks](../../specs/changes/archive/20261222-open-workspace-recent-sessions/tasks.md). Active sessions: [`open-workspace-active-sessions`](../../specs/changes/archive/20261223-open-workspace-active-sessions/spec.md), whose [tasks](../../specs/changes/archive/20261223-open-workspace-active-sessions/tasks.md) hold what each program's listing, attach and stop were observed to do.
 
 ## Where things are
 
