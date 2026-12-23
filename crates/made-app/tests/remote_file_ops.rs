@@ -226,6 +226,7 @@ impl Remote {
                 },
                 cache,
                 RemoteExplorerExtras {
+                    history: None,
                     branches: None,
                     file_ops: Some(RemoteOpsContext {
                         ops,

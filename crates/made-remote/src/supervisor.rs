@@ -852,6 +852,7 @@ fn is_data(operation: &Operation) -> bool {
             | Operation::DocumentImageResult { .. }
             | Operation::DiffResult { .. }
             | Operation::BranchListResult { .. }
+            | Operation::HistoryResult { .. }
             | Operation::DiscardPart { .. }
             | Operation::CodexSnapshot { .. }
             | Operation::CodexEvent { .. }
@@ -904,6 +905,7 @@ fn is_streamed(operation: &Operation) -> bool {
             | Operation::DocumentImageResult { .. }
             | Operation::DiffResult { .. }
             | Operation::BranchListResult { .. }
+            | Operation::HistoryResult { .. }
     )
 }
 
@@ -926,6 +928,7 @@ fn is_heavy(operation: &Operation) -> bool {
             | Operation::DeletePermanent { .. }
             | Operation::DiffRead { .. }
             | Operation::BranchRead
+            | Operation::HistoryRead { .. }
     )
 }
 
@@ -977,6 +980,7 @@ fn run_heavy(
             original,
         } => return files.diff(git, *side, path, original.as_ref()),
         Operation::BranchRead => return files.branches(git),
+        Operation::HistoryRead { query } => return files.history(git, query),
         _ => return Err(ErrorCode::InvalidRequest),
     })
 }
@@ -2045,6 +2049,7 @@ impl Supervisor {
                     git_branches: true,
                     git_branch_delete: true,
                     git_discard: true,
+                    git_history: true,
                     sync: true,
                     document_image: true,
                     link_resolve: true,

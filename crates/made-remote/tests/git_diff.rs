@@ -119,7 +119,7 @@ fn diff_reads_join_the_closed_read_set_as_read_only_entries() {
         GitCommand::DiffWorkingTree,
         GitCommand::DiffUntracked,
     ];
-    assert_eq!(GitCommand::ALL.len(), 25);
+    assert_eq!(GitCommand::ALL.len(), 31);
     assert_eq!(GitCommand::ALL.len(), READ_ONLY_GIT_ARGUMENTS.len());
     for command in diffs {
         assert!(GitCommand::ALL.contains(&command));
@@ -190,7 +190,9 @@ fn diff_reads_join_the_closed_read_set_as_read_only_entries() {
                 "remote",
                 "ls-files",
                 "restore",
-                "cat-file"
+                "cat-file",
+                "show-ref",
+                "diff-tree"
             ]
             .contains(&args[0]),
             "{args:?}"

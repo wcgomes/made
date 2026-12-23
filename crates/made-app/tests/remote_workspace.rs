@@ -9390,6 +9390,7 @@ mod discard_on_a_server {
                 git_branches: true,
                 git_branch_delete: true,
                 git_discard: true,
+                git_history: true,
                 document_image: true,
                 link_resolve: true,
                 sync: false,

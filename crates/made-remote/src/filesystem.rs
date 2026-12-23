@@ -762,7 +762,8 @@ impl Filesystem {
         };
         // An untracked diff reads the file itself: its folders must be real
         // folders of the root, not links that lead elsewhere.
-        if let Some(parent) = request.path.parent() {
+        // A diff between commits opens no file.
+        if let Some(parent) = request.path.parent().filter(|_| !side.is_fixed()) {
             let lexical = self.guard.root().join(parent);
             match self.guard.resolve_existing(&lexical) {
                 Ok(canonical) if canonical == lexical => {}
@@ -779,6 +780,24 @@ impl Filesystem {
         };
         stream_frames(&bytes, |offset, data, done| Operation::DiffResult {
             state,
+            offset,
+            data,
+            done,
+        })
+    }
+
+    /// The commit list or one commit's files, serialized and chunked.
+    pub fn history(
+        &self,
+        runner: &GitRunner,
+        query: &crate::git_history::HistoryQuery,
+    ) -> Result<Vec<Operation>, ErrorCode> {
+        let bytes = encode_structured(
+            &runner.read_history(self.guard.root(), query),
+            MAX_HISTORY_WIRE_BYTES,
+        )
+        .map_err(|_| ErrorCode::Limit)?;
+        stream_frames(&bytes, |offset, data, done| Operation::HistoryResult {
             offset,
             data,
             done,

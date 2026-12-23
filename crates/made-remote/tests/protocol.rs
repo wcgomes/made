@@ -1913,6 +1913,7 @@ fn capability_flags_for_the_new_operations_default_to_false_for_an_older_compani
     assert!(!legacy.git_diff);
     assert!(!legacy.git_branches);
     assert!(!legacy.git_branch_delete);
+    assert!(!legacy.git_history);
     assert!(!legacy.git_discard);
     // The protocol stays at major 1: the additions are not a new version.
     assert_eq!(PROTOCOL_MAJOR, 1);
@@ -2498,6 +2499,50 @@ fn diff_and_branch_list_reads_are_chunked_contiguous_and_bounded() {
         branches(MAX_BRANCH_WIRE_BYTES, b"x", true).validate(),
         Err(ProtocolError::Limit)
     );
+    // The commit history follows the same rules; its request names commits by
+    // full object id only and asks for a bounded list.
+    use made_remote::git_history::{CommitId, HistoryQuery, MAX_HISTORY_COMMITS};
+    let log = |limit| {
+        request(Operation::HistoryRead {
+            query: HistoryQuery::Log { limit, known: None },
+        })
+    };
+    log(MAX_HISTORY_COMMITS)
+        .validate_request(&root, None)
+        .unwrap();
+    assert_eq!(
+        log(MAX_HISTORY_COMMITS + 1).validate(),
+        Err(ProtocolError::Limit)
+    );
+    let read = log(200);
+    let history = |offset, data: &[u8], done| {
+        response(
+            &read,
+            Operation::HistoryResult {
+                offset,
+                data: chunk(data),
+                done,
+            },
+        )
+    };
+    let mut stream = ReplyProgress::new(read.clone()).unwrap();
+    stream.accept(&history(0, b"{\"a\"", false)).unwrap();
+    assert!(stream.accept(&history(9, b":1}", true)).is_err());
+    assert_eq!(
+        history(MAX_HISTORY_WIRE_BYTES, b"x", true).validate(),
+        Err(ProtocolError::Limit)
+    );
+    for bad in [
+        "HEAD",
+        "--output=x",
+        "abc123",
+        &"g".repeat(40),
+        &"a".repeat(41),
+    ] {
+        assert!(CommitId::parse(bad).is_none(), "{bad}");
+        assert!(serde_json::from_str::<CommitId>(&format!("{bad:?}")).is_err());
+    }
+
     // The structured payload helpers refuse more than their cap.
     let value = made_remote::git_branch::BranchListRead::Unavailable {
         reason: "x".repeat(64),
@@ -3683,6 +3728,7 @@ mod rendered_documents {
             git_branches: false,
             git_branch_delete: false,
             git_discard: false,
+            git_history: false,
             document_image: false,
             link_resolve: false,
             sync: false,

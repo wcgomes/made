@@ -290,6 +290,10 @@ const GIT_SOURCES: &[(&str, &str)] = &[
         include_str!("../../made-remote/src/git_discard.rs"),
     ),
     (
+        "git_history.rs",
+        include_str!("../../made-remote/src/git_history.rs"),
+    ),
+    (
         "git_sync.rs",
         include_str!("../../made-remote/src/git_sync.rs"),
     ),
@@ -426,7 +430,9 @@ fn the_read_allowlist_stays_read_only() {
                 "remote",
                 "ls-files",
                 "restore",
-                "cat-file"
+                "cat-file",
+                "show-ref",
+                "diff-tree"
             ]
             .contains(&args[0]),
             "{}",

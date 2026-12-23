@@ -134,6 +134,7 @@ fn capabilities() -> io::Result<Capabilities> {
         git_branches: true,
         git_branch_delete: true,
         git_discard: true,
+        git_history: true,
         document_image: true,
         link_resolve: true,
         ..Capabilities::new(target, env!("CARGO_PKG_VERSION"))

@@ -63,6 +63,7 @@ pub use made_remote::git_discard::{
     UntrackedGuard, UntrackedRequest, UntrackedTarget, DISCARD_FILE_FILTERS_MESSAGE,
     DISCARD_WRITE_ARGUMENTS, EMPTY_TREE_SHA1, EMPTY_TREE_SHA256,
 };
+pub use made_remote::git_history::{HistoryQuery, HistoryRead};
 pub use made_remote::git_recoverable::Recoverability as GitRecoverability;
 pub use made_remote::git_worktree::{
     check_worktree_name, new_worktree_path, same_worktree_path, WorktreeAddition, WorktreeBase,
@@ -654,6 +655,72 @@ pub struct GitGate {
     pub generation: RootGeneration,
     /// Connection epoch; 0 for a local workspace.
     pub epoch: u64,
+}
+
+/// Off-thread reads of the commit list and of commits' files, on one worker
+/// thread started with the first request. The section asks for one read at a
+/// time, so nothing is superseded here; a reply is applied only while its
+/// [`GitGate`] is still current.
+#[derive(Debug)]
+pub struct GitHistoryReads {
+    runner: GitRunner,
+    jobs: Option<Sender<(GitGate, PathBuf, HistoryQuery)>>,
+    replies: Receiver<(GitGate, HistoryQuery, HistoryRead)>,
+    reply_sender: WakingSender<(GitGate, HistoryQuery, HistoryRead)>,
+}
+
+impl GitHistoryReads {
+    /// Reads with `runner`'s executable and the bounded limits; replies wake
+    /// the window through `wake`.
+    pub fn with_wake(runner: GitRunner, wake: AppWake) -> Self {
+        let (reply_sender, replies) = WakingSender::channel(wake);
+        Self {
+            runner,
+            jobs: None,
+            replies,
+            reply_sender,
+        }
+    }
+
+    /// Answer `query` for the explorer root `root` under `gate`. Never blocks
+    /// on git.
+    pub fn request(&mut self, gate: GitGate, root: PathBuf, query: HistoryQuery) {
+        if self.jobs.is_none() {
+            let (jobs, queue) = mpsc::channel::<(GitGate, PathBuf, HistoryQuery)>();
+            let runner = self.runner.bounded();
+            let sender = self.reply_sender.clone();
+            self.jobs = thread::Builder::new()
+                .name("made-git-history".to_owned())
+                .spawn(move || {
+                    while let Ok((gate, root, query)) = queue.recv() {
+                        let read = runner.read_history(&root, &query);
+                        if sender.send((gate, query, read)).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| jobs);
+        }
+        let sent = self
+            .jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send((gate, root, query)).is_ok());
+        if !sent {
+            // Nothing would ever answer.
+            let read = HistoryRead::unavailable("the commit history worker could not start");
+            let _ = self.reply_sender.send((gate, query, read));
+        }
+    }
+
+    /// Replies read under `current`. Everything else received is discarded.
+    pub fn poll(&mut self, current: GitGate) -> Vec<(HistoryQuery, HistoryRead)> {
+        self.replies
+            .try_iter()
+            .filter(|(gate, ..)| *gate == current)
+            .map(|(_, query, read)| (query, read))
+            .collect()
+    }
 }
 
 /// The result of one [`GitDiffReads`] request.

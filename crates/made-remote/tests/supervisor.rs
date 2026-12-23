@@ -1676,6 +1676,7 @@ mod editing {
         git::{GitLimits, GitRunner},
         git_branch::{BranchListRead, BranchOutcome, BranchWrite},
         git_diff::DiffSide,
+        git_history::{HistoryQuery, HistoryRead},
     };
     use std::{
         fs,
@@ -1844,6 +1845,7 @@ mod editing {
         assert!(capabilities.editing && capabilities.media && capabilities.file_ops);
         assert!(capabilities.git_diff && capabilities.git_branches);
         assert!(capabilities.git_branch_delete);
+        assert!(capabilities.git_history);
         assert!(capabilities.git_discard);
         assert_eq!(capabilities.helper_version, env!("CARGO_PKG_VERSION"));
         // Served for the current generation.
@@ -2216,6 +2218,58 @@ mod editing {
             panic!("branches")
         };
         assert_eq!(branches.current.as_deref(), Some("main"));
+
+        // The commit list, a commit's files and their diffs.
+        let history = |stream: &mut std::net::TcpStream, id, query| {
+            let mut bytes = Vec::new();
+            for frame in session.ask(stream, id, Operation::HistoryRead { query }) {
+                let Operation::HistoryResult { data, .. } = frame else {
+                    panic!("HistoryResult")
+                };
+                bytes.extend_from_slice(data.as_bytes());
+            }
+            decode_structured::<HistoryRead>(&bytes, MAX_HISTORY_WIRE_BYTES).unwrap()
+        };
+        let HistoryRead::Log(log) = history(
+            &mut stream,
+            20,
+            HistoryQuery::Log {
+                limit: 200,
+                known: None,
+            },
+        ) else {
+            panic!("commits")
+        };
+        let root = log.commits.iter().find(|c| c.parents.is_empty()).unwrap();
+        let HistoryRead::Files(files) = history(
+            &mut stream,
+            21,
+            HistoryQuery::Files {
+                commit: root.id,
+                parent: None,
+            },
+        ) else {
+            panic!("files")
+        };
+        assert!(files.files.iter().any(|f| f.path.as_bytes() == b"a.txt"));
+        for (id, side) in [
+            (22, DiffSide::CommitContent { commit: root.id }),
+            (23, DiffSide::CommitToWorkingTree { commit: root.id }),
+        ] {
+            let frames = session.ask(
+                &mut stream,
+                id,
+                Operation::DiffRead {
+                    side,
+                    path: path_in(&session, "a.txt"),
+                    original: None,
+                },
+            );
+            assert!(matches!(
+                &frames[0],
+                Operation::DiffResult { state: DiffState::Text, data, .. } if !data.as_bytes().is_empty()
+            ));
+        }
         let check = session.ask(
             &mut stream,
             4,
