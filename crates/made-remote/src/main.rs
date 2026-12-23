@@ -23,7 +23,7 @@ use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -189,7 +189,7 @@ fn frontend() -> io::Result<()> {
     // browse grant is served here and never reaches the tab path below.
     let payload = read_payload(&mut stdin)?.ok_or_else(fail)?;
     if let Ok(open) = serde_json::from_slice::<BrowseEnvelope>(&payload) {
-        return browse(&open, &mut stdin, &mut io::stdout().lock());
+        return browse(&open, &mut stdin, io::stdout());
     }
     let first: WireEnvelope = serde_json::from_slice(&payload).map_err(|_| fail())?;
     first.validate().map_err(|_| fail())?;
@@ -570,12 +570,14 @@ fn read_payload(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
 /// supervisor, socket or file is created, no file content is read, and nothing a
 /// tab owns is reachable from here. Its only writes are the removal of a linked
 /// worktree that the user confirmed and the addition of a worktree the user
-/// asked for.
+/// asked for. Requests are answered in turn, except that a session list is read
+/// beside them: a slow store never holds up browsing.
 fn browse(
     open: &BrowseEnvelope,
     input: &mut impl Read,
-    output: &mut impl io::Write,
+    output: impl io::Write + Send + 'static,
 ) -> io::Result<()> {
+    let output = &BrowseOutput::new(output);
     open.validate_request().map_err(|_| fail())?;
     if open.operation != BrowseOperation::BrowseOpen {
         return Err(fail());
@@ -596,7 +598,9 @@ fn browse(
         }
         let replies = match &request.operation {
             BrowseOperation::BrowseClose => {
-                return write_browse(output, &request, BrowseOperation::BrowseClosed);
+                write_browse(output, &request, BrowseOperation::BrowseClosed)?;
+                output.close();
+                return Ok(());
             }
             BrowseOperation::BrowseList { path } => browse_list(path),
             BrowseOperation::BrowseCheck { path } => vec![BrowseOperation::BrowseChecked {
@@ -608,7 +612,26 @@ fn browse(
                 browse_worktree_remove(path, worktree)
             }
             BrowseOperation::BrowseBranchList { path } => browse_branch_list(path),
-            BrowseOperation::BrowseSessions { programs } => browse_sessions(programs),
+            BrowseOperation::BrowseSessions { programs } => {
+                let programs = programs.clone();
+                let answer = {
+                    let (output, request) = (output.clone(), request.clone());
+                    move || {
+                        for reply in browse_sessions(&programs) {
+                            if write_browse(&output, &request, reply).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                };
+                let started = thread::Builder::new()
+                    .name("made-browse-sessions".to_owned())
+                    .spawn(answer);
+                if started.is_ok() {
+                    continue;
+                }
+                browse_error(ErrorCode::Unavailable)
+            }
             BrowseOperation::BrowseResumeCheck { program, path } => {
                 vec![BrowseOperation::BrowseResumeChecked {
                     program: *program,
@@ -629,14 +652,42 @@ fn browse(
     Ok(())
 }
 
+/// Where the replies of a browse grant go, one whole frame at a time. Nothing
+/// is written once it is closed.
+struct BrowseOutput<W>(Arc<Mutex<Option<W>>>);
+
+impl<W> Clone for BrowseOutput<W> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<W: io::Write> BrowseOutput<W> {
+    fn new(output: W) -> Self {
+        Self(Arc::new(Mutex::new(Some(output))))
+    }
+
+    fn write(&self, frame: &[u8]) -> io::Result<()> {
+        let mut output = self.0.lock().map_err(|_| fail())?;
+        let output = output.as_mut().ok_or_else(fail)?;
+        output.write_all(frame)?;
+        output.flush()
+    }
+
+    fn close(&self) {
+        if let Ok(mut output) = self.0.lock() {
+            *output = None;
+        }
+    }
+}
+
 fn write_browse(
-    output: &mut impl io::Write,
+    output: &BrowseOutput<impl io::Write>,
     request: &BrowseEnvelope,
     operation: BrowseOperation,
 ) -> io::Result<()> {
     let reply = BrowseEnvelope::new(request.identity.clone(), request.request_id, operation);
-    output.write_all(&encode_browse(&reply).map_err(|_| fail())?)?;
-    output.flush()
+    output.write(&encode_browse(&reply).map_err(|_| fail())?)
 }
 
 /// This helper user's home, from its own environment as every other helper

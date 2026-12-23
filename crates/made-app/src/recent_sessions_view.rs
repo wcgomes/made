@@ -66,6 +66,7 @@ pub(crate) fn sessions_side_ui(
     alone: bool,
 ) -> SessionsOutput {
     let mut output = SessionsOutput::default();
+    let opening = model.screen_session_opening();
     let Some(sessions) = model.screen_sessions_mut() else {
         return output;
     };
@@ -120,7 +121,7 @@ pub(crate) fn sessions_side_ui(
         let response = ui.interact(line, picker_control_id("sessions-state"), Sense::hover());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.clone()));
     }
-    list_ui(sessions, ui, layout, list, alone, &mut output);
+    list_ui(sessions, ui, layout, list, (alone, opening), &mut output);
     output
 }
 
@@ -166,11 +167,20 @@ fn header_ui(
             ))
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
+    // It keeps its focus while a read runs, and only looks busy.
+    let reading = sessions.is_reading();
+    if reading {
+        slot.multiply_opacity(theme::LAUNCH_DISABLED_OPACITY);
+    }
     let refresh = theme::icon_action(
         &mut slot,
         picker_control_id("refresh-sessions"),
         IconGlyph::Refresh,
-        "Refresh sessions",
+        if reading {
+            "Reading sessions…"
+        } else {
+            "Refresh sessions"
+        },
         false,
         layout.button_height,
         theme::BG_CARD,
@@ -285,7 +295,7 @@ fn list_ui(
     ui: &mut Ui,
     layout: &Layout,
     rect: egui::Rect,
-    alone: bool,
+    (alone, opening): (bool, Option<usize>),
     output: &mut SessionsOutput,
 ) {
     if sessions.is_empty() || rect.height() < 1.0 {
@@ -363,7 +373,11 @@ fn list_ui(
                 origin + egui::vec2(0.0, index as f32 * row_height),
                 egui::vec2(width, row_height),
             );
-            let age = age_text(row.updated_ms, now, &zone);
+            let age = if opening == Some(index) {
+                "Opening…".to_owned()
+            } else {
+                age_text(row.updated_ms, now, &zone)
+            };
             if row_ui(ui, at, index, row, &age, selection == Some(index)) {
                 clicked = Some(index);
             }

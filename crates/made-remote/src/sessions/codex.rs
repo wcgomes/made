@@ -1,5 +1,5 @@
 //! Codex: the `threads` table of its state database.
-use super::sqlite::{first_text, read_database, text, valid_id};
+use super::sqlite::{first_text, listable_directory, read_database, text, valid_id};
 use super::{FoundSession, FoundSessions, ReadContext, SourceFailure};
 
 pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure> {
@@ -17,13 +17,14 @@ pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure
          FROM threads
          WHERE archived IS NOT 1 AND source IS NOT 'exec'
            AND (thread_source = 'user' OR (thread_source IS NULL AND source = 'cli'))
-           AND {valid_id}
+           AND {valid_id} AND {listable}
          ORDER BY active DESC",
         name = text("name"),
         title = text("title"),
         preview = text("preview"),
         branch = text("git_branch"),
         valid_id = valid_id("id"),
+        listable = listable_directory("cwd"),
     );
     let rows = read_database(context, &directory, "state_5.sqlite", &query, |row| {
         let mut title: Option<String> = row.get(2)?;

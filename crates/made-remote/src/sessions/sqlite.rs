@@ -52,6 +52,11 @@ pub(super) fn valid_id(column: &str) -> String {
     )
 }
 
+/// SQL that leaves out folders too long to list before they are read.
+pub(super) fn listable_directory(column: &str) -> String {
+    format!("coalesce(octet_length({column}), 0) <= {MAX_DIRECTORY_BYTES}")
+}
+
 /// The first of `texts` that shows something.
 pub(super) fn first_text<const N: usize>(texts: [Option<String>; N]) -> Option<String> {
     texts.into_iter().flatten().find(|text| {

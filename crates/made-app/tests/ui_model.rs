@@ -19985,7 +19985,7 @@ fn a_new_worktree_is_created_from_the_form_and_selected() {
     let Some(repo) = repo_alone(temp.path()) else {
         return;
     };
-    let mut headless = screen_headless(&repo, 1920.0, 1200.0, &[]);
+    let mut headless = screen_headless(&repo, 1280.0, 800.0, &[]);
     until_git(&mut headless, counts_ready);
     headless.click(picker_control_id("new-worktree"));
     headless.render();
@@ -20003,7 +20003,8 @@ fn a_new_worktree_is_created_from_the_form_and_selected() {
         headless.model.screen_new_worktree_path(),
         Some(expected.clone())
     );
-    assert!(output_text(&headless.render()).contains(&expected.display().to_string()));
+    // A long path is shortened in its middle; its end stays readable.
+    assert!(output_text(&headless.render()).contains("made/feat-login"));
     headless.click(new_worktree_control_id("create"));
     until_git(&mut headless, |open| {
         open.worktrees().len() == 2 && open.worktree_selection() == Some(1)

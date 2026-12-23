@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use made_platform::Environment;
+use made_platform::{Environment, PlatformFamily};
 use serde::{Deserialize, Serialize};
 
 use crate::sanitize::sanitize_display;
@@ -308,15 +308,31 @@ fn read_program(program: SessionProgram, context: &ReadContext) -> ProgramResult
     Ok((records, more))
 }
 
-/// Check and sanitize one found session; `None` when it cannot be listed.
-fn clean(program: SessionProgram, session: FoundSession) -> Option<SessionRecord> {
-    if !valid_session_id(&session.id)
-        || session.directory.len() > MAX_DIRECTORY_BYTES
-        || session.directory.contains('\0')
-        || !Path::new(&session.directory).is_absolute()
+/// The folder `stored` in the plain form the protocol takes, without doubled
+/// or trailing separators. `None` when it is not absolute, has a `..`, is too
+/// long, or is mostly characters that the list would have to escape.
+fn plain_directory(stored: &str) -> Option<String> {
+    let path = Path::new(stored);
+    if stored.len() > MAX_DIRECTORY_BYTES
+        || stored.contains('\0')
+        || !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        || serde_json::to_string(stored).ok()?.len() > 2 * MAX_DIRECTORY_BYTES
     {
         return None;
     }
+    let plain: PathBuf = path.components().collect();
+    plain.into_os_string().into_string().ok()
+}
+
+/// Check and sanitize one found session; `None` when it cannot be listed.
+fn clean(program: SessionProgram, session: FoundSession) -> Option<SessionRecord> {
+    if !valid_session_id(&session.id) {
+        return None;
+    }
+    let directory = plain_directory(&session.directory)?;
     let text = |value: Option<String>, limit: usize| {
         value
             .map(|value| sanitize_display(value.trim(), limit).trim().to_owned())
@@ -326,12 +342,12 @@ fn clean(program: SessionProgram, session: FoundSession) -> Option<SessionRecord
         program,
         title: text(session.title, MAX_TITLE_CHARS)
             .or_else(|| text(session.label, MAX_LABEL_CHARS)),
-        directory_state: directory_state(Path::new(&session.directory)),
+        directory_state: directory_state(Path::new(&directory)),
         branch: text(session.branch, MAX_BRANCH_CHARS),
         created_ms: session.created_ms,
         updated_ms: session.updated_ms,
         id: session.id,
-        directory: session.directory,
+        directory,
     })
 }
 
@@ -352,7 +368,10 @@ pub fn directory_state(path: &Path) -> DirectoryState {
 }
 
 fn home_directory(environment: &Environment) -> Option<PathBuf> {
-    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let name = match PlatformFamily::current() {
+        PlatformFamily::Windows => "USERPROFILE",
+        PlatformFamily::Linux | PlatformFamily::MacOs => "HOME",
+    };
     environment
         .get(name)
         .map(PathBuf::from)

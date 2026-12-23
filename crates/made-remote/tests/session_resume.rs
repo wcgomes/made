@@ -10,7 +10,7 @@ use made_remote::{
 };
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
@@ -292,6 +292,56 @@ fn the_resume_check_names_what_is_missing_and_starts_nothing() {
     assert!(host.starts().is_empty());
 }
 
+/// A browse grant whose replies are read one at a time.
+struct Grant {
+    identity: BrowseIdentity,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: std::process::ChildStdout,
+    decoder: BrowseFrameDecoder,
+    sent: u64,
+}
+
+impl Grant {
+    fn open(host: &Host) -> Self {
+        let mut child = host.command().spawn().unwrap();
+        let mut grant = Self {
+            identity: BrowseIdentity {
+                authority: AuthorityId([5; 16]),
+                grant: BrowseGrant::random().unwrap(),
+                epoch: 1,
+            },
+            stdin: child.stdin.take().unwrap(),
+            stdout: child.stdout.take().unwrap(),
+            child,
+            decoder: BrowseFrameDecoder::new(),
+            sent: 0,
+        };
+        grant.send(BrowseOperation::BrowseOpen);
+        grant.reply();
+        grant
+    }
+
+    fn send(&mut self, operation: BrowseOperation) -> u64 {
+        self.sent += 1;
+        let request = BrowseEnvelope::new(self.identity.clone(), self.sent, operation);
+        self.stdin
+            .write_all(&encode_browse(&request).unwrap())
+            .unwrap();
+        self.sent
+    }
+
+    fn reply(&mut self) -> BrowseEnvelope {
+        loop {
+            let mut byte = [0];
+            self.stdout.read_exact(&mut byte).unwrap();
+            if let (_, Some(reply)) = self.decoder.push(&byte).unwrap() {
+                return reply;
+            }
+        }
+    }
+}
+
 #[test]
 fn the_server_lists_its_sessions_and_sends_no_conversation() {
     const MARKER: &str = "XMARKERX";
@@ -311,16 +361,23 @@ fn the_server_lists_its_sessions_and_sends_no_conversation() {
     )
     .unwrap();
 
-    let replies = host.browse(vec![BrowseOperation::BrowseSessions {
+    let mut grant = Grant::open(&host);
+    grant.send(BrowseOperation::BrowseSessions {
         programs: vec![SessionProgram::Claude],
-    }]);
+    });
     let mut list = Vec::new();
-    for reply in &replies {
-        if let BrowseOperation::BrowseSessionsResult { offset, data, .. } = &reply.operation {
-            assert_eq!(*offset, list.len() as u64);
-            list.extend_from_slice(data.as_bytes());
-        }
+    let mut complete = false;
+    while !complete {
+        let BrowseOperation::BrowseSessionsResult { offset, data, done } = grant.reply().operation
+        else {
+            panic!("a part of the list");
+        };
+        assert_eq!(offset, list.len() as u64);
+        list.extend_from_slice(data.as_bytes());
+        complete = done;
     }
+    grant.send(BrowseOperation::BrowseClose);
+    assert!(grant.child.wait().unwrap().success());
     assert!(!String::from_utf8_lossy(&list).contains(MARKER));
     let list: made_remote::sessions::SessionList = serde_json::from_slice(&list).unwrap();
     assert!(list.failures.is_empty());
@@ -331,4 +388,33 @@ fn the_server_lists_its_sessions_and_sends_no_conversation() {
     assert_eq!(session.title.as_deref(), Some("Titled"));
     assert_eq!(session.directory, host.work.display().to_string());
     assert!(host.starts().is_empty(), "no program was run");
+}
+
+#[test]
+fn a_stalled_store_never_holds_up_browsing() {
+    let host = Host::new(&["codex"]);
+    let store = host.home.join(".codex");
+    fs::create_dir(&store).unwrap();
+    // A journal beside the database is waited for until the limit.
+    fs::write(store.join("state_5.sqlite"), "").unwrap();
+    fs::write(store.join("state_5.sqlite-journal"), "x").unwrap();
+    let sessions = || BrowseOperation::BrowseSessions {
+        programs: vec![SessionProgram::Codex],
+    };
+    let mut grant = Grant::open(&host);
+    let reading = grant.send(sessions());
+    for _ in 0..3 {
+        let path = remote(&host.work);
+        let listing = grant.send(BrowseOperation::BrowseList { path });
+        assert_eq!(grant.reply().request_id, listing, "held up");
+    }
+    assert_eq!(grant.reply().request_id, reading);
+
+    // Closing waits for no read.
+    grant.send(sessions());
+    let closing = Instant::now();
+    let close = grant.send(BrowseOperation::BrowseClose);
+    assert_eq!(grant.reply().request_id, close);
+    assert!(grant.child.wait().unwrap().success());
+    assert!(closing.elapsed() < Duration::from_secs(3));
 }

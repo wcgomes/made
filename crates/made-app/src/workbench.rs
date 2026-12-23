@@ -1846,6 +1846,17 @@ impl Workbench {
         }
     }
 
+    /// Why this tab's session, if it was opened for one, cannot start in
+    /// `folder` now.
+    pub(crate) fn resume_problem(&self, folder: &Path) -> Option<String> {
+        (self.resume.is_some() && !usable_directory(folder)).then(|| {
+            format!(
+                "{} was not started: the session's folder is no longer available",
+                self.terminal_target.program_label()
+            )
+        })
+    }
+
     fn start_terminal(&mut self) {
         // Remote tabs already return before this function. If it is reached,
         // do not start a host PTY or inject the local OpenCode plugin.
@@ -1854,11 +1865,7 @@ impl Workbench {
         }
         // A pseudo-terminal whose folder is gone starts in the home folder
         // without an error, and a session belongs to its own folder.
-        if self.resume.is_some() && !usable_directory(&self.terminal_cwd) {
-            let detail = format!(
-                "{} was not started: the session's folder is no longer available",
-                self.terminal_target.program_label()
-            );
+        if let Some(detail) = self.resume_problem(&self.terminal_cwd) {
             self.diag.log_mut().record(LogLevel::Error, detail.clone());
             self.terminal_error = Some(detail);
             return;
@@ -11416,6 +11423,68 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_has_the_session_its_program_last_reported() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_tab_has_the_session_its_program_last_reported",
+        ) {
+            return;
+        }
+        let mut probe = GrokRunningProbe::with_living_shell();
+        probe.terminal_target = TerminalTarget::Tui(GROK);
+        probe.resume = Some(ResumeSession {
+            program: SessionProgram::Grok,
+            id: "opened-for".to_owned(),
+        });
+        assert!(probe.has_session(SessionProgram::Grok, "opened-for"));
+        assert!(!probe.has_session(SessionProgram::Codex, "opened-for"));
+        for (id, opened_at) in [
+            ("first", "2024-01-01T00:00:01Z"),
+            ("last", "2024-01-01T00:00:02Z"),
+        ] {
+            probe
+                .grok_state_mut()
+                .sessions_mut()
+                .push(hook_or_inventory_session(id, opened_at));
+        }
+        assert!(probe.has_session(SessionProgram::Grok, "last"));
+        assert!(!probe.has_session(SessionProgram::Grok, "first"));
+        assert!(!probe.has_session(SessionProgram::Grok, "opened-for"));
+    }
+
+    #[test]
+    fn a_resumed_session_never_restarts_outside_its_folder() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_resumed_session_never_restarts_outside_its_folder",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("work");
+        std::fs::create_dir(&folder).unwrap();
+        let terminal =
+            TerminalPane::spawn(&host_platform(), made_terminal::PtyOptions::new(&folder)).unwrap();
+        let mut probe = GrokRunningProbe {
+            workbench: idle_workbench(TerminalTarget::Tui(GROK), Some(terminal)),
+        };
+        probe.resume = Some(ResumeSession {
+            program: SessionProgram::Grok,
+            id: "one".to_owned(),
+        });
+        let pid = |probe: &GrokRunningProbe| probe.terminal.as_ref().and_then(TerminalPane::pid);
+        let first = pid(&probe);
+        std::fs::remove_dir(&folder).unwrap();
+        probe.restart_terminal();
+        assert_eq!(pid(&probe), first, "nothing was started");
+        assert!(probe
+            .notice()
+            .unwrap()
+            .contains("folder is no longer available"));
+        std::fs::create_dir(&folder).unwrap();
+        probe.restart_terminal();
+        assert_ne!(pid(&probe), first);
+    }
+
+    #[test]
     fn unconfirmed_hook_session_does_not_make_grok_follow_running() {
         if crate::isolated_home::isolated(
             "workbench::tests::unconfirmed_hook_session_does_not_make_grok_follow_running",
@@ -13787,6 +13856,8 @@ mod tests {
                 active_snapshot(1, "/session"),
                 &session_root,
             );
+            assert!(bench.workbench.has_session(SessionProgram::OpenCode, "one"));
+            assert!(!bench.workbench.has_session(SessionProgram::OpenCode, "two"));
             let snapshot = bench.workbench.diagnostics_snapshot();
             assert_eq!(snapshot.status_label, "connected");
             assert_eq!(snapshot.reason_code, "connected");
@@ -14131,6 +14202,8 @@ mod tests {
                 ),
             );
             assert!(bench.workbench.claude_tab().unwrap().present());
+            assert!(bench.workbench.has_session(SessionProgram::Grok, "a"));
+            assert!(!bench.workbench.has_session(SessionProgram::Grok, "b"));
             assert_eq!(
                 brand(&bench),
                 Some("claude-code"),

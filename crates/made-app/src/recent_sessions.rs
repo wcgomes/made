@@ -17,6 +17,7 @@ use made_remote::sessions::{
 
 use crate::integrations::{IntegrationList, IntegrationRef};
 use crate::open_workspace::HostId;
+use crate::sanitize::sanitize_display;
 use crate::wake::AppWake;
 
 /// What a session without any title is called.
@@ -120,9 +121,10 @@ impl SessionRow {
 
     /// Everything the row stands for, for its tooltip and accessible name.
     pub fn description(&self) -> String {
+        let directory = sanitize_display(&self.directory, usize::MAX);
         let mut lines = vec![
             format!("{}: {}", self.tui.descriptor().label, self.title),
-            self.directory.clone(),
+            directory,
         ];
         if let Some(branch) = &self.branch {
             lines.push(format!("Branch {branch}"));
@@ -211,6 +213,11 @@ impl RecentSessions {
         self.availability = availability;
     }
 
+    /// What is known about `host`, when it is the one followed.
+    pub(crate) fn availability(&self, host: HostId) -> Option<&Availability> {
+        (self.host == Some(host)).then_some(&self.availability)
+    }
+
     fn forget(&mut self) {
         self.rows = Arc::default();
         self.visible.clear();
@@ -284,7 +291,12 @@ impl RecentSessions {
             .filter(|record| programs.contains(&record.program))
             .filter_map(|record| {
                 let tui = self.integration(record.program)?;
-                let folder = shorten_home(&record.directory, list.home.as_deref());
+                // The folder is the only text the host sends as stored, because
+                // the session starts in it.
+                let folder = sanitize_display(
+                    &shorten_home(&record.directory, list.home.as_deref()),
+                    usize::MAX,
+                );
                 let title = record.title.unwrap_or_else(|| UNTITLED.to_owned());
                 let haystack = [
                     title.as_str(),
@@ -463,7 +475,7 @@ impl RecentSessions {
         self.index_of(self.selected.as_ref()?)
     }
 
-    fn index_of(&self, key: &SessionKey) -> Option<usize> {
+    pub(crate) fn index_of(&self, key: &SessionKey) -> Option<usize> {
         self.visible
             .iter()
             .position(|index| self.rows[*index].key == *key)

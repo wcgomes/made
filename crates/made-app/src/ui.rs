@@ -7729,6 +7729,17 @@ impl Workbench {
             }
             return;
         }
+        let problem = self
+            .terminal
+            .as_ref()
+            .and_then(|terminal| self.resume_problem(&terminal.options().cwd));
+        if let Some(detail) = problem {
+            self.diag
+                .log_mut()
+                .record(crate::diagnostics::LogLevel::Error, detail.clone());
+            self.set_notice(detail);
+            return;
+        }
         if let Some(terminal) = self.terminal.as_mut() {
             let label = self.terminal_target.program_label();
             match terminal.relaunch(&self.platform, self.diag.log_mut()) {

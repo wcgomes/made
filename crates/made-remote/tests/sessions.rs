@@ -425,6 +425,11 @@ fn claude_title_precedence() {
         title(&[prompt.clone(), generated("Generated"), custom("")]).as_deref(),
         Some("Generated")
     );
+    let command = user(&work, 1, "<command-name>/clear</command-name>", json!({}));
+    assert_eq!(
+        title(&[command, prompt.clone(), custom("")]).as_deref(),
+        Some("The first prompt")
+    );
     assert_eq!(title(&[prompt]).as_deref(), Some("The first prompt"));
     assert_eq!(title(&[assistant(&work, 1, MARKER)]), None);
 }
@@ -844,6 +849,23 @@ fn folders_that_are_gone_or_not_absolute() {
 }
 
 #[test]
+fn folders_are_listed_in_the_plain_form_the_protocol_takes() {
+    let host = Host::new();
+    let work = host.work();
+    let store = host.codex();
+    codex_thread(&store, "slash", 3, &format!("{work}/"));
+    codex_thread(&store, "double", 2, &format!("/{work}"));
+    codex_thread(&store, "parent", 1, &format!("{work}/../x"));
+    codex_thread(&store, "escapes", 1, &format!("/{}", "\u{1}".repeat(4000)));
+    let records = host.records(Codex);
+    assert_eq!(records.len(), 2);
+    for record in records {
+        assert_eq!(record.directory, work);
+        assert_eq!(record.directory_state, DirectoryState::Ready);
+    }
+}
+
+#[test]
 fn antigravity_takes_the_first_file_uri_decoded() {
     let host = Host::new();
     let folder = host.home.join("wörk #1 100%");
@@ -1251,10 +1273,18 @@ fn a_database_being_written_is_read_without_disturbing_its_writer() {
     let (child, output) = start_writer(&path, &host.work(), false);
     let mut newest = 0;
     for _ in 0..40 {
-        let records = host.records(Codex);
-        assert!(records[0].updated_ms > newest, "a stale read");
-        newest = records[0].updated_ms;
-        std::thread::sleep(Duration::from_millis(5));
+        // A write can take longer than the pause, so wait for a newer one.
+        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let read = host.records(Codex)[0].updated_ms;
+            assert!(read >= newest, "an older state came back");
+            if read > newest {
+                newest = read;
+                break;
+            }
+            assert!(std::time::Instant::now() < limit, "a stale read");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     let writes = stop_writer(child, output);
     // Nothing of it was lost.

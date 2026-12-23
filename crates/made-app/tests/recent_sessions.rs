@@ -315,3 +315,16 @@ fn a_refresh_stays_on_the_session_the_list_was_scrolled_to() {
     sessions.set_filter("title");
     assert_eq!(sessions.take_scroll_jump(), Some(0.0));
 }
+
+#[test]
+fn a_hostile_folder_is_shown_clean_and_kept_as_stored() {
+    let mut hostile = record(SessionProgram::Codex, "one", "Title", 1);
+    hostile.directory = "/srv/\u{202e}gpj\nClaude Code: other".to_owned();
+    let sessions = loaded(vec![hostile.clone()]);
+    let row = sessions.row(0).unwrap();
+    assert_eq!(row.folder, "/srv/gpj Claude Code: other");
+    assert!(row
+        .description()
+        .contains("\n/srv/gpj Claude Code: other\n"));
+    assert_eq!(row.directory, hostile.directory, "the session starts there");
+}

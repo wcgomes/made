@@ -4519,6 +4519,7 @@ impl AppModel {
                 session.secret.authenticated();
             }
             if ended {
+                screen.resuming = None;
                 session.secret.failed(end_failure);
                 if screen
                     .prompt
@@ -4668,6 +4669,20 @@ impl AppModel {
                 let Ok(registry) = self.ssh.as_ref() else {
                     return Availability::NotConnected;
                 };
+                // A new test of the connected host forgets its programs until
+                // it completes; what was found before still holds.
+                let state = registry.probe_state(id);
+                if !matches!(state, crate::ssh_servers::ProbeState::Complete(_)) {
+                    return match screen.sessions.availability(host) {
+                        Some(known @ (Availability::Ready(_) | Availability::NoAgents)) => {
+                            known.clone()
+                        }
+                        _ if matches!(state, crate::ssh_servers::ProbeState::Running(_)) => {
+                            Availability::Detecting
+                        }
+                        _ => Availability::NotConnected,
+                    };
+                }
                 ready(
                     self.integrations
                         .iter()
@@ -4694,6 +4709,12 @@ impl AppModel {
         if let Some(screen) = self.screen.as_mut() {
             screen.sessions.refresh();
         }
+    }
+
+    /// The row whose session waits for the server's check, if one does.
+    pub(crate) fn screen_session_opening(&self) -> Option<usize> {
+        let screen = self.screen.as_ref()?;
+        screen.sessions.index_of(screen.resuming.as_ref()?)
     }
 
     /// The sessions side while the screen is shown.
@@ -6336,6 +6357,7 @@ fn end_remote(screen: &mut Screen) {
     }
     screen.prompt = None;
     screen.address_check = None;
+    screen.resuming = None;
 }
 
 /// What a launch revalidation reply starts.
@@ -7043,6 +7065,11 @@ mod tests {
 
     #[test]
     fn an_ssh_hosts_sessions_come_from_that_server_alone() {
+        if crate::isolated_home::isolated(
+            "app::tests::an_ssh_hosts_sessions_come_from_that_server_alone",
+        ) {
+            return;
+        }
         use crate::recent_sessions::ListState;
         let mut fixture = Fixture::consent(None);
         let state = |fixture: &Fixture| fixture.model.screen_sessions().unwrap().state();
@@ -7079,6 +7106,11 @@ mod tests {
 
     #[test]
     fn a_failed_session_read_is_told_only_by_the_sessions_side() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_failed_session_read_is_told_only_by_the_sessions_side",
+        ) {
+            return;
+        }
         use crate::recent_sessions::ListState;
         let mut fixture = claude_server();
         let request = fixture
@@ -7095,6 +7127,41 @@ mod tests {
         assert_eq!(sessions.state(), ListState::Failed);
         assert_eq!(fixture.connection(), HostConnection::Connected);
         assert!(fixture.model.screen_visible_notices().is_empty());
+    }
+
+    #[test]
+    fn a_new_test_of_the_connected_host_keeps_its_sessions() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_new_test_of_the_connected_host_keeps_its_sessions",
+        ) {
+            return;
+        }
+        let mut fixture = claude_server();
+        answer_sessions(&mut fixture, &server_sessions("On the server"));
+        let id = fixture.id;
+        let registry = fixture.model.ssh.as_mut().unwrap();
+        let ticket = registry.begin_probe(id).unwrap().0.ticket;
+        fixture.sync();
+        assert_eq!(fixture.model.screen_sessions().unwrap().len(), 1);
+        let registry = fixture.model.ssh.as_mut().unwrap();
+        registry
+            .finish_probe(ticket, Err(made_remote::protocol::ErrorCode::Io))
+            .unwrap();
+        fixture.sync();
+        assert_eq!(fixture.model.screen_sessions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_check_ends_with_its_connection() {
+        if crate::isolated_home::isolated("app::tests::a_check_ends_with_its_connection") {
+            return;
+        }
+        let mut fixture = claude_server();
+        answer_sessions(&mut fixture, &server_sessions("On the server"));
+        fixture.model.screen_open_session(0);
+        assert_eq!(fixture.model.screen_session_opening(), Some(0));
+        end_remote(fixture.model.screen.as_mut().unwrap());
+        assert_eq!(fixture.model.screen_session_opening(), None);
     }
 
     #[test]

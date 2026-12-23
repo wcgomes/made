@@ -218,7 +218,8 @@ fn read_conversation(root: &Path, file: &StoredFile) -> io::Result<Conversation>
     if !head.has_message && tail.left_out() {
         return Ok(Conversation::LeftOut);
     }
-    let titled = tail.custom_title.is_some() || tail.ai_title.is_some();
+    let shown = |title: &Option<String>| title.as_ref().is_some_and(|t| !t.trim().is_empty());
+    let titled = shown(&tail.custom_title) || shown(&tail.ai_title);
     content.seek(SeekFrom::Start(read))?;
     // The rest of the head matters only for what the tail did not say.
     read_head(&content, read, &mut head, |head, line| {
