@@ -1722,3 +1722,23 @@ fn the_other_programs_run_their_own_deletion() {
         );
     }
 }
+
+/// Antigravity CLI skips a conversation that is open elsewhere and still exits
+/// with success.
+#[cfg(unix)]
+#[test]
+fn a_session_its_program_kept_is_not_reported_as_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = Host::new();
+    let store = host.antigravity();
+    antigravity_session(&store, ONE, 1, &host.work());
+    let program = host.root.join("agy");
+    fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let delete = |id| delete_session(Antigravity, id, Some(&program), &host.environment());
+    assert_eq!(delete(ONE), SessionDeletion::Failed);
+    store
+        .execute("DELETE FROM conversation_summaries", [])
+        .unwrap();
+    assert_eq!(delete(ONE), SessionDeletion::Deleted);
+}

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use made_platform::Environment;
 use serde::{Deserialize, Serialize};
 
-use super::{claude, home_directory, valid_session_id, ReadContext, SessionProgram};
+use super::{claude, home_directory, read_sessions, valid_session_id, ReadContext, SessionProgram};
 
 /// Time limit of one deletion.
 pub const DELETE_DEADLINE: Duration = Duration::from_secs(60);
@@ -139,7 +139,13 @@ fn delete_session_within(
     };
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return SessionDeletion::Deleted,
+            Ok(Some(status)) if status.success() => {
+                return if kept_silently(program, id, environment) {
+                    SessionDeletion::Failed
+                } else {
+                    SessionDeletion::Deleted
+                }
+            }
             Ok(Some(_)) => return SessionDeletion::Failed,
             Ok(None) if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
             _ => {
@@ -148,6 +154,17 @@ fn delete_session_within(
             }
         }
     }
+}
+
+/// Whether `program` ended well and still lists session `id`: Antigravity CLI
+/// skips a conversation that is open elsewhere, and Grok Build an unknown one,
+/// and both exit with success.
+fn kept_silently(program: SessionProgram, id: &str, environment: &Environment) -> bool {
+    matches!(program, SessionProgram::Antigravity | SessionProgram::Grok)
+        && read_sessions(&[program], environment)
+            .records
+            .iter()
+            .any(|record| record.id == id)
 }
 
 #[cfg(test)]
