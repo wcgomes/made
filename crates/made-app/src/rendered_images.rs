@@ -37,21 +37,22 @@ use made_explorer::markup::links::{
     byte_target, resolve_file, FileRef, LinkTarget, Resolution, TargetKind,
 };
 use made_explorer::media::decode::{
-    decode, Decoded as DecodedMedia, FailureKind, MediaOutcome, RepeatCount,
+    decode, Decoded as DecodedMedia, DecodedFrame, FailureKind, MediaOutcome, RepeatCount,
 };
 use made_explorer::media::{ImageFormat, MediaFile, MediaKind, MAX_IMAGE_SIDE, MEDIA_SIZE_LIMIT};
 use made_explorer::paths::PathGuard;
 use made_platform::image_fetch::{self, FetchError, Fetched, MAX_BODY_BYTES};
 use sha2::{Digest, Sha256};
 
-use crate::animation::{AnimationFrame, AnimationPlayer};
+use crate::animation::{AnimationFrame, AnimationPlayer, FrameStream, Playback};
 use crate::isolated_render::{self, Ask, DrawError, SvgStream, Wanted};
 
 /// Images loaded for one document.
 pub const IMAGES_PER_DOCUMENT: usize = 256;
 /// Decoded image memory of one document, in bytes.
 pub const DECODED_PER_DOCUMENT: u64 = 256 * MIB;
-/// Maximum retained pixel memory for one animated image in a document.
+/// Maximum pixel memory of the frames kept for one animated image in a
+/// document. An animation with more of them is decoded as it plays.
 pub const DOCUMENT_ANIMATION_MAX_BYTES: u64 = 32 * MIB;
 /// Bytes downloaded for one document.
 pub const DOWNLOADED_PER_DOCUMENT: u64 = 64 * MIB;
@@ -545,6 +546,12 @@ impl Reserved {
         let bytes = per_frame
             .checked_mul(frames.max(1) as u64)
             .ok_or(Miss::Budget)?;
+        Self::bytes(owner, bytes)
+    }
+
+    /// Reserves `bytes`, unless they exceed the document's decoded memory
+    /// budget.
+    fn bytes(owner: &Arc<Owner>, bytes: u64) -> Result<Self, Miss> {
         let mut budget = owner.budget();
         let total = budget.decoded.saturating_add(bytes);
         if total > DECODED_PER_DOCUMENT {
@@ -588,6 +595,8 @@ struct Decoded {
     image: ColorImage,
     delay_ms: u32,
     extra_frames: Vec<(ColorImage, u32)>,
+    /// Plays an animation whose frames are not kept.
+    frames: Option<Box<FrameStream>>,
     stream: Option<SvgStream>,
     repeat: RepeatCount,
     natural: Vec2,
@@ -1152,6 +1161,7 @@ fn decode_svg(job: &Job, bytes: Arc<Vec<u8>>) -> Result<Decoded, Miss> {
             image: picture.image,
             delay_ms: picture.delay_ms,
             extra_frames: Vec::new(),
+            frames: None,
             stream: picture.stream,
             repeat: picture.repeat,
             natural: picture.natural,
@@ -1200,9 +1210,49 @@ fn decode_raster(job: &Job, format: ImageFormat, bytes: Arc<Vec<u8>>) -> Result<
     let max_frames = DOCUMENT_ANIMATION_MAX_BYTES
         .checked_div(frame_bytes)
         .map_or(1, |n| n.max(1) as usize);
-    let desired = image.frame_count().min(max_frames).max(1);
-    let (reserved, retained_count) = {
-        let mut count = desired;
+    let target_dims = size.map(|side| side as usize);
+    let all = image.frame_count();
+    let mut kept = None;
+    if !image.cut && all <= max_frames {
+        kept = Reserved::animation_pixels(&job.owner, size, all).ok();
+    }
+    if kept.is_none() && image.is_animated() {
+        // The frame shown, the next one, and what decoding needs. Without room
+        // for them, the first frames play.
+        let streamed = image.source.as_ref().and_then(|source| {
+            Reserved::bytes(&job.owner, 2 * frame_bytes + source.held_bytes()).ok()
+        });
+        if let (Some(source), Some(reserved)) = (image.source.clone(), streamed) {
+            let from = [image.width, image.height];
+            let picture = move |frame: &DecodedFrame| {
+                ColorImage::new(target_dims, shrink(&frame.rgba, from, size))
+            };
+            return Ok(Decoded {
+                image: ColorImage::new(target_dims, shrink(&image.rgba, from, size)),
+                delay_ms: image.delay_ms,
+                extra_frames: Vec::new(),
+                frames: Some(Box::new(FrameStream::new(
+                    source,
+                    image.repeat,
+                    image.delay_ms,
+                    picture,
+                ))),
+                stream: None,
+                repeat: image.repeat,
+                natural,
+                vector: false,
+                reserved,
+            });
+        }
+        if job.wanted.least != [1, 1] {
+            // It is shown already: the picture it has, scaled, plays on.
+            return Err(Miss::Budget);
+        }
+    }
+    let (reserved, retained_count) = if let Some(reserved) = kept {
+        (reserved, all)
+    } else {
+        let mut count = all.min(max_frames).max(1);
         loop {
             match Reserved::animation_pixels(&job.owner, size, count) {
                 Ok(reserved) => break (reserved, count),
@@ -1217,7 +1267,6 @@ fn decode_raster(job: &Job, format: ImageFormat, bytes: Arc<Vec<u8>>) -> Result<
             }
         }
     };
-    let target_dims = size.map(|side| side as usize);
     let pixels = shrink(&image.rgba, [image.width, image.height], size);
     let mut extra_frames = Vec::with_capacity(retained_count.saturating_sub(1));
     for extra in image
@@ -1232,6 +1281,7 @@ fn decode_raster(job: &Job, format: ImageFormat, bytes: Arc<Vec<u8>>) -> Result<
         image: ColorImage::new(target_dims, pixels),
         delay_ms: image.delay_ms,
         extra_frames,
+        frames: None,
         stream: None,
         repeat: image.repeat,
         natural,
@@ -1315,7 +1365,7 @@ pub(crate) enum Look {
 struct Shown {
     texture: TextureHandle,
     size: [u32; 2],
-    animation: Option<AnimationPlayer>,
+    animation: Option<Playback>,
     stream: Option<SvgStream>,
     reserved: Reserved,
 }
@@ -1703,7 +1753,10 @@ impl DocumentImages {
             entry.vector = decoded.vector;
             let size = decoded.image.size.map(|side| side as u32);
             let (first_image, animation) = if decoded.extra_frames.is_empty() {
-                (Arc::new(decoded.image), None)
+                (
+                    Arc::new(decoded.image),
+                    decoded.frames.map(Playback::Streamed),
+                )
             } else {
                 let first = Arc::new(decoded.image);
                 let mut frames = Vec::with_capacity(1 + decoded.extra_frames.len());
@@ -1711,7 +1764,8 @@ impl DocumentImages {
                 for (img, delay_ms) in decoded.extra_frames {
                     frames.push(AnimationFrame::new(Arc::new(img), delay_ms));
                 }
-                (first, Some(AnimationPlayer::new(frames, decoded.repeat)))
+                let player = AnimationPlayer::new(frames, decoded.repeat);
+                (first, Some(Playback::Kept(player)))
             };
             entry.state = State::Ready(Shown {
                 size,
@@ -2165,6 +2219,61 @@ mod tests {
         assert_eq!(pixels, [2048, 3]);
         let pixels = wanted(room(Some(16384.0), Some(16384.0))).pixels(natural, true);
         assert_eq!(pixels, [2048, 2048]);
+    }
+
+    #[test]
+    fn a_long_animation_plays_its_first_frames_when_streaming_does_not_fit() {
+        // 1x1 GIF frames, more than are kept.
+        let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\xff\0".to_vec();
+        for _ in 0..301 {
+            gif.extend([0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0]);
+        }
+        gif.push(0x3B);
+        let owner = owner();
+        let decode_at = |left: u64, least: [u32; 2]| {
+            owner.budget().decoded = DECODED_PER_DOCUMENT - left;
+            let job = Job {
+                owner: Arc::clone(&owner),
+                request: 1,
+                cancelled: Arc::default(),
+                drawing: Arc::default(),
+                resized: Arc::default(),
+                source: Arc::new(ImageSource {
+                    key: [0; 32],
+                    origin: Origin::Data("".into()),
+                }),
+                reader: Reader::Queue(mpsc::channel().0),
+                wanted: Wanted {
+                    room: Room {
+                        width: None,
+                        height: None,
+                        available: 100.0,
+                    },
+                    pixels_per_point: 1.0,
+                    least,
+                },
+                again: false,
+                bytes: None,
+                done: None,
+                ctx: egui::Context::default(),
+            };
+            decode_raster(&job, ImageFormat::Gif, Arc::new(gif.clone()))
+        };
+        let decode = |left| decode_at(left, [1, 1]);
+        // Two frames of 4 bytes, the canvas and the file.
+        let needed = 2 * 4 + 4 + gif.len() as u64;
+        let streamed = decode(needed).ok().unwrap();
+        assert!(streamed.frames.is_some() && streamed.extra_frames.is_empty());
+        assert_eq!(streamed.reserved.bytes, needed);
+        let kept = decode(needed - 1).ok().unwrap();
+        assert!(kept.frames.is_none());
+        assert_eq!(kept.extra_frames.len(), 299);
+        let kept = decode(2 * 4).ok().unwrap();
+        assert_eq!(kept.extra_frames.len(), 1);
+        assert_eq!(decode(3).err(), Some(Miss::Budget));
+        // One that is shown already is not replaced by fewer frames.
+        assert!(decode_at(needed, [2, 2]).is_ok());
+        assert_eq!(decode_at(needed - 1, [2, 2]).err(), Some(Miss::Budget));
     }
 
     #[test]

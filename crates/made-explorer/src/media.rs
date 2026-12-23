@@ -398,6 +398,7 @@ fn load_from_io_error(path: &Path, error: &io::Error) -> MediaLoad {
 pub mod decode {
     use std::io::Cursor;
     use std::sync::mpsc::{self, Receiver, TryRecvError};
+    use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -490,6 +491,43 @@ pub mod decode {
         pub extra_frames: Vec<DecodedFrame>,
         /// Loop behavior when animated.
         pub repeat: RepeatCount,
+        /// `true` when the animation goes on after the frames kept here, which
+        /// reached the frame or pixel bounds.
+        pub cut: bool,
+        /// Reads the frames of an animated image again, one at a time.
+        pub source: Option<AnimationSource>,
+    }
+
+    /// The file of an animated image, from which its frames are read again.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct AnimationSource {
+        bytes: Arc<[u8]>,
+        format: ImageFormat,
+        width: u32,
+        height: u32,
+    }
+
+    impl AnimationSource {
+        /// Bytes held while frames are read: the file and the canvas that the
+        /// decoder draws each frame on.
+        #[must_use]
+        pub fn held_bytes(&self) -> u64 {
+            self.bytes.len() as u64 + u64::from(self.width) * u64::from(self.height) * 4
+        }
+
+        /// Starts at frame 0. Frames are decoded only as they are taken, with
+        /// the bounds of [`decode`]; the first one that is broken ends them.
+        pub fn frames(&self) -> impl Iterator<Item = DecodedFrame> {
+            let (width, height) = (self.width, self.height);
+            animation_frames(
+                Cursor::new(Arc::clone(&self.bytes)),
+                self.format,
+                decode_limits(),
+            )
+            .into_iter()
+            .flatten()
+            .map_while(move |frame| decoded_frame(frame.ok()?, width, height))
+        }
     }
 
     impl DecodedImage {
@@ -714,7 +752,17 @@ pub mod decode {
             bytes,
         } = file;
         let content = match kind {
-            MediaKind::Image(format) => decode_image(&bytes, format, size).map(Decoded::Image),
+            MediaKind::Image(format) => decode_image(&bytes, format, size).map(|mut image| {
+                if image.is_animated() {
+                    image.source = Some(AnimationSource {
+                        bytes: bytes.into(),
+                        format,
+                        width: image.width,
+                        height: image.height,
+                    });
+                }
+                Decoded::Image(image)
+            }),
             MediaKind::Svg => decode_svg(bytes, size).map(Decoded::Svg),
             MediaKind::Font(format) => decode_font(&bytes, format, size).map(Decoded::Font),
         };
@@ -826,17 +874,13 @@ pub mod decode {
 
         // The decoded frame can differ from the declared canvas (the largest
         // ICO entry, an animation frame), so the side limits apply to it too.
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(MAX_IMAGE_SIDE);
-        limits.max_image_height = Some(MAX_IMAGE_SIDE);
-        limits.max_alloc = Some(MAX_IMAGE_PIXEL_BYTES);
         decoder
-            .set_limits(limits.clone())
+            .set_limits(decode_limits())
             .map_err(|error| image_error(&error, label, size))?;
 
         // Animated GIF and WebP decode multiple frames within explicit caps.
         if matches!(expected, ImageFormat::Gif | ImageFormat::Webp) {
-            if let Some(animated) = decode_animated_image(bytes, expected, width, height, limits) {
+            if let Some(animated) = decode_animated_image(bytes, expected, width, height) {
                 return Ok(animated);
             }
         }
@@ -854,7 +898,17 @@ pub mod decode {
             delay_ms: DEFAULT_FRAME_DELAY_MS,
             extra_frames: Vec::new(),
             repeat: RepeatCount::Finite(1),
+            cut: false,
+            source: None,
         })
+    }
+
+    fn decode_limits() -> Limits {
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_SIDE);
+        limits.max_image_height = Some(MAX_IMAGE_SIDE);
+        limits.max_alloc = Some(MAX_IMAGE_PIXEL_BYTES);
+        limits
     }
 
     fn frame_delay_ms(frame: &image::Frame) -> u32 {
@@ -865,12 +919,22 @@ pub mod decode {
         normalize_frame_delay_ms(numer / denom)
     }
 
-    fn collect_frames<'a>(
-        frames: image::Frames<'a>,
+    /// The pixels of `frame`, unless it does not cover the image.
+    fn decoded_frame(frame: image::Frame, width: u32, height: u32) -> Option<DecodedFrame> {
+        let delay_ms = frame_delay_ms(&frame);
+        let buffer = frame.into_buffer();
+        (buffer.dimensions() == (width, height)).then(|| DecodedFrame {
+            rgba: buffer.into_raw(),
+            delay_ms,
+        })
+    }
+
+    /// Decodes the first frames of an animated GIF or WebP, within the bounds.
+    fn decode_animated_image(
+        bytes: &[u8],
         format: ImageFormat,
         width: u32,
         height: u32,
-        repeat: RepeatCount,
     ) -> Option<DecodedImage> {
         let frame_bytes = u64::from(width) * u64::from(height) * 4;
         if frame_bytes == 0 || frame_bytes > MAX_ANIMATION_PIXEL_BYTES {
@@ -878,40 +942,13 @@ pub mod decode {
         }
         let max_by_bytes = (MAX_ANIMATION_PIXEL_BYTES / frame_bytes) as usize;
         let max_frames = MAX_ANIMATION_FRAMES.min(max_by_bytes).max(1);
-        let mut iter = frames;
-        let first = iter.next()?.ok()?;
-        let first_buf = first.buffer();
-        if first_buf.width() != width || first_buf.height() != height {
-            return None;
-        }
-        let first_delay = frame_delay_ms(&first);
-        let first_rgba = first_buf.as_raw().clone();
-        let mut total_bytes = frame_bytes;
-        let mut extra_frames = Vec::new();
-        while 1 + extra_frames.len() < max_frames {
-            let Some(next) = iter.next() else {
-                break;
-            };
-            // A truncated trailing frame stops cleanly and keeps earlier valid frames.
-            let Ok(frame) = next else {
-                break;
-            };
-            let buf = frame.buffer();
-            if buf.width() != width || buf.height() != height {
-                break;
-            }
-            let Some(next_total) = total_bytes.checked_add(frame_bytes) else {
-                break;
-            };
-            if next_total > MAX_ANIMATION_PIXEL_BYTES {
-                break;
-            }
-            total_bytes = next_total;
-            extra_frames.push(DecodedFrame {
-                rgba: buf.as_raw().clone(),
-                delay_ms: frame_delay_ms(&frame),
-            });
-        }
+        let repeat = repeat_count(bytes, format)?;
+        // A truncated trailing frame stops cleanly and keeps earlier valid frames.
+        let mut frames = animation_frames(Cursor::new(bytes), format, decode_limits())?
+            .map_while(|frame| decoded_frame(frame.ok()?, width, height));
+        let first = frames.next()?;
+        let extra_frames: Vec<_> = frames.by_ref().take(max_frames - 1).collect();
+        let cut = 1 + extra_frames.len() == max_frames && frames.next().is_some();
         if extra_frames.is_empty() {
             return None;
         }
@@ -919,41 +956,48 @@ pub mod decode {
             format,
             width,
             height,
-            rgba: first_rgba,
-            delay_ms: first_delay,
+            rgba: first.rgba,
+            delay_ms: first.delay_ms,
             extra_frames,
             repeat,
+            cut,
+            source: None,
         })
     }
 
-    fn decode_animated_image(
-        bytes: &[u8],
+    /// The frames of an animated GIF or WebP, `None` for any other image.
+    fn animation_frames<'a, B: AsRef<[u8]> + 'a>(
+        bytes: Cursor<B>,
         format: ImageFormat,
-        width: u32,
-        height: u32,
         limits: Limits,
-    ) -> Option<DecodedImage> {
+    ) -> Option<image::Frames<'a>> {
         match format {
             ImageFormat::Gif => {
-                let mut decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
+                let mut decoder = GifDecoder::new(bytes).ok()?;
                 decoder.set_limits(limits).ok()?;
-                let repeat = parse_gif_repeat_count(bytes);
-                collect_frames(decoder.into_frames(), format, width, height, repeat)
+                Some(decoder.into_frames())
             }
             ImageFormat::Webp => {
-                let mut decoder = WebPDecoder::new(Cursor::new(bytes)).ok()?;
+                let mut decoder = WebPDecoder::new(bytes).ok()?;
                 if !decoder.has_animation() {
                     return None;
                 }
                 decoder.set_limits(limits).ok()?;
-                let repeat = match decoder.loop_count() {
-                    image::metadata::LoopCount::Infinite => RepeatCount::Infinite,
-                    image::metadata::LoopCount::Finite(n) => RepeatCount::Finite(n.get()),
-                };
-                collect_frames(decoder.into_frames(), format, width, height, repeat)
+                Some(decoder.into_frames())
             }
             _ => None,
         }
+    }
+
+    fn repeat_count(bytes: &[u8], format: ImageFormat) -> Option<RepeatCount> {
+        if format == ImageFormat::Gif {
+            return Some(parse_gif_repeat_count(bytes));
+        }
+        let decoder = WebPDecoder::new(Cursor::new(bytes)).ok()?;
+        Some(match decoder.loop_count() {
+            image::metadata::LoopCount::Infinite => RepeatCount::Infinite,
+            image::metadata::LoopCount::Finite(n) => RepeatCount::Finite(n.get()),
+        })
     }
 
     /// Parses the optional NETSCAPE2.0 / ANIMEXTS1.0 loop extension from a GIF.
