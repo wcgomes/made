@@ -17,7 +17,6 @@ Extends the sessions side that the archived change `20261222-open-workspace-rece
 - Starting, stopping (other than to delete), renaming or prompting a session from the list; showing its output.
 - Starting a program's background service, or signing in to one, to learn what runs in it.
 - Sessions of programs Made does not integrate, cloud sessions, and one list for several hosts.
-- Active Antigravity CLI sessions outside Made's tabs: it has no machine-readable listing.
 - Notifications, and any watching while the Open workspace screen is closed.
 - Changing the OpenCode session map of the title bar.
 
@@ -29,7 +28,7 @@ Made's own tabs already know their sessions and statuses. For the rest, each int
 
 - **A section, not a dot in the recent list:** a dot among up to 200 rows has to be searched for. The section shows only when something is active.
 - **One list ordered by status, not one group per status:** with a few sessions, group headings would take more room than rows. The dot and the word at the right carry the status.
-- **What each program can tell** (observed 2026-12-22, see `tasks.md`): Claude Code, OpenCode and Codex report running sessions and status to other programs; Grok Build keeps a list of open sessions, with status only through its plugin; Antigravity CLI shows it only in its own screens.
+- **What each program can tell** (observed 2026-12-22, see `tasks.md`): Claude Code, OpenCode and Codex report running sessions and status to other programs; Grok Build keeps a list of open sessions, with status only through its plugin; Antigravity CLI records running or idle in the summary store Made already reads, and marks which process has a conversation open.
 - **Never start a service to ask it:** asking must not change what runs on the host. A service that is off has no active sessions.
 - **A session running elsewhere is never resumed:** that would put two processes on one conversation. It opens only where its program can attach.
 - **Deleting an active session stops it first:** requested by the user. It is offered only where Made can stop the session: in its own tab or through the program's own command.
