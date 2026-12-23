@@ -1,6 +1,6 @@
 # Recent Sessions
 
-The Open workspace screen lists the sessions of the detected agent CLIs of the selected host and resumes one in its folder. Contract: `Open Workspace Recent Sessions`, `Open Workspace Session Resume`, `Open Workspace Session Deletion` and `Session list reading boundary` in the [change spec](../../specs/changes/open-workspace-recent-sessions/spec.md); probed store formats are in its [tasks](../../specs/changes/open-workspace-recent-sessions/tasks.md).
+The Open workspace screen lists the sessions of the detected agent CLIs of the selected host and resumes one in its folder. Contract: `Open Workspace Recent Sessions`, `Open Workspace Session Resume`, `Open Workspace Session Deletion` and `Session list reading boundary` in [`made-ui-ux.md`](../../specs/made-ui-ux.md); probed store formats are in its [tasks](../../specs/changes/archive/20261222-open-workspace-recent-sessions/tasks.md).
 
 ## Where things are
 

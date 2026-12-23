@@ -908,13 +908,13 @@ The choice between the file tree and the git view MUST be remembered separately 
 
 ### Requirement: Open Workspace Screen
 
-Made MUST present one Open workspace screen as the single surface for choosing a host, a folder and a launch program for a new workspace tab. It MUST be shown when the user activates the app-drawn `+` control, at startup with `--picker` (an explicit workspace path still takes precedence under the core `Workspace Launch` requirement), after the last workspace tab closes, and as the test-only smoke surface without a folder. Activating `+` MUST open this screen directly and MUST NOT show an intermediate menu, whether or not any integrated TUI is detected or any SSH server is saved. This screen is the surface the live contract calls the folder picker: every requirement this change does not modify that refers to the folder picker, picker, picker card, picker surface, picker list, picker rows, picker wordmark or add-workspace flow, or to the Open folder action, MUST be read as referring to this screen, its folder rows and the `+` control; a reference to choosing a row or item of the `+` menu or `+` new-tab menu MUST be read as activating the corresponding launch button of this screen.
+Made MUST present one Open workspace screen as the single surface for choosing a host and then either a folder and a launch program for a new workspace tab or a recent agent session to resume. It MUST be shown when the user activates the app-drawn `+` control, at startup with `--picker` (an explicit workspace path still takes precedence under the core `Workspace Launch` requirement), after the last workspace tab closes, and as the test-only smoke surface without a folder. Activating `+` MUST open this screen directly and MUST NOT show an intermediate menu, whether or not any integrated TUI is detected or any SSH server is saved. This screen is the surface the live contract calls the folder picker: every requirement this change does not modify that refers to the folder picker, picker, picker card, picker surface, picker list, picker rows, picker wordmark or add-workspace flow, or to the Open folder action, MUST be read as referring to this screen, its folder rows and the `+` control; a reference to choosing a row or item of the `+` menu or `+` new-tab menu MUST be read as activating the corresponding launch button of this screen.
 
-The screen MUST be a card that grows with the window in both dimensions, inset from the window edges by 48px horizontally and 32px vertically in the wide layout and 16px horizontally and 12px vertically in the compact layout (below 900px width), except that its top edge MUST NOT enter the title-bar band of `Integrated Window Title Bar` (38px wide layout, 34px compact), so the top edge is the larger of the vertical inset and the band height, and the window backdrop shows around it; the card uses the conditional glass defined for it by `Calm Editor Visual System`. It carries the brand-only `MADE` wordmark and version, an icon-only Close X with tooltip, and Escape; it MUST NOT show a Back action. The card's Close X closes only this screen and never the window; the caption buttons of the title bar close the window on Windows and Linux and the native close button does on macOS. Escape (when no text field is being edited) and Close MUST return to the live workspace when one exists and otherwise open the default home/terminal fallback. Opening the screen, cancelling it and launching from it MUST leave every existing tab's shell, processes and state untouched. From top to bottom it MUST present the host bar, a notice line, the folder navigation (toolbar with address bar, then folder tree), the git and worktree area when applicable, and the launch bar. The launch bar MUST remain visible without scrolling the screen at 1280×800 and 720×480, and at 720×480 the folder tree MUST keep at least four visible rows while the worktree list is shown. No local shell, explorer or TUI process and no remote terminal session MUST start before the user activates a launch button; selecting an SSH host MAY start that server's SSH connection and companion helper for browsing only, as SSH-12 defines. When a launch starts, the screen MUST close and the new tab MUST be selected once its runtime is ready; a launch that fails validation MUST keep the screen open with a contextual, non-blocking error.
+The screen MUST be a card that grows with the window in both dimensions, inset from the window edges by 48px horizontally and 32px vertically in the wide layout and 16px horizontally and 12px vertically in the compact layout (below 900px width), except that its top edge MUST NOT enter the title-bar band of `Integrated Window Title Bar` (38px wide layout, 34px compact), so the top edge is the larger of the vertical inset and the band height, and the window backdrop shows around it; the card uses the conditional glass defined for it by `Calm Editor Visual System`. It carries the brand-only `MADE` wordmark and version, an icon-only Close X with tooltip, and Escape; it MUST NOT show a Back action. The card's Close X closes only this screen and never the window; the caption buttons of the title bar close the window on Windows and Linux and the native close button does on macOS. Escape (when no text field is being edited) and Close MUST return to the live workspace when one exists and otherwise open the default home/terminal fallback. Opening the screen, cancelling it and launching from it MUST leave every existing tab's shell, processes and state untouched. From top to bottom it MUST present the host bar, a notice line, and then, below the notice line, which is never part of a side, two sides laid out as `Open Workspace Recent Sessions` defines, which also says when the folder side stands alone: the folder side, with the folder navigation (toolbar with address bar, then folder tree), the git and worktree area when applicable, and the launch bar, and the sessions side. While the folder side is shown, the launch bar MUST remain visible without scrolling the screen at 1280×800 and 720×480, and at 720×480 the folder tree MUST keep at least four visible rows while the worktree list is shown. No local shell, explorer or TUI process and no remote terminal session MUST start before the user activates a launch button or a session row; selecting an SSH host MAY start that server's SSH connection and companion helper for browsing only, as SSH-12 defines. When a launch starts, the screen MUST close and the new tab MUST be selected once its runtime is ready; a launch that fails validation MUST keep the screen open with a contextual, non-blocking error.
 
-The notice line MUST show, as text in `ERROR` color with an error glyph so it does not rely on color alone, every unresolved failure of the selected SSH host: its connection or authentication, host-key trust, staging consent, companion staging, opening the browse grant, and any browse operation (listing, address check or git read), for example `A packaged companion file is missing. Made did not start a local shell.`, as well as a failed connection test (SSH-01) and a launch that fails validation. While such a failure is unresolved the notice line MUST NOT be blank. Each notice MUST be dismissible through a keyboard-reachable close control and by Escape while the notice is focused, and MUST clear when another host is selected or when a later operation of the same kind succeeds. The host button's state badge, tooltip and accessible name MUST still reflect the failure after the notice is dismissed. With no failure, the notice line shows nothing and a successful operation adds no text.
+The notice line MUST show, as text in `ERROR` color with an error glyph so it does not rely on color alone, every unresolved failure of the selected SSH host: its connection or authentication, host-key trust, staging consent, companion staging, opening the browse grant, and any browse operation (listing, address check or git read, but not a session list read, which `Open Workspace Recent Sessions` reports on its own side), for example `A packaged companion file is missing. Made did not start a local shell.`, as well as a failed connection test (SSH-01) and a launch that fails validation. While such a failure is unresolved the notice line MUST NOT be blank. Each notice MUST be dismissible through a keyboard-reachable close control and by Escape while the notice is focused, and MUST clear when another host is selected or when a later operation of the same kind succeeds. The host button's state badge, tooltip and accessible name MUST still reflect the failure after the notice is dismissed. With no failure, the notice line shows nothing and a successful operation adds no text.
 
-When the screen opens, the selected host MUST be the host of the active workspace tab, or Local when no workspace is active or the active tab's server record no longer exists. Screen state (selected host, folder, worktree, address text) MUST NOT persist across app restart. Keyboard: Tab MUST move host bar → address bar → folder tree → worktree list (when shown) → launch bar → Close; Cmd/Ctrl+Enter MUST activate the Terminal launch button for the current effective launch path. Folder rows and worktree rows convey focus and selection only by the inset `BG_SELECTED` fill plus `TEXT_PRIMARY` text with no outline, the same deliberate exception as picker rows; every other control on the screen MUST show its focus ring, expose a tooltip and accessible name when it is icon-only, and have a target of at least 24×24. No text on the screen MUST be below 10px.
+When the screen opens, the selected host MUST be the host of the active workspace tab, or Local when no workspace is active or the active tab's server record no longer exists. Screen state (selected host, folder, worktree, address text, shown side, session filter) MUST NOT persist across app restart. Keyboard: Tab MUST move host bar → address bar → folder tree → worktree list (when shown) → launch bar → sessions side → Close, with the changes `Open Workspace Recent Sessions` makes for the compact layout; Cmd/Ctrl+Enter MUST activate the Terminal launch button for the current effective launch path while the folder side is shown. Folder rows, worktree rows and session rows convey focus and selection only by the inset `BG_SELECTED` fill plus `TEXT_PRIMARY` text with no outline, the same deliberate exception as picker rows; every other control on the screen MUST show its focus ring, expose a tooltip and accessible name when it is icon-only, and have a target of at least 24×24. No text on the screen MUST be below 10px.
 
 #### Scenario: Plus opens the screen directly
 
@@ -926,7 +926,7 @@ When the screen opens, the selected host MUST be the host of the active workspac
 
 - Given Made started with `--picker`, then a window whose last tab was just closed, then a live workspace where the user activates `+`
 - When the screen is shown in each case
-- Then it is the same Open workspace screen with host bar, folder navigation and launch bar; no Back action is shown in any case; and no shell, explorer or TUI process has started
+- Then it is the same Open workspace screen with host bar, folder navigation, launch bar and sessions side; no Back action is shown in any case; and no shell, explorer or TUI process has started
 
 #### Scenario: Cancel preserves the workspace
 
@@ -938,7 +938,7 @@ When the screen opens, the selected host MUST be the host of the active workspac
 
 - Given a 720×480 window, a selected repository with five linked worktrees and three detected TUIs, then the same at 1280×800
 - When the screen lays out
-- Then the host bar, address bar, at least four folder rows, the worktree list (scrolling within its own area) and the full two-row launch bar are visible without scrolling the screen, nothing clips or overlaps, and every control is reachable by keyboard in the documented Tab order
+- Then, with the `Folder` side shown at 720×480, the host bar, address bar, at least four folder rows, the worktree list (scrolling within its own area) and the full two-row launch bar are visible without scrolling the screen, nothing clips or overlaps, and every control is reachable by keyboard in the documented Tab order
 
 #### Scenario: Browse failure shows a dismissible error notice
 
@@ -950,7 +950,7 @@ When the screen opens, the selected host MUST be the host of the active workspac
 
 - Given the screen at 720×480, 1280×800 and 1920×1200
 - When the window is resized between those sizes
-- Then the card grows and shrinks in both dimensions, keeps 16px horizontal margins in the compact layout and 48px in the wide layout, 12px and 32px side and bottom margins, and a top edge below the 34px or 38px title-bar band, with the backdrop visible around it, and at 720×480 at least four folder rows and the whole launch bar stay visible
+- Then the card grows and shrinks in both dimensions, keeps 16px horizontal margins in the compact layout and 48px in the wide layout, 12px and 32px side and bottom margins, and a top edge below the 34px or 38px title-bar band, with the backdrop visible around it, and at 720×480, with the `Folder` side shown, at least four folder rows and the whole launch bar stay visible
 
 #### Scenario: Default host follows the active tab
 
@@ -1028,7 +1028,7 @@ The launch target MUST be the selected folder row, or the current root when noth
 
 ### Requirement: Open Workspace Launch Bar
 
-Below the folder navigation and the git and worktree area the screen MUST show a launch bar in its footer, of two rows. Row 1 MUST be the launch target display, left-aligned at the footer's content inset: the label `Launch in`, the git indicator when applicable, the effective launch path in monospace, middle-ellipsized when it does not fit, with the full path in its tooltip and accessible name, and the change pills when they are shown beside the indicator. Row 2 MUST hold the launch buttons, horizontally centered in the footer, each with a 16px leading icon and a text label. The rows MUST never overlap, row 1 MUST never exceed the footer width, and the buttons MUST NOT move when the path, git indicator or pills change: when space is short the path MUST shorten first, and pills that still do not fit MUST be hidden from the end of row 1, with the git indicator's tooltip and accessible name then listing the hidden counts. `Terminal`, with the app-drawn terminal glyph, MUST be first and always present; then one button per integrated TUI detected on the selected host, in alphabetical catalog order Antigravity CLI (`antigravity.svg`), Claude Code (`claude-code.svg`), Codex (`codex.svg`), Grok Build (`grok.svg`), OpenCode (`opencode.svg`), omitting programs not detected on that host. The effective launch path MUST be the selected worktree when the worktree list is shown, otherwise the launch target. Launch buttons MUST be enabled only when there is an effective launch path and, for an SSH host, while that server is connected; a disabled button MUST say why in its tooltip. Launch buttons MUST be reachable by Tab and Left/Right and activate on Enter or Space. Every launch button, Terminal and each TUI alike, MUST share one identical style: radius 6, height 26px (24px in the compact layout), no border or stroke; at rest a `BG_SELECTED` fill with a `TEXT_SECONDARY` label; on hover an `ACCENT_TINT` fill with a `TEXT_PRIMARY` label; while pressed a `BG_HOVER` fill with a `TEXT_PRIMARY` label; and for keyboard focus the existing focus treatment of a 2px gap and a 1.5px `FOCUS` ring. Hover and pressed MUST change only the fill and label color. No launch button MUST receive accent, primary or other emphasis beyond that shared `ACCENT_TINT` hover, including an `ACCENT` fill, accent text, a different size or a distinct rest fill; Terminal is distinguished only by being first and by being the Cmd/Ctrl+Enter target. A disabled button keeps the same shape with reduced opacity and no hover change.
+Below the folder navigation and the git and worktree area the folder side MUST show a launch bar in its footer, which spans that side only, of a target row and a button row. Row 1 MUST be the launch target display, left-aligned at the footer's content inset: the label `Launch in`, the git indicator when applicable, the effective launch path in monospace, middle-ellipsized when it does not fit, with the full path in its tooltip and accessible name, and the change pills when they are shown beside the indicator. Row 2 MUST hold the launch buttons, horizontally centered in the footer, each with a 16px leading icon and a text label. When the buttons do not fit the footer width in one line they MUST wrap onto a second centered line in the same order, divided so that the first line holds half of them, rounded up, or as many more as the second cannot take; when they do not fit in two lines, or a second line would leave fewer than four visible folder rows with a worktree list and the `New worktree` form open, the program buttons MUST instead show only their icon, with their name in the tooltip and accessible name and a target of at least 24×24, on one line, while `Terminal` keeps its label. This choice MUST depend only on the window size and the detected programs, never on the folder, repository, form or notices of the moment, so the buttons keep their form while the user browses. The rows MUST never overlap, row 1 MUST never exceed the footer width, and the buttons MUST NOT move when the path, git indicator or pills change: when space is short the path MUST shorten first, and pills that still do not fit MUST be hidden from the end of row 1, with the git indicator's tooltip and accessible name then listing the hidden counts. `Terminal`, with the app-drawn terminal glyph, MUST be first and always present; then one button per integrated TUI detected on the selected host, in alphabetical catalog order Antigravity CLI (`antigravity.svg`), Claude Code (`claude-code.svg`), Codex (`codex.svg`), Grok Build (`grok.svg`), OpenCode (`opencode.svg`), omitting programs not detected on that host. The effective launch path MUST be the selected worktree when the worktree list is shown, otherwise the launch target. Launch buttons MUST be enabled only when there is an effective launch path and, for an SSH host, while that server is connected; a disabled button MUST say why in its tooltip. Launch buttons MUST be reachable by Tab and Left/Right and activate on Enter or Space. Every launch button, Terminal and each TUI alike, MUST share one identical style: radius 6, height 26px (24px in the compact layout), no border or stroke; at rest a `BG_SELECTED` fill with a `TEXT_SECONDARY` label; on hover an `ACCENT_TINT` fill with a `TEXT_PRIMARY` label; while pressed a `BG_HOVER` fill with a `TEXT_PRIMARY` label; and for keyboard focus the existing focus treatment of a 2px gap and a 1.5px `FOCUS` ring. Hover and pressed MUST change only the fill and label color. No launch button MUST receive accent, primary or other emphasis beyond that shared `ACCENT_TINT` hover, including an `ACCENT` fill, accent text, a different size or a distinct rest fill; Terminal is distinguished only by being first and by being the Cmd/Ctrl+Enter target. A disabled button keeps the same shape with reduced opacity and no hover change.
 
 Activating `Terminal` for Local MUST open a new local workspace tab whose shell starts in, and whose explorer is rooted at, the effective launch path, with the existing confirmation semantics and process boundaries of the core `Workspace Launch` requirement. Activating a TUI button for Local MUST start that program as the catalog requirement for it defines, in a new tab whose launch folder and explorer root are the effective launch path. Activating a button for an SSH host MUST start the corresponding SSH launch of SSH-01 bound to that server and the effective launch path. In every case the current tab MUST keep running and no further selection surface is shown. Launching MUST NOT wait for pending git or worktree reads.
 
@@ -1060,13 +1060,209 @@ Activating `Terminal` for Local MUST open a new local workspace tab whose shell 
 
 - Given a 720×480 window and then 1280×800, Local selected with a short path and then a 200-character effective launch path in a repository without linked worktrees that has conflicted, staged, modified and untracked changes, and three detected TUIs
 - When the launch bar lays out and the path changes between the short and the long one
-- Then row 1 starts at the footer's content inset with `Launch in`, the git indicator, the path in monospace middle-ellipsized with the full path in its tooltip and accessible name, and the pills that fit; row 2 shows Terminal, OpenCode, Grok Build and Claude Code centered in the footer at their normal size; the buttons do not move when the path changes, nothing overlaps or exceeds the footer, and at 720×480 at least four folder rows and the whole launch bar stay visible
+- Then, in the folder side, row 1 starts at the footer's content inset with `Launch in`, the git indicator, the path in monospace middle-ellipsized with the full path in its tooltip and accessible name, and the pills that fit; row 2 shows Terminal, OpenCode, Grok Build and Claude Code centered in the footer at their normal size; the buttons do not move when the path changes, nothing overlaps or exceeds the footer, and at 720×480 at least four folder rows and the whole launch bar stay visible
 
 #### Scenario: Remote launch is disabled until connected
 
 - Given server A is selected and still connecting
 - When the user inspects the launch bar
 - Then Terminal and any shown TUI buttons are disabled with a tooltip saying the server is not connected, and Local remains selectable
+
+#### Scenario: Launch buttons fit half the card
+
+- Given Local with all five programs detected at 900×600, 1280×800, 1920×1200 and 720×480, with and without a worktree list
+- When the folder side lays out
+- Then, unchanged by selecting a repository or opening the `New worktree` form, the six buttons are on one centered line where they fit, else on two balanced lines in catalog order, else on one line with icon-only program buttons whose tooltips and accessible names give the program; at least four folder rows stay visible while that form is closed, and nothing clips, overlaps or enters the sessions side
+
+### Requirement: Open Workspace Recent Sessions
+
+The Open workspace screen MUST offer, beside its folder side, a sessions side: one list that merges the recent resumable sessions of every integrated agent program detected on the selected host, newest first by the time of last activity. The list MUST belong to the selected host alone: Local lists this computer's sessions and an SSH host lists that server's, with the same rows, order, states and actions, and sessions of one host MUST NOT be shown under another. Subagent and child sessions, sessions the program marks archived or deleted, and sessions of non-interactive (headless) runs MUST NOT be listed. The list MUST hold at most the 200 most recent sessions of the host; when more exist, a quiet last line MUST say `Showing the 200 most recent sessions`. A session can be deleted as `Open Workspace Session Deletion` defines; Made MUST NOT offer to archive, rename or otherwise change one.
+
+The sessions side MUST NOT be shown while the detection of programs on the selected host has finished and found none: the folder side then takes the whole area in both layouts, with no dividing line and no switch, and no session store is read. Until that detection finishes, and for an SSH host that is not connected, the side stays, so the screen changes at most once, when the answer is known.
+
+In the wide layout (900px and wider) the area below the host bar and the notice line MUST be divided into two equal halves by one `BORDER_HEADER` line: the folder side (toolbar, folder tree, worktree area and launch bar) at the left and the sessions side at the right, each filling the height of that area. In the compact layout the two sides MUST share the area, one shown at a time, chosen by a two-segment switch labeled `Folder` and `Recent sessions`, 24px high and centered in the card's brand row so that it takes no height from the sides, with `Folder` selected when the screen opens; when the row is too narrow the `Open workspace` title MUST give way to the switch; switching MUST NOT lose the folder, worktree, address, filter or list position of either side. The chosen segment MUST be kept while the screen stays open, including across host changes and resizes between layouts.
+
+The sessions side MUST have a header the height of the folder toolbar with the title `Recent sessions`, a filter field with the placeholder `Filter sessions`, and an icon-only `Refresh sessions` action. Each session MUST be one row, 44px high (40px compact), with the inset, radius-6 `BG_HOVER` hover and `BG_SELECTED` selected fills of the folder rows and no border, separator, badge or pill, holding: the 16px mark of the program it came from in a leading slot, centered on the row; the session title on the first line at 13px in `TEXT_SECONDARY` (`TEXT_PRIMARY` when hovered or selected), end-ellipsized; the age right-aligned on the first line in `TEXT_TERTIARY`; and on the second line, at 10.5px in `TEXT_TERTIARY`, the session's folder in monospace, middle-ellipsized, with the home folder of that host shortened to `~`, followed by the branch when one is recorded. The folder MUST shorten before the branch, a branch MUST take at most 40% of the line, and the title, age, folder and branch MUST NOT overlap. The age MUST read `now` under one minute, then `<n>m`, `<n>h` under 24 hours, `<n>d` under 7 days, and otherwise the local month and day, with the year when it is not the current one. The row's tooltip and accessible name MUST give the program name, full title, full folder path, branch and the full local date and time, so neither the program nor any shortened text relies on the image or on color. The branch is the one the program recorded for the session; Made MUST NOT read git for it, and MUST show no placeholder when none is recorded. Ages MUST be computed when a frame is painted and MUST NOT schedule frames of their own.
+
+The title MUST be the name the user gave the session, else the title the program generated, else the short label the program itself would show for it, which can be the start of the first prompt, with that label cut to at most 120 characters, else `Untitled session`. Any title longer than 1,000 characters MUST be cut there, and that is the full title of this requirement. Titles, folders and branches MUST be treated as untrusted text and sanitized as session titles are elsewhere in Made before they are shown.
+
+The filter MUST match, without regard to case, every typed word against the title, folder, branch and program name of the loaded sessions, and MUST update as the user types. Escape in a filter with text MUST clear the text, and in an empty filter MUST leave the field; both keep the screen open.
+
+The states of the list MUST be: `Loading sessions…` while a first read runs; the rows; `No recent sessions` when every read succeeded and found none; `Looking for agents…` while the detection of programs on that host has not finished; `No sessions match “<filter>”`; and, for an SSH host that is not connected, `Connect to this host to see its sessions`, or `Connecting…` while it is connecting; `Sessions need Made's helper on this host` when it is connected but the helper is absent because its staging consent is pending or was refused or its staging failed; and `Update Made's helper on this host to see its sessions` when the helper lacks the session list. The last two MUST leave the consent, failure and update actions where SSH-06 and `Open Workspace Screen` put them. When the sessions of one or more programs cannot be read, the sessions of the others MUST be shown and one quiet line at the bottom of the side MUST name the programs that failed, for example `Could not read sessions from Codex`, with a warning glyph and the reason in its tooltip; when all of them fail that line stands in place of the list. A failed session read MUST be reported only there and MUST NOT use the notice line, block browsing or launching, or be shown as an empty list.
+
+The list MUST be read when the screen opens, when another host is selected, when an SSH host becomes connected or its helper becomes available, when the detection of programs on the host finishes, and when the user activates Refresh. Rows MUST appear together, once every program has answered or its read has reached its time limit, so that rows never move under the pointer; a refresh MUST keep the present rows, selection and scroll position by session until the new ones replace them. Results for a previous host, connection or screen MUST be discarded.
+
+Keyboard: Tab MUST reach the sessions side after the launch bar and before Close, in the order filter, Refresh, list, and then the trash of the selected row that `Open Workspace Session Deletion` shows while the list has the keyboard; in the compact layout the segment switch comes before the host bar and only the shown side is in the Tab order. While the folder side is hidden, no key MUST act on it: tree keys do nothing there and Cmd/Ctrl+Enter launches nothing. The switch MUST be operated with Left/Right and Enter or Space. In the list Up/Down, Home/End and Page Up/Page Down MUST move the selection and keep it in view, and Enter MUST open the selected session; Down in the filter MUST move to the first row. The list follows the deliberate exception of folder rows: selection by fill and text color, with no outline. It MUST scroll with the floating overlay scrollbar of the screen.
+
+#### Scenario: One merged list, newest first
+
+- Given Local with all five programs detected and sessions of each at known times, among them a subagent session, an archived session and a headless run
+- When the user opens the screen at 1280×800
+- Then the area below the host bar shows the folder side and the sessions side as equal halves, one list holds the sessions of all five programs newest first, each with its program's mark, title, age and, on a quieter second line, folder and recorded branch, and the subagent, archived and headless sessions are absent
+
+#### Scenario: Row text degrades cleanly
+
+- Given sessions with a 300-character title, a 200-character folder, a 100-character branch, no branch, no title, and a title with control and bidirectional characters, at 900×600, 1280×800 and 720×480
+- When the rows are laid out
+- Then titles end-ellipsize, folders middle-ellipsize before the branch shortens, nothing overlaps or clips, the row without a branch shows no placeholder, the untitled one shows the program's own label or `Untitled session`, the unsafe characters are removed, and each tooltip and accessible name gives the program, full title, folder, branch and date
+
+#### Scenario: Ages read naturally
+
+- Given sessions last active 20 seconds, 5 minutes, 23 hours, 3 days, 40 days and 14 months ago
+- When the list is painted, and the window then stays idle for five minutes
+- Then the ages read `now`, `5m`, `23h`, `3d`, a month and day, and a month, day and year, and the idle window runs no frame because of them
+
+#### Scenario: Filter
+
+- Given a loaded list with sessions of several programs, folders and branches
+- When the user types `made codex`, then a text nothing matches, then presses Escape twice
+- Then only sessions matching both words remain, then `No sessions match` names the text, then the filter is empty with all rows back, then the field is left, and the screen is still open
+
+#### Scenario: Loading, empty and partial failure
+
+- Given in turn a host whose detection is running, one whose first read is running, one with programs and no sessions, one where Codex's store has an unknown format, and one where every store fails
+- When the sessions side is shown
+- Then it shows `Looking for agents…`, `Loading sessions…`, `No recent sessions`, the other programs' rows with `Could not read sessions from Codex` at the bottom, and the failure line alone, while the folder side stays usable and the notice line stays empty in every case
+
+#### Scenario: No agent on the host
+
+- Given Local with no program detected and server A with claude detected, at 1280×800 and 720×480, with `Recent sessions` chosen on A in the compact layout
+- When the user opens the screen, selects A, and selects Local again
+- Then on Local the folder side fills the area below the host bar with no dividing line, switch, filter or session list, Tab goes from the launch bar to Close, and Cmd/Ctrl+Enter launches Terminal; and on A both layouts are as for any host, with the chosen segment kept
+
+#### Scenario: Rows do not move under the pointer
+
+- Given a program that answers at once and another that never answers
+- When the screen opens, and later the user refreshes with a row selected
+- Then the rows appear once, when the slow program's time limit passes, with that program named as failed; and the refresh keeps the rows, selection and scroll position until the new list replaces them
+
+#### Scenario: Compact layout switches sides
+
+- Given the screen at 720×480 with a selected folder, a worktree list and a filter typed in the sessions side
+- When the user switches between `Folder` and `Recent sessions` by pointer and by keyboard, selects another host, and widens the window to 1280
+- Then one side is shown at a time with the requirements of `Open Workspace Screen` for the folder side intact, neither side loses its state by switching, the switch takes no height from either side, Cmd/Ctrl+Enter launches nothing while `Recent sessions` is shown, the chosen segment survives the host change, and the wide layout shows both sides
+
+#### Scenario: Keyboard only
+
+- Given the screen at 1280×800 with sessions loaded
+- When the user presses Tab from the host bar to the end, moves in the list with Down, End and Home, and presses Enter
+- Then focus passes address bar, folder tree, worktree list, launch bar, filter, Refresh, session list, the selected row's trash and Close in that order, the selection stays in view, and Enter opens the selected session
+
+### Requirement: Open Workspace Session Resume
+
+Activating a session row, with one click or with Enter, MUST open that session: a new tab on the same host whose child is the program the session came from, started directly with no shell first, resuming exactly that session by its identifier, with the session's own folder as launch folder and explorer root. The folder, worktree and host selections of the folder side MUST NOT affect it. No further selection surface MUST be shown, the current tab MUST keep running, and the screen MUST close when the launch starts, as for a launch button. Only one session MUST be opened by one activation, including a double click.
+
+A resume launch MUST be the program's direct launch in everything but its arguments: the same resolved executable, environment contribution, plugin loading, session follow, tab presentation and exit behavior, on Local and on SSH. Its arguments MUST be only the program's documented resume option and the session identifier, each passed as a separate argument and never through a shell. A direct launch argument that opens another view, such as Grok Build's `dashboard`, MUST NOT be added. An identifier that is not 1 to 128 ASCII letters, digits, `-` or `_`, or that starts with `-`, MUST make the session unlisted. Launch buttons, tab-menu launches and programs typed in a shell MUST NOT be affected by this requirement.
+
+When a tab of the same host is known to have that session open, Made MUST select that tab and close the screen instead of starting the session a second time. A tab is known to have it when its live program last reported that session, or when the tab was opened for that session and its program is still running and has not reported another one. When Made cannot know, it MUST start the session and leave any conflict to the program's own message in the terminal.
+
+The folder MUST be checked on its host before the program starts. A session whose folder is missing or unreadable when the list is read MUST be shown with reduced opacity, with `Folder not found` or `Folder is not readable` in place of its branch, and MUST NOT be activatable; it stays selectable by keyboard so its reason can be read. When the folder disappears after the list was read, or the program is no longer found, activating the row MUST keep the screen open with the reason in the notice line, start nothing, and never fall back to another folder, host or a new session. Made MUST NOT switch branches, create folders or worktrees or otherwise prepare the folder for a resume.
+
+Made MUST NOT resume a session on its own: not at startup, not on reconnect and not when a tab's program ends. When the user chooses the existing restart action of an ended tab that was opened for a session, it MUST start that same session again in the same folder.
+
+#### Scenario: Resuming each program's session
+
+- Given Local with one listed session of each of the five programs, all in `/work/api`, while the folder side has `/work/web` selected
+- When the user activates each row
+- Then each opens a new tab whose child is that program's absolute path with only its resume option and that session's identifier, in `/work/api` as launch folder and explorer root, with the environment of that program's launch button, no shell first, and Grok Build without `dashboard`; and the launch buttons still start the programs with their previous arguments
+
+#### Scenario: An open session is selected, not duplicated
+
+- Given a tab opened from the list for session A, a tab whose Claude Code reported session B, and a tab opened for session C whose program has since reported session D
+- When the user activates A, B, C and D in turn
+- Then A, B and D select their existing tab and start nothing, and C starts in a new tab
+
+#### Scenario: Missing folder
+
+- Given a session whose folder was deleted before the list was read, and one whose folder is deleted after
+- When the user clicks the first and then the second
+- Then the first is dimmed with `Folder not found` and does nothing, and the second keeps the screen open with the reason in the notice line; no process starts and no other folder is used
+
+#### Scenario: Hostile identifiers
+
+- Given stores holding sessions whose identifiers are `--dangerously-skip-permissions`, `a;rm -rf ~`, `../../x`, an empty string and 200 characters long
+- When the list is read
+- Then none of them is listed and no process is started with them
+
+#### Scenario: A double click opens one tab
+
+- Given a listed session
+- When the user double-clicks its row
+- Then exactly one tab opens
+
+### Requirement: Open Workspace Session Deletion
+
+Made MUST let the user delete a listed session of the selected host, Local or SSH, from its row, with the controls and confirmation of a Worktrees row. While the pointer is on the row, or the row is selected and the list has the keyboard, a trash button MUST show at the right end of the row, centered on it, in place of the age; the title MUST NOT move, and the second line MUST end before the button. Delete, or Cmd+Backspace on macOS, on the selected row MUST act as its trash button. The trash MUST be offered for a session whose folder is missing or unreadable too, and MUST NOT be offered for the row that is being opened or while another deletion runs. Activating it MUST delete nothing: it MUST replace the row's text with `Delete “<title>”?`, ellipsized, beside a check and an x, with the program's mark kept, the keyboard on the check, and a tooltip saying that the session is permanently deleted from its program. Only the check deletes; it MUST ignore a press that began before it had been visible long enough to be seen, as other confirmations in Made do. The x and Escape MUST cancel and give the keyboard back to the list. Only one row asks at a time, a row that asks MUST NOT open its session, and the question MUST go away when its row leaves the list or another host is selected.
+
+A confirmed deletion MUST delete exactly that session, with the subagent sessions and data its program deletes along with it, and nothing else. For Antigravity CLI, Codex, Grok Build and OpenCode, Made MUST run the program's own documented deletion of one session, with the executable and environment of its direct launch, the identifier as a separate argument, no shell, no terminal and no input, and only the option that skips the program's own question, since the user already answered it. Claude Code has no such command, so Made MUST do what the deletion of Anthropic's own Agent SDK does and no more: remove the session's conversation file and the folder of the same name beside it, in every project folder of the store that holds that session, the conversation file last, so that a deletion cut short leaves the session listed. Links MUST NOT lead that removal outside the store, and a link MUST NOT be followed to delete what it names. An identifier that `Open Workspace Session Resume` refuses MUST NOT reach a deletion, nor one that is not a UUID for Claude Code and Codex, which name their sessions so. Made MUST NOT archive, rename or otherwise change a session, and MUST NOT delete one without that confirmation.
+
+A session that a tab of the same host is known to have open, as `Open Workspace Session Resume` defines it, MUST NOT be deleted: the check MUST then delete nothing and the notice line MUST ask to close that tab first. Made cannot know of a session open outside its tabs.
+
+The deletion MUST run off the UI thread and end within 60 seconds, showing a busy mark in place of the trash, and MUST NOT block the list, browsing, launching or closing the screen. Leaving the host or the screen, or losing the connection, MUST NOT stop a deletion that a server has started. When it succeeds the row MUST leave the list at once, the selection MUST move to the row that takes its place, and the list MUST be read again. When it fails, is refused or gets no answer, the notice line MUST say that the session was not deleted, was deleted only in part, or that it is not known whether it was, also on another host and when the screen opens again, with a reason that holds no output of the program, and the list MUST be read again so that it shows what the store holds. A read that started before the deletion MUST NOT bring the row back.
+
+#### Scenario: Deleting asks first
+
+- Given a list with sessions of several programs
+- When the user points at a row, activates its trash, and answers with the x, then again with Escape, then again with the check
+- Then the trash appears in place of the age only while pointed at, the row asks `Delete “<title>”?` with a check and an x, the first two answers delete nothing and return the keyboard to the list, and the third deletes that session alone and removes its row
+
+#### Scenario: Each program deletes its own session
+
+- Given stores of all five programs with two sessions each, and stand-ins that record how the four programs are run
+- When one session of each is deleted
+- Then `agy conversations clean --yes <id>`, `codex delete --force <id>`, `grok sessions delete <id>` and `opencode session delete <id>` run once each with no shell and no input, the conversation file and the folder of the Claude Code session are gone, and every other file is what it was
+
+#### Scenario: An open session is not deleted
+
+- Given a tab known to have session A open
+- When the user confirms the deletion of A
+- Then nothing is run or removed, and the notice line asks to close that tab first
+
+#### Scenario: A failed deletion is said
+
+- Given in turn a program that reports a failure, one that never ends, and one that is no longer found
+- When the user confirms a deletion
+- Then the notice line says that the session was not deleted, or that this is not known, and why, the list is read again, and the screen stays usable throughout
+
+#### Scenario: Deletion on a server
+
+- Given connected server A with a session listed, and Local with a session of the same identifier
+- When the user deletes it on A
+- Then A's companion deletes it there while folders stay browsable, nothing changes on this computer, and a lost connection leaves the row to what the next read shows
+
+### Requirement: Session list reading boundary
+
+To build the list of `Open Workspace Recent Sessions`, and for no other purpose, Made MAY read the session stores that the integrated programs keep on the selected host for the current user, in each program's default location or in the one its documented environment variable names in the environment that Made's direct launch of that program on that host receives, so that the list, the launch buttons and a resume always use the same store. A store that only a shell startup file relocates, and that a direct launch therefore does not use, is not listed. Made MUST take from them only: the session identifier, title or label as that requirement defines it, folder, recorded branch, creation and last-activity times, and the markers that tell a subagent, archived, deleted or headless session. When a store keeps those fields in the same file as the conversation, Made MAY read bounded parts of that file to find them, and MUST discard everything else at once: no other prompt, answer, tool data, attachment or credential MUST be kept, shown, logged, copied, relayed or derived into any state. Listed data MUST be used for no status, tab title, ownership or explorer-root decision.
+
+Reading MUST be read-only and MUST NOT start any of the programs; only a deletion the user confirmed under `Open Workspace Session Deletion` changes a store. For the list, Made MUST NOT create, change, lock against its owner or delete a file of a store, except that reading a database another process is writing MAY use that database's own shared-memory coordination file when it already exists. A store that cannot be read under that rule, or whose format is not recognized, is a failed read of that program and MUST NOT be guessed at. Links MUST NOT lead a read outside the program's own data directory.
+
+List data MUST live in memory only, for as long as the screen is open, and MUST NOT be written to disk, diagnostics, copied reports or logs; a log line MAY name the program, a fixed failure reason, the number of sessions and the duration. It MUST NOT leave the device, except that an SSH server's list travels to the client over that server's authenticated SSH transport.
+
+Reading MUST happen off the UI thread and only on the occasions `Open Workspace Recent Sessions` names. Each program MUST have its own time limit of 5 seconds, and work and memory MUST be bounded whatever the number and size of stored sessions; exceeding a bound MUST skip that session or fail that program, never the screen. Without the screen Made MUST do none of this work.
+
+#### Scenario: Conversations never surface
+
+- Given stores of all five programs, locally and on an SSH server, with unique markers in prompts beyond the first, answers, tool inputs and outputs, attachments and credentials files, and a titled session whose first prompt also holds a marker
+- When the list is read, filtered and a session opened, and then every Made state, log, diagnostics report, relayed frame and Made-owned file is searched
+- Then no marker is found
+
+#### Scenario: Stores are left as they were
+
+- Given stores of all five programs, among them databases with and without a write-ahead log, one being written during the read, and one in an unknown format
+- When the list is read
+- Then every file's content, and the set of files, are what their programs left, no program process was started, the writer was never blocked or failed because of Made, and only the unknown format is reported as failed
+
+#### Scenario: Large stores stay bounded
+
+- Given 5,000 stored sessions, single conversation files over 500 MB and a database over 1 GB
+- When the screen opens
+- Then the UI keeps painting and accepting input, each program answers or fails within 5 seconds, and at most 200 rows are held
+
+#### Scenario: No reading without the screen
+
+- Given a workspace running for an hour with the screen closed
+- When Made's file accesses are inspected
+- Then no session store was read for the list
 
 ### Requirement: Open Workspace Git Indicator and Worktrees
 

@@ -6,7 +6,7 @@ Recent sessions answer "what was I doing"; nothing on the screen answers "what i
 
 ## Scope
 
-Follows the active change `open-workspace-recent-sessions`, whose sessions side it extends; that change MUST be archived first. For Local and SSH hosts, it targets:
+Extends the sessions side that the archived change `20261222-open-workspace-recent-sessions` added. For Local and SSH hosts, it targets:
 
 - `specs/made-ui-ux.md`: ADDED `Open Workspace Active Sessions`, `Active session sources` and `Active session deletion`; MODIFIED `Brand and Workspace Tabs` (one status dot per tab, no session counts).
 - `specs/claude-code-session-follow.md`, `specs/grok-session-follow.md` and `specs/antigravity-cli-session-follow.md`: MODIFIED tab presentation (one dot).

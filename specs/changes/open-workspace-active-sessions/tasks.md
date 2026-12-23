@@ -1,6 +1,6 @@
 # Tasks: open-workspace-active-sessions
 
-Readiness: `analyze` must pass before implementation; review runs `verify` against the persisted spec. State: outcome awaits the user's approval; the fresh-context read of `analyze` is pending.
+Readiness: `analyze` must pass before implementation; review runs `verify` against the persisted spec. State: the user approved the outcome on 2026-12-22; the fresh-context read of `analyze` is pending.
 
 ## Observed facts (2026-12-22, macOS)
 
@@ -20,7 +20,6 @@ Probed in a scratch home with a local stand-in model, so without the user's sess
 - Codex `delete` also accepts a session name, which is why `open-workspace-recent-sessions` requires a UUID.
 
 ## Global constraints
-- `open-workspace-recent-sessions` is archived first; its files are the base of every task.
 - Tests use stand-in programs and scratch homes; no real store, service or account.
 - Interval 5 s after an answer, limit 5 s per source, 100 rows, only while the screen shows (RE-01, RE-08).
 
