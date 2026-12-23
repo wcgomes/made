@@ -177,6 +177,13 @@ fn branches_merges_remote_commits_and_tags_are_listed_children_first() {
         &["config", "log.excludeDecoration", "refs/tags/*"],
     );
 
+    // A tag of the same name makes git spell the branch `heads/main`.
+    git_run(&repository, &["tag", "main", "v1"]);
+    let list = log(&repository, 200);
+    let head = by_subject(&list, "merge topic");
+    assert_eq!(head.refs, [local("main", true)]);
+    git_run(&repository, &["tag", "-d", "main"]);
+
     let list = log(&repository, 200);
     assert_eq!(list.commits.len(), 5, "{list:?}");
     assert!(!list.more);

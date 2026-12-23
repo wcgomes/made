@@ -120,7 +120,6 @@ const COMMIT_LOG_ARGS: &[&str] = &[
     "--no-show-signature",
     "--no-color",
     "--decorate=full",
-    "--decorate-refs=HEAD",
     "--decorate-refs=refs/heads/",
     "--decorate-refs=refs/remotes/",
     "--decorate-refs=refs/tags/",

@@ -332,8 +332,10 @@ impl GitRunner {
         // Read before the list: a reference that moves in between makes the
         // next read differ, never the other way round.
         let mut hasher = std::hash::DefaultHasher::new();
-        quiet(GitCommand::BranchCurrent)?.hash(&mut hasher);
-        quiet(GitCommand::References)?.hash(&mut hasher);
+        let branch = quiet(GitCommand::BranchCurrent)?;
+        branch.hash(&mut hasher);
+        let references = quiet(GitCommand::References)?;
+        references.hash(&mut hasher);
         let refs = hasher.finish();
         if known == Some(refs) {
             return Ok(HistoryRead::Unchanged);
@@ -345,6 +347,7 @@ impl GitRunner {
         ];
         let output = self.history_output(GitCommand::CommitLog, &operands, directory, deadline)?;
         let mut commits = parse_log(&output);
+        mark_head(&mut commits, &branch, &references);
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let more = commits.len() > limit;
         commits.truncate(limit);
@@ -401,23 +404,55 @@ fn parse_log(output: &[u8]) -> Vec<Commit> {
         .collect()
 }
 
-/// `HEAD -> refs/heads/main, tag: refs/tags/v1, refs/remotes/origin/main`. A
-/// reference name holds no space, so `, ` separates.
+/// Label the commit checked out, from `symbolic-ref --short HEAD` (empty when
+/// detached) and `show-ref --head`. The list itself cannot say it: git before
+/// 2.39 knows no reference pattern that keeps `HEAD`.
+fn mark_head(commits: &mut [Commit], branch: &[u8], references: &[u8]) {
+    let references = String::from_utf8_lossy(references);
+    let head = references
+        .lines()
+        .find_map(|line| CommitId::parse(line.strip_suffix(" HEAD")?));
+    let Some(commit) = head.and_then(|head| commits.iter_mut().find(|commit| commit.id == head))
+    else {
+        return;
+    };
+    let branch = sanitize_display(String::from_utf8_lossy(branch).trim_end(), MAX_REF_CHARS);
+    if branch.is_empty() {
+        commit.refs.insert(0, CommitRef::Head);
+    } else {
+        let named = |wanted: &str| {
+            commit.refs.iter().position(
+                |reference| matches!(reference, CommitRef::Local { name, .. } if name == wanted),
+            )
+        };
+        // Git says `heads/main` when a tag is called `main` too.
+        let full = branch.strip_prefix("heads/");
+        let (at, name) = match (named(&branch), full.and_then(named)) {
+            (None, Some(at)) => (Some(at), full.unwrap_or(&branch)),
+            (at, _) => (at, branch.as_str()),
+        };
+        let current = CommitRef::Local {
+            name: name.to_owned(),
+            current: true,
+        };
+        if let Some(at) = at {
+            commit.refs.remove(at);
+        }
+        commit.refs.insert(0, current);
+    }
+    commit.refs.truncate(MAX_COMMIT_REFS);
+}
+
+/// `refs/heads/main, tag: refs/tags/v1, refs/remotes/origin/main`. A reference
+/// name holds no space, so `, ` separates.
 fn parse_refs(text: &str) -> Vec<CommitRef> {
     let name = |text: &str| sanitize_display(text, MAX_REF_CHARS);
     text.split(", ")
         .filter_map(|part| {
-            if part == "HEAD" {
-                return Some(CommitRef::Head);
-            }
-            let (current, part) = match part.strip_prefix("HEAD -> ") {
-                Some(rest) => (true, rest),
-                None => (false, part),
-            };
             if let Some(local) = part.strip_prefix("refs/heads/") {
                 Some(CommitRef::Local {
                     name: name(local),
-                    current,
+                    current: false,
                 })
             } else if let Some(remote) = part.strip_prefix("refs/remotes/") {
                 // A remote's symbolic `HEAD` repeats one of its branches.
