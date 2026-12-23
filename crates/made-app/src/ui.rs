@@ -604,7 +604,7 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
     let toolbar_height = if compact { 36.0 } else { 40.0 };
     let tree_pad = if compact { 2.0 } else { 4.0 };
     let min_tree = 4.0 * OPEN_WORKSPACE_ROW_HEIGHT + 2.0 * tree_pad;
-    let form_height = new_worktree_form_height(model);
+    let form_height = new_worktree_form_height(model, layout);
     let min_rows = if form_height > 0.0 { 1.0 } else { 2.0 };
     let side_width = if split {
         (body.width() / 2.0).floor()
@@ -618,7 +618,7 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
         + 1.0
         + wt_head
         + wt_pad
-        + NEW_WORKTREE_FORM_HEIGHT
+        + new_worktree_form_base_height(layout)
         + OPEN_WORKSPACE_ROW_HEIGHT
         + 1.0;
     let launch_form = launch_form(
@@ -2185,8 +2185,8 @@ fn worktrees_ui(
         let mut bar = ui.new_child(
             UiBuilder::new()
                 .max_rect(egui::Rect::from_min_max(
-                    egui::pos2(head_rect.right() - 60.0, head_rect.top()),
-                    egui::pos2(head_rect.right() + 4.0, head_rect.bottom()),
+                    egui::pos2(rect.right() - pad_x - 64.0, head_rect.top()),
+                    egui::pos2(rect.right() - pad_x - 4.0, head_rect.bottom()),
                 ))
                 .layout(egui::Layout::right_to_left(Align::Center)),
         );
@@ -2205,8 +2205,14 @@ fn worktrees_ui(
     }
     if form_height > 0.0 {
         let form_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + pad_x + 4.0, head_rect.bottom()),
-            egui::vec2(rect.width() - 2.0 * pad_x - 8.0, form_height - 6.0),
+            egui::pos2(
+                rect.left() + pad_x + 4.0,
+                head_rect.bottom() + NEW_WORKTREE_FORM_GAP,
+            ),
+            egui::vec2(
+                rect.width() - 2.0 * pad_x - 8.0,
+                form_height - 2.0 * NEW_WORKTREE_FORM_GAP,
+            ),
         );
         new_worktree_form_ui(model, ui, layout, form_rect, command);
     }
@@ -2287,6 +2293,7 @@ fn worktrees_ui(
         .id_salt("made-worktree-list")
         .auto_shrink([false, false])
         .max_height(rows_height)
+        .min_scrolled_height(0.0)
         .show(&mut list_ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             for (index, item) in items.iter().enumerate() {
@@ -2564,18 +2571,39 @@ fn worktrees_ui(
     }
 }
 
-/// Height of the New worktree form without a reason line.
-const NEW_WORKTREE_FORM_HEIGHT: f32 = 106.0;
+/// Space between the New worktree form and the header above it, and between
+/// the form and the rows below it.
+const NEW_WORKTREE_FORM_GAP: f32 = 4.0;
+
+/// Space between the New worktree form's border and its controls.
+const NEW_WORKTREE_FORM_PAD: f32 = 10.0;
+
+/// The height of a label of the New worktree form.
+const NEW_WORKTREE_LABEL_HEIGHT: f32 = 14.0;
+
+/// The height of the reason line under a refused name.
+const NEW_WORKTREE_REASON_HEIGHT: f32 = 16.0;
+
+/// Height of the New worktree form for `layout`, with the space around it and
+/// without a reason line.
+fn new_worktree_form_base_height(layout: &Layout) -> f32 {
+    2.0 * (NEW_WORKTREE_FORM_GAP + NEW_WORKTREE_FORM_PAD)
+        + NEW_WORKTREE_LABEL_HEIGHT
+        + 4.0
+        + NEW_WORKTREE_FIELD_HEIGHT
+        + 8.0
+        + layout.button_height
+}
 
 /// The New worktree form's height inside the Worktrees section, 0 when it is
 /// closed: a row of fields, a row with the path and the actions, and a reason
 /// line under the name when it is refused.
-fn new_worktree_form_height(model: &mut AppModel) -> f32 {
+fn new_worktree_form_height(model: &mut AppModel, layout: &Layout) -> f32 {
     match model.worktree_create() {
         Some(create) if create.is_open() => {
-            NEW_WORKTREE_FORM_HEIGHT
+            new_worktree_form_base_height(layout)
                 + if create.name_problem().is_some() {
-                    16.0
+                    NEW_WORKTREE_REASON_HEIGHT
                 } else {
                     0.0
                 }
@@ -2615,152 +2643,187 @@ fn new_worktree_form_ui(
         Stroke::new(1.0, theme::BORDER),
         egui::StrokeKind::Inside,
     );
-    let mut form = ui.new_child(
-        UiBuilder::new()
-            .max_rect(rect.shrink2(egui::vec2(12.0, 10.0)))
-            .layout(egui::Layout::top_down(Align::Min)),
-    );
-    form.spacing_mut().item_spacing = egui::vec2(12.0, 4.0);
-    // A focused field shows the accent border, not the white one.
-    form.visuals_mut().selection.stroke = Stroke::new(1.0, theme::ACCENT);
     let gap = 12.0;
-    let half = ((form.available_width() - gap) / 2.0).max(80.0);
+    let inner = rect.shrink2(egui::vec2(12.0, NEW_WORKTREE_FORM_PAD));
+    let half = ((inner.width() - gap) / 2.0).max(80.0);
     let name_width = half.min(NEW_WORKTREE_NAME_WIDTH);
     let base_width = half.min(NEW_WORKTREE_BASE_WIDTH);
+    // The controls keep together in the middle of a wide form.
+    let column = egui::Rect::from_center_size(
+        inner.center(),
+        egui::vec2(name_width + gap + base_width, inner.height()),
+    );
+    let mut form = ui.new_child(
+        UiBuilder::new()
+            .max_rect(column)
+            .layout(egui::Layout::top_down(Align::Min)),
+    );
+    // A focused field shows the accent border, not the white one.
+    form.visuals_mut().selection.stroke = Stroke::new(1.0, theme::ACCENT);
+    // Both labels share one line and both controls the next.
+    let label_line = |left: f32, width: f32| {
+        egui::Rect::from_min_size(
+            egui::pos2(left, column.top()),
+            egui::vec2(width, NEW_WORKTREE_LABEL_HEIGHT),
+        )
+    };
+    let field_top = column.top() + NEW_WORKTREE_LABEL_HEIGHT + 4.0;
+    let below_label = |left: f32, width: f32, height: f32| {
+        egui::Rect::from_min_size(egui::pos2(left, field_top), egui::vec2(width, height))
+    };
     let base_label = |base: &crate::worktree::WorktreeBase| match base {
         crate::worktree::WorktreeBase::Local { name } => sanitize_display(name, 120),
         crate::worktree::WorktreeBase::Remote { remote, name } => {
             sanitize_display(&format!("{remote}/{name}"), 120)
         }
     };
-    form.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        ui.allocate_ui_with_layout(
-            egui::vec2(name_width, 0.0),
-            egui::Layout::top_down(Align::Min),
-            |ui| {
-                ui.set_width(name_width);
-                ui.spacing_mut().item_spacing.y = 4.0;
-                ui.label(theme::micro("Branch"));
-                let response = ui.add_enabled(
-                    !busy,
-                    egui::TextEdit::singleline(&mut name)
-                        .id(new_worktree_control_id("name"))
-                        .hint_text("new-branch")
-                        .desired_width(name_width)
-                        .min_size(egui::vec2(name_width, NEW_WORKTREE_FIELD_HEIGHT))
-                        .align(egui::Align2::LEFT_CENTER)
-                        .margin(egui::Margin::symmetric(8, 4)),
-                );
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Branch")
-                });
-                if focus_pending {
-                    response.request_focus();
-                }
-                if response.changed() {
-                    *command = Some(ScreenCommand::NewWorktreeName(name.clone()));
-                }
-                if response.lost_focus() {
-                    let (enter, escape) = ui.input(|input| {
-                        (
-                            input.key_pressed(egui::Key::Enter),
-                            input.key_pressed(egui::Key::Escape),
-                        )
-                    });
-                    if enter && can_create {
-                        *command = Some(ScreenCommand::CreateWorktree);
-                    } else if escape && !busy {
-                        *command = Some(ScreenCommand::CloseNewWorktree);
-                    }
-                }
-                if let Some(problem) = &problem {
-                    ui.label(
-                        RichText::new(problem)
-                            .font(FontId::proportional(theme::SECTION_SIZE))
-                            .color(theme::ERROR),
-                    );
-                }
-            },
-        );
-        ui.allocate_ui_with_layout(
-            egui::vec2(base_width, 0.0),
-            egui::Layout::top_down(Align::Min),
-            |ui| {
-                ui.set_width(base_width);
-                ui.spacing_mut().item_spacing.y = 4.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(theme::micro("From"));
-                    if branches == crate::app::WorktreeBranches::Loading {
-                        ui.add(egui::Spinner::new().size(10.0).color(theme::ACCENT));
-                    }
-                });
-                let selected = base
-                    .as_ref()
-                    .map_or_else(|| "Choose a branch".to_owned(), base_label);
-                ui.add_enabled_ui(
-                    !busy && matches!(branches, crate::app::WorktreeBranches::Ready(_)),
-                    |ui| {
-                        ui.spacing_mut().interact_size.y = NEW_WORKTREE_FIELD_HEIGHT;
-                        let combo = egui::ComboBox::from_id_salt(new_worktree_control_id("from"))
-                            .selected_text(selected)
-                            .width(base_width)
-                            .height(240.0)
-                            .show_ui(ui, |ui| {
-                                let crate::app::WorktreeBranches::Ready(list) = &branches else {
-                                    return;
-                                };
-                                let mut choices: Vec<crate::worktree::WorktreeBase> = list
-                                    .locals
-                                    .iter()
-                                    .map(|branch| crate::worktree::WorktreeBase::Local {
-                                        name: branch.name.clone(),
-                                    })
-                                    .collect();
-                                let locals = choices.len();
-                                let mut remotes: Vec<_> = list.remotes.iter().collect();
-                                remotes.sort_by(|a, b| {
-                                    (&a.remote, &a.name).cmp(&(&b.remote, &b.name))
-                                });
-                                choices.extend(remotes.into_iter().map(|branch| {
-                                    crate::worktree::WorktreeBase::Remote {
-                                        remote: branch.remote.clone(),
-                                        name: branch.name.clone(),
-                                    }
-                                }));
-                                for (index, choice) in choices.into_iter().enumerate() {
-                                    if index == 0 && locals > 0 {
-                                        ui.label(theme::micro("LOCAL"));
-                                    }
-                                    if index == locals {
-                                        if locals > 0 {
-                                            ui.separator();
-                                        }
-                                        ui.label(theme::micro("REMOTE"));
-                                    }
-                                    let chosen = base.as_ref() == Some(&choice);
-                                    if ui.selectable_label(chosen, base_label(&choice)).clicked() {
-                                        *command = Some(ScreenCommand::NewWorktreeBase(choice));
-                                    }
-                                }
-                            });
-                        combo.response.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "From")
-                        });
-                    },
-                );
-            },
-        );
-    });
-    form.add_space(6.0);
-    // `Path` and its value at the left, `Cancel` and `Create` at the right,
-    // on one line. `Create` is added first, so Tab still reaches it first.
-    let line = egui::Rect::from_min_size(
-        form.cursor().min,
-        egui::vec2(form.available_width(), layout.button_height),
+    let line_layout = egui::Layout::left_to_right(Align::Center);
+    form.scope_builder(
+        UiBuilder::new()
+            .max_rect(label_line(column.left(), name_width))
+            .layout(line_layout),
+        |ui| ui.label(theme::micro("Branch")),
     );
-    form.allocate_rect(line, Sense::hover());
+    form.scope_builder(
+        UiBuilder::new().max_rect(below_label(
+            column.left(),
+            name_width,
+            NEW_WORKTREE_FIELD_HEIGHT,
+        )),
+        |ui| {
+            let response = ui.add_enabled(
+                !busy,
+                egui::TextEdit::singleline(&mut name)
+                    .id(new_worktree_control_id("name"))
+                    .hint_text("new-branch")
+                    .desired_width(name_width)
+                    .min_size(egui::vec2(name_width, NEW_WORKTREE_FIELD_HEIGHT))
+                    .align(egui::Align2::LEFT_CENTER)
+                    .margin(egui::Margin::symmetric(8, 4)),
+            );
+            response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Branch"));
+            if focus_pending {
+                response.request_focus();
+            }
+            if response.changed() {
+                *command = Some(ScreenCommand::NewWorktreeName(name.clone()));
+            }
+            if response.lost_focus() {
+                let (enter, escape) = ui.input(|input| {
+                    (
+                        input.key_pressed(egui::Key::Enter),
+                        input.key_pressed(egui::Key::Escape),
+                    )
+                });
+                if enter && can_create {
+                    *command = Some(ScreenCommand::CreateWorktree);
+                } else if escape && !busy {
+                    *command = Some(ScreenCommand::CloseNewWorktree);
+                }
+            }
+        },
+    );
+    if let Some(problem) = &problem {
+        form.scope_builder(
+            UiBuilder::new()
+                .max_rect(
+                    below_label(column.left(), column.width(), NEW_WORKTREE_REASON_HEIGHT)
+                        .translate(egui::vec2(0.0, NEW_WORKTREE_FIELD_HEIGHT)),
+                )
+                .layout(line_layout),
+            |ui| {
+                ui.label(
+                    RichText::new(problem)
+                        .font(FontId::proportional(theme::SECTION_SIZE))
+                        .color(theme::ERROR),
+                )
+            },
+        );
+    }
+    let base_left = column.left() + name_width + gap;
+    form.scope_builder(
+        UiBuilder::new()
+            .max_rect(label_line(base_left, base_width))
+            .layout(line_layout),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(theme::micro("From"));
+            if branches == crate::app::WorktreeBranches::Loading {
+                ui.add(egui::Spinner::new().size(10.0).color(theme::ACCENT));
+            }
+        },
+    );
+    form.scope_builder(
+        UiBuilder::new().max_rect(below_label(
+            base_left,
+            base_width,
+            NEW_WORKTREE_FIELD_HEIGHT,
+        )),
+        |ui| {
+            let selected = base
+                .as_ref()
+                .map_or_else(|| "Choose a branch".to_owned(), base_label);
+            ui.add_enabled_ui(
+                !busy && matches!(branches, crate::app::WorktreeBranches::Ready(_)),
+                |ui| {
+                    ui.spacing_mut().interact_size.y = NEW_WORKTREE_FIELD_HEIGHT;
+                    let combo = egui::ComboBox::from_id_salt(new_worktree_control_id("from"))
+                        .selected_text(selected.as_str())
+                        .truncate()
+                        .width(base_width)
+                        .height(240.0)
+                        .show_ui(ui, |ui| {
+                            let crate::app::WorktreeBranches::Ready(list) = &branches else {
+                                return;
+                            };
+                            let mut choices: Vec<crate::worktree::WorktreeBase> = list
+                                .locals
+                                .iter()
+                                .map(|branch| crate::worktree::WorktreeBase::Local {
+                                    name: branch.name.clone(),
+                                })
+                                .collect();
+                            let locals = choices.len();
+                            let mut remotes: Vec<_> = list.remotes.iter().collect();
+                            remotes.sort_by(|a, b| (&a.remote, &a.name).cmp(&(&b.remote, &b.name)));
+                            choices.extend(remotes.into_iter().map(|branch| {
+                                crate::worktree::WorktreeBase::Remote {
+                                    remote: branch.remote.clone(),
+                                    name: branch.name.clone(),
+                                }
+                            }));
+                            for (index, choice) in choices.into_iter().enumerate() {
+                                if index == 0 && locals > 0 {
+                                    ui.label(theme::micro("LOCAL"));
+                                }
+                                if index == locals {
+                                    if locals > 0 {
+                                        ui.separator();
+                                    }
+                                    ui.label(theme::micro("REMOTE"));
+                                }
+                                let chosen = base.as_ref() == Some(&choice);
+                                if ui.selectable_label(chosen, base_label(&choice)).clicked() {
+                                    *command = Some(ScreenCommand::NewWorktreeBase(choice));
+                                }
+                            }
+                        });
+                    combo.response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "From")
+                    });
+                    combo.response.on_hover_text(&selected);
+                },
+            );
+        },
+    );
+    // `Path` and its value at the left, `Cancel` and `Create` at the right,
+    // on the form's last line. `Create` is added first, so Tab still reaches
+    // it first.
+    let line = egui::Rect::from_min_max(
+        egui::pos2(column.left(), column.bottom() - layout.button_height),
+        column.max,
+    );
     let mut actions = form.new_child(
         UiBuilder::new()
             .max_rect(line)

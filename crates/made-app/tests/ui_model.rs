@@ -19905,6 +19905,108 @@ fn a_new_worktree_is_created_from_the_form_and_selected() {
     assert!(expected.join("tracked.txt").is_file());
 }
 
+/// The New worktree form's controls line up, stay inside its box, and keep
+/// together in the middle of it; the header action keeps clear of the edge.
+#[test]
+fn the_new_worktree_form_lines_up_its_controls_inside_its_box() {
+    if isolated("the_new_worktree_form_lines_up_its_controls_inside_its_box") {
+        return;
+    }
+    use made_app::ui::{new_worktree_control_id, picker_control_id};
+    let temp = tempfile::tempdir().unwrap();
+    let Some(repo) = repo_alone(temp.path()) else {
+        return;
+    };
+    // A long base name is cut on its line, also in the narrowest form, which
+    // shares the window with the sessions.
+    let long = "feature/PROJ-1234-stream-animated-images-from-the-disk";
+    assert!(git(&repo, &["branch", long]));
+    let codex = [CODEX];
+    for (width, height, tuis) in [
+        (1920.0, 1200.0, &[][..]),
+        (1280.0, 800.0, &[]),
+        (900.0, 600.0, &codex),
+        (720.0, 480.0, &[]),
+    ] {
+        let mut headless = screen_headless(&repo, width, height, tuis);
+        until_git(&mut headless, counts_ready);
+        headless.click(picker_control_id("new-worktree"));
+        until_branches(&mut headless);
+        for (name, base_name) in [("", "main"), ("-x", "main"), ("", long)] {
+            headless
+                .model
+                .screen_set_new_worktree_base(made_app::worktree::WorktreeBase::Local {
+                    name: base_name.to_owned(),
+                });
+            headless.model.screen_set_new_worktree_name(name);
+            headless.render();
+            let output = headless.render();
+            let at = format!("{width}x{height} with {name:?} from {base_name}");
+            let field = headless.response(new_worktree_control_id("name")).rect;
+            let create = headless.response(new_worktree_control_id("create")).rect;
+            let cancel = headless.response(new_worktree_control_id("cancel")).rect;
+            let action = headless.response(picker_control_id("new-worktree")).rect;
+            let row = worktree_row(&headless, 0);
+            let in_form = |text: &str| {
+                text_rects(&output, text, row.top() - 1.0)
+                    .into_iter()
+                    .find(|found| {
+                        found.top() >= action.bottom() && found.left() >= field.left() - 1.0
+                    })
+                    .unwrap_or_else(|| panic!("{at}: no {text}"))
+            };
+            let branch = in_form("Branch");
+            let from = in_form("From");
+            let base = in_form(base_name);
+            assert!((branch.center().y - from.center().y).abs() <= 1.0, "{at}");
+            assert!((branch.left() - field.left()).abs() <= 1.0, "{at}");
+            assert!((base.center().y - field.center().y).abs() <= 2.0, "{at}");
+            assert!((create.center().y - cancel.center().y).abs() <= 0.5, "{at}");
+            assert!(create.top() >= field.bottom() + 6.0, "{at}");
+            // The box ends 4 points above the rows, its padding is 10.
+            assert!(create.bottom() <= row.top() - 13.0, "{at}: {create} {row}");
+            // The header action ends with the box, 4 points inside the rows.
+            assert!(action.right() <= row.right() - 3.5, "{at}: {action} {row}");
+            assert!(action.bottom() <= branch.top() - 10.0, "{at}");
+            let middle = (field.left() + create.right()) / 2.0;
+            assert!(
+                (middle - row.center().x).abs() <= 1.5,
+                "{at}: {middle} {row}"
+            );
+        }
+    }
+}
+
+/// In the smallest window the rows scroll in what the form leaves, and never
+/// paint or answer over the launch bar.
+#[test]
+fn the_worktree_rows_stay_above_the_launch_bar_with_the_form_open() {
+    if isolated("the_worktree_rows_stay_above_the_launch_bar_with_the_form_open") {
+        return;
+    }
+    use made_app::ui::picker_control_id;
+    let temp = tempfile::tempdir().unwrap();
+    let Some(repo) = repo_with_worktrees(temp.path()) else {
+        return;
+    };
+    let mut headless = screen_headless(&repo, 720.0, 480.0, &[]);
+    until_git(&mut headless, counts_ready);
+    headless.click(picker_control_id("new-worktree"));
+    until_branches(&mut headless);
+    let output = headless.render();
+    let launch = text_rects(&output, "Launch in", 480.0)[0];
+    let first = headless.response(egui::Id::unique(("made-worktree-row", 0_usize)));
+    assert!(first.interact_rect.height() >= first.rect.height() - 0.5);
+    for index in 0..headless.model.open_workspace().unwrap().worktrees().len() {
+        let row = headless.response(egui::Id::unique(("made-worktree-row", index)));
+        assert!(
+            !row.interact_rect.is_positive() || row.interact_rect.bottom() <= launch.top(),
+            "row {index} reaches {:?}, the launch bar's text starts at {launch:?}",
+            row.interact_rect
+        );
+    }
+}
+
 #[test]
 fn the_new_worktree_form_refuses_names_and_escape_closes_only_the_form() {
     if isolated("the_new_worktree_form_refuses_names_and_escape_closes_only_the_form") {
