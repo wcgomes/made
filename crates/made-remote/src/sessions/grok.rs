@@ -1,5 +1,6 @@
 //! Grok Build: one `summary.json` per session.
 use std::collections::HashSet;
+use std::path::Path;
 
 use serde::Deserialize;
 
@@ -20,6 +21,38 @@ struct Summary {
     last_active_at: Option<String>,
     session_kind: Option<String>,
     num_messages: Option<u64>,
+}
+
+impl Summary {
+    fn is_subagent(&self) -> bool {
+        let kind = self.session_kind.as_deref();
+        matches!(kind, Some("subagent" | "subagent_resume"))
+    }
+}
+
+/// Which of the sessions `ids` are stored as a subagent's.
+pub(super) fn subagents(
+    context: &ReadContext,
+    root: &Path,
+    ids: &HashSet<&str>,
+) -> Result<HashSet<String>, SourceFailure> {
+    let files = stored_files(context, root, "sessions", |session| {
+        let id = session.file_name()?.to_str()?;
+        let wanted = ids.contains(id);
+        wanted.then(|| (id.to_owned(), session.join("summary.json")))
+    })?;
+    let mut found = HashSet::new();
+    for file in files {
+        context.check_time()?;
+        let content = read_small(root, &file.path, MAX_SUMMARY_BYTES)
+            .ok()
+            .flatten();
+        let summary = content.and_then(|content| serde_json::from_slice::<Summary>(&content).ok());
+        if summary.is_some_and(|summary| summary.is_subagent()) {
+            found.insert(file.id);
+        }
+    }
+    Ok(found)
 }
 
 #[derive(Deserialize)]
@@ -54,8 +87,8 @@ pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure
         };
         tally.recognized = true;
         let time = |text: &Option<String>| text.as_deref().and_then(parse_time);
-        let kind = summary.session_kind.as_deref();
-        if matches!(kind, Some("subagent" | "subagent_resume" | "headless"))
+        if summary.is_subagent()
+            || summary.session_kind.as_deref() == Some("headless")
             || summary.num_messages == Some(0)
             // Grok finds a session by its folder's name.
             || summary.info.id != file.id

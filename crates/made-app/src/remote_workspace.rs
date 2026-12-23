@@ -5907,7 +5907,10 @@ pub enum BrowseEvent {
     /// not send a list that passes [`SessionList::is_valid`].
     Sessions { list: Option<SessionList> },
     /// What is active on the server; `None` when no usable answer came.
-    ActiveSessions { list: Option<ActiveList> },
+    ActiveSessions {
+        program: SessionProgram,
+        list: Option<ActiveList>,
+    },
     /// The check right before session `id` of `program` is resumed; `None`
     /// when the server did not answer it.
     ResumeChecked {
@@ -5950,7 +5953,7 @@ enum BrowsePurpose {
     BranchList(RemotePath),
     AddWorktree(String),
     Sessions,
-    ActiveSessions,
+    ActiveSessions(SessionProgram),
     Resume(SessionProgram, String, RemotePath),
     DeleteSession(SessionProgram, String),
 }
@@ -6165,25 +6168,27 @@ impl RemoteBrowse {
         .map(|_| ())
     }
 
-    /// Ask which sessions of `programs` are active, unless a question waits
-    /// for its answer.
-    pub fn read_active(&mut self, programs: Vec<SessionProgram>) -> Result<(), ProtocolError> {
+    /// Ask which sessions of `programs` are active, each program on its own so
+    /// that none waits for another, unless a question waits for its answer.
+    pub fn read_active(&mut self, programs: &[SessionProgram]) -> Result<(), ProtocolError> {
         if self.is_reading_active() {
             return Ok(());
         }
-        self.send(
-            BrowseOperation::BrowseActiveSessions { programs },
-            BrowsePurpose::ActiveSessions,
-        )
-        .map(|_| ())
+        for program in programs {
+            self.send(
+                BrowseOperation::BrowseActiveSessions { program: *program },
+                BrowsePurpose::ActiveSessions(*program),
+            )?;
+        }
+        Ok(())
     }
 
-    /// Whether the answer about active sessions is still to come.
+    /// Whether an answer about active sessions is still to come.
     pub fn is_reading_active(&self) -> bool {
         self.pending
             .iter()
             .chain(&self.queued)
-            .any(|pending| matches!(pending.purpose, BrowsePurpose::ActiveSessions))
+            .any(|pending| matches!(pending.purpose, BrowsePurpose::ActiveSessions(_)))
     }
 
     /// Check on the server that session `id` of `program` can be resumed in
@@ -6522,14 +6527,14 @@ impl RemoteBrowse {
                 .filter(SessionList::is_valid);
                 events.push(BrowseEvent::Sessions { list });
             }
-            BrowsePurpose::ActiveSessions => {
+            BrowsePurpose::ActiveSessions(program) => {
                 let list = made_remote::protocol::decode_structured::<ActiveList>(
                     &pending.data,
                     MAX_SESSIONS_WIRE_BYTES,
                 )
                 .ok()
                 .filter(ActiveList::is_valid);
-                events.push(BrowseEvent::ActiveSessions { list });
+                events.push(BrowseEvent::ActiveSessions { program, list });
             }
             BrowsePurpose::Resume(program, id, path) => {
                 let result = match operation {
@@ -6763,8 +6768,11 @@ impl RemoteBrowse {
                 },
             }),
             BrowsePurpose::Sessions => events.push(BrowseEvent::Sessions { list: None }),
-            BrowsePurpose::ActiveSessions => {
-                events.push(BrowseEvent::ActiveSessions { list: None });
+            BrowsePurpose::ActiveSessions(program) => {
+                events.push(BrowseEvent::ActiveSessions {
+                    program,
+                    list: None,
+                });
             }
             BrowsePurpose::Resume(program, id, path) => events.push(BrowseEvent::ResumeChecked {
                 program,

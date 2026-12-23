@@ -617,9 +617,9 @@ fn remote_targets_start_no_host_process() {
 }
 
 #[test]
-fn the_shell_target_has_no_program_arguments_and_typing_grok_adds_no_dashboard() {
+fn the_shell_target_has_no_program_arguments_and_typing_grok_adds_none() {
     if isolated(
-        "the_shell_target_has_no_program_arguments_and_typing_grok_adds_no_dashboard",
+        "the_shell_target_has_no_program_arguments_and_typing_grok_adds_none",
         Layout::PluginAndSpool,
     ) {
         return;
@@ -632,11 +632,11 @@ fn the_shell_target_has_no_program_arguments_and_typing_grok_adds_no_dashboard()
         .expect("the shell target always resolves");
     assert!(options.shell.is_none());
     assert!(options.args.is_empty(), "{:?}", options.args);
-    // The Grok integration alone starts `grok dashboard`.
+    // The Grok integration starts `grok` alone too.
     let grok = grok_target()
         .pty_options(home_dir(), &path)
         .expect("grok is on PATH");
-    assert_eq!(grok.args, vec![OsString::from("dashboard")]);
+    assert!(grok.args.is_empty());
 
     // Typing `grok` in a shell tab runs the program exactly as typed.
     let captured =
@@ -665,7 +665,7 @@ fn the_shell_target_has_no_program_arguments_and_typing_grok_adds_no_dashboard()
         }
     };
     workbench.shutdown();
-    assert_eq!(content, "0\n", "no argument, in particular no `dashboard`");
+    assert_eq!(content, "0\n", "no argument");
 }
 
 /// Program, arguments, environment, cwd and explorer root of the tab an app
@@ -785,7 +785,7 @@ cwd: <home>
 explorer: <home>
 == grok
 program: <bin>/grok
-args: ["dashboard"]
+args: []
 set: []
 removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
@@ -831,7 +831,7 @@ log:
   info: terminal OpenCode started (pid <pid>)
 == grok
 program: <bin>/grok
-args: ["dashboard"]
+args: []
 set: []
 removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
@@ -896,7 +896,7 @@ log:
   info: terminal OpenCode started (pid <pid>)
 == grok
 program: <bin>/grok
-args: ["dashboard"]
+args: []
 set: []
 removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
@@ -963,7 +963,7 @@ log:
   info: terminal OpenCode started (pid <pid>)
 == grok
 program: <bin>/grok
-args: ["dashboard"]
+args: []
 set: []
 removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
@@ -1029,7 +1029,7 @@ log:
   warn: workspace OpenCode failed; terminal started in the fallback directory
 == grok
 program: <bin>/grok
-args: ["dashboard"]
+args: []
 set: []
 removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>
@@ -1092,7 +1092,7 @@ log:
   warn: workspace OpenCode failed; terminal started in the fallback directory
 == grok
 program: <bin>/grok
-args: ["dashboard"]
+args: []
 set: []
 removed: ["SHELLOPTS", "BASH_ENV", "ENV", "MADE_CODEX_SPOOL", "OSC7577_TOKEN", "MADE_CLAUDE_SPOOL", "MADE_URL_SOCKET", "MADE_URL_TOKEN"]
 cwd: <home>

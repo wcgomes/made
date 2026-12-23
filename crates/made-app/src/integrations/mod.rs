@@ -804,6 +804,12 @@ pub trait TabState: Any + Send {
         None
     }
 
+    /// Which of the tab's `dots` stands for that session: the last one, since
+    /// dots are in the order their sessions were opened.
+    fn reported_dot(&self, dots: usize) -> Option<usize> {
+        dots.checked_sub(1)
+    }
+
     /// How the integration brands the tab, or `None` when it does not. The
     /// core asks in rank order and the first answer brands the tab.
     fn presentation(&self, _ctx: &PresentationCtx<'_>) -> Option<Presentation> {

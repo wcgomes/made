@@ -4819,7 +4819,7 @@ mod recent_sessions {
             &identity,
             2,
             BrowseOperation::BrowseActiveSessions {
-                programs: vec![SessionProgram::Claude],
+                program: SessionProgram::Claude,
             },
         );
         let answer = browse(

@@ -248,6 +248,15 @@ impl CodexServer {
     }
 
     fn serve(host: &Host, answer: impl Fn(&str, &Value) -> Option<Value> + Send + 'static) -> Self {
+        Self::serve_with(host, -32601, answer)
+    }
+
+    /// One that gives the error `code` where `answer` has none.
+    fn serve_with(
+        host: &Host,
+        code: i64,
+        answer: impl Fn(&str, &Value) -> Option<Value> + Send + 'static,
+    ) -> Self {
         let (server, listener) = Self::bind(host);
         let asked = server.asked.clone();
         thread::spawn(move || {
@@ -255,6 +264,7 @@ impl CodexServer {
                 converse(
                     tungstenite::accept(stream.unwrap()).unwrap(),
                     &asked,
+                    code,
                     &answer,
                 );
             }
@@ -282,6 +292,7 @@ impl CodexServer {
 fn converse(
     mut socket: WebSocket<UnixStream>,
     asked: &Mutex<Vec<String>>,
+    code: i64,
     answer: &impl Fn(&str, &Value) -> Option<Value>,
 ) {
     while let Ok(message) = socket.read() {
@@ -297,7 +308,7 @@ fn converse(
         }
         let reply = match answer(method, &request["params"]) {
             Some(result) => json!({"id": request["id"], "result": result}),
-            None => json!({"id": request["id"], "error": {"code": -32601, "message": MARKER}}),
+            None => json!({"id": request["id"], "error": {"code": code, "message": MARKER}}),
         };
         for message in [
             json!({"method": "thread/status/changed", "params": {"text": MARKER}}),
@@ -569,6 +580,28 @@ fn grok_sessions_have_the_status_their_process_reported() {
 }
 
 #[test]
+fn a_grok_subagent_is_not_listed_and_a_run_without_a_screen_is() {
+    let host = Host::new();
+    let kinds = [
+        ("sub", "subagent"),
+        ("again", "subagent_resume"),
+        ("run", "headless"),
+    ];
+    for (id, kind) in kinds {
+        let folder = host.home.join(".grok/sessions/project").join(id);
+        fs::create_dir_all(&folder).unwrap();
+        let summary = json!({"info": {"id": id, "cwd": host.work()}, "session_kind": kind});
+        fs::write(folder.join("summary.json"), summary.to_string()).unwrap();
+    }
+    let rows = ["sub", "again", "run", "new"].map(|id| {
+        json!({"session_id": id, "pid": live(), "cwd": host.work(),
+               "opened_at": "2026-01-01T00:00:00Z"})
+    });
+    host.grok(&json!(rows), "");
+    assert_eq!(host.statuses(Grok), pairs(&[("new", Open), ("run", Open)]));
+}
+
+#[test]
 fn only_the_end_of_a_long_grok_log_is_read() {
     let host = Host::new();
     let line = |status: &str| {
@@ -694,6 +727,34 @@ fn a_codex_server_that_refuses_a_question_is_no_failure() {
             .then(|| json!({"data": [uuid(1), "--all"]}))
     });
     assert_eq!(host.statuses(Codex), pairs(&[(&uuid(1), Open)]));
+}
+
+/// It said nothing about what runs, so nothing is deleted on its word.
+#[test]
+fn a_listing_that_crashes_is_a_failure_and_blocks_the_deletion() {
+    let host = Host::new();
+    let id = uuid(1);
+    let transcript = host.home.join(format!(".claude/projects/p/{id}.jsonl"));
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(&transcript, "{}\n").unwrap();
+    for signal in ["KILL", "SEGV", "TERM"] {
+        host.stand_in(Claude, &format!("kill -{signal} $$; sleep 5"));
+        assert_eq!(host.failure(Claude), SourceFailure::Unreadable, "{signal}");
+        for start in [DeletionStart::Inactive, DeletionStart::TabClosed] {
+            let outcome = host.delete(Claude, &id, start);
+            assert_eq!(outcome, SessionDeletion::NotStopped, "{signal}");
+            assert!(transcript.exists());
+        }
+    }
+}
+
+#[test]
+fn a_codex_server_in_trouble_is_a_failure() {
+    let host = Host::new();
+    let _server = CodexServer::serve_with(&host, -32603, |method, _| {
+        (method == "initialize").then(|| json!({}))
+    });
+    assert_eq!(host.failure(Codex), SourceFailure::Unreadable);
 }
 
 #[test]

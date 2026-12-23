@@ -302,10 +302,10 @@ fn delete(
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                return if kept_silently(program, id, context) {
-                    SessionDeletion::Failed
-                } else {
-                    SessionDeletion::Deleted
+                return match kept_silently(program, id, context) {
+                    Some(true) => SessionDeletion::Failed,
+                    Some(false) => SessionDeletion::Deleted,
+                    None => SessionDeletion::NoAnswer,
                 }
             }
             Ok(Some(_)) => return SessionDeletion::Failed,
@@ -320,13 +320,14 @@ fn delete(
 
 /// Whether `program` ended well and still has session `id` in its store:
 /// Antigravity CLI, for one, skips a conversation that is open elsewhere and
-/// exits with success.
-fn kept_silently(program: SessionProgram, id: &str, context: &ReadContext) -> bool {
+/// exits with success. `None` when the store cannot be read.
+fn kept_silently(program: SessionProgram, id: &str, context: &ReadContext) -> Option<bool> {
     let left = context.deadline.saturating_duration_since(Instant::now());
-    read_sessions_within(&[program], &context.environment, left.min(SOURCE_DEADLINE))
-        .records
-        .iter()
-        .any(|record| record.id == id)
+    let list = read_sessions_within(&[program], &context.environment, left.min(SOURCE_DEADLINE));
+    if list.records.iter().any(|record| record.id == id) {
+        return Some(true);
+    }
+    list.failures.is_empty().then_some(false)
 }
 
 #[cfg(test)]

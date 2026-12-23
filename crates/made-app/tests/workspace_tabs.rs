@@ -2985,8 +2985,8 @@ fn menu_launched_grok_gets_no_plugin_config_and_opencode_still_does() {
         );
         assert_eq!(
             grok_terminal.options().args,
-            vec![std::ffi::OsString::from("dashboard")],
-            "a menu-launched Grok child is the absolute path plus dashboard"
+            Vec::<std::ffi::OsString>::new(),
+            "a menu-launched Grok child is the absolute path alone"
         );
     }
     let argv0 = wait_for_capture(&PathBuf::from(
@@ -3238,8 +3238,8 @@ fn failed_plugin_install_still_starts_grok_and_records_hooks_unavailable() {
         .expect("grok child");
     assert_eq!(
         terminal.options().args,
-        vec![std::ffi::OsString::from("dashboard")],
-        "a menu-launched Grok child is the absolute path plus dashboard"
+        Vec::<std::ffi::OsString>::new(),
+        "a menu-launched Grok child is the absolute path alone"
     );
     assert!(
         terminal
@@ -3277,13 +3277,14 @@ fn failed_plugin_install_still_starts_grok_and_records_hooks_unavailable() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let launches = std::fs::read_to_string(&launch_path).unwrap();
-    assert!(
-        launches.lines().any(|line| line == "args:dashboard"),
-        "menu grok must receive dashboard: {launches}"
-    );
-    assert!(
-        launches.lines().any(|line| line == "args:"),
-        "a shell-typed grok must not be given dashboard: {launches}"
+    let starts: Vec<_> = launches
+        .lines()
+        .filter(|line| line.starts_with("args:"))
+        .collect();
+    assert_eq!(
+        starts,
+        ["args:", "args:"],
+        "the menu's grok and the typed one get no argument: {launches}"
     );
     std::fs::write(&release, b"release").unwrap();
     let failed = Instant::now() + Duration::from_secs(6);

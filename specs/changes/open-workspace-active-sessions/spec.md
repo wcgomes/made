@@ -105,6 +105,15 @@ A workspace tab MUST show at most one status dot, for the most urgent status amo
 - When the tab is shown, alone, as a collapsed member of a group and in the overflow list
 - Then each place shows one dot in the attention color, and its tooltip and accessible name say `Needs attention` with no number
 
+### Requirement: Grok Build direct launch
+
+A direct launch of Grok Build, from the Open workspace screen or a tab menu, Local or SSH, MUST start grok's absolute path with no arguments in the tab's folder, so that it opens on a conversation there as the other programs do, and MUST NOT open its dashboard. Everything else about that launch is unchanged. Where another requirement or scenario says that this launch has the argument `dashboard`, this requirement replaces it.
+
+#### Scenario: Grok Build opens on a conversation
+- Given Grok Build detected on this computer and on a server
+- When the user launches it in `/work/api` on each
+- Then each new tab runs `grok` with no arguments in `/work/api`
+
 ### Requirement: Workspace tab tooltip
 
 The tooltip of a workspace tab, and of a member icon, MUST tell its facts one per line, in this order and leaving out what does not apply, each line with its own mark in one aligned column:

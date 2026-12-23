@@ -486,7 +486,7 @@ fn the_claude_code_target_starts_the_detected_absolute_path_with_no_arguments() 
     let grok = TerminalTarget::Tui(GROK)
         .pty_options("/tmp", &path)
         .unwrap();
-    assert_eq!(grok.args, vec![OsString::from("dashboard")]);
+    assert!(grok.args.is_empty());
     assert_eq!(
         TerminalTarget::Tui(CLAUDE_CODE).program_label(),
         "Claude Code"
@@ -641,7 +641,7 @@ fn real_workbenches_carry_the_plugin_environment_only_for_shell_and_claude_code(
             "an inherited spool binding is stripped from {target:?}"
         );
         if target == TerminalTarget::Tui(GROK) {
-            assert_eq!(options.args, vec![OsString::from("dashboard")]);
+            assert!(options.args.is_empty());
             assert!(env_of(&options.env, made_bridge::config::CONFIG_CONTENT_ENV).is_none());
         }
         other.shutdown();

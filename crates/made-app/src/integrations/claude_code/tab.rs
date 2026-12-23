@@ -290,6 +290,11 @@ impl TabState for ClaudeTabState {
         self.tab()?.session_id().map(str::to_owned)
     }
 
+    /// An earlier session of the tab can be the one used last.
+    fn reported_dot(&self, dots: usize) -> Option<usize> {
+        self.tab()?.latest_dot().filter(|dot| *dot < dots)
+    }
+
     fn row(&self, remote: bool) -> Option<RowReport> {
         Some(self.diagnostics(remote).into())
     }

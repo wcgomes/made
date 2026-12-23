@@ -139,7 +139,8 @@ pub struct SessionRow {
     pub branch: Option<String>,
     /// Whether the folder could be used when the list was read.
     pub directory_state: DirectoryState,
-    /// Last activity in this computer's clock, in Unix milliseconds.
+    /// Last activity in this computer's clock, in Unix milliseconds; 0 while
+    /// nothing told it.
     pub updated_ms: i64,
     /// How it stands while a program runs it.
     pub active: Option<ActiveState>,
@@ -252,7 +253,9 @@ impl SessionRow {
         } else if !self.can_open() {
             lines.push("Running outside Made; open it where it runs".to_owned());
         }
-        lines.push(full_time(self.updated_ms, &TimeZone::system()));
+        if self.updated_ms != 0 {
+            lines.push(full_time(self.updated_ms, &TimeZone::system()));
+        }
         lines.join("\n")
     }
 }
@@ -276,8 +279,8 @@ pub struct RecentSessions {
     held: (bool, bool),
     /// The programs must be asked now what is active.
     active_due: bool,
-    /// The next stored list, and the next report, may move held rows: the user
-    /// asked for them.
+    /// The next stored list, and the reports of this round of questions, may
+    /// move held rows: the user asked for them.
     fresh: (bool, bool),
     /// The active sessions, then the others.
     rows: Arc<Vec<SessionRow>>,
@@ -293,7 +296,7 @@ pub struct RecentSessions {
     /// Sessions deleted since the running read started, which may still have
     /// seen them.
     deleted: Vec<SessionKey>,
-    /// Sessions deleted since the last report, which the next may still have.
+    /// Sessions deleted here, which a later report may still have.
     deleted_active: Vec<SessionKey>,
     truncated: bool,
     failures: Vec<(IntegrationRef, SourceFailure)>,
@@ -543,14 +546,18 @@ impl RecentSessions {
     /// Take what the programs report as active now, after [`ActiveRounds`].
     pub(crate) fn apply_active(&mut self, mut list: ActiveList, now_ms: i64) {
         // The question may be older than the deletion.
-        for key in std::mem::take(&mut self.deleted_active) {
+        for key in &self.deleted_active {
             list.sessions
                 .retain(|session| session.program != key.program || session.id != key.id);
         }
         let skew = now_ms.saturating_sub(list.now_ms);
         self.reported = Some((list, skew));
-        let fresh = std::mem::take(&mut self.fresh.1);
-        self.arrange(fresh);
+        self.arrange(self.fresh.1);
+    }
+
+    /// Every program answered the questions the user asked for.
+    pub(crate) fn end_active_round(&mut self) {
+        self.fresh.1 = false;
     }
 
     /// Follow the sessions of Made's tabs on this host.
@@ -568,6 +575,9 @@ impl RecentSessions {
 
     /// Keep the rows in their places while one asks for confirmation.
     pub(crate) fn hold_question(&mut self, asking: bool) {
+        if asking {
+            self.fresh = (false, false);
+        }
         self.held_by(self.held.0, asking);
     }
 
@@ -607,7 +617,7 @@ impl RecentSessions {
                 let title = session.title.clone();
                 let mut row = SessionRow::new(key, tui, title, directory, self.home.as_deref());
                 row.directory_state = session.directory_state.unwrap_or(DirectoryState::Ready);
-                row.updated_ms = session.since_ms.unwrap_or(0).saturating_add(skew);
+                row.updated_ms = session.since_ms.map_or(0, |at| at.saturating_add(skew));
                 Some(row)
             });
             if let Some(mut row) = row {
@@ -666,7 +676,9 @@ impl RecentSessions {
                 ActiveStatus::Idle => 2,
                 ActiveStatus::Open => 3,
             });
-            (status, std::cmp::Reverse(row.updated_ms))
+            // One without a time has just started.
+            let known = row.updated_ms != 0;
+            (status, known, std::cmp::Reverse(row.updated_ms))
         });
         rows
     }
@@ -1014,16 +1026,30 @@ pub(crate) struct ActiveRounds {
 }
 
 impl ActiveRounds {
-    /// What to show after `list`, or `None` when nothing changed.
-    pub(crate) fn settle(&mut self, mut list: ActiveList) -> Option<ActiveList> {
-        let failed: Vec<_> = list.failures.iter().map(|(program, _)| *program).collect();
+    /// What to show of all programs after `program` answered with `list`, or
+    /// `None` when nothing changed.
+    pub(crate) fn settle(
+        &mut self,
+        program: SessionProgram,
+        mut list: ActiveList,
+    ) -> Option<ActiveList> {
+        let failed = !list.failures.is_empty();
+        let keep = failed && !self.failed.contains(&program);
         if let Some(last) = &self.last {
-            let kept = last.sessions.iter().filter(|session| {
-                failed.contains(&session.program) && !self.failed.contains(&session.program)
-            });
-            list.sessions.extend(kept.cloned());
+            let kept = |of: SessionProgram| of != program || keep;
+            let sessions = last.sessions.iter().filter(|session| kept(session.program));
+            list.sessions.extend(sessions.cloned());
+            let others = last.failures.iter().filter(|(of, _)| *of != program);
+            list.failures.extend(others.copied());
         }
-        self.failed = failed;
+        // Whoever answers first, the same answers make the same list.
+        list.sessions
+            .sort_by(|a, b| a.id.cmp(&b.id).then(a.title.cmp(&b.title)));
+        list.failures.sort_by_key(|(program, _)| *program as u8);
+        self.failed.retain(|of| *of != program);
+        if failed {
+            self.failed.push(program);
+        }
         let changed = self
             .last
             .as_ref()
@@ -1033,15 +1059,12 @@ impl ActiveRounds {
     }
 }
 
-/// The answer of a server that gave none about `programs`.
-pub(crate) fn no_answer(programs: &[SessionProgram], now_ms: i64) -> ActiveList {
+/// What stands for the answer about `program` that did not come.
+pub(crate) fn no_answer(program: SessionProgram, now_ms: i64) -> ActiveList {
     ActiveList {
         now_ms,
         sessions: Vec::new(),
-        failures: programs
-            .iter()
-            .map(|program| (*program, SourceFailure::Unreadable))
-            .collect(),
+        failures: vec![(program, SourceFailure::Unreadable)],
     }
 }
 
@@ -1049,14 +1072,16 @@ pub(crate) fn no_answer(programs: &[SessionProgram], now_ms: i64) -> ActiveList 
 /// ends when this is dropped.
 pub(crate) struct LocalActive {
     pub(crate) programs: Vec<SessionProgram>,
-    answers: Receiver<ActiveList>,
+    /// What to show, and whether it ends a round that was asked for.
+    answers: Receiver<(ActiveList, bool)>,
     ask: Sender<()>,
     shown: Arc<AtomicBool>,
 }
 
 impl LocalActive {
-    /// Ask now, and again `interval` after each answer while shown.
-    /// The window wakes only for an answer that changes something.
+    /// Ask now, and again `interval` after the last answer while shown.
+    /// The window wakes only for an answer that changes something, and does
+    /// not wait for a program that is slower than the others.
     pub(crate) fn start(
         integrations: IntegrationList,
         programs: Vec<SessionProgram>,
@@ -1073,11 +1098,28 @@ impl LocalActive {
                 let mut rounds = ActiveRounds::default();
                 let mut told = false;
                 loop {
-                    let changed = rounds.settle(local_active(integrations, &wanted));
-                    // The first answer, and one that was asked for, always count.
-                    let news = changed.or_else(|| rounds.last.clone().filter(|_| !told));
-                    if let Some(list) = news {
-                        if sender.send(list).is_err() {
+                    let mut silent = wanted.clone();
+                    for (program, list) in local_active(integrations, &wanted) {
+                        silent.retain(|of| *of != program);
+                        if let Some(list) = rounds.settle(program, list) {
+                            if sender.send((list, false)).is_err() {
+                                return;
+                            }
+                            wake.wake();
+                        }
+                    }
+                    let mut last = None;
+                    for program in silent {
+                        last = rounds
+                            .settle(program, no_answer(program, now_ms()))
+                            .or(last);
+                    }
+                    // The first round, and one that was asked for, always count.
+                    if !told {
+                        last = rounds.last.clone();
+                    }
+                    if let Some(list) = last {
+                        if sender.send((list, !told)).is_err() {
                             return;
                         }
                         wake.wake();
@@ -1115,30 +1157,41 @@ impl LocalActive {
         let _ = self.ask.send(());
     }
 
-    /// The newest answer that came since the last call.
-    pub(crate) fn take(&self) -> Option<ActiveList> {
-        self.answers.try_iter().last()
+    /// The newest answer that came since the last call, and whether a round
+    /// that was asked for ended.
+    pub(crate) fn take(&self) -> Option<(ActiveList, bool)> {
+        self.answers
+            .try_iter()
+            .reduce(|(_, ended), (list, ends)| (list, ended || ends))
     }
 }
 
-/// One round of questions to `programs`, each run as its direct launch is.
-fn local_active(integrations: IntegrationList, programs: &[SessionProgram]) -> ActiveList {
+/// One round of questions to `programs`, each run as its direct launch is: the
+/// answers as they come. One that is no longer installed runs nothing.
+fn local_active(
+    integrations: IntegrationList,
+    programs: &[SessionProgram],
+) -> Receiver<(SessionProgram, ActiveList)> {
+    let (sender, answers) = std::sync::mpsc::channel();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let found: Vec<_> = integrations
-        .iter()
-        .filter_map(|tui| {
-            let program = tui
-                .session_program()
-                .filter(|program| programs.contains(program))?;
-            let name = tui.descriptor().program.as_ref();
-            Some((
-                program,
-                made_platform::find_executable_on_path(name, &path)?,
-            ))
-        })
-        .collect();
     let environment = made_platform::host_platform().environment(&[], &[]);
-    read_active(&found, &environment)
+    for program in programs.iter().copied() {
+        let found: Vec<_> = integrations
+            .iter()
+            .filter(|tui| tui.session_program() == Some(program))
+            .filter_map(|tui| {
+                let name = tui.descriptor().program.as_ref();
+                made_platform::find_executable_on_path(name, &path)
+            })
+            .map(|executable| (program, executable))
+            .collect();
+        let (sender, environment) = (sender.clone(), environment.clone());
+        // One that cannot start leaves its program without an answer.
+        let _ = std::thread::Builder::new()
+            .name("made-active-program".to_owned())
+            .spawn(move || sender.send((program, read_active(&found, &environment))));
+    }
+    answers
 }
 
 /// Delete session `key` of `tui` on a worker thread, in the environment and
@@ -1393,6 +1446,7 @@ mod tests {
             report(vec![active("a", Running), active("b", Running)]),
             NOW,
         );
+        sessions.end_active_round();
         sessions.hold(true);
         sessions.apply_active(report(vec![active("b", Attention), active("c", Idle)]), NOW);
         let held = [
@@ -1443,8 +1497,35 @@ mod tests {
         sessions.remove(&key("a"));
         assert_eq!(rows(&sessions), told(&[("b", Some("Idle"))]));
         assert_eq!(sessions.active_len(), 1);
-        sessions.apply_active(both(), NOW);
-        assert_eq!(rows(&sessions), told(&[("b", Some("Idle"))]));
+        for _ in 0..2 {
+            // Another program answered; this one's old answer still stands.
+            sessions.apply_active(both(), NOW);
+            assert_eq!(rows(&sessions), told(&[("b", Some("Idle"))]));
+        }
+    }
+
+    #[test]
+    fn a_question_in_a_row_ends_what_may_move_it() {
+        let mut sessions = side(&["a", "b"]);
+        sessions.hold_question(true);
+        sessions.apply_active(report(vec![active("b", Running)]), NOW);
+        assert_eq!(
+            rows(&sessions),
+            told(&[("a", None), ("b", Some("Running"))])
+        );
+    }
+
+    #[test]
+    fn a_session_without_a_time_has_just_started_and_says_none() {
+        let mut sessions = side(&["a", "b"]);
+        sessions.set_tabs(vec![
+            tab("a", Some(Idle), false),
+            tab("new", Some(Idle), false),
+        ]);
+        sessions.apply_active(report(Vec::new()), NOW);
+        assert_eq!(sessions.row(0).unwrap().key, key("new"));
+        let description = sessions.row(0).unwrap().description();
+        assert!(!description.contains("19"), "{description}");
     }
 
     #[test]
@@ -1497,20 +1578,62 @@ mod tests {
             ..report(Vec::new())
         };
         let answer = report(vec![active("a", Running)]);
-        assert!(rounds.settle(answer.clone()).is_some());
+        let codex = SessionProgram::Codex;
+        assert!(rounds.settle(codex, answer.clone()).is_some());
         let mut later = answer.clone();
         later.now_ms += 5_000;
-        assert_eq!(rounds.settle(later), None, "nothing changed");
-        let kept = rounds.settle(failed()).unwrap();
+        assert_eq!(rounds.settle(codex, later), None, "nothing changed");
+        // Another program's answers leave it alone.
+        let claude = SessionProgram::Claude;
+        assert_eq!(rounds.settle(claude, report(Vec::new())), None);
+        let missing = rounds.settle(claude, no_answer(claude, NOW)).unwrap();
+        assert_eq!((missing.sessions.len(), missing.failures.len()), (1, 1));
+        assert!(rounds.settle(claude, report(Vec::new())).is_some());
+        let kept = rounds.settle(codex, failed()).unwrap();
         assert_eq!((kept.sessions.len(), kept.failures.len()), (1, 1));
-        assert_eq!(rounds.settle(failed()).unwrap().sessions, []);
-        assert_eq!(rounds.settle(failed()), None);
+        assert_eq!(rounds.settle(codex, failed()).unwrap().sessions, []);
+        assert_eq!(rounds.settle(codex, failed()), None);
 
         let mut sessions = side(&["a"]);
         sessions.apply_active(kept, NOW);
         let text = sessions.failure_text().unwrap();
         assert!(text.contains("Codex"), "{text}");
         assert!(sessions.failure_reasons().contains("too long"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_hangs_holds_up_no_other() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::isolated_home::isolated(
+            "recent_sessions::tests::a_program_that_hangs_holds_up_no_other",
+        ) {
+            return;
+        }
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let listed = serde_json::json!([{
+            "sessionId": "00000000-0000-4000-8000-000000000001", "kind": "interactive",
+            "pid": std::process::id(), "cwd": "/", "status": "busy",
+        }]);
+        for (name, does) in [
+            ("claude", format!("echo '{listed}'")),
+            ("opencode", "exec sleep 60".to_owned()),
+        ] {
+            let program = home.join(name);
+            std::fs::write(&program, format!("#!/bin/sh\n{does}\n")).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&program, mode).unwrap();
+        }
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", home.display()));
+        let programs = vec![SessionProgram::OpenCode, SessionProgram::Claude];
+        let interval = Duration::from_secs(60);
+        let active = LocalActive::start(PRODUCT, programs, interval, AppWake::default()).unwrap();
+        let (first, whole) = active.answers.recv().unwrap();
+        assert_eq!((first.sessions.len(), first.failures.len()), (1, 0));
+        assert!(!whole, "the other program still has time");
+        let (last, _) = active.answers.iter().find(|(_, whole)| *whole).unwrap();
+        let timed_out = (SessionProgram::OpenCode, SourceFailure::TimedOut);
+        assert_eq!((last.sessions.len(), last.failures), (1, vec![timed_out]));
     }
 
     #[cfg(unix)]
@@ -1545,7 +1668,8 @@ mod tests {
         let programs = vec![SessionProgram::Claude];
         let active = LocalActive::start(PRODUCT, programs, interval, AppWake::default()).unwrap();
         until(3);
-        assert_eq!(active.answers.iter().next().unwrap().sessions, []);
+        let first = active.answers.iter().find(|(_, whole)| *whole).unwrap();
+        assert_eq!(first.0.sessions, []);
         assert_eq!(active.take(), None, "the same answer is not news");
 
         let quiet = || {

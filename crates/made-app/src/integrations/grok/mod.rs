@@ -18,7 +18,8 @@ use diagnostics::{GrokAppState, GrokDiagnosticsRow};
 pub use diagnostics::{GrokDiagnosticsHold, GrokRunningHold};
 pub(crate) use tab::GrokTabState;
 
-/// Grok Build, started directly as `grok dashboard`.
+/// Grok Build, started directly as `grok`, which opens a
+/// conversation in the tab's folder.
 pub(super) struct Grok;
 
 static DESCRIPTOR: Descriptor = Descriptor {
@@ -51,10 +52,6 @@ impl Integration for Grok {
             under_session_channel: WhileOutranked::Ignore,
             under_higher_directory: WhileOutranked::Retain,
         })
-    }
-
-    fn launch_args(&self) -> &'static [&'static str] {
-        &["dashboard"]
     }
 
     fn new_app_state(&self, init: &AppInit<'_>) -> Option<Box<dyn AppState>> {

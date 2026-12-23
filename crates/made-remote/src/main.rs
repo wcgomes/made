@@ -19,6 +19,7 @@ use made_remote::{
 };
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read},
@@ -599,7 +600,7 @@ fn serve_browse(
 ) -> io::Result<()> {
     let output = &BrowseOutput::new(output);
     let reading_sessions = Arc::new(AtomicBool::new(false));
-    let asking_active = Arc::new(AtomicBool::new(false));
+    let mut asking_active: HashMap<SessionProgram, Arc<AtomicBool>> = HashMap::new();
     open.validate_request().map_err(|_| fail())?;
     if open.operation != BrowseOperation::BrowseOpen {
         return Err(fail());
@@ -634,8 +635,8 @@ fn serve_browse(
                 browse_worktree_remove(path, worktree)
             }
             BrowseOperation::BrowseBranchList { path } => browse_branch_list(path),
-            // At most one session read, one question about active ones and one
-            // deletion of the grant run.
+            // At most one session read, one question to each program about
+            // active ones and one deletion of the grant run.
             BrowseOperation::BrowseSessions { programs } => {
                 let programs = programs.clone();
                 match answer_beside(output, &request, &reading_sessions, move || {
@@ -645,10 +646,11 @@ fn serve_browse(
                     Err(code) => browse_error(code),
                 }
             }
-            BrowseOperation::BrowseActiveSessions { programs } => {
-                let programs = programs.clone();
-                match answer_beside(output, &request, &asking_active, move || {
-                    browse_active_sessions(&programs)
+            BrowseOperation::BrowseActiveSessions { program } => {
+                let program = *program;
+                let asking = asking_active.entry(program).or_default();
+                match answer_beside(output, &request, asking, move || {
+                    browse_active_sessions(program)
                 }) {
                     Ok(()) => continue,
                     Err(code) => browse_error(code),
@@ -952,13 +954,13 @@ fn browse_sessions(programs: &[SessionProgram]) -> Vec<BrowseOperation> {
     browse_session_list(&sessions::read_sessions(programs, &Environment::current()))
 }
 
-/// Which sessions of `programs` are active, each program asked as its launch
-/// on this server finds it.
-fn browse_active_sessions(programs: &[SessionProgram]) -> Vec<BrowseOperation> {
+/// Which sessions of `program` are active, asked as its launch on this server
+/// finds it.
+fn browse_active_sessions(program: SessionProgram) -> Vec<BrowseOperation> {
     let environment = Environment::current();
-    let found: Vec<_> = programs
-        .iter()
-        .filter_map(|program| Some((*program, session_executable(*program, &environment)?)))
+    let found: Vec<_> = session_executable(program, &environment)
+        .map(|executable| (program, executable))
+        .into_iter()
         .collect();
     browse_session_list(&sessions::read_active(&found, &environment))
 }
@@ -1084,12 +1086,12 @@ fn daemon() -> io::Result<()> {
     let (program, args) = match target {
         LaunchTarget::Shell => (shell_program.clone(), shell.args),
         LaunchTarget::OpenCode => (find("opencode")?, Vec::new()),
-        // Direct Grok launch: the detected absolute grok with the single
-        // `dashboard` argument. No shell first, no plugin configuration, no
-        // bridge, no composed OpenCode config.
+        // Direct Grok launch: the detected absolute grok with no arguments, a
+        // conversation in the tab's folder. No shell first, no plugin
+        // configuration, no bridge, no composed OpenCode config.
         LaunchTarget::Grok => {
             let program = grok::detect_grok(&environment).ok_or_else(fail)?;
-            (program, vec![OsString::from("dashboard")])
+            (program, Vec::new())
         }
         // Direct Antigravity CLI launch: detected absolute `agy` with no
         // arguments, no shell first, no bridge, and no injected plugin env.

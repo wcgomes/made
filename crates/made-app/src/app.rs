@@ -3579,6 +3579,9 @@ pub(crate) struct SessionDelete {
     pub(crate) arming: crate::git_discard_view::Arming,
     /// The deletion that runs, and its host.
     running: Option<(HostId, SessionKey)>,
+    /// The tab attached to it, which closes once the session stopped. By then
+    /// the tab may no longer say that it has it.
+    tab: Option<WorkspaceId>,
     /// The answer of a local deletion.
     receiver: Option<Receiver<SessionDeletion>>,
     /// The answer of the server that ends the session's tab, before the
@@ -4614,18 +4617,13 @@ impl AppModel {
                         .sessions
                         .apply(list, crate::recent_sessions::now_ms());
                 }
-                BrowseEvent::ActiveSessions { list } => {
+                BrowseEvent::ActiveSessions { program, list } => {
                     screen.server_active_due =
                         Some(Instant::now() + crate::recent_sessions::ACTIVE_INTERVAL);
                     let now = crate::recent_sessions::now_ms();
-                    let failed = || match screen.sessions.availability(HostId::Ssh(id)) {
-                        Some(Availability::Ready(programs)) => {
-                            crate::recent_sessions::no_answer(programs, now)
-                        }
-                        _ => crate::recent_sessions::no_answer(&[], now),
-                    };
-                    let list = list.unwrap_or_else(failed);
-                    if let Some(list) = screen.server_active.settle(list) {
+                    let list =
+                        list.unwrap_or_else(|| crate::recent_sessions::no_answer(program, now));
+                    if let Some(list) = screen.server_active.settle(program, list) {
                         screen.sessions.apply_active(list, now);
                     }
                 }
@@ -4814,6 +4812,7 @@ impl AppModel {
                 if let Some(held) = &self.held_active {
                     if asked {
                         screen.sessions.apply_active(held.clone(), now);
+                        screen.sessions.end_active_round();
                     }
                     return;
                 }
@@ -4826,8 +4825,11 @@ impl AppModel {
                             active.ask_now();
                         }
                         active.show(shown);
-                        if let Some(list) = active.take() {
+                        if let Some((list, whole)) = active.take() {
                             screen.sessions.apply_active(list, now);
+                            if whole {
+                                screen.sessions.end_active_round();
+                            }
                         }
                     }
                     _ => {
@@ -4847,14 +4849,20 @@ impl AppModel {
                 else {
                     return;
                 };
-                if !shown || connection.browse_mut().is_reading_active() {
+                if connection.browse_mut().is_reading_active() {
+                    return;
+                }
+                if screen.server_active_due.is_some() && !asked {
+                    screen.sessions.end_active_round();
+                }
+                if !shown {
                     return;
                 }
                 let at = Instant::now();
                 match screen.server_active_due {
                     Some(due) if due > at && !asked => self.wake.wake_after(due - at),
                     _ => {
-                        let _ = connection.browse_mut().read_active(programs);
+                        let _ = connection.browse_mut().read_active(&programs);
                     }
                 }
             }
@@ -4876,7 +4884,7 @@ impl AppModel {
                 let Some(id) = workbench.open_session(program) else {
                     continue;
                 };
-                let (activity, title, _) = crate::ui::tab_session_state(workbench, program);
+                let (activity, title) = crate::ui::tab_session_state(workbench, program);
                 let attached = workbench.attached_to(&id);
                 let key = SessionKey { program, id };
                 if found.iter().any(|tab| tab.key == key) {
@@ -5097,12 +5105,13 @@ impl AppModel {
         if workbench.has_unsaved_edits() {
             return Err("Session not deleted: its tab has unsaved edits.");
         }
-        if crate::ui::tab_session_state(workbench, key.program).2 > 0 {
-            return Err("Session not deleted: another session is running in its tab.");
+        if crate::ui::other_active_sessions(workbench, key.program, &key.id) > 0 {
+            return Err("Session not deleted: another session is active in its tab.");
         }
         if background {
-            // Its tab closes once the program stopped it.
-            return self.start_session_delete(host, key, DeletionStart::Background);
+            self.start_session_delete(host, key, DeletionStart::Background)?;
+            self.session_delete.tab = Some(tab);
+            return Ok(());
         }
         let connected = match host {
             HostId::Local => true,
@@ -5245,8 +5254,10 @@ impl AppModel {
         let Some(screen) = self.screen.as_mut() else {
             return;
         };
+        let mut attached = None;
         if self.session_delete.is_running(host, key) {
             self.session_delete.running = None;
+            attached = self.session_delete.tab.take();
         }
         if let Some(problem) = crate::recent_sessions::deletion_problem(label, outcome) {
             screen.launch_error = Some(problem);
@@ -5256,9 +5267,12 @@ impl AppModel {
             outcome,
             SessionDeletion::Deleted | SessionDeletion::Incomplete | SessionDeletion::StoppedOnly
         ) {
-            let tab = self.session_tab(host, key.program, &key.id).filter(|tab| {
-                self.workspace(*tab)
-                    .is_some_and(|workbench| !workbench.has_unsaved_edits())
+            let tab = attached.or_else(|| self.session_tab(host, key.program, &key.id));
+            let tab = tab.filter(|tab| {
+                self.workspace(*tab).is_some_and(|workbench| {
+                    !workbench.has_unsaved_edits()
+                        && crate::ui::other_active_sessions(workbench, key.program, &key.id) == 0
+                })
             });
             if let Some(watch) = tab.and_then(|tab| self.close_behind_screen(tab)) {
                 self.remote_closes.push(watch);
@@ -7843,15 +7857,6 @@ mod tests {
     /// Answer the question about active sessions with the listed one, running
     /// in Claude Code's background.
     fn answer_active(fixture: &mut Fixture) {
-        let request = fixture
-            .request(|operation| matches!(operation, BrowseOperation::BrowseActiveSessions { .. }))
-            .expect("a question about active sessions");
-        assert_eq!(
-            request.operation,
-            BrowseOperation::BrowseActiveSessions {
-                programs: vec![SessionProgram::Claude]
-            }
-        );
         let list = ActiveList {
             now_ms: 1_000_000,
             sessions: vec![made_remote::sessions::ActiveSession {
@@ -7867,12 +7872,24 @@ mod tests {
             }],
             failures: Vec::new(),
         };
+        answer_active_with(fixture, &list);
+    }
+
+    fn answer_active_with(fixture: &mut Fixture, list: &ActiveList) {
+        let request = fixture
+            .request(|operation| matches!(operation, BrowseOperation::BrowseActiveSessions { .. }))
+            .expect("a question about active sessions");
+        assert_eq!(
+            request.operation,
+            BrowseOperation::BrowseActiveSessions {
+                program: SessionProgram::Claude
+            }
+        );
         fixture.server().reply(
             &request,
             BrowseOperation::BrowseSessionsResult {
                 offset: 0,
-                data: made_remote::protocol::Chunk::new(serde_json::to_vec(&list).unwrap())
-                    .unwrap(),
+                data: made_remote::protocol::Chunk::new(serde_json::to_vec(list).unwrap()).unwrap(),
                 done: true,
             },
         );
@@ -7921,6 +7938,77 @@ mod tests {
         fixture.model.screen_open_session(0);
         let waiting = fixture.screen().resuming.clone().expect("the check");
         assert_eq!(waiting.1.as_deref(), Some("1a2b3c4d"));
+    }
+
+    /// The client that was attached has ended by the time the answer comes, and
+    /// the tab, back at a shell, no longer says which session it had.
+    #[test]
+    fn the_tab_attached_to_a_stopped_session_closes_whatever_it_shows_by_then() {
+        if crate::isolated_home::isolated(
+            "app::tests::the_tab_attached_to_a_stopped_session_closes_whatever_it_shows_by_then",
+        ) {
+            return;
+        }
+        for (outcome, tabs) in [(SessionDeletion::Deleted, 0), (SessionDeletion::Failed, 1)] {
+            let mut fixture = claude_server();
+            answer_sessions(&mut fixture, &server_sessions("On the server"));
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let shell = crate::tui::TerminalTarget::Shell;
+            let workbench = Workbench::start(None, None, home, shell, Instant::now());
+            let screen = fixture.model.screen.take();
+            fixture
+                .model
+                .insert_workbench(workbench, WorkspaceSource::Picker);
+            fixture.model.screen = screen;
+            let tab = fixture.model.workspaces[0].0;
+            let key = SessionKey {
+                program: SessionProgram::Claude,
+                id: "session-1".into(),
+            };
+            let host = HostId::Ssh(fixture.id);
+            fixture.model.session_delete.running = Some((host, key.clone()));
+            fixture.model.session_delete.tab = Some(tab);
+            fixture.model.finish_session_delete(host, &key, outcome);
+            assert_eq!(fixture.model.workspaces.len(), tabs, "{outcome:?}");
+            assert_eq!(fixture.model.session_delete.tab, None);
+        }
+    }
+
+    #[test]
+    fn a_servers_unchanged_answer_ends_what_a_refresh_allowed() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_servers_unchanged_answer_ends_what_a_refresh_allowed",
+        ) {
+            return;
+        }
+        let mut fixture = claude_server();
+        let mut list = server_sessions("On the server");
+        let mut newer = list.records[0].clone();
+        newer.id = "session-2".into();
+        newer.updated_ms += 1;
+        list.records.push(newer);
+        answer_sessions(&mut fixture, &list);
+        let none = ActiveList {
+            now_ms: 1_000_000,
+            sessions: Vec::new(),
+            failures: Vec::new(),
+        };
+        answer_active_with(&mut fixture, &none);
+        fixture.model.screen_sessions_mut().unwrap().refresh();
+        fixture.sync();
+        answer_sessions(&mut fixture, &list);
+        answer_active_with(&mut fixture, &none);
+
+        fixture.model.screen_sessions_mut().unwrap().hold(true);
+        fixture.model.screen.as_mut().unwrap().server_active_due = Some(Instant::now());
+        fixture.sync();
+        answer_active(&mut fixture);
+        let sessions = fixture.model.screen_sessions().unwrap();
+        let ids: Vec<_> = (0..2)
+            .map(|index| sessions.row(index).unwrap().key.id.as_str())
+            .collect();
+        assert_eq!(ids, ["session-2", "session-1"], "no row moved");
+        assert!(sessions.row(1).unwrap().active.is_some());
     }
 
     #[test]

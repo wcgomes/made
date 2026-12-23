@@ -69,6 +69,7 @@ pub enum DeletionStart { Inactive, Background, TabClosed }
 - [x] 2.1 One dot and one word per tab: `ui.rs` (`paint_workspace_tab_session_dots`, width helpers, `sessions_summary`, reusing `member_icon_session_status`), tests in `ui_model.rs`; scenario `Several sessions, one dot` and every scenario of the MODIFIED tab requirements, for each program, Local and SSH (`fake_integration.rs`, `workspace_tabs.rs`). (executor: main)
 
 - [x] 2.2 Tab tooltip as one marked line per fact (asked for by the user on 2026-12-23): `TabTooltip` and `tab_tooltip_ui` in `ui.rs`, folder and branch from `workbench.rs`. (executor: main)
+- [x] 2.3 Grok Build starts without `dashboard` (asked for by the user on 2026-12-23): `integrations/grok/mod.rs`, `made-remote/src/main.rs` and the launch tests. (executor: main)
 
 ## 3. Sources
 - [x] 3.1 `made_remote::sessions::active`: record type, per-program readers for Claude Code, OpenCode, Grok Build and Antigravity CLI, merge and bounds, no log or disk write; tests with stand-ins. (executor: builder, tier: standard)
@@ -81,6 +82,7 @@ pub enum DeletionStart { Inactive, Background, TabClosed }
 - [x] 4.3 Stop and delete, Local and SSH. (executor: main)
 
 ## Checkpoint
+- Review findings of 2026-12-23 resolved: other active sessions of a tab are counted across its programs and also when idle; an attached tab is remembered until its deletion ends; each program is asked and shown on its own, Local and SSH; a crashed listing blocks a deletion. Known limits: a Grok Build entry whose process identifier another process took over stays active; OpenCode costs two short runs per running session and round.
 - [ ] Every scenario of `spec.md` has a passing test; fmt, clippy and the full suite pass.
 
 ## 5. Delivery

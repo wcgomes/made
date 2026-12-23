@@ -37,7 +37,7 @@ pub enum TerminalTarget {
     RemoteShell { authority: AuthorityId },
     /// Remote OpenCode on a saved server. Never substituted with a host binary.
     RemoteOpenCode { authority: AuthorityId },
-    /// Remote Grok on a saved server, started directly as `grok dashboard`.
+    /// Remote Grok on a saved server, started directly as `grok`.
     /// Never substituted with a host binary and never given the OpenCode
     /// plugin environment.
     RemoteGrok { authority: AuthorityId },
@@ -304,7 +304,7 @@ mod tests {
             Some(root.path().join("grok").as_os_str())
         );
         // Restart clones these options, so the same argument is the relaunch.
-        assert_eq!(grok.args, vec![std::ffi::OsString::from("dashboard")]);
+        assert!(grok.args.is_empty());
 
         let codex = TerminalTarget::Tui(crate::integrations::CODEX)
             .pty_options(root.path(), &path)

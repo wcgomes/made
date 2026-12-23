@@ -1719,7 +1719,8 @@ pub(crate) enum RunFailure {
     Refused,
     /// It outlived its time limit, or was asked to stop.
     Stopped,
-    /// It did not start, or failed after it wrote more than is read.
+    /// It did not start, was ended by a signal, or failed after it wrote more
+    /// than is read.
     Unusable,
 }
 
@@ -1794,8 +1795,8 @@ pub(crate) fn run_with_timeout(
         Err(RunFailure::Unusable)
     } else if status.success() {
         Ok(output.bytes)
-    } else if output.pipe.is_none() {
-        // The closed pipe ended it.
+    } else if output.pipe.is_none() || status.code().is_none() {
+        // The closed pipe or a signal ended it.
         Err(RunFailure::Unusable)
     } else {
         Err(RunFailure::Refused)

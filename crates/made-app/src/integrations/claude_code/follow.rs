@@ -1282,6 +1282,19 @@ impl ClaudeTab {
             .collect()
     }
 
+    /// Which of [`Self::dots`] is the lineage of the most recent session.
+    pub(crate) fn latest_dot(&self) -> Option<usize> {
+        let Some(latest) = self.latest() else {
+            return self.protocol.map(|_| 0);
+        };
+        let latest = self.lineage_root(latest);
+        Some(
+            (0..latest)
+                .filter(|index| self.lineage_root(*index) == *index)
+                .count(),
+        )
+    }
+
     /// The tooltip title: the terminal's window title, read only while a
     /// protocol status is live, then the most recent session's hook title,
     /// then `Claude Code`. Titles are untrusted: sanitized and capped.

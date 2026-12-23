@@ -172,7 +172,8 @@ impl Server {
             .map_err(|error| failure(&error))
     }
 
-    /// The result of a request; `None` when the server refuses it. What else
+    /// The result of a request; `None` when the server refuses it as one it
+    /// does not take. Any other error says nothing about what runs. What else
     /// the server sends meanwhile is dropped.
     fn ask(&mut self, method: &str, params: Value) -> Result<Option<Value>, SourceFailure> {
         self.request += 1;
@@ -190,7 +191,15 @@ impl Server {
                 serde_json::from_str(&text).map_err(|_| SourceFailure::UnrecognizedFormat)?;
             // The server numbers its own requests, which have a method.
             if message.get("id") == Some(&json!(self.request)) && message.get("method").is_none() {
-                return Ok(message.get_mut("result").map(Value::take));
+                if let Some(result) = message.get_mut("result") {
+                    return Ok(Some(result.take()));
+                }
+                let code = message.pointer("/error/code").and_then(Value::as_i64);
+                return match code {
+                    // Invalid request, unknown method, invalid parameters.
+                    Some(-32602..=-32600) => Ok(None),
+                    _ => Err(SourceFailure::Unreadable),
+                };
             }
         }
     }

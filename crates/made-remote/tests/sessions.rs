@@ -1752,4 +1752,9 @@ fn a_session_its_program_kept_is_not_reported_as_deleted() {
         .execute("DELETE FROM conversation_summaries", [])
         .unwrap();
     assert_eq!(delete(ONE), SessionDeletion::Deleted);
+    // Without a store to look in, nothing tells whether it went.
+    store
+        .execute("DROP TABLE conversation_summaries", [])
+        .unwrap();
+    assert_eq!(delete(ONE), SessionDeletion::NoAnswer);
 }

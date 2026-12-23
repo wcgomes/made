@@ -3727,17 +3727,74 @@ fn branded_session_title(
         .filter(|title| title != entry.descriptor().label)
 }
 
+/// Every program that runs in a tab with what it presents, not only the one
+/// that brands it.
+fn tab_programs(workbench: &Workbench) -> Vec<(IntegrationRef, Presentation)> {
+    let list = workbench.integrations();
+    let mut found: Vec<_> = (0..list.len())
+        .filter_map(|index| Some((list[index], workbench.presentation_of(index)?)))
+        .collect();
+    if workbench.is_remote() {
+        // BEGIN remote-path (AIA-02)
+        let grok = Presentation {
+            dots: workbench.remote_grok_activities(),
+            title: None,
+        };
+        let grok = (!grok.dots.is_empty()).then_some((crate::integrations::GROK, grok));
+        for (entry, presentation) in tab_brand(workbench).into_iter().chain(grok) {
+            if !found.iter().any(|(known, _)| *known == entry) {
+                found.push((entry, presentation));
+            }
+        }
+        // END remote-path
+    }
+    found
+}
+
+/// How many sessions other than `id` of `program` are active in a tab. A
+/// program that lists stored sessions too counts its open one and those that
+/// are not idle; every session another program presents is open there.
+pub(crate) fn other_active_sessions(
+    workbench: &Workbench,
+    program: made_remote::sessions::SessionProgram,
+    id: &str,
+) -> usize {
+    let mut others = 0;
+    for (entry, presentation) in tab_programs(workbench) {
+        let own = entry.session_program() == Some(program);
+        others += if entry.follow() == crate::integrations::FollowKind::SessionChannel {
+            let map = workbench.session_map();
+            map.rows()
+                .iter()
+                .filter(|row| {
+                    let open = Some(row.session_id.as_str()) == map.active_session_id();
+                    (open || row.activity() != SessionActivity::Idle)
+                        && !(own && row.session_id == id)
+                })
+                .count()
+        } else {
+            // A program that names no session shows the one it was opened for.
+            let shows_it = own
+                && workbench
+                    .open_session(program)
+                    .is_none_or(|open| open == id);
+            presentation.dots.len().saturating_sub(shows_it.into())
+        };
+    }
+    others
+}
+
 /// How the session of `program` that `workbench` has open stands there: its
-/// status, its title, and how many other sessions of the tab are not idle.
-/// Nothing is known while the tab presents another program.
+/// status and its title.
 pub(crate) fn tab_session_state(
     workbench: &Workbench,
     program: made_remote::sessions::SessionProgram,
-) -> (Option<SessionActivity>, Option<String>, usize) {
-    let Some((entry, presentation)) =
-        tab_brand(workbench).filter(|(entry, _)| entry.session_program() == Some(program))
+) -> (Option<SessionActivity>, Option<String>) {
+    let Some((entry, presentation)) = tab_programs(workbench)
+        .into_iter()
+        .find(|(entry, _)| entry.session_program() == Some(program))
     else {
-        return (None, None, 0);
+        return (None, None);
     };
     let title = branded_session_title(workbench, entry, &presentation);
     let status = if entry.follow() == crate::integrations::FollowKind::SessionChannel {
@@ -3747,12 +3804,11 @@ pub(crate) fn tab_session_state(
             .find(|row| Some(row.session_id.as_str()) == map.active_session_id())
             .map(|row| row.activity())
     } else {
-        most_urgent_status(&presentation.dots)
+        workbench
+            .reported_dot(entry, presentation.dots.len())
+            .and_then(|dot| presentation.dots.get(dot).copied())
     };
-    let not_idle = |activity: &SessionActivity| *activity != SessionActivity::Idle;
-    let working = presentation.dots.iter().filter(|dot| not_idle(dot)).count();
-    let own = usize::from(status.as_ref().is_some_and(not_idle));
-    (status, title, working.saturating_sub(own))
+    (status, title)
 }
 
 /// The label of a workspace tab: a branded tab names its active session,

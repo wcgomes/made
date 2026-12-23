@@ -449,17 +449,27 @@ fn active_sessions_are_asked_of_the_servers_programs_and_attached_to() {
     let host = Host::new(&[]);
     listing_claude(&host);
     let mut grant = Grant::open(&host);
+    let hung = host.home.join("bin/opencode");
+    fs::write(&hung, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&hung, fs::Permissions::from_mode(0o755)).unwrap();
     grant.send(BrowseOperation::BrowseActiveSessions {
-        // One that is not installed there is not asked.
-        programs: vec![SessionProgram::Claude, SessionProgram::Codex],
+        program: SessionProgram::OpenCode,
     });
-    let BrowseOperation::BrowseSessionsResult {
-        data, done: true, ..
-    } = grant.reply().operation
-    else {
-        panic!("the whole list");
+    let mut ask = |program| {
+        grant.send(BrowseOperation::BrowseActiveSessions { program });
+        let BrowseOperation::BrowseSessionsResult {
+            data, done: true, ..
+        } = grant.reply().operation
+        else {
+            panic!("the whole list");
+        };
+        serde_json::from_slice::<ActiveList>(data.as_bytes()).unwrap()
     };
-    let list: ActiveList = serde_json::from_slice(data.as_bytes()).unwrap();
+    // One that is not installed there is not asked, and the answers of the
+    // others do not wait for the one that hangs.
+    let none = ask(SessionProgram::Codex);
+    assert!(none.sessions.is_empty() && none.failures.is_empty());
+    let list = ask(SessionProgram::Claude);
     assert!(list.is_valid() && list.failures.is_empty(), "{list:?}");
     let [session] = &list.sessions[..] else {
         panic!("one session: {list:?}");

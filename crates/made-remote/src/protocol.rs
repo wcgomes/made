@@ -2766,9 +2766,9 @@ pub enum BrowseOperation {
     BrowseSessions {
         programs: Vec<SessionProgram>,
     },
-    /// Ask which sessions of `programs` are active for this server's user.
+    /// Ask which sessions of `program` are active for this server's user.
     BrowseActiveSessions {
-        programs: Vec<SessionProgram>,
+        program: SessionProgram,
     },
     /// The serialized [`crate::sessions::SessionList`], or
     /// [`crate::sessions::ActiveList`] for active sessions, chunked.
@@ -2840,7 +2840,7 @@ impl BrowseOperation {
             {
                 return Err(ProtocolError::Limit);
             }
-            Self::BrowseSessions { programs } | Self::BrowseActiveSessions { programs }
+            Self::BrowseSessions { programs }
                 if programs.is_empty()
                     || programs.len() > 5
                     || (1..programs.len()).any(|i| programs[..i].contains(&programs[i])) =>

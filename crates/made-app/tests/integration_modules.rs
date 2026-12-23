@@ -82,7 +82,7 @@ fn every_descriptor_field_of_the_product_list_is_pinned() {
         Mark::Image { uri: "bytes://grok.svg", bytes } if !bytes.is_empty()
     ));
     assert_eq!(grok.rank, Rank(300));
-    assert_eq!(GROK.launch_args(), ["dashboard"]);
+    assert!(GROK.launch_args().is_empty());
 
     let claude = CLAUDE_CODE.descriptor();
     assert_eq!(claude.key, "claude-code");

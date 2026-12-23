@@ -383,7 +383,7 @@ struct RemoteTab {
     // BEGIN remote-path (AIA-02)
     opencode: bool,
     /// Whether the remote launch target is Grok: the first frame opens
-    /// `grok dashboard` through LaunchTarget::Grok.
+    /// `grok` through LaunchTarget::Grok.
     grok: bool,
     /// Whether the remote launch target is Claude Code: the first frame opens
     /// the companion's direct `LaunchTarget::Claude`.
@@ -3138,6 +3138,16 @@ impl Workbench {
         self.remote
             .as_ref()
             .is_none_or(|remote| remote.client.is_some())
+    }
+
+    /// Which of the `dots` that `entry` presents is its reported session's.
+    pub(crate) fn reported_dot(
+        &self,
+        entry: crate::integrations::IntegrationRef,
+        dots: usize,
+    ) -> Option<usize> {
+        let index = self.integrations.iter().position(|known| *known == entry)?;
+        self.tab_states.get(index)?.reported_dot(dots)
     }
 
     /// The session of `program` this tab's live program last reported.
@@ -11506,6 +11516,22 @@ mod tests {
         assert!(probe.has_session(SessionProgram::Grok, "last"));
         assert!(!probe.has_session(SessionProgram::Grok, "first"));
         assert!(!probe.has_session(SessionProgram::Grok, "opened-for"));
+
+        // Its status is its own, and the earlier one still counts, idle or not.
+        let others = |probe: &GrokRunningProbe, program, id: &str| {
+            crate::ui::other_active_sessions(probe, program, id)
+        };
+        for activity in [SessionActivity::Busy, SessionActivity::Idle] {
+            probe.grok_state_mut().sessions_mut()[0].activity = activity;
+            probe.grok_state_mut().sessions_mut()[1].activity = SessionActivity::Idle;
+            let (status, _) = crate::ui::tab_session_state(&probe, SessionProgram::Grok);
+            assert_eq!(status, Some(SessionActivity::Idle));
+            assert_eq!(others(&probe, SessionProgram::Grok, "last"), 1);
+        }
+        // So do those of another program than the one in question.
+        assert_eq!(others(&probe, SessionProgram::Codex, "last"), 2);
+        probe.grok_state_mut().sessions_mut().remove(0);
+        assert_eq!(others(&probe, SessionProgram::Grok, "last"), 0);
     }
 
     #[test]
@@ -15665,8 +15691,8 @@ mod tests {
         }
 
         #[test]
-        fn remote_grok_launch_sends_the_grok_dashboard_open() {
-            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_grok_launch_sends_the_grok_dashboard_open") {
+        fn remote_grok_launch_sends_the_grok_open() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::remote_grok_launch_sends_the_grok_open") {
                 return;
             }
             use made_remote::protocol::LaunchTarget;
@@ -15674,7 +15700,7 @@ mod tests {
             let mut bench = remote_bench();
             // The Grok SSH launch target routes the first frame through
             // LaunchTarget::Grok; the companion then starts the detected
-            // absolute grok with the single argument `dashboard`.
+            // absolute grok with no arguments.
             bench.workbench.remote.as_mut().unwrap().grok = true;
             bench.workbench.remote.as_mut().unwrap().client = None;
             bench.workbench.remote.as_mut().unwrap().attach_request = None;

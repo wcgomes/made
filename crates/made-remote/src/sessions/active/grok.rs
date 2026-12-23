@@ -1,8 +1,10 @@
 //! Grok Build: its own list of open sessions, with the status that the
 //! grok-made plugin reported.
+use std::collections::HashSet;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use super::super::grok::subagents;
 use super::super::sqlite::{data_root, open_file, parse_time, read_small};
 use super::super::{ReadContext, SourceFailure};
 use super::{ActiveStatus, FoundActive};
@@ -52,6 +54,14 @@ pub(super) fn read(context: &ReadContext) -> Result<Vec<FoundActive>, SourceFail
             since_ms: parse_time(&record.opened_at),
             ..FoundActive::new(record.session_id, status)
         });
+    }
+    // The list does not say which sessions are subagents'; the store does.
+    let ids: HashSet<&str> = found.iter().map(|session| session.id.as_str()).collect();
+    if !ids.is_empty() {
+        let subagents = subagents(context, &files.home, &ids)?;
+        for session in &mut found {
+            session.child = subagents.contains(&session.id);
+        }
     }
     Ok(found)
 }
