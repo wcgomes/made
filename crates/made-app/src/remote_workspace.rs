@@ -11,6 +11,7 @@ use made_remote::{
     git::SyncInfo,
     git_branch::{BranchListRead, BranchOutcome, BranchWrite},
     git_diff::{parse_diff, DiffSide, GitDiffRead},
+    git_history::{HistoryQuery, HistoryRead},
     git_sync::{SyncOp, SyncOutcome},
     protocol::{
         decode_structured, AntigravitySessionSnapshot, Capabilities, Chunk, ClaudeListingResult,
@@ -20,8 +21,8 @@ use made_remote::{
         GrokSessionSnapshot, Identity, LinkAnswer, LinkBytes, MediaState, Operation, OwningRoot,
         PreviewKind, ProtocolError, RemotePath, ReplyProgress, SaveFailure, SaveWire, SyncState,
         WireEnvelope, WriteState, CLOSE_TIMEOUT, MAX_BRANCH_WIRE_BYTES, MAX_CHUNK_BYTES,
-        MAX_DIR_WATCHES, MAX_IN_FLIGHT, MAX_QUEUED_CHUNKS, MAX_TREE_DEPTH, MAX_TREE_ROWS,
-        MAX_WIRE_TEXT_BYTES, RPC_BOUND, RPC_TIMEOUT, WRITE_POLL_INTERVAL,
+        MAX_DIR_WATCHES, MAX_HISTORY_WIRE_BYTES, MAX_IN_FLIGHT, MAX_QUEUED_CHUNKS, MAX_TREE_DEPTH,
+        MAX_TREE_ROWS, MAX_WIRE_TEXT_BYTES, RPC_BOUND, RPC_TIMEOUT, WRITE_POLL_INTERVAL,
     },
     sanitize::sanitize_display,
 };
@@ -193,6 +194,8 @@ pub struct RemoteFeatures {
     pub git_branch_delete: bool,
     /// Discards, with the running-write query.
     pub git_discard: bool,
+    /// Reading the commit list, a commit's files and their diffs.
+    pub git_history: bool,
     /// Reading a local image of a rendered document.
     pub document_image: bool,
     /// Resolving a relative link of a rendered document.
@@ -211,6 +214,7 @@ impl RemoteFeatures {
             git_branches: capabilities.git_branches,
             git_branch_delete: capabilities.git_branch_delete,
             git_discard: capabilities.git_discard,
+            git_history: capabilities.git_history,
             document_image: capabilities.document_image,
             link_resolve: capabilities.link_resolve,
             sync: capabilities.sync,
@@ -276,6 +280,8 @@ pub enum ActionKind {
     Delete,
     Diff,
     BranchList,
+    /// Reading the commit list or a commit's files.
+    History,
     BranchWrite,
     SyncWrite,
     /// Keeping the root of a document that stays open.
@@ -532,6 +538,7 @@ pub fn is_action_result(result: &RemoteResult) -> bool {
             | RemoteResult::Deleted(_)
             | RemoteResult::Diff(_)
             | RemoteResult::Branches(_)
+            | RemoteResult::History(..)
             | RemoteResult::BranchWrite(_)
             | RemoteResult::SyncWrite(_)
             | RemoteResult::Failed(_)
@@ -556,6 +563,7 @@ fn action_kind(operation: &Operation) -> Option<ActionKind> {
         Operation::DeletePermanent { .. } => ActionKind::Delete,
         Operation::DiffRead { .. } => ActionKind::Diff,
         Operation::BranchRead => ActionKind::BranchList,
+        Operation::HistoryRead { .. } => ActionKind::History,
         Operation::BranchWriteStart { .. } | Operation::BranchWriteStatus { .. } => {
             ActionKind::BranchWrite
         }
@@ -744,6 +752,8 @@ pub enum RemoteResult {
     Deleted(DeleteWire),
     Diff(DiffReply),
     Branches(BranchListRead),
+    /// The commit list or a commit's files, with what was asked.
+    History(HistoryQuery, HistoryRead),
     /// The phase of the branch write the server runs.
     BranchWrite(BranchWritePhase),
     /// The phase of the sync operation the server runs.
@@ -1216,6 +1226,7 @@ impl RemoteWorkspace {
                 | Operation::DeletePermanent { .. }
                 | Operation::DiffRead { .. }
                 | Operation::BranchRead
+                | Operation::HistoryRead { .. }
                 | Operation::BranchWriteStart { .. }
                 | Operation::BranchWriteStatus { .. }
                 | Operation::SyncStart { .. }
@@ -1761,6 +1772,9 @@ impl RemoteWorkspace {
         original: Option<RemotePath>,
     ) -> Result<u64, ActionError> {
         self.gate(|features| features.git_diff)?;
+        if side.commit().is_some() {
+            self.gate(|features| features.git_history)?;
+        }
         self.cancel_where(|p| matches!(p.request.operation, Operation::DiffRead { .. }))?;
         self.enqueue_action(Operation::DiffRead {
             side,
@@ -1773,6 +1787,13 @@ impl RemoteWorkspace {
         self.gate(|features| features.git_branches)?;
         self.cancel_where(|p| matches!(p.request.operation, Operation::BranchRead))?;
         self.enqueue_action(Operation::BranchRead)
+    }
+
+    /// Read the commit list or a commit's files.
+    pub fn read_history(&mut self, query: HistoryQuery) -> Result<u64, ActionError> {
+        self.gate(|features| features.git_history)?;
+        self.cancel_where(|p| matches!(p.request.operation, Operation::HistoryRead { .. }))?;
+        self.enqueue_action(Operation::HistoryRead { query })
     }
 
     /// Start a branch write on the server. The start is acknowledged at once;
@@ -2578,6 +2599,26 @@ impl RemoteWorkspace {
                         return Err(ProtocolError::Malformed);
                     }
                     Some(RemoteResult::Branches(read))
+                } else {
+                    None
+                }
+            }
+            Operation::HistoryResult { data, done, .. } => {
+                pending.bytes.extend_from_slice(data.as_bytes());
+                if done {
+                    let bytes = std::mem::take(&mut pending.bytes);
+                    let Operation::HistoryRead { query } = &original else {
+                        return Err(ProtocolError::UnexpectedResponse);
+                    };
+                    // An answer that cannot be trusted is a failed read, so the
+                    // list says so instead of waiting for the time limit.
+                    let read = decode_structured::<HistoryRead>(&bytes, MAX_HISTORY_WIRE_BYTES)
+                        .ok()
+                        .filter(|read| read.is_sound_for(query))
+                        .unwrap_or_else(|| {
+                            HistoryRead::unavailable("The server's answer was not valid.")
+                        });
+                    Some(RemoteResult::History(*query, read))
                 } else {
                     None
                 }
@@ -5070,7 +5111,8 @@ impl RemoteWorkspace {
             | RemoteResult::Link { .. }
             | RemoteResult::FileOp(_)
             | RemoteResult::Diff(_)
-            | RemoteResult::Branches(_) => {}
+            | RemoteResult::Branches(_)
+            | RemoteResult::History(..) => {}
             RemoteResult::Saved { save_id, .. } => {
                 self.saves.remove(save_id);
             }

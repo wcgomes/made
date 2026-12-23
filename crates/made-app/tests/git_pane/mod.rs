@@ -14,7 +14,11 @@ use eframe::egui;
 use made_app::branch_switcher::BranchRequest;
 use made_app::explorer_view::{ExplorerGitChrome, ExplorerPane, GitHeader};
 use made_app::theme;
-use made_app::worktree::{BranchOps, BranchWrite, GitDiffReads, GitGate, GitRunner, GitStatusRead};
+use made_app::wake::AppWake;
+use made_app::worktree::{
+    BranchOps, BranchWrite, GitDiffReads, GitGate, GitHistoryReads, GitRunner, GitStatusRead,
+    HistoryQuery,
+};
 use made_app::DiagnosticLog;
 use made_explorer::root_switch::RootGeneration;
 
@@ -76,6 +80,13 @@ impl View {
 pub struct GitPane {
     pub h: View,
     pub reads: GitDiffReads,
+    /// How many diff reads were asked for.
+    #[allow(dead_code)] // shared by several test binaries; each uses a part
+    pub diff_asked: usize,
+    pub history: GitHistoryReads,
+    /// Every history read the commit list asked for, in order.
+    #[allow(dead_code)] // shared by several test binaries; each uses a part
+    pub history_asked: Vec<HistoryQuery>,
     pub ops: BranchOps,
     pub runner: GitRunner,
     pub root: PathBuf,
@@ -144,6 +155,9 @@ impl GitPane {
                 layout: theme::Layout::for_window(width, height),
             },
             reads,
+            diff_asked: 0,
+            history: GitHistoryReads::with_wake(GitRunner::with_program("git"), AppWake::new()),
+            history_asked: Vec::new(),
             ops,
             runner: GitRunner::with_program("git"),
             root,
@@ -192,6 +206,7 @@ impl GitPane {
     pub fn pump_diff(&mut self) {
         if let Some(request) = self.h.pane.take_diff_request() {
             let gate = self.gate();
+            self.diff_asked += 1;
             self.reads.request(gate, self.root.clone(), request);
         }
         let gate = self.gate();
@@ -201,6 +216,18 @@ impl GitPane {
                 reply.read,
                 reply.fingerprint,
             );
+        }
+    }
+
+    fn pump_history(&mut self) {
+        let gate = self.gate();
+        let now = Instant::now();
+        for (query, answer) in self.history.poll(gate) {
+            self.h.pane.history_mut().apply(&query, answer, now);
+        }
+        if let Some(query) = self.h.pane.history_mut().take_request(now) {
+            self.history_asked.push(query);
+            self.history.request(gate, self.root.clone(), query);
         }
     }
 
@@ -231,6 +258,7 @@ impl GitPane {
     /// the right, both of the pane, like the whole app lays them out.
     pub fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
         self.pump_diff();
+        self.pump_history();
         self.pump_branches();
         let h = &mut self.h;
         h.pane.tick(&mut h.log);

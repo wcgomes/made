@@ -48,9 +48,11 @@ use made_explorer::tree::{DirListing, DirRequest, EntryKind, TreeModel, TreeRow}
 use made_explorer::watch::{FsWatcher, WatchEvent, WatchEventKind};
 
 use crate::branch_switcher::{self, BranchIds, BranchRequest, BranchSwitcher, SWITCH_BRANCH};
+use crate::commit_history_view::{CommitFileOpen, CommitHistory, CommitHistoryIds};
 use crate::diagnostics::{DiagnosticLog, LogLevel};
 use crate::diff_view::{
-    diff_card_ui, DiffAction, DiffBody, DiffCard, DiffIds, DiffTarget, DiffView,
+    commit_mode_id, diff_card_ui, CommitFile, CommitFileMode, DiffAction, DiffBody, DiffCard,
+    DiffIds, DiffTarget, DiffView,
 };
 use crate::editor_view::{shared_highlighter, EditorParams, EditorView, GUTTER_WIDTH, ROW_HEIGHT};
 use crate::explorer_file_ops::{ExplorerFileOps, OpsEnv, OpsFrame, TreeEffect};
@@ -1141,6 +1143,8 @@ struct ExplorerCardResult {
     switch: Option<ExplorerViewKind>,
     row: Option<ExplorerRowAction>,
     git_row: Option<(usize, usize)>,
+    /// A file of a commit was activated.
+    commit_file: Option<CommitFileOpen>,
     retry: bool,
     head: Option<HeadControl>,
     branch_notice_dismissed: bool,
@@ -1235,6 +1239,12 @@ struct DiscardFrame<'a> {
     ids: DiscardIds,
     /// Another write of the tab runs.
     gate_busy: bool,
+}
+
+/// What the git view paints that keeps a state of its own.
+struct GitFrame<'a, 'b> {
+    discard: Option<&'a mut DiscardFrame<'b>>,
+    history: Option<&'a mut CommitHistory>,
 }
 
 struct GitGroupView {
@@ -1419,6 +1429,8 @@ pub struct ExplorerPane {
     /// When the file of the open diff was last seen to change on disk, until
     /// the diff is read again.
     diff_dirty_at: Option<Instant>,
+    /// The commit list below the changes.
+    history: CommitHistory,
     /// The branch list popup of the head line.
     branches: BranchSwitcher,
     /// Undo in the git view: the inline question, the dialog and the result.
@@ -1521,6 +1533,7 @@ impl ExplorerPane {
             diff_in_flight: false,
             diff_reread: false,
             diff_dirty_at: None,
+            history: CommitHistory::default(),
             branches: BranchSwitcher::new(),
             discards: Discards::new(
                 Place::Local,
@@ -1905,6 +1918,7 @@ impl ExplorerPane {
         self.pending_expand.clear();
         self.file_ops.reset();
         self.discards.abandon();
+        self.history.reset();
         self.reload_after.clear();
         self.reload_queue.clear();
         if !self.keeps_file_view_across_root_change() {
@@ -2211,7 +2225,21 @@ impl ExplorerPane {
             },
             path: row.path.clone(),
             deleted: row.kind == ChangeKind::Deleted,
+            commit: None,
         };
+        self.open_diff(target);
+    }
+
+    /// Open a file of a commit at what the commit changed.
+    fn open_commit_file(&mut self, open: &CommitFileOpen) {
+        let Some(root) = self.root.as_deref() else {
+            return;
+        };
+        let path = root.join(open.file.native_path());
+        self.open_diff(commit_diff_target(open, path));
+    }
+
+    fn open_diff(&mut self, target: DiffTarget) {
         self.preview_opened = true;
         self.focus_preview();
         if self.preview_hidden
@@ -2223,6 +2251,21 @@ impl ExplorerPane {
             return;
         }
         self.request_intent(Intent::OpenDiff(target));
+    }
+
+    /// The commit list of the git view.
+    pub const fn history(&self) -> &CommitHistory {
+        &self.history
+    }
+
+    /// The commit list, driven by the workbench.
+    pub fn history_mut(&mut self) -> &mut CommitHistory {
+        &mut self.history
+    }
+
+    /// The ids of the commit list's widgets.
+    pub fn history_ids(&self) -> CommitHistoryIds {
+        CommitHistoryIds::new(self.ui_scope)
     }
 
     /// Replace the file view with the diff of `target`.
@@ -2238,7 +2281,7 @@ impl ExplorerPane {
             status
                 .groups
                 .iter()
-                .filter(|group| group.title == title)
+                .filter(|group| Some(group.title) == title)
                 .flat_map(|group| group.rows.iter())
                 .find(|row| row.path == target.path)
                 .map(|row| (row.kind, row.original_relative.clone()))
@@ -2325,6 +2368,11 @@ impl ExplorerPane {
     /// The open diff, if any.
     pub fn diff_view(&self) -> Option<&DiffView> {
         self.diff.as_ref()
+    }
+
+    /// Stable widget id for one mode of the open file of a commit.
+    pub fn commit_mode_id(&self, mode: CommitFileMode) -> egui::Id {
+        commit_mode_id(self.ui_scope.with("diff"), mode)
     }
 
     /// Stable widget id for a diff header action.
@@ -2740,6 +2788,18 @@ impl ExplorerPane {
             file,
             editor_focused: self.editor_focused,
         })
+    }
+
+    /// The commit section for the pane of another root: its size and whether it
+    /// is expanded, and nothing of this root.
+    pub(crate) fn detach_history(&mut self) -> CommitHistory {
+        self.history.reset();
+        std::mem::take(&mut self.history)
+    }
+
+    /// Continue the commit section of the pane this one replaces.
+    pub(crate) fn adopt_history(&mut self, history: CommitHistory) {
+        self.history = history;
     }
 
     /// Install a retained file view in this pane, whose root is the new one.
@@ -3247,7 +3307,11 @@ impl ExplorerPane {
                 .as_deref()
                 .is_some_and(|root| path == root || path.starts_with(root))
         };
-        if let Some(diff) = self.diff.as_ref() {
+        if let Some(diff) = self
+            .diff
+            .as_ref()
+            .filter(|diff| !diff.target().request.side.is_fixed())
+        {
             // The file behind an open diff was written: read the diff again
             // once the writing has settled. External `.git` events refresh the
             // diff quietly via `git status` serial changes instead.
@@ -3555,6 +3619,7 @@ impl ExplorerPane {
         self.git_status_failed = chrome.failed;
         self.git_status_loading = chrome.loading;
         self.refresh_discard_rows();
+        self.history.note_status(chrome.serial);
         self.follow_status_with_diff(chrome.serial);
     }
 
@@ -3696,7 +3761,17 @@ impl ExplorerPane {
             return;
         };
         let target = diff.target();
-        let title = diff_group_title(target.request.side);
+        let Some(title) = diff_group_title(target.request.side) else {
+            // A file of a commit is no row of the status: only its comparison
+            // with the working tree can change, and only by content.
+            if serial != seen
+                && !target.request.side.is_fixed()
+                && !matches!(diff.body(), DiffBody::Loading)
+            {
+                self.ask_for_diff();
+            }
+            return;
+        };
         let entry = status
             .groups
             .iter()
@@ -3930,7 +4005,10 @@ impl ExplorerPane {
                 self.native_backdrop_applied,
                 layout,
                 frame.as_mut(),
-                discard.as_mut(),
+                GitFrame {
+                    discard: discard.as_mut(),
+                    history: Some(&mut self.history),
+                },
             );
             if let Some(frame) = frame.as_mut() {
                 frame.overlays_ui(ui.ctx());
@@ -4032,6 +4110,9 @@ impl ExplorerPane {
                     }
                 }
             }
+        }
+        if let Some(open) = &result.commit_file {
+            self.open_commit_file(open);
         }
         if let Some((group_index, row_index)) = result.git_row {
             if let Some(row) = self
@@ -4257,10 +4338,23 @@ impl ExplorerPane {
             log.record(LogLevel::Info, "diff path copied");
         }
         if refresh {
-            if let Some(diff) = self.diff.as_mut() {
+            // Committed content has nothing newer to show; only a failed read
+            // of it is worth another.
+            if let Some(diff) = self.diff.as_mut().filter(|diff| {
+                !diff.target().request.side.is_fixed()
+                    || matches!(diff.body(), DiffBody::Unavailable(_))
+            }) {
                 diff.begin_refresh();
                 self.pending_diff = Some(diff.target().request.clone());
             }
+        }
+        if let Some(target) = painted.mode.and_then(|mode| {
+            let diff = self.diff.as_ref()?;
+            diff.target().in_mode(mode)
+        }) {
+            self.start_diff(target);
+            ui.ctx().request_repaint();
+            return PreviewUiAction::None;
         }
         if painted.open_file {
             self.open_preview(path);
@@ -4319,11 +4413,32 @@ impl ExplorerRowSource for LocalRows<'_> {
 }
 
 /// The git view section a diff's side is listed under.
-fn diff_group_title(side: DiffSide) -> &'static str {
+fn diff_group_title(side: DiffSide) -> Option<&'static str> {
     match side {
-        DiffSide::Staged => GROUP_STAGED,
-        DiffSide::WorkingTree => GROUP_CHANGES,
-        DiffSide::Untracked => GROUP_UNTRACKED,
+        DiffSide::Staged => Some(GROUP_STAGED),
+        DiffSide::WorkingTree => Some(GROUP_CHANGES),
+        DiffSide::Untracked => Some(GROUP_UNTRACKED),
+        DiffSide::CommitChange { .. }
+        | DiffSide::CommitContent { .. }
+        | DiffSide::CommitToWorkingTree { .. } => None,
+    }
+}
+
+/// The diff of a file of a commit, at what the commit changed. `path` is the
+/// whole path of the working-tree file.
+pub(crate) fn commit_diff_target(open: &CommitFileOpen, path: PathBuf) -> DiffTarget {
+    let changes_only = open.file.kind == ChangeKind::Deleted || open.file.submodule;
+    let commit = CommitFile {
+        commit: open.commit,
+        parent: open.parent,
+        original: open.file.native_original(),
+        changes_only,
+    };
+    DiffTarget {
+        request: commit.request(open.file.native_path(), CommitFileMode::Changes),
+        path,
+        deleted: changes_only,
+        commit: Some(Box::new(commit)),
     }
 }
 
@@ -4391,8 +4506,9 @@ fn explorer_card_ui(
     native_backdrop: bool,
     layout: &theme::Layout,
     mut ops: Option<&mut OpsFrame<'_>>,
-    discard: Option<&mut DiscardFrame<'_>>,
+    git_frame: GitFrame<'_, '_>,
 ) -> ExplorerCardResult {
+    let GitFrame { discard, history } = git_frame;
     let mut result = ExplorerCardResult::default();
     // Allocate the whole card so the resizable split panel does not
     // shrink-wrap to the tree content on the second frame.
@@ -4568,8 +4684,16 @@ fn explorer_card_ui(
         result.discard_notice_dismissed = git_discard_view::notice_ui(&mut body, &frame.ids, text);
     }
     if git_open {
+        let rect = body.available_rect_before_wrap();
+        let mut changes = rect;
+        if let Some(history) = history {
+            let ids = CommitHistoryIds::new(scope);
+            (changes, result.commit_file) = history.section_ui(&mut body, rect, &ids);
+        }
         if let Some(git) = &view.git {
-            git_body_ui(&mut body, git, scope, &mut result, discard);
+            let mut upper = body.new_child(UiBuilder::new().max_rect(changes));
+            upper.set_clip_rect(changes.intersect(body.clip_rect()));
+            git_body_ui(&mut upper, git, scope, &mut result, discard);
         }
     } else {
         if let Some(frame) = ops.as_deref_mut() {
@@ -6540,7 +6664,7 @@ fn source_control_head_hover(
     parts.join("\n")
 }
 
-fn quiet_line(text: &str) -> RichText {
+pub(crate) fn quiet_line(text: &str) -> RichText {
     RichText::new(text)
         .font(FontId::proportional(12.5))
         .color(theme::TEXT_TERTIARY)
@@ -6594,7 +6718,7 @@ fn source_control_rings(status: Option<&GitStatusSnapshot>) -> theme::SourceCont
     rings
 }
 
-fn change_kind_color(kind: ChangeKind) -> Color32 {
+pub(crate) fn change_kind_color(kind: ChangeKind) -> Color32 {
     match kind {
         ChangeKind::New => theme::SUCCESS,
         ChangeKind::Modified => theme::WARNING,
@@ -6656,7 +6780,7 @@ fn change_kinds_color(kinds: &[ChangeKind]) -> Color32 {
 /// ending at the row's right edge. The tooltip is anchored at the dot, not the strip.
 ///
 /// Returns whether the pointer is in that strip, so the row can skip its path tooltip.
-fn paint_status_dot(
+pub(crate) fn paint_status_dot(
     ui: &mut Ui,
     id: egui::Id,
     row: egui::Rect,
@@ -7123,6 +7247,8 @@ pub enum RemoteExplorerAction {
         original: Option<made_remote::protocol::RemotePath>,
         deleted: bool,
     },
+    /// A file of a commit is shown at what the commit changed.
+    OpenCommitFile(CommitFileOpen),
     RetryRoot,
 }
 
@@ -7188,6 +7314,8 @@ impl RemoteExplorerCache {
 pub struct RemoteExplorerExtras<'a> {
     pub branches: Option<&'a mut BranchSwitcher>,
     pub file_ops: Option<RemoteOpsContext<'a>>,
+    /// The commit list below the changes, read on the server.
+    pub history: Option<&'a mut CommitHistory>,
     /// Undo in the git view, answered by the server.
     pub discards: Option<&'a mut crate::discard_support::RemoteDiscards>,
 }
@@ -7272,6 +7400,7 @@ pub fn remote_explorer_ui_with(
     let RemoteExplorerExtras {
         branches,
         file_ops,
+        history,
         discards,
     } = extras;
     let card_width = ui.available_width();
@@ -7486,7 +7615,10 @@ pub fn remote_explorer_ui_with(
             native_backdrop,
             layout,
             frame.as_mut(),
-            discard.as_mut(),
+            GitFrame {
+                discard: discard.as_mut(),
+                history,
+            },
         );
         if let Some(frame) = frame.as_mut() {
             frame.overlays_ui(ui.ctx());
@@ -7576,6 +7708,9 @@ pub fn remote_explorer_ui_with(
                 actions.push(RemoteExplorerAction::OpenPreview(row.path.clone()));
             }
         }
+    }
+    if let Some(open) = result.commit_file.take() {
+        actions.push(RemoteExplorerAction::OpenCommitFile(open));
     }
     if let Some((group_index, row_index)) = result.git_row {
         if let Some(row) = git_view
@@ -8006,6 +8141,8 @@ mod tests {
         for clipped in &output.shapes {
             visit(&clipped.shape, &mut circles);
         }
+        // Icons of the body below round their line ends with circles too.
+        circles.retain(|circle| circle.center.y < 34.0);
         circles
     }
 

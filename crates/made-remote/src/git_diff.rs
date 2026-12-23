@@ -2,9 +2,10 @@
 //!
 //! One file's change as bounded, structured hunks. The read reuses the
 //! closed read allowlist and the hardened runner of [`crate::git`]; it adds no
-//! git write and no argument entry point: the three diff templates are fixed
-//! and only a relative file path (and the previous path of a rename) follows
-//! them, after `--`, as a literal path.
+//! git write and no argument entry point: the diff templates are fixed and
+//! only full commit ids, for a file of a commit, and a relative file path (and
+//! the previous path of a rename) follow them, the paths after `--`, as
+//! literal paths.
 use std::{
     ffi::OsString,
     path::{Component, Path, PathBuf},
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     git::{reports_error, GitCommand, GitRunError, GitRunner, Run},
+    git_history::CommitId,
     sanitize::sanitize_display,
 };
 
@@ -37,6 +39,41 @@ pub enum DiffSide {
     WorkingTree,
     /// A row of `Untracked`: the whole file as added.
     Untracked,
+    /// A file of a commit: what the commit changed against its first parent.
+    CommitChange {
+        /// The commit.
+        commit: CommitId,
+        /// Its first parent; without one the whole file is added.
+        parent: Option<CommitId>,
+    },
+    /// A file of a commit: its whole content there, read as entirely added.
+    CommitContent {
+        /// The commit.
+        commit: CommitId,
+    },
+    /// A file of a commit: the working-tree file against its content there.
+    CommitToWorkingTree {
+        /// The commit.
+        commit: CommitId,
+    },
+}
+
+impl DiffSide {
+    /// The commit whose file is shown, for the sides of the commit list.
+    pub const fn commit(&self) -> Option<CommitId> {
+        match self {
+            Self::CommitChange { commit, .. }
+            | Self::CommitContent { commit }
+            | Self::CommitToWorkingTree { commit } => Some(*commit),
+            Self::Staged | Self::WorkingTree | Self::Untracked => None,
+        }
+    }
+
+    /// Whether both compared versions are committed, so the diff never
+    /// changes.
+    pub const fn is_fixed(&self) -> bool {
+        matches!(self, Self::CommitChange { .. } | Self::CommitContent { .. })
+    }
 }
 
 /// One file's diff request. Paths are relative to the explorer root.
@@ -46,7 +83,8 @@ pub struct DiffRequest {
     pub side: DiffSide,
     /// The changed path.
     pub path: PathBuf,
-    /// The previous path of a staged rename or copy, when inside the root.
+    /// The previous path of a staged or committed rename or copy, when inside
+    /// the root.
     pub original: Option<PathBuf>,
 }
 
@@ -165,12 +203,12 @@ pub enum GitDiffRead {
 impl GitRunner {
     /// Read the diff of `request` for the explorer root `directory`.
     ///
-    /// The read is one of the three fixed diff templates of the read
+    /// The read is one of the fixed diff templates of the read
     /// allowlist, run with the hardened configuration and environment of
     /// every read: no external diff program, no textconv, no color, no
     /// submodule worktree entered and literal file names. A diff that
-    /// compares working-tree files (`WorkingTree` and `Untracked`) first reads
-    /// the filter-driver scopes and neutralizes repository-controlled
+    /// compares working-tree files (`WorkingTree`, `Untracked` and
+    /// `CommitToWorkingTree`) first reads the filter-driver scopes and neutralizes repository-controlled
     /// drivers; when that cannot be done safely the diff does not run and the
     /// result is [`GitDiffRead::Unavailable`]. Output beyond
     /// [`MAX_DIFF_BYTES`] is [`GitDiffRead::TooLarge`].
@@ -198,6 +236,10 @@ impl GitRunner {
             DiffSide::Staged => GitCommand::DiffStaged,
             DiffSide::WorkingTree => GitCommand::DiffWorkingTree,
             DiffSide::Untracked => GitCommand::DiffUntracked,
+            DiffSide::CommitChange { .. } | DiffSide::CommitContent { .. } => {
+                GitCommand::DiffCommits
+            }
+            DiffSide::CommitToWorkingTree { .. } => GitCommand::DiffCommitWorkingTree,
         };
         // A FIFO or a device would block git, and a folder is not a file: only
         // a regular file or a symlink (diffed as the link) is handed over.
@@ -262,8 +304,9 @@ fn text_unavailable(reason: &str) -> DiffText {
     }
 }
 
-/// The operands after the fixed template: the changed path, preceded by the
-/// previous path of a staged rename. `None` for a path that is not a plain
+/// The operands after the fixed template: the compared commits and `--` for a
+/// commit's file, then the changed path, preceded by the previous path of a
+/// staged or committed rename. `None` for a path that is not a plain
 /// relative file path.
 fn operands(request: &DiffRequest) -> Option<Vec<OsString>> {
     let plain = |path: &Path| {
@@ -276,7 +319,25 @@ fn operands(request: &DiffRequest) -> Option<Vec<OsString>> {
         return None;
     }
     let mut operands = Vec::new();
-    if request.side == DiffSide::Staged {
+    match &request.side {
+        DiffSide::CommitChange { commit, parent } => {
+            let parent = parent
+                .as_ref()
+                .map_or(commit.empty_tree(), CommitId::as_str);
+            operands.extend([parent, commit.as_str(), "--"].map(OsString::from));
+        }
+        DiffSide::CommitContent { commit } => {
+            operands.extend([commit.empty_tree(), commit.as_str(), "--"].map(OsString::from));
+        }
+        DiffSide::CommitToWorkingTree { commit } => {
+            operands.extend([commit.as_str(), "--"].map(OsString::from));
+        }
+        DiffSide::Staged | DiffSide::WorkingTree | DiffSide::Untracked => {}
+    }
+    if matches!(
+        request.side,
+        DiffSide::Staged | DiffSide::CommitChange { .. }
+    ) {
         operands.extend(request.original.iter().map(|path| path.clone().into()));
     }
     operands.push(request.path.clone().into());

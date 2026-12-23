@@ -29,6 +29,8 @@ pub const MAX_DIFF_WIRE_BYTES: u64 = crate::git_diff::MAX_DIFF_BYTES;
 pub const MAX_BRANCH_WIRE_BYTES: u64 = 8 * 1024 * 1024;
 /// Cap of one serialized session list.
 pub const MAX_SESSIONS_WIRE_BYTES: u64 = 4 * 1024 * 1024;
+/// Largest serialized commit list or list of one commit's files.
+pub const MAX_HISTORY_WIRE_BYTES: u64 = 8 * 1024 * 1024;
 /// Longest branch name or git message a frame may carry, in bytes.
 pub const MAX_WIRE_TEXT_BYTES: usize = 4096;
 /// Nonterminal RPC bound of SSH-09: every request of the editing, media, file
@@ -425,6 +427,11 @@ pub struct Capabilities {
     /// no automatic fetch.
     #[serde(default)]
     pub sync: bool,
+    /// Reading the commit list, the files of a commit and their diffs
+    /// (`HistoryRead` and the commit sides of `DiffRead`). A client sends none
+    /// of them without it.
+    #[serde(default)]
+    pub git_history: bool,
 }
 impl Capabilities {
     /// A helper that claims nothing: a literal built on this names only what
@@ -451,6 +458,7 @@ impl Capabilities {
             document_image: false,
             link_resolve: false,
             sync: false,
+            git_history: false,
         }
     }
 }
@@ -1332,6 +1340,16 @@ pub enum Operation {
         data: Chunk,
         done: bool,
     },
+    /// Read the commit list or the files of one commit.
+    HistoryRead {
+        query: crate::git_history::HistoryQuery,
+    },
+    /// Serialized [`crate::git_history::HistoryRead`].
+    HistoryResult {
+        offset: u64,
+        data: Chunk,
+        done: bool,
+    },
     /// Start a branch write. Acknowledged at once; git runs to completion on
     /// the server whatever the connection does, and the client asks for the
     /// result with `BranchWriteStatus`.
@@ -1707,6 +1725,18 @@ impl Operation {
             {
                 return Err(ProtocolError::Limit);
             }
+            Self::HistoryResult { offset, data, .. }
+                if offset
+                    .checked_add(data.0.len() as u64)
+                    .is_none_or(|n| n > MAX_HISTORY_WIRE_BYTES) =>
+            {
+                return Err(ProtocolError::Limit);
+            }
+            Self::HistoryRead {
+                query: crate::git_history::HistoryQuery::Log { limit, .. },
+            } if *limit > crate::git_history::MAX_HISTORY_COMMITS => {
+                return Err(ProtocolError::Limit);
+            }
             Self::BranchWriteStart { write } if !branch_write_bounded(write) => {
                 return Err(ProtocolError::Limit);
             }
@@ -1989,6 +2019,7 @@ impl WireEnvelope {
             | DiscardCancel { .. }
             | WriteQuery
             | BranchRead
+            | HistoryRead { .. }
             | BranchWriteStart { .. }
             | BranchWriteStatus { .. }
             | SyncStart { .. }
@@ -2120,6 +2151,7 @@ impl WireEnvelope {
             | (DeletePermanent { .. }, DeleteResult { .. })
             | (DiffRead { .. }, DiffResult { .. })
             | (BranchRead, BranchListResult { .. })
+            | (HistoryRead { .. }, HistoryResult { .. })
             | (BranchWriteStart { .. }, BranchWriteStarted { .. }) => true,
             (BranchWriteStatus { write_id: a }, BranchWriteState { write_id: b, .. }) => a == b,
             (SyncStart { .. }, SyncStarted { .. }) => true,
@@ -2320,6 +2352,7 @@ impl ReplyProgress {
                 | DeletePermanent { .. }
                 | DiffRead { .. }
                 | BranchRead
+                | HistoryRead { .. }
                 | BranchWriteStart { .. }
                 | BranchWriteStatus { .. }
                 | SyncStart { .. }
@@ -2497,6 +2530,11 @@ impl ReplyProgress {
                 offset, data, done, ..
             } => {
                 self.check_chunk(*offset, data, *done, MAX_BRANCH_WIRE_BYTES)?;
+                self.bytes += data.as_bytes().len() as u64;
+                self.done = *done;
+            }
+            Operation::HistoryResult { offset, data, done } => {
+                self.check_chunk(*offset, data, *done, MAX_HISTORY_WIRE_BYTES)?;
                 self.bytes += data.as_bytes().len() as u64;
                 self.done = *done;
             }

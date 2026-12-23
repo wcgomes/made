@@ -732,6 +732,7 @@ const fn answered_in_parts(operation: &Operation) -> bool {
             | Operation::DocumentImageRead { .. }
             | Operation::DiffRead { .. }
             | Operation::BranchRead
+            | Operation::HistoryRead { .. }
     )
 }
 

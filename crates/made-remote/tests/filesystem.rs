@@ -2959,6 +2959,37 @@ mod editing {
             ),
             Err(ErrorCode::InvalidRequest)
         );
+        // Committed content is read though its folder is a link by now.
+        git_in(&repository, &["commit", "-q", "-m", "moved"]);
+        fs::create_dir(repository.join("folder")).unwrap();
+        fs::write(repository.join("folder/old.txt"), "committed\n").unwrap();
+        git_in(&repository, &["add", "folder"]);
+        git_in(&repository, &["commit", "-q", "-m", "a folder"]);
+        fs::remove_dir_all(repository.join("folder")).unwrap();
+        symlink(&outside, repository.join("folder")).unwrap();
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repository)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let commit = String::from_utf8(output.stdout).unwrap();
+        let commit = made_remote::git_history::CommitId::parse(commit.trim()).unwrap();
+        let (_, text) = diff_text(
+            &service,
+            DiffSide::CommitContent { commit },
+            &at(&repository, "folder/old.txt"),
+        );
+        assert!(String::from_utf8(text).unwrap().contains("+committed"));
+        assert_eq!(
+            service.diff(
+                &unrecoverable(),
+                DiffSide::CommitToWorkingTree { commit },
+                &at(&repository, "folder/old.txt"),
+                None
+            ),
+            Err(ErrorCode::Unauthorized)
+        );
         // A diff over the cap is a marker, never bytes.
         fs::write(repository.join("huge.txt"), "line\n".repeat(600_000)).unwrap();
         let (state, text) = diff_text(&service, DiffSide::Untracked, &at(&repository, "huge.txt"));

@@ -56,8 +56,8 @@ use crate::wake::AppWake;
 use crate::workspace::{fallback_terminal_cwd, LaunchPlan, WorkspaceError};
 use crate::worktree::{
     BranchOps, DiscardKind, DiscardOps, DiscardQuestion, DiscardReply, GitDiffReads, GitGate,
-    GitRunner, GitStatusRead, GitStatusSnapshot, MetadataStatus, SyncInfo, WorktreeMetadata,
-    DISCARD_PENDING_AFTER,
+    GitHistoryReads, GitRunner, GitStatusRead, GitStatusSnapshot, MetadataStatus, SyncInfo,
+    WorktreeMetadata, DISCARD_PENDING_AFTER,
 };
 use crate::{APP_NAME, APP_VERSION};
 
@@ -871,6 +871,37 @@ struct RemoteDiffTarget {
     side: made_remote::git_diff::DiffSide,
     original: Option<made_remote::protocol::RemotePath>,
     deleted: bool,
+    /// The file of a commit this is, when opened from the commit list.
+    commit: Option<crate::commit_history_view::CommitFileOpen>,
+}
+
+/// A file of a commit under `root`, as `mode` shows it. `None` for a path the
+/// server could not name.
+fn remote_commit_target(
+    root: &made_remote::protocol::RemotePath,
+    open: crate::commit_history_view::CommitFileOpen,
+    mode: crate::diff_view::CommitFileMode,
+) -> Option<RemoteDiffTarget> {
+    let under_root = |path: &made_remote::discard_protocol::GitPath| {
+        let mut bytes = root.as_bytes().to_vec();
+        if !bytes.ends_with(b"/") {
+            bytes.push(b'/');
+        }
+        bytes.extend_from_slice(path.as_bytes());
+        made_remote::protocol::RemotePath::new(bytes).ok()
+    };
+    let path = under_root(&open.file.path)?;
+    let shown = crate::explorer_view::commit_diff_target(&open, PathBuf::new()).in_mode(mode)?;
+    Some(RemoteDiffTarget {
+        path,
+        side: shown.request.side,
+        original: match (&shown.request.original, &open.file.original) {
+            (Some(_), Some(original)) => Some(under_root(original)?),
+            _ => None,
+        },
+        deleted: shown.deleted,
+        commit: Some(open),
+    })
 }
 
 /// The diff card's view and what it was read for.
@@ -884,6 +915,8 @@ struct RemoteDiff {
     status: Option<u64>,
     /// The request reading it, until it is answered.
     reading: Option<u64>,
+    /// The last read ended without an answer.
+    unanswered: bool,
     /// Why it is to be read again once nothing is reading it.
     due: Option<crate::remote_workspace::DiffDue>,
     /// The tab was hidden and Git is yet to be read: how often it had been.
@@ -898,6 +931,7 @@ impl RemoteDiff {
     /// The read of it ended without an answer to show.
     fn fail(&mut self, reason: &str) {
         self.reading = None;
+        self.unanswered = true;
         self.view
             .apply(made_remote::git_diff::GitDiffRead::Unavailable {
                 reason: reason.to_owned(),
@@ -1176,6 +1210,7 @@ pub struct Workbench {
     git_status: GitStatusRuntime,
     /// Off-thread reads of the diff the explorer shows.
     git_diff: GitDiffReads,
+    git_history: GitHistoryReads,
     /// Off-thread branch reads and writes of the branch list.
     branch_ops: BranchOps,
     /// A branch write was running at the last tick.
@@ -1273,6 +1308,11 @@ pub struct Workbench {
     remote_pending_diff: Option<RemoteDiffTarget>,
     /// The branch list of the remote head line.
     remote_branches: crate::branch_switcher::BranchSwitcher,
+    /// The commit list of a remote git view, the root it belongs to (see
+    /// `RemoteWorkspace::root_moves`) and the request reading it.
+    remote_history: crate::commit_history_view::CommitHistory,
+    remote_history_root: u64,
+    remote_history_reading: Option<u64>,
     /// When the running remote branch write was started, for the row that
     /// says it is still running once the RPC bound has passed.
     remote_branch_started: Option<Instant>,
@@ -1643,6 +1683,7 @@ impl Workbench {
             pending_git_status: PendingGitStatusRequest::default(),
             git_status: GitStatusRuntime::default(),
             git_diff: GitDiffReads::with_wake(GitRunner::from_env(), wake.clone()),
+            git_history: GitHistoryReads::with_wake(GitRunner::from_env(), wake.clone()),
             branch_ops: BranchOps::with_wake(GitRunner::from_env(), wake.clone()),
             branch_writing: false,
             sync: if is_remote {
@@ -1713,6 +1754,9 @@ impl Workbench {
             remote_diff: None,
             remote_pending_diff: None,
             remote_branches: crate::branch_switcher::BranchSwitcher::new(),
+            remote_history: crate::commit_history_view::CommitHistory::default(),
+            remote_history_root: 0,
+            remote_history_reading: None,
             remote_branch_started: None,
             remote_branch_pending: false,
             remote_sync,
@@ -4204,6 +4248,7 @@ impl Workbench {
             &mut self.remote_explorer_cache,
             crate::explorer_view::RemoteExplorerExtras {
                 branches: Some(&mut self.remote_branches),
+                history: Some(&mut self.remote_history),
                 discards: Some(&mut self.remote_discards),
                 file_ops: Some(crate::explorer_view::RemoteOpsContext {
                     ops: &mut self.remote_file_ops,
@@ -4662,6 +4707,16 @@ impl Workbench {
         if painted.close {
             self.remote_diff = None;
             return PreviewUiAction::Close;
+        }
+        if let (Some(mode), Some(open)) = (painted.mode, diff.target.commit.clone()) {
+            let root = self
+                .remote
+                .as_ref()
+                .map(|remote| remote.workspace.root().clone());
+            self.remote_pending_diff =
+                root.and_then(|root| remote_commit_target(&root, open, mode));
+            self.start_remote_diff();
+            ui.ctx().request_repaint();
         }
         PreviewUiAction::None
     }
@@ -5271,8 +5326,11 @@ impl Workbench {
         for result in &results {
             if let Some(diff) = self.remote_diff.as_mut() {
                 match result {
-                    RemoteResult::Diff(reply) if reply.path == diff.target.path => {
+                    RemoteResult::Diff(reply)
+                        if reply.path == diff.target.path && reply.side == diff.target.side =>
+                    {
                         diff.reading = None;
+                        diff.unanswered = false;
                         diff.timeouts = 0;
                         diff.rest_until = None;
                         diff.view.apply(reply.clone().into_read());
@@ -5296,6 +5354,7 @@ impl Workbench {
             }
         }
         self.refresh_remote_diff();
+        self.sync_remote_history(&results, &lost);
         let mut links = Vec::new();
         let mut failed_links = Vec::new();
         for result in results {
@@ -5403,6 +5462,13 @@ impl Workbench {
                 None => Some(DiffDue::Check),
             });
         }
+        // Committed content does not change with the file or the status: only
+        // a read without an answer is worth another one.
+        if diff.target.side.is_fixed() {
+            due = due
+                .filter(|_| diff.unanswered)
+                .map(|due| due.min(DiffDue::Check));
+        }
         if diff
             .reading
             .take_if(|id| !workspace.is_pending(*id))
@@ -5460,6 +5526,75 @@ impl Workbench {
                     diff.due = None;
                 }
                 Err(_) => {}
+            }
+        }
+    }
+
+    /// Run the reads the commit list asked for on the server and hand it the
+    /// answers. What went with the connection is read again after it returns.
+    fn sync_remote_history(
+        &mut self,
+        results: &[crate::remote_workspace::RemoteResult],
+        lost: &[crate::remote_workspace::ActionFailure],
+    ) {
+        use crate::remote_workspace::{ActionError, ActionKind, ConnectionState, RemoteResult};
+        use made_remote::git_history::HistoryRead;
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        let workspace = &mut remote.workspace;
+        let history = &mut self.remote_history;
+        let now = Instant::now();
+        // An answer read under another root went with it.
+        if std::mem::replace(&mut self.remote_history_root, workspace.root_moves())
+            != workspace.root_moves()
+        {
+            history.reset();
+            self.remote_history_reading = None;
+        }
+        history.set_reachable(
+            workspace.connection() == ConnectionState::Connected && workspace.features().is_some(),
+        );
+        history.note_status(workspace.git_reads());
+        for result in results {
+            if let RemoteResult::History(query, read) = result {
+                history.apply(query, read.clone(), now);
+                self.remote_history_reading = None;
+            }
+        }
+        let unread = lost.iter().any(|failure| {
+            failure.kind == ActionKind::History && failure.code != made_remote::protocol::ErrorCode::SessionLost
+        }) || results.iter().any(|result| {
+            matches!(result, RemoteResult::Failed(failure) if failure.kind == ActionKind::History)
+        });
+        if unread {
+            history.fail("The server did not answer with the commit history.", now);
+            self.remote_history_reading = None;
+        }
+        if self
+            .remote_history_reading
+            .take_if(|id| !workspace.is_pending(*id))
+            .is_some()
+        {
+            history.lost();
+        }
+        if !workspace.root_settled() {
+            return;
+        }
+        let Some(query) = history.take_request(now) else {
+            return;
+        };
+        match workspace.read_history(query) {
+            Ok(id) => self.remote_history_reading = Some(id),
+            Err(error @ ActionError::NeedsUpdatedHelper) => {
+                history.needs_updated_helper(error.reason());
+            }
+            // The queue is full: asked again with the next tick.
+            Err(ActionError::Rejected(made_remote::protocol::ProtocolError::Limit)) => {
+                history.lost();
+            }
+            Err(error) => {
+                history.apply(&query, HistoryRead::unavailable(error.reason()), now);
             }
         }
     }
@@ -5592,7 +5727,15 @@ impl Workbench {
                         side,
                         original,
                         deleted,
+                        commit: None,
                     });
+                }
+                crate::explorer_view::RemoteExplorerAction::OpenCommitFile(open) => {
+                    open_changes.extend(remote_commit_target(
+                        remote.workspace.root(),
+                        open,
+                        crate::diff_view::CommitFileMode::Changes,
+                    ));
                 }
                 crate::explorer_view::RemoteExplorerAction::RetryRoot => {
                     let root = remote
@@ -5693,6 +5836,15 @@ impl Workbench {
                     .to_owned(),
             )
         };
+        if let Some(open) = &target.commit {
+            let shown =
+                crate::explorer_view::commit_diff_target(open, PathBuf::from(text(&target.path)));
+            return crate::diff_view::CommitFileMode::ALL
+                .into_iter()
+                .filter_map(|mode| shown.in_mode(mode))
+                .find(|shown| shown.request.side == target.side)
+                .unwrap_or(shown);
+        }
         crate::diff_view::DiffTarget {
             request: made_remote::git_diff::DiffRequest {
                 side: target.side,
@@ -5701,6 +5853,7 @@ impl Workbench {
             },
             path: PathBuf::from(text(&target.path)),
             deleted: target.deleted,
+            commit: None,
         }
     }
 
@@ -5734,13 +5887,18 @@ impl Workbench {
             &mut self.remote_file_root,
             Some(&mut remote.workspace),
         );
+        let due_at_once = (reading.is_none() && target.commit.is_some())
+            .then_some(crate::remote_workspace::DiffDue::Check);
         self.remote_diff = Some(RemoteDiff {
             view,
             target,
             root: remote.workspace.root_moves(),
             status,
             reading,
-            due: None,
+            unanswered: reading.is_none(),
+            // Nothing else gives a commit's file a reason to be read, so one
+            // that could not be asked for is due as soon as it can be.
+            due: due_at_once,
             awaits_git: None,
             timeouts: 0,
             rest_until: None,
@@ -8720,7 +8878,11 @@ impl Workbench {
                 .explorer
                 .as_mut()
                 .and_then(ExplorerPane::detach_retained);
+            let history = self.explorer.as_mut().map(ExplorerPane::detach_history);
             let mut explorer = local_explorer(&root, generation, self.wake.clone());
+            if let Some(history) = history {
+                explorer.adopt_history(history);
+            }
             if let Some(retained) = retained {
                 explorer.adopt_retained(retained);
                 explorer.set_preview_hidden(self.left_surface != LeftSurface::Preview);
@@ -8785,7 +8947,9 @@ impl Workbench {
         let Some(explorer) = self.explorer.as_mut() else {
             return;
         };
+        let history = explorer.detach_history();
         *explorer = local_explorer(&root, generation, wake);
+        explorer.adopt_history(history);
         if let Some(retained) = retained {
             explorer.adopt_retained(retained);
             explorer.set_preview_hidden(self.left_surface != LeftSurface::Preview);
@@ -9504,8 +9668,8 @@ impl Workbench {
         self.branch_ops.abandon_on_quit();
     }
 
-    /// Start the diff read the explorer asked for and hand it the answers of
-    /// the one that is current. A diff read belongs to the explorer root and
+    /// Start the diff and commit history reads the explorer asked for and hand
+    /// it the answers of those that are current. A read belongs to the explorer root and
     /// its generation, so an answer for a replaced root is dropped.
     fn pump_git_diff(&mut self) -> bool {
         let Some(explorer) = self.explorer.as_mut() else {
@@ -9522,9 +9686,17 @@ impl Workbench {
             epoch: 0,
         };
         if let Some(request) = explorer.take_diff_request() {
-            self.git_diff.request(gate, root, request);
+            self.git_diff.request(gate, root.clone(), request);
         }
         let mut applied = false;
+        let now = Instant::now();
+        for (query, read) in self.git_history.poll(gate) {
+            explorer.history_mut().apply(&query, read, now);
+            applied = true;
+        }
+        if let Some(query) = explorer.history_mut().take_request(now) {
+            self.git_history.request(gate, root, query);
+        }
         for reply in self.git_diff.poll(gate) {
             explorer.apply_diff_reply_fingerprinted(&reply.request, reply.read, reply.fingerprint);
             applied = true;
@@ -11396,6 +11568,7 @@ mod tests {
             pending_git_status: PendingGitStatusRequest::default(),
             git_status: GitStatusRuntime::default(),
             git_diff: GitDiffReads::new(GitRunner::from_env()),
+            git_history: GitHistoryReads::with_wake(GitRunner::from_env(), AppWake::new()),
             branch_ops: BranchOps::new(GitRunner::from_env()),
             branch_writing: false,
             sync: TabSync::standalone(AppWake::new()),
@@ -11461,6 +11634,9 @@ mod tests {
             remote_diff: None,
             remote_pending_diff: None,
             remote_branches: crate::branch_switcher::BranchSwitcher::new(),
+            remote_history: crate::commit_history_view::CommitHistory::default(),
+            remote_history_root: 0,
+            remote_history_reading: None,
             remote_branch_started: None,
             remote_branch_pending: false,
             remote_sync: crate::git_sync::RemoteSyncTab::new(AppWake::new()),
@@ -16620,6 +16796,374 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .is_connected());
+        }
+
+        /// A server repository of two commits, and a bench whose helper reads
+        /// its history, on the git view.
+        fn history_bench() -> (tempfile::TempDir, RemoteBench, egui::Context) {
+            let repository = tempfile::tempdir().unwrap();
+            let git = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repository.path())
+                    .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+            };
+            git(&["init", "-q", "-b", "main"]);
+            git(&["commit", "-q", "--allow-empty", "-m", "on the server"]);
+            std::fs::write(repository.path().join("a.txt"), "a\n").unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-q", "-m", "add a file"]);
+            let mut bench = ready_bench();
+            let workspace = &mut bench.workbench.remote.as_mut().unwrap().workspace;
+            workspace.set_features(crate::remote_workspace::RemoteFeatures {
+                git_diff: true,
+                git_history: true,
+                ..crate::remote_workspace::RemoteFeatures::default()
+            });
+            workspace.set_mode(crate::remote_workspace::ExplorerMode::Git);
+            workspace.refresh_git().unwrap();
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            (repository, bench, ctx)
+        }
+
+        /// Answer `frame` as the helper does, from `repository`.
+        fn answer_history(bench: &mut RemoteBench, repository: &Path, frame: &WireEnvelope) {
+            if let Operation::HistoryRead { query } = &frame.operation {
+                let read = made_remote::git::GitRunner::new().read_history(repository, query);
+                bench.reply(
+                    frame,
+                    Operation::HistoryResult {
+                        offset: 0,
+                        data: Chunk::new(serde_json::to_vec(&read).unwrap()).unwrap(),
+                        done: true,
+                    },
+                );
+            } else {
+                answer_diff(bench, frame, b"", &mut 0);
+            }
+        }
+
+        /// Pump and paint until the explorer shows `needle`.
+        fn paint_until(
+            bench: &mut RemoteBench,
+            ctx: &egui::Context,
+            needle: &str,
+            mut answer: impl FnMut(&mut RemoteBench, &WireEnvelope),
+        ) -> egui::FullOutput {
+            let mut painted = None;
+            pump_until(bench, |bench, frame| {
+                bench.workbench.process_remote_file();
+                if let Some(frame) = frame {
+                    answer(bench, &frame);
+                    return false;
+                }
+                let (text, output) = sync_paint(bench, ctx, Vec::new());
+                painted = Some(output);
+                text.contains(needle)
+            });
+            painted.unwrap()
+        }
+
+        #[test]
+        fn the_commit_list_is_read_on_the_server_and_a_file_opens_in_its_three_views() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::the_commit_list_is_read_on_the_server_and_a_file_opens_in_its_three_views") {
+                return;
+            }
+            use crate::diff_view::CommitFileMode;
+            use made_remote::git_diff::DiffSide;
+            use made_remote::git_history::{HistoryQuery, HistoryRead};
+            let (repository, mut bench, ctx) = history_bench();
+            paint_until(&mut bench, &ctx, "add a file", |bench, frame| {
+                answer_history(bench, repository.path(), frame);
+            });
+            assert!(sync_paint(&mut bench, &ctx, Vec::new())
+                .0
+                .contains("on the server"));
+            let commit = &bench.workbench.remote_history.commits()[0];
+            let (id, parent) = (commit.id, commit.parents[0]);
+            let HistoryRead::Files(files) = made_remote::git::GitRunner::new().read_history(
+                repository.path(),
+                &HistoryQuery::Files {
+                    commit: id,
+                    parent: Some(parent),
+                },
+            ) else {
+                panic!("the files are read");
+            };
+            let open = crate::commit_history_view::CommitFileOpen {
+                commit: id,
+                parent: Some(parent),
+                file: files.files[0].clone(),
+            };
+            let mut sides = Vec::new();
+            for mode in CommitFileMode::ALL {
+                bench.workbench.remote_pending_diff =
+                    remote_commit_target(&bench.root, open.clone(), mode);
+                bench.workbench.start_remote_diff();
+                pump_until(&mut bench, |bench, frame| {
+                    bench.workbench.process_remote_file();
+                    if let Some(frame) = frame {
+                        if let Operation::DiffRead { side, path, .. } = &frame.operation {
+                            assert_eq!(path, &remote_path("/home/vscode/a.txt"));
+                            sides.push(*side);
+                        }
+                        answer_history(bench, repository.path(), &frame);
+                    }
+                    let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                    matches!(diff.view.body(), crate::diff_view::DiffBody::Ready(_))
+                });
+            }
+            assert_eq!(sides.len(), 3, "{sides:?}");
+            assert!(sides[0].is_fixed() && sides[1].is_fixed() && !sides[2].is_fixed());
+            assert!(!sides.contains(&DiffSide::WorkingTree));
+        }
+
+        #[test]
+        fn a_helper_without_commit_history_is_asked_for_none_and_changes_stay_usable() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_helper_without_commit_history_is_asked_for_none_and_changes_stay_usable") {
+                return;
+            }
+            let (_repository, mut bench, ctx) = history_bench();
+            let workspace = &mut bench.workbench.remote.as_mut().unwrap().workspace;
+            workspace.set_features(crate::remote_workspace::RemoteFeatures {
+                git_diff: true,
+                ..crate::remote_workspace::RemoteFeatures::default()
+            });
+            paint_until(&mut bench, &ctx, "lib.rs", |bench, frame| {
+                assert!(!matches!(frame.operation, Operation::HistoryRead { .. }));
+                answer_diff(bench, frame, b" M src/lib.rs\0", &mut 0);
+            });
+            for _ in 0..20 {
+                bench.pump();
+                bench.workbench.process_remote_file();
+                sync_paint(&mut bench, &ctx, Vec::new());
+                for frame in bench.take_written() {
+                    assert!(!matches!(frame.operation, Operation::HistoryRead { .. }));
+                }
+            }
+            let text = sync_paint(&mut bench, &ctx, Vec::new()).0;
+            assert!(text.contains("updated server helper"), "{text}");
+        }
+
+        #[test]
+        fn a_history_answer_that_does_not_match_its_request_is_not_shown() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_history_answer_that_does_not_match_its_request_is_not_shown") {
+                return;
+            }
+            let (repository, mut bench, ctx) = history_bench();
+            // Nothing was known, so nothing can be unchanged.
+            paint_until(&mut bench, &ctx, "answer was not valid", |bench, frame| {
+                if matches!(frame.operation, Operation::HistoryRead { .. }) {
+                    let read = made_remote::git_history::HistoryRead::Unchanged;
+                    bench.reply(
+                        frame,
+                        Operation::HistoryResult {
+                            offset: 0,
+                            data: Chunk::new(serde_json::to_vec(&read).unwrap()).unwrap(),
+                            done: true,
+                        },
+                    );
+                } else {
+                    answer_history(bench, repository.path(), frame);
+                }
+            });
+            assert!(bench.workbench.remote_history.commits().is_empty());
+        }
+
+        /// Commit in the bench's server repository.
+        fn commit_on_the_server(repository: &Path, message: &str) {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repository)
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+                .args(["commit", "-q", "--allow-empty", "-m", message])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+
+        #[test]
+        fn a_lost_connection_keeps_the_commit_list_and_a_new_one_reads_it_again() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_lost_connection_keeps_the_commit_list_and_a_new_one_reads_it_again") {
+                return;
+            }
+            let (repository, mut bench, ctx) = history_bench();
+            paint_until(&mut bench, &ctx, "add a file", |bench, frame| {
+                answer_history(bench, repository.path(), frame);
+            });
+            let features = bench
+                .workbench
+                .remote_workspace()
+                .unwrap()
+                .features()
+                .unwrap();
+            bench.workbench.remote_workspace_mut().unwrap().disconnect();
+            for _ in 0..10 {
+                bench.workbench.process_remote_file();
+                let text = sync_paint(&mut bench, &ctx, Vec::new()).0;
+                assert!(text.contains("add a file"), "{text}");
+                assert!(bench.workbench.remote_history_reading.is_none());
+            }
+            commit_on_the_server(repository.path(), "made while away");
+            let workspace = bench.workbench.remote_workspace_mut().unwrap();
+            workspace.reattach(98).unwrap();
+            workspace.set_features(features);
+            bench.workbench.process_remote_file();
+            // No status was read since: the connection itself is the reason.
+            sync_paint(&mut bench, &ctx, Vec::new());
+            let query = bench
+                .workbench
+                .remote_history
+                .take_request(Instant::now())
+                .or(bench.workbench.remote_history.reading());
+            let query = query.expect("the list is read again");
+            let read = made_remote::git::GitRunner::new().read_history(repository.path(), &query);
+            bench
+                .workbench
+                .remote_history
+                .apply(&query, read, Instant::now());
+            // The tree above is still being read again, so the list is asked.
+            let newest = &bench.workbench.remote_history.commits()[0];
+            assert_eq!(newest.subject, "made while away");
+        }
+
+        #[test]
+        fn a_history_read_without_an_answer_fails_and_the_list_stays() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_history_read_without_an_answer_fails_and_the_list_stays") {
+                return;
+            }
+            let (repository, mut bench, ctx) = history_bench();
+            paint_until(&mut bench, &ctx, "add a file", |bench, frame| {
+                answer_history(bench, repository.path(), frame);
+            });
+            bench.workbench.remote_history.note_status(u64::MAX);
+            // The next status read asks again, and nothing answers it.
+            for _ in 0..3 {
+                sync_paint(&mut bench, &ctx, Vec::new());
+                bench.workbench.process_remote_file();
+            }
+            assert!(bench.workbench.remote_history_reading.is_some());
+            bench
+                .workbench
+                .remote_workspace_mut()
+                .unwrap()
+                .expire(Instant::now() + made_remote::protocol::RPC_BOUND)
+                .unwrap();
+            bench.workbench.process_remote_file();
+            let text = sync_paint(&mut bench, &ctx, Vec::new()).0;
+            assert!(
+                text.contains("showing the last list") && text.contains("add a file"),
+                "{text}"
+            );
+            assert!(bench.workbench.remote_history_reading.is_none(), "it rests");
+        }
+
+        #[test]
+        fn a_root_move_over_ssh_clears_the_commit_list() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_root_move_over_ssh_clears_the_commit_list") {
+                return;
+            }
+            let (repository, mut bench, ctx) = history_bench();
+            paint_until(&mut bench, &ctx, "add a file", |bench, frame| {
+                answer_history(bench, repository.path(), frame);
+            });
+            bench.workbench.remote_history.set_open(false);
+            move_root(&mut bench, &remote_path("/home/vscode/other"));
+            assert!(bench.workbench.remote_history.commits().is_empty());
+            assert!(
+                !bench.workbench.remote_history.is_open(),
+                "it stays collapsed"
+            );
+        }
+
+        /// The files of the newest commit, opened as `mode`.
+        fn open_newest(
+            bench: &mut RemoteBench,
+            repository: &Path,
+            mode: crate::diff_view::CommitFileMode,
+        ) {
+            use made_remote::git_history::{HistoryQuery, HistoryRead};
+            let commit = &bench.workbench.remote_history.commits()[0];
+            let (commit, parent) = (commit.id, commit.parents.first().copied());
+            let HistoryRead::Files(files) = made_remote::git::GitRunner::new()
+                .read_history(repository, &HistoryQuery::Files { commit, parent })
+            else {
+                panic!("the files are read");
+            };
+            let open = crate::commit_history_view::CommitFileOpen {
+                commit,
+                parent,
+                file: files.files[0].clone(),
+            };
+            bench.workbench.remote_pending_diff = remote_commit_target(&bench.root, open, mode);
+            bench.workbench.start_remote_diff();
+        }
+
+        #[test]
+        fn a_committed_side_is_read_again_only_when_it_was_not_answered() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_committed_side_is_read_again_only_when_it_was_not_answered") {
+                return;
+            }
+            use crate::{diff_view::CommitFileMode, remote_workspace::DiffDue};
+            let (repository, mut bench, ctx) = history_bench();
+            paint_until(&mut bench, &ctx, "add a file", |bench, frame| {
+                answer_history(bench, repository.path(), frame);
+            });
+            let asks = |bench: &mut RemoteBench| {
+                let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                workspace.note_written().unwrap();
+                bench.workbench.process_remote_file();
+                let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                diff.reading.is_some()
+            };
+            for mode in [CommitFileMode::Changes, CommitFileMode::AtCommit] {
+                open_newest(&mut bench, repository.path(), mode);
+                // Not answered in time: it rests, and then is asked again.
+                let workspace = bench.workbench.remote_workspace_mut().unwrap();
+                workspace
+                    .expire(Instant::now() + made_remote::protocol::RPC_BOUND)
+                    .unwrap();
+                bench.workbench.process_remote_file();
+                assert_eq!(unread_diff(&bench), Some(DIFF_UNREAD));
+                let diff = bench.workbench.remote_diff.as_mut().unwrap();
+                diff.rest_until = Some(Instant::now());
+                diff.due = None;
+                assert!(asks(&mut bench), "{mode:?} is asked again");
+                let mut reads = 0;
+                pump_until(&mut bench, |bench, frame| {
+                    bench.workbench.process_remote_file();
+                    if let Some(frame) = frame {
+                        answer_diff(bench, &frame, b"", &mut reads);
+                    }
+                    let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                    matches!(diff.view.body(), crate::diff_view::DiffBody::Ready(_))
+                });
+                // Answered, no change of the file or the status reads it.
+                assert!(!asks(&mut bench), "{mode:?} does not change");
+                let diff = bench.workbench.remote_diff.as_ref().unwrap();
+                assert_eq!(diff.due.max(None::<DiffDue>), None);
+            }
+            // Opened without a connection, it is read with the next one.
+            let workspace = bench.workbench.remote_workspace_mut().unwrap();
+            workspace.disconnect();
+            open_newest(&mut bench, repository.path(), CommitFileMode::Changes);
+            assert!(unread_diff(&bench).is_some());
+            let features = crate::remote_workspace::RemoteFeatures {
+                git_diff: true,
+                git_history: true,
+                ..crate::remote_workspace::RemoteFeatures::default()
+            };
+            let workspace = bench.workbench.remote_workspace_mut().unwrap();
+            workspace.reattach(99).unwrap();
+            workspace.set_features(features);
+            bench.workbench.process_remote_file();
+            let diff = bench.workbench.remote_diff.as_ref().unwrap();
+            assert!(diff.reading.is_some(), "it is read with the new connection");
         }
 
         fn rendered_text(output: &egui::FullOutput) -> String {
@@ -25966,6 +26510,7 @@ mod tests {
                 side: made_remote::git_diff::DiffSide::WorkingTree,
                 original: None,
                 deleted: false,
+                commit: None,
             });
             bench.workbench.start_remote_diff();
             assert!(

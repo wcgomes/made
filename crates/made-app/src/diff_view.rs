@@ -12,7 +12,7 @@
 //! and what Open file and Close do.
 
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -23,8 +23,13 @@ use eframe::egui::{
     StrokeKind, Ui, UiBuilder,
 };
 
-use crate::editor_view::ROW_HEIGHT;
-use crate::explorer_view::{paint_card_header, tone_strip, HEADER_ICON_GAP};
+use made_remote::git_history::CommitId;
+
+use crate::editor_view::{shared_highlighter, ROW_HEIGHT};
+use crate::explorer_view::{
+    paint_card_header, tone_strip, PreviewDocument, PreviewLine, HEADER_ICON_GAP,
+};
+use crate::file_view_label::{mode_label, FileViewState};
 use crate::sanitize::{sanitize_display, sanitize_text};
 use crate::theme;
 use crate::worktree::{
@@ -113,6 +118,77 @@ impl DiffAction {
     }
 }
 
+/// The three ways a file of a commit is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitFileMode {
+    /// What the commit changed: its first parent against the commit.
+    Changes,
+    /// The whole file as it was at the commit.
+    AtCommit,
+    /// The commit against the working-tree file.
+    VsCurrent,
+}
+
+impl CommitFileMode {
+    /// Every mode, as the header lists them.
+    pub const ALL: [Self; 3] = [Self::Changes, Self::AtCommit, Self::VsCurrent];
+
+    /// Its label in the header.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Changes => "Changes",
+            Self::AtCommit => "At commit",
+            Self::VsCurrent => "vs Current",
+        }
+    }
+
+    const fn of(side: DiffSide) -> Option<Self> {
+        match side {
+            DiffSide::CommitChange { .. } => Some(Self::Changes),
+            DiffSide::CommitContent { .. } => Some(Self::AtCommit),
+            DiffSide::CommitToWorkingTree { .. } => Some(Self::VsCurrent),
+            DiffSide::Staged | DiffSide::WorkingTree | DiffSide::Untracked => None,
+        }
+    }
+}
+
+/// The file of a commit a diff belongs to, whichever mode shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitFile {
+    /// The commit.
+    pub commit: CommitId,
+    /// Its first parent.
+    pub parent: Option<CommitId>,
+    /// The path the commit renamed the file from.
+    pub original: Option<PathBuf>,
+    /// The commit has no file content to show: it deleted the file, or the
+    /// path is a submodule.
+    pub changes_only: bool,
+}
+
+impl CommitFile {
+    /// What to read of the file at `path` in `mode`.
+    pub fn request(&self, path: PathBuf, mode: CommitFileMode) -> DiffRequest {
+        let commit = self.commit;
+        let (side, original) = match mode {
+            CommitFileMode::Changes => (
+                DiffSide::CommitChange {
+                    commit,
+                    parent: self.parent,
+                },
+                self.original.clone(),
+            ),
+            CommitFileMode::AtCommit => (DiffSide::CommitContent { commit }, None),
+            CommitFileMode::VsCurrent => (DiffSide::CommitToWorkingTree { commit }, None),
+        };
+        DiffRequest {
+            side,
+            path,
+            original,
+        }
+    }
+}
+
 /// Which change of which file the diff shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffTarget {
@@ -123,15 +199,39 @@ pub struct DiffTarget {
     pub path: PathBuf,
     /// The path is deleted: there is no file to open.
     pub deleted: bool,
+    /// The file of a commit this is, when it was opened from the commit list.
+    pub commit: Option<Box<CommitFile>>,
 }
 
 impl DiffTarget {
-    /// The compared side as the header names it.
-    pub const fn side_label(&self) -> &'static str {
+    /// The compared sides as the header names them.
+    pub fn side_label(&self) -> String {
         match self.request.side {
-            DiffSide::Staged => "Staged",
-            DiffSide::WorkingTree | DiffSide::Untracked => "Working tree",
+            DiffSide::Staged => "Staged".to_owned(),
+            DiffSide::WorkingTree | DiffSide::Untracked => "Working tree".to_owned(),
+            DiffSide::CommitChange { commit, parent } => match parent {
+                Some(parent) => format!("{} → {}", parent.short(), commit.short()),
+                None => format!("First commit {}", commit.short()),
+            },
+            DiffSide::CommitContent { commit } => format!("{} · read-only", commit.short()),
+            DiffSide::CommitToWorkingTree { commit } => {
+                format!("{} → Working tree", commit.short())
+            }
         }
+    }
+
+    /// How a file of a commit shows; `None` for a change of the working tree.
+    pub const fn mode(&self) -> Option<CommitFileMode> {
+        CommitFileMode::of(self.request.side)
+    }
+
+    /// The same file of the same commit in another mode, when it offers it.
+    pub fn in_mode(&self, mode: CommitFileMode) -> Option<Self> {
+        let file = self.commit.as_ref()?;
+        (mode == CommitFileMode::Changes || !file.changes_only).then(|| Self {
+            request: file.request(self.request.path.clone(), mode),
+            ..self.clone()
+        })
     }
 }
 
@@ -203,6 +303,8 @@ pub struct DiffTable {
     pub columns: Vec<DiffColumn>,
     /// Characters of the longest row, which sizes horizontal scrolling.
     pub max_chars: usize,
+    /// Syntax colors of the rows, for a whole file; empty for a change.
+    pub highlight: Vec<PreviewLine>,
 }
 
 fn display_text(text: &str) -> String {
@@ -269,7 +371,43 @@ impl DiffTable {
             layout,
             columns,
             max_chars,
+            highlight: Vec::new(),
         })
+    }
+
+    /// The rows of a whole file, read as entirely added: its lines with their
+    /// numbers and syntax colors, and no mark.
+    fn whole_file(hunks: &[DiffHunk], path: &Path) -> Self {
+        let rows: Vec<DiffCell> = hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .map(|line| DiffCell {
+                kind: CellKind::Context,
+                numbers: [line.new_number, None],
+                text: display_text(&line.text),
+            })
+            .collect();
+        let text = rows
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let document = PreviewDocument::from_text(
+            path.to_path_buf(),
+            &text,
+            text.len() as u64,
+            shared_highlighter(),
+        );
+        Self {
+            layout: DiffLayout::Unified,
+            max_chars: rows
+                .iter()
+                .map(|row| row.text.chars().count())
+                .max()
+                .unwrap_or(0),
+            columns: vec![DiffColumn { rows }],
+            highlight: document.lines,
+        }
     }
 
     /// Number of rows of each column.
@@ -589,11 +727,15 @@ impl DiffView {
         let generation = Arc::clone(&self.generation);
         let wanted = generation.load(Ordering::SeqCst);
         let wake = crate::wake::ambient();
+        let whole = self.whole_file().then(|| self.target.path.clone());
         let started = thread::Builder::new()
             .name("made-diff-rows".to_owned())
             .spawn(move || {
                 let stale = || generation.load(Ordering::SeqCst) != wanted;
-                if let Some(table) = DiffTable::build_unless(&hunks, layout, &stale) {
+                if let Some(path) = whole {
+                    let _ = sender.send(DiffTable::whole_file(&hunks, &path));
+                    wake.wake();
+                } else if let Some(table) = DiffTable::build_unless(&hunks, layout, &stale) {
                     let _ = sender.send(table);
                     wake.wake();
                 }
@@ -605,11 +747,21 @@ impl DiffView {
             }
             Err(_) => {
                 // No worker: build here rather than show nothing.
-                let table = DiffTable::build(self.hunks()?, layout);
+                let hunks = self.hunks()?;
+                let table = if self.whole_file() {
+                    DiffTable::whole_file(hunks, &self.target.path)
+                } else {
+                    DiffTable::build(hunks, layout)
+                };
                 self.tables.push(table);
                 Some(self.tables.len() - 1)
             }
         }
+    }
+
+    /// Whether a whole file shows rather than a change.
+    fn whole_file(&self) -> bool {
+        self.target.mode() == Some(CommitFileMode::AtCommit)
     }
 
     /// Whether Open file applies: the working-tree file exists.
@@ -628,6 +780,9 @@ impl DiffView {
 
     /// Both paths of a rename, shown in the meta line.
     pub fn rename(&self) -> Option<(String, String)> {
+        if self.whole_file() {
+            return None;
+        }
         if let DiffBody::Ready(GitDiff {
             status: DiffStatus::Renamed { from, to },
             ..
@@ -659,6 +814,17 @@ impl DiffView {
                 details: vec![sanitize_display(reason, 600)],
                 failure: true,
             }),
+            // Any other content of a whole file is a state of its own below.
+            DiffBody::Ready(GitDiff {
+                content: DiffContent::Binary,
+                ..
+            }) if self.whole_file() => Some(DiffMessage::fact("Binary file", Vec::new())),
+            DiffBody::Ready(GitDiff {
+                content: DiffContent::Text(hunks),
+                ..
+            }) if self.whole_file() && hunks.is_empty() => {
+                Some(DiffMessage::fact("Empty file", Vec::new()))
+            }
             DiffBody::Ready(diff) => match &diff.content {
                 DiffContent::NoChanges => Some(DiffMessage::fact("No changes", Vec::new())),
                 DiffContent::Binary => Some(DiffMessage::fact("Binary file changed", Vec::new())),
@@ -699,10 +865,17 @@ impl DiffView {
                 sanitize_display(&from, 200),
                 sanitize_display(&to, 200)
             ));
+        } else if self.target.commit.is_some() {
+            let path = self.target.request.path.display().to_string();
+            parts.push(sanitize_display(&path, 200));
         }
         if let Some(hunks) = self.hunks() {
             let (added, removed) = counts(hunks);
-            parts.push(format!("+{added} -{removed}"));
+            parts.push(if self.whole_file() {
+                format!("{added} {}", if added == 1 { "line" } else { "lines" })
+            } else {
+                format!("+{added} -{removed}")
+            });
         }
         parts.join(" · ")
     }
@@ -792,6 +965,13 @@ pub(crate) struct DiffCardResult {
     pub(crate) close: bool,
     pub(crate) open_file: bool,
     pub(crate) copy_path: bool,
+    /// Another mode of the file of a commit was chosen.
+    pub(crate) mode: Option<CommitFileMode>,
+}
+
+/// The id of one state of the choice between the modes of a commit's file.
+pub(crate) fn commit_mode_id(scope: egui::Id, mode: CommitFileMode) -> egui::Id {
+    scope.with(("commit-file-mode", mode.label()))
 }
 
 /// Everything the diff card paints for one frame.
@@ -828,6 +1008,33 @@ fn text_color(kind: CellKind) -> Color32 {
     }
 }
 
+/// How the rows of a column are painted.
+#[derive(Clone, Copy)]
+struct ColumnStyle<'a> {
+    /// Line-number columns in the gutter.
+    numbers: usize,
+    /// Characters of the longest row.
+    max_chars: usize,
+    /// Syntax colors of the rows, or none.
+    highlight: &'a [PreviewLine],
+}
+
+/// One line in its syntax colors.
+fn highlighted_job(line: &PreviewLine) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    for span in &line.spans {
+        let color = Color32::from_rgb(span.color[0], span.color[1], span.color[2]);
+        let mut format = egui::TextFormat::simple(FontId::monospace(13.0), color);
+        format.italics = span.italic;
+        if span.underline {
+            format.underline = Stroke::new(1.0, color);
+        }
+        job.append(&span.text, 0.0, format);
+    }
+    job
+}
+
 /// Paint one column into `rect` and return its vertical scroll offset.
 ///
 /// The line numbers and markers sit in a fixed gutter painted after the
@@ -838,11 +1045,15 @@ fn column_ui(
     ui: &mut Ui,
     rect: egui::Rect,
     column: &DiffColumn,
-    numbers: usize,
-    max_chars: usize,
+    style: ColumnStyle<'_>,
     salt: egui::Id,
     forced: Option<f32>,
 ) -> f32 {
+    let ColumnStyle {
+        numbers,
+        max_chars,
+        highlight,
+    } = style;
     let gutter_width = numbers as f32 * NUMBER_WIDTH + MARKER_WIDTH;
     if rect.width() <= gutter_width + 4.0 || rect.height() <= 0.0 {
         return forced.unwrap_or(0.0);
@@ -880,7 +1091,14 @@ fn column_ui(
             if let Some(tint) = tint_for(cell.kind) {
                 painter.rect_filled(row, 0.0, tint);
             }
-            if !cell.text.is_empty() {
+            if let Some(line) = highlight.get(index) {
+                let galley = painter.layout_job(highlighted_job(line));
+                let at = egui::pos2(
+                    row.left() + TEXT_PADDING,
+                    row.center().y - galley.size().y / 2.0,
+                );
+                painter.galley(at, galley, theme::TEXT_PRIMARY);
+            } else if !cell.text.is_empty() {
                 painter.text(
                     egui::pos2(row.left() + TEXT_PADDING, row.center().y),
                     Align2::LEFT_CENTER,
@@ -1078,12 +1296,38 @@ pub(crate) fn diff_card_ui(
             DiffAction::OpenFile,
         );
     }
-    let current = diff_layout(ui.ctx());
-    if let Some(chosen) = toggle_ui(&mut right, &ids, current, action_height) {
-        set_diff_layout(ui.ctx(), chosen);
+    let layout_now = if view.whole_file() {
+        DiffLayout::Unified
+    } else {
+        let current = diff_layout(ui.ctx());
+        if let Some(chosen) = toggle_ui(&mut right, &ids, current, action_height) {
+            set_diff_layout(ui.ctx(), chosen);
+        }
+        diff_layout(ui.ctx())
+    };
+    let mut right_rect = right.min_rect();
+    if let Some(mode) = view.target.mode() {
+        let offered: Vec<CommitFileMode> = CommitFileMode::ALL
+            .into_iter()
+            .filter(|mode| view.target.in_mode(*mode).is_some())
+            .collect();
+        let choice = theme::row_segmented(
+            ui,
+            content,
+            right_rect.left() - 8.0,
+            &offered
+                .iter()
+                .map(|mode| commit_mode_id(scope, *mode))
+                .collect::<Vec<_>>(),
+            &offered.iter().map(|mode| mode.label()).collect::<Vec<_>>(),
+            offered.iter().position(|at| *at == mode).unwrap_or(0),
+        );
+        result.mode = choice
+            .clicked
+            .map(|index| offered[index])
+            .filter(|chosen| *chosen != mode);
+        right_rect.min.x = choice.left;
     }
-    let layout_now = diff_layout(ui.ctx());
-    let right_rect = right.min_rect();
     let left_rect = egui::Rect::from_min_max(
         content.min,
         egui::pos2(
@@ -1096,14 +1340,25 @@ pub(crate) fn diff_card_ui(
             .max_rect(left_rect)
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
-    theme::section_label(&mut left, "DIFF");
+    theme::section_label(
+        &mut left,
+        mode_label(if view.whole_file() {
+            FileViewState::Text { editing: false }
+        } else {
+            FileViewState::Diff
+        }),
+    );
     let full = view.target.path.display().to_string();
     let name = view
         .target
         .path
         .file_name()
         .map_or_else(|| full.clone(), |name| name.to_string_lossy().into_owned());
-    let pill_room = 96.0;
+    let pill_room = if view.target.commit.is_some() {
+        160.0
+    } else {
+        96.0
+    };
     let remaining = (left_rect.right() - left.min_rect().right() - 6.0 - pill_room).max(0.0);
     let chars =
         ((remaining / 6.2).floor() as usize).min(if card_rect.width() < 480.0 { 10 } else { 24 });
@@ -1115,10 +1370,11 @@ pub(crate) fn diff_card_ui(
         )
         .on_hover_text(sanitize_display(&full, 900));
     }
-    if left_rect.right() - left.min_rect().right() > 80.0 {
+    let sides_fit = left_rect.right() - left.min_rect().right() > pill_room - 16.0;
+    if sides_fit {
         theme::pill(
             &mut left,
-            view.target.side_label(),
+            &view.target.side_label(),
             theme::TEXT_SECONDARY,
             theme::BG_ELEVATED,
             18.0,
@@ -1127,8 +1383,14 @@ pub(crate) fn diff_card_ui(
     theme::paint_card_border(ui, card_rect, layout);
 
     let mut top = header_rect.bottom();
-    let meta = view.meta();
-    if !layout.hide_preview_meta && !meta.is_empty() {
+    let mut meta = view.meta();
+    // The sides of a commit's file are always named: here when the header has
+    // no room for them.
+    let names_sides = view.target.commit.is_some() && !sides_fit;
+    if names_sides {
+        meta = format!("{} · {meta}", view.target.side_label());
+    }
+    if (names_sides || !layout.hide_preview_meta) && !meta.is_empty() {
         let meta_rect = egui::Rect::from_min_size(
             egui::pos2(card_rect.left(), top),
             egui::vec2(card_rect.width(), 18.0),
@@ -1174,6 +1436,7 @@ pub(crate) fn diff_card_ui(
         }
         return result;
     };
+    let whole = view.whole_file();
     let table = &view.tables[index];
     let max_chars = table.max_chars;
     match layout_now {
@@ -1182,8 +1445,11 @@ pub(crate) fn diff_card_ui(
                 &mut body,
                 rect,
                 &table.columns[0],
-                2,
-                max_chars,
+                ColumnStyle {
+                    numbers: if whole { 1 } else { 2 },
+                    max_chars,
+                    highlight: &table.highlight,
+                },
                 scope.with("unified"),
                 None,
             );
@@ -1207,16 +1473,13 @@ pub(crate) fn diff_card_ui(
             ];
             let order = if pointer_right { [1, 0] } else { [0, 1] };
             let (lead, follow) = (&columns[order[0]], &columns[order[1]]);
-            let shared = column_ui(&mut body, lead.0, lead.1, 1, max_chars, lead.2, None);
-            column_ui(
-                &mut body,
-                follow.0,
-                follow.1,
-                1,
+            let style = ColumnStyle {
+                numbers: 1,
                 max_chars,
-                follow.2,
-                Some(shared),
-            );
+                highlight: &[],
+            };
+            let shared = column_ui(&mut body, lead.0, lead.1, style, lead.2, None);
+            column_ui(&mut body, follow.0, follow.1, style, follow.2, Some(shared));
             body.painter().rect(
                 egui::Rect::from_min_max(
                     egui::pos2(rect.left() + half, rect.top()),
