@@ -412,6 +412,9 @@ mod decode {
             assert_eq!(image.frame_count(), 3, "{name} frame count");
             assert_eq!(image.repeat, RepeatCount::Infinite, "{name} repeat");
             assert_eq!(image.delay_ms, 100, "{name} delay");
+            assert!(!image.cut, "{name} is whole");
+            let source = image.source.as_ref().expect("source");
+            assert_eq!(source.frames().count(), 3, "{name} frames read again");
             assert_ne!(
                 image.rgba, image.extra_frames[1].rgba,
                 "{name} frames must differ"
@@ -472,6 +475,12 @@ mod decode {
             panic!("image expected");
         };
         assert_eq!(image.frame_count(), MAX_ANIMATION_FRAMES);
+        // The rest are read from its source, one at a time.
+        assert!(image.cut);
+        let frames: Vec<_> = image.source.unwrap().frames().collect();
+        assert_eq!(frames.len(), MAX_ANIMATION_FRAMES + 20);
+        assert_eq!(frames[0].rgba, image.rgba);
+        assert_eq!(frames[1..MAX_ANIMATION_FRAMES], image.extra_frames);
         assert_eq!(image.repeat, RepeatCount::Infinite);
 
         // No NETSCAPE extension -> Finite(1).
@@ -603,6 +612,44 @@ mod decode {
             total_bytes <= MAX_ANIMATION_PIXEL_BYTES,
             "{total_bytes} exceeded {MAX_ANIMATION_PIXEL_BYTES}"
         );
+    }
+
+    #[test]
+    fn a_webp_beyond_the_frame_cap_is_read_whole_from_its_source() {
+        // Repeats the frame chunks of the 3-frame fixture.
+        let file = std::fs::read(fixtures().join("animated.webp")).unwrap();
+        let (mut head, mut frames) = (file[..12].to_vec(), Vec::new());
+        let mut at = 12;
+        while at < file.len() {
+            let length = u32::from_le_bytes(file[at + 4..at + 8].try_into().unwrap()) as usize;
+            let end = at + 8 + length + length % 2;
+            let chunks = if &file[at..at + 4] == b"ANMF" {
+                &mut frames
+            } else {
+                &mut head
+            };
+            chunks.extend_from_slice(&file[at..end]);
+            at = end;
+        }
+        let mut bytes = head;
+        bytes.extend(frames.repeat(110));
+        let riff = (bytes.len() as u32 - 8).to_le_bytes();
+        bytes[4..8].copy_from_slice(&riff);
+        let MediaOutcome::Ready(item) = decode(MediaFile {
+            path: PathBuf::from("long.webp"),
+            kind: MediaKind::Image(ImageFormat::Webp),
+            size: bytes.len() as u64,
+            bytes,
+        }) else {
+            panic!("long webp must decode");
+        };
+        let Decoded::Image(image) = item.content else {
+            panic!("image expected");
+        };
+        assert!(image.cut);
+        let read: Vec<_> = image.source.unwrap().frames().collect();
+        assert_eq!(read.len(), 330);
+        assert_eq!(read[1..MAX_ANIMATION_FRAMES], image.extra_frames);
     }
 
     #[test]

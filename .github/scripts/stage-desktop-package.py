@@ -168,9 +168,9 @@ def stage(args: argparse.Namespace, root: Path = ROOT) -> Path:
             if not (agy / required).is_file():
                 fail(f"plugins/antigravity-made/{required} was not staged")
         if not agy_hook.is_file() or agy_hook.stat().st_size <= 0:
-            fail(f"native Antigravity CLI hook missing or empty: {agy_hook}")
+            fail(f"native Antigravity hook missing or empty: {agy_hook}")
         if os.name != "nt" and not agy_hook.stat().st_mode & stat.S_IXUSR:
-            fail(f"native Antigravity CLI hook is not executable: {agy_hook}")
+            fail(f"native Antigravity hook is not executable: {agy_hook}")
     if args.codex_hook is not None:
         subprocess.run(
             [bash, str(root / ".github/scripts/stage-codex-plugin.sh"), args.target,

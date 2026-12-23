@@ -234,7 +234,7 @@ fn probe_reports_grok_with_metadata_only_path_lookup_and_never_looks_up_python3(
     );
     assert_eq!(lines[3], "", "the fixture has no opencode");
     assert_eq!(lines[4], format!("{}/grok", bin.display()));
-    // Claude Code is line 5, Antigravity CLI is line 6 and Codex is line 7.
+    // Claude Code is line 5, Antigravity is line 6 and Codex is line 7.
     // python3 sits on the same PATH and is never looked up, reported or executed.
     assert_eq!(lines.len(), 9, "{lines:?}");
     assert_eq!(lines[5], "");

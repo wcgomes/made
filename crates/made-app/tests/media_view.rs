@@ -1744,3 +1744,44 @@ fn discrete_hold_svg_longer_than_350ms_advances_without_resetting() {
         std::thread::sleep(Duration::from_millis(15));
     }
 }
+
+/// An endless GIF of `side` x `side` whose frames, 20 ms each, draw one pixel.
+fn long_gif(side: u16, frames: usize) -> Vec<u8> {
+    let [low, high] = side.to_le_bytes();
+    let mut bytes = b"GIF89a".to_vec();
+    bytes.extend([low, high, low, high, 0x80, 0, 0, 255, 0, 0, 0, 255, 0]);
+    bytes.extend(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0");
+    for index in 0..frames {
+        bytes.extend([0x21, 0xF9, 4, 0, 2, 0, 0, 0]);
+        bytes.extend([0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2]);
+        bytes.extend([if index % 2 == 0 { 0x44 } else { 0x4C }, 1, 0]);
+    }
+    bytes.push(0x3B);
+    bytes
+}
+
+#[test]
+fn an_animated_gif_beyond_the_frame_bounds_plays_every_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    // 10 frames of 16 MiB: 8 of them can be kept.
+    fs::write(dir.path().join("long.gif"), long_gif(2048, 10)).unwrap();
+    let mut view = open_in(dir.path(), "long.gif");
+    assert!(view.image().unwrap().is_animated());
+    let ctx = egui::Context::default();
+    let mut seen = vec![0];
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while seen.len() < 12 {
+        assert!(Instant::now() < deadline, "{seen:?}");
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            view.ui(ui);
+        })
+        .textures_delta
+        .clear();
+        let index = view.image().unwrap().current_frame();
+        if seen.last() != Some(&index) {
+            seen.push(index);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(seen, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1]);
+}

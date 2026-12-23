@@ -1,4 +1,4 @@
-//! Antigravity CLI per-tab state: joins OSC 7501 and `<data_dir>/antigravity/status.jsonl`.
+//! Antigravity per-tab state: joins OSC 7501 and `<data_dir>/antigravity/status.jsonl`.
 
 use std::any::Any;
 use std::path::PathBuf;
@@ -12,7 +12,7 @@ use crate::integrations::{
 use crate::session_follow::{SessionFollowOutcome, SessionFollowUpdate};
 use crate::tui::TerminalTarget;
 
-/// How often owned Antigravity CLI anchor processes are checked for exit.
+/// How often owned Antigravity anchor processes are checked for exit.
 const LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) struct AntigravityTabState {

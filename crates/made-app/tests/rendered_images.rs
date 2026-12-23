@@ -2725,3 +2725,53 @@ fn animated_svg_alpha_color_renders_across_frames() {
         "later frame should render non-zero interpolated alpha: {px1:?}"
     );
 }
+
+/// An endless GIF of `side` x `side` whose frames, 20 ms each, draw one pixel.
+fn long_gif(side: u16, frames: usize) -> Vec<u8> {
+    let [low, high] = side.to_le_bytes();
+    let mut bytes = b"GIF89a".to_vec();
+    bytes.extend([low, high, low, high, 0x80, 0, 0, 255, 0, 0, 0, 255, 0]);
+    bytes.extend(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0");
+    for index in 0..frames {
+        bytes.extend([0x21, 0xF9, 4, 0, 2, 0, 0, 0]);
+        bytes.extend([0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2]);
+        bytes.extend([if index % 2 == 0 { 0x44 } else { 0x4C }, 1, 0]);
+    }
+    bytes.push(0x3B);
+    bytes
+}
+
+#[test]
+fn an_animated_gif_beyond_the_per_image_cap_plays_every_frame() {
+    let root = root();
+    // 36 frames of 1 MiB: 32 of them can be kept.
+    let gif = long_gif(512, 36);
+    fs::write(root.path().join("long.gif"), &gif).unwrap();
+    let (service, _) = offline();
+    let mut bench = Bench::unpainted(&service, root.path(), "long.md", "![g](long.gif)\n");
+    (bench.width, bench.height) = (1200.0, 1200.0);
+    bench.settle();
+    assert!(bench.images().is_image_animated(0));
+    assert!(!bench.images().is_limited());
+    // The frame shown, the next one, the canvas and the file.
+    assert_eq!(
+        bench.images().stats().decoded_bytes,
+        3 * 512 * 512 * 4 + gif.len() as u64
+    );
+    let texture = bench.shown()[0].1;
+    let mut seen = vec![bench.images().image_frame_index(0).unwrap()];
+    let deadline = Instant::now() + WAIT;
+    while seen.iter().filter(|index| **index == 0).count() < 2 || seen.len() < 37 {
+        assert!(Instant::now() < deadline, "{seen:?}");
+        std::thread::sleep(Duration::from_millis(2));
+        bench.frame();
+        let index = bench.images().image_frame_index(0).unwrap();
+        if seen.last() != Some(&index) {
+            seen.push(index);
+        }
+    }
+    let first = seen[0];
+    let expected: Vec<_> = (0..seen.len()).map(|at| (first + at) % 36).collect();
+    assert_eq!(seen, expected, "no frame is skipped or cut");
+    assert_eq!(bench.shown()[0].1, texture, "one texture, updated in place");
+}

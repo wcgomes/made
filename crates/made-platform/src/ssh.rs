@@ -95,7 +95,7 @@ const COMPANION: &str = r#"sh -c 'set -eu; IFS= read -r version; IFS= read -r ta
 // `grok plugin install` invocation. Everything after the two
 // header lines is forwarded to the companion's stdin.
 const GROK_PLUGIN_INSTALL: &str = r#"sh -c 'set -eu; IFS= read -r version; IFS= read -r target; case "$version" in ""|.|..|*[!a-zA-Z0-9._-]*) exit 64;; esac; test ${#version} -le 128 || exit 64; case "$target" in x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;; *) exit 65;; esac; case $(uname -s) in Darwin) root="$HOME/Library/Application Support/Made";; Linux) case ${XDG_DATA_HOME-} in /*) root="$XDG_DATA_HOME/made";; *) root="$HOME/.local/share/made";; esac;; *) exit 65;; esac; exec "$root/remote/$version/$target/made-remote" --install-grok-plugin'"#;
-// Automatic Antigravity CLI plugin install (SSH-14): identical hardened
+// Automatic Antigravity plugin install (SSH-14): identical hardened
 // version/target/root/stdin discipline, invoking `--install-antigravity-plugin`.
 const ANTIGRAVITY_PLUGIN_INSTALL: &str = r#"sh -c 'set -eu; IFS= read -r version; IFS= read -r target; case "$version" in ""|.|..|*[!a-zA-Z0-9._-]*) exit 64;; esac; test ${#version} -le 128 || exit 64; case "$target" in x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;; *) exit 65;; esac; case $(uname -s) in Darwin) root="$HOME/Library/Application Support/Made";; Linux) case ${XDG_DATA_HOME-} in /*) root="$XDG_DATA_HOME/made";; *) root="$HOME/.local/share/made";; esac;; *) exit 65;; esac; exec "$root/remote/$version/$target/made-remote" --install-antigravity-plugin'"#;
 

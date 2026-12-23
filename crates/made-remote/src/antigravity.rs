@@ -1,4 +1,4 @@
-//! Bounded companion-side Antigravity CLI (`agy`) detection, automatic
+//! Bounded companion-side Antigravity (`agy`) detection, automatic
 //! idempotent plugin install, and metadata-only event-log tracking (SSH-14).
 
 use std::cmp::Ordering;

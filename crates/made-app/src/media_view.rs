@@ -26,13 +26,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions, Vec2};
 use made_explorer::media::decode::{
-    Decoded, FailureKind, FontFile, MediaFailure, MediaItem, MediaOutcome, MediaTask,
+    Decoded, DecodedFrame, FailureKind, FontFile, MediaFailure, MediaItem, MediaOutcome, MediaTask,
 };
 use made_explorer::media::{
     FontFormat, ImageFormat, MediaFile, MediaKind, MediaLoader, MEDIA_SIZE_LIMIT,
 };
 
-use crate::animation::{AnimationFrame, AnimationPlayer};
+use crate::animation::{AnimationFrame, AnimationPlayer, FrameStream, Playback};
 use crate::isolated_render::{
     Ask, DrawError, Picture, SvgStream, ViewDrawing, FONT_MAX_SIDE, SVG_MAX_SIDE,
 };
@@ -442,7 +442,7 @@ pub struct ImageContent {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
-    animation: Option<AnimationPlayer>,
+    animation: Option<Playback>,
     texture: Option<TextureHandle>,
 }
 
@@ -482,28 +482,23 @@ impl ImageContent {
         self.animation.is_some()
     }
 
-    /// Total number of retained frames (at least 1).
+    /// Number of retained frames (at least 1): 2 when they are decoded as they
+    /// play.
     #[must_use]
     pub fn frame_count(&self) -> usize {
-        self.animation
-            .as_ref()
-            .map_or(1, AnimationPlayer::frame_count)
+        self.animation.as_ref().map_or(1, Playback::frame_count)
     }
 
     /// Zero-based index of the currently displayed frame.
     #[must_use]
     pub fn current_frame(&self) -> usize {
-        self.animation
-            .as_ref()
-            .map_or(0, AnimationPlayer::current_frame)
+        self.animation.as_ref().map_or(0, Playback::current_frame)
     }
 
     /// `true` when an animated image finished its finite repeat count.
     #[must_use]
     pub fn is_animation_finished(&self) -> bool {
-        self.animation
-            .as_ref()
-            .is_some_and(AnimationPlayer::is_finished)
+        self.animation.as_ref().is_some_and(Playback::is_finished)
     }
 
     /// The size to draw at in `available` points.
@@ -974,8 +969,21 @@ impl MediaView {
         self.size = Some(size);
         self.content = match content {
             Decoded::Image(image) => {
-                let animation = if image.is_animated() {
-                    let mut frames = Vec::with_capacity(image.frame_count());
+                let animation = if let Some(source) = image.source.filter(|_| image.cut) {
+                    let (width, height) = (image.width, image.height);
+                    let picture = move |frame: &DecodedFrame| {
+                        let (rgba, w, h) =
+                            reduce_for_texture(&frame.rgba, width, height, TEXTURE_MAX_SIDE);
+                        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba)
+                    };
+                    Some(Playback::Streamed(Box::new(FrameStream::new(
+                        source,
+                        image.repeat,
+                        image.delay_ms,
+                        picture,
+                    ))))
+                } else if !image.extra_frames.is_empty() {
+                    let mut frames = Vec::with_capacity(1 + image.extra_frames.len());
                     let (rgba0, w0, h0) = reduce_for_texture(
                         &image.rgba,
                         image.width,
@@ -1000,7 +1008,7 @@ impl MediaView {
                         ));
                         frames.push(AnimationFrame::new(color, extra.delay_ms));
                     }
-                    Some(AnimationPlayer::new(frames, image.repeat))
+                    Some(Playback::Kept(AnimationPlayer::new(frames, image.repeat)))
                 } else {
                     None
                 };
@@ -1299,7 +1307,7 @@ fn centered_texture(ui: &mut egui::Ui, texture: &TextureHandle, natural: (f32, f
 
 fn image_ui(ui: &mut egui::Ui, image: &mut ImageContent) {
     if image.texture.is_none() {
-        let color = if let Some(player) = &image.animation {
+        let color = if let Some(Playback::Kept(player)) = &image.animation {
             player.first_image()
         } else {
             let (rgba, width, height) =

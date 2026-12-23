@@ -1,4 +1,4 @@
-//! Antigravity CLI: the summary table of its conversations, and the small
+//! Antigravity: the summary table of its conversations, and the small
 //! annotation file that tells an archived one.
 use std::io;
 use std::path::{Path, PathBuf};

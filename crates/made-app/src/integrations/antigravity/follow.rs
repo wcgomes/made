@@ -1,4 +1,4 @@
-//! Antigravity CLI session state: joins OSC 7501 (`app=antigravity`) status
+//! Antigravity session state: joins OSC 7501 (`app=antigravity`) status
 //! and title with metadata records read from `<data_dir>/antigravity/status.jsonl`.
 
 use std::collections::{HashMap, HashSet};
@@ -20,7 +20,7 @@ const MAX_READ_BYTES: u64 = 256 * 1024;
 /// Maximum live owned sessions tracked per tab.
 const MAX_SESSIONS: usize = 64;
 
-/// Shared per-user Antigravity CLI event log path.
+/// Shared per-user Antigravity event log path.
 pub(crate) fn event_log_path(paths: &AppPaths) -> PathBuf {
     paths.data_dir.join("antigravity").join("status.jsonl")
 }

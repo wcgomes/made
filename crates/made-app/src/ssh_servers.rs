@@ -1704,7 +1704,7 @@ pub fn spawn_grok_install(
     )
 }
 
-/// Start the automatic Antigravity CLI plugin install on a worker (SSH-14).
+/// Start the automatic Antigravity plugin install on a worker (SSH-14).
 pub fn spawn_antigravity_install(
     metadata: ServerMetadata,
     version: String,

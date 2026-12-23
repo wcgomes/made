@@ -388,7 +388,7 @@ struct RemoteTab {
     /// Whether the remote launch target is Claude Code: the first frame opens
     /// the companion's direct `LaunchTarget::Claude`.
     claude: bool,
-    /// Whether the remote launch target is Antigravity CLI: the first frame
+    /// Whether the remote launch target is Antigravity: the first frame
     /// opens the companion's direct `LaunchTarget::Antigravity`.
     antigravity: bool,
     /// Whether the direct launch starts Codex on the companion.
@@ -415,7 +415,7 @@ struct RemoteTab {
     /// operations, from its `Capabilities.helper_version`; `None` until the
     /// reply. An older supervisor is never sent them.
     claude_supported: Option<bool>,
-    /// Whether the current attach's supervisor decodes Antigravity CLI
+    /// Whether the current attach's supervisor decodes Antigravity
     /// operations (`Capabilities.helper_version`).
     antigravity_supported: Option<bool>,
     codex_supported: Option<bool>,
@@ -607,7 +607,7 @@ fn ask_capabilities_again(remote: &mut RemoteTab, client: &made_remote::client::
 /// A development build carries the placeholder `0.0.0-dev`, which orders below
 /// every release and says nothing about which operations it decodes, so it
 /// only trusts a supervisor whose version is exactly its own.
-/// Whether an older companion supervisor decodes Antigravity CLI operations
+/// Whether an older companion supervisor decodes Antigravity operations
 /// (identical rule to [`claude_ops_supported`]).
 fn antigravity_ops_supported(helper: &str) -> bool {
     claude_ops_supported_by(APP_VERSION, helper)
@@ -7137,7 +7137,7 @@ impl Workbench {
     }
 
     // BEGIN remote-path (AIA-02)
-    /// Hand owned remote Antigravity CLI state to the tab state (SSH-14).
+    /// Hand owned remote Antigravity state to the tab state (SSH-14).
     fn sync_remote_antigravity(&mut self) {
         let Some(remote) = self.remote.as_mut() else {
             return;

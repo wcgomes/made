@@ -1,4 +1,4 @@
-//! Antigravity CLI (`agy`) integration.
+//! Antigravity (`agy`) integration.
 
 pub(crate) mod diagnostics;
 pub(crate) mod follow;
@@ -17,7 +17,7 @@ use crate::tui::TerminalTarget;
 use diagnostics::AntigravityAppState;
 pub(crate) use tab::AntigravityTabState;
 
-/// Antigravity CLI, started directly with no arguments.
+/// Antigravity, started directly with no arguments.
 pub(super) struct Antigravity;
 
 static DESCRIPTOR: Descriptor = Descriptor {
@@ -77,7 +77,7 @@ impl Integration for Antigravity {
     }
 }
 
-/// The Antigravity CLI state of a tab built over `list`.
+/// The Antigravity state of a tab built over `list`.
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn tab_state(
@@ -87,7 +87,7 @@ pub(crate) fn tab_state(
     super::tab_state::<AntigravityTabState>(list, slots, ANTIGRAVITY)
 }
 
-/// The Antigravity CLI state of a tab built over `list`, mutably.
+/// The Antigravity state of a tab built over `list`, mutably.
 #[allow(dead_code)]
 pub(crate) fn tab_state_mut(
     list: IntegrationList,

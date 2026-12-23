@@ -1,4 +1,4 @@
-//! Codex CLI integration and session presentation.
+//! Codex integration and session presentation.
 
 use std::any::Any;
 use std::ffi::OsStr;

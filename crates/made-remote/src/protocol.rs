@@ -601,7 +601,7 @@ impl CodexSessionSnapshot {
     }
 }
 
-/// Dot status of one owned remote Antigravity CLI session (SSH-14).
+/// Dot status of one owned remote Antigravity session (SSH-14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AntigravityActivity {
     Idle,
@@ -609,7 +609,7 @@ pub enum AntigravityActivity {
     Attention,
 }
 
-/// One live Antigravity CLI session owned by the tab's managed process tree.
+/// One live Antigravity session owned by the tab's managed process tree.
 /// Metadata only: no prompt, message, tool, or transcript field exists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -624,7 +624,7 @@ pub struct AntigravitySessionInfo {
     pub nested: bool,
 }
 
-/// Snapshot of a remote tab's owned Antigravity CLI sessions.
+/// Snapshot of a remote tab's owned Antigravity sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AntigravitySessionSnapshot {
@@ -1111,7 +1111,7 @@ pub enum Operation {
     GrokEvent {
         event: GrokSessionEvent,
     },
-    /// Request the tab's owned remote Antigravity CLI state (SSH-14).
+    /// Request the tab's owned remote Antigravity state (SSH-14).
     AntigravityState,
     /// Reply to `AntigravityState`.
     AntigravitySnapshot {

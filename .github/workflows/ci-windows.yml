@@ -49,7 +49,7 @@ jobs:
       - name: Run the native Claude Code hook tests
         run: cargo test -p made-claude-hook --locked
 
-      - name: Run the native Antigravity CLI hook tests
+      - name: Run the native Antigravity hook tests
         run: cargo test -p made-antigravity-hook --locked
 
       - name: Run the native Codex hook tests

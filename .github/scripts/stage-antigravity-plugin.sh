@@ -5,7 +5,7 @@
 # where <out> becomes the package directory (`plugins/antigravity-made`).
 #
 # The staged package holds exactly plugin.json, README.md, hooks.json (at the
-# plugin root; Antigravity CLI ignores hooks/hooks.json) and bin/<hook> (mode
+# plugin root; Antigravity ignores hooks/hooks.json) and bin/<hook> (mode
 # 755). plugin.json carries the workspace version. On Windows, hooks.json
 # points at the `.exe` binary name.
 set -euo pipefail
