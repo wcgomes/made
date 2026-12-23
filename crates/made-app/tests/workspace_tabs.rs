@@ -4997,8 +4997,8 @@ mod tab_presentation_characterization {
             "Grok Build",
             "grok",
             &["idle"],
-            "Tab: Grok Build — Sessions: 1 idle",
-            &["×", "Sessions: 1 idle"],
+            "Tab: Grok Build — Idle",
+            &["×", "Idle"],
         )
     }
 
@@ -5007,8 +5007,8 @@ mod tab_presentation_characterization {
             "Window title",
             "claude-code",
             &["busy"],
-            "Tab: Claude Code — Window title — Sessions: 1 running",
-            &["×", "Window title — Sessions: 1 running"],
+            "Tab: Claude Code — Window title — Running",
+            &["×", "Window title — Running"],
         )
     }
 
@@ -5017,8 +5017,8 @@ mod tab_presentation_characterization {
             "Owned session",
             "opencode",
             &["idle"],
-            "Tab: OpenCode — Owned session — Sessions: 1 idle",
-            &["×", "Owned session — Sessions: 1 idle"],
+            "Tab: OpenCode — Owned session — Idle",
+            &["×", "Owned session — Idle"],
         )
     }
 
@@ -5086,30 +5086,24 @@ mod tab_presentation_characterization {
             "Grok Build",
             "grok",
             &["busy"],
-            "Tab: Grok Build on SSH host remote-server — Sessions: 1 running",
-            &[
-                "×",
-                "SSH: remote-server (remote-server)\nSessions: 1 running",
-            ],
+            "Tab: Grok Build on SSH host remote-server — Running",
+            &["×", "SSH: remote-server (remote-server)\nRunning"],
         );
         let opencode = expect(
             "Remote",
             "opencode",
             &["busy"],
-            "Tab: OpenCode — Remote on SSH host remote-server — Sessions: 1 running",
-            &[
-                "×",
-                "SSH: remote-server (remote-server)\nRemote — Sessions: 1 running",
-            ],
+            "Tab: OpenCode — Remote on SSH host remote-server — Running",
+            &["×", "SSH: remote-server (remote-server)\nRemote — Running"],
         );
         let claude = expect(
             "Remote session",
             "claude-code",
             &["busy"],
-            "Tab: Claude Code — Remote session on SSH host remote-server — Sessions: 1 running",
+            "Tab: Claude Code — Remote session on SSH host remote-server — Running",
             &[
                 "×",
-                "SSH: remote-server (remote-server)\nRemote session — Sessions: 1 running",
+                "SSH: remote-server (remote-server)\nRemote session — Running",
             ],
         );
         // (OpenCode active, Claude Code present, Grok open).

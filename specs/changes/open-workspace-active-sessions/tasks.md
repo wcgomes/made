@@ -66,7 +66,7 @@ pub enum DeletionStart { Inactive, Background, TabClosed }
 - [x] 1.1 Attaching and cost, see the table: Claude Code, OpenCode and Codex join a running session; Grok Build and Antigravity CLI do not. One listing takes 10 to 70 ms. (executor: main)
 
 ## 2. Tabs
-- [ ] 2.1 One dot and one word per tab: `ui.rs` (`paint_workspace_tab_session_dots`, width helpers, `sessions_summary`, reusing `member_icon_session_status`), tests in `ui_model.rs`; scenario `Several sessions, one dot` and every scenario of the MODIFIED tab requirements, for each program, Local and SSH (`fake_integration.rs`, `workspace_tabs.rs`). (executor: main)
+- [x] 2.1 One dot and one word per tab: `ui.rs` (`paint_workspace_tab_session_dots`, width helpers, `sessions_summary`, reusing `member_icon_session_status`), tests in `ui_model.rs`; scenario `Several sessions, one dot` and every scenario of the MODIFIED tab requirements, for each program, Local and SSH (`fake_integration.rs`, `workspace_tabs.rs`). (executor: main)
 
 ## 3. Sources
 - [ ] 3.1 `made_remote::sessions::active`: record type, per-program readers for Claude Code, OpenCode, Grok Build and Antigravity CLI, merge and bounds, no log or disk write; tests with stand-ins. (executor: builder, tier: standard)

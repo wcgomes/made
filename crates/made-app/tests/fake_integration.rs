@@ -1396,15 +1396,12 @@ fn a_fake_at_rank_250_brands_a_tab_over_grok_and_yields_to_opencode_and_claude()
     drive_to_label(&mut model, "Fake session");
     let summary = tab(&model);
     assert_eq!(summary.mark, Some(FAKE_DESCRIPTOR.mark));
-    assert_eq!(summary.dots, [SessionActivity::Busy]);
-    assert_eq!(
-        summary.tooltip.as_deref(),
-        Some("Fake session — Sessions: 1 running")
-    );
+    assert_eq!(summary.dot, Some(SessionActivity::Busy));
+    assert_eq!(summary.tooltip.as_deref(), Some("Fake session — Running"));
     assert!(
         summary
             .accessible_name
-            .starts_with("Fake Agent — Fake session — Sessions: 1 running"),
+            .starts_with("Fake Agent — Fake session — Running"),
         "{}",
         summary.accessible_name
     );

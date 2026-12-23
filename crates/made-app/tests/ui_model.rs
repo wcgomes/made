@@ -1040,28 +1040,35 @@ fn status_corner_center(tab: egui::Rect) -> egui::Pos2 {
     egui::pos2(tab.right() - 10.0, tab.center().y)
 }
 
-/// Session dots painted in the tab's right corner, ordered left to right.
+/// Status dots painted at the tab's right end; a tab may have only one.
 fn tab_session_dots(output: &egui::FullOutput, tab: egui::Rect) -> Vec<egui::epaint::CircleShape> {
-    let corner = status_corner_center(tab);
-    let mut dots: Vec<_> = circle_shapes(output)
+    circle_shapes(output)
         .into_iter()
         .filter(|circle| {
             (circle.radius - 2.0).abs() < 0.1
-                && (circle.center.y - corner.y).abs() < 0.75
-                && circle.center.x <= corner.x + 0.75
-                && circle.center.x >= corner.x - 7.0 * 7.0 - 0.75
+                && (circle.center.y - tab.center().y).abs() < 0.75
+                && circle.center.x <= tab.right()
+                && circle.center.x >= tab.right() - 60.0
         })
-        .collect();
-    dots.sort_by(|left, right| left.center.x.total_cmp(&right.center.x));
-    dots
+        .collect()
 }
 
-/// Center of dot `index` in a right-aligned row of `count` dots.
-fn session_dot_center(tab: egui::Rect, index: usize, count: usize) -> egui::Pos2 {
-    egui::pos2(
-        tab.right() - 10.0 - (count - 1 - index) as f32 * 7.0,
-        tab.center().y,
-    )
+/// The tab's one status dot, in its place and in `tone`.
+fn assert_status_dot(
+    output: &egui::FullOutput,
+    tab: egui::Rect,
+    tone: egui::Color32,
+    label: &str,
+) -> egui::epaint::CircleShape {
+    let dots = tab_session_dots(output, tab);
+    assert_eq!(dots.len(), 1, "{label}: a tab paints exactly one dot");
+    assert!(
+        (dots[0].center - status_corner_center(tab)).length() < 0.75,
+        "{label}: the dot sits at the right end: {:?}",
+        dots[0]
+    );
+    assert_session_dot_color(&dots[0], tone, label);
+    dots[0]
 }
 
 fn session_dot_rgb(dot: &egui::epaint::CircleShape) -> (u8, u8, u8) {
@@ -2270,11 +2277,12 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     let busy_output = headless.render_events_at(Vec::new(), headless.last_time + 0.5);
     let alpha_tab = headless.response(workspace_tab_id(alpha_id)).rect;
     let beta_tab = headless.response(workspace_tab_id(beta_id)).rect;
-    let busy_dots = tab_session_dots(&busy_output, alpha_tab);
-    assert_eq!(
-        busy_dots.len(),
-        2,
-        "busy and idle sessions must each paint one dot"
+    // One session runs and one is idle.
+    let busy_dot = assert_status_dot(
+        &busy_output,
+        alpha_tab,
+        made_app::theme::ACCENT,
+        "the busy dot",
     );
     assert!(
         tab_session_dots(&busy_output, beta_tab).is_empty(),
@@ -2286,14 +2294,8 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
         .find(|tab| tab.id == alpha_id)
         .unwrap();
     assert_eq!(summary.label, "Session 0");
-    assert_eq!(
-        summary.tooltip.as_deref(),
-        Some("Session 0 — Sessions: 1 running, 1 idle")
-    );
-    assert_eq!(
-        summary.accessible_name,
-        "OpenCode — Session 0 — Sessions: 1 running, 1 idle"
-    );
+    assert_eq!(summary.tooltip.as_deref(), Some("Session 0 — Running"));
+    assert_eq!(summary.accessible_name, "OpenCode — Session 0 — Running");
 
     let opencode_icon = icon_named("opencode.svg");
     let icon_image = painted_images(&busy_output)
@@ -2329,37 +2331,14 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
         "the label follows the 16px icon and its 6px gap: {:?} in {alpha_tab:?}",
         alpha_label
     );
-    let busy_dot = &busy_dots[0];
-    let idle_dot = &busy_dots[1];
-    assert!(
-        (busy_dot.radius - 2.0).abs() < 0.1 && (idle_dot.radius - 2.0).abs() < 0.1,
-        "session dots must keep the 4px diameter: {busy_dot:?} {idle_dot:?}"
-    );
-    assert!(
-        (busy_dot.center - session_dot_center(alpha_tab, 0, 2)).length() < 0.75
-            && (idle_dot.center - session_dot_center(alpha_tab, 1, 2)).length() < 0.75,
-        "dots must be right-aligned in row order: {busy_dot:?} {idle_dot:?}"
-    );
-    assert_session_dot_color(busy_dot, made_app::theme::ACCENT, "the busy dot");
-    assert_session_dot_color(idle_dot, made_app::theme::TEXT_TERTIARY, "the idle dot");
-    let busy_opacity = session_dot_alpha(busy_dot) as f32 / 255.0;
+    let busy_opacity = session_dot_alpha(&busy_dot) as f32 / 255.0;
     assert!(
         (0.34..=1.0).contains(&busy_opacity),
         "the busy dot opacity must stay between the pulse bounds: {busy_opacity}"
     );
-    assert_eq!(
-        session_dot_alpha(idle_dot),
-        255,
-        "the idle dot must be static"
-    );
-    let last_inset = alpha_tab.right() - (idle_dot.center.x + idle_dot.radius);
-    assert!(
-        (last_inset - 8.0).abs() < 0.75,
-        "the last dot must keep the documented right inset: {last_inset}"
-    );
     assert!(
         busy_dot.center.x - busy_dot.radius >= alpha_label.right() - 0.75,
-        "the dot row must not overlap the label: dot {:?}, label {alpha_label:?}",
+        "the dot must not overlap the label: dot {:?}, label {alpha_label:?}",
         busy_dot.center
     );
     assert!(
@@ -2372,11 +2351,9 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     let period = 1.8_f64;
     let next_period = ((headless.last_time / period).floor() + 1.0) * period;
     let bright_output = headless.render_events_at(Vec::new(), next_period + period * 0.25);
-    let bright_dots = tab_session_dots(&bright_output, alpha_tab);
-    let bright_alpha = session_dot_alpha(&bright_dots[0]);
+    let bright_alpha = session_dot_alpha(&tab_session_dots(&bright_output, alpha_tab)[0]);
     let dim_output = headless.render_events_at(Vec::new(), next_period + period * 0.75);
-    let dim_dots = tab_session_dots(&dim_output, alpha_tab);
-    let dim_alpha = session_dot_alpha(&dim_dots[0]);
+    let dim_alpha = session_dot_alpha(&tab_session_dots(&dim_output, alpha_tab)[0]);
     assert!(
         bright_alpha > dim_alpha,
         "the busy session dot must pulse in opacity: bright {bright_alpha}, dim {dim_alpha}"
@@ -2390,12 +2367,6 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
         (dim_opacity - 0.35).abs() < 0.02,
         "the busy dot must dim to about 0.35 opacity: {dim_opacity}"
     );
-    assert_eq!(
-        session_dot_alpha(&bright_dots[1]),
-        session_dot_alpha(&dim_dots[1]),
-        "non-busy session dots must not pulse"
-    );
-
     let close_target = headless.response(workspace_tab_close_id(alpha_id)).rect;
     assert!(
         close_target.width() >= 24.0 && close_target.height() >= 24.0,
@@ -2408,7 +2379,7 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     );
     assert!(
         (alpha_tab.width() - 141.8).abs() < 0.75,
-        "two dots on the session-title label must keep the base width: {alpha_tab:?}"
+        "the dot must keep the base width: {alpha_tab:?}"
     );
     assert!(
         (initial_alpha_tab.width() - 280.0).abs() < 0.75,
@@ -2482,13 +2453,13 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
         "the shell tab prompt strokes must sit inside its terminal window"
     );
 
-    headless.hover_until_text(workspace_tab_id(alpha_id), "Sessions: 1 running, 1 idle");
+    headless.hover_until_text(workspace_tab_id(alpha_id), "Running");
     headless.advance(0.2);
     let busy_hover = headless.render();
     let busy_text = output_text(&busy_hover);
     assert!(
-        busy_text.contains("Sessions: 1 running, 1 idle"),
-        "the busy tab tooltip must summarize every session: {busy_text}"
+        busy_text.contains("Running") && !busy_text.contains("Sessions:"),
+        "the busy tab tooltip must say the status: {busy_text}"
     );
     assert!(
         !busy_text.contains(&alpha_path),
@@ -2538,37 +2509,13 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     headless.advance(0.2);
     let attention_output = headless.render_events_at(Vec::new(), headless.last_time + 0.25);
     let alpha_tab = headless.response(workspace_tab_id(alpha_id)).rect;
-    let attention_dots = tab_session_dots(&attention_output, alpha_tab);
-    assert_eq!(
-        attention_dots.len(),
-        3,
-        "each of attention, idle, and busy must paint one dot"
-    );
-    for (index, dot) in attention_dots.iter().enumerate() {
-        assert!(
-            (dot.center - session_dot_center(alpha_tab, index, 3)).length() < 0.75,
-            "dot {index} must follow session order: {dot:?}"
-        );
-        assert!(
-            (dot.radius - 2.0).abs() < 0.1,
-            "dot {index} must keep the 4px diameter"
-        );
-    }
-    assert_session_dot_color(
-        &attention_dots[0],
+    let attention_dot = assert_status_dot(
+        &attention_output,
+        alpha_tab,
         made_app::theme::WARNING,
-        "the attention dot",
+        "attention outranks running and idle",
     );
-    assert_session_dot_color(
-        &attention_dots[1],
-        made_app::theme::TEXT_TERTIARY,
-        "the idle dot",
-    );
-    assert_session_dot_color(&attention_dots[2], made_app::theme::ACCENT, "the busy dot");
-    assert!(
-        (0.34..=1.0).contains(&(session_dot_alpha(&attention_dots[2]) as f32 / 255.0)),
-        "attention must not suppress the busy dot"
-    );
+    assert_eq!(session_dot_alpha(&attention_dot), 255, "it stands still");
     assert!(
         !text_rects(&attention_output, "×", 55.0)
             .iter()
@@ -2586,8 +2533,8 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     let mid_dots = tab_session_dots(&mid_transition, mid_tab);
     assert_eq!(
         mid_dots.len(),
-        3,
-        "mid-transition must keep the session dots painted"
+        1,
+        "mid-transition must keep the dot painted"
     );
     assert!(
         mid_dots.iter().all(|dot| {
@@ -2629,19 +2576,13 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     headless.advance(0.2);
     let returned = headless.render();
     let returned_tab = headless.response(workspace_tab_id(alpha_id)).rect;
-    let returned_dots = tab_session_dots(&returned, returned_tab);
-    assert_eq!(
-        returned_dots.len(),
-        3,
-        "leaving the tab must fade every session dot back in"
+    let returned_dot = assert_status_dot(
+        &returned,
+        returned_tab,
+        made_app::theme::WARNING,
+        "the returned dot",
     );
-    assert!(
-        returned_dots
-            .iter()
-            .take(2)
-            .all(|dot| session_dot_alpha(dot) == 255),
-        "non-busy dots must return to full opacity"
-    );
+    assert_eq!(session_dot_alpha(&returned_dot), 255);
     assert!(
         !text_rects(&returned, "×", 55.0)
             .iter()
@@ -2649,16 +2590,13 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
         "the close glyph must fade out after leaving the tab"
     );
 
-    headless.hover_until_text(
-        workspace_tab_id(alpha_id),
-        "Sessions: 1 running, 1 needs attention, 1 idle",
-    );
+    headless.hover_until_text(workspace_tab_id(alpha_id), "Needs attention");
     headless.advance(0.2);
     let attention_hover = headless.render();
     let attention_text = output_text(&attention_hover);
     assert!(
-        attention_text.contains("Sessions: 1 running, 1 needs attention, 1 idle"),
-        "the attention tooltip must summarize every session: {attention_text}"
+        attention_text.contains("Needs attention") && !attention_text.contains("Sessions:"),
+        "the tooltip must say the most urgent status: {attention_text}"
     );
     assert!(
         !attention_text.contains(&alpha_path),
@@ -2685,7 +2623,7 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
         ("many-busy-5", true, false),
         ("many-busy-6", true, false),
         ("many-busy-7", true, false),
-        ("many-attention-8", false, true),
+        ("many-busy-8", true, false),
     ];
     send_sessions_state(&mut socket, 3, &alpha, &many_sessions);
     headless.pump_until(|model| {
@@ -2704,65 +2642,37 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     headless.advance(0.2);
     let many_output = headless.render_events_at(Vec::new(), headless.last_time + 0.25);
     let alpha_tab = headless.response(workspace_tab_id(alpha_id)).rect;
-    let many_dots = tab_session_dots(&many_output, alpha_tab);
-    assert_eq!(
-        many_dots.len(),
-        8,
-        "only the first eight session dots may be visible"
-    );
-    for (index, dot) in many_dots.iter().enumerate() {
-        assert!(
-            (dot.center - session_dot_center(alpha_tab, index, 8)).length() < 0.75,
-            "capped dot {index} must keep session order: {dot:?}"
-        );
-        assert_session_dot_color(dot, made_app::theme::ACCENT, "a capped busy dot");
-    }
-    assert!(
-        many_dots
-            .iter()
-            .all(|dot| session_dot_rgb(dot) != session_dot_rgb(&attention_dots[0])),
-        "the ninth attention session must stay out of the eight-dot row"
+    assert_status_dot(
+        &many_output,
+        alpha_tab,
+        made_app::theme::ACCENT,
+        "nine running sessions",
     );
     assert!(
-        (alpha_tab.width() - 172.8).abs() < 0.75,
-        "eight dots must grow the OpenCode tab to exactly 172.8px: {alpha_tab:?}"
-    );
-    let many_label = text_rects(&many_output, "Session 0", 55.0)
-        .into_iter()
-        .find(|rect| alpha_tab.contains_rect(*rect))
-        .expect("the capped-dot tab must keep its label");
-    let many_label_area = alpha_tab.right() - 40.0 - 31.0 - many_label.left();
-    assert!(
-        (many_label_area - label_area).abs() < 0.75,
-        "eight dots must grow the tab without shrinking the label: {many_label_area} vs {label_area}"
+        (alpha_tab.width() - 141.8).abs() < 0.75,
+        "sessions must not change the tab's width: {alpha_tab:?}"
     );
     let many_hover = {
-        headless.hover_until_text(
-            workspace_tab_id(alpha_id),
-            "Sessions: 8 running, 1 needs attention",
-        );
+        headless.hover_until_text(workspace_tab_id(alpha_id), "Running");
         headless.advance(0.2);
         headless.render()
     };
     let many_text = output_text(&many_hover);
-    assert!(
-        many_text.contains("Sessions: 8 running, 1 needs attention"),
-        "the tooltip summary must count sessions beyond the dot cap: {many_text}"
-    );
+    assert!(!many_text.contains('9'), "no count: {many_text}");
     assert!(
         !many_text.contains(&alpha_path),
-        "the capped OpenCode tooltip must omit the workspace path: {many_text}"
+        "the OpenCode tooltip must omit the workspace path: {many_text}"
     );
     let alpha_tab = headless.response(workspace_tab_id(alpha_id)).rect;
     assert!(
         tab_session_dots(&many_hover, alpha_tab).is_empty(),
-        "hover must hide the capped dot row"
+        "hover must hide the dot"
     );
     assert!(
         text_rects(&many_hover, "×", 55.0)
             .iter()
             .any(|rect| alpha_tab.contains_rect(*rect)),
-        "hover must show only the close glyph for the capped dot row"
+        "hover must show only the close glyph"
     );
 
     headless.render_events(vec![egui::Event::PointerMoved(egui::pos2(
@@ -4804,31 +4714,20 @@ fn remote_opencode_tab_shows_local_label_icon_and_session_dots() {
         icon_texture(&headless.ctx, opencode_icon),
         "the tab must reuse the vendored opencode.svg bytes"
     );
-    let dots = tab_session_dots(&output, tab);
-    assert_eq!(
-        dots.len(),
-        3,
-        "busy, attention and idle remote sessions each paint one dot"
+    assert_status_dot(
+        &output,
+        tab,
+        made_app::theme::WARNING,
+        "busy, attention and idle",
     );
-    for (index, dot) in dots.iter().enumerate() {
-        assert!(
-            (dot.center - session_dot_center(tab, index, 3)).length() < 0.75,
-            "dots must be right-aligned in row order: {dot:?}"
-        );
-    }
-    assert_session_dot_color(&dots[0], made_app::theme::ACCENT, "the busy dot");
-    assert_session_dot_color(&dots[1], made_app::theme::WARNING, "the attention dot");
-    assert_session_dot_color(&dots[2], made_app::theme::TEXT_TERTIARY, "the idle dot");
 
     headless.hover(workspace_tab_id(remote_id));
     headless.advance(0.2);
     let hovered = output_text(&headless.render());
-    for expected in ["Sessions: 1 running", "1 needs attention", "1 idle"] {
-        assert!(
-            hovered.contains(expected),
-            "the remote OpenCode tab tooltip must summarize its remote sessions: {hovered}"
-        );
-    }
+    assert!(
+        hovered.contains("Needs attention") && !hovered.contains("Sessions:"),
+        "the remote OpenCode tab tooltip must say its status: {hovered}"
+    );
 }
 
 #[test]
@@ -5136,12 +5035,11 @@ fn remote_grok_tab_shows_grok_build_branding_and_dots() {
     headless.advance(0.2);
     let hovered = output_text(&headless.render());
     assert!(
-        hovered.contains("1 idle") && !hovered.contains("/project"),
-        "a branded Grok tab tooltip summarizes sessions and omits the path: {hovered}"
+        hovered.contains("Idle") && !hovered.contains("/project"),
+        "a branded Grok tab tooltip says its status and omits the path: {hovered}"
     );
 
-    // Owned sessions in three states paint the local dots in attachment
-    // order: idle, working (busy tone), attention.
+    // Of owned sessions in three states the tab shows the most urgent.
     push(
         &mut headless,
         GrokSessionSnapshot {
@@ -5164,26 +5062,19 @@ fn remote_grok_tab_shows_grok_build_branding_and_dots() {
     headless.advance(0.3);
     let output = headless.render();
     let tab = headless.response(workspace_tab_id(remote_id)).rect;
-    let dots = tab_session_dots(&output, tab);
-    assert_eq!(dots.len(), 3, "each owned Grok session paints one dot");
-    for (index, dot) in dots.iter().enumerate() {
-        assert!(
-            (dot.center - session_dot_center(tab, index, 3)).length() < 0.75,
-            "dots must be right-aligned in attachment order: {dot:?}"
-        );
-    }
-    assert_session_dot_color(&dots[0], made_app::theme::TEXT_TERTIARY, "the idle dot");
-    assert_session_dot_color(&dots[1], made_app::theme::ACCENT, "the working dot");
-    assert_session_dot_color(&dots[2], made_app::theme::WARNING, "the attention dot");
+    assert_status_dot(
+        &output,
+        tab,
+        made_app::theme::WARNING,
+        "idle, working and attention",
+    );
     headless.hover(workspace_tab_id(remote_id));
     headless.advance(0.2);
     let hovered = output_text(&headless.render());
-    for expected in ["Sessions: 1 running", "1 needs attention", "1 idle"] {
-        assert!(
-            hovered.contains(expected),
-            "the remote Grok tab tooltip must summarize its sessions: {hovered}"
-        );
-    }
+    assert!(
+        hovered.contains("Needs attention") && !hovered.contains("Sessions:"),
+        "the remote Grok tab tooltip must say its status: {hovered}"
+    );
     assert!(
         !hovered.contains("/project"),
         "a Grok Build tab tooltip must omit the workspace path: {hovered}"
@@ -9320,23 +9211,19 @@ fn grok_tab_paints_working_attention_and_idle_dots_with_grok_build() {
     loop {
         headless.render();
         let tab = headless.response(workspace_tab_id(id)).rect;
-        if tab_session_dots(&headless.render(), tab).len() == 3 || Instant::now() >= deadline {
+        if !tab_session_dots(&headless.render(), tab).is_empty() || Instant::now() >= deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(30));
     }
     let idle_output = headless.render();
     let tab = headless.response(workspace_tab_id(id)).rect;
-    let idle_dots = tab_session_dots(&idle_output, tab);
-    assert_eq!(
-        idle_dots.len(),
-        3,
-        "inventory-only sessions must show one idle dot each, and history must not add one"
+    assert_status_dot(
+        &idle_output,
+        tab,
+        made_app::theme::TEXT_TERTIARY,
+        "inventory-only sessions are idle",
     );
-    for dot in &idle_dots {
-        assert_session_dot_color(dot, made_app::theme::TEXT_TERTIARY, "an inventory idle dot");
-        assert!((dot.radius - 2.0).abs() < 0.1, "dot diameter must stay 4px");
-    }
 
     append_grok_hook(&json!({
         "sessionId": "work",
@@ -9358,17 +9245,12 @@ fn grok_tab_paints_working_attention_and_idle_dots_with_grok_build() {
     }));
     let output = headless.render();
     let tab = headless.response(workspace_tab_id(id)).rect;
-    let dots = tab_session_dots(&output, tab);
-    assert_eq!(dots.len(), 3, "each open Grok session paints one dot");
-    assert_session_dot_color(&dots[0], made_app::theme::ACCENT, "the working dot");
-    assert_session_dot_color(&dots[1], made_app::theme::WARNING, "the attention dot");
-    assert_session_dot_color(&dots[2], made_app::theme::TEXT_TERTIARY, "the idle dot");
-    for (index, dot) in dots.iter().enumerate() {
-        assert!(
-            (dot.center - session_dot_center(tab, index, 3)).length() < 0.75,
-            "dot {index} must keep the OpenCode row placement"
-        );
-    }
+    assert_status_dot(
+        &output,
+        tab,
+        made_app::theme::WARNING,
+        "working, attention and idle",
+    );
     let label = text_rects(&output, "Grok Build", 55.0)
         .into_iter()
         .find(|rect| tab.contains_rect(*rect))
@@ -9431,33 +9313,11 @@ fn grok_tab_paints_working_attention_and_idle_dots_with_grok_build() {
         "an open Grok tab must not keep the terminal glyph"
     );
 
-    let period = 1.8_f64;
-    let next_period = ((headless.last_time / period).floor() + 1.0) * period;
-    let bright = session_dot_alpha(
-        &tab_session_dots(
-            &headless.render_events_at(Vec::new(), next_period + period * 0.25),
-            tab,
-        )[0],
-    );
-    let dim = session_dot_alpha(
-        &tab_session_dots(
-            &headless.render_events_at(Vec::new(), next_period + period * 0.75),
-            tab,
-        )[0],
-    );
-    assert!(
-        bright > dim,
-        "the working dot must pulse: bright {bright}, dim {dim}"
-    );
-
     let path = root.display().to_string();
-    let hovered = output_text(&headless.hover_until_text(
-        workspace_tab_id(id),
-        "Sessions: 1 running, 1 needs attention, 1 idle",
-    ));
+    let hovered = output_text(&headless.hover_until_text(workspace_tab_id(id), "Needs attention"));
     assert!(
-        hovered.contains("Sessions: 1 running, 1 needs attention, 1 idle"),
-        "the tooltip must count working, attention, and idle: {hovered}"
+        !hovered.contains("Sessions:"),
+        "the tooltip says only the most urgent status: {hovered}"
     );
     assert!(
         !hovered.contains(&path),
@@ -9471,13 +9331,19 @@ fn grok_tab_paints_working_attention_and_idle_dots_with_grok_build() {
         "status": "idle"
     }));
     std::thread::sleep(Duration::from_millis(1100));
+    // Off the tab, whose close glyph would hide the dot.
+    headless.render_events(vec![egui::Event::PointerMoved(egui::pos2(
+        4.0,
+        headless.height - 4.0,
+    ))]);
+    headless.advance(0.3);
     let ended = headless.render();
     let tab = headless.response(workspace_tab_id(id)).rect;
-    let ended_dots = tab_session_dots(&ended, tab);
-    assert_eq!(
-        ended_dots.len(),
-        2,
-        "session end removes that session's dot and inventory must not put it back"
+    assert_status_dot(
+        &ended,
+        tab,
+        made_app::theme::ACCENT,
+        "session end removes that session and inventory must not put it back",
     );
     assert!(
         text_rects(&ended, "Grok Build", 55.0)
@@ -9485,17 +9351,6 @@ fn grok_tab_paints_working_attention_and_idle_dots_with_grok_build() {
             .any(|rect| tab.contains_rect(*rect)),
         "a tab that still has Grok sessions stays labeled Grok Build"
     );
-    assert_session_dot_color(
-        &ended_dots[0],
-        made_app::theme::ACCENT,
-        "work stays working",
-    );
-    assert_session_dot_color(
-        &ended_dots[1],
-        made_app::theme::TEXT_TERTIARY,
-        "idle stays idle",
-    );
-
     append_grok_hook(&json!({
         "sessionId": "idle",
         "cwd": "/tmp/made-grok-missing",
@@ -9504,17 +9359,11 @@ fn grok_tab_paints_working_attention_and_idle_dots_with_grok_build() {
     }));
     let parallel = headless.render();
     let tab = headless.response(workspace_tab_id(id)).rect;
-    let parallel_dots = tab_session_dots(&parallel, tab);
-    assert_eq!(parallel_dots.len(), 2);
-    assert_session_dot_color(
-        &parallel_dots[0],
-        made_app::theme::ACCENT,
-        "another session's event must not change the working dot",
-    );
-    assert_session_dot_color(
-        &parallel_dots[1],
+    assert_status_dot(
+        &parallel,
+        tab,
         made_app::theme::WARNING,
-        "only the idle session becomes attention",
+        "the idle session failed",
     );
 
     append_grok_hook(&json!({
@@ -9773,13 +9622,11 @@ fn an_opencode_tab_keeps_its_dots_and_root_when_grok_events_arrive() {
     headless.render();
     let output = headless.render();
     let tab = headless.response(workspace_tab_id(id)).rect;
-    let dots = tab_session_dots(&output, tab);
-    assert_eq!(dots.len(), 2, "OpenCode dots must ignore Grok events");
-    assert_session_dot_color(&dots[0], made_app::theme::ACCENT, "the OpenCode busy dot");
-    assert_session_dot_color(
-        &dots[1],
-        made_app::theme::TEXT_TERTIARY,
-        "the OpenCode idle dot",
+    assert_status_dot(
+        &output,
+        tab,
+        made_app::theme::ACCENT,
+        "OpenCode ignores Grok events",
     );
     assert!(
         text_rects(&output, "Session 0", 55.0)
@@ -13568,7 +13415,7 @@ fn protocol_status_paints_one_busy_dot_with_the_window_title_tooltip() {
     );
     let hovered = fixture.hover_tab("Refactor parser");
     assert!(
-        hovered.contains("Refactor parser — Sessions: 1 running"),
+        hovered.contains("Refactor parser — Running"),
         "tooltip is the window title and the summary: {hovered}"
     );
     assert!(
@@ -13580,7 +13427,7 @@ fn protocol_status_paints_one_busy_dot_with_the_window_title_tooltip() {
     assert_eq!(role, egui::Role::Tab);
     assert_eq!(
         name.as_deref(),
-        Some("Claude Code — Refactor parser — Sessions: 1 running")
+        Some("Claude Code — Refactor parser — Running")
     );
 }
 
@@ -13671,15 +13518,15 @@ fn hook_only_dots_go_busy_then_attention_and_ignore_the_glyph_title() {
     );
     let hovered = fixture.hover_tab("Claude Code");
     assert!(
-        hovered.contains("Claude Code — Sessions: 1 needs attention"),
+        hovered.contains("Claude Code — Needs attention"),
         "the window title is ignored without a protocol status: {hovered}"
     );
     assert!(!hovered.contains("Refactor parser"), "{hovered}");
 
     // A renamed session title arrives with the next prompt.
     fixture.hook(&cwd, "UserPromptSubmit", "working", "foo");
-    let hovered = fixture.hover_tab("foo — Sessions");
-    assert!(hovered.contains("foo — Sessions: 1 running"), "{hovered}");
+    let hovered = fixture.hover_tab("foo — Running");
+    assert!(hovered.contains("foo — Running"), "{hovered}");
 }
 
 #[cfg(target_os = "linux")]
@@ -13693,9 +13540,9 @@ fn empty_and_hostile_window_titles_fall_back_or_are_sanitized() {
     fixture.emit(b"\x1b]0;\x07");
     fixture.emit(CLAUDE_ESC_WORKING);
     fixture.labeled("Claude Code");
-    let hovered = fixture.hover_tab("Sessions: 1 running");
+    let hovered = fixture.hover_tab("Running");
     assert!(
-        hovered.contains("Claude Code — Sessions: 1 running"),
+        hovered.contains("Claude Code — Running"),
         "an empty window title falls back: {hovered}"
     );
 
@@ -13765,7 +13612,12 @@ fn claude_code_takes_over_a_grok_tab_and_hands_it_back() {
     ]);
     let output = fixture.labeled("Grok Build");
     let tab = fixture.tab();
-    assert_eq!(tab_session_dots(&output, tab).len(), 2, "two Grok dots");
+    assert_status_dot(
+        &output,
+        tab,
+        made_app::theme::TEXT_TERTIARY,
+        "two idle Grok sessions",
+    );
 
     fixture.emit(CLAUDE_ESC_WORKING);
     let output = fixture.labeled("Claude Code");
@@ -13773,7 +13625,7 @@ fn claude_code_takes_over_a_grok_tab_and_hands_it_back() {
     assert_eq!(
         tab_session_dots(&output, tab).len(),
         1,
-        "only Claude Code dots while it is present"
+        "only the Claude Code dot while it is present"
     );
     assert!(
         text_rects(&output, "Grok Build", 55.0)
@@ -13787,8 +13639,8 @@ fn claude_code_takes_over_a_grok_tab_and_hands_it_back() {
     let tab = fixture.tab();
     assert_eq!(
         tab_session_dots(&output, tab).len(),
-        2,
-        "the Grok dots return after Claude Code ends"
+        1,
+        "the Grok dot returns after Claude Code ends"
     );
 }
 
@@ -13997,14 +13849,7 @@ fn assert_connected_opencode_tab(fixture: &mut ClaudeFixture, phase: &str) {
             .all(|rect| !tab.contains_rect(*rect)),
         "{phase}: the tab is not labeled Claude Code"
     );
-    let dots = tab_session_dots(&output, tab);
-    assert_eq!(dots.len(), 2, "{phase}: only the OpenCode dots");
-    assert_session_dot_color(&dots[0], made_app::theme::ACCENT, "the OpenCode busy dot");
-    assert_session_dot_color(
-        &dots[1],
-        made_app::theme::TEXT_TERTIARY,
-        "the OpenCode idle dot",
-    );
+    assert_status_dot(&output, tab, made_app::theme::ACCENT, "the OpenCode dot");
     let icon = painted_images(&output)
         .into_iter()
         .find(|image| {
@@ -15910,8 +15755,12 @@ fn tab_groups_a_group_tab_shows_the_focused_member_and_the_others_as_icons() {
     // The branded member's plain tab, before grouping.
     let plain = tab_rect(&headless, branded);
     let plain_output = headless.render();
-    let plain_dots = tab_session_dots(&plain_output, plain);
-    assert_eq!(plain_dots.len(), 3);
+    assert_status_dot(
+        &plain_output,
+        plain,
+        made_app::theme::WARNING,
+        "the plain tab",
+    );
 
     group_all(&mut headless.model, &[branded, shell, prod]);
     headless.render();
@@ -15924,15 +15773,12 @@ fn tab_groups_a_group_tab_shows_the_focused_member_and_the_others_as_icons() {
         body.width() >= plain.width() - 0.01 && body.height() == plain.height(),
         "the focused member's portion is at least its plain width: {body:?} vs {plain:?}"
     );
-    let dots = tab_session_dots(&output, body);
-    assert_eq!(
-        dots.len(),
-        3,
-        "its status dots stay at the plain right edge"
+    assert_status_dot(
+        &output,
+        body,
+        made_app::theme::WARNING,
+        "the focused portion",
     );
-    for (index, dot) in dots.iter().enumerate() {
-        assert!((dot.center - session_dot_center(body, index, 3)).length() < 0.75);
-    }
     assert!(
         text_rects(&output, "Busy", 55.0)
             .iter()
@@ -16012,15 +15858,15 @@ fn tab_groups_hovering_a_member_icon_shows_the_full_tooltip() {
     let output = headless.hover_until_text(group_member_icon_id(branded), "SSH:");
     let text = output_text(&output);
     let first = text.find("Busy").expect("the label");
-    let sessions = text.find("Sessions: 1 running").expect("the summary");
+    let sessions = text.find("Needs attention").expect("the status");
     let host = text
         .find("SSH: work (work.example.org)")
         .expect("the host line");
     assert!(first < sessions && sessions < host, "line order: {text}");
     assert_eq!(
-        text.matches("Sessions: 1 running").count(),
+        text.matches("Needs attention").count(),
         1,
-        "the summary is not repeated: {text}"
+        "the status is not repeated: {text}"
     );
     let prod_text =
         output_text(&headless.hover_until_text(group_member_icon_id(prod), "SSH: prod"));
@@ -19248,9 +19094,8 @@ fn tab_groups_focusing_a_member_swaps_member_order() {
     assert_eq!(headless.model.active_workspace_id(), Some(b));
 }
 
-/// A group whose members differ a lot in label width and in session dots:
-/// short and long local labels, and a remote member with three session dots
-/// (and the only SSH badge).
+/// A group whose members differ a lot in label width: short and long local
+/// labels, and a remote member with sessions (and the only SSH badge).
 fn uneven_group() -> (tempfile::TempDir, Headless, [WorkspaceId; 3]) {
     let temp = tempfile::tempdir().unwrap();
     let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());

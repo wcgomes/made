@@ -3305,23 +3305,14 @@ const WORKSPACE_TAB_RIGHT_EDGE_ALLOWANCE: f32 = 14.0;
 /// Fixed text growth kept beyond the old layout after the icon slot and
 /// right-edge allowance.
 const WORKSPACE_TAB_TEXT_GROWTH: f32 = 12.0;
-/// Corner inset for the right-aligned session status dots.
+/// Corner inset of the status dot.
 const WORKSPACE_TAB_STATUS_CORNER_INSET: f32 = 10.0;
-/// Session status dot radius for a 4px diameter.
+/// Status dot radius for a 4px diameter.
 const WORKSPACE_TAB_STATUS_DOT_RADIUS: f32 = 2.0;
-/// Gap between session status dots.
-const WORKSPACE_TAB_STATUS_DOT_GAP: f32 = 3.0;
-/// Gap kept between the dot row and the label.
-const WORKSPACE_TAB_STATUS_LABEL_GAP: f32 = 8.0;
-/// Maximum number of session status dots shown on one tab.
-const WORKSPACE_TAB_MAX_SESSION_DOTS: usize = 8;
-/// Existing right padding: close target plus its retained allowance.
-const WORKSPACE_TAB_RIGHT_PADDING: f32 =
-    WORKSPACE_TAB_CLOSE_SLOT + WORKSPACE_TAB_RIGHT_EDGE_ALLOWANCE;
 /// Gentle busy pulse: 1.8s period and a 0.35 minimum opacity.
 const WORKSPACE_TAB_BUSY_PULSE_PERIOD: f64 = 1.8;
 const WORKSPACE_TAB_BUSY_PULSE_MIN: f32 = 0.35;
-/// Crossfade time between session dots and the close glyph.
+/// Crossfade time between the status dot and the close glyph.
 const WORKSPACE_TAB_CLOSE_FADE_TIME: f32 = 0.15;
 
 fn fade_color(color: Color32, opacity: f32) -> Color32 {
@@ -3345,33 +3336,9 @@ fn workspace_busy_status_alpha(time: f64) -> u8 {
     (opacity * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
-fn workspace_tab_visible_session_count(sessions: &[SessionActivity]) -> usize {
-    sessions.len().min(WORKSPACE_TAB_MAX_SESSION_DOTS)
-}
-
-fn workspace_tab_dot_row_width(session_count: usize) -> f32 {
-    let shown = session_count.min(WORKSPACE_TAB_MAX_SESSION_DOTS);
-    if shown == 0 {
-        0.0
-    } else {
-        shown as f32 * WORKSPACE_TAB_STATUS_DOT_RADIUS * 2.0
-            + (shown - 1) as f32 * WORKSPACE_TAB_STATUS_DOT_GAP
-    }
-}
-
-/// Extra right-side room needed once the session dots outgrow the existing
-/// close-target padding. Zero up to three dots.
-fn workspace_tab_dot_excess(session_count: usize) -> f32 {
-    let row_width = workspace_tab_dot_row_width(session_count);
-    if row_width == 0.0 {
-        return 0.0;
-    }
-    (WORKSPACE_TAB_STATUS_CORNER_INSET + row_width + WORKSPACE_TAB_STATUS_LABEL_GAP
-        - WORKSPACE_TAB_RIGHT_PADDING)
-        .max(0.0)
-}
-
-fn workspace_tab_base_width(label: &str, layout: &Layout) -> f32 {
+/// A tab's width before the strip runs short. The status dot fits the room every
+/// tab keeps for its close target, so it adds none.
+fn workspace_tab_width(label: &str, layout: &Layout) -> f32 {
     let chars = label.chars().count() as f32;
     (chars * 6.2
         + 38.0
@@ -3379,27 +3346,23 @@ fn workspace_tab_base_width(label: &str, layout: &Layout) -> f32 {
         + WORKSPACE_TAB_RIGHT_EDGE_ALLOWANCE
         + WORKSPACE_TAB_TEXT_GROWTH)
         .clamp(
-            if layout.compact { 84.0 } else { 96.0 },
+            workspace_tab_min_width(layout),
             if layout.compact { 230.0 } else { 280.0 },
         )
 }
 
-fn workspace_tab_width(label: &str, layout: &Layout, session_count: usize) -> f32 {
-    workspace_tab_base_width(label, layout) + workspace_tab_dot_excess(session_count)
+/// The narrowest a tab gets.
+fn workspace_tab_min_width(layout: &Layout) -> f32 {
+    if layout.compact {
+        84.0
+    } else {
+        96.0
+    }
 }
 
-/// The narrowest a tab gets: the minimum label width of the layout, plus the
-/// room its session dots need.
-fn workspace_tab_min_width(layout: &Layout, session_count: usize) -> f32 {
-    (if layout.compact { 84.0 } else { 96.0 }) + workspace_tab_dot_excess(session_count)
-}
-
-/// Text width left after the close slot, right-edge allowance, icon slot, and
-/// any extra room reserved for the session dot row. The label area itself
-/// stays unchanged as dots appear, so the row never overlaps it.
-fn workspace_tab_label_width(width: f32, session_count: usize) -> f32 {
-    let base_width = width - workspace_tab_dot_excess(session_count);
-    (base_width
+/// Text width left after the close slot, right-edge allowance and icon slot.
+fn workspace_tab_label_width(width: f32) -> f32 {
+    (width
         - WORKSPACE_TAB_INSET
         - WORKSPACE_TAB_CLOSE_SLOT
         - WORKSPACE_TAB_RIGHT_EDGE_ALLOWANCE
@@ -3407,39 +3370,18 @@ fn workspace_tab_label_width(width: f32, session_count: usize) -> f32 {
         .max(8.0)
 }
 
-/// Non-color summary across all open sessions. Counts include sessions beyond
-/// the eight-dot visual cap.
-fn sessions_summary(sessions: &[SessionActivity]) -> Option<String> {
-    if sessions.is_empty() {
-        return None;
+/// What a status dot says in words.
+pub(crate) fn status_word(activity: SessionActivity) -> &'static str {
+    match activity {
+        SessionActivity::Attention => "Needs attention",
+        SessionActivity::Busy => "Running",
+        SessionActivity::Idle => "Idle",
     }
-    let busy = sessions
-        .iter()
-        .filter(|activity| **activity == SessionActivity::Busy)
-        .count();
-    let attention = sessions
-        .iter()
-        .filter(|activity| **activity == SessionActivity::Attention)
-        .count();
-    let idle = sessions
-        .iter()
-        .filter(|activity| **activity == SessionActivity::Idle)
-        .count();
-    let mut parts = Vec::new();
-    if busy > 0 {
-        parts.push(format!("{busy} running"));
-    }
-    if attention > 0 {
-        parts.push(if attention == 1 {
-            "1 needs attention".to_owned()
-        } else {
-            format!("{attention} need attention")
-        });
-    }
-    if idle > 0 {
-        parts.push(format!("{idle} idle"));
-    }
-    Some(format!("Sessions: {}", parts.join(", ")))
+}
+
+/// The word for the most urgent of a tab's sessions.
+fn sessions_status_word(sessions: &[SessionActivity]) -> Option<&'static str> {
+    most_urgent_status(sessions).map(status_word)
 }
 
 /// The vendored icon of a mark name, resolved once per name.
@@ -3472,18 +3414,18 @@ pub(crate) fn mark_leading(mark: Mark) -> theme::MenuLeading {
     }
 }
 
-/// Accessible tab name, including the non-color session summary when present.
-fn workspace_tab_accessible_label(label: &str, summary: Option<&str>) -> String {
+/// Accessible tab name, including the status in words when present.
+fn workspace_tab_accessible_label(label: &str, status: Option<&str>) -> String {
     let label = sanitize_display(label, 300);
-    match summary {
-        Some(summary) => format!("{label} — {summary}"),
+    match status {
+        Some(status) => format!("{label} — {status}"),
         None => label,
     }
 }
 
 /// The accessible name of a tab: a branded tab names its program, then the
 /// session title its label shows; a shell tab names its label.
-fn workspace_tab_name(tab: &WorkspaceTabInfo, summary: Option<&str>) -> String {
+fn workspace_tab_name(tab: &WorkspaceTabInfo, status: Option<&str>) -> String {
     let label = match &tab.brand {
         Some(brand) => match &brand.shown {
             Some(title) => format!("{} — {title}", brand.entry.descriptor().label),
@@ -3495,7 +3437,7 @@ fn workspace_tab_name(tab: &WorkspaceTabInfo, summary: Option<&str>) -> String {
         Some(host) => format!("{label} on SSH host {}", sanitize_display(&host.name, 128)),
         None => label,
     };
-    workspace_tab_accessible_label(&label, summary)
+    workspace_tab_accessible_label(&label, status)
 }
 
 /// Choose bounded visible tab indices while keeping the active tab visible.
@@ -3602,9 +3544,9 @@ pub fn member_status_dot_center(icon_rect: egui::Rect) -> egui::Pos2 {
     egui::pos2(icon_rect.right() - 1.5, icon_rect.top() + 1.5)
 }
 
-/// Highest-priority activity across a collapsed member's sessions:
+/// The most urgent activity across a tab's sessions:
 /// `Attention` > `Busy` > `Idle`.
-fn member_icon_session_status(sessions: &[SessionActivity]) -> Option<SessionActivity> {
+fn most_urgent_status(sessions: &[SessionActivity]) -> Option<SessionActivity> {
     let mut best = None;
     for activity in sessions {
         match activity {
@@ -3618,43 +3560,39 @@ fn member_icon_session_status(sessions: &[SessionActivity]) -> Option<SessionAct
     best
 }
 
-/// Paint the summarized session/agent status dot with a cutout ring at the
-/// top-right corner of a collapsed member icon, without allocating extra width.
+/// Paint a status dot, `fade` opaque: running pulses, the others stand still.
+pub(crate) fn paint_status_dot(ui: &Ui, center: egui::Pos2, activity: SessionActivity, fade: f32) {
+    let color = match activity {
+        SessionActivity::Idle => theme::TEXT_TERTIARY,
+        SessionActivity::Attention => theme::WARNING,
+        SessionActivity::Busy => {
+            ui.request_repaint();
+            let alpha = workspace_busy_status_alpha(ui.input(|input| input.time));
+            fade_color(theme::ACCENT, f32::from(alpha) / 255.0)
+        }
+    };
+    ui.painter().circle_filled(
+        center,
+        WORKSPACE_TAB_STATUS_DOT_RADIUS,
+        fade_color(color, fade),
+    );
+}
+
+/// Paint a tab's status dot with a cutout ring at the top-right corner of a
+/// collapsed member icon, without allocating extra width.
 fn paint_member_icon_status_dot(
-    ui: &mut Ui,
+    ui: &Ui,
     icon_rect: egui::Rect,
     sessions: &[SessionActivity],
     cutout: Color32,
 ) {
-    let Some(activity) = member_icon_session_status(sessions) else {
+    let Some(activity) = most_urgent_status(sessions) else {
         return;
     };
     let center = member_status_dot_center(icon_rect);
     ui.painter()
         .circle_filled(center, WORKSPACE_TAB_STATUS_DOT_RADIUS + 1.0, cutout);
-    match activity {
-        SessionActivity::Idle => {
-            ui.painter().circle_filled(
-                center,
-                WORKSPACE_TAB_STATUS_DOT_RADIUS,
-                theme::TEXT_TERTIARY,
-            );
-        }
-        SessionActivity::Attention => {
-            ui.painter()
-                .circle_filled(center, WORKSPACE_TAB_STATUS_DOT_RADIUS, theme::WARNING);
-        }
-        SessionActivity::Busy => {
-            let [r, g, b, _] = theme::ACCENT.to_srgba_unmultiplied();
-            let alpha = workspace_busy_status_alpha(ui.input(|input| input.time));
-            ui.painter().circle_filled(
-                center,
-                WORKSPACE_TAB_STATUS_DOT_RADIUS,
-                Color32::from_rgba_unmultiplied(r, g, b, alpha),
-            );
-            ui.request_repaint();
-        }
-    }
+    paint_status_dot(ui, center, activity, 1.0);
 }
 
 /// The SSH host a workspace tab is bound to.
@@ -3841,16 +3779,16 @@ fn workspace_tab_info(id: WorkspaceId, workbench: &Workbench) -> WorkspaceTabInf
 }
 
 /// The content line of a workspace tab's tooltip, without any SSH host prefix.
-fn workspace_tab_tooltip_content(tab: &WorkspaceTabInfo, summary: Option<&str>) -> Option<String> {
+fn workspace_tab_tooltip_content(tab: &WorkspaceTabInfo, status: Option<&str>) -> Option<String> {
     match &tab.brand {
         Some(TabBrand {
             title: Some(title), ..
-        }) => Some(match summary {
-            Some(summary) => format!("{title} — {summary}"),
+        }) => Some(match status {
+            Some(status) => format!("{title} — {status}"),
             None => title.clone(),
         }),
-        Some(_) => summary.map(str::to_owned),
-        None if !tab.sessions.is_empty() => summary.map(str::to_owned),
+        Some(_) => status.map(str::to_owned),
+        None if !tab.sessions.is_empty() => status.map(str::to_owned),
         None => Some(match &tab.remote_path {
             Some(path) => sanitize_display(path, 900),
             None => sanitize_display(&tab.path.display().to_string(), 900),
@@ -3858,11 +3796,11 @@ fn workspace_tab_tooltip_content(tab: &WorkspaceTabInfo, summary: Option<&str>) 
     }
 }
 
-/// The tooltip of a workspace tab: a branded tab names its session and the
-/// sessions' summary and never the path; an unbranded tab with sessions shows
-/// the summary, and one without shows its path.
-fn workspace_tab_tooltip(tab: &WorkspaceTabInfo, summary: Option<&str>) -> Option<String> {
-    let content = workspace_tab_tooltip_content(tab, summary);
+/// The tooltip of a workspace tab: a branded tab names its session and
+/// its status and never the path; an unbranded tab with sessions shows the
+/// status, and one without shows its path.
+fn workspace_tab_tooltip(tab: &WorkspaceTabInfo, status: Option<&str>) -> Option<String> {
+    let content = workspace_tab_tooltip_content(tab, status);
     // An SSH tab names its host first.
     match &tab.ssh {
         Some(host) => {
@@ -3912,9 +3850,9 @@ fn append_ssh_tooltip_header(job: &mut egui::text::LayoutJob, ctx: &egui::Contex
 fn workspace_tab_tooltip_job(
     ctx: &egui::Context,
     tab: &WorkspaceTabInfo,
-    summary: Option<&str>,
+    status: Option<&str>,
 ) -> Option<egui::text::LayoutJob> {
-    let content = workspace_tab_tooltip_content(tab, summary);
+    let content = workspace_tab_tooltip_content(tab, status);
     let regular = FontId::proportional(12.0);
     match &tab.ssh {
         Some(host) => {
@@ -3948,8 +3886,8 @@ pub struct TabSummary {
     pub label: String,
     /// The mark painted in the tab, or `None` for the terminal glyph.
     pub mark: Option<Mark>,
-    /// Session status dots.
-    pub dots: Vec<SessionActivity>,
+    /// The status dot.
+    pub dot: Option<SessionActivity>,
     /// Tooltip, or `None` when the tab has none.
     pub tooltip: Option<String>,
     /// Accessible name of the tab.
@@ -3983,15 +3921,15 @@ pub fn workspace_tab_summaries(model: &AppModel) -> Vec<TabSummary> {
         .filter_map(|(member, group, focused)| {
             let id = member.workspace();
             let tab = workspace_tab_info(id, model.workspace(id)?);
-            let summary = sessions_summary(&tab.sessions);
-            let (mark, tooltip, accessible_name, dots, label) = match member {
+            let status = sessions_status_word(&tab.sessions);
+            let (mark, tooltip, accessible_name, dot, label) = match member {
                 TabMember::Workspace(_) => (
                     tab.brand
                         .as_ref()
                         .map(|brand| brand.entry.descriptor().mark),
-                    workspace_tab_tooltip(&tab, summary.as_deref()),
-                    workspace_tab_name(&tab, summary.as_deref()),
-                    tab.sessions.clone(),
+                    workspace_tab_tooltip(&tab, status),
+                    workspace_tab_name(&tab, status),
+                    most_urgent_status(&tab.sessions),
                     tab.label.clone(),
                 ),
                 TabMember::File(_) => {
@@ -4001,7 +3939,7 @@ pub fn workspace_tab_summaries(model: &AppModel) -> Vec<TabSummary> {
                         None,
                         Some(tooltip),
                         file_member_accessible_name(file, tab.ssh.as_ref()),
-                        Vec::new(),
+                        None,
                         file.label.clone(),
                     )
                 }
@@ -4015,7 +3953,7 @@ pub fn workspace_tab_summaries(model: &AppModel) -> Vec<TabSummary> {
                 tooltip,
                 accessible_name,
                 ssh_badge: tab.ssh.as_ref().map(|host| host.state),
-                dots,
+                dot,
                 label,
             })
         })
@@ -5162,17 +5100,17 @@ impl SlotPlan {
         // The focused portion fits the widest member, so a swap never
         // changes the slot's width or shifts its icon cells.
         let plain_of = |member: TabMember, tab: &WorkspaceTabInfo| match member {
-            TabMember::Workspace(_) => workspace_tab_width(&tab.label, layout, tab.sessions.len()),
+            TabMember::Workspace(_) => workspace_tab_width(&tab.label, layout),
             TabMember::File(_) => tab
                 .file_member
                 .as_ref()
-                .map_or(0.0, |file| workspace_tab_width(&file.label, layout, 0)),
+                .map_or(0.0, |file| workspace_tab_width(&file.label, layout)),
         };
         let plain_min_of = |member: TabMember, tab: &WorkspaceTabInfo| match member {
-            TabMember::Workspace(_) => workspace_tab_min_width(layout, tab.sessions.len()),
+            TabMember::Workspace(_) => workspace_tab_min_width(layout),
             TabMember::File(_) => {
                 if tab.file_member.is_some() {
-                    workspace_tab_min_width(layout, 0)
+                    workspace_tab_min_width(layout)
                 } else {
                     0.0
                 }
@@ -5751,11 +5689,11 @@ fn paint_ghost_icon(
 /// The plain-tab width of one member's presentation.
 fn member_plain_width(member: TabMember, tab: &WorkspaceTabInfo, layout: &Layout) -> f32 {
     match member {
-        TabMember::Workspace(_) => workspace_tab_width(&tab.label, layout, tab.sessions.len()),
+        TabMember::Workspace(_) => workspace_tab_width(&tab.label, layout),
         TabMember::File(_) => tab
             .file_member
             .as_ref()
-            .map_or(0.0, |file| workspace_tab_width(&file.label, layout, 0)),
+            .map_or(0.0, |file| workspace_tab_width(&file.label, layout)),
     }
 }
 
@@ -5830,7 +5768,7 @@ fn paint_drag_ghost(
     );
     paint_member_label(&ui, plain, face.member, face.tab, true, theme::TEXT_PRIMARY);
     if matches!(face.member, TabMember::Workspace(_)) {
-        paint_workspace_tab_session_dots(&mut ui, plain, &face.tab.sessions, 1.0);
+        paint_workspace_tab_status_dot(&ui, plain, &face.tab.sessions, 1.0);
     }
     let mut x = plain.right();
     for icon in &face.icons {
@@ -6166,21 +6104,14 @@ fn paint_file_tab_leading(
     }
 }
 
-/// Paint a tab's label text inside its plain portion with explicit session-dot count.
-fn paint_tab_label_text(
-    ui: &Ui,
-    plain: egui::Rect,
-    label: &str,
-    session_count: usize,
-    active: bool,
-    color: Color32,
-) {
+/// Paint a tab's label text inside its plain portion.
+fn paint_tab_label_text(ui: &Ui, plain: egui::Rect, label: &str, active: bool, color: Color32) {
     let font = FontId::proportional(if active {
         theme::TAB_SELECTED_FONT_SIZE
     } else {
         theme::TAB_FONT_SIZE
     });
-    let label_width = workspace_tab_label_width(plain.width(), session_count);
+    let label_width = workspace_tab_label_width(plain.width());
     let job = theme::ellipsized_job(sanitize_display(label, 80), font, color, label_width);
     let galley = ui.painter().layout_job(job);
     ui.painter().galley(
@@ -6302,10 +6233,10 @@ fn member_icon_ui(
     ui.set_clip_rect(outer_clip);
     let (accessible, tooltip) = match member {
         TabMember::Workspace(_) => {
-            let summary = sessions_summary(&tab.sessions);
+            let status = sessions_status_word(&tab.sessions);
             (
-                workspace_tab_name(tab, summary.as_deref()),
-                member_icon_tooltip_job(ui.ctx(), tab, summary.as_deref()),
+                workspace_tab_name(tab, status),
+                member_icon_tooltip_job(ui.ctx(), tab, status),
             )
         }
         TabMember::File(_) => match tab.file_member.as_ref() {
@@ -6314,10 +6245,10 @@ fn member_icon_ui(
                 file_member_tooltip_job(ui.ctx(), file, tab.ssh.as_ref()),
             ),
             None => {
-                let summary = sessions_summary(&tab.sessions);
+                let status = sessions_status_word(&tab.sessions);
                 (
-                    workspace_tab_name(tab, summary.as_deref()),
-                    member_icon_tooltip_job(ui.ctx(), tab, summary.as_deref()),
+                    workspace_tab_name(tab, status),
+                    member_icon_tooltip_job(ui.ctx(), tab, status),
                 )
             }
         },
@@ -6364,7 +6295,7 @@ fn paint_tab_label(
     active: bool,
     color: Color32,
 ) {
-    paint_tab_label_text(ui, plain, &tab.label, tab.sessions.len(), active, color);
+    paint_tab_label_text(ui, plain, &tab.label, active, color);
 }
 
 /// Paint one member's leading icon: its workspace program mark/terminal
@@ -6400,7 +6331,7 @@ fn paint_member_label(
     match member {
         TabMember::Workspace(_) => paint_tab_label(ui, plain, tab, active, color),
         TabMember::File(_) => match tab.file_member.as_ref() {
-            Some(file) => paint_tab_label_text(ui, plain, &file.label, 0, active, color),
+            Some(file) => paint_tab_label_text(ui, plain, &file.label, active, color),
             None => paint_tab_label(ui, plain, tab, active, color),
         },
     }
@@ -6564,12 +6495,12 @@ fn keyboard_activation(ui: &Ui, response: &egui::Response) -> bool {
         })
 }
 
-/// The tooltip of a member icon: the member's label, its session summary, then
-/// the lines its plain tab tooltip shows, without the summary again.
+/// The tooltip of a member icon: the member's label, its status, then
+/// the lines its plain tab tooltip shows, without the status again.
 fn member_icon_tooltip_job(
     ctx: &egui::Context,
     tab: &WorkspaceTabInfo,
-    summary: Option<&str>,
+    status: Option<&str>,
 ) -> egui::text::LayoutJob {
     let regular = FontId::proportional(12.0);
     let mut job = egui::text::LayoutJob::default();
@@ -6578,9 +6509,9 @@ fn member_icon_tooltip_job(
         0.0,
         egui::TextFormat::simple(regular.clone(), theme::TEXT_PRIMARY),
     );
-    if let Some(summary) = summary {
+    if let Some(status) = status {
         job.append(
-            &format!("\n{summary}"),
+            &format!("\n{status}"),
             0.0,
             egui::TextFormat::simple(regular.clone(), theme::TEXT_SECONDARY),
         );
@@ -6603,59 +6534,19 @@ fn member_icon_tooltip_job(
     job
 }
 
-fn paint_workspace_tab_session_dots(
-    ui: &mut Ui,
+/// Paint a tab's one status dot at its right end, `fade` opaque.
+fn paint_workspace_tab_status_dot(
+    ui: &Ui,
     tab: egui::Rect,
     sessions: &[SessionActivity],
     fade: f32,
 ) {
-    let shown = workspace_tab_visible_session_count(sessions);
-    if shown == 0 || fade <= 0.0 {
-        return;
-    }
-    let fade = fade.clamp(0.0, 1.0);
-    let busy_alpha = workspace_busy_status_alpha(ui.input(|input| input.time)) as f32 * fade;
-    let mut has_busy = false;
-    for (index, activity) in sessions.iter().take(shown).enumerate() {
-        let offset = (shown - 1 - index) as f32
-            * (WORKSPACE_TAB_STATUS_DOT_RADIUS * 2.0 + WORKSPACE_TAB_STATUS_DOT_GAP);
+    if let Some(activity) = most_urgent_status(sessions).filter(|_| fade > 0.0) {
         let center = egui::pos2(
-            tab.right() - WORKSPACE_TAB_STATUS_CORNER_INSET - offset,
+            tab.right() - WORKSPACE_TAB_STATUS_CORNER_INSET,
             tab.center().y,
         );
-        match activity {
-            SessionActivity::Idle => {
-                ui.painter().circle_filled(
-                    center,
-                    WORKSPACE_TAB_STATUS_DOT_RADIUS,
-                    fade_color(theme::TEXT_TERTIARY, fade),
-                );
-            }
-            SessionActivity::Attention => {
-                ui.painter().circle_filled(
-                    center,
-                    WORKSPACE_TAB_STATUS_DOT_RADIUS,
-                    fade_color(theme::WARNING, fade),
-                );
-            }
-            SessionActivity::Busy => {
-                has_busy = true;
-                let [r, g, b, _] = theme::ACCENT.to_srgba_unmultiplied();
-                ui.painter().circle_filled(
-                    center,
-                    WORKSPACE_TAB_STATUS_DOT_RADIUS,
-                    Color32::from_rgba_unmultiplied(
-                        r,
-                        g,
-                        b,
-                        busy_alpha.round().clamp(0.0, 255.0) as u8,
-                    ),
-                );
-            }
-        }
-    }
-    if has_busy {
-        ui.request_repaint();
+        paint_status_dot(ui, center, activity, fade);
     }
 }
 
@@ -6767,11 +6658,11 @@ fn workspace_tab_ui(
         stroke,
         StrokeKind::Inside,
     );
-    let session_summary = sessions_summary(&tab.sessions);
+    let status = sessions_status_word(&tab.sessions);
     response.widget_info(|| {
         let name = match focused_file {
             Some(file) => file_member_accessible_name(file, tab.ssh.as_ref()),
-            None => workspace_tab_name(tab, session_summary.as_deref()),
+            None => workspace_tab_name(tab, status),
         };
         egui::WidgetInfo::selected(egui::Role::Tab, true, active, name)
     });
@@ -6816,9 +6707,9 @@ fn workspace_tab_ui(
             paint_member_label(ui, plain, focused_member, tab, active, color);
         }
     }
-    let dots_fade = 1.0 - close_reveal;
-    if !file_focused && dots_fade > 0.0 {
-        paint_workspace_tab_session_dots(ui, plain, &tab.sessions, dots_fade);
+    let dot_fade = 1.0 - close_reveal;
+    if !file_focused && dot_fade > 0.0 {
+        paint_workspace_tab_status_dot(ui, plain, &tab.sessions, dot_fade);
     }
     if close_reveal > 0.0 {
         let close_color = if close_hovered {
@@ -6893,11 +6784,11 @@ fn workspace_tab_ui(
         theme::paint_inside_focus_ring(ui.painter(), close_rect.shrink(1.0), CornerRadius::same(4));
     }
     ui.set_opacity(outer_opacity);
-    // A branded tab omits the workspace path. With no sessions the summary is
-    // empty, so the tab has no parent tooltip.
+    // A branded tab omits the workspace path. With no sessions there is no
+    // status, so the tab has no parent tooltip.
     let tooltip = match focused_file {
         Some(file) => Some(file_member_tooltip_job(ui.ctx(), file, tab.ssh.as_ref())),
-        None => workspace_tab_tooltip_job(ui.ctx(), tab, session_summary.as_deref()),
+        None => workspace_tab_tooltip_job(ui.ctx(), tab, status),
     };
     let tab_response = if close_hovered {
         response
@@ -10411,52 +10302,19 @@ mod tests {
 
     #[test]
     fn workspace_tab_width_keeps_long_labels_wider_than_before() {
-        assert_eq!(workspace_tab_dot_excess(0), 0.0);
-        assert_eq!(workspace_tab_dot_excess(3), 0.0);
-        assert_eq!(workspace_tab_dot_excess(4), 3.0);
-        assert_eq!(workspace_tab_dot_excess(8), 31.0);
-        assert_eq!(
-            workspace_tab_dot_excess(9),
-            31.0,
-            "the eighth dot caps the width excess"
-        );
-
-        for (width, height, base_max, expected_max, old_label) in [
-            (720.0, 480.0, 230.0, 261.0, 114.0),
-            (1280.0, 800.0, 280.0, 311.0, 154.0),
-        ] {
+        for (width, height, max, old_label) in
+            [(720.0, 480.0, 230.0, 114.0), (1280.0, 800.0, 280.0, 154.0)]
+        {
             let layout = Layout::for_window(width, height);
             let long_label = "workspace-with-a-long-label-that-clamps";
-            assert!(
-                (workspace_tab_base_width(long_label, &layout) - base_max).abs() < f32::EPSILON,
-                "{width}px: long label base must clamp at exactly {base_max}"
-            );
-            let tab_width = workspace_tab_width(long_label, &layout, 8);
-            assert!(
-                (tab_width - expected_max).abs() < f32::EPSILON,
-                "{width}px: eight dots must clamp at exactly {expected_max}: {tab_width}"
-            );
-            let label_width = workspace_tab_label_width(tab_width, 8);
-            let base_label_width =
-                workspace_tab_label_width(workspace_tab_base_width(long_label, &layout), 0);
-            assert!(
-                (label_width - base_label_width).abs() < f32::EPSILON,
-                "{width}px: eight dots must not shrink the label area: {label_width} vs {base_label_width}"
-            );
-            assert!(
-                label_width - old_label >= 12.0 - f32::EPSILON,
-                "{width}px: eight dots must leave at least 12px more text: {label_width} vs {old_label}"
-            );
+            let tab_width = workspace_tab_width(long_label, &layout);
+            assert!((tab_width - max).abs() < f32::EPSILON, "{tab_width}");
+            assert!(workspace_tab_label_width(tab_width) - old_label >= 12.0 - f32::EPSILON);
 
             let typical_label = "typical-label";
-            let chars = typical_label.chars().count() as f32;
-            let typical_width = workspace_tab_width(typical_label, &layout, 8);
-            let old_typical_label = chars * 6.2 + 38.0 - 36.0;
-            let typical_label_width = workspace_tab_label_width(typical_width, 8);
-            assert!(
-                typical_label_width - old_typical_label >= 12.0 - f32::EPSILON,
-                "{width}px: a typical label must gain at least 12px of text: {typical_label_width} vs {old_typical_label}"
-            );
+            let old_typical_label = typical_label.chars().count() as f32 * 6.2 + 38.0 - 36.0;
+            let typical = workspace_tab_label_width(workspace_tab_width(typical_label, &layout));
+            assert!(typical - old_typical_label >= 12.0 - f32::EPSILON);
         }
     }
 
@@ -10481,58 +10339,18 @@ mod tests {
     }
 
     #[test]
-    fn workspace_tab_accessible_name_includes_session_summary() {
-        let busy = sessions_summary(&[SessionActivity::Busy, SessionActivity::Idle])
-            .expect("busy summary");
-        assert_eq!(busy, "Sessions: 1 running, 1 idle");
-
-        let attention = sessions_summary(&[
-            SessionActivity::Attention,
-            SessionActivity::Idle,
-            SessionActivity::Busy,
-        ])
-        .expect("attention summary");
-        assert_eq!(attention, "Sessions: 1 running, 1 needs attention, 1 idle");
+    fn a_tab_names_only_its_most_urgent_status() {
+        use SessionActivity::{Attention, Busy, Idle};
+        assert_eq!(sessions_status_word(&[]), None);
+        assert_eq!(sessions_status_word(&[Idle, Busy]), Some("Running"));
+        assert_eq!(sessions_status_word(&[Busy; 9]), Some("Running"));
+        let attention = sessions_status_word(&[Busy, Attention, Idle, Attention]);
+        assert_eq!(attention, Some("Needs attention"));
         assert_eq!(
-            sessions_summary(&[SessionActivity::Attention]),
-            Some("Sessions: 1 needs attention".to_owned())
-        );
-        assert_eq!(
-            sessions_summary(&[
-                SessionActivity::Attention,
-                SessionActivity::Attention,
-                SessionActivity::Busy,
-            ]),
-            Some("Sessions: 1 running, 2 need attention".to_owned())
-        );
-        assert_eq!(
-            sessions_summary(&[SessionActivity::Busy; 9]),
-            Some("Sessions: 9 running".to_owned()),
-            "the summary counts sessions beyond the eight painted dots"
-        );
-        assert_eq!(sessions_summary(&[]), None);
-
-        let accessible = workspace_tab_accessible_label("OpenCode", Some(&attention));
-        assert_eq!(accessible, format!("OpenCode — {attention}"));
-        assert!(
-            accessible.contains("OpenCode — Sessions: 1 running"),
-            "{accessible}"
-        );
-        assert!(
-            accessible.contains("1 needs attention"),
-            "attention summary missing: {accessible}"
+            workspace_tab_accessible_label("OpenCode", attention),
+            "OpenCode — Needs attention"
         );
         assert_eq!(workspace_tab_accessible_label("alpha", None), "alpha");
-        assert_eq!(
-            workspace_tab_accessible_label(GROK.descriptor().label, Some(&attention)),
-            format!("Grok Build — {attention}"),
-            "a branded Grok tab uses Grok Build and the same session summary"
-        );
-        assert_eq!(
-            workspace_tab_accessible_label("project-alpha", Some(&attention)),
-            format!("project-alpha — {attention}"),
-            "a tab with Grok closed keeps the folder name and the same session summary"
-        );
     }
 
     #[test]
@@ -11024,7 +10842,7 @@ mod tests {
         let tight_plan = SlotPlan::new(
             &group_view,
             &layout,
-            workspace_tab_min_width(&layout, 0) + 24.0,
+            workspace_tab_min_width(&layout) + 24.0,
         );
         assert!(tight_plan.shown < group_view.others.len());
 
@@ -11224,17 +11042,17 @@ mod tests {
 
     #[test]
     fn collapsed_member_icon_shows_top_right_status_dot_without_growing_width() {
-        assert_eq!(member_icon_session_status(&[]), None);
+        assert_eq!(most_urgent_status(&[]), None);
         assert_eq!(
-            member_icon_session_status(&[SessionActivity::Idle]),
+            most_urgent_status(&[SessionActivity::Idle]),
             Some(SessionActivity::Idle)
         );
         assert_eq!(
-            member_icon_session_status(&[SessionActivity::Idle, SessionActivity::Busy]),
+            most_urgent_status(&[SessionActivity::Idle, SessionActivity::Busy]),
             Some(SessionActivity::Busy)
         );
         assert_eq!(
-            member_icon_session_status(&[
+            most_urgent_status(&[
                 SessionActivity::Idle,
                 SessionActivity::Busy,
                 SessionActivity::Attention,
