@@ -86,7 +86,7 @@ All of them work from any folder and left the other session in place.
 - [x] 4b.1 OpenCode reader takes `session_v2` when it exists; test with both tables. (executor: main)
 - [x] 4b.2 No sessions side without an agent: `ui.rs`, `app.rs`, `recent_sessions.rs`; scenario `No agent on the host` in `ui_model.rs`. (executor: main)
 - [x] 4b.3 Deletion: `made_remote::sessions` (`delete_arguments`, `delete_session`), browse operations `BrowseSessionDelete`/`BrowseSessionDeleted`, client and companion on a thread of its own, `app.rs`, `recent_sessions_view.rs`; tests with stand-in programs only, never a real store. (executor: main)
-- [ ] 4b.4 `PRIVACY.md`, `README.md`, wiki; fresh review of 4b. (executor: main)
+- [x] 4b.4 `PRIVACY.md`, `README.md`, wiki; fresh review of 4b: two reviewers, then a re-review with every finding resolved. Accepted: a Claude Code deletion whose data folder cannot be changed at all is told as partly done; after leaving a server mid-deletion, the session can be opened for up to 60 seconds. Full suite: 4,618 passes, 3 failures, the SVG animation tests that also fail on main. (executor: main)
 
 ## 5. Delivery
 
