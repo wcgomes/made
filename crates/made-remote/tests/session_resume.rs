@@ -218,6 +218,20 @@ fn each_program_resumes_its_session_directly_in_its_folder() {
 }
 
 #[test]
+fn a_new_grok_tab_opens_on_a_conversation_in_its_folder() {
+    let host = Host::new(&["grok"]);
+    let identity = identity();
+    let mut first = open(&host, LaunchTarget::Grok);
+    if let Operation::Open { resume, .. } = &mut first {
+        *resume = None;
+    }
+    let tab = Tab::start(&host, &identity, first);
+    tab.until(|_| !host.starts().is_empty());
+    assert_eq!(host.starts(), [format!("{}|", host.work.display())]);
+    tab.close(&identity);
+}
+
+#[test]
 fn a_reattach_keeps_the_resumed_program_and_never_starts_it_again() {
     let host = Host::new(&["claude"]);
     let mut identity = identity();

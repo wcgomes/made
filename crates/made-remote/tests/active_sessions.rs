@@ -720,13 +720,15 @@ fn a_codex_server_that_refuses_a_question_is_no_failure() {
         });
         assert_eq!(host.sessions(Codex), []);
     }
-    // One that tells only which threads it has.
-    let host = Host::new();
-    let _server = CodexServer::serve(&host, |method, _| {
-        (!method.starts_with("thread/") || method == "thread/loaded/list")
-            .then(|| json!({"data": [uuid(1), "--all"]}))
-    });
-    assert_eq!(host.statuses(Codex), pairs(&[(&uuid(1), Open)]));
+    // One that tells only which threads it has, or fails to tell more.
+    for code in [-32601, -32603] {
+        let host = Host::new();
+        let _server = CodexServer::serve_with(&host, code, |method, _| {
+            (!method.starts_with("thread/") || method == "thread/loaded/list")
+                .then(|| json!({"data": [uuid(1), "--all"]}))
+        });
+        assert_eq!(host.statuses(Codex), pairs(&[(&uuid(1), Open)]));
+    }
 }
 
 /// It said nothing about what runs, so nothing is deleted on its word.

@@ -3681,6 +3681,16 @@ fn remote_tab_brand(
         None
     }
 }
+
+/// The programs of a remote tab that present from its server state.
+fn remote_tab_programs(workbench: &Workbench) -> Vec<(IntegrationRef, Presentation)> {
+    let grok = Presentation {
+        dots: workbench.remote_grok_activities(),
+        title: None,
+    };
+    let grok = (!grok.dots.is_empty()).then_some((crate::integrations::GROK, grok));
+    tab_brand(workbench).into_iter().chain(grok).collect()
+}
 // END remote-path
 
 /// The tab of one workspace.
@@ -3735,18 +3745,11 @@ fn tab_programs(workbench: &Workbench) -> Vec<(IntegrationRef, Presentation)> {
         .filter_map(|index| Some((list[index], workbench.presentation_of(index)?)))
         .collect();
     if workbench.is_remote() {
-        // BEGIN remote-path (AIA-02)
-        let grok = Presentation {
-            dots: workbench.remote_grok_activities(),
-            title: None,
-        };
-        let grok = (!grok.dots.is_empty()).then_some((crate::integrations::GROK, grok));
-        for (entry, presentation) in tab_brand(workbench).into_iter().chain(grok) {
+        for (entry, presentation) in remote_tab_programs(workbench) {
             if !found.iter().any(|(known, _)| *known == entry) {
                 found.push((entry, presentation));
             }
         }
-        // END remote-path
     }
     found
 }

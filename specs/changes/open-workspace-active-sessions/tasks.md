@@ -83,7 +83,7 @@ pub enum DeletionStart { Inactive, Background, TabClosed }
 
 ## Checkpoint
 - Review findings of 2026-12-23 resolved: other active sessions of a tab are counted across its programs and also when idle; an attached tab is remembered until its deletion ends; each program is asked and shown on its own, Local and SSH; a crashed listing blocks a deletion. Known limits: a Grok Build entry whose process identifier another process took over stays active; OpenCode costs two short runs per running session and round.
-- [ ] Every scenario of `spec.md` has a passing test; fmt, clippy and the full suite pass.
+- [x] Every scenario of `spec.md` has a passing test; fmt, clippy and the full suite pass.
 
 ## 5. Delivery
 - [ ] 5.1 `PRIVACY.md`, `README.md`, wiki; fresh review (security, data, performance, experience); `verify`; ask before `archive`. (executor: main)

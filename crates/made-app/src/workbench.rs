@@ -11488,6 +11488,23 @@ mod tests {
         }
     }
 
+    impl Workbench {
+        /// Have Grok sessions `ids` open in this tab, in that order.
+        pub(crate) fn hold_grok_sessions(&mut self, ids: &[&str]) {
+            let state =
+                crate::integrations::grok::tab_state_mut(self.integrations, &mut self.tab_states);
+            let session =
+                |(at, id): (usize, &&str)| crate::integrations::grok::tab::GrokLiveSession {
+                    id: (*id).to_owned(),
+                    cwd: PathBuf::from("/"),
+                    opened_at: format!("2024-01-01T00:00:0{at}Z"),
+                    activity: crate::session_map::SessionActivity::Idle,
+                    touched: Instant::now(),
+                };
+            *state.expect("Grok").sessions_mut() = ids.iter().enumerate().map(session).collect();
+        }
+    }
+
     #[test]
     fn a_tab_has_the_session_its_program_last_reported() {
         if crate::isolated_home::isolated(

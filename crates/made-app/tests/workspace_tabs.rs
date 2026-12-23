@@ -3267,7 +3267,7 @@ fn failed_plugin_install_still_starts_grok_and_records_hooks_unavailable() {
     loop {
         model.logic(&ctx);
         let text = std::fs::read_to_string(&launch_path).unwrap_or_default();
-        if text.lines().any(|line| line == "args:") {
+        if text.lines().filter(|line| *line == "args:").count() == 2 {
             break;
         }
         assert!(

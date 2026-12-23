@@ -46,7 +46,7 @@ pub(super) fn read(
         return Ok(ids.into_iter().map(untold).collect());
     }
 
-    let recent = server.ask("thread/list", json!({"limit": MAX_ACTIVE}))?;
+    let recent = server.ask_more("thread/list", json!({"limit": MAX_ACTIVE}))?;
     let recent = recent.as_ref().map(data).transpose()?.unwrap_or_default();
     let mut threads: HashMap<_, _> = recent
         .iter()
@@ -59,7 +59,7 @@ pub(super) fn read(
             continue;
         }
         // The list has the latest threads of the user's own sources only.
-        let answer = server.ask("thread/read", json!({"threadId": id}))?;
+        let answer = server.ask_more("thread/read", json!({"threadId": id}))?;
         match answer.as_ref().and_then(|answer| answer.get("thread")) {
             Some(thread) => found.extend(described(id, thread)),
             None => found.push(untold(id)),
@@ -173,9 +173,29 @@ impl Server {
     }
 
     /// The result of a request; `None` when the server refuses it as one it
-    /// does not take. Any other error says nothing about what runs. What else
-    /// the server sends meanwhile is dropped.
+    /// does not take. Any other error says nothing about what runs.
     fn ask(&mut self, method: &str, params: Value) -> Result<Option<Value>, SourceFailure> {
+        let mut answer = self.answer(method, params)?;
+        if let Some(result) = answer.get_mut("result") {
+            return Ok(Some(result.take()));
+        }
+        match answer.pointer("/error/code").and_then(Value::as_i64) {
+            // Invalid request, unknown method, invalid parameters.
+            Some(-32602..=-32600) => Ok(None),
+            _ => Err(SourceFailure::Unreadable),
+        }
+    }
+
+    /// The result of a request for more about threads known to be loaded;
+    /// `None` when the server gives none, for whatever reason.
+    fn ask_more(&mut self, method: &str, params: Value) -> Result<Option<Value>, SourceFailure> {
+        let mut answer = self.answer(method, params)?;
+        Ok(answer.get_mut("result").map(Value::take))
+    }
+
+    /// The answer to a request. What else the server sends meanwhile is
+    /// dropped.
+    fn answer(&mut self, method: &str, params: Value) -> Result<Value, SourceFailure> {
         self.request += 1;
         self.send(&json!({"id": self.request, "method": method, "params": params}))?;
         loop {
@@ -187,19 +207,11 @@ impl Server {
             let Message::Text(text) = message else {
                 continue;
             };
-            let mut message: Value =
+            let message: Value =
                 serde_json::from_str(&text).map_err(|_| SourceFailure::UnrecognizedFormat)?;
             // The server numbers its own requests, which have a method.
             if message.get("id") == Some(&json!(self.request)) && message.get("method").is_none() {
-                if let Some(result) = message.get_mut("result") {
-                    return Ok(Some(result.take()));
-                }
-                let code = message.pointer("/error/code").and_then(Value::as_i64);
-                return match code {
-                    // Invalid request, unknown method, invalid parameters.
-                    Some(-32602..=-32600) => Ok(None),
-                    _ => Err(SourceFailure::Unreadable),
-                };
+                return Ok(message);
             }
         }
     }

@@ -273,7 +273,7 @@ mod neutrality {
         ("app.rs", 909),
         ("diagnostics.rs", 228),
         ("tui.rs", 58),
-        ("ui.rs", 51),
+        ("ui.rs", 61),
         ("workbench.rs", 756),
     ];
 

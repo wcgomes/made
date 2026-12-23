@@ -7975,6 +7975,105 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_with_another_active_session_is_not_closed_for_a_deletion() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_tab_with_another_active_session_is_not_closed_for_a_deletion",
+        ) {
+            return;
+        }
+        let mut fixture = claude_server();
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let shell = crate::tui::TerminalTarget::Shell;
+        let mut workbench = Workbench::start(None, None, home, shell, Instant::now());
+        workbench.hold_grok_sessions(&["first", "last"]);
+        let screen = fixture.model.screen.take();
+        fixture
+            .model
+            .insert_workbench(workbench, WorkspaceSource::Picker);
+        fixture.model.screen = screen;
+        let key = SessionKey {
+            program: SessionProgram::Grok,
+            id: "last".into(),
+        };
+        let error = fixture
+            .model
+            .stop_and_delete(HostId::Local, key, None, true)
+            .unwrap_err();
+        assert!(error.contains("another session is active"), "{error}");
+        assert_eq!(fixture.model.workspaces.len(), 1);
+        assert!(!fixture.model.session_delete.is_busy());
+        let terminal = fixture.model.workspaces[0].1.terminal().unwrap();
+        assert!(terminal.is_running());
+    }
+
+    #[test]
+    fn a_server_is_not_asked_what_is_active_while_the_window_is_hidden() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_server_is_not_asked_what_is_active_while_the_window_is_hidden",
+        ) {
+            return;
+        }
+        let mut fixture = claude_server();
+        answer_sessions(&mut fixture, &server_sessions("On the server"));
+        answer_active(&mut fixture);
+        let asks = |operation: &BrowseOperation| {
+            matches!(operation, BrowseOperation::BrowseActiveSessions { .. })
+        };
+        for hidden in [true, false] {
+            let mut input = egui::RawInput::default();
+            let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            viewport.minimized = Some(hidden);
+            let mut output = fixture.ctx.run_ui(input, |_| {});
+            output.textures_delta.clear();
+            fixture.model.screen.as_mut().unwrap().server_active_due = Some(Instant::now());
+            fixture.sync();
+            assert_eq!(fixture.request(asks).is_none(), hidden);
+        }
+    }
+
+    #[test]
+    fn a_silent_program_of_a_server_holds_up_no_other() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_silent_program_of_a_server_holds_up_no_other",
+        ) {
+            return;
+        }
+        let mut fixture = Fixture::opened(None, Some("/srv"));
+        let id = fixture.id;
+        fixture.model.hold_ssh_claude_detection(id, true).unwrap();
+        let registry = fixture.model.ssh.as_mut().unwrap();
+        registry.record_antigravity_detection(id, true);
+        fixture.sync();
+        let silent = fixture.request(|operation| {
+            let program = SessionProgram::Antigravity;
+            *operation == BrowseOperation::BrowseActiveSessions { program }
+        });
+        assert!(silent.is_some());
+        let active = ActiveList {
+            now_ms: 1_000_000,
+            sessions: vec![made_remote::sessions::ActiveSession {
+                program: SessionProgram::Claude,
+                id: "session-1".into(),
+                attach: None,
+                background: false,
+                title: None,
+                directory: Some("/srv/app".into()),
+                directory_state: Some(made_remote::sessions::DirectoryState::Ready),
+                status: ActiveStatus::Running,
+                since_ms: None,
+            }],
+            failures: Vec::new(),
+        };
+        answer_active_with(&mut fixture, &active);
+        assert_eq!(fixture.model.screen_sessions().unwrap().active_len(), 1);
+        let asks = |operation: &BrowseOperation| {
+            matches!(operation, BrowseOperation::BrowseActiveSessions { .. })
+        };
+        fixture.model.screen.as_mut().unwrap().server_active_due = Some(Instant::now());
+        assert!(fixture.request(asks).is_none(), "the round has not ended");
+    }
+
+    #[test]
     fn a_servers_unchanged_answer_ends_what_a_refresh_allowed() {
         if crate::isolated_home::isolated(
             "app::tests::a_servers_unchanged_answer_ends_what_a_refresh_allowed",

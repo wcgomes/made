@@ -1033,6 +1033,9 @@ impl ActiveRounds {
         program: SessionProgram,
         mut list: ActiveList,
     ) -> Option<ActiveList> {
+        // An answer speaks for the program asked, whatever a server puts in it.
+        list.sessions.retain(|session| session.program == program);
+        list.failures.retain(|(of, _)| *of == program);
         let failed = !list.failures.is_empty();
         let keep = failed && !self.failed.contains(&program);
         if let Some(last) = &self.last {
@@ -1586,6 +1589,11 @@ mod tests {
         // Another program's answers leave it alone.
         let claude = SessionProgram::Claude;
         assert_eq!(rounds.settle(claude, report(Vec::new())), None);
+        assert_eq!(
+            rounds.settle(claude, answer.clone()),
+            None,
+            "it speaks for itself"
+        );
         let missing = rounds.settle(claude, no_answer(claude, NOW)).unwrap();
         assert_eq!((missing.sessions.len(), missing.failures.len()), (1, 1));
         assert!(rounds.settle(claude, report(Vec::new())).is_some());
