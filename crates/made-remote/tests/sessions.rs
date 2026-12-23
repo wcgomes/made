@@ -896,7 +896,9 @@ fn folders_are_listed_in_the_plain_form_the_protocol_takes() {
     let work = host.work();
     let store = host.codex();
     codex_thread(&store, "slash", 3, &format!("{work}/"));
-    codex_thread(&store, "double", 2, &format!("/{work}"));
+    // A second separator in the middle: a leading one is a server name on Windows.
+    let doubled = Path::new(&work).parent().unwrap().display();
+    codex_thread(&store, "double", 2, &format!("{doubled}//work"));
     codex_thread(&store, "parent", 1, &format!("{work}/../x"));
     codex_thread(&store, "escapes", 1, &format!("/{}", "\u{1}".repeat(4000)));
     let records = host.records(Codex);

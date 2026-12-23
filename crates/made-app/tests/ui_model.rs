@@ -2297,7 +2297,7 @@ fn workspace_tab_opencode_activity_updates_live_for_background_workspaces() {
     assert!(
         summary
             .tooltip
-            .starts_with("Session 0\nRunning · OpenCode\n/"),
+            .starts_with(&format!("Session 0\nRunning · OpenCode\n{alpha_path}")),
         "{}",
         summary.tooltip
     );
@@ -19887,7 +19887,8 @@ fn a_new_worktree_is_created_from_the_form_and_selected() {
         Some(expected.clone())
     );
     // A long path is shortened in its middle; its end stays readable.
-    assert!(output_text(&headless.render()).contains("made/feat-login"));
+    let end = Path::new("made").join("feat-login").display().to_string();
+    assert!(output_text(&headless.render()).contains(&end));
     headless.click(new_worktree_control_id("create"));
     until_git(&mut headless, |open| {
         open.worktrees().len() == 2 && open.worktree_selection() == Some(1)
@@ -20310,8 +20311,11 @@ mod recent_sessions {
         assert!(selection(&headless).unwrap() > 5);
         assert_eq!(headless.model.workspace_count(), 0);
         headless.press_key(egui::Key::Enter);
-        headless.pump_until(|model| model.workspace_count() == 1);
-        assert!(!headless.model.is_picker());
+        // Only Unix has a stand-in `opencode` to start.
+        if cfg!(unix) {
+            headless.pump_until(|model| model.workspace_count() == 1);
+            assert!(!headless.model.is_picker());
+        }
     }
 
     #[cfg(unix)]
@@ -20532,11 +20536,14 @@ mod recent_sessions {
             pointer_button(at, true),
             pointer_button(at, false),
         ]);
-        headless.pump_until(|model| model.workspace_count() > 0);
+        // Only Unix has a stand-in `opencode` to start.
+        if cfg!(unix) {
+            headless.pump_until(|model| model.workspace_count() > 0);
+        }
         for _ in 0..5 {
             headless.render();
         }
-        assert_eq!(headless.model.workspace_count(), 1);
+        assert_eq!(headless.model.workspace_count(), usize::from(cfg!(unix)));
     }
 
     #[test]
