@@ -18,7 +18,7 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 |---|---|---|---|
 | Claude Code 2.1.356 | `$CLAUDE_CONFIG_DIR` or `~/.claude`, `projects/<encoded folder>/<id>.jsonl` | last `custom-title.customTitle`, else last `ai-title.aiTitle`, else first non-meta user text; `cwd` and `gitBranch` on message lines (`cwd` was found up to 687 KB from the start); titles were within 34 KB of the end; a `relocated.relocatedCwd` line replaces `cwd`; `claude --resume <id>` finds a session from any folder | first message with `isSidechain: true`, files with no message, `entrypoint` starting `sdk-`; archived: `projects/<folder>/<id>/archived.json` with `archived: true`, unless a user message is newer than its `at` |
 | Codex 0.179.0 | `$CODEX_HOME` or `~/.codex`, `state_5.sqlite`, table `threads` | `id`, `name`, `title`, `preview`, `cwd`, `git_branch`, `created_at_ms`, `updated_at_ms`, `recency_at_ms` | `archived = 1`, `thread_source` other than `user`, `source` = `exec`; `title` can be the whole first prompt, so it is a label when equal to `first_user_message` (compared inside the query, never selected) |
-| OpenCode 2.6.7 | `$XDG_DATA_HOME` or `~/.local/share`, `opencode/opencode.db`, table `session` | `id`, `title`, `directory`, `time_created`, `time_updated` (ms); no branch | `parent_id` not null, `time_archived` not null |
+| OpenCode 2.6.7 | `$XDG_DATA_HOME` or `~/.local/share`, `opencode/opencode.db`, table `session_v2`; a database from before it has only `session`, which 2.x leaves behind unchanged after copying it | `id`, `title`, `directory`, `time_created`, `time_updated` (ms); no branch | `parent_id` not null, `time_archived` not null |
 | Grok Build 1.0.116 | `$GROK_HOME` or `~/.grok`, `sessions/<encoded folder>/<id>/summary.json` | `info.id`, `info.cwd`, `generated_title`, `session_summary`, `head_branch`, `created_at`, `updated_at`, `last_active_at` | `session_kind` = `subagent`, `subagent_resume` or `headless`; `num_messages` = 0; archived marker: its dashboard only drops the row and `/resume` still lists it, so none is expected |
 | Antigravity CLI 1.6.2 | `~/.gemini/antigravity-cli`, `conversation_summaries.db`, table `conversation_summaries` | `conversation_id`, `title`, `preview`, `workspace_uris` (JSON array of `file://` URIs), `last_modified_time`; no branch | `parent_conversation_id` not empty, `killed = 1`; archived: `annotations/<id>.pbtxt` has `archived:true` (small text file without conversation text) |
 
@@ -68,6 +68,25 @@ Database opening: `state_5.sqlite` was in WAL mode with no `-wal`/`-shm` beside 
 
 - [ ] `One merged list, newest first`, `Row text degrades cleanly`, `Loading, empty and partial failure`, `Compact layout switches sides`, `Keyboard only`, `Launch buttons fit half the card` and the modified `Open Workspace Screen` scenarios pass.
 - [ ] `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass. State: fmt and clippy pass; the last full suite had 4,530 passes and 4 failing tests. Three SVG animation tests (`media_view`, `rendered_images`) fail the same way on main at 3b4da31. `supervisor_idle` with a bound Claude spool fails intermittently (3 loop passes, limit 2), only with `grok` on `PATH`; it was seen on this branch and not on main, the supervisor code is unchanged, and one same binary both failed and passed.
+
+## Deletion facts (probed 2026-12-22 on synthetic stores in a scratch home)
+
+| Program | Deletion | Observed |
+|---|---|---|
+| Antigravity CLI 1.6.2 | `agy conversations clean --yes <id>` | without `--yes` it refuses when not interactive; unknown id exits 1 |
+| Claude Code | none; Agent SDK 0.3.356 `deleteSession` removes `projects/<folder>/<id>.jsonl`, then `projects/<folder>/<id>/` | read in its source and type notes |
+| Codex 0.179.0 | `codex delete --force <id>` | without `--force` it refuses when not interactive; unknown id exits 1 |
+| Grok Build 1.0.116 | `grok sessions delete <id>` | asks nothing; unknown id exits 0 |
+| OpenCode 2.6.7 | `opencode session delete <id>` | works through its background service, which it starts when none runs; unknown id exits 1 |
+
+All of them work from any folder and left the other session in place.
+
+## 4b. After the user's first trial
+
+- [x] 4b.1 OpenCode reader takes `session_v2` when it exists; test with both tables. (executor: main)
+- [x] 4b.2 No sessions side without an agent: `ui.rs`, `app.rs`, `recent_sessions.rs`; scenario `No agent on the host` in `ui_model.rs`. (executor: main)
+- [x] 4b.3 Deletion: `made_remote::sessions` (`delete_arguments`, `delete_session`), browse operations `BrowseSessionDelete`/`BrowseSessionDeleted`, client and companion on a thread of its own, `app.rs`, `recent_sessions_view.rs`; tests with stand-in programs only, never a real store. (executor: main)
+- [ ] 4b.4 `PRIVACY.md`, `README.md`, wiki; fresh review of 4b. (executor: main)
 
 ## 5. Delivery
 

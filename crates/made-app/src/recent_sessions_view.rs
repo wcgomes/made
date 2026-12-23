@@ -6,7 +6,10 @@ use eframe::egui::{
 };
 use jiff::tz::TimeZone;
 
-use crate::app::AppModel;
+use crate::app::{AppModel, SessionDelete};
+use crate::git_discard_view::{
+    armed_row_button, fade_row_glyph, row_button, row_button_reveal, RowButton,
+};
 use crate::recent_sessions::{age_text, now_ms, RecentSessions, SessionRow};
 use crate::theme::{self, IconGlyph, Layout, MenuLeading};
 use crate::ui::{mark_leading, middle_ellipsized, picker_control_id};
@@ -19,6 +22,8 @@ const QUIET_LINE: f32 = 30.0;
 const PART_GAP: f32 = 12.0;
 /// Most of a row's second line a branch takes.
 const BRANCH_SHARE: f32 = 0.4;
+/// Side of a row's buttons.
+const BUTTON: f32 = 24.0;
 /// Size of a row's second line.
 const DETAIL_SIZE: f32 = 10.5;
 
@@ -37,6 +42,17 @@ pub fn session_row_id(index: usize) -> egui::Id {
     egui::Id::unique(("made-session-row", index))
 }
 
+/// The trash button of the row at `index` of the filtered list.
+pub fn session_trash_id(index: usize) -> egui::Id {
+    egui::Id::unique(("made-session-trash", index))
+}
+
+/// A control of the deletion confirmation in a session row: `confirm` or
+/// `cancel`.
+pub fn session_confirm_id(action: &str) -> egui::Id {
+    egui::Id::unique(("made-session-confirm", action))
+}
+
 /// Height of one session row.
 pub fn session_row_height(compact: bool) -> f32 {
     if compact {
@@ -51,6 +67,10 @@ pub fn session_row_height(compact: bool) -> f32 {
 pub(crate) struct SessionsOutput {
     /// Open the session in this row.
     pub open: Option<usize>,
+    /// Ask whether to delete the session in this row.
+    pub ask_delete: Option<usize>,
+    /// The answer to that question.
+    pub answer_delete: Option<bool>,
     /// Escape was used by the filter and must not close the screen.
     pub escape_used: bool,
 }
@@ -67,11 +87,62 @@ pub(crate) fn sessions_side_ui(
 ) -> SessionsOutput {
     let mut output = SessionsOutput::default();
     let opening = model.screen_session_opening();
-    let Some(sessions) = model.screen_sessions_mut() else {
-        return output;
-    };
+    let host = model
+        .open_workspace()
+        .map(crate::open_workspace::OpenWorkspace::selected_host);
+    let mut delete = model
+        .session_delete()
+        .map(std::mem::take)
+        .unwrap_or_default();
+    if let Some(sessions) = model.screen_sessions_mut() {
+        let running = host.and_then(|host| {
+            (0..sessions.len()).find(|index| {
+                sessions
+                    .row(*index)
+                    .is_some_and(|row| delete.is_running(host, &row.key))
+            })
+        });
+        let rows = RowStates {
+            opening,
+            running,
+            delete: &mut delete,
+        };
+        side_ui(
+            sessions,
+            ui,
+            layout,
+            (rect, header),
+            alone,
+            rows,
+            &mut output,
+        );
+    }
+    if let Some(slot) = model.session_delete() {
+        *slot = delete;
+    }
+    output
+}
+
+/// What stands apart from the list and shows in its rows.
+struct RowStates<'a> {
+    /// The row whose session the server is checking.
+    opening: Option<usize>,
+    /// The row whose session is being deleted.
+    running: Option<usize>,
+    delete: &'a mut SessionDelete,
+}
+
+fn side_ui(
+    sessions: &mut RecentSessions,
+    ui: &mut Ui,
+    layout: &Layout,
+    (rect, header): (egui::Rect, f32),
+    alone: bool,
+    rows: RowStates<'_>,
+    output: &mut SessionsOutput,
+) {
     let (head, body) = rect.split_top_bottom_at_y(rect.top() + header);
-    header_ui(sessions, ui, layout, head, &mut output);
+    header_ui(sessions, ui, layout, head, output);
     ui.painter().line_segment(
         [
             egui::pos2(head.left(), head.bottom() - 0.5),
@@ -101,7 +172,7 @@ pub(crate) fn sessions_side_ui(
         };
         failure_ui(ui, line, pad_x, &text, &sessions.failure_reasons());
         if alone {
-            return output;
+            return;
         }
     }
     let inset = if layout.compact { 6.0 } else { 8.0 };
@@ -121,8 +192,7 @@ pub(crate) fn sessions_side_ui(
         let response = ui.interact(line, picker_control_id("sessions-state"), Sense::hover());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.clone()));
     }
-    list_ui(sessions, ui, layout, list, (alone, opening), &mut output);
-    output
+    list_ui(sessions, ui, layout, list, alone, rows, output);
 }
 
 fn side_padding(layout: &Layout) -> f32 {
@@ -295,7 +365,8 @@ fn list_ui(
     ui: &mut Ui,
     layout: &Layout,
     rect: egui::Rect,
-    (alone, opening): (bool, Option<usize>),
+    alone: bool,
+    states: RowStates<'_>,
     output: &mut SessionsOutput,
 ) {
     if sessions.is_empty() || rect.height() < 1.0 {
@@ -314,8 +385,10 @@ fn list_ui(
             },
         );
     });
+    // The selected row's trash must exist for Tab to reach it.
+    let keyboard_in_list = ui.memory(|memory| memory.has_focus(focus));
     let response = ui.interact(rect, focus, Sense::click());
-    if response.clicked() {
+    if std::mem::take(&mut states.delete.restore_focus) || response.clicked() {
         response.request_focus();
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::List, true, "Recent sessions"));
@@ -325,7 +398,7 @@ fn list_ui(
     }
     if response.has_focus() || (alone && ui.memory(|memory| memory.focused().is_none())) {
         let page = ((rect.height() / row_height) as isize - 1).max(1);
-        output.open = list_keys(sessions, ui, page);
+        list_keys(sessions, ui, page, output);
     }
 
     let truncated = sessions.truncated_text();
@@ -373,12 +446,24 @@ fn list_ui(
                 origin + egui::vec2(0.0, index as f32 * row_height),
                 egui::vec2(width, row_height),
             );
-            let age = if opening == Some(index) {
+            let opening = states.opening == Some(index);
+            let age = if opening {
                 "Opening…".to_owned()
             } else {
                 age_text(row.updated_ms, now, &zone)
             };
-            if row_ui(ui, at, index, row, &age, selection == Some(index)) {
+            let selected = selection == Some(index);
+            let state = RowView {
+                rect: at,
+                index,
+                row,
+                age: &age,
+                selected,
+                keyboard: selected && keyboard_in_list,
+                deletable: !opening && !states.delete.is_busy(),
+                running: states.running == Some(index),
+            };
+            if row_ui(ui, state, states.delete, output) {
                 clicked = Some(index);
             }
         }
@@ -400,9 +485,9 @@ fn list_ui(
     }
 }
 
-/// Move the selection with the list's keys. Returns the row Enter opens.
-fn list_keys(sessions: &mut RecentSessions, ui: &Ui, page: isize) -> Option<usize> {
-    let mut open = None;
+/// Move the selection with the list's keys, and take the row that Enter opens
+/// or Delete asks about.
+fn list_keys(sessions: &mut RecentSessions, ui: &Ui, page: isize, output: &mut SessionsOutput) {
     let events = ui.input(|input| input.events.clone());
     for event in events {
         let egui::Event::Key {
@@ -415,6 +500,11 @@ fn list_keys(sessions: &mut RecentSessions, ui: &Ui, page: isize) -> Option<usiz
         else {
             continue;
         };
+        let delete = (key == egui::Key::Delete && modifiers.is_none())
+            || (key == egui::Key::Backspace && modifiers.mac_cmd);
+        if delete && !repeat {
+            output.ask_delete = sessions.selection();
+        }
         if modifiers.any() {
             continue;
         }
@@ -425,25 +515,50 @@ fn list_keys(sessions: &mut RecentSessions, ui: &Ui, page: isize) -> Option<usiz
             egui::Key::PageUp => sessions.move_selection(-page),
             egui::Key::Home => sessions.select(0),
             egui::Key::End => sessions.select(usize::MAX),
-            egui::Key::Enter if !repeat => open = sessions.selection(),
+            egui::Key::Enter if !repeat => output.open = sessions.selection(),
             _ => {}
         }
     }
-    open
+}
+
+/// One row and how it stands.
+struct RowView<'a> {
+    rect: egui::Rect,
+    index: usize,
+    row: &'a SessionRow,
+    age: &'a str,
+    selected: bool,
+    /// It is selected and the list has the keyboard.
+    keyboard: bool,
+    /// Its session can be deleted now.
+    deletable: bool,
+    /// Its session is being deleted.
+    running: bool,
 }
 
 /// One session. Returns whether it was clicked.
 fn row_ui(
     ui: &mut Ui,
-    rect: egui::Rect,
-    index: usize,
-    row: &SessionRow,
-    age: &str,
-    selected: bool,
+    state: RowView<'_>,
+    delete: &mut SessionDelete,
+    output: &mut SessionsOutput,
 ) -> bool {
+    let RowView {
+        rect,
+        index,
+        row,
+        age,
+        selected,
+        ..
+    } = state;
     let response = ui.interact(rect, session_row_id(index), Sense::CLICK);
     let problem = row.problem();
-    let hovered = response.hovered();
+    let confirming = delete.is_confirming(&row.key);
+    // The buttons lie on the row and take its hover.
+    let pointed = ui
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|at| rect.contains(at) && ui.clip_rect().contains(at));
+    let hovered = response.hovered() || pointed || confirming;
     let fill = rect.shrink2(egui::vec2(4.0, 0.0));
     let color = if selected {
         theme::BG_SELECTED
@@ -454,8 +569,23 @@ fn row_ui(
     };
     ui.painter().rect_filled(fill, CornerRadius::same(6), color);
 
+    // The right end holds the age, the trash, the confirmation or the busy mark.
+    let slot = egui::Rect::from_center_size(
+        egui::pos2(fill.right() - 4.0 - BUTTON / 2.0, fill.center().y),
+        egui::Vec2::splat(BUTTON),
+    );
+    let check = slot.translate(egui::vec2(-BUTTON - 2.0, 0.0));
+    let show_trash = state.deletable
+        && !confirming
+        && (pointed
+            || state.keyboard
+            || ui.memory(|memory| memory.has_focus(session_trash_id(index))));
+    let buttons = egui::Id::unique(("made-session-buttons", &row.key));
+    let trash_reveal = row_button_reveal(ui, buttons.with("trash"), show_trash);
+    let confirm_reveal = row_button_reveal(ui, buttons.with("confirm"), confirming);
+
     let mut content = ui.new_child(UiBuilder::new().max_rect(fill));
-    if problem.is_some() {
+    if problem.is_some() && !confirming {
         content.multiply_opacity(theme::LAUNCH_DISABLED_OPACITY);
     }
     let mark = egui::Rect::from_center_size(
@@ -466,49 +596,146 @@ fn row_ui(
         egui::Image::from_bytes(uri, bytes).paint_at(&content, mark);
     }
     let left = mark.right() + 10.0;
-    let right = fill.right() - 10.0;
-    let title_y = fill.center().y - 8.0;
-    let detail_y = fill.center().y + 9.0;
-    let age = content.painter().layout_no_wrap(
-        age.to_owned(),
-        FontId::proportional(theme::META_SIZE),
-        theme::TEXT_TERTIARY,
-    );
-    let age_left = right - age.size().x;
-    content.painter().galley(
-        egui::pos2(age_left, title_y - age.size().y / 2.0),
-        age,
-        theme::TEXT_TERTIARY,
-    );
-    theme::paint_ellipsized_centered(
-        content.painter(),
-        left,
-        title_y,
-        row.title.as_str(),
-        FontId::proportional(13.0),
-        if selected || hovered {
-            theme::TEXT_PRIMARY
-        } else {
-            theme::TEXT_SECONDARY
-        },
-        (age_left - PART_GAP - left).max(1.0),
-    );
-    detail_ui(&content, left, right, detail_y, row);
+    if confirming {
+        // The question sits right beside its check and x.
+        let right = check.left() - 8.0;
+        let question = content.painter().layout_job(theme::ellipsized_job(
+            format!("Delete “{}”?", row.title),
+            FontId::proportional(theme::BODY_SIZE),
+            theme::TEXT_PRIMARY,
+            (right - left).max(1.0),
+        ));
+        content.painter().galley(
+            egui::pos2(
+                (right - question.size().x).max(left),
+                fill.center().y - question.size().y / 2.0,
+            ),
+            question,
+            theme::TEXT_PRIMARY,
+        );
+    } else {
+        let right = fill.right() - 10.0;
+        let title_y = fill.center().y - 8.0;
+        let covered = state.running || show_trash || trash_reveal > 0.0;
+        let age = content.painter().layout_no_wrap(
+            age.to_owned(),
+            FontId::proportional(theme::META_SIZE),
+            theme::TEXT_TERTIARY,
+        );
+        let age_left = right - age.size().x;
+        if !state.running && trash_reveal < 1.0 {
+            content.painter().galley_with_override_text_color(
+                egui::pos2(age_left, title_y - age.size().y / 2.0),
+                age,
+                theme::TEXT_TERTIARY.gamma_multiply(1.0 - trash_reveal),
+            );
+        }
+        theme::paint_ellipsized_centered(
+            content.painter(),
+            left,
+            title_y,
+            row.title.as_str(),
+            FontId::proportional(13.0),
+            if selected || hovered {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            },
+            // It ends before the trash too, so it never moves for it.
+            (age_left.min(slot.left()) - PART_GAP - left).max(1.0),
+        );
+        let detail_right = if covered { slot.left() - 8.0 } else { right };
+        detail_ui(&content, left, detail_right, fill.center().y + 9.0, row);
+    }
 
-    if hovered && problem.is_none() {
+    if response.hovered() && problem.is_none() && !confirming {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let clicked = response.clicked();
-    let description = row.description();
+    let clicked = response.clicked() && !confirming;
+    let description = if confirming {
+        format!(
+            "Permanently delete “{}” from {}. This cannot be undone.",
+            row.title,
+            row.tui.descriptor().label
+        )
+    } else {
+        row.description()
+    };
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::Button,
-            problem.is_none(),
+            problem.is_none() && !confirming,
             selected,
             description.clone(),
         )
     });
     response.on_hover_text(description);
+
+    if !show_trash {
+        fade_row_glyph(ui, slot, IconGlyph::Trash, trash_reveal);
+    }
+    if !confirming {
+        fade_row_glyph(ui, check, IconGlyph::Check, confirm_reveal);
+        fade_row_glyph(ui, slot, IconGlyph::Close, confirm_reveal);
+    }
+    if state.running {
+        egui::Spinner::new().color(theme::ACCENT).paint_at(
+            ui,
+            egui::Rect::from_center_size(slot.center(), egui::Vec2::splat(12.0)),
+        );
+    } else if confirming {
+        // Left to right, so Tab goes from check to x.
+        let confirmed = armed_row_button(
+            ui,
+            RowButton {
+                id: session_confirm_id("confirm"),
+                rect: check,
+                glyph: IconGlyph::Check,
+                name: "Confirm delete",
+                tooltip: None,
+                tone: theme::ACCENT,
+                enabled: true,
+                reveal: confirm_reveal,
+            },
+            &row.key,
+            &mut delete.arming,
+        );
+        let cancelled = row_button(
+            ui,
+            RowButton {
+                id: session_confirm_id("cancel"),
+                rect: slot,
+                glyph: IconGlyph::Close,
+                name: "Cancel",
+                tooltip: None,
+                tone: theme::ERROR,
+                enabled: true,
+                reveal: confirm_reveal,
+            },
+        );
+        if std::mem::take(&mut delete.focus_pending) {
+            ui.memory_mut(|memory| memory.request_focus(session_confirm_id("confirm")));
+        }
+        if confirmed || cancelled {
+            output.answer_delete = Some(confirmed);
+        }
+    } else if show_trash
+        && row_button(
+            ui,
+            RowButton {
+                id: session_trash_id(index),
+                rect: slot,
+                glyph: IconGlyph::Trash,
+                name: &format!("Delete session {}", row.title),
+                tooltip: Some("Delete session"),
+                tone: theme::ERROR,
+                enabled: true,
+                reveal: trash_reveal,
+            },
+        )
+    {
+        output.ask_delete = Some(index);
+    }
     clicked
 }
 

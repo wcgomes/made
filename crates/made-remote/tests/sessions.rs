@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use made_platform::Environment;
 use made_remote::sessions::{
-    read_sessions, read_sessions_within, DirectoryState, SessionList, SessionProgram,
-    SessionRecord, SourceFailure, MAX_SESSIONS, SOURCE_DEADLINE,
+    delete_session, read_sessions, read_sessions_within, DirectoryState, SessionDeletion,
+    SessionList, SessionProgram, SessionRecord, SourceFailure, MAX_SESSIONS, SOURCE_DEADLINE,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -220,7 +220,7 @@ fn codex_thread(store: &Connection, id: &str, minutes: i64, cwd: &str) {
 fn opencode_store(path: &Path) -> Connection {
     database(
         path,
-        "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT,
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT,
          time_created INTEGER, time_updated INTEGER, time_archived INTEGER);
          CREATE TABLE message (id TEXT PRIMARY KEY, data TEXT);",
     )
@@ -229,7 +229,7 @@ fn opencode_store(path: &Path) -> Connection {
 fn opencode_session(store: &Connection, id: &str, minutes: i64, directory: &str) {
     store
         .execute(
-            "INSERT INTO session (id, title, directory, time_created, time_updated)
+            "INSERT INTO session_v2 (id, title, directory, time_created, time_updated)
              VALUES (?1, 'OpenCode title', ?2, ?3, ?4)",
             params![id, directory, ms(0), ms(minutes)],
         )
@@ -535,7 +535,9 @@ fn grok_antigravity_and_opencode_title_precedence() {
 
     let store = host.opencode();
     opencode_session(&store, "one", 1, &host.work());
-    store.execute("UPDATE session SET title = ''", []).unwrap();
+    store
+        .execute("UPDATE session_v2 SET title = ''", [])
+        .unwrap();
     assert_eq!(host.title(OpenCode), None);
 }
 
@@ -703,6 +705,23 @@ fn codex_uses_the_update_time_without_a_recency() {
 }
 
 #[test]
+fn opencode_reads_the_old_table_only_without_the_new_one() {
+    let host = Host::new();
+    let store = host.opencode();
+    opencode_session(&store, "old", 1, &host.work());
+    store
+        .execute_batch("ALTER TABLE session_v2 RENAME TO session")
+        .unwrap();
+    assert_eq!(host.ids(OpenCode), ["old"]);
+    store
+        .execute_batch("CREATE TABLE session_v2 AS SELECT * FROM session WHERE false")
+        .unwrap();
+    assert_eq!(host.ids(OpenCode), [""; 0]);
+    opencode_session(&store, "new", 1, &host.work());
+    assert_eq!(host.ids(OpenCode), ["new"]);
+}
+
+#[test]
 fn opencode_leaves_out_child_and_archived_sessions() {
     let host = Host::new();
     let store = host.opencode();
@@ -711,8 +730,8 @@ fn opencode_leaves_out_child_and_archived_sessions() {
     }
     store
         .execute_batch(
-            "UPDATE session SET parent_id = 'kept' WHERE id = 'child';
-             UPDATE session SET time_archived = 1 WHERE id = 'archived';",
+            "UPDATE session_v2 SET parent_id = 'kept' WHERE id = 'child';
+             UPDATE session_v2 SET time_archived = 1 WHERE id = 'archived';",
         )
         .unwrap();
     assert_eq!(host.ids(OpenCode), ["kept"]);
@@ -992,7 +1011,7 @@ fn an_unknown_format_fails_that_program_alone() {
                 Grok => host.grok("one", 1, json!({})),
                 OpenCode if unknown => {
                     let path = host.home.join(".local/share/opencode/opencode.db");
-                    database(&path, "CREATE TABLE sessions_v2 (id TEXT)");
+                    database(&path, "CREATE TABLE session_v2 (id TEXT)");
                 }
                 OpenCode => opencode_session(&host.opencode(), "one", 1, &work),
                 Antigravity if unknown => {
@@ -1529,4 +1548,117 @@ fn conversations_never_surface_and_stores_stay_as_they_were() {
     assert!(text.contains("Safe label"));
     assert!(!text.contains(MARKER));
     assert!(!format!("{list:?}").contains(MARKER));
+}
+
+// Deleting.
+
+#[test]
+fn claude_deletes_one_conversation_and_its_folder_alone() {
+    let host = Host::new();
+    let work = host.work();
+    for id in ["gone", "kept"] {
+        host.claude(id, 1, &[user(&work, 1, "prompt", json!({}))]);
+        let data = host.claude_file(id).with_extension("").join("subagents");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("agent.jsonl"), "{}").unwrap();
+    }
+    // The same session under another project folder, as after a move.
+    let copy = host.claude_root().join("projects/-moved/gone.jsonl");
+    write_lines(&copy, 0, &[user(&work, 1, "prompt", json!({}))]);
+    fs::write(host.claude_root().join("projects/-moved/gone.txt"), "x").unwrap();
+    let mut expected = files(&host.home);
+    expected.retain(|path, _| {
+        *path != copy
+            && *path != host.claude_file("gone")
+            && !path.starts_with(host.claude_file("gone").with_extension(""))
+    });
+
+    let delete = |id: &str| delete_session(Claude, id, None, &host.environment());
+    assert_eq!(delete("gone"), SessionDeletion::Deleted);
+    assert_eq!(files(&host.home), expected);
+    assert!(!host.claude_file("gone").with_extension("").exists());
+    assert_eq!(host.ids(Claude), ["kept"]);
+
+    assert_eq!(delete("gone"), SessionDeletion::Failed, "nothing is left");
+    for id in HOSTILE_IDS {
+        assert_eq!(delete(id), SessionDeletion::Failed, "{id:?}");
+    }
+    assert_eq!(files(&host.home), expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deletion_never_follows_a_link() {
+    use std::os::unix::fs::symlink;
+    let host = Host::new();
+    let outside = host.root.join("outside");
+    fs::create_dir_all(outside.join("data")).unwrap();
+    for file in ["linked.jsonl", "file.jsonl", "data/keep"] {
+        fs::write(outside.join(file), "x").unwrap();
+    }
+    host.claude("folder", 1, &[user(&host.work(), 1, "p", json!({}))]);
+    let project = host.claude_root().join("projects");
+    symlink(outside.join("data"), project.join("-work/folder")).unwrap();
+    symlink(outside.join("file.jsonl"), project.join("-work/file.jsonl")).unwrap();
+    symlink(&outside, project.join("-linked")).unwrap();
+    let before = files(&outside);
+    let delete = |id: &str| delete_session(Claude, id, None, &host.environment());
+    assert_eq!(delete("linked"), SessionDeletion::Failed);
+    assert_eq!(delete("file"), SessionDeletion::Failed);
+    assert_eq!(delete("folder"), SessionDeletion::Deleted);
+    assert_eq!(files(&outside), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_other_programs_run_their_own_deletion() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = Host::new();
+    let program = host.root.join("program");
+    let script = |code: i32| {
+        // Reading ends at once: nothing is there to answer.
+        let text = format!(
+            "#!/bin/sh\ncat\necho \"$PWD|$#|$*|$GIVEN|$PATH\" >> \"$HOME/runs\"\necho {MARKER}\nexit {code}\n"
+        );
+        fs::write(&program, text).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script(0);
+    let mut environment = host.environment();
+    environment.set("PATH", "/usr/bin:/bin");
+    environment.set("GIVEN", "yes");
+    let cases = [
+        (Antigravity, "4|conversations clean --yes one"),
+        (Codex, "3|delete --force one"),
+        (Grok, "3|sessions delete one"),
+        (OpenCode, "3|session delete one"),
+    ];
+    let home = fs::canonicalize(&host.home).unwrap();
+    let mut expected = String::new();
+    for (each, arguments) in cases {
+        let outcome = delete_session(each, "one", Some(&program), &environment);
+        assert_eq!(outcome, SessionDeletion::Deleted, "{each:?}");
+        expected += &format!("{}|{arguments}|yes|/usr/bin:/bin\n", home.display());
+    }
+    for id in HOSTILE_IDS {
+        assert_eq!(
+            delete_session(Codex, id, Some(&program), &environment),
+            SessionDeletion::Failed
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(host.home.join("runs")).unwrap(),
+        expected
+    );
+    script(1);
+    assert_eq!(
+        delete_session(Codex, "one", Some(&program), &environment),
+        SessionDeletion::Failed
+    );
+    for missing in [None, Some(host.root.join("absent"))] {
+        assert_eq!(
+            delete_session(Codex, "one", missing.as_deref(), &environment),
+            SessionDeletion::ProgramMissing
+        );
+    }
 }

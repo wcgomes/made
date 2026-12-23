@@ -151,10 +151,6 @@ fn the_states_say_what_the_host_can_do() {
     for (availability, expected) in [
         (Availability::Detecting, "Looking for agents…"),
         (
-            Availability::NoAgents,
-            "No supported agent found on this host",
-        ),
-        (
             Availability::NotConnected,
             "Connect to this host to see its sessions",
         ),
@@ -172,7 +168,11 @@ fn the_states_say_what_the_host_can_do() {
         assert_eq!(text(&sessions), expected);
         assert!(sessions.take_read().is_none());
         assert!(!sessions.can_refresh());
+        assert!(sessions.is_offered());
     }
+    sessions.follow(HostId::Local, Availability::NoAgents);
+    assert!(!sessions.is_offered());
+    assert!(sessions.take_read().is_none());
     sessions.follow(HostId::Local, ready());
     assert_eq!(text(&sessions), "Loading sessions…");
     sessions.take_read();

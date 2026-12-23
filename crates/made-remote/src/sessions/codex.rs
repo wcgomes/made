@@ -26,7 +26,7 @@ pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure
         valid_id = valid_id("id"),
         listable = listable_directory("cwd"),
     );
-    let rows = read_database(context, &directory, "state_5.sqlite", &query, |row| {
+    let rows = read_database(context, &directory, "state_5.sqlite", &[&query], |row| {
         let mut title: Option<String> = row.get(2)?;
         let is_prompt = row.get::<_, Option<bool>>(3)?.unwrap_or(false);
         let prompt = if is_prompt { title.take() } else { None };

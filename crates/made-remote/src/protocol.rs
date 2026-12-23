@@ -2669,9 +2669,9 @@ pub enum ResumeCheck {
 /// The closed browse surface: directory listing, directory check, the existing
 /// read-only Git reads, the branch list of the New worktree form, the session
 /// list of the integrated programs (metadata only, as [`crate::sessions`]
-/// reads it), the check before one is resumed, the removal of a linked
-/// worktree the user confirmed and the addition of a worktree the user asked
-/// for. No other content read, watch, other write, terminal or upload verb
+/// reads it), the check before one is resumed, the deletion of a listed session
+/// the user confirmed, the removal of a linked worktree the user confirmed and
+/// the addition of a worktree the user asked for. No other content read, watch, other write, terminal or upload verb
 /// exists here, and no tab verb is accepted.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "data", deny_unknown_fields)]
@@ -2766,6 +2766,16 @@ pub enum BrowseOperation {
         path: RemotePath,
         result: ResumeCheck,
     },
+    /// Delete session `id` of `program`, which the user confirmed.
+    BrowseSessionDelete {
+        program: SessionProgram,
+        id: String,
+    },
+    BrowseSessionDeleted {
+        program: SessionProgram,
+        id: String,
+        outcome: crate::sessions::SessionDeletion,
+    },
     Error {
         code: ErrorCode,
     },
@@ -2820,6 +2830,11 @@ impl BrowseOperation {
             {
                 return Err(ProtocolError::Limit);
             }
+            Self::BrowseSessionDelete { id, .. } | Self::BrowseSessionDeleted { id, .. }
+                if !crate::sessions::valid_session_id(id) =>
+            {
+                return Err(ProtocolError::Identity);
+            }
             Self::BrowseWorktreeAdd { name, base, .. }
                 if name.len() > crate::git_branch::MAX_MESSAGE_CHARS || !base.is_bounded() =>
             {
@@ -2847,6 +2862,7 @@ impl BrowseOperation {
                 | Self::BrowseWorktreeAdd { .. }
                 | Self::BrowseSessions { .. }
                 | Self::BrowseResumeCheck { .. }
+                | Self::BrowseSessionDelete { .. }
         )
     }
 }
@@ -2918,6 +2934,12 @@ impl BrowseEnvelope {
                     program: b,
                     path: d,
                     ..
+                },
+            ) => a == b && c == d,
+            (
+                BrowseSessionDelete { program: a, id: c },
+                BrowseSessionDeleted {
+                    program: b, id: d, ..
                 },
             ) => a == b && c == d,
             (BrowseList { path: a }, BrowseListed { path: b, .. })

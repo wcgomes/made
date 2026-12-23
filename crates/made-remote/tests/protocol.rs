@@ -4830,6 +4830,50 @@ mod recent_sessions {
     }
 
     #[test]
+    fn a_session_deletion_names_one_valid_session_and_its_answer_the_same() {
+        use made_remote::sessions::SessionDeletion;
+        let identity = grant();
+        let request = |id: &str| {
+            browse(
+                &identity,
+                2,
+                BrowseOperation::BrowseSessionDelete {
+                    program: SessionProgram::Codex,
+                    id: id.to_owned(),
+                },
+            )
+        };
+        let answer = |program, id: &str| {
+            browse(
+                &identity,
+                2,
+                BrowseOperation::BrowseSessionDeleted {
+                    program,
+                    id: id.to_owned(),
+                    outcome: SessionDeletion::Deleted,
+                },
+            )
+        };
+        let asked = request("one");
+        asked.validate_request().unwrap();
+        for id in ["", "--force", "../x", "a b"] {
+            assert!(request(id).validate_request().is_err(), "{id:?}");
+        }
+        answer(SessionProgram::Codex, "one")
+            .validate_reply(&asked)
+            .unwrap();
+        for other in [
+            answer(SessionProgram::Codex, "two"),
+            answer(SessionProgram::Claude, "one"),
+        ] {
+            assert!(other.validate_reply(&asked).is_err());
+        }
+        assert!(answer(SessionProgram::Codex, "one")
+            .validate_request()
+            .is_err());
+    }
+
+    #[test]
     fn a_session_list_stream_is_contiguous_and_bounded() {
         let identity = grant();
         let request = browse(

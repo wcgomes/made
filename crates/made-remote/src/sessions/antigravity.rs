@@ -27,7 +27,7 @@ pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure
         valid_id = valid_id("conversation_id"),
     );
     let name = "conversation_summaries.db";
-    let rows = read_database(context, &directory, name, &query, |row| {
+    let rows = read_database(context, &directory, name, &[&query], |row| {
         let updated_ms = match row.get_ref(4)? {
             ValueRef::Integer(time) if time >= FIRST_MILLISECONDS => Some(time),
             ValueRef::Integer(time) => time.checked_mul(1000),

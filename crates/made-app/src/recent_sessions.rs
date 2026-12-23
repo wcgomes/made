@@ -12,7 +12,8 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 use made_platform::Platform;
 use made_remote::sessions::{
-    read_sessions, DirectoryState, SessionList, SessionProgram, SourceFailure, MAX_SESSIONS,
+    delete_session, read_sessions, DirectoryState, SessionDeletion, SessionList, SessionProgram,
+    SourceFailure, MAX_SESSIONS,
 };
 
 use crate::integrations::{IntegrationList, IntegrationRef};
@@ -70,7 +71,7 @@ pub enum ListState {
 }
 
 /// A session's identity on its host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionKey {
     /// The program that owns it.
     pub program: SessionProgram,
@@ -150,6 +151,9 @@ pub struct RecentSessions {
     reading: bool,
     /// A read is due once none runs.
     due: bool,
+    /// Sessions deleted since the running read started, which may still have
+    /// seen them.
+    deleted: Vec<SessionKey>,
     truncated: bool,
     failures: Vec<(IntegrationRef, SourceFailure)>,
     filter: String,
@@ -184,6 +188,7 @@ impl RecentSessions {
             loaded: false,
             reading: false,
             due: false,
+            deleted: Vec::new(),
             truncated: false,
             failures: Vec::new(),
             filter: String::new(),
@@ -224,6 +229,7 @@ impl RecentSessions {
         self.loaded = false;
         self.reading = false;
         self.due = false;
+        self.deleted.clear();
         self.truncated = false;
         self.failures.clear();
         self.selected = None;
@@ -234,6 +240,33 @@ impl RecentSessions {
     /// a read runs.
     pub fn refresh(&mut self) {
         self.due |= self.can_refresh();
+    }
+
+    /// Read again even when a read runs, whose answer may already be old.
+    pub(crate) fn read_again(&mut self) {
+        self.due |= matches!(self.availability, Availability::Ready(_));
+    }
+
+    /// Whether there is a sessions side: not on a host known to have no
+    /// program with sessions.
+    pub fn is_offered(&self) -> bool {
+        self.availability != Availability::NoAgents
+    }
+
+    /// Take the deleted session `key` out of the list. When it was selected,
+    /// the row that takes its place is.
+    pub(crate) fn remove(&mut self, key: &SessionKey) {
+        let selected = self
+            .selection()
+            .filter(|_| self.selected.as_ref() == Some(key));
+        Arc::make_mut(&mut self.rows).retain(|row| row.key != *key);
+        if self.reading {
+            self.deleted.push(key.clone());
+        }
+        self.refilter();
+        if let Some(index) = selected {
+            self.select(index);
+        }
     }
 
     /// Whether Refresh does something now.
@@ -256,6 +289,7 @@ impl RecentSessions {
             return None;
         }
         self.due = false;
+        self.deleted.clear();
         self.reading = true;
         Some(programs.clone())
     }
@@ -289,6 +323,12 @@ impl RecentSessions {
             .records
             .into_iter()
             .filter(|record| programs.contains(&record.program))
+            .filter(|record| {
+                !self
+                    .deleted
+                    .iter()
+                    .any(|key| key.program == record.program && key.id == record.id)
+            })
             .filter_map(|record| {
                 let tui = self.integration(record.program)?;
                 // The folder is the only text the host sends as stored, because
@@ -370,12 +410,11 @@ impl RecentSessions {
     /// The text that stands in place of the rows, if any.
     pub fn state_text(&self) -> Option<String> {
         Some(match self.state() {
-            ListState::Rows | ListState::Failed => return None,
+            ListState::Rows | ListState::Failed | ListState::NoAgents => return None,
             ListState::Loading => "Loading sessions…".to_owned(),
             ListState::Empty => "No recent sessions".to_owned(),
             ListState::NoMatch => format!("No sessions match “{}”", self.filter.trim()),
             ListState::Detecting => "Looking for agents…".to_owned(),
-            ListState::NoAgents => "No supported agent found on this host".to_owned(),
             ListState::NotConnected => "Connect to this host to see its sessions".to_owned(),
             ListState::Connecting => "Connecting…".to_owned(),
             ListState::NeedsHelper => "Sessions need Made's helper on this host".to_owned(),
@@ -544,6 +583,46 @@ pub(crate) fn spawn_local_read(
         })
         .ok()?;
     Some(receiver)
+}
+
+/// Delete session `key` of `tui` on a worker thread, in the environment and
+/// with the program its direct launch gets. The window wakes with the answer.
+pub(crate) fn spawn_local_delete(
+    tui: IntegrationRef,
+    key: SessionKey,
+    wake: AppWake,
+) -> Option<Receiver<SessionDeletion>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("made-session-delete".to_owned())
+        .spawn(move || {
+            let program = std::env::var_os("PATH").and_then(|path| {
+                made_platform::find_executable_on_path(tui.descriptor().program.as_ref(), &path)
+            });
+            let environment = made_platform::host_platform().environment(&[], &[]);
+            let outcome = delete_session(key.program, &key.id, program.as_deref(), &environment);
+            let _ = sender.send(outcome);
+            wake.wake();
+        })
+        .ok()?;
+    Some(receiver)
+}
+
+/// What to say about a deletion that did not go as asked.
+pub(crate) fn deletion_problem(label: &str, outcome: SessionDeletion) -> Option<String> {
+    Some(match outcome {
+        SessionDeletion::Deleted => return None,
+        SessionDeletion::Incomplete => {
+            "The session was deleted, but some of its data could not be removed.".to_owned()
+        }
+        SessionDeletion::ProgramMissing => {
+            format!("Session not deleted: {label} was not found.")
+        }
+        SessionDeletion::Failed => format!("Session not deleted: {label} could not delete it."),
+        SessionDeletion::NoAnswer => {
+            format!("{label} did not say in time whether it deleted the session.")
+        }
+    })
 }
 
 /// This computer's clock in Unix milliseconds.

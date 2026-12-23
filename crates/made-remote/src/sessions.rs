@@ -3,7 +3,8 @@
 //!
 //! The app runs this for Local and the companion runs it for its server. Each
 //! program's reader takes only the metadata a row shows, never starts the
-//! program and never writes to its store. Everything a store says is
+//! program and never writes to its store; only a deletion the user confirmed
+//! ([`delete_session`]) changes one. Everything a store says is
 //! untrusted: identifiers are checked, text is sanitized and cut, and reads are
 //! bounded in size and time.
 use std::ffi::OsString;
@@ -19,9 +20,12 @@ use crate::sanitize::sanitize_display;
 mod antigravity;
 mod claude;
 mod codex;
+mod delete;
 mod grok;
 mod opencode;
 mod sqlite;
+
+pub use delete::{delete_session, SessionDeletion, DELETE_DEADLINE};
 
 /// Most sessions one host lists.
 pub const MAX_SESSIONS: usize = 200;

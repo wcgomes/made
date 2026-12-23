@@ -572,9 +572,9 @@ fn read_payload(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
 /// session and ends on `BrowseClose` or end of input. No runtime directory,
 /// supervisor, socket or file is created, no file content is read, and nothing a
 /// tab owns is reachable from here. Its only writes are the removal of a linked
-/// worktree that the user confirmed and the addition of a worktree the user
-/// asked for. Requests are answered in turn, except that a session list is read
-/// beside them: a slow store never holds up browsing.
+/// worktree or a session that the user confirmed and the addition of a worktree
+/// the user asked for. Requests are answered in turn, except that a session list
+/// is read, and a session deleted, beside them: neither holds up browsing.
 fn browse(
     open: &BrowseEnvelope,
     input: &mut impl Read,
@@ -582,6 +582,7 @@ fn browse(
 ) -> io::Result<()> {
     let output = &BrowseOutput::new(output);
     let reading_sessions = Arc::new(AtomicBool::new(false));
+    let deleting_session = Arc::new(AtomicBool::new(false));
     open.validate_request().map_err(|_| fail())?;
     if open.operation != BrowseOperation::BrowseOpen {
         return Err(fail());
@@ -616,36 +617,24 @@ fn browse(
                 browse_worktree_remove(path, worktree)
             }
             BrowseOperation::BrowseBranchList { path } => browse_branch_list(path),
-            // At most one session read of the grant runs.
-            BrowseOperation::BrowseSessions { .. }
-                if reading_sessions.swap(true, Ordering::AcqRel) =>
-            {
-                browse_error(ErrorCode::InvalidRequest)
-            }
+            // At most one session read, and one deletion, of the grant runs.
             BrowseOperation::BrowseSessions { programs } => {
                 let programs = programs.clone();
-                let answer = {
-                    let (output, request) = (output.clone(), request.clone());
-                    let reading_sessions = Arc::clone(&reading_sessions);
-                    move || {
-                        let replies = browse_sessions(&programs);
-                        // Before the answer, which lets the client ask again.
-                        reading_sessions.store(false, Ordering::Release);
-                        for reply in replies {
-                            if write_browse(&output, &request, reply).is_err() {
-                                return;
-                            }
-                        }
-                    }
-                };
-                let started = thread::Builder::new()
-                    .name("made-browse-sessions".to_owned())
-                    .spawn(answer);
-                if started.is_ok() {
-                    continue;
+                match answer_beside(output, &request, &reading_sessions, move || {
+                    browse_sessions(&programs)
+                }) {
+                    Ok(()) => continue,
+                    Err(code) => browse_error(code),
                 }
-                reading_sessions.store(false, Ordering::Release);
-                browse_error(ErrorCode::Unavailable)
+            }
+            BrowseOperation::BrowseSessionDelete { program, id } => {
+                let (program, id) = (*program, id.clone());
+                match answer_beside(output, &request, &deleting_session, move || {
+                    vec![browse_session_delete(program, id)]
+                }) {
+                    Ok(()) => continue,
+                    Err(code) => browse_error(code),
+                }
             }
             BrowseOperation::BrowseResumeCheck { program, path } => {
                 vec![BrowseOperation::BrowseResumeChecked {
@@ -665,6 +654,40 @@ fn browse(
         }
     }
     Ok(())
+}
+
+/// Answer `request` with what `work` gives on a thread of its own, unless
+/// `busy` says that such a request is still being answered.
+fn answer_beside(
+    output: &BrowseOutput<impl io::Write + Send + 'static>,
+    request: &BrowseEnvelope,
+    busy: &Arc<AtomicBool>,
+    work: impl FnOnce() -> Vec<BrowseOperation> + Send + 'static,
+) -> Result<(), ErrorCode> {
+    if busy.swap(true, Ordering::AcqRel) {
+        return Err(ErrorCode::InvalidRequest);
+    }
+    let answer = {
+        let (output, request, busy) = (output.clone(), request.clone(), Arc::clone(busy));
+        move || {
+            let replies = work();
+            // Before the answer, which lets the client ask again.
+            busy.store(false, Ordering::Release);
+            for reply in replies {
+                if write_browse(&output, &request, reply).is_err() {
+                    return;
+                }
+            }
+        }
+    };
+    thread::Builder::new()
+        .name("made-browse-sessions".to_owned())
+        .spawn(answer)
+        .map(|_| ())
+        .map_err(|_| {
+            busy.store(false, Ordering::Release);
+            ErrorCode::Unavailable
+        })
 }
 
 /// Where the replies of a browse grant go, one whole frame at a time. Nothing
@@ -929,18 +952,34 @@ fn check_resume(program: SessionProgram, path: &RemotePath) -> ResumeCheck {
         }
         DirectoryCheck::Unreadable => return ResumeCheck::FolderUnreadable,
     }
-    let environment = Environment::current();
-    let found = match program {
-        SessionProgram::Antigravity => antigravity::detect_antigravity(&environment).is_some(),
-        SessionProgram::Claude => grok::detect_on_path(&environment, "claude").is_some(),
-        SessionProgram::Codex => codex::detect_codex(&environment).is_some(),
-        SessionProgram::Grok => grok::detect_grok(&environment).is_some(),
-        SessionProgram::OpenCode => find("opencode").is_ok(),
-    };
-    if found {
+    if session_executable(program, &Environment::current()).is_some() {
         ResumeCheck::Ready
     } else {
         ResumeCheck::ProgramMissing
+    }
+}
+
+/// `program` as its launch on this server finds it.
+fn session_executable(program: SessionProgram, environment: &Environment) -> Option<PathBuf> {
+    match program {
+        SessionProgram::Antigravity => antigravity::detect_antigravity(environment),
+        SessionProgram::Claude => grok::detect_on_path(environment, "claude"),
+        SessionProgram::Codex => codex::detect_codex(environment),
+        SessionProgram::Grok => grok::detect_grok(environment),
+        SessionProgram::OpenCode => find("opencode").ok(),
+    }
+}
+
+/// Delete session `id` of `program` for this server's user. Nothing the
+/// program prints leaves this server.
+fn browse_session_delete(program: SessionProgram, id: String) -> BrowseOperation {
+    let environment = Environment::current();
+    let executable = session_executable(program, &environment);
+    let outcome = sessions::delete_session(program, &id, executable.as_deref(), &environment);
+    BrowseOperation::BrowseSessionDeleted {
+        program,
+        id,
+        outcome,
     }
 }
 

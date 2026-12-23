@@ -244,6 +244,8 @@ enum ScreenCommand {
     ToggleSelected,
     ShowSessions(bool),
     OpenSession(usize),
+    AskDeleteSession(usize),
+    AnswerDeleteSession(bool),
     SaveForm,
     CancelForm,
     Removal(bool),
@@ -492,9 +494,12 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
     theme::paint_card_border(ui, card, layout);
     // The compact layout has room for one side; its switch comes first in the
     // Tab order.
-    let switch = compact.then(|| side_switch_ui(model, ui, brand, &mut command));
-    let sessions_shown = !compact || model.screen_sessions_shown();
-    let folder_shown = !compact || !sessions_shown;
+    // A host without agents has no sessions side to switch to or to split for.
+    let offered = model.screen_sessions_offered();
+    let switch = (compact && offered).then(|| side_switch_ui(model, ui, brand, &mut command));
+    let split = !compact && offered;
+    let sessions_shown = split || (offered && model.screen_sessions_shown());
+    let folder_shown = split || !sessions_shown;
 
     // Host bar.
     let host_pad_y = if compact { 6.0 } else { 8.0 };
@@ -531,10 +536,10 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
     let min_tree = 4.0 * OPEN_WORKSPACE_ROW_HEIGHT + 2.0 * tree_pad;
     let form_height = new_worktree_form_height(model);
     let min_rows = if form_height > 0.0 { 1.0 } else { 2.0 };
-    let side_width = if compact {
-        body.width()
-    } else {
+    let side_width = if split {
         (body.width() / 2.0).floor()
+    } else {
+        body.width()
     };
     // Least height of everything above the launch bar with the worktree list
     // and the New worktree form open, whatever is shown now.
@@ -588,10 +593,10 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
         egui::pos2(body.left(), body_ui.cursor().top().min(body.bottom())),
         body.max,
     );
-    let (folder_side, sessions_side) = if compact {
-        (sides, sides)
-    } else {
+    let (folder_side, sessions_side) = if split {
         sides.split_left_right_at_x(sides.left() + side_width)
+    } else {
+        (sides, sides)
     };
     if folder_shown {
         let mut side = ui.new_child(
@@ -659,11 +664,15 @@ fn open_workspace_surface(model: &mut AppModel, ui: &mut Ui, layout: &Layout) {
             ui.ctx()
                 .data_mut(|data| data.insert_temp(field_escape_id(), true));
         }
-        if let (None, Some(index)) = (&command, output.open) {
-            command = Some(ScreenCommand::OpenSession(index));
+        if command.is_none() {
+            command = output
+                .answer_delete
+                .map(ScreenCommand::AnswerDeleteSession)
+                .or(output.ask_delete.map(ScreenCommand::AskDeleteSession))
+                .or(output.open.map(ScreenCommand::OpenSession));
         }
     }
-    if !compact {
+    if split {
         ui.painter().line_segment(
             [
                 egui::pos2(sessions_side.left() + 0.5, sides.top()),
@@ -3127,6 +3136,8 @@ fn screen_keyboard(
             {
                 // Escape on a dismiss control closes only its notice.
                 *command = Some(dismiss.command());
+            } else if model.screen_session_confirming() {
+                *command = Some(ScreenCommand::AnswerDeleteSession(false));
             } else if folder_shown && model.screen_worktree_confirming().is_some() {
                 *command = Some(ScreenCommand::AnswerDeleteWorktree(false));
             } else if folder_shown
@@ -3201,6 +3212,12 @@ fn apply_screen_command(model: &mut AppModel, ui: &Ui, command: Option<ScreenCom
         ScreenCommand::ToggleSelected => model.screen_toggle_selected(),
         ScreenCommand::ShowSessions(shown) => model.screen_show_sessions(shown),
         ScreenCommand::OpenSession(index) => model.screen_open_session(index),
+        ScreenCommand::AskDeleteSession(index) => {
+            model.screen_ask_delete_session(index);
+        }
+        ScreenCommand::AnswerDeleteSession(confirm) => {
+            model.screen_answer_delete_session(confirm);
+        }
         ScreenCommand::SaveForm => {
             model.screen_save_form();
         }

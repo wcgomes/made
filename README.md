@@ -29,7 +29,7 @@ Made is a native desktop workspace for working with coding agents in the termina
 - A host bar lists Local first, then your saved SSH hosts with their connection state and the agents detected on each. You add, edit, test and remove hosts from the same bar.
 - Folder navigation uses an expandable folder tree and an editable address bar. Paste an absolute path and press Enter to jump to it.
 - A git indicator and a Worktrees list (main worktree first) show change counts split into conflicted, staged, modified and untracked.
-- Recent sessions of the detected agents, on your machine or on the SSH host, are listed beside the folders in one list, newest first, with title, folder, branch and age. Pick one to resume it with its agent in its own folder; type to filter.
+- Recent sessions of the detected agents, on your machine or on the SSH host, are listed beside the folders in one list, newest first, with title, folder, branch and age. Pick one to resume it with its agent in its own folder; type to filter; point at one to delete it, after a confirmation. Without any agent on the host, the folders take the whole screen.
 - Launch buttons appear in a fixed order: Terminal first, then each detected agent (Antigravity CLI, Claude Code, Grok Build, OpenCode). Cmd/Ctrl+Enter launches a Terminal.
 
 **SSH remote workspaces**

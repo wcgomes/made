@@ -5749,7 +5749,7 @@ use made_remote::protocol::{
     AuthorityId, BrowseEnvelope, BrowseFrameDecoder, BrowseGrant, BrowseIdentity, BrowseOperation,
     BrowseReplyProgress, DirectoryCheck, EntryKind, ResumeCheck, MAX_SESSIONS_WIRE_BYTES,
 };
-use made_remote::sessions::{SessionList, SessionProgram};
+use made_remote::sessions::{SessionDeletion, SessionList, SessionProgram, DELETE_DEADLINE};
 use std::path::PathBuf;
 
 /// How long one browse request may stay unanswered once it is on the wire.
@@ -5759,6 +5759,10 @@ pub const BROWSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// How long the removal or addition of a worktree may stay unanswered: a
 /// large one takes a while to delete or check out.
 pub const WORKTREE_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How long the deletion of a session may stay unanswered: the server's own
+/// limit and the way back.
+const SESSION_DELETE_TIMEOUT: std::time::Duration = DELETE_DEADLINE.saturating_add(BROWSE_TIMEOUT);
 
 /// Most working trees one repository read shows. Later and duplicate entries
 /// of the server's list are dropped; [`RemoteBrowse::git_truncated`] reports
@@ -5908,6 +5912,12 @@ pub enum BrowseEvent {
         path: RemotePath,
         result: Option<ResumeCheck>,
     },
+    /// The deletion of session `id` of `program` ended.
+    SessionDeleted {
+        program: SessionProgram,
+        id: String,
+        outcome: SessionDeletion,
+    },
     /// The grant ended; no tab was affected.
     Ended,
 }
@@ -5937,6 +5947,18 @@ enum BrowsePurpose {
     AddWorktree(String),
     Sessions,
     Resume(SessionProgram, String, RemotePath),
+    DeleteSession(SessionProgram, String),
+}
+
+impl BrowsePurpose {
+    /// How long a request may stay on the wire.
+    fn timeout(&self) -> std::time::Duration {
+        match self {
+            Self::RemoveWorktree(_) | Self::AddWorktree(_) => WORKTREE_REMOVE_TIMEOUT,
+            Self::DeleteSession(..) => SESSION_DELETE_TIMEOUT,
+            _ => BROWSE_TIMEOUT,
+        }
+    }
 }
 
 struct BrowsePending {
@@ -6155,6 +6177,22 @@ impl RemoteBrowse {
         )
     }
 
+    /// Delete session `id` of `program`, which the user confirmed. The server
+    /// answers it beside the other requests.
+    pub fn delete_session(
+        &mut self,
+        program: SessionProgram,
+        id: String,
+    ) -> Result<u64, ProtocolError> {
+        self.send(
+            BrowseOperation::BrowseSessionDelete {
+                program,
+                id: id.clone(),
+            },
+            BrowsePurpose::DeleteSession(program, id),
+        )
+    }
+
     /// Read the branch list of the repository at `directory` for the New
     /// worktree form.
     pub fn read_branches(&mut self, directory: RemotePath) -> Result<u64, ProtocolError> {
@@ -6232,7 +6270,7 @@ impl RemoteBrowse {
         self.pending
             .iter()
             .filter(|pending| !(self.open_paused && matches!(pending.purpose, BrowsePurpose::Open)))
-            .map(|pending| pending.sent + BROWSE_TIMEOUT)
+            .map(|pending| pending.sent + pending.purpose.timeout())
             .min()
     }
 
@@ -6258,11 +6296,7 @@ impl RemoteBrowse {
         while index < self.pending.len() {
             let paused =
                 self.open_paused && matches!(self.pending[index].purpose, BrowsePurpose::Open);
-            let limit = if is_removal(&self.pending[index]) {
-                WORKTREE_REMOVE_TIMEOUT
-            } else {
-                BROWSE_TIMEOUT
-            };
+            let limit = self.pending[index].purpose.timeout();
             if !paused && now.saturating_duration_since(self.pending[index].sent) >= limit {
                 let pending = self.pending.remove(index);
                 self.fail(pending.purpose, &mut events);
@@ -6461,6 +6495,16 @@ impl RemoteBrowse {
                     id,
                     path,
                     result,
+                });
+            }
+            BrowsePurpose::DeleteSession(program, id) => {
+                let BrowseOperation::BrowseSessionDeleted { outcome, .. } = operation else {
+                    return self.fail(BrowsePurpose::DeleteSession(program, id), events);
+                };
+                events.push(BrowseEvent::SessionDeleted {
+                    program,
+                    id,
+                    outcome: *outcome,
                 });
             }
             BrowsePurpose::List(path) => {
@@ -6679,6 +6723,13 @@ impl RemoteBrowse {
                 path,
                 result: None,
             }),
+            BrowsePurpose::DeleteSession(program, id) => {
+                events.push(BrowseEvent::SessionDeleted {
+                    program,
+                    id,
+                    outcome: SessionDeletion::NoAnswer,
+                });
+            }
             BrowsePurpose::Address(requested) => events.push(BrowseEvent::AddressChecked {
                 requested,
                 result: Err(AddressError::NotReadable),

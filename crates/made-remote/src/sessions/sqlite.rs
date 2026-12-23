@@ -222,9 +222,10 @@ impl FileTally {
     }
 }
 
-/// The sessions `query` selects from database `name` in `directory`, newest
-/// first. The query orders its rows newest first; a missing table or column is
-/// an unrecognized format, and so are rows of which none can be decoded.
+/// The sessions the first of `queries` whose tables exist selects from database
+/// `name` in `directory`, newest first. A query orders its rows newest first; a
+/// missing column, or no known table, is an unrecognized format, and so are
+/// rows of which none can be decoded.
 ///
 /// The owner may be writing. With its write-ahead log and shared index in
 /// place the read joins them without writing either. With neither, the
@@ -235,7 +236,7 @@ pub(super) fn read_database(
     context: &ReadContext,
     directory: &Path,
     name: &str,
-    query: &str,
+    queries: &[&str],
     decode: impl Fn(&Row) -> rusqlite::Result<FoundSession>,
 ) -> Result<Rows, SourceFailure> {
     context.check_time()?;
@@ -265,8 +266,8 @@ pub(super) fn read_database(
                 }
                 Attempt::Again
             }
-            Beside { log: true, .. } => database.read_shared(context, beside, query, &decode)?,
-            _ => database.read_immutable(context, beside, query, &decode)?,
+            Beside { log: true, .. } => database.read_shared(context, beside, queries, &decode)?,
+            _ => database.read_immutable(context, beside, queries, &decode)?,
         };
         match attempt {
             Attempt::Done(rows) => return Ok(rows),
@@ -371,13 +372,13 @@ impl Database {
         &self,
         context: &ReadContext,
         beside: Beside,
-        query: &str,
+        queries: &[&str],
         decode: &impl Fn(&Row) -> rusqlite::Result<FoundSession>,
     ) -> Result<Attempt, SourceFailure> {
         let Some(before) = present(self.fingerprint())? else {
             return Ok(Attempt::Again);
         };
-        let result = self.run(context, "mode=ro&immutable=1", query, decode);
+        let result = self.run(context, "mode=ro&immutable=1", queries, decode);
         let unchanged =
             present(self.fingerprint())?.as_ref() == Some(&before) && self.beside()? == beside;
         if !unchanged {
@@ -396,10 +397,10 @@ impl Database {
         &self,
         context: &ReadContext,
         beside: Beside,
-        query: &str,
+        queries: &[&str],
         decode: &impl Fn(&Row) -> rusqlite::Result<FoundSession>,
     ) -> Result<Attempt, SourceFailure> {
-        match self.run(context, "mode=ro&readonly_shm=1", query, decode) {
+        match self.run(context, "mode=ro&readonly_shm=1", queries, decode) {
             Ok(rows) => rows.map(Attempt::Done),
             Err(error) => {
                 context.check_time()?;
@@ -423,12 +424,12 @@ impl Database {
         }
     }
 
-    /// Run `query` on a connection of its own, stopped at the time limit.
+    /// Run the query that applies on a connection of its own, stopped at the time limit.
     fn run(
         &self,
         context: &ReadContext,
         options: &str,
-        query: &str,
+        queries: &[&str],
         decode: &impl Fn(&Row) -> rusqlite::Result<FoundSession>,
     ) -> rusqlite::Result<Result<Rows, SourceFailure>> {
         let Ok(mut uri) = Url::from_file_path(&self.path) else {
@@ -461,7 +462,20 @@ impl Database {
         // Sorting never spills titles to a temporary file.
         connection.pragma_update(None, "temp_store", "memory")?;
 
-        let mut statement = connection.prepare(&format!("{query} LIMIT {MAX_ROWS}"))?;
+        let prepare = |query: &str| connection.prepare(&format!("{query} LIMIT {MAX_ROWS}"));
+        let mut statement = prepare(queries[0]);
+        for query in &queries[1..] {
+            let absent = matches!(
+                &statement,
+                Err(rusqlite::Error::SqliteFailure(_, Some(msg))
+                    | rusqlite::Error::SqlInputError { msg, .. })
+                    if msg.starts_with("no such table")
+            );
+            if absent {
+                statement = prepare(query);
+            }
+        }
+        let mut statement = statement?;
         let mut rows = statement.query([])?;
         let mut found = Rows::default();
         let mut taken = 0;

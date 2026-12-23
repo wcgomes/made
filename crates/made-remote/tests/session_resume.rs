@@ -5,7 +5,7 @@
 
 use made_remote::{
     protocol::*,
-    sessions::SessionProgram,
+    sessions::{SessionDeletion, SessionProgram},
     supervisor::{read_envelope, write_envelope},
 };
 use std::{
@@ -421,4 +421,67 @@ fn a_stalled_store_never_holds_up_browsing() {
     assert_eq!(grant.reply().request_id, close);
     assert!(grant.child.wait().unwrap().success());
     assert!(closing.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn a_confirmed_session_is_deleted_beside_browsing() {
+    let host = Host::new(&["claude"]);
+    let codex = host.home.join("bin/codex");
+    fs::write(
+        &codex,
+        "#!/bin/sh\necho \"$*\" >> \"$HOME/starts\"\nwhile [ ! -e \"$HOME/go\" ]; do sleep 0.05; done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    let project = host.home.join(".claude/projects/project");
+    fs::create_dir_all(&project).unwrap();
+    let conversation = project.join(format!("{SESSION}.jsonl"));
+    fs::write(&conversation, "{}\n").unwrap();
+    let delete = |program| BrowseOperation::BrowseSessionDelete {
+        program,
+        id: SESSION.to_owned(),
+    };
+    let deleted = |reply: BrowseEnvelope| match reply.operation {
+        BrowseOperation::BrowseSessionDeleted {
+            program,
+            id,
+            outcome,
+        } => {
+            assert_eq!(id, SESSION);
+            (program, outcome)
+        }
+        _ => panic!("the end of a deletion"),
+    };
+
+    let mut grant = Grant::open(&host);
+    let slow = grant.send(delete(SessionProgram::Codex));
+    let second = grant.send(delete(SessionProgram::Claude));
+    let refused = grant.reply();
+    assert_eq!(refused.request_id, second, "one deletion at a time");
+    assert!(matches!(refused.operation, BrowseOperation::Error { .. }));
+    assert!(conversation.exists());
+    let path = remote(&host.work);
+    let listing = grant.send(BrowseOperation::BrowseList { path });
+    assert_eq!(grant.reply().request_id, listing, "held up");
+    fs::write(host.home.join("go"), "").unwrap();
+    let reply = grant.reply();
+    assert_eq!(reply.request_id, slow);
+    assert_eq!(
+        deleted(reply),
+        (SessionProgram::Codex, SessionDeletion::Deleted)
+    );
+    assert_eq!(host.starts(), [format!("delete --force {SESSION}")]);
+
+    grant.send(delete(SessionProgram::Claude));
+    assert_eq!(
+        deleted(grant.reply()),
+        (SessionProgram::Claude, SessionDeletion::Deleted)
+    );
+    assert!(!conversation.exists());
+    grant.send(delete(SessionProgram::Grok));
+    assert_eq!(
+        deleted(grant.reply()),
+        (SessionProgram::Grok, SessionDeletion::ProgramMissing)
+    );
+    assert_eq!(host.starts().len(), 1, "claude was not run");
 }

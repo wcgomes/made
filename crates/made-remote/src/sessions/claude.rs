@@ -1,15 +1,15 @@
 //! Claude Code: one conversation file per session, read only at its ends.
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::Deserialize;
 
 use super::sqlite::{
-    data_root, open_file, parse_time, read_small, stored_files, FileTally, StoredFile,
+    confined, data_root, open_file, parse_time, read_small, stored_files, FileTally, StoredFile,
 };
-use super::{FoundSession, FoundSessions, ReadContext, SourceFailure};
+use super::{FoundSession, FoundSessions, ReadContext, SessionDeletion, SourceFailure};
 
 /// Part of a conversation file read from its start.
 const HEAD_BYTES: u64 = 1024 * 1024;
@@ -200,6 +200,47 @@ pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure
     }
     tally.verdict()?;
     Ok(found)
+}
+
+/// Remove session `id`: its conversation file and then the folder of the same
+/// name beside it, in every project folder that holds that file. This is what
+/// `deleteSession` of Anthropic's Agent SDK removes, as Claude Code has no
+/// command for it. A link is neither followed nor counted as the session.
+pub(super) fn delete(context: &ReadContext, id: &str) -> SessionDeletion {
+    let Ok(Some(root)) = data_root(&context.data_directory("CLAUDE_CONFIG_DIR", ".claude")) else {
+        return SessionDeletion::Failed;
+    };
+    let Ok(projects) = confined(&root, &root.join("projects")).and_then(fs::read_dir) else {
+        return SessionDeletion::Failed;
+    };
+    let mut found = false;
+    let mut kept = false;
+    let mut left = false;
+    for project in projects.flatten() {
+        let Ok(project) = confined(&root, &project.path()) else {
+            continue;
+        };
+        let conversation = project.join(format!("{id}.jsonl"));
+        if !fs::symlink_metadata(&conversation).is_ok_and(|at| at.is_file()) {
+            continue;
+        }
+        found = true;
+        if fs::remove_file(&conversation).is_err() {
+            kept = true;
+            continue;
+        }
+        let data = project.join(id);
+        if fs::symlink_metadata(&data).is_ok_and(|at| at.is_dir()) {
+            left |= fs::remove_dir_all(&data).is_err();
+        }
+    }
+    if !found || kept {
+        SessionDeletion::Failed
+    } else if left {
+        SessionDeletion::Incomplete
+    } else {
+        SessionDeletion::Deleted
+    }
 }
 
 fn read_conversation(root: &Path, file: &StoredFile) -> io::Result<Conversation> {

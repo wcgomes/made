@@ -40,7 +40,7 @@ use crate::workspace::{
 use crate::workspace_picker::{AddressError, WorkspacePicker};
 use crate::{APP_NAME, APP_VERSION};
 use made_remote::protocol::{AuthorityId, RemotePath};
-use made_remote::sessions::{SessionList, SessionProgram};
+use made_remote::sessions::{SessionDeletion, SessionList, SessionProgram};
 
 /// The window and Dock icon, embedded at build time.
 ///
@@ -1991,17 +1991,23 @@ impl AppModel {
             .find(|tui| tui.session_program() == Some(program))
     }
 
-    /// Select the tab of `host` known to have `session` open, if any.
-    pub(crate) fn select_session_tab(&mut self, host: HostId, session: &ResumeSession) -> bool {
+    /// The tab of `host` known to have session `id` of `program` open, if any.
+    fn session_tab(&self, host: HostId, program: SessionProgram, id: &str) -> Option<WorkspaceId> {
         let authority = match host {
             HostId::Local => None,
             HostId::Ssh(id) => Some(id),
         };
-        let open = self.workspaces.iter().find(|(_, workbench)| {
-            workbench.remote_authority() == authority
-                && workbench.has_session(session.program, &session.id)
-        });
-        match open.map(|(id, _)| *id) {
+        self.workspaces
+            .iter()
+            .find(|(_, workbench)| {
+                workbench.remote_authority() == authority && workbench.has_session(program, id)
+            })
+            .map(|(id, _)| *id)
+    }
+
+    /// Select the tab of `host` known to have `session` open, if any.
+    pub(crate) fn select_session_tab(&mut self, host: HostId, session: &ResumeSession) -> bool {
+        match self.session_tab(host, session.program, &session.id) {
             Some(id) => self.switch_workspace(id),
             None => false,
         }
@@ -3528,6 +3534,42 @@ impl WorktreeDelete {
     }
 }
 
+/// Deleting a session from the Open workspace screen.
+#[derive(Default)]
+pub(crate) struct SessionDelete {
+    /// The session whose row asks for confirmation, and its host.
+    confirming: Option<(HostId, SessionKey)>,
+    /// The confirmation takes the keyboard on the next frame.
+    pub(crate) focus_pending: bool,
+    /// The list gets the keyboard back on the next frame.
+    pub(crate) restore_focus: bool,
+    /// Whether the check has been seen for long enough to act.
+    pub(crate) arming: crate::git_discard_view::Arming,
+    /// The deletion that runs, and its host.
+    running: Option<(HostId, SessionKey)>,
+    /// The answer of a local deletion.
+    receiver: Option<Receiver<SessionDeletion>>,
+}
+
+impl SessionDelete {
+    /// Whether the row of `key` asks for confirmation.
+    pub(crate) fn is_confirming(&self, key: &SessionKey) -> bool {
+        self.confirming.as_ref().is_some_and(|(_, at)| at == key)
+    }
+
+    /// Whether session `key` is being deleted on `host`.
+    pub(crate) fn is_running(&self, host: HostId, key: &SessionKey) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|(at, running)| *at == host && running == key)
+    }
+
+    /// Whether any session is being deleted.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.running.is_some()
+    }
+}
+
 /// The branch list the New worktree form chooses its base from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) enum WorktreeBranches {
@@ -3603,6 +3645,10 @@ impl WorktreeCreate {
 const WORKTREE_IN_USE: &str =
     "This worktree is open in a tab. Close that tab before deleting the worktree.";
 
+/// What a refused deletion of an open session says.
+const SESSION_IN_USE: &str =
+    "This session is open in a tab. Close that tab before deleting the session.";
+
 /// Open workspace screen state, alive while the screen is shown.
 struct Screen {
     model: OpenWorkspace,
@@ -3641,6 +3687,7 @@ struct Screen {
     session_read: Option<Receiver<SessionList>>,
     /// The session whose folder and program the server is checking.
     resuming: Option<SessionKey>,
+    session_delete: SessionDelete,
 }
 
 /// Identity of the rendered rows: host, picker instance, revision and root,
@@ -3807,6 +3854,7 @@ impl AppModel {
                 sessions_shown: false,
                 session_read: None,
                 resuming: None,
+                session_delete: SessionDelete::default(),
             });
             let selected = self
                 .screen
@@ -3820,6 +3868,7 @@ impl AppModel {
         self.refresh_host_states();
         self.pump_remote();
         self.sync_sessions();
+        self.poll_session_delete();
         self.poll_worktree_delete();
         self.poll_worktree_create();
         let Some(screen) = self.screen.as_mut() else {
@@ -4404,6 +4453,7 @@ impl AppModel {
         let mut removed = None;
         let mut added = None;
         let mut resumed = None;
+        let mut session_deleted = None;
         let mut authenticated = false;
         for event in events {
             use crate::remote_workspace::BrowseEvent;
@@ -4511,6 +4561,17 @@ impl AppModel {
                         resumed = Some((key, path, result));
                     }
                 }
+                BrowseEvent::SessionDeleted {
+                    program,
+                    id: session,
+                    outcome,
+                } => {
+                    let key = SessionKey {
+                        program,
+                        id: session,
+                    };
+                    session_deleted = Some((key, outcome));
+                }
                 BrowseEvent::Ended => {}
             }
         }
@@ -4558,6 +4619,9 @@ impl AppModel {
         }
         if let Some((key, path, result)) = resumed {
             self.finish_remote_resume(id, key, path, result);
+        }
+        if let Some((key, outcome)) = session_deleted {
+            self.finish_session_delete(HostId::Ssh(id), &key, outcome);
         }
         if let Some((kind, path)) = launch {
             let target = crate::remote_workspace::remote_launch_target(kind, id);
@@ -4727,6 +4791,170 @@ impl AppModel {
         self.screen.as_mut().map(|screen| &mut screen.sessions)
     }
 
+    /// Whether the selected host has a sessions side.
+    pub fn screen_sessions_offered(&self) -> bool {
+        self.screen
+            .as_ref()
+            .is_some_and(|screen| screen.sessions.is_offered())
+    }
+
+    /// How deleting a session stands, for the list that shows it.
+    pub(crate) fn session_delete(&mut self) -> Option<&mut SessionDelete> {
+        self.screen
+            .as_mut()
+            .map(|screen| &mut screen.session_delete)
+    }
+
+    /// Ask for confirmation, in its row, to delete the session in row `index`.
+    pub fn screen_ask_delete_session(&mut self, index: usize) -> bool {
+        let Some(screen) = self.screen.as_mut() else {
+            return false;
+        };
+        let Some(key) = screen.sessions.row(index).map(|row| row.key.clone()) else {
+            return false;
+        };
+        if screen.session_delete.is_busy() || screen.resuming.as_ref() == Some(&key) {
+            return false;
+        }
+        screen.launch_error = None;
+        // Where the keyboard goes back to.
+        screen.sessions.select(index);
+        screen.session_delete.confirming = Some((screen.model.selected_host(), key));
+        screen.session_delete.focus_pending = true;
+        true
+    }
+
+    /// Whether a session row asks for confirmation.
+    pub fn screen_session_confirming(&self) -> bool {
+        self.screen
+            .as_ref()
+            .is_some_and(|screen| screen.session_delete.confirming.is_some())
+    }
+
+    /// Answer the confirmation in a session row.
+    pub fn screen_answer_delete_session(&mut self, confirm: bool) {
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        let Some((host, key)) = screen.session_delete.confirming.take() else {
+            return;
+        };
+        screen.session_delete.restore_focus = true;
+        if !confirm || screen.session_delete.is_busy() || screen.model.selected_host() != host {
+            return;
+        }
+        let error = if self.session_tab(host, key.program, &key.id).is_some() {
+            Some(SESSION_IN_USE)
+        } else {
+            self.start_session_delete(host, key).err()
+        };
+        if let (Some(error), Some(screen)) = (error, self.screen.as_mut()) {
+            screen.launch_error = Some(error.to_owned());
+        }
+    }
+
+    fn start_session_delete(&mut self, host: HostId, key: SessionKey) -> Result<(), &'static str> {
+        const FAILED: &str = "The session could not be deleted. Nothing was changed.";
+        const OFFLINE: &str = "The server is not connected. Nothing was deleted.";
+        let tui = self.session_integration(key.program).ok_or(FAILED)?;
+        let Some(screen) = self.screen.as_mut() else {
+            return Ok(());
+        };
+        match host {
+            HostId::Local => {
+                screen.session_delete.receiver =
+                    Some(if let Some(held) = &mut self.held_sessions {
+                        // Held sessions stand for the stores, which stay untouched.
+                        held.records
+                            .retain(|record| record.program != key.program || record.id != key.id);
+                        let (sender, receiver) = std::sync::mpsc::channel();
+                        let _ = sender.send(SessionDeletion::Deleted);
+                        receiver
+                    } else {
+                        crate::recent_sessions::spawn_local_delete(
+                            tui,
+                            key.clone(),
+                            self.wake.clone(),
+                        )
+                        .ok_or(FAILED)?
+                    });
+            }
+            HostId::Ssh(_) => {
+                let Some(RemoteSession {
+                    link: RemoteLink::Browsing(connection),
+                    ..
+                }) = screen.remote.as_mut()
+                else {
+                    return Err(OFFLINE);
+                };
+                connection
+                    .browse_mut()
+                    .delete_session(key.program, key.id.clone())
+                    .map_err(|_| OFFLINE)?;
+            }
+        }
+        screen.session_delete.running = Some((host, key));
+        Ok(())
+    }
+
+    /// Apply the answer of a local deletion, and drop what no longer applies:
+    /// a confirmation whose row is gone, and a deletion whose server is gone.
+    fn poll_session_delete(&mut self) {
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        let state = &mut screen.session_delete;
+        if state.confirming.as_ref().is_some_and(|(host, key)| {
+            *host != screen.model.selected_host() || screen.sessions.index_of(key).is_none()
+        }) {
+            state.confirming = None;
+        }
+        if let Some((HostId::Ssh(id), _)) = state.running {
+            let connected = screen.remote.as_ref().is_some_and(|session| {
+                session.id == id && matches!(session.link, RemoteLink::Browsing(_))
+            });
+            if !connected {
+                state.running = None;
+            }
+        }
+        let outcome = match state.receiver.as_ref().map(Receiver::try_recv) {
+            None | Some(Err(TryRecvError::Empty)) => return,
+            Some(Ok(outcome)) => outcome,
+            Some(Err(TryRecvError::Disconnected)) => SessionDeletion::NoAnswer,
+        };
+        state.receiver = None;
+        if let Some((host, key)) = state.running.clone() {
+            self.finish_session_delete(host, &key, outcome);
+        }
+    }
+
+    /// A deletion ended: a deleted session leaves the list, which is read
+    /// again either way.
+    fn finish_session_delete(&mut self, host: HostId, key: &SessionKey, outcome: SessionDeletion) {
+        let label = self
+            .session_integration(key.program)
+            .map_or("The program", |tui| tui.descriptor().label);
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        if screen.session_delete.is_running(host, key) {
+            screen.session_delete.running = None;
+        }
+        if screen.model.selected_host() != host {
+            return;
+        }
+        if matches!(
+            outcome,
+            SessionDeletion::Deleted | SessionDeletion::Incomplete
+        ) {
+            screen.sessions.remove(key);
+        }
+        if let Some(problem) = crate::recent_sessions::deletion_problem(label, outcome) {
+            screen.launch_error = Some(problem);
+        }
+        screen.sessions.read_again();
+    }
+
     /// Whether the compact layout shows the sessions side.
     pub fn screen_sessions_shown(&self) -> bool {
         self.screen
@@ -4761,7 +4989,7 @@ impl AppModel {
             return;
         };
         let (key, directory) = (row.key.clone(), row.directory.clone());
-        if screen.resuming.as_ref() == Some(&key) {
+        if screen.resuming.as_ref() == Some(&key) || screen.session_delete.is_running(host, &key) {
             return;
         }
         screen.launch_error = None;
@@ -7205,6 +7433,149 @@ mod tests {
             assert_eq!(fixture.model.screen_launch_error().is_none(), opens);
             assert_eq!(fixture.model.is_picker(), !opens);
         }
+    }
+
+    #[test]
+    fn a_server_session_is_deleted_by_that_server_after_the_confirmation() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_server_session_is_deleted_by_that_server_after_the_confirmation",
+        ) {
+            return;
+        }
+        let wanted = |operation: &BrowseOperation| {
+            matches!(operation, BrowseOperation::BrowseSessionDelete { .. })
+        };
+        for (outcome, problem) in [
+            (SessionDeletion::Deleted, None),
+            (SessionDeletion::Incomplete, Some("some of its data")),
+            (
+                SessionDeletion::Failed,
+                Some("Session not deleted: Claude Code"),
+            ),
+            (SessionDeletion::ProgramMissing, Some("was not found")),
+            (SessionDeletion::NoAnswer, Some("did not say in time")),
+        ] {
+            let mut fixture = claude_server();
+            let list = server_sessions("On the server");
+            answer_sessions(&mut fixture, &list);
+            assert!(fixture.model.screen_ask_delete_session(0));
+            fixture.model.screen_answer_delete_session(false);
+            fixture.sync();
+            assert!(fixture.request(wanted).is_none(), "the x deletes nothing");
+
+            assert!(fixture.model.screen_ask_delete_session(0));
+            fixture.model.screen_answer_delete_session(true);
+            let request = fixture.request(wanted).expect("the deletion");
+            assert_eq!(
+                request.operation,
+                BrowseOperation::BrowseSessionDelete {
+                    program: SessionProgram::Claude,
+                    id: "session-1".into(),
+                }
+            );
+            // Nothing else is asked or opened of it meanwhile.
+            assert!(!fixture.model.screen_ask_delete_session(0));
+            fixture.model.screen_open_session(0);
+            assert_eq!(fixture.model.screen_session_opening(), None);
+            // A read that starts before the end may still see the session.
+            fixture.model.screen_sessions_mut().unwrap().refresh();
+            fixture.sync();
+            fixture.server().reply(
+                &request,
+                BrowseOperation::BrowseSessionDeleted {
+                    program: SessionProgram::Claude,
+                    id: "session-1".into(),
+                    outcome,
+                },
+            );
+            fixture.sync();
+            let gone = matches!(
+                outcome,
+                SessionDeletion::Deleted | SessionDeletion::Incomplete
+            );
+            let rows = |fixture: &Fixture| fixture.model.screen_sessions().unwrap().len();
+            assert_eq!(rows(&fixture), usize::from(!gone), "{outcome:?}");
+            answer_sessions(&mut fixture, &list);
+            assert_eq!(rows(&fixture), usize::from(!gone), "{outcome:?}: old read");
+            match (fixture.model.screen_launch_error(), problem) {
+                (None, None) => {}
+                (Some(shown), Some(problem)) => assert!(shown.contains(problem), "{shown}"),
+                other => panic!("{outcome:?}: {other:?}"),
+            }
+            // It is read again, and that answer counts.
+            fixture.sync();
+            answer_sessions(&mut fixture, &list);
+            assert_eq!(rows(&fixture), 1);
+        }
+    }
+
+    #[test]
+    fn a_session_open_in_a_tab_is_not_deleted() {
+        if crate::isolated_home::isolated("app::tests::a_session_open_in_a_tab_is_not_deleted") {
+            return;
+        }
+        let mut fixture = claude_server();
+        answer_sessions(&mut fixture, &server_sessions("On the server"));
+        fixture.model.screen_open_session(0);
+        let request = fixture
+            .request(|operation| matches!(operation, BrowseOperation::BrowseResumeCheck { .. }))
+            .unwrap();
+        assert!(
+            !fixture.model.screen_ask_delete_session(0),
+            "it is being opened"
+        );
+        fixture.server().reply(
+            &request,
+            BrowseOperation::BrowseResumeChecked {
+                program: SessionProgram::Claude,
+                path: path("/srv/app"),
+                result: made_remote::protocol::ResumeCheck::Ready,
+            },
+        );
+        fixture.sync();
+        assert_eq!(fixture.model.workspace_count(), 1);
+        let host = HostId::Ssh(fixture.id);
+        assert!(fixture
+            .model
+            .session_tab(host, SessionProgram::Claude, "session-1")
+            .is_some());
+        assert!(fixture
+            .model
+            .session_tab(HostId::Local, SessionProgram::Claude, "session-1")
+            .is_none());
+    }
+
+    #[test]
+    fn a_local_deletion_uses_the_stores_of_this_user() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_local_deletion_uses_the_stores_of_this_user",
+        ) {
+            return;
+        }
+        let environment = made_platform::host_platform().environment(&[], &[]);
+        let home = ["HOME", "USERPROFILE"]
+            .iter()
+            .find_map(|name| environment.get(name))
+            .unwrap();
+        let project = Path::new(home).join(".claude/projects/project");
+        std::fs::create_dir_all(&project).unwrap();
+        for id in ["one", "two"] {
+            std::fs::write(project.join(format!("{id}.jsonl")), "{}\n").unwrap();
+        }
+        let tui = crate::integrations::PRODUCT
+            .iter()
+            .copied()
+            .find(|tui| tui.session_program() == Some(SessionProgram::Claude))
+            .unwrap();
+        let key = SessionKey {
+            program: SessionProgram::Claude,
+            id: "one".into(),
+        };
+        let answer = crate::recent_sessions::spawn_local_delete(tui, key, Default::default())
+            .unwrap()
+            .recv_timeout(Duration::from_secs(20));
+        assert_eq!(answer, Ok(SessionDeletion::Deleted));
+        assert!(!project.join("one.jsonl").exists() && project.join("two.jsonl").exists());
     }
 
     /// Render one full UI frame of the screen with `events`.

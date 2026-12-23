@@ -20153,7 +20153,8 @@ mod recent_sessions {
     use super::*;
     use made_app::integrations::PRODUCT;
     use made_app::recent_sessions_view::{
-        session_filter_id, session_list_id, session_row_height, session_row_id,
+        session_confirm_id, session_filter_id, session_list_id, session_row_height, session_row_id,
+        session_trash_id,
     };
     use made_app::ui::side_switch_id;
     use made_remote::sessions::{
@@ -20390,6 +20391,7 @@ mod recent_sessions {
             session_filter_id(),
             picker_control_id("refresh-sessions"),
             session_list_id(),
+            session_trash_id(0),
             picker_control_id("close"),
         ]
         .map(at);
@@ -20426,6 +20428,47 @@ mod recent_sessions {
         headless.press_key(egui::Key::Enter);
         headless.pump_until(|model| model.workspace_count() == 1);
         assert!(!headless.model.is_picker());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_open_in_a_tab_is_not_deleted_and_says_why() {
+        if isolated("recent_sessions::a_session_open_in_a_tab_is_not_deleted_and_says_why") {
+            return;
+        }
+        // The stand-in must keep running for its tab to have the session open.
+        let bin = Path::new(&std::env::var_os("HOME").unwrap()).join("bin/opencode");
+        fs::write(bin, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let folder = fs::canonicalize(temp.path()).unwrap();
+        let mut list = sessions(vec![
+            session(0, SessionProgram::OpenCode, "Open"),
+            session(1, SessionProgram::OpenCode, "Other"),
+        ]);
+        for record in &mut list.records {
+            record.directory = folder.display().to_string();
+        }
+        let mut headless = screen(temp.path(), SIZES[0], list);
+        headless.model.screen_open_session(0);
+        headless.pump_until(|model| model.workspace_count() == 1);
+        headless.model.begin_new_workspace();
+        headless.render();
+        headless.render();
+        let mut delete = |index: usize| {
+            assert!(headless.model.screen_ask_delete_session(index));
+            headless.model.screen_answer_delete_session(true);
+            headless.render();
+            headless.render();
+            (
+                headless.model.screen_sessions().unwrap().len(),
+                headless.model.screen_launch_error().map(str::to_owned),
+            )
+        };
+        let (left, error) = delete(0);
+        assert_eq!(left, 2);
+        let error = error.expect("a reason");
+        assert!(error.contains("open in a tab"), "{error}");
+        assert_eq!(delete(1), (1, None));
     }
 
     #[test]
@@ -20565,6 +20608,159 @@ mod recent_sessions {
             shown.contains("Bravo") && !shown.contains("child"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn a_hovered_session_offers_its_trash_and_confirms_in_the_row() {
+        if isolated("recent_sessions::a_hovered_session_offers_its_trash_and_confirms_in_the_row") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        for size in SIZES {
+            let mut list = five();
+            // One whose folder is gone can be deleted too.
+            list.records[1].directory_state = DirectoryState::Missing;
+            let mut headless = screen(temp.path(), size, list);
+            headless.model.screen_show_sessions(true);
+            headless.render();
+            let absent = |headless: &Headless, index| {
+                headless
+                    .ctx
+                    .read_response(session_trash_id(index))
+                    .is_none()
+            };
+            assert!(absent(&headless, 1), "{size:?}: no trash at rest");
+            let row = headless.response(session_row_id(1)).rect;
+            let title = |output: &egui::FullOutput| {
+                text_rects(output, "Bravo", size.1)
+                    .into_iter()
+                    .find(|rect| row.contains(rect.center()))
+                    .unwrap()
+            };
+            let before = title(&headless.render());
+            hover(&mut headless, row.center());
+            std::thread::sleep(Duration::from_millis(200));
+            headless.render();
+            let output = headless.render();
+            assert_eq!(title(&output), before, "{size:?}: the title stays");
+            let trash = headless.response(session_trash_id(1)).rect;
+            assert!(row.contains_rect(trash), "{size:?}: {trash:?} in {row:?}");
+            assert!(trash.width() >= 24.0 && trash.height() >= 24.0);
+            assert!((trash.center().y - row.center().y).abs() < 0.6);
+            for part in ["~/repos", "Folder not found"] {
+                for rect in text_rects(&output, part, size.1) {
+                    assert!(!rect.intersects(trash), "{size:?}: {part}");
+                }
+            }
+            assert!(absent(&headless, 0), "{size:?}: only the row pointed at");
+
+            // The trash asks, and the row opens nothing meanwhile.
+            headless.click(session_trash_id(1));
+            let output = headless.render();
+            assert!(headless.model.screen_session_confirming());
+            let question = *text_rects(&output, "Delete “Bravo”?", size.1)
+                .first()
+                .expect("the question is painted");
+            let check = headless.response(session_confirm_id("confirm")).rect;
+            let cancel = headless.response(session_confirm_id("cancel")).rect;
+            assert!((check.left() - question.right() - 8.0).abs() < 1.5);
+            assert!(check.right() <= cancel.left() && row.contains_rect(check.union(cancel)));
+            assert_eq!(focused(&headless), Some(session_confirm_id("confirm")));
+
+            // The x and Escape give the keyboard back, and the screen stays.
+            headless.click(session_confirm_id("cancel"));
+            headless.render();
+            assert!(!headless.model.screen_session_confirming());
+            assert_eq!(focused(&headless), Some(session_list_id()));
+            assert_eq!(selection(&headless), Some(1));
+            headless.press_key(egui::Key::Delete);
+            headless.render();
+            assert!(headless.model.screen_session_confirming());
+            headless.escape_down();
+            headless.render();
+            assert!(!headless.model.screen_session_confirming());
+            assert!(headless.model.is_picker());
+            assert_eq!(headless.model.screen_sessions().unwrap().len(), 5);
+
+            // The check deletes that session alone; the next row takes over.
+            headless.press_key(egui::Key::Delete);
+            headless.render();
+            let_the_confirmation_arm(&mut headless);
+            headless.click(session_confirm_id("confirm"));
+            headless.render();
+            let shown = output_text(&headless.render());
+            assert!(!shown.contains("Bravo"), "{shown}");
+            for kept in ["Alpha", "Charlie", "Delta", "Echo"] {
+                assert!(shown.contains(kept), "{size:?} {kept}: {shown}");
+            }
+            assert_eq!(selection(&headless), Some(1));
+            assert_eq!(focused(&headless), Some(session_list_id()));
+            assert_eq!(headless.model.screen_launch_error(), None);
+            assert_eq!(headless.model.workspace_count(), 0);
+        }
+    }
+
+    #[test]
+    fn a_question_ends_when_its_row_leaves_the_list() {
+        if isolated("recent_sessions::a_question_ends_when_its_row_leaves_the_list") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut headless = screen(temp.path(), SIZES[0], five());
+        assert!(headless.model.screen_ask_delete_session(1));
+        headless.render();
+        headless
+            .model
+            .screen_sessions_mut()
+            .unwrap()
+            .set_filter("alpha");
+        headless.render();
+        assert!(!headless.model.screen_session_confirming());
+        headless.model.screen_answer_delete_session(true);
+        headless.model.screen_sessions_mut().unwrap().set_filter("");
+        headless.render();
+        assert_eq!(headless.model.screen_sessions().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn without_an_agent_the_folder_side_takes_the_whole_card() {
+        if isolated("recent_sessions::without_an_agent_the_folder_side_takes_the_whole_card") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        for size in SIZES {
+            let mut headless = screen_headless(temp.path(), size.0, size.1, &[]);
+            headless.model.hold_local_sessions(five());
+            headless.model.screen_show_sessions(true);
+            headless.render();
+            let shown = output_text(&headless.render());
+            for absent in ["Recent sessions", "Alpha", "No supported agent"] {
+                assert!(!shown.contains(absent), "{size:?}: {shown}");
+            }
+            let (left, right) = card(size.0);
+            let tree = headless.response(picker_list_id()).rect;
+            assert!(
+                tree.left() - left < 16.0 && right - tree.right() < 16.0,
+                "{size:?}: {tree:?}"
+            );
+            for id in [
+                session_filter_id(),
+                session_list_id(),
+                side_switch_id(true),
+                picker_control_id("refresh-sessions"),
+            ] {
+                assert!(headless.ctx.read_response(id).is_none(), "{size:?}");
+            }
+            headless.focus(launch_id(LaunchKind::Terminal));
+            headless.press_key(egui::Key::Tab);
+            headless.render();
+            assert_eq!(focused(&headless), Some(picker_control_id("close")));
+            headless
+                .ctx
+                .memory_mut(|memory| memory.surrender_focus(picker_control_id("close")));
+            headless.press_key_with_modifiers(egui::Key::Enter, egui::Modifiers::COMMAND);
+            headless.pump_until(|model| model.workspace_count() == 1);
+        }
     }
 
     #[test]
