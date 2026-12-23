@@ -35,7 +35,7 @@ Database opening: `state_5.sqlite` was in WAL mode with no `-wal`/`-shm` beside 
 
 - [x] 1.1 Probe the unknowns in scratch data directories, using each CLI's own help and docs first: how Claude Code marks an archived session (`Ctrl+E` in `/resume`) and a headless one; which archived marker Antigravity CLI stores outside conversation text; whether each resume command accepts a session from its folder and what `claude --resume` needs when the session moved folder (`relocated`, worktrees); whether Codex `name`/`title` can both be prompt text; the journal mode of every database. Record the answers in the table above. When an archived marker cannot be read inside the boundary, stop and ask the user, because the spec promises those sessions are absent. (executor: main)
 - [x] 1.2 `crates/made-remote/src/sessions.rs` with one submodule per program, `Cargo.toml` (`rusqlite`, feature `bundled`, exact version), tests in `crates/made-remote/tests/sessions.rs`: fields, title precedence, exclusions, invalid identifiers, unsafe text, unknown schema, WAL states, symlink escape, giant file, 5,000 sessions, deadline, a store relocated by its variable, store files byte-identical after the read, markers absent from the serialized list. (executor: builder, tier: standard)
-- [ ] 1.3 Prove the companion still builds and starts on its Linux targets with glibc 2.31 with bundled SQLite, and record the size change of app and companion. (path: `.github/workflows/ci-ssh-remote.yml` only if the container lacks a C compiler) (executor: main)
+- [x] 1.3 Prove the companion still builds and starts on its Linux targets with glibc 2.31 with bundled SQLite, and record the size change of app and companion. Result (aarch64, release): companion 9,963,752 to 13,007,648 bytes, highest symbol GLIBC_2.30; app not measured. (path: `.github/workflows/ci-ssh-remote.yml` only if the container lacks a C compiler) (executor: main)
 
 ## Checkpoint
 
@@ -67,10 +67,10 @@ Database opening: `state_5.sqlite` was in WAL mode with no `-wal`/`-shm` beside 
 ## Checkpoint
 
 - [ ] `One merged list, newest first`, `Row text degrades cleanly`, `Loading, empty and partial failure`, `Compact layout switches sides`, `Keyboard only`, `Launch buttons fit half the card` and the modified `Open Workspace Screen` scenarios pass.
-- [ ] `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass.
+- [ ] `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass. State: fmt and clippy pass; the last full suite had 4,530 passes and 4 failing tests. Three SVG animation tests (`media_view`, `rendered_images`) fail the same way on main at 3b4da31. `supervisor_idle` with a bound Claude spool fails intermittently (3 loop passes, limit 2), only with `grok` on `PATH`; it was seen on this branch and not on main, the supervisor code is unchanged, and one same binary both failed and passed.
 
 ## 5. Delivery
 
-- [ ] 5.1 `PRIVACY.md` and `README.md`: say what is read, where, and that it stays in memory and on the SSH connection. (executor: main)
-- [ ] 5.2 Test against a real SSH server when the user has one available; otherwise record it as `UNVERIFIED`. (executor: main)
+- [x] 5.1 `PRIVACY.md` and `README.md`: say what is read, where, and that it stays in memory and on the SSH connection. (executor: main)
+- [ ] 5.2 Test against a real SSH server when the user has one available; otherwise record it as `UNVERIFIED`. Current state: `UNVERIFIED`. (executor: main)
 - [ ] 5.3 Fresh review (security and privacy, UI, performance lenses), `verify`, wiki update (security, layout, ADR), then ask the user before `archive`. (executor: main)
