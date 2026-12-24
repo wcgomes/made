@@ -21,9 +21,9 @@ Environment: AMD Ryzen 9 7900X3D (12C/24T), 15.9 GB RAM; no `/dev/dri`; Vulkan l
 | Idle CPU, one local tab, unfocused (2026-12-02, Apple silicon) | ≈0.05% (was 24–27% with an SSH tab) | Event-driven repaint; see [evidence](../specs/changes/archive/20261203-idle-event-driven-repaint/evidence.md) |
 | CPU with a TUI-like workload, 1700×1080 window (2026-12-06, Apple M4 Pro) | spinner 10 Hz 2.3% (was 6.4%); spinner 20 Hz 4.1% (11.2%); stream 20 Hz 4.7% (16.0%); stream 100 Hz 16.0% (34.0%) | `top` %CPU, not comparable across runs; current numbers in [Measuring terminal CPU](#measuring-terminal-cpu) |
 
-## Built-in browser
+## Agent Browser
 
-Measured on 2026-12-24 on an Apple M4 Pro, macOS 27.2, release build, installed Chrome, a page of 1280×800 points at two pixels per point, from the event Made sends to the decoded image (egui adds at most one frame). Contract: BB-09 in [`add-built-in-browser`](../specs/changes/add-built-in-browser/spec.md).
+Measured on 2026-12-24 on an Apple M4 Pro, macOS 27.2, release build, installed Chrome, a page of 1280×800 points at two pixels per point, from the event Made sends to the decoded image (egui adds at most one frame). Contract: AB-09 in [`add-agent-browser`](../specs/changes/add-agent-browser/spec.md).
 
 | Measurement | Result | Budget |
 |---|---|---|

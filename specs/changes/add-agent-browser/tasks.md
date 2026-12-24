@@ -1,4 +1,4 @@
-# Tasks: add-built-in-browser
+# Tasks: add-agent-browser
 
 Readiness: `analyze` must pass before implementation; review runs `verify` against the persisted spec.
 
@@ -44,7 +44,7 @@ The work started from a prototype for macOS with Claude Code, whose files the ta
   - Still open: a real Codex session (Codex 0.180.0 hung before starting on the test Mac, `codex --version` included), Antigravity subagents, Antigravity's shared server, Claude Code's agent view, equality with the identifiers that Made's hooks report, how soon a switch arrives, the sandbox's message, and OpenCode's skill variable next to the user's own.
 
 ## Checkpoint
-- [ ] BB-10 and BB-11 hold for each agent as written, or the user decided on the difference.
+- [ ] AB-10 and AB-11 hold for each agent as written, or the user decided on the difference.
 
 ## 1. Sound core
 
@@ -52,29 +52,29 @@ The work started from a prototype for macOS with Claude Code, whose files the ta
 - [x] 1.1 Ending a process tree on Windows, and finding leftover processes of a session on all targets, with tests on real child processes. (path: `crates/made-platform/src/process.rs`) (executor: builder, tier: standard) [P]
 - [x] 1.2 Replace `scripts/made-browser.sh` with the native helper: as `design.md` describes, both sides of the endpoint included. Share the private socket and pipe code of `open_url.rs` instead of copying it, extended to concurrent clients on Windows. Tests use a fake CLI and a fake Made: each answer, several instances, a stale instance file, a foreign agent's variable, a blocked connection, odd arguments. (path: `crates/made-platform/src/{browser_helper,browser_endpoint,open_url}.rs`, `crates/made-platform/src/bin/made-browser.rs`, `crates/made-platform/Cargo.toml`) (executor: builder, tier: standard)
 - [x] 1.3 Split `browser.rs` (2145 lines) by responsibility into `crates/made-app/src/browser/` (session and lifetime, tasks, stream, page list and icons, address) without behaviour change, moving `browser_chrome.rs` and `browser_view.rs` beside them; then fix, test first: every process of a session ends when the daemon died or froze (own temporary folder per session, passed only to the CLI and not to the tab's shell); no thread wakes more than once per second while a static page is shown, which removes the 8 ms read loop, the 500 ms title poll and the 100 ms consent poll, and the mark files `want` and `ready` with it; the table of browsers per conversation, with switching, several tabs on one conversation, adoption of a page opened before the first prompt, and the tab as fallback; one socket folder per browser, with `close --all` at its end; processes ended before an update is applied; session files and the socket length check per platform (`.port` on Windows, no length limit there); the downloaded browser's folder on Windows (`USERPROFILE`); uninstall limited to the versions Made downloaded; the lookup of the tools beside the executable in installed builds and in `browser/` in development builds. (path: `crates/made-app/src/browser/`) (executor: main)
-- [x] 1.4 Failed starts (BB-06): reason in one or two lines, including the missing library and the blocked Linux sandbox, with `Download browser` and `Use my installed Chrome`; the second finds the installed Chrome (standard locations per platform, in `made-platform`) and adds it to the answer. Captured CLI outputs as fixtures. (path: `crates/made-app/src/browser/`, `crates/made-platform/src/`) (executor: main)
+- [x] 1.4 Failed starts (AB-06): reason in one or two lines, including the missing library and the blocked Linux sandbox, with `Download browser` and `Use my installed Chrome`; the second finds the installed Chrome (standard locations per platform, in `made-platform`) and adds it to the answer. Captured CLI outputs as fixtures. (path: `crates/made-app/src/browser/`, `crates/made-platform/src/`) (executor: main)
 
 ## Checkpoint
-- [x] Tests cover BB-01, BB-02, BB-03, BB-04, BB-05 and BB-06 scenarios, including a killed and a stopped daemon; `RE-01` and `RE-08` counters stay within limits with a static page shown.
+- [x] Tests cover AB-01, AB-02, AB-03, AB-04, AB-05 and AB-06 scenarios, including a killed and a stopped daemon; `RE-01` and `RE-08` counters stay within limits with a static page shown.
 
 ## 2. Agents
 
-- [x] 2.1 Move the skill to its shared source, rename it `made-browser`, complete the rules of BB-11 (no other session or profile, sandbox approval, refusal), and stage it into the five packages in the desktop and development stages. Show the PowerShell form of the command where Windows agents need it. Remove `plugins/claude-code-browser/`. (path: `plugins/made-browser/`, `.github/scripts/stage-desktop-package.py`, `scripts/stage-browser.sh`) (executor: main)
+- [x] 2.1 Move the skill to its shared source, rename it `made-browser`, complete the rules of AB-11 (no other session or profile, sandbox approval, refusal), and stage it into the five packages in the desktop and development stages. Show the PowerShell form of the command where Windows agents need it. Remove `plugins/claude-code-browser/`. (path: `plugins/made-browser/`, `.github/scripts/stage-desktop-package.py`, `scripts/stage-browser.sh`) (executor: main)
 - [x] 2.2 Claude Code: the skill comes with the existing plugin entry; remove `add_browser_tools` and `add_plugin`. OpenCode: add the package's skill folder to `OPENCODE_CONFIG_CONTENT`, keeping the user's value. (path: `crates/made-app/src/integrations/{claude_code,opencode}/`, `crates/made-app/src/integrations/mod.rs`) (executor: main)
 - [x] 2.3 Codex: skill copied by `stage_marketplace`; reinstall of an equal version that lacks it, only when the shipped package has one, because the SSH companion shares `codex::install`. Check first that `codex plugin add` replaces an equal version; if not, remove Made's own copy first. The conversation on screen is `displayed_session_id`, not the hook's. (path: `crates/made-app/src/integrations/codex/`, `crates/made-remote/src/codex.rs`, `plugins/codex-made/`) (executor: builder, tier: scoped)
 - [x] 2.4 Antigravity: skill in the staged package, and reinstall of an equal version that lacks it. (path: `crates/made-app/src/integrations/antigravity/plugin.rs`) (executor: builder, tier: scoped) [P]
 - [x] 2.5 Grok: remove Made's own older copy with `grok plugin uninstall grok-made --confirm`, then install; reinstall of an equal version that lacks the skill. An AppImage's package path changes with each version, so check that one copy remains there too. Check whether the SSH companion's Grok install has the same defect; if so, report it, do not fix it here. (path: `crates/made-app/src/integrations/grok/plugin.rs`) (executor: builder, tier: scoped) [P]
 
 ## Checkpoint
-- [ ] BB-11 scenarios pass with real Codex sessions (consent as in 0.1); `integration_modules`, `fake_integration` and the launch matrix pass with the new values; AIA-07, `Shipped Grok plugin install` and `Automatic idempotent Antigravity plugin install` scenarios pass, the install ones with throwaway homes.
+- [ ] AB-11 scenarios pass with real Codex sessions (consent as in 0.1); `integration_modules`, `fake_integration` and the launch matrix pass with the new values; AIA-07, `Shipped Grok plugin install` and `Automatic idempotent Antigravity plugin install` scenarios pass, the install ones with throwaway homes.
 
 ## 3. Panel
 
-- [x] 3.1 Compare the panel and About with BB-07, BB-08 and `About Presentation`, and close the gaps: dead keys and input methods, the globe button in a shell tab while a question waits, a file opened over the panel, a move between screens of different density (the scale is fixed at tab start today), keyboard reach and accessible names of every control, 720×480, each state of the panel. Tests per scenario. (path: `crates/made-app/src/browser/`, `crates/made-app/src/ui.rs`, `crates/made-app/src/workbench.rs`) (executor: main)
-- [x] 3.2 Measure BB-09 with a release build and a local test page (sharpness at the screen's density, click to visible change, scrolling frame rate, idle wakeups, terminal input delay while a page animates) and fix what misses it. Record the numbers in `wiki/performance.md`. (executor: main)
+- [x] 3.1 Compare the panel and About with AB-07, AB-08 and `About Presentation`, and close the gaps: dead keys and input methods, the globe button in a shell tab while a question waits, a file opened over the panel, a move between screens of different density (the scale is fixed at tab start today), keyboard reach and accessible names of every control, 720×480, each state of the panel. Tests per scenario. (path: `crates/made-app/src/browser/`, `crates/made-app/src/ui.rs`, `crates/made-app/src/workbench.rs`) (executor: main)
+- [x] 3.2 Measure AB-09 with a release build and a local test page (sharpness at the screen's density, click to visible change, scrolling frame rate, idle wakeups, terminal input delay while a page animates) and fix what misses it. Record the numbers in `wiki/performance.md`. (executor: main)
 
 ## Checkpoint
-- [ ] BB-07, BB-08, BB-09, `About Presentation` and `Responsiveness and Lightness` scenarios have a passing test or a recorded measurement.
+- [ ] AB-07, AB-08, AB-09, `About Presentation` and `Responsiveness and Lightness` scenarios have a passing test or a recorded measurement.
 
 ## 4. Release
 
@@ -88,6 +88,6 @@ The work started from a prototype for macOS with Claude Code, whose files the ta
 
 ## 5. Delivery
 
-- [x] 5.1 Test both BB-12 scenarios (clean logs and diagnostics; foreign origin refused by the pinned CLI). `PRIVACY.md`, `README.md`, `wiki/security.md` (accepted residuals of BB-12), `wiki/architecture.md`, the integration pages (`wiki/integration/grok.md` says that Made never runs Grok's uninstall), and `wiki/operations/update-agent-browser.md` for the helper, the skill's new place, the third hash and the notices. (executor: main)
-- [ ] 5.2 Full suite, clippy, formatting and Python tests; each of the five agents once in a real session (BB-10); a manual pass on macOS by the user. State which Windows and Linux behaviour was seen only in CI. (executor: main)
+- [x] 5.1 Test both AB-12 scenarios (clean logs and diagnostics; foreign origin refused by the pinned CLI). `PRIVACY.md`, `README.md`, `wiki/security.md` (accepted residuals of AB-12), `wiki/architecture.md`, the integration pages (`wiki/integration/grok.md` says that Made never runs Grok's uninstall), and `wiki/operations/update-agent-browser.md` for the helper, the skill's new place, the third hash and the notices. (executor: main)
+- [ ] 5.2 Full suite, clippy, formatting and Python tests; each of the five agents once in a real session (AB-10); a manual pass on macOS by the user. State which Windows and Linux behaviour was seen only in CI. (executor: main)
 - [x] 5.3 Independent review of the whole change against this spec with the lenses security, performance, verification and experience; fix, re-review, then `verify`. (executor: main)

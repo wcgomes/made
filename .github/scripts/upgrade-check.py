@@ -7,7 +7,7 @@ Usage: upgrade-check.py --form setup|pkg|zip|appimage --assets DIR
 Installs the previous release from DIR per-user (as smoke-installed.py does),
 seeds app data (an SSH server record and the REL-10 choice), runs the
 installed build's `--update` (check and download only), then
-`--update --apply` with no Made window but a built-in browser of the previous
+`--update --apply` with no Made window but an Agent Browser of the previous
 release open (from the first release that has one), and fails unless the installed
 build then reports the latest version, the seeded app data is byte-for-byte
 unchanged, the REL-03 layout is complete (on macOS also signed) and the smoke line shows the
@@ -139,7 +139,7 @@ def open_browser(exe_dir: Path) -> tuple[Path, dict[str, str]] | None:
     """Run the browser of the installed release, as an open tab would."""
     cli = exe_dir / ("agent-browser.exe" if os.name == "nt" else "agent-browser")
     if not cli.is_file():
-        print("the previous release has no built-in browser", flush=True)
+        print("the previous release has no Agent Browser", flush=True)
         return None
     folder = tempfile.mkdtemp(prefix="mb", dir=None if os.name == "nt" else "/tmp")
     env = dict(os.environ, AGENT_BROWSER_SOCKET_DIR=folder, AGENT_BROWSER_SESSION="upgrade")

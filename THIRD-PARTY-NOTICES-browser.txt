@@ -1,6 +1,6 @@
 Third-party notices for agent-browser 0.45.1
 
-Made's built-in browser is run by the program agent-browser, a release of
+Made's Agent Browser is run by the program agent-browser, a release of
 https://github.com/vercel-labs/agent-browser/tree/v0.45.1
 under the Apache License 2.0, whose text follows. It is unmodified, except
 that on macOS Made's package signs it again. The program contains the

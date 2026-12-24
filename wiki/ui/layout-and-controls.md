@@ -71,7 +71,7 @@ Panels have no separator lines; cards and gaps do the grouping. The Explorer is 
 - Binary, invalid UTF-8, over-2-MiB, missing, unreadable and empty states use safe cards/messages; no raw binary is rendered.
 - The hidden shell keeps running and consuming bounded output. Hidden file-view input never reaches it. A root change returns a clean view to the terminal; a document with unsaved edits stays open as a retained document.
 
-## Built-in browser panel
+## Agent Browser panel
 
 - A globe button sits 6 pt from the top right corner of the terminal, without a background until hovered. A shell tab shows it only while a browser runs or a question, download or failure waits. It opens the panel over the whole terminal area.
 - The panel has two rows: page tabs with the panel's own controls at the right (quit, split, full, hide), and back, forward, reload, address and "open in your browser". Hiding keeps the browser; quitting discards its sign-ins.

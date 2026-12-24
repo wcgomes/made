@@ -1,4 +1,4 @@
-# Design: add-built-in-browser
+# Design: add-agent-browser
 
 ## Approach
 

@@ -131,7 +131,7 @@ def install(form: str, assets: Path, version: str) -> tuple[list[str], Path, Pat
 
 
 def check_browser(exe_dir: Path, install_root: Path) -> None:
-    """The files of the built-in browser, by running them."""
+    """The files of the Agent Browser, by running them."""
     exe = ".exe" if os.name == "nt" else ""
     pins = json.loads((ROOT / ".github/scripts/agent-browser.json").read_text(encoding="utf-8"))
     cli = exe_dir / f"agent-browser{exe}"
@@ -163,7 +163,7 @@ def check_browser(exe_dir: Path, install_root: Path) -> None:
     check(not chromes, f"no Chrome is installed with Made {[str(path) for path in chromes] or ''}".rstrip())
     if os.name != "nt":
         for path in [cli, *helpers]:
-            check(path.is_file() and bool(path.stat().st_mode & stat.S_IXUSR), f"{path.relative_to(path.parents[4])} is executable")
+            check(path.is_file() and bool(path.stat().st_mode & stat.S_IXUSR), f"{path} is executable")
 
 
 def check_layout(exe_dir: Path, install_root: Path) -> None:

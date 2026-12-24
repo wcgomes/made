@@ -700,12 +700,19 @@ mod tests {
         pane
     }
 
+    /// The build folder with the staged browser. How far above the test
+    /// program it is depends on Cargo's version.
+    fn build_dir() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let mut folders = exe.ancestors().skip(1);
+        let build = folders.find(|folder| folder.join(TOOLS_DIR).is_dir());
+        build.expect("run scripts/stage-browser.sh").to_path_buf()
+    }
+
     /// A pool of the staged tools that keeps downloads in `home`.
     fn live_pool(run: &Path, home: &Path) -> Arc<Pool> {
-        let exe = std::env::current_exe().unwrap();
-        let tools = exe.parent().and_then(Path::parent).unwrap().join(TOOLS_DIR);
         let places = pool::Places {
-            tools: BrowserTools::in_dir(&tools).expect("run scripts/stage-browser.sh"),
+            tools: BrowserTools::in_dir(&build_dir().join(TOOLS_DIR)).unwrap(),
             run: run.to_path_buf(),
             notes: home.join("notes"),
             home: home.to_path_buf(),
@@ -854,9 +861,7 @@ mod tests {
         std::thread::spawn(move || serve(listener));
         let temp = short_temp();
         // Downloaded by the first run and kept beside the tools.
-        let exe = std::env::current_exe().unwrap();
-        let home = exe.parent().and_then(Path::parent).unwrap();
-        let home = home.join("browser-home");
+        let home = build_dir().join("browser-home");
         std::fs::create_dir_all(home.join("notes")).unwrap();
         std::fs::write(home.join("notes/choice"), "download").unwrap();
         let pool = live_pool(temp.path(), &home);
@@ -1242,9 +1247,7 @@ mod tests {
         inputs.app_data = Some(home.clone());
         inputs.local_app_data = Some(home.clone());
         let data = AppPaths::resolve(&inputs).unwrap().data_dir;
-        let exe = std::env::current_exe().unwrap();
-        let build = exe.parent().and_then(Path::parent).unwrap();
-        let skill = build.join("plugins/claude-code-made/skills/made-browser/bin");
+        let skill = build_dir().join("plugins/claude-code-made/skills/made-browser/bin");
         let ask = |id: Option<&str>, args: &[&str]| {
             let mut command = Command::new(skill.join("made-browser"));
             command

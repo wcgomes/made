@@ -25,7 +25,7 @@ Made only makes outbound network requests in the following cases:
 3. **Previewed documents and web links:**
    - When you open a Markdown or HTML file in the rendered preview, any remote `http`/`https` images referenced by that document are requested directly from their hosting servers.
    - External web links open in your browser only after you explicitly confirm them.
-4. **The built-in browser:**
+4. **The Agent Browser:**
    - The first time you or your agent need it, Made asks before downloading Chrome for Testing from Google (`googlechromelabs.github.io` and `storage.googleapis.com`). If you accept, Made looks there for a newer version about once a week, while you use the browser. If you refuse, it uses the Chrome installed on your computer and downloads nothing.
    - The browser then connects to the pages that you or your agent open, and is governed by [Google's terms](https://www.google.com/chrome/terms/).
 

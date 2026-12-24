@@ -1,6 +1,6 @@
 # Update agent-browser
 
-The built-in browser runs a pinned `agent-browser` release: version and SHA-256 per platform in [`agent-browser.json`](../../.github/scripts/agent-browser.json). It changes only with a Made release. `agent-browser upgrade` cannot change it: that command acts on a global npm, Homebrew or Cargo install. Chrome for Testing is separate and moves on its own: Made runs `agent-browser install` weekly for users who downloaded it.
+The Agent Browser runs a pinned `agent-browser` release: version and SHA-256 per platform in [`agent-browser.json`](../../.github/scripts/agent-browser.json). It changes only with a Made release. `agent-browser upgrade` cannot change it: that command acts on a global npm, Homebrew or Cargo install. Chrome for Testing is separate and moves on its own: Made runs `agent-browser install` weekly for users who downloaded it.
 
 Because the CLI is pinned, the agent's [skill](../../plugins/made-browser/SKILL.md) can only go stale in this procedure. Reviewing it is part of every update.
 

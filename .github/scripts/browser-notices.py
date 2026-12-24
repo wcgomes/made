@@ -323,7 +323,7 @@ def write(version: str, license_text: str, sections: list[tuple[str, list[Compon
     out = [
         f"Third-party notices for agent-browser {version}",
         "",
-        "Made's built-in browser is run by the program agent-browser, a release of",
+        "Made's Agent Browser is run by the program agent-browser, a release of",
         f"https://github.com/vercel-labs/agent-browser/tree/v{version}",
         "under the Apache License 2.0, whose text follows. It is unmodified, except",
         "that on macOS Made's package signs it again. The program contains the",

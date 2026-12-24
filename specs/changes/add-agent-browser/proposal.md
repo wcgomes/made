@@ -1,4 +1,4 @@
-# Proposal: Built-in browser
+# Proposal: Agent Browser
 
 ## Intent
 
@@ -6,7 +6,7 @@ Give each agent conversation in a local tab a browser that its agent and the use
 
 ## Scope
 
-A new `built-in-browser` domain: the browser of a conversation, its panel, the download of its Chrome, its use by Antigravity, Claude Code, Codex, Grok Build and OpenCode, its safety limits and its lifetime. Delivery on every desktop release target: macOS arm64, Linux x64 and Windows x64. Changes to realized requirements: launch composition (AIA-07), Grok plugin install, Antigravity plugin install, the no-webview rule, the workspace layout, About, and the installed layout (REL-03, REL-04).
+A new `agent-browser` domain: the browser of a conversation, its panel, the download of its Chrome, its use by Antigravity, Claude Code, Codex, Grok Build and OpenCode, its safety limits and its lifetime. Delivery on every desktop release target: macOS arm64, Linux x64 and Windows x64. Changes to realized requirements: launch composition (AIA-07), Grok plugin install, Antigravity plugin install, the no-webview rule, the workspace layout, About, and the installed layout (REL-03, REL-04).
 
 ## Non-goals
 
