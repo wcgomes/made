@@ -1997,8 +1997,9 @@ fn create_private_dir_all(path: &Path) -> Result<(), PlatformError> {
 }
 
 /// Create a directory of Made that only this user may enter, with its missing
-/// parents, or make an existing one so. Works on every desktop family, unlike
-/// [`ensure_private_directory`], which a companion's host must support.
+/// parents, or make an existing one so. Other programs may fill it. Works on
+/// every desktop family, unlike [`ensure_private_directory`], which a
+/// companion's host must support.
 ///
 /// # Errors
 ///
@@ -2011,7 +2012,8 @@ pub fn ensure_app_directory(path: &Path) -> Result<(), PlatformError> {
     }
     #[cfg(not(unix))]
     {
-        create_private_dir_all(path)
+        private_metadata::create_or_tighten_private_tree(path)
+            .map_err(|error| PlatformError::io("create app directory", error))
     }
 }
 
