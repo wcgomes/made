@@ -11,6 +11,7 @@ use std::{
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
+    time::{Duration, Instant},
 };
 
 use made_platform::browser_endpoint::{Answer, Claim, Endpoint, Incoming, Request};
@@ -23,8 +24,16 @@ use made_platform::{
 /// Makes this program the CLI, and names the file for its report.
 const REPORT: &str = "MADE_TEST_CLI_REPORT";
 const EXIT: &str = "MADE_TEST_CLI_EXIT";
+/// Makes the CLI leave a process behind, and this program be that process.
+const LEAVES: &str = "MADE_TEST_CLI_LEAVES";
+const LEFT: &str = "MADE_TEST_CLI_LEFT";
+/// How long that process stays.
+const STAYS: Duration = Duration::from_secs(30);
 
 fn main() {
+    if std::env::var_os(LEFT).is_some() {
+        return thread::sleep(STAYS);
+    }
     if let Some(report) = std::env::var_os(REPORT) {
         cli(Path::new(&report));
     }
@@ -36,6 +45,7 @@ fn main() {
         ("commands_without_a_browser", commands_without_a_browser),
         ("a_file_of_an_ended_made", a_file_of_an_ended_made),
         ("a_held_command_lets_others_pass", a_held_command),
+        ("a_process_left_behind", a_process_left_behind),
         #[cfg(target_os = "macos")]
         ("a_real_sandbox", a_real_sandbox),
     ];
@@ -82,8 +92,34 @@ fn cli(report: &Path) -> ! {
     std::io::stdin().read_to_end(&mut input).unwrap();
     std::io::stdout().write_all(&input).unwrap();
     eprint!("from the CLI");
+    if std::env::var_os(LEAVES).is_some() {
+        leave_process();
+    }
     let code = std::env::var(EXIT).map_or(0, |code| code.parse().unwrap());
     std::process::exit(code);
+}
+
+/// Starts a process that outlives this one, and keeps this one's streams from
+/// it as agent-browser does.
+fn leave_process() {
+    #[cfg(windows)]
+    for stream in [
+        std::os::windows::io::AsRawHandle::as_raw_handle(&std::io::stdout()),
+        std::os::windows::io::AsRawHandle::as_raw_handle(&std::io::stderr()),
+    ] {
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+        // SAFETY: the handle is this process's own and stays open.
+        let done = unsafe { SetHandleInformation(stream.cast(), HANDLE_FLAG_INHERIT, 0) };
+        assert_ne!(done, 0);
+    }
+    let mut left = Command::new(std::env::current_exe().unwrap())
+        .env(LEFT, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(left.try_wait().unwrap().is_none());
 }
 
 fn escaped(text: &std::ffi::OsStr) -> String {
@@ -350,7 +386,7 @@ fn commands_without_a_browser() {
     // Nobody was asked: closing leaves no question behind.
     thread::scope(|scope| {
         let next = scope.spawn(|| endpoint.next().is_none());
-        thread::sleep(std::time::Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
         endpoint.close();
         assert!(next.join().unwrap());
     });
@@ -402,12 +438,24 @@ fn a_held_command() {
     assert!(!open.is_gone());
     held.kill().unwrap();
     held.wait().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while !open.is_gone() {
-        assert!(std::time::Instant::now() < deadline, "it is not noticed");
-        thread::sleep(std::time::Duration::from_millis(20));
+        assert!(Instant::now() < deadline, "it is not noticed");
+        thread::sleep(Duration::from_millis(20));
     }
     open.send(Answer::Unknown);
+}
+
+/// The browser runs on after the command that started it. An agent that reads
+/// the command's output must not wait for the browser's end.
+fn a_process_left_behind() {
+    let home = Home::new();
+    let endpoint = home.publish();
+    let child = home.helper().arg("open").env(LEAVES, "1").spawn().unwrap();
+    serve(&endpoint, browser("own"));
+    let answered = Instant::now();
+    assert!(child.wait_with_output().unwrap().status.success());
+    assert!(answered.elapsed() < STAYS / 2, "{:?}", answered.elapsed());
 }
 
 /// As agents sandbox their commands: reading is allowed, connecting is not.

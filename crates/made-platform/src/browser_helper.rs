@@ -320,8 +320,30 @@ fn become_cli(launch: &Launch, arguments: &[OsString]) -> io::Result<i32> {
 /// Run the CLI and return its exit code.
 #[cfg(windows)]
 fn become_cli(launch: &Launch, arguments: &[OsString]) -> io::Result<i32> {
+    keep_own_streams();
     let status = command(launch, arguments).status()?;
     Ok(status.code().unwrap_or(EXIT_TRY_AGAIN))
+}
+
+/// The CLI gets copies of this process's streams. The originals must not reach
+/// it as well: it would pass them on to its background process, and an agent
+/// that reads the output would wait until the browser closes.
+#[cfg(windows)]
+fn keep_own_streams() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    let streams = [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ];
+    for stream in streams.into_iter().filter(|stream| !stream.is_null()) {
+        // SAFETY: the handle is this process's own and stays open. When it
+        // fails, the stream is only passed on as before.
+        unsafe {
+            SetHandleInformation(stream.cast(), HANDLE_FLAG_INHERIT, 0);
+        }
+    }
 }
 
 fn command(launch: &Launch, arguments: &[OsString]) -> Command {

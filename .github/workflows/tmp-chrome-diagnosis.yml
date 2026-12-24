@@ -1,0 +1,45 @@
+# Temporary: why does an installed Chrome not start on Windows? Not for main.
+name: Temporary Chrome diagnosis
+on:
+  push:
+    branches: [feat/agent-browser]
+    paths: [.github/workflows/tmp-chrome-diagnosis.yml]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - shell: bash
+        run: |
+          unset CI
+          set +e
+          python .github/scripts/fetch-agent-browser.py --target x86_64-pc-windows-msvc --out "$PWD/ab.exe"
+          chrome='C:\Program Files\Google\Chrome\Application\chrome.exe'
+          ls "/c/Program Files/Google/Chrome/Application"
+          root="$(cygpath -w "$(mktemp -d)")"
+          try() { # name, then VAR=value...
+            local name="$1"; shift
+            mkdir -p "$root\\$name"
+            local start=$SECONDS
+            echo "=== $name"
+            env AGENT_BROWSER_SESSION=b "AGENT_BROWSER_SOCKET_DIR=$root\\$name" "$@" timeout 60 ./ab.exe open about:blank > "$name.log" 2>&1 < /dev/null
+            echo "exit $? after $((SECONDS-start)) s"; head -c 1500 "$name.log"; echo
+            env AGENT_BROWSER_SESSION=b "AGENT_BROWSER_SOCKET_DIR=$root\\$name" "$@" timeout 20 ./ab.exe close > /dev/null 2>&1 < /dev/null
+          }
+          x="AGENT_BROWSER_EXECUTABLE_PATH=$chrome"
+          try plain "$x"
+          try again "$x"
+          try scale "$x" AGENT_BROWSER_ARGS=--force-device-scale-factor=1
+          mkdir -p "$root\\home"
+          try home "$x" "USERPROFILE=$root\\home"
+          mkdir -p "$root\\tmp"
+          try tmp "$x" "TMP=$root\\tmp" "TEMP=$root\\tmp"
+          mkdir -p "$root\\own"
+          icacls "$root\\own" //inheritance:r //grant:r "$USERNAME:F"
+          try own "$x" "TMP=$root\\own" "TEMP=$root\\own"
+          echo "=== Chrome itself"
+          timeout 25 "$chrome" --headless=new --remote-debugging-port=0 "--user-data-dir=$root\\direct" --no-first-run --enable-logging=stderr --v=0 about:blank > direct.log 2>&1 < /dev/null
+          echo "exit $?"; head -c 3000 direct.log; ls "$(cygpath "$root\\direct")" | head -20
