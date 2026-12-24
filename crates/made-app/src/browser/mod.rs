@@ -898,9 +898,22 @@ mod tests {
         // Showing it streams the page at its panel's size and full density.
         first.set_watching(true);
         first.set_viewport(700, 500);
-        until("a frame", || {
-            first.take_frame().filter(|frame| frame.size == [1050, 750])
-        });
+        let asked = Instant::now();
+        let mut sizes = Vec::new();
+        while sizes.last() != Some(&[1050, 750]) {
+            if let Some(frame) = first.take_frame() {
+                sizes.push(frame.size);
+            }
+            if asked.elapsed() > Duration::from_secs(15) {
+                let page = agent(&["eval", "[innerWidth, innerHeight, devicePixelRatio]+''"]);
+                let state = first.page();
+                panic!(
+                    "no frame of the panel's size: {sizes:?}, page {page}, {:?}, error {:?}",
+                    state.size, state.error
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert_eq!(agent(&["eval", "devicePixelRatio"]), "1.5");
         assert!(first.page().url.ends_with("/agent"));
         // A page of another site cannot watch it.
