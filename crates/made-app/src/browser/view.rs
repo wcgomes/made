@@ -111,6 +111,10 @@ fn split_rects(area: Rect, share: f32, gap: f32) -> (Rect, Rect) {
     )
 }
 
+/// How many pixels an image may differ from the area it was asked to fill:
+/// pages have whole points, and Chrome rounds its window.
+const ROUNDED_PIXELS: f32 = 4.0;
+
 /// The page image centered in `area` without distortion, never enlarged.
 fn page_rect(area: Rect, page: egui::Vec2) -> Rect {
     if page.x < 1.0 || page.y < 1.0 {
@@ -130,6 +134,26 @@ fn on_pixels(shown: Rect, image: [usize; 2], density: f32) -> Rect {
     }
     let corner = (shown.min.to_vec2() * density).round() / density;
     Rect::from_min_size(corner.to_pos2(), size)
+}
+
+/// Where the page's image goes. A page asked to fill `area` keeps its pixels:
+/// what Chrome rounds up beyond the area is cut off by [`cut_to`].
+fn image_rect(area: Rect, page: egui::Vec2, image: [usize; 2], density: f32) -> Rect {
+    let size = egui::vec2(image[0] as f32, image[1] as f32) / density;
+    let off = (size - area.size()).abs() * density;
+    if off.x <= ROUNDED_PIXELS && off.y <= ROUNDED_PIXELS {
+        let corner = (area.min.to_vec2() * density).round() / density;
+        return Rect::from_min_size(corner.to_pos2(), size);
+    }
+    on_pixels(page_rect(area, page), image, density)
+}
+
+/// The part of an image drawn on `image` that is inside `area`, and which part
+/// of the texture that is.
+fn cut_to(area: Rect, image: Rect) -> (Rect, Rect) {
+    let seen = image.intersect(area);
+    let part = |at: Pos2| ((at - image.min) / image.size()).to_pos2();
+    (seen, Rect::from_min_max(part(seen.min), part(seen.max)))
 }
 
 /// `image`, with pixels left out evenly when a side is over `max`.
@@ -631,7 +655,8 @@ impl Workbench {
             }
             return;
         };
-        let image = on_pixels(page_rect(page_area, page.size), pixels, density);
+        let image = image_rect(page_area, page.size, pixels, density);
+        let (seen, part) = cut_to(page_area, image);
         // The page fills the card down to its round corners.
         let round = |corner: Pos2, inside: Pos2| {
             if (corner - inside).length() < 1.0 {
@@ -642,19 +667,16 @@ impl Workbench {
         };
         ui.painter().add(
             egui::epaint::RectShape::filled(
-                image,
+                seen,
                 CornerRadius {
                     nw: 0,
                     ne: 0,
-                    sw: round(body.left_bottom(), image.left_bottom()),
-                    se: round(body.right_bottom(), image.right_bottom()),
+                    sw: round(body.left_bottom(), seen.left_bottom()),
+                    se: round(body.right_bottom(), seen.right_bottom()),
                 },
                 egui::Color32::WHITE,
             )
-            .with_texture(
-                texture,
-                Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            ),
+            .with_texture(texture, part),
         );
         if blocked {
             return;
@@ -1570,6 +1592,20 @@ mod tests {
         assert!((corner - corner.round()).length() < 0.01);
         // Another size stays scaled.
         assert_eq!(on_pixels(body, [800, 600], 1.5), body);
+
+        // Chrome on Linux adds rows below a page of 700 by 500 points.
+        let body = Rect::from_min_size(egui::pos2(6.0, 10.0), egui::vec2(700.0, 500.0));
+        let image = image_rect(body, egui::vec2(700.0, 501.3), [1050, 752], 1.5);
+        assert_eq!(image.min, body.min);
+        assert!((image.size() * 1.5 - egui::vec2(1050.0, 752.0)).length() < 0.01);
+        let (seen, part) = cut_to(body, image);
+        assert_eq!(seen, body);
+        assert_eq!((part.min, part.max.x), (Pos2::ZERO, 1.0));
+        assert!((part.max.y - 750.0 / 752.0).abs() < 1e-5);
+        // A smaller page that the agent set is centered, whole.
+        let small = image_rect(body, egui::vec2(400.0, 300.0), [600, 450], 1.5);
+        assert!((small.center() - body.center()).length() < 1.0);
+        assert_eq!(cut_to(body, small).0, small);
     }
 
     #[test]

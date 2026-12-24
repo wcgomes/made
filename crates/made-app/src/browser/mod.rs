@@ -899,8 +899,9 @@ mod tests {
         first.set_watching(true);
         first.set_viewport(700, 500);
         let asked = Instant::now();
-        let mut sizes = Vec::new();
-        while sizes.last() != Some(&[1050, 750]) {
+        let mut sizes: Vec<[usize; 2]> = Vec::new();
+        // Chrome on Linux adds rows below the page.
+        while !matches!(sizes.last(), Some([1050, 750..=754])) {
             if let Some(frame) = first.take_frame() {
                 sizes.push(frame.size);
             }
