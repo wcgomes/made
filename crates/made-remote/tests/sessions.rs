@@ -10,8 +10,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use made_platform::Environment;
 use made_remote::sessions::{
-    self, read_sessions, read_sessions_within, DeletionStart, DirectoryState, SessionDeletion,
-    SessionList, SessionProgram, SessionRecord, SourceFailure, MAX_SESSIONS, SOURCE_DEADLINE,
+    self, opencode_root_session, read_sessions, read_sessions_within, DeletionStart,
+    DirectoryState, SessionDeletion, SessionList, SessionProgram, SessionRecord, SourceFailure,
+    MAX_SESSIONS, SOURCE_DEADLINE,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -730,6 +731,31 @@ fn opencode_reads_the_old_table_only_without_the_new_one() {
     assert_eq!(host.ids(OpenCode), [""; 0]);
     opencode_session(&store, "new", 1, &host.work());
     assert_eq!(host.ids(OpenCode), ["new"]);
+}
+
+#[test]
+fn an_opencode_subagent_leads_to_the_session_that_started_it() {
+    let host = Host::new();
+    let limit = Duration::from_secs(5);
+    let root = |id: &str| opencode_root_session(&host.environment(), id, limit).unwrap();
+    assert_eq!(root("top"), None, "no store");
+    let store = host.opencode();
+    for id in ["top", "child", "grandchild", "loop"] {
+        opencode_session(&store, id, 1, &host.work());
+    }
+    store
+        .execute_batch(
+            "UPDATE session_v2 SET parent_id = 'top' WHERE id = 'child';
+             UPDATE session_v2 SET parent_id = 'child' WHERE id = 'grandchild';
+             UPDATE session_v2 SET parent_id = 'loop' WHERE id = 'loop';",
+        )
+        .unwrap();
+    for id in ["top", "child", "grandchild"] {
+        assert_eq!(root(id).as_deref(), Some("top"), "{id}");
+    }
+    assert_eq!(root("loop").as_deref(), Some("loop"));
+    assert_eq!(root("missing"), None);
+    assert_eq!(root("x' OR '1'='1"), None);
 }
 
 #[test]

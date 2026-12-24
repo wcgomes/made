@@ -2164,12 +2164,14 @@ dependencies = [
 name = "made-app"
 version = "0.0.0-dev"
 dependencies = [
+ "base64 0.22.1",
  "bytemuck",
  "eframe",
  "egui_extras",
  "egui_kittest",
  "egui_system_font_provider",
  "embed-resource",
+ "image",
  "jiff",
  "made-bridge",
  "made-explorer",

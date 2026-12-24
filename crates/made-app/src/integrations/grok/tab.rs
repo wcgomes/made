@@ -40,6 +40,9 @@ pub(crate) struct GrokTabState {
     /// `None` while a provisional move is active means the shell owned the root.
     restore_root: Option<PathBuf>,
     file_newest_id: Option<String>,
+    /// Sessions the user started or prompted, the last one at the end. Only
+    /// one the inventory lists for this terminal counts as shown.
+    prompted: Vec<String>,
     /// Grok Build pill and sentence attached to the diagnostics snapshot.
     diagnostics: GrokDiagnosticsRow,
     /// Grok's files as the shared watcher sees them; subscribed by the first
@@ -62,6 +65,7 @@ impl GrokTabState {
             provisional_cwd: None,
             restore_root: None,
             file_newest_id: None,
+            prompted: Vec::new(),
             diagnostics: GrokDiagnosticsRow::NOT_ON_PATH,
             files: None,
             open: Vec::new(),
@@ -174,6 +178,9 @@ impl GrokTabState {
                 continue;
             }
             self.closed.remove(&event.session_id);
+            if moves_explorer && !event.session_id.is_empty() {
+                self.note_prompted(&event.session_id);
+            }
             let activity = match event.status.as_str() {
                 "working" => SessionActivity::Busy,
                 "attention" | "error" => SessionActivity::Attention,
@@ -211,6 +218,15 @@ impl GrokTabState {
             }
             io.follow.note_activity();
         }
+    }
+
+    fn note_prompted(&mut self, session_id: &str) {
+        const MAX_PROMPTED: usize = 64;
+        self.prompted.retain(|id| id != session_id);
+        if self.prompted.len() >= MAX_PROMPTED {
+            self.prompted.remove(0);
+        }
+        self.prompted.push(session_id.to_owned());
     }
 
     fn hook_session_ownership(io: &TabIo<'_>, session_id: &str) -> super::follow::SessionOwnership {
@@ -369,6 +385,19 @@ impl TabState for GrokTabState {
             .map(|session| session.id.clone())
     }
 
+    fn displayed_conversation(&self) -> Option<String> {
+        self.prompted
+            .iter()
+            .rev()
+            .find(|id| {
+                self.sessions
+                    .iter()
+                    .any(|session| session.id == **id && !session.opened_at.is_empty())
+            })
+            .cloned()
+            .or_else(|| self.reported_session())
+    }
+
     fn row(&self, _remote: bool) -> Option<RowReport> {
         Some(self.diagnostics().into())
     }
@@ -399,6 +428,7 @@ impl TabState for GrokTabState {
         self.sessions.clear();
         self.open.clear();
         self.file_newest_id = None;
+        self.prompted.clear();
         self.clear_provisional_slot();
     }
 
@@ -414,6 +444,31 @@ impl TabState for GrokTabState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shown_session_is_the_one_prompted_last_not_the_one_opened_last() {
+        let mut state = GrokTabState::new();
+        for (id, opened_at) in [("a", "1"), ("b", "2"), ("foreign", "")] {
+            state.sessions.push(GrokLiveSession {
+                id: id.to_owned(),
+                cwd: PathBuf::from("/tmp"),
+                opened_at: opened_at.to_owned(),
+                activity: SessionActivity::Idle,
+                touched: Instant::now(),
+            });
+        }
+        let shown = |state: &GrokTabState| state.displayed_conversation();
+        assert_eq!(shown(&state).as_deref(), Some("b"), "nothing prompted yet");
+        state.note_prompted("b");
+        state.note_prompted("a");
+        assert_eq!(shown(&state).as_deref(), Some("a"));
+        assert_eq!(state.reported_session().as_deref(), Some("b"));
+        // One the inventory does not list for this terminal does not count.
+        state.note_prompted("foreign");
+        assert_eq!(shown(&state).as_deref(), Some("a"));
+        state.sessions.retain(|session| session.id != "a");
+        assert_eq!(shown(&state).as_deref(), Some("b"));
+    }
 
     #[test]
     fn teardown_drops_the_sessions_and_the_provisional_move_of_the_terminal() {

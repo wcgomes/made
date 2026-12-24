@@ -4,7 +4,7 @@
 //! The installed-layout smoke check (REL-03, REL-11) parses this one line, so
 //! its format is a fixed template:
 //!
-//! `version={} opencode_plugin={} grok_status={} companions={}/3 askpass={}
+//! `version={} opencode_plugin={} grok_status={} companions={}/3 askpass={} browser={}
 //! updates={} update_repo={} update_seam={}`
 //!
 //! Field names, order and separators are exact, the slots are filled from a
@@ -69,7 +69,8 @@ const COMPANION_TARGETS: [&str; 3] = [
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Layout {
-    /// Plugin package, Grok Build hook, askpass helper and all three companions.
+    /// Plugin package, Grok Build hook, askpass helper, browser CLI and all three
+    /// companions.
     Packaged,
     /// Plugin package only.
     PluginOnly,
@@ -101,10 +102,9 @@ fn isolated(test: &str, layout: Layout) -> bool {
     }
     stage_integration_files(&install, layout == Layout::Packaged);
     if layout == Layout::Packaged {
-        write_file(
-            &install.join(made_platform::askpass_file_name()),
-            "#!/bin/sh\nexit 0\n",
-        );
+        for program in [made_platform::askpass_file_name(), "agent-browser"] {
+            write_file(&install.join(program), "#!/bin/sh\nexit 0\n");
+        }
         for target in COMPANION_TARGETS {
             write_file(
                 &install.join("remote").join(target).join("made-remote"),
@@ -156,10 +156,11 @@ fn template(
     grok_status: &str,
     companions: usize,
     askpass: &str,
+    browser: &str,
     updates: &str,
 ) -> String {
     format!(
-        "version={} antigravity=absent codex=not-on-path grok_status={grok_status} opencode_plugin={plugin} companions={companions}/3 askpass={askpass} updates={updates} update_repo={} update_seam={}",
+        "version={} antigravity=absent codex=not-on-path grok_status={grok_status} opencode_plugin={plugin} companions={companions}/3 askpass={askpass} browser={browser} updates={updates} update_repo={} update_seam={}",
         made_app::APP_VERSION,
         made_platform::update::UPDATE_REPOSITORY,
         u8::from(made_platform::update::TEST_SEAM_ENABLED),
@@ -179,7 +180,7 @@ fn the_smoke_line_of_a_packaged_layout_matches_the_fixed_template() {
         Ok("packaged"),
         "the child runs the packaged layout"
     );
-    let expected = template("installed", "present", 3, "found", "disabled");
+    let expected = template("installed", "present", 3, "found", "found", "disabled");
     assert_eq!(smoke_line(), expected);
     assert_eq!(smoke_line_without_catalog(), expected);
     assert_eq!(
@@ -195,6 +196,7 @@ fn the_smoke_line_of_a_packaged_layout_matches_the_fixed_template() {
             "opencode_plugin",
             "companions",
             "askpass",
+            "browser",
             "updates",
             "update_repo",
             "update_seam"
@@ -220,7 +222,7 @@ fn the_smoke_line_of_a_plugin_only_layout_reports_the_missing_parts() {
         Ok("plugin-only"),
         "the child runs the plugin-only layout"
     );
-    let expected = template("installed", "missing", 0, "missing", "disabled");
+    let expected = template("installed", "missing", 0, "missing", "missing", "disabled");
     assert_eq!(smoke_line(), expected);
     assert_eq!(smoke_line_without_catalog(), expected);
 }

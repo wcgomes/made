@@ -160,6 +160,7 @@ impl ClaudeTabState {
                         cwd: entry.cwd.to_utf8().ok()?.to_owned(),
                         background: true,
                         name: entry.name.clone(),
+                        session_id: String::new(),
                     })
                 })
                 .collect();
@@ -288,6 +289,10 @@ fn launch_contribution(launch: &ClaudeLaunchEnv) -> EnvContribution {
 impl TabState for ClaudeTabState {
     fn reported_session(&self) -> Option<String> {
         self.tab()?.session_id().map(str::to_owned)
+    }
+
+    fn displayed_conversation(&self) -> Option<String> {
+        self.tab()?.displayed_session_id().map(str::to_owned)
     }
 
     /// An earlier session of the tab can be the one used last.
@@ -423,6 +428,7 @@ impl TabState for ClaudeTabState {
             Vec::new()
         };
         let had_sessions = runtime.tab.session_count() > 0;
+        runtime.tab.note_submitted(terminal.input_submitted_at());
         let mut parents = None;
         let mut parent_of = |pid: u32| -> Option<u32> {
             parents

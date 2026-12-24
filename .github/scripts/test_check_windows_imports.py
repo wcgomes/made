@@ -65,6 +65,18 @@ class CheckWindowsImportsTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(dll, result.stderr)
 
+    def test_msvcrt_is_only_for_the_pinned_browser(self) -> None:
+        for binary, bad in (("agent-browser.exe", []), ("made-browser.exe", ["msvcrt.dll"]), ("made-app.exe", ["msvcrt.dll"])):
+            with self.subTest(binary=binary):
+                sample = dumpbin(binary, "KERNEL32.dll", "msvcrt.dll")
+                self.assertEqual(check.violations(sample), bad)
+                self.assertEqual(self.run_cli(sample).returncode, 1 if bad else 0)
+        also = dumpbin("agent-browser.exe", "msvcrt.dll", "VCRUNTIME140.dll", "libssl-3-x64.dll")
+        self.assertEqual(check.violations(also), ["VCRUNTIME140.dll", "libssl-3-x64.dll"])
+        # A Windows tool writes CRLF line ends.
+        sample = dumpbin("agent-browser.exe", "msvcrt.dll").replace("\n", "\r\n")
+        self.assertEqual(check.violations(sample), [])
+
     def test_unknown_dll_fails(self) -> None:
         sample = dumpbin("made-askpass.exe", "kernel32.dll", "libssl-3-x64.dll")
         self.assertEqual(check.violations(sample), ["libssl-3-x64.dll"])

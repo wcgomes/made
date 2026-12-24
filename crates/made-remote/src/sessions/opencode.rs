@@ -2,10 +2,40 @@
 use super::sqlite::{listable_directory, read_database, text, valid_id};
 use super::{FoundSession, FoundSessions, ReadContext, SourceFailure};
 
-pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure> {
-    let directory = context
+/// Most steps from a subagent's session to the one the user started.
+const MAX_PARENTS: usize = 16;
+
+/// The session that `id`, a valid identifier, belongs to: the first of its
+/// parents, or itself. `None` when the store does not hold it.
+pub(super) fn root_of(context: &ReadContext, id: &str) -> Result<Option<String>, SourceFailure> {
+    let query = |table: &str| {
+        format!(
+            "WITH RECURSIVE line(id, parent, step) AS (
+               SELECT id, parent_id, 0 FROM {table} WHERE id = '{id}'
+               UNION ALL
+               SELECT {table}.id, {table}.parent_id, step + 1
+               FROM {table} JOIN line ON {table}.id = line.parent
+               WHERE step < {MAX_PARENTS})
+             SELECT id FROM line WHERE {valid_id} ORDER BY step DESC",
+            valid_id = valid_id("id"),
+        )
+    };
+    let queries = [query("session_v2"), query("session")];
+    let queries = [queries[0].as_str(), queries[1].as_str()];
+    let found = read_database(context, &store(context), "opencode.db", &queries, |row| {
+        row.get(0)
+    })?;
+    Ok(found.rows.into_iter().next())
+}
+
+fn store(context: &ReadContext) -> std::path::PathBuf {
+    context
         .data_directory("XDG_DATA_HOME", ".local/share")
-        .join("opencode");
+        .join("opencode")
+}
+
+pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure> {
+    let directory = store(context);
     let query = |table: &str| {
         format!(
             "SELECT id, {title}, directory, time_created, time_updated

@@ -54,6 +54,10 @@ impl Integration for Codex {
         Some(SessionProgram::Codex)
     }
 
+    fn conversation_variable(&self) -> Option<&'static str> {
+        Some("CODEX_SESSION_ID")
+    }
+
     fn follow(&self) -> FollowKind {
         FollowKind::Directory(FollowPolicy {
             on_unusable: OnUnusable::Reject("Codex directory is not usable"),
@@ -337,6 +341,13 @@ impl TabState for CodexTabState {
     /// A server's snapshot carries no identifier, so a remote tab reports none.
     fn reported_session(&self) -> Option<String> {
         self.tracker.as_ref()?.session_id().map(str::to_owned)
+    }
+
+    fn displayed_conversation(&self) -> Option<String> {
+        self.tracker
+            .as_ref()?
+            .displayed_session_id()
+            .map(str::to_owned)
     }
 
     fn prepare_launch(

@@ -1290,6 +1290,65 @@ fn decode_raster(job: &Job, format: ImageFormat, bytes: Arc<Vec<u8>>) -> Result<
     })
 }
 
+/// A site's icon, given as a `data:` address or as its file, at most `side`
+/// pixels a side. An SVG is drawn by a process of its own, like any other.
+pub(crate) fn site_icon(bytes: Vec<u8>, side: u32) -> Option<ColorImage> {
+    match recognize(&bytes)? {
+        Content::Raster(format) => {
+            let file = MediaFile {
+                path: PathBuf::new(),
+                kind: MediaKind::Image(format),
+                size: bytes.len() as u64,
+                bytes,
+            };
+            let MediaOutcome::Ready(item) = decode(file) else {
+                return None;
+            };
+            let DecodedMedia::Image(image) = item.content else {
+                return None;
+            };
+            let from = [image.width, image.height];
+            let longest = image.width.max(image.height);
+            if from.contains(&0) {
+                return None;
+            }
+            let size = from.map(|length| {
+                (u64::from(length) * u64::from(side.min(longest)) / u64::from(longest)).max(1)
+                    as u32
+            });
+            Some(ColorImage::new(
+                size.map(|length| length as usize),
+                shrink(&image.rgba, from, size),
+            ))
+        }
+        Content::Svg => {
+            let wanted = Wanted {
+                room: Room {
+                    available: side as f32,
+                    width: Some(side as f32),
+                    height: None,
+                },
+                pixels_per_point: 1.0,
+                least: [1, 1],
+            };
+            let ask = Ask::Image {
+                wanted,
+                max_anim_bytes: 0,
+            };
+            let accept = Box::new(|_, _| 1);
+            isolated_render::draw_stream(ask, Arc::new(bytes), accept, None, &|| None)
+                .result
+                .ok()
+                .map(|picture| picture.image)
+        }
+    }
+}
+
+/// The contents of a `data:` address.
+pub(crate) fn data_address_bytes(address: &str) -> Option<Vec<u8>> {
+    data_bytes(address).ok()
+}
+
 /// Scales straight RGBA8 pixels down to `size`, at most `from` per side: each
 /// pixel is the average of the area it covers, alpha counted in, so nothing of
 /// what is transparent bleeds into an edge.
@@ -2092,6 +2151,29 @@ mod tests {
             (many.entries.len(), many.bytes),
             (CACHE_ENTRIES, CACHE_ENTRIES as u64)
         );
+    }
+
+    #[test]
+    fn site_icons_keep_their_shape_and_refuse_what_is_no_image() {
+        let bitmap = |width: u32, height: u32| {
+            let mut file = b"BM".to_vec();
+            file.extend((54 + width * height * 4).to_le_bytes());
+            file.extend([0; 4]);
+            file.extend(54u32.to_le_bytes());
+            file.extend(40u32.to_le_bytes());
+            file.extend(width.to_le_bytes());
+            file.extend(height.to_le_bytes());
+            file.extend([1, 0, 32, 0]);
+            file.extend([0; 24]);
+            file.resize(file.len() + (width * height * 4) as usize, 0xff);
+            file
+        };
+        let size = |bytes| site_icon(bytes, 32).map(|image| image.size);
+        assert_eq!(size(bitmap(64, 32)), Some([32, 16]));
+        assert_eq!(size(bitmap(16, 16)), Some([16, 16]));
+        assert_eq!(size(bitmap(400, 1)), Some([32, 1]));
+        assert_eq!(size(b"<html></html>".to_vec()), None);
+        assert_eq!(size(Vec::new()), None);
     }
 
     #[test]

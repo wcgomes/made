@@ -1669,6 +1669,7 @@ fn rows_about_report_and_markers_are_exactly_the_lists_entries() {
             "opencode_plugin",
             "companions",
             "askpass",
+            "browser",
             "updates",
             "update_repo",
             "update_seam"

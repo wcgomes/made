@@ -813,6 +813,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-1)
+  warn: browser unavailable: agent-browser is not beside Made
   info: terminal shell started (pid <pid>)
 == opencode
 program: <bin>/opencode
@@ -828,6 +829,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-2)
+  warn: browser unavailable: agent-browser is not beside Made
   info: terminal OpenCode started (pid <pid>)
 == grok
 program: <bin>/grok
@@ -843,6 +845,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-3)
+  warn: browser unavailable: agent-browser is not beside Made
   info: terminal Grok Build started (pid <pid>)
   warn: terminal Grok Build started with the original environment (no Made configuration)
 == claude-code
@@ -859,6 +862,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-4)
+  warn: browser unavailable: agent-browser is not beside Made
   info: terminal Claude Code started (pid <pid>)
   warn: terminal Claude Code started with the original environment (no Made configuration)
 "#;
@@ -877,6 +881,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-1)
+  warn: browser unavailable: agent-browser is not beside Made
   warn: Claude Code session-status hooks are unavailable for this tab
   info: terminal shell started (pid <pid>)
 == opencode
@@ -893,6 +898,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-2)
+  warn: browser unavailable: agent-browser is not beside Made
   info: terminal OpenCode started (pid <pid>)
 == grok
 program: <bin>/grok
@@ -908,6 +914,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-3)
+  warn: browser unavailable: agent-browser is not beside Made
   info: terminal Grok Build started (pid <pid>)
   warn: terminal Grok Build started with the original environment (no Made configuration)
 == claude-code
@@ -924,6 +931,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-4)
+  warn: browser unavailable: agent-browser is not beside Made
   warn: Claude Code session-status hooks are unavailable for this tab
   info: terminal Claude Code started (pid <pid>)
   warn: terminal Claude Code started with the original environment (no Made configuration)
@@ -943,6 +951,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-1)
+  warn: browser unavailable: agent-browser is not beside Made
   warn: Claude Code spool could not be created: private runtime: private directory path is not a directory
   warn: Claude Code session-status hooks are unavailable for this tab
   info: terminal shell started (pid <pid>)
@@ -960,6 +969,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-2)
+  warn: browser unavailable: agent-browser is not beside Made
   info: terminal OpenCode started (pid <pid>)
 == grok
 program: <bin>/grok
@@ -975,6 +985,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-3)
+  warn: browser unavailable: agent-browser is not beside Made
   info: terminal Grok Build started (pid <pid>)
   warn: terminal Grok Build started with the original environment (no Made configuration)
 == claude-code
@@ -991,6 +1002,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-4)
+  warn: browser unavailable: agent-browser is not beside Made
   warn: Claude Code spool could not be created: private runtime: private directory path is not a directory
   warn: Claude Code session-status hooks are unavailable for this tab
   info: terminal Claude Code started (pid <pid>)
@@ -1011,6 +1023,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-1)
+  warn: browser unavailable: agent-browser is not beside Made
   warn: workspace shell failed; terminal started in the fallback directory
 == opencode
 program: <bin>/opencode
@@ -1026,6 +1039,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-2)
+  warn: browser unavailable: agent-browser is not beside Made
   warn: workspace OpenCode failed; terminal started in the fallback directory
 == grok
 program: <bin>/grok
@@ -1041,6 +1055,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-3)
+  warn: browser unavailable: agent-browser is not beside Made
   warn: workspace Grok Build failed; terminal started in the fallback directory
 == claude-code
 program: <bin>/claude
@@ -1056,6 +1071,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-4)
+  warn: browser unavailable: agent-browser is not beside Made
   warn: workspace Claude Code failed; terminal started in the fallback directory
 "#;
 
@@ -1073,6 +1089,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-1)
+  warn: browser unavailable: agent-browser is not beside Made
   warn: Claude Code session-status hooks are unavailable for this tab
   warn: workspace shell failed; terminal started in the fallback directory
 == opencode
@@ -1089,6 +1106,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-2)
+  warn: browser unavailable: agent-browser is not beside Made
   warn: workspace OpenCode failed; terminal started in the fallback directory
 == grok
 program: <bin>/grok
@@ -1104,6 +1122,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-3)
+  warn: browser unavailable: agent-browser is not beside Made
   warn: workspace Grok Build failed; terminal started in the fallback directory
 == claude-code
 program: <bin>/claude
@@ -1119,6 +1138,7 @@ log:
   warn: configuration warning: Forced tabs.mode to "on" for this Made launch.
   warn: configuration warning: Forced tabs.scope to "global" for this Made launch.
   info: integration ready on loopback port <port> (pane made-<pid>-4)
+  warn: browser unavailable: agent-browser is not beside Made
   warn: Claude Code session-status hooks are unavailable for this tab
   warn: workspace Claude Code failed; terminal started in the fallback directory
 "#;

@@ -2,12 +2,15 @@
 """Stage one desktop package tree for a development artifact or a release.
 
 Usage: stage-desktop-package.py --profile debug|release --target TRIPLE
-       --app PATH --hook PATH --claude-hook PATH [--codex-hook PATH] --stage DIR
+       --app PATH --hook PATH --claude-hook PATH [--codex-hook PATH]
+       [--browser-helper PATH [--agent-browser PATH]] --stage DIR
 
 The tree holds made-app, the app-owned `plugins/opencode-made` package without
 `node_modules`, the shipped `plugins/grok-made` package staged only through
 `stage-grok-plugin.sh`, the shipped `plugins/claude-code-made` package staged
 only through stage-claude-plugin.sh, the Codex marketplace when its hook is supplied,
+the `made-browser` skill inside each plugin package when its helper is supplied,
+the pinned `agent-browser` release with its notices when it is supplied,
 README.md, LICENSE, and version.json. Debug artifacts also carry Cargo metadata
 and toolchain files.
 Companions and askpass are added afterwards by assemble-desktop-package.py.
@@ -16,6 +19,7 @@ Companions and askpass are added afterwards by assemble-desktop-package.py.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -27,6 +31,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 UPDATE_REPO = "wcgomes/made"
+BROWSER_NOTICES = "THIRD-PARTY-NOTICES-browser.txt"
+
+_spec = importlib.util.spec_from_file_location(
+    "fetch_agent_browser", Path(__file__).with_name("fetch-agent-browser.py")
+)
+fetch_agent_browser = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fetch_agent_browser)
+
 COMPANION_TARGETS = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
@@ -94,6 +106,42 @@ def metadata(root: Path, profile: str, target: str, windows: bool) -> dict:
         data["installer"] = "none"
         data["auto_update"] = "none"
     return data
+
+
+def stage_browser_skill(root: Path, helper: Path, exe: str, plugins: Path) -> None:
+    """Add the browser skill to every plugin package.
+
+    Not part of the packages' own scripts: SSH companions share those, and have
+    no browser."""
+    if not helper.is_file() or helper.stat().st_size <= 0:
+        fail(f"browser helper missing or empty: {helper}")
+    source = root / "plugins/made-browser"
+    for entry in json.loads((source / "agents.json").read_text(encoding="utf-8")):
+        package = plugins / entry["folder"]
+        if not package.is_dir():
+            fail(f"no {entry['folder']} package for the browser skill")
+        binaries = package / "skills/made-browser/bin"
+        binaries.mkdir(parents=True)
+        shutil.copyfile(source / "SKILL.md", binaries.parent / "SKILL.md")
+        program = binaries / f"made-browser{exe}"
+        shutil.copyfile(helper, program)
+        if os.name != "nt":
+            program.chmod(0o755)
+        # The helper reads which agent it belongs to.
+        (binaries / "agent").write_bytes(f"{entry['agent']} {entry['variable']}\n".encode())
+
+
+def stage_agent_browser(root: Path, browser: Path, target: str, exe: str, out: Path) -> None:
+    """Add the browser CLI, only the pinned one, and the notices it needs."""
+    version, asset = fetch_agent_browser.pinned(target)
+    if not browser.is_file():
+        fail(f"agent-browser missing: {browser}")
+    program = out / f"agent-browser{exe}"
+    shutil.copyfile(browser, program)
+    if fetch_agent_browser.sha256(program) != asset["sha256"]:
+        fail(f"hash mismatch: {browser} is not {asset['name']} {version}")
+    make_executable(program)
+    shutil.copyfile(root / BROWSER_NOTICES, out / BROWSER_NOTICES)
 
 
 def stage(args: argparse.Namespace, root: Path = ROOT) -> Path:
@@ -178,6 +226,11 @@ def stage(args: argparse.Namespace, root: Path = ROOT) -> Path:
             check=True,
         )
 
+    if args.browser_helper is not None:
+        stage_browser_skill(root, args.browser_helper, exe, out / "plugins")
+    if args.agent_browser is not None:
+        stage_agent_browser(root, args.agent_browser, args.target, exe, out)
+
     if (out / "plugin").exists():
         fail("stage contains the obsolete plugin/ path")
 
@@ -198,8 +251,13 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--claude-hook", type=Path, required=True)
     parser.add_argument("--antigravity-hook", type=Path, default=None)
     parser.add_argument("--codex-hook", type=Path, default=None)
+    parser.add_argument("--browser-helper", type=Path, default=None)
+    parser.add_argument("--agent-browser", type=Path, default=None)
     parser.add_argument("--stage", type=Path, required=True)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.agent_browser is not None and args.browser_helper is None:
+        parser.error("--agent-browser needs --browser-helper: no agent could use it")
+    return args
 
 
 if __name__ == "__main__":

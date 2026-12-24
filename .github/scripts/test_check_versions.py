@@ -26,6 +26,11 @@ def write_fixture(root: Path, version: str = "0.2.0", **overrides: str) -> None:
     (root / "plugins/grok-made").mkdir(parents=True)
     (root / "plugins/antigravity-made").mkdir(parents=True)
     (root / "plugins/codex-made/plugins/made-codex/plugin.json").parent.mkdir(parents=True)
+    (root / ".github/scripts").mkdir(parents=True)
+    (root / ".github/scripts/agent-browser.json").write_text('{"version": "1.2.3"}')
+    (root / "THIRD-PARTY-NOTICES-browser.txt").write_text(
+        "Third-party notices for agent-browser %s\n\nmore\n" % overrides.get("notices", "1.2.3")
+    )
     (root / "Cargo.toml").write_text(
         '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "%s"\nedition = "2021"\n'
         '\n[dependencies]\nversion = "9.9.9"\n' % pick("cargo")
@@ -72,6 +77,12 @@ class CheckVersionsTest(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+
+    def test_notices_of_another_browser_version_fail(self) -> None:
+        write_fixture(self.root, notices="1.2.2")
+        problems = check_versions.check(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("agent-browser 1.2.2, not the pinned 1.2.3", problems[0])
 
     def test_all_sites_equal_passes(self) -> None:
         write_fixture(self.root)

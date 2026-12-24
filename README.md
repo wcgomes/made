@@ -106,6 +106,10 @@ Antigravity, Claude Code, Codex, Grok Build and OpenCode v2 are integrated: stat
 
 To follow them, Made adds a small status plugin to Antigravity, Codex and Grok Build when it finds them. Codex asks you to approve it once.
 
+### A browser you share with your agent
+
+Every local agent conversation can have its own browser, beside the terminal. The agent opens and tests pages in it, and you see and use the same page. Nothing to configure: it starts when first used, and Made asks before it downloads Chrome for Testing, or uses the Chrome you have.
+
 ### Also nice to have
 
 - **Paste images** straight into an agent with Cmd/Ctrl+V.

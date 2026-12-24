@@ -12,6 +12,7 @@
 pub(crate) mod animation;
 pub mod app;
 pub mod branch_switcher;
+pub mod browser;
 mod cell_glyphs;
 pub mod cli;
 pub mod commit_graph;

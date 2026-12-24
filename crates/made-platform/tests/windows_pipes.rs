@@ -3,10 +3,15 @@ use made_platform::open_url::{send_request, UrlRequestSink, UrlToken};
 use std::time::{Duration, Instant};
 
 #[test]
-fn the_url_pipe_serves_sequential_requests_on_its_single_instance() {
+fn the_url_pipe_serves_requests_while_a_silent_client_is_connected() {
     let temp = tempfile::tempdir().unwrap();
     let mut sink = UrlRequestSink::new(temp.path()).unwrap();
     let token = UrlToken::generate().unwrap();
+    let _silent = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(sink.socket_path())
+        .unwrap();
     for url in ["https://example.com/first", "https://example.com/second"] {
         let socket = sink.socket_path().to_path_buf();
         let presented = token.as_str().to_owned();

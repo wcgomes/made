@@ -1,0 +1,344 @@
+//! What the user asks of the browser, run in order off the UI thread.
+
+use super::*;
+
+/// How often a page on screen, which may only be read, counts as use.
+const KEEP_OPEN_EVERY: Duration = Duration::from_secs(4 * 60);
+/// How long a click or Enter may take to open a page dialog.
+pub(super) const DIALOG_DELAY: Duration = Duration::from_millis(300);
+/// How often an open dialog is checked for an answer of the agent.
+pub(super) const DIALOG_POLL: Duration = Duration::from_secs(1);
+
+/// A command for the CLI, run in order off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Task {
+    Open(String),
+    Back,
+    Forward,
+    Reload,
+    Viewport(u32, u32),
+    CopySelection,
+    /// Copy, then delete what was copied.
+    CutSelection,
+    NewTab,
+    SelectTab(String),
+    CloseTab(String),
+    /// Ask where the page is, to see whether an error still holds.
+    Locate,
+    /// See whether the CLI, which runs now, has a Chrome: when none starts for
+    /// an agent's command, only that command hears why.
+    CheckStart,
+    /// End the CLI's process, which has no Chrome.
+    EndFailed,
+    /// Look for a dialog the user's last action may have opened.
+    CheckDialog,
+    AnswerDialog(Option<String>),
+    DismissDialog,
+    /// Download the Chrome again, then open the address that failed.
+    Reinstall,
+    /// Use the installed Chrome from now on, and open the address with it.
+    UseInstalled,
+}
+
+impl Task {
+    pub(super) fn args(&self, density: f32) -> Vec<String> {
+        let words: &[&str] = match self {
+            Self::Open(url) => return vec!["open".into(), url.clone()],
+            Self::Viewport(width, height) => {
+                return vec![
+                    "set".into(),
+                    "viewport".into(),
+                    width.to_string(),
+                    height.to_string(),
+                    density.to_string(),
+                ]
+            }
+            Self::NewTab => &["tab", "new"],
+            Self::Locate | Self::CheckStart => &["get", "url"],
+            Self::SelectTab(id) => return vec!["tab".into(), id.clone()],
+            Self::CloseTab(id) => return vec!["tab".into(), "close".into(), id.clone()],
+            Self::AnswerDialog(text) => {
+                // The page suggests the text: it must never be read as an option.
+                return ["dialog", "accept", "--"]
+                    .map(str::to_owned)
+                    .into_iter()
+                    .chain(text.clone())
+                    .collect();
+            }
+            Self::DismissDialog => &["dialog", "dismiss"],
+            Self::Reinstall | Self::UseInstalled | Self::EndFailed => &["close"],
+            Self::CheckDialog => &["dialog", "status", "--json"],
+            Self::Back => &["back"],
+            Self::Forward => &["forward"],
+            Self::Reload => &["reload"],
+            Self::CopySelection | Self::CutSelection => {
+                &["eval", "getSelection().toString()", "--json"]
+            }
+        };
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    /// Whether the user waits for it and reads its failure.
+    pub(super) fn is_navigation(&self) -> bool {
+        matches!(
+            self,
+            Self::Open(_)
+                | Self::Back
+                | Self::Forward
+                | Self::Reload
+                | Self::Reinstall
+                | Self::UseInstalled
+        )
+    }
+}
+
+pub(super) struct TaskRunner {
+    pub(super) launcher: Launcher,
+    pub(super) shared: Arc<Shared>,
+    pub(super) wake: AppWake,
+    pub(super) signals: Sender<Signal>,
+}
+
+impl TaskRunner {
+    pub(super) fn run(&self, tasks: &Receiver<Task>) {
+        loop {
+            // The agent may answer an open dialog too, which nothing reports.
+            // A hidden one waits, so that an idle browser can still close.
+            // Any command also keeps a browser on screen from closing.
+            let watched = self.shared.watching.load(Ordering::Acquire) > 0;
+            let first = if watched {
+                let wait = if lock(&self.shared.page).dialog.is_some() {
+                    DIALOG_POLL
+                } else {
+                    KEEP_OPEN_EVERY
+                };
+                match tasks.recv_timeout(wait) {
+                    Err(RecvTimeoutError::Timeout) => Task::CheckDialog,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Ok(task) => task,
+                }
+            } else {
+                match tasks.recv() {
+                    Ok(task) => task,
+                    Err(_) => break,
+                }
+            };
+            let mut batch = vec![first];
+            batch.extend(tasks.try_iter());
+            for task in without_superseded(batch) {
+                if self.shared.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if task == Task::CheckDialog {
+                    std::thread::sleep(DIALOG_DELAY);
+                }
+                if !task.is_navigation() && !self.launcher.folder.is_alive() {
+                    // Any command would start a browser that just closed.
+                    lock(&self.shared.page).dialog = None;
+                    continue;
+                }
+                if task == Task::EndFailed {
+                    self.end_failed();
+                    continue;
+                }
+                let task = match self.repaired(&task) {
+                    None => task,
+                    Some(Ok(open)) => open,
+                    Some(Err(error)) => {
+                        self.finish(&task, Err(error));
+                        continue;
+                    }
+                };
+                if !prepare_chrome(&self.launcher.chrome, &self.shared, &self.wake) {
+                    return;
+                }
+                let result = self.run_task(&task);
+                self.finish(&task, result);
+            }
+        }
+    }
+
+    fn run_task(&self, task: &Task) -> Result<String, String> {
+        let args = task.args(self.launcher.density);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        // It may start the browser: look for it.
+        let _ = self.signals.send(Signal::Look);
+        self.launcher.run(&args)
+    }
+
+    /// Change the Chrome that does not start, if `task` asks for it. Returns
+    /// what to open with the other one.
+    fn repaired(&self, task: &Task) -> Option<Result<Task, String>> {
+        let chrome = &self.launcher.chrome;
+        let done = match task {
+            Task::Reinstall => chrome.reinstall(&self.launcher.folder.pid_file()),
+            Task::UseInstalled => chrome.choose(false),
+            _ => return None,
+        };
+        self.end_failed();
+        Some(done.map(|()| {
+            let address = normalize_address(&lock(&self.shared.page).url);
+            Task::Open(address.unwrap_or_else(|| "about:blank".to_owned()))
+        }))
+    }
+
+    fn end_failed(&self) {
+        self.launcher.folder.end_processes(&self.launcher.tools.cli);
+        self.launcher.failed.store(false, Ordering::Release);
+        let _ = self.signals.send(Signal::Look);
+    }
+
+    /// Asking starts a browser when none is left, so not while one ends.
+    pub(super) fn look_for_dialog(&self) {
+        if !self.shared.stop.load(Ordering::Acquire) && self.launcher.folder.is_alive() {
+            self.read_dialog(self.run_task(&Task::CheckDialog));
+        }
+    }
+
+    pub(super) fn read_dialog(&self, reply: Result<String, String>) {
+        let dialog = reply.ok().and_then(|reply| page_dialog(&reply));
+        let mut page = lock(&self.shared.page);
+        if dialog.is_some() {
+            page.error = None;
+        }
+        page.dialog = dialog;
+    }
+
+    pub(super) fn finish(&self, task: &Task, result: Result<String, String>) {
+        let not_started =
+            |error: &String| error.starts_with(NOT_STARTED) || error.starts_with(NOT_FOUND);
+        match task {
+            Task::CheckStart => {
+                let failed = result.as_ref().is_err_and(not_started);
+                self.launcher.failed.store(failed, Ordering::Release);
+                let mut page = lock(&self.shared.page);
+                let error = match result {
+                    Err(error) if failed => error,
+                    Ok(url) if page.repair.take().is_some() => {
+                        url.trim().clone_into(&mut page.url);
+                        page.error = None;
+                        drop(page);
+                        self.wake.wake();
+                        return;
+                    }
+                    _ => return,
+                };
+                page.error = Some(error);
+                page.repair = Some(self.launcher.chrome.repair());
+                // The CLI's own process stays: the agent may try again now.
+            }
+            Task::CopySelection | Task::CutSelection => {
+                let text = result.ok().and_then(|text| copied_text(&text));
+                if *task == Task::CutSelection && text.is_some() {
+                    for event in DELETE_KEY {
+                        let event = serde_json::from_str(event).unwrap_or_default();
+                        let _ = self.signals.send(Signal::Input(event));
+                    }
+                }
+                *lock(&self.shared.copied) = text;
+            }
+            Task::CheckDialog => {
+                let before = lock(&self.shared.page).dialog.clone();
+                self.read_dialog(result);
+                if lock(&self.shared.page).dialog == before {
+                    return;
+                }
+            }
+            Task::Locate => {
+                // The tab list of a new stream cannot tell a page that the
+                // agent reached meanwhile from the address that failed.
+                let url = result.unwrap_or_default();
+                let url = url.trim();
+                if !url.is_empty() && !url.starts_with("chrome-error:") {
+                    let mut page = lock(&self.shared.page);
+                    url.clone_into(&mut page.url);
+                    page.error = None;
+                    page.repair = None;
+                    self.launcher.failed.store(false, Ordering::Release);
+                }
+            }
+            Task::AnswerDialog(_) | Task::DismissDialog => {
+                lock(&self.shared.page).dialog = None;
+                // One dialog may follow another.
+                std::thread::sleep(DIALOG_DELAY);
+                self.look_for_dialog();
+            }
+            _ if task.is_navigation() => {
+                let failed = result.is_err();
+                let cannot_start = result.as_ref().is_err_and(not_started)
+                    || (failed && matches!(task, Task::Reinstall | Task::UseInstalled));
+                let mut page = lock(&self.shared.page);
+                let before = page.url.clone();
+                if let (true, Task::Open(address)) = (failed, task) {
+                    // Keep what was typed, to correct it.
+                    address.clone_into(&mut page.url);
+                }
+                page.busy = false;
+                page.error = result.err();
+                page.repair = cannot_start.then(|| self.launcher.chrome.repair());
+                drop(page);
+                if cannot_start {
+                    // The CLI's own process stays without a browser.
+                    self.launcher.folder.end_processes(&self.launcher.tools.cli);
+                }
+                if failed {
+                    // A dialog blocks navigation.
+                    self.look_for_dialog();
+                }
+                if failed {
+                    let mut page = lock(&self.shared.page);
+                    if page.dialog.is_some() {
+                        // It kept the page from being left.
+                        page.url = before;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let _ = self.signals.send(Signal::Look);
+        self.wake.wake();
+    }
+}
+
+/// Only the last size of a resize drag and the last dialog check matter.
+pub(super) fn without_superseded(batch: Vec<Task>) -> Vec<Task> {
+    let last = |same: fn(&Task) -> bool| batch.iter().rposition(same);
+    let viewport = last(|task| matches!(task, Task::Viewport(..)));
+    let check = last(|task| *task == Task::CheckDialog);
+    batch
+        .iter()
+        .enumerate()
+        .filter(|(index, task)| match task {
+            Task::Viewport(..) => Some(*index) == viewport,
+            Task::CheckDialog => Some(*index) == check,
+            _ => true,
+        })
+        .map(|(_, task)| task.clone())
+        .collect()
+}
+
+/// The Delete key, as the stream takes it.
+pub(super) const DELETE_KEY: [&str; 2] = [
+    r#"{"type":"input_keyboard","eventType":"keyDown","key":"Delete","code":"Delete","windowsVirtualKeyCode":46}"#,
+    r#"{"type":"input_keyboard","eventType":"keyUp","key":"Delete","code":"Delete","windowsVirtualKeyCode":46}"#,
+];
+
+pub(super) fn page_dialog(reply: &str) -> Option<PageDialog> {
+    let reply: Value = serde_json::from_str(reply).ok()?;
+    let data = &reply["data"];
+    (data["hasDialog"] == true).then(|| PageDialog {
+        message: data["message"].as_str().unwrap_or_default().to_owned(),
+        prompt: (data["type"] == "prompt").then(|| {
+            data["defaultPrompt"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        }),
+    })
+}
+
+pub(super) fn copied_text(reply: &str) -> Option<String> {
+    let reply: Value = serde_json::from_str(reply).ok()?;
+    let text = reply.pointer("/data/result")?.as_str()?;
+    (!text.is_empty()).then(|| text.to_owned())
+}

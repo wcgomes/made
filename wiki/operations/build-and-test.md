@@ -89,17 +89,25 @@ The spike harness was removed after the gate passed. Outcomes are preserved in t
 
 ## Test a release build locally
 
-`cargo run --release` starts `target/release/made-app` with no `plugins/` directory next to the binary, so the integrations show degraded. To test the installed layout, build the three binaries in release and stage them the way [release CI](release-ci.md) does. The stage directory must not exist yet; the script refuses to overwrite it.
+`cargo run --release` starts `target/release/made-app` with no `plugins/` directory next to the binary, so the integrations show degraded. To test the installed layout, build the binaries in release and stage them the way [release CI](release-ci.md) does. The stage directory must not exist yet; the script refuses to overwrite it.
 
 ```bash
 TARGET="$(rustc -vV | sed -n 's/^host: //p')"   # e.g. aarch64-apple-darwin
 cargo build --release --locked -p made-app --target "$TARGET"
 cargo build --release --locked -p made-grok-hook --target "$TARGET"
 cargo build --release --locked -p made-claude-hook --target "$TARGET"
+cargo build --release --locked -p made-antigravity-hook --target "$TARGET"
+cargo build --release --locked -p made-codex-hook --target "$TARGET"
+cargo build --release --locked -p made-platform --bin made-browser --no-default-features --target "$TARGET"
+python3 .github/scripts/fetch-agent-browser.py --target "$TARGET" --out dist/browser/agent-browser
 python3 .github/scripts/stage-desktop-package.py --profile release --target "$TARGET" \
   --app "target/$TARGET/release/made-app" \
   --hook "target/$TARGET/release/made-grok-status" \
   --claude-hook "target/$TARGET/release/made-claude-status" \
+  --antigravity-hook "target/$TARGET/release/made-antigravity-status" \
+  --codex-hook "target/$TARGET/release/made-codex-status" \
+  --browser-helper "target/$TARGET/release/made-browser" \
+  --agent-browser dist/browser/agent-browser \
   --stage dist/stage
 ```
 

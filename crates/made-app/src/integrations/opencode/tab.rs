@@ -89,9 +89,13 @@ impl TabState for OpenCodeTabState {
         &mut self,
         _target: TerminalTarget,
         covered: bool,
-        _ctx: &mut LaunchCtx<'_>,
+        ctx: &mut LaunchCtx<'_>,
     ) -> EnvContribution {
-        launch::contribution(self.composed.take(), covered)
+        let mut contribution = launch::contribution(self.composed.take(), covered);
+        if covered {
+            contribution.set.extend(launch::skills(ctx.paths));
+        }
+        contribution
     }
 
     /// Start the bridge and compose the per-launch OpenCode configuration.

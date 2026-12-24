@@ -6,7 +6,9 @@ Usage: check-windows-imports.py --dumpbin FILE...   (saved `dumpbin /dependents`
 The allowlist holds DLLs that ship in-box with Windows 10 version 1809 and
 later, plus the `api-ms-win-core-*` API sets they resolve. The C/C++ runtime
 redistributable (`VCRUNTIME*`, `MSVCP*`, `api-ms-win-crt-*`, `ucrtbase`) is
-refused: release binaries link the CRT statically (REL-04).
+refused: release binaries link the CRT statically (REL-04). The pinned
+`agent-browser.exe`, built with MinGW, may also import `msvcrt.dll`, which every
+supported Windows provides.
 """
 
 from __future__ import annotations
@@ -25,6 +27,8 @@ ALLOWED = {
     "dinput8.dll", "xinput1_4.dll", "winhttp.dll", "wininet.dll", "credui.dll", "msi.dll",
 }
 REFUSED = re.compile(r"^(vcruntime|msvcp|api-ms-win-crt-|ucrtbase|concrt|vccorlib)", re.IGNORECASE)
+ONLY_FOR = {"agent-browser.exe": {"msvcrt.dll"}}
+DUMPED = re.compile(r"^Dump of file (?:.*[\\/])?([^\\/\r\n]+?)\s*$", re.MULTILINE)
 DLL = re.compile(r"^\s+(\S+\.dll)\s*$", re.IGNORECASE)
 
 
@@ -34,11 +38,13 @@ def imports(dumpbin_output: str) -> list[str]:
 
 def violations(dumpbin_output: str) -> list[str]:
     bad = []
+    dumped = DUMPED.search(dumpbin_output)
+    allowed = ALLOWED | ONLY_FOR.get(dumped.group(1).lower() if dumped else "", set())
     for name in imports(dumpbin_output):
         lower = name.lower()
         if REFUSED.match(lower):
             bad.append(name)
-        elif lower not in ALLOWED and not lower.startswith("api-ms-win-core-"):
+        elif lower not in allowed and not lower.startswith("api-ms-win-core-"):
             bad.append(name)
     return bad
 

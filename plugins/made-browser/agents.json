@@ -1,0 +1,7 @@
+[
+  { "folder": "claude-code-made", "agent": "claude-code", "variable": "CLAUDE_CODE_SESSION_ID" },
+  { "folder": "codex-made/plugins/made-codex", "agent": "codex", "variable": "CODEX_SESSION_ID" },
+  { "folder": "opencode-made", "agent": "opencode", "variable": "OPENCODE_SESSION_ID" },
+  { "folder": "grok-made", "agent": "grok", "variable": "GROK_SESSION_ID" },
+  { "folder": "antigravity-made", "agent": "antigravity", "variable": "ANTIGRAVITY_ROOT_CONVERSATION_ID" }
+]

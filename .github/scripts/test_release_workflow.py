@@ -176,6 +176,33 @@ class ReleaseWorkflowTest(unittest.TestCase):
         for icon in re.findall(r'--icon "?([^\s")]+)', "\n".join([compose, *cases.values()])):
             self.assertTrue((repo / icon).is_file(), f"missing icon asset {icon}")
 
+    def test_the_packages_carry_the_browser_and_the_release_checks_it(self) -> None:
+        build = {step.get("name"): step.get("run", "") for step in steps(self.release["jobs"]["build"])}
+        for name in ("Check the Linux baseline (glibc 2.35, NEEDED allowlist)", "Check the macOS minimum OS (12.0)",
+                     "Check the Windows imports (static CRT)"):
+            self.assertRegex(build[name], r"release[/\\]made-browser", name)
+            self.assertRegex(build[name], r"browser[/\\]agent-browser", name)
+        artifacts = steps(load("ci-artifacts.yml")["jobs"]["package"])
+        stages = [build["Stage the release tree"], *(step["run"] for step in artifacts if "--stage " in step.get("run", ""))]
+        for stage in (run for run in stages if "stage-desktop-package.py" in run):
+            self.assertIn("--browser-helper ", stage)
+            self.assertIn("--agent-browser ", stage)
+        names = list(build)
+        self.assertLess(names.index("Fetch agent-browser"), names.index("Stage the release tree"))
+
+    def test_the_live_browser_tests_run_on_every_platform_with_a_sandbox(self) -> None:
+        job = load("ci-browser.yml")["jobs"]["live"]
+        runs = job["strategy"]["matrix"]["include"]
+        self.assertEqual(sorted(run["os"] for run in runs), ["macos-15", "ubuntu-24.04", "ubuntu-24.04", "windows-2025"])
+        self.assertEqual([run["restricted"] for run in runs if run["os"].startswith("ubuntu")], ["0", "1"])
+        # With CI set, agent-browser starts Chrome without its sandbox.
+        for step in steps(job):
+            if "cargo test" in step.get("run", "") or "agent-browser open" in step.get("run", ""):
+                self.assertIn("unset CI\n", step["run"], step["name"])
+        source = (WORKFLOWS.parents[1] / "crates/made-app/src/browser/mod.rs").read_text(encoding="utf-8")
+        for test in {name for run in runs for name in run["tests"].split()}:
+            self.assertEqual(source.count(f"fn {test}"), 1, test)
+
     def test_no_release_build_enables_the_test_only_update_seam(self) -> None:
         for name in ("release.yml", "upgrade-check.yml", "ci-ssh-remote.yml"):
             text = (WORKFLOWS / name).read_text(encoding="utf-8")

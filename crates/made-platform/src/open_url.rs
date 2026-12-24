@@ -7,10 +7,11 @@
 //! acknowledges the request within [`HELPER_ACK_TIMEOUT`]; otherwise it exits
 //! non-zero, and the child falls back to printing the URL. The helper never
 //! opens anything itself, and nothing here logs a URL.
+use crate::private_socket::{exchange, Connection, PrivateSocket};
 use std::{
     ffi::{OsStr, OsString},
     fmt, io,
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -37,12 +38,10 @@ pub const MAX_REQUEST_BYTES: usize = TOKEN_HEX_LEN + 1 + MAX_URL_BYTES;
 const ACK: u8 = b'1';
 const NACK: u8 = b'0';
 /// Connections whose request has not fully arrived yet.
-#[cfg(unix)]
 const MAX_PARTIAL: usize = 8;
 /// Requests handed to the owner per poll.
 const MAX_REQUESTS_PER_POLL: usize = 8;
 /// A connected helper must deliver its whole request within this budget.
-#[cfg(unix)]
 const REQUEST_READ_BUDGET: Duration = Duration::from_millis(500);
 
 /// File name of the packaged URL helper beside the application executable.
@@ -435,7 +434,8 @@ impl fmt::Debug for UrlRequest {
 
 enum Responder {
     #[cfg(unix)]
-    Stream(std::os::unix::net::UnixStream),
+    Connection(Connection),
+    /// The serving thread writes the answer: a pipe waits for its reader.
     #[cfg(windows)]
     Pipe(std::sync::mpsc::SyncSender<bool>),
 }
@@ -444,8 +444,8 @@ impl Responder {
     fn send(self, accepted: bool) {
         match self {
             #[cfg(unix)]
-            Self::Stream(mut stream) => {
-                let _ = write_blob(&mut stream, &[if accepted { ACK } else { NACK }]);
+            Self::Connection(mut connection) => {
+                let _ = connection.write_frame(&[if accepted { ACK } else { NACK }]);
             }
             #[cfg(windows)]
             Self::Pipe(sender) => {
@@ -476,29 +476,6 @@ impl UrlRequest {
     }
 }
 
-#[cfg(unix)]
-fn write_blob(writer: &mut impl io::Write, bytes: &[u8]) -> io::Result<()> {
-    let length = u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let mut frame = Vec::with_capacity(4 + bytes.len());
-    frame.extend_from_slice(&length.to_be_bytes());
-    frame.extend_from_slice(bytes);
-    writer.write_all(&frame)?;
-    writer.flush()
-}
-
-#[cfg(unix)]
-fn read_blob(reader: &mut impl io::Read, cap: usize) -> io::Result<Vec<u8>> {
-    let mut size = [0; 4];
-    reader.read_exact(&mut size)?;
-    let size = u32::from_be_bytes(size) as usize;
-    if size > cap {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut bytes = vec![0; size];
-    reader.read_exact(&mut bytes)?;
-    Ok(bytes)
-}
-
 fn ack_result(reply: &[u8]) -> io::Result<()> {
     if reply == [ACK] {
         Ok(())
@@ -510,30 +487,15 @@ fn ack_result(reply: &[u8]) -> io::Result<()> {
     }
 }
 
-/// The private endpoint a pane (or a remote supervisor) owns. Unix binds a
-/// stream socket in an owner-only directory and is polled without blocking
-/// from the owner's loop; no thread is started. Windows serves a
-/// same-user-only named pipe from one thread.
+/// The private endpoint a pane (or a remote supervisor) owns. A Unix sink is
+/// polled without blocking from the owner's loop and starts no thread until
+/// [`UrlRequestSink::set_wake`]; a Windows pipe is always served by threads.
 pub struct UrlRequestSink {
-    #[cfg(unix)]
-    listener: std::os::unix::net::UnixListener,
-    #[cfg(unix)]
-    directory: PathBuf,
+    socket: PrivateSocket,
     #[cfg(unix)]
     partial: Vec<Partial>,
-    /// Set by [`UrlRequestSink::set_wake`]: threads serve the endpoint.
-    #[cfg(unix)]
-    served: Option<UnixServe>,
-    path: PathBuf,
-    #[cfg(windows)]
-    requests: std::sync::mpsc::Receiver<UrlRequest>,
-    /// Called by the serving thread after it queues a request.
-    #[cfg(windows)]
-    wake: WakeSlot,
-    #[cfg(windows)]
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(windows)]
-    pipe: crate::ssh_askpass::windows_pipe::PipeInterrupt,
+    /// Set once threads serve the endpoint.
+    served: Option<Served>,
 }
 
 impl fmt::Debug for UrlRequestSink {
@@ -566,88 +528,49 @@ impl WakeSlot {
     }
 }
 
-/// The threads that serve a Unix sink with a wake callback: one accepts, and
-/// each connection is read on its own, within its budget.
-#[cfg(unix)]
-struct UnixServe {
+/// What the threads that serve a sink share with it.
+struct Served {
     requests: std::sync::mpsc::Receiver<UrlRequest>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     wake: WakeSlot,
 }
 
 #[cfg(unix)]
 struct Partial {
-    stream: std::os::unix::net::UnixStream,
-    buffer: Vec<u8>,
+    connection: Connection,
     deadline: Instant,
 }
 
-#[cfg(unix)]
-enum ReadState {
-    Complete(Vec<u8>),
-    Pending,
-    Invalid,
-}
-
-/// Read one helper's request from a blocking `stream` within
-/// `REQUEST_READ_BUDGET`; `None` when it is malformed, oversized or late.
-#[cfg(unix)]
-fn read_request(stream: std::os::unix::net::UnixStream) -> Option<UrlRequest> {
-    let deadline = Instant::now() + REQUEST_READ_BUDGET;
-    let mut partial = Partial {
-        stream,
-        buffer: Vec::new(),
-        deadline,
+/// Read one helper's request within `REQUEST_READ_BUDGET` and queue it. One
+/// that is malformed, oversized or late is dropped, which refuses it.
+fn serve_client(
+    mut connection: Connection,
+    requests: &std::sync::mpsc::SyncSender<UrlRequest>,
+    wake: &WakeSlot,
+) {
+    let Some((token, url)) = connection
+        .read_frame(MAX_REQUEST_BYTES, Instant::now() + REQUEST_READ_BUDGET)
+        .ok()
+        .and_then(|body| decode_request(&body))
+    else {
+        return;
     };
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || partial.stream.set_read_timeout(Some(left)).is_err() {
-            return None;
-        }
-        match partial.read() {
-            ReadState::Complete(body) => {
-                let (token, url) = decode_request(&body)?;
-                return Some(UrlRequest {
-                    token,
-                    url,
-                    reply: Responder::Stream(partial.stream),
-                });
-            }
-            ReadState::Pending => {}
-            ReadState::Invalid => return None,
+    #[cfg(unix)]
+    {
+        let reply = Responder::Connection(connection);
+        if requests.try_send(UrlRequest { token, url, reply }).is_ok() {
+            wake.call();
         }
     }
-}
-
-#[cfg(unix)]
-impl Partial {
-    fn read(&mut self) -> ReadState {
-        use std::io::Read;
-        let mut chunk = [0u8; 1024];
-        loop {
-            match self.stream.read(&mut chunk) {
-                Ok(0) => return ReadState::Invalid,
-                Ok(n) => {
-                    self.buffer.extend_from_slice(&chunk[..n]);
-                    if self.buffer.len() >= 4 {
-                        let mut size = [0; 4];
-                        size.copy_from_slice(&self.buffer[..4]);
-                        let size = u32::from_be_bytes(size) as usize;
-                        if size > MAX_REQUEST_BYTES || self.buffer.len() > 4 + size {
-                            return ReadState::Invalid;
-                        }
-                        if self.buffer.len() == 4 + size {
-                            return ReadState::Complete(self.buffer.split_off(4));
-                        }
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    return ReadState::Pending
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => return ReadState::Invalid,
-            }
+    #[cfg(windows)]
+    {
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        let reply = Responder::Pipe(reply);
+        let queued = requests.try_send(UrlRequest { token, url, reply }).is_ok();
+        if queued {
+            wake.call();
         }
+        let accepted = queued && answer.recv_timeout(HELPER_ACK_TIMEOUT).unwrap_or(false);
+        let _ = connection.write_frame(&[if accepted { ACK } else { NACK }]);
     }
 }
 
@@ -655,190 +578,59 @@ impl UrlRequestSink {
     /// Bind one private endpoint under `parent`, or in its own owner-only
     /// directory under the OS temp root when that path exceeds the AF_UNIX
     /// address limit. Dropping the sink removes the endpoint.
-    #[cfg(unix)]
     pub fn new(parent: &Path) -> io::Result<Self> {
-        use crate::shell_integration::{
-            sink_directory_name, temp_root_sink_directory, AF_UNIX_ENDPOINT_CHARS,
-        };
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::DirBuilderExt;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut directory = None;
-        let mut last = None;
-        for _ in 0..16 {
-            let name = format!(
-                "url-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            );
-            let attempt = if parent.join(&name).join("url.sock").as_os_str().len()
-                <= AF_UNIX_ENDPOINT_CHARS
-            {
-                let directory = parent.join(name);
-                std::fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&directory)
-                    .map(|()| directory)
-            } else {
-                temp_root_sink_directory(&sink_directory_name(&NEXT))
-            };
-            match attempt {
-                Ok(created) => {
-                    directory = Some(created);
-                    break;
-                }
-                Err(error) => last = Some(error),
-            }
-        }
-        let Some(directory) = directory else {
-            return Err(last.unwrap_or_else(|| io::Error::other("no URL sink directory")));
-        };
-        let path = directory.join("url.sock");
-        let listener = match std::os::unix::net::UnixListener::bind(&path) {
-            Ok(listener) => listener,
-            Err(error) => {
-                let _ = std::fs::remove_dir(&directory);
-                return Err(error);
-            }
-        };
-        let published =
-            crate::shell_integration::publish_private_socket(listener.as_raw_fd(), &path)
-                .and_then(|()| listener.set_nonblocking(true));
-        if let Err(error) = published {
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_dir(&directory);
-            return Err(error);
-        }
-        Ok(Self {
-            listener,
-            directory,
+        let sink = Self {
+            socket: PrivateSocket::bind(parent, "url")?,
+            #[cfg(unix)]
             partial: Vec::new(),
             served: None,
-            path,
-        })
-    }
-
-    #[cfg(windows)]
-    pub fn new(_parent: &Path) -> io::Result<Self> {
-        use crate::ssh_askpass::windows_pipe;
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).map_err(|_| io::Error::other("no system randomness"))?;
-        let name = format!(
-            r"\\.\pipe\made-url-{}-{}-{:016x}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-            u64::from_be_bytes(nonce)
-        );
-        let pipe = windows_pipe::create(&name)?;
-        let interrupt = windows_pipe::interrupt(&pipe);
-        let (request_tx, requests) = std::sync::mpsc::sync_channel(MAX_REQUESTS_PER_POLL);
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let serve_stop = stop.clone();
-        let wake = WakeSlot::default();
-        let serve_wake = wake.clone();
-        std::thread::Builder::new()
-            .name("made-url-sink".to_owned())
-            .spawn(move || windows_serve(pipe, serve_stop, request_tx, serve_wake))?;
-        Ok(Self {
-            path: PathBuf::from(name),
-            requests,
-            wake,
-            stop,
-            pipe: interrupt,
-        })
-    }
-
-    /// Call `wake` right after each request is queued for [`Self::poll`], so
-    /// the owner can sleep until there is one instead of polling. The pipe is
-    /// already served by its own thread.
-    #[cfg(windows)]
-    pub fn set_wake(&mut self, wake: SinkWake) -> io::Result<()> {
-        self.wake.set(wake);
-        Ok(())
+        };
+        #[cfg(windows)]
+        let sink = {
+            let mut sink = sink;
+            sink.serve(WakeSlot::default())?;
+            sink
+        };
+        Ok(sink)
     }
 
     /// Serve the endpoint on threads of the sink's own, which call `wake`
     /// right after each complete request is queued for [`Self::poll`], so the
     /// owner can sleep until there is one instead of polling. The same bounds
     /// hold: at most `MAX_PARTIAL` connections are read at once, each within
-    /// its budget, and foreign-user peers are dropped. Without it the sink
+    /// its budget, and foreign-user peers are dropped. Without it a Unix sink
     /// starts no thread and `poll` serves the endpoint. A second call only
     /// replaces `wake`.
-    #[cfg(unix)]
     pub fn set_wake(&mut self, wake: SinkWake) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::Arc;
         if let Some(served) = &self.served {
             served.wake.set(wake);
             return Ok(());
         }
         let slot = WakeSlot::default();
         slot.set(wake);
-        let served_wake = slot.clone();
-        let listener = self.listener.try_clone()?;
-        // The clone shares the listener: from now on only the thread accepts.
-        listener.set_nonblocking(false)?;
-        let (request_tx, requests) = std::sync::mpsc::sync_channel(MAX_REQUESTS_PER_POLL);
-        let stop = Arc::new(AtomicBool::new(false));
-        let serve_stop = Arc::clone(&stop);
-        let reading = Arc::new(AtomicUsize::new(0));
-        std::thread::Builder::new()
-            .name("made-url-sink".to_owned())
-            .spawn(move || loop {
-                let stream = match listener.accept() {
-                    Ok((stream, _)) => stream,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                };
-                if serve_stop.load(Ordering::Acquire) {
-                    break;
-                }
-                if reading.load(Ordering::Acquire) >= MAX_PARTIAL
-                    || crate::ssh_askpass::same_user_peer(stream.as_raw_fd()).is_err()
-                    || stream.set_nonblocking(false).is_err()
-                {
-                    continue;
-                }
-                reading.fetch_add(1, Ordering::AcqRel);
-                let (reading, request_tx, slot) =
-                    (Arc::clone(&reading), request_tx.clone(), slot.clone());
-                let read = std::thread::Builder::new()
-                    .name("made-url-read".to_owned())
-                    .spawn(move || {
-                        if let Some(request) = read_request(stream) {
-                            if request_tx.try_send(request).is_ok() {
-                                slot.call();
-                            }
-                        }
-                        reading.fetch_sub(1, Ordering::AcqRel);
-                    });
-                if read.is_err() {
-                    break;
-                }
+        self.serve(slot)
+    }
+
+    fn serve(&mut self, wake: WakeSlot) -> io::Result<()> {
+        let (queue, requests) = std::sync::mpsc::sync_channel(MAX_REQUESTS_PER_POLL);
+        let slot = wake.clone();
+        self.socket
+            .serve("made-url-sink", MAX_PARTIAL, move |connection| {
+                serve_client(connection, &queue, &slot);
             })?;
-        self.served = Some(UnixServe {
-            requests,
-            stop,
-            wake: served_wake,
-        });
+        self.served = Some(Served { requests, wake });
         Ok(())
     }
 
     /// The endpoint the helper is pointed at through [`URL_SOCKET_ENV`].
     pub fn socket_path(&self) -> &Path {
-        &self.path
+        self.socket.path()
     }
 
     /// Bounded, non-blocking: the complete, validated requests that arrived
     /// since the last poll. Malformed, oversized, foreign-user and slow
     /// requests are dropped, which the helper reports as a refusal.
-    #[cfg(unix)]
     pub fn poll(&mut self) -> Vec<UrlRequest> {
-        use std::os::fd::AsRawFd;
         if let Some(served) = &self.served {
             return served
                 .requests
@@ -846,22 +638,24 @@ impl UrlRequestSink {
                 .take(MAX_REQUESTS_PER_POLL)
                 .collect();
         }
+        #[cfg(unix)]
+        return self.poll_socket();
+        #[cfg(windows)]
+        Vec::new()
+    }
+
+    #[cfg(unix)]
+    fn poll_socket(&mut self) -> Vec<UrlRequest> {
         let now = Instant::now();
         for _ in 0..MAX_PARTIAL {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    if self.partial.len() >= MAX_PARTIAL
-                        || crate::ssh_askpass::same_user_peer(stream.as_raw_fd()).is_err()
-                        || stream.set_nonblocking(true).is_err()
-                    {
-                        continue;
-                    }
+            match self.socket.try_accept() {
+                Ok(Some(connection)) if self.partial.len() < MAX_PARTIAL => {
                     self.partial.push(Partial {
-                        stream,
-                        buffer: Vec::new(),
+                        connection,
                         deadline: now + REQUEST_READ_BUDGET,
                     });
                 }
+                Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
@@ -869,165 +663,33 @@ impl UrlRequestSink {
         let mut ready = Vec::new();
         let mut waiting = Vec::new();
         for mut partial in std::mem::take(&mut self.partial) {
-            match partial.read() {
-                ReadState::Complete(body) if ready.len() < MAX_REQUESTS_PER_POLL => {
+            match partial.connection.read_ready(MAX_REQUEST_BYTES) {
+                Ok(Some(body)) if ready.len() < MAX_REQUESTS_PER_POLL => {
                     if let Some((token, url)) = decode_request(&body) {
                         ready.push(UrlRequest {
                             token,
                             url,
-                            reply: Responder::Stream(partial.stream),
+                            reply: Responder::Connection(partial.connection),
                         });
                     }
                 }
-                ReadState::Pending if now < partial.deadline => waiting.push(partial),
+                Ok(None) if now < partial.deadline => waiting.push(partial),
                 _ => {}
             }
         }
         self.partial = waiting;
         ready
     }
-
-    #[cfg(windows)]
-    pub fn poll(&mut self) -> Vec<UrlRequest> {
-        let mut ready = Vec::new();
-        while ready.len() < MAX_REQUESTS_PER_POLL {
-            match self.requests.try_recv() {
-                Ok(request) => ready.push(request),
-                Err(_) => break,
-            }
-        }
-        ready
-    }
-}
-
-impl Drop for UrlRequestSink {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            if let Some(served) = &self.served {
-                // Wake the accepting thread so it sees the stop, while the
-                // endpoint still exists.
-                served
-                    .stop
-                    .store(true, std::sync::atomic::Ordering::Release);
-                let _ = std::os::unix::net::UnixStream::connect(&self.path);
-            }
-            let _ = std::fs::remove_file(&self.path);
-            let _ = std::fs::remove_dir(&self.directory);
-        }
-        #[cfg(windows)]
-        {
-            self.stop.store(true, std::sync::atomic::Ordering::Release);
-            crate::ssh_askpass::windows_pipe::cancel(&self.pipe);
-        }
-    }
-}
-
-#[cfg(windows)]
-fn windows_serve(
-    owner: std::os::windows::io::OwnedHandle,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    requests: std::sync::mpsc::SyncSender<UrlRequest>,
-    wake: WakeSlot,
-) {
-    use crate::ssh_askpass::windows_pipe;
-    use std::os::windows::io::AsRawHandle;
-    use std::sync::atomic::Ordering;
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_PIPE_CONNECTED, HANDLE};
-    use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
-    let pipe = owner.as_raw_handle() as HANDLE;
-    while !stop.load(Ordering::Acquire) {
-        // SAFETY: pipe is the server handle `owner` keeps alive for this loop.
-        // A null overlapped pointer makes the call synchronous; the sink's
-        // drop cancels it through CancelIoEx.
-        let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-        // SAFETY: GetLastError reads this thread's last-error value.
-        if connected == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
-            break;
-        }
-        let request = if windows_pipe::same_user(pipe) {
-            windows_pipe::read_blob(pipe, MAX_REQUEST_BYTES)
-                .ok()
-                .and_then(|body| decode_request(&body))
-        } else {
-            None
-        };
-        if let Some((token, url)) = request {
-            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-            let queued = requests
-                .try_send(UrlRequest {
-                    token,
-                    url,
-                    reply: Responder::Pipe(reply_tx),
-                })
-                .is_ok();
-            if queued {
-                wake.call();
-            }
-            let accepted = queued && reply_rx.recv_timeout(HELPER_ACK_TIMEOUT).unwrap_or(false);
-            let _ = windows_pipe::write_blob(pipe, &[if accepted { ACK } else { NACK }]);
-        }
-        // SAFETY: pipe is the connected server handle; disconnecting readies
-        // it for the next client.
-        unsafe {
-            DisconnectNamedPipe(pipe);
-        }
-    }
-    // `owner` drops here and is the only closer of the server pipe.
 }
 
 /// The helper side: validate `url`, send `{token, url}` to `socket`, and
 /// return `Ok` only when the owner acknowledged it within `timeout`.
-#[cfg(unix)]
 pub fn send_request(socket: &Path, token: &str, url: &str, timeout: Duration) -> io::Result<()> {
-    use std::os::unix::net::UnixStream;
     let url = validate_url(url)?;
     if !valid_token(token) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let deadline = Instant::now() + timeout;
-    let remaining = || {
-        deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
-    };
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_write_timeout(Some(remaining()?))?;
-    write_blob(&mut stream, &encode_request(token, &url))?;
-    stream.set_read_timeout(Some(remaining()?))?;
-    ack_result(&read_blob(&mut stream, 1)?)
-}
-
-#[cfg(windows)]
-pub fn send_request(socket: &Path, token: &str, url: &str, timeout: Duration) -> io::Result<()> {
-    use crate::ssh_askpass::windows_pipe;
-    let url = validate_url(url)?;
-    if !valid_token(token) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let body = encode_request(token, &url);
-    let socket = socket.to_path_buf();
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-    // Blocking pipe reads have no timeout; the exchange runs on its own
-    // thread so the helper still returns at the deadline. The process exits
-    // right after, which ends the thread.
-    std::thread::spawn(move || {
-        let result = (|| {
-            let handle = windows_pipe::connect(&socket)?;
-            let result = windows_pipe::write_blob(handle, &body)
-                .and_then(|()| windows_pipe::read_blob(handle, 1));
-            windows_pipe::close(handle);
-            ack_result(&result?)
-        })();
-        let _ = done_tx.send(result);
-    });
-    done_rx
-        .recv_timeout(timeout)
-        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+    ack_result(&exchange(socket, encode_request(token, &url), 1, timeout)?)
 }
 
 /// The whole helper entry point: read the endpoint and token from the

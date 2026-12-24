@@ -44,6 +44,10 @@ impl Integration for Antigravity {
         Some(SessionProgram::Antigravity)
     }
 
+    fn conversation_variable(&self) -> Option<&'static str> {
+        Some("ANTIGRAVITY_ROOT_CONVERSATION_ID")
+    }
+
     fn follow(&self) -> FollowKind {
         FollowKind::Directory(FollowPolicy {
             on_unusable: OnUnusable::Reject("Antigravity directory is not usable"),

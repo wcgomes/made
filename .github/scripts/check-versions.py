@@ -10,7 +10,8 @@ and the workspace version. Committed sources carry the development placeholder
 `v<version>` and a stable semantic version, and the workspace version must
 equal it: prerelease and build-metadata tags are refused, and a checkout that
 release CI has not stamped with the tag's version (scripts/bump-version.sh)
-fails.
+fails. The third-party notices of the browser must be those of the pinned
+agent-browser version, which is not Made's.
 """
 
 from __future__ import annotations
@@ -33,6 +34,8 @@ PROTOCOL = "plugins/opencode-made/src/protocol.ts"
 GROK = "plugins/grok-made/plugin.json"
 ANTIGRAVITY = "plugins/antigravity-made/plugin.json"
 CODEX = "plugins/codex-made/plugins/made-codex/plugin.json"
+BROWSER_PINS = ".github/scripts/agent-browser.json"
+BROWSER_NOTICES = "THIRD-PARTY-NOTICES-browser.txt"
 DEV_VERSION = "0.0.0-dev"
 
 
@@ -87,6 +90,9 @@ def check(root: Path, tag: str | None = None) -> list[str]:
     try:
         version = workspace_version(root)
         found = sites(root)
+        browser = json_file(root, BROWSER_PINS).get("version")
+        with (root / BROWSER_NOTICES).open(encoding="utf-8") as notices:
+            noticed = notices.readline().rsplit(" ", 1)[-1].strip()
     except (OSError, VersionError) as error:
         return [str(error)]
     problems = []
@@ -95,6 +101,10 @@ def check(root: Path, tag: str | None = None) -> list[str]:
     for label, value in found:
         if value != version:
             problems.append(f"{label} version {value} differs from the workspace version {version}")
+    if noticed != browser:
+        problems.append(
+            f"{BROWSER_NOTICES} is for agent-browser {noticed}, not the pinned {browser}; run browser-notices.py"
+        )
     if tag is not None:
         if not tag.startswith("v") or not SEMVER.match(tag[1:]):
             problems.append(f"tag {tag} is not v<semantic version>")

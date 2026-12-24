@@ -32,6 +32,7 @@ fn shipped_grok_plugin_install_follows_the_detected_version() {
         "missing",
         "lexical-older",
         "equal",
+        "equal-without-skill",
         "newer",
         "staged-missing",
     ] {
@@ -101,6 +102,10 @@ fn spawn_case(case: &str) {
     std::fs::write(
         &grok_bin,
         "#!/bin/sh\n\
+if [ \"$1\" = plugin ] && [ \"$2\" = uninstall ]; then\n\
+  printf '%s\\n' \"$*\" >> \"$MADE_GROK_INSTALL_ARGS.uninstall\"\n\
+  exec rm -r \"$GROK_HOME/installed-plugins/$3-test\"\n\
+fi\n\
 if [ \"$1\" = plugin ] && [ \"$2\" = install ]; then\n\
   printf '%s\\n' \"$0\" >> \"$MADE_GROK_INSTALL_ARGV0\"\n\
   printf '%s\\n' \"$*\" >> \"$MADE_GROK_INSTALL_ARGS\"\n\
@@ -211,6 +216,12 @@ fn run_case() {
     match case.as_str() {
         "missing" => expect_install(None),
         "lexical-older" => expect_install(Some("0.2.0")),
+        "equal-without-skill" => {
+            let skill = staged_grok_plugin_dir().join("skills/made-browser");
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(skill.join("SKILL.md"), "").unwrap();
+            expect_install(Some("0.10.0"));
+        }
         "equal" => expect_skip("0.10.0", &staged_grok_plugin_dir()),
         "newer" => expect_skip("0.10.1", &staged_grok_plugin_dir()),
         "staged-missing" => expect_staged_missing(),
@@ -359,6 +370,13 @@ fn expect_install(installed: Option<&str>) {
         format!("plugin install {} --trust", shipped.display())
     );
     assert_eq!(argv0.trim(), program.to_string_lossy());
+    // Grok refuses to install over a copy, so Made's own goes first.
+    assert_eq!(
+        std::fs::read_to_string(env_path("MADE_GROK_INSTALL_ARGS").with_extension("uninstall"))
+            .ok(),
+        installed.map(|_| "plugin uninstall grok-made --confirm\n".to_owned())
+    );
+    assert!(!installed_manifest().exists());
     assert_eq!(
         std::fs::read_to_string(env_path("MADE_GROK_OPENCODE_ENV")).unwrap(),
         "unset"

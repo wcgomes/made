@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -128,6 +129,57 @@ class StageDesktopPackageTest(unittest.TestCase):
                 self.assertEqual((codex / CODEX_FILES[1]).read_bytes(), self.codex_hook.read_bytes())
                 self.assertEqual(json.loads((codex / CODEX_FILES[3]).read_text())["version"], workspace_version())
                 self.assertFalse((out / "plugin").exists())
+
+    def browser_arguments(self) -> tuple:
+        """The helper, and the arguments of a complete package with it."""
+        helper = self.tmp / "build" / "made-browser"
+        helper.write_bytes(b"\x7fELF fake helper")
+        antigravity_hook = self.tmp / "build" / "made-antigravity-status"
+        antigravity_hook.write_bytes(b"\x7fELF fake antigravity hook")
+        return helper, [
+            "--profile", "release", "--target", "x86_64-unknown-linux-gnu", "--app", str(self.app),
+            "--hook", str(self.hook), "--claude-hook", str(self.claude_hook), "--codex-hook", str(self.codex_hook),
+            "--browser-helper", str(helper), "--antigravity-hook", str(antigravity_hook)]
+
+    def test_only_the_pinned_browser_is_staged_with_its_notices(self) -> None:
+        browser = self.tmp / "build" / "downloaded"
+        browser.write_bytes(b"the pinned program")
+        pins = self.tmp / "pins.json"
+        asset = {"name": "tool", "sha256": hashlib.sha256(b"the pinned program").hexdigest()}
+        pins.write_text(json.dumps({"version": "1.2.3", "assets": {"x86_64-unknown-linux-gnu": asset}}))
+        _, arguments = self.browser_arguments()
+        arguments += ["--agent-browser", str(browser), "--stage"]
+        out = self.tmp / "stage-pinned"
+        with mock.patch.object(stage_desktop.fetch_agent_browser, "PINS", pins):
+            stage_desktop.stage(stage_desktop.parse([*arguments, str(out)]))
+            browser.write_bytes(b"another program")
+            with self.assertRaises(SystemExit):
+                stage_desktop.stage(stage_desktop.parse([*arguments, str(self.tmp / "stage-other")]))
+        self.assertEqual((out / "agent-browser").read_bytes(), b"the pinned program")
+        if os.name != "nt":
+            self.assertTrue((out / "agent-browser").stat().st_mode & stat.S_IXUSR)
+        notices = (out / "THIRD-PARTY-NOTICES-browser.txt").read_bytes()
+        self.assertEqual(notices, (REPO / "THIRD-PARTY-NOTICES-browser.txt").read_bytes())
+
+    def test_the_browser_skill_joins_every_plugin_package(self) -> None:
+        helper, arguments = self.browser_arguments()
+        out = self.tmp / "stage-browser"
+        with self.assertRaises(SystemExit):
+            # A package that is not staged would miss the skill unnoticed.
+            stage_desktop.stage(stage_desktop.parse([*arguments[:-2], "--stage", str(self.tmp / "incomplete")]))
+        stage_desktop.stage(stage_desktop.parse([*arguments, "--stage", str(out)]))
+        # Only a package for users carries the CLI and its notices.
+        self.assertFalse((out / "agent-browser").exists())
+        agents = json.loads((REPO / "plugins/made-browser/agents.json").read_text())
+        self.assertEqual(len(agents), 5)
+        for entry in agents:
+            skill = out / "plugins" / entry["folder"] / "skills/made-browser"
+            files = sorted(p.relative_to(skill).as_posix() for p in skill.rglob("*") if p.is_file())
+            self.assertEqual(files, ["SKILL.md", "bin/agent", "bin/made-browser"])
+            self.assertEqual((skill / "bin/made-browser").read_bytes(), helper.read_bytes())
+            self.assertEqual((skill / "bin/agent").read_text(), f"{entry['agent']} {entry['variable']}\n")
+            if os.name != "nt":
+                self.assertTrue((skill / "bin/made-browser").stat().st_mode & stat.S_IXUSR)
 
     def test_executable_bits_on_unix(self) -> None:
         if os.name == "nt":

@@ -23,7 +23,7 @@
 //! Claude Code daemon, not under the tab, so it is never matched by pid. While
 //! the tab's host session shows a live status, the tab's window title names the
 //! attached session: a title that equals the `name` of exactly one background
-//! entry selects that entry's directory ([`background_cwd_for_name`]). The
+//! entry selects that entry's directory ([`background_for_name`]). The
 //! selection outlives the snapshot that made it while the title stays the
 //! same; a title change detaches it.
 //!
@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use made_platform::ChildPipe;
 
-pub(crate) use made_remote::claude::{background_cwd_for_name, cwd_for_pid, normalize_title};
+pub(crate) use made_remote::claude::{background_for_name, cwd_for_pid, normalize_title};
 pub use made_remote::claude::{parse_agents, AgentCwd};
 
 use crate::integrations::CLAUDE_CODE;
@@ -493,7 +493,11 @@ mod tests {
         assert_eq!(
             entries,
             vec![
-                background(4101, "/work/background", "n"),
+                // Only a background session keeps its identifier.
+                AgentCwd {
+                    session_id: "s1".to_owned(),
+                    ..background(4101, "/work/background", "n")
+                },
                 interactive(4202, "/work/after-cd"),
             ]
         );
@@ -784,6 +788,7 @@ mod tests {
             cwd: cwd.to_owned(),
             background: false,
             name: String::new(),
+            session_id: String::new(),
         }
     }
 
@@ -793,12 +798,13 @@ mod tests {
             cwd: cwd.to_owned(),
             background: true,
             name: normalize_title(name),
+            session_id: String::new(),
         }
     }
 
     /// The background directory a raw window title selects.
     fn for_title<'a>(entries: &'a [AgentCwd], title: &str) -> Option<&'a str> {
-        background_cwd_for_name(entries, &normalize_title(title))
+        background_for_name(entries, &normalize_title(title)).map(|entry| entry.cwd.as_str())
     }
 
     #[test]
@@ -895,6 +901,63 @@ mod tests {
         // The title changes: the host session's directory applies again.
         assert!(tab.apply_attached_title(Some(&entries), Some("✳ Claude Code")));
         assert_eq!(tab.directory().as_deref(), Some("/work/host"));
+    }
+
+    #[test]
+    fn the_shown_conversation_follows_the_user_and_the_agent_view() {
+        use made_terminal::{ProtocolApp, ProtocolEvent, ProtocolState};
+        let (outer, inner) = (4200, 4300);
+        let parent_of = |pid: u32| match pid {
+            4300 => Some(4200),
+            4200 => Some(1),
+            _ => None,
+        };
+        let mut tab = ClaudeTab::new(outer, true);
+        let send = |tab: &mut ClaudeTab, id: &str, event: &str, pids: &[u32]| {
+            let record = Record {
+                session_id: id.to_owned(),
+                cwd: "/work".to_owned(),
+                event: event.to_owned(),
+                status: Some(HookStatus::Working),
+                title: String::new(),
+                pids: pids.to_vec(),
+            };
+            tab.ingest(vec![record], parent_of);
+        };
+        send(&mut tab, "host", "SessionStart", &[outer]);
+        tab.note_submitted(Some(Instant::now()));
+        send(&mut tab, "host", "UserPromptSubmit", &[outer]);
+        // A nested `claude -p`, or a spare session of the daemon.
+        send(&mut tab, "inner", "SessionStart", &[inner, outer]);
+        send(&mut tab, "inner", "UserPromptSubmit", &[inner, outer]);
+        assert_eq!(tab.displayed_session_id(), Some("host"));
+        // The conversation goes on in the daemon: the user's next prompt runs there.
+        tab.note_submitted(Some(Instant::now()));
+        send(&mut tab, "inner", "UserPromptSubmit", &[inner, outer]);
+        assert_eq!(tab.displayed_session_id(), Some("inner"));
+        assert_eq!(tab.session_id(), Some("host"));
+
+        let listed = |name: &str, id: &str| AgentCwd {
+            session_id: id.to_owned(),
+            ..background(90172, "/work/spec", name)
+        };
+        let entries = [
+            listed("One", "one"),
+            listed("Two", "two"),
+            listed("Same", "x"),
+            listed("Same", "y"),
+        ];
+        tab.apply_attached_title(Some(&entries), Some("One"));
+        assert_eq!(tab.displayed_session_id(), Some("inner"), "no live status");
+        tab.note_protocol(ProtocolEvent::Status {
+            app: ProtocolApp::ClaudeCode,
+            state: ProtocolState::Working,
+            title: None,
+        });
+        for (title, shown) in [("One", "one"), ("Two", "two"), ("Same", "inner")] {
+            tab.apply_attached_title(Some(&entries), Some(title));
+            assert_eq!(tab.displayed_session_id(), Some(shown), "{title}");
+        }
     }
 
     #[test]

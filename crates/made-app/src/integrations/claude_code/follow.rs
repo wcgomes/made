@@ -31,8 +31,9 @@ use std::time::{Duration, Instant};
 
 use made_terminal::{ProtocolApp, ProtocolEvent, ProtocolState};
 
-use super::agents::{background_cwd_for_name, cwd_for_pid, normalize_title, AgentCwd};
+use super::agents::{background_for_name, cwd_for_pid, normalize_title, AgentCwd};
 use crate::integrations::shared::process_ancestry::process_belongs_to_with;
+use crate::integrations::SubmittedInput;
 use crate::sanitize::sanitize_display;
 
 pub use made_remote::claude::{
@@ -718,9 +719,12 @@ pub struct ClaudeTab {
     /// Ids of sessions that ended, newest last. Records still in flight after
     /// a session's end are ignored.
     closed: Vec<String>,
-    /// Directory of the background session the window title names while it is
-    /// attached from the agent view. Untrusted and unvalidated.
-    attached: Option<String>,
+    /// The background session the window title names while it is attached from
+    /// the agent view. Untrusted and unvalidated.
+    attached: Option<AgentCwd>,
+    /// The session the user last started or prompted.
+    shown: Option<String>,
+    submitted: SubmittedInput,
     /// The window title last seen, normalized by [`normalize_title`].
     /// Untrusted display text, never logged.
     window_title: String,
@@ -746,6 +750,8 @@ impl ClaudeTab {
             status_seen: false,
             closed: Vec::new(),
             attached: None,
+            shown: None,
+            submitted: SubmittedInput::default(),
             window_title: String::new(),
             listed: Vec::new(),
             own_trigger: None,
@@ -893,6 +899,39 @@ impl ClaudeTab {
         if moved || active {
             self.touch(index);
         }
+        // One that runs under another session counts only when it answers what
+        // the user typed: a nested `claude -p` never does, and a spare session
+        // of the daemon does once the conversation goes on there.
+        let shows = match record.event.as_str() {
+            "SessionStart" => !self.is_nested(&self.sessions[index]),
+            "UserPromptSubmit" => self.submitted.take() || !self.is_nested(&self.sessions[index]),
+            _ => false,
+        };
+        if shows {
+            self.shown = Some(self.sessions[index].id.clone());
+        }
+    }
+
+    /// Record when the user last submitted input in the terminal.
+    pub(crate) fn note_submitted(&mut self, at: Option<Instant>) {
+        self.submitted.note(at);
+    }
+
+    /// The conversation on screen: the background session attached from the
+    /// agent view, else the live session the user last started or prompted,
+    /// else the current one.
+    pub(crate) fn displayed_session_id(&self) -> Option<&str> {
+        if !self.sessions.is_empty() && self.protocol.is_some() {
+            if let Some(attached) = &self.attached {
+                if !attached.session_id.is_empty() {
+                    return Some(&attached.session_id);
+                }
+            }
+        }
+        self.shown
+            .as_deref()
+            .filter(|shown| self.sessions.iter().any(|session| session.id == *shown))
+            .or_else(|| self.session_id())
     }
 
     fn touch_new(&mut self) {
@@ -990,7 +1029,7 @@ impl ClaudeTab {
             self.attached = None;
         }
         if let Some(entries) = entries {
-            self.attached = background_cwd_for_name(entries, &self.window_title).map(str::to_owned);
+            self.attached = background_for_name(entries, &self.window_title).cloned();
         }
         changed
     }
@@ -1182,7 +1221,7 @@ impl ClaudeTab {
     pub fn directory(&self) -> Option<String> {
         if !self.sessions.is_empty() && self.protocol.is_some() {
             if let Some(attached) = &self.attached {
-                return Some(attached.clone());
+                return Some(attached.cwd.clone());
             }
         }
         let session = &self.sessions[self.latest()?];

@@ -22,7 +22,7 @@ use crate::app::{AppModel, WorkspaceId};
 use crate::diagnostics::{DiagnosticsPill, DiagnosticsSnapshot};
 use crate::explorer_view::{ExplorerPane, PreviewUiAction, PromptView};
 use crate::git_discard_view::{
-    armed_row_button, fade_row_glyph, row_button, row_button_reveal, RowButton,
+    armed_row_button, fade_row_glyph, row_button, row_button_reveal, Arming, RowButton,
 };
 use crate::integration_status::IntegrationStatus;
 use crate::integrations::{rank_order, IntegrationList, IntegrationRef, Mark, Presentation};
@@ -4364,10 +4364,16 @@ fn about_rows_ui(ui: &mut Ui, about: &AboutIntegrations<'_>, layout: &Layout) {
     for row in about.rows.iter().filter(|row| **row != about.headline) {
         ui.horizontal(|ui| {
             about_pill_ui(ui, row, layout);
-            ui.label(theme::micro(row.sentence))
-                .on_hover_text(row.sentence);
+            cut_label(ui, theme::micro(row.sentence), row.sentence);
         });
     }
+}
+
+/// A line of text cut at the room left in its row, so that it never widens the
+/// window, with the full text on hover.
+fn cut_label(ui: &mut Ui, text: egui::RichText, full: &str) {
+    ui.add(egui::Label::new(text).truncate())
+        .on_hover_text(full);
 }
 
 fn about_pill_ui(ui: &mut Ui, row: &AboutRow<'_>, layout: &Layout) -> egui::Response {
@@ -7052,6 +7058,130 @@ fn diagnostics_cache_id(pane_id: &str) -> egui::Id {
     egui::Id::unique(("made-diagnostics-cache", pane_id))
 }
 
+/// About's Browser section, as read when About opened.
+#[derive(Debug, Clone, Default)]
+struct AboutBrowserUi {
+    browser: Option<crate::browser::AboutBrowser>,
+    /// The user must confirm before the download is removed.
+    confirming: bool,
+    arming: Arming,
+    error: Option<String>,
+}
+
+/// Side of the Browser row's icon buttons.
+const BROWSER_ROW_HEIGHT: f32 = 24.0;
+
+impl AboutBrowserUi {
+    fn height(&self) -> f32 {
+        if self.browser.is_none() {
+            return 0.0;
+        }
+        let error = if self.error.is_some() { 24.0 } else { 0.0 };
+        BROWSER_ROW_HEIGHT + 10.0 + error
+    }
+}
+
+/// What the user asked of About's Browser section.
+#[derive(Debug, Clone, Copy)]
+enum BrowserAction {
+    AskAgain,
+    Uninstall,
+}
+
+/// The browser's version, and the ways to remove the downloaded one or to go
+/// back to it.
+fn browser_section(
+    ui: &mut Ui,
+    state: &mut AboutBrowserUi,
+    layout: &Layout,
+) -> Option<BrowserAction> {
+    let browser = state.browser.as_ref()?;
+    let id = about_browser_id();
+    let confirming = state.confirming;
+    let trash_reveal = row_button_reveal(ui, id.with("trash"), browser.downloaded && !confirming);
+    let confirm_reveal = row_button_reveal(ui, id.with("answer"), confirming);
+    let mut asked = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(BROWSER_ROW_HEIGHT);
+        ui.label(theme::mono("BROWSER", 10.0, theme::TEXT_TERTIARY));
+        ui.label(theme::micro(&browser.version));
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let button = egui::Vec2::splat(BROWSER_ROW_HEIGHT);
+        if confirming {
+            // Over the bin's place, so that a double click does nothing.
+            ui.add_space(6.0);
+            ui.label(theme::micro("Uninstall?").color(theme::TEXT_PRIMARY))
+                .on_hover_text("The next use asks which browser to use");
+            let (confirm, _) = ui.allocate_exact_size(button, Sense::hover());
+            let confirmed = armed_row_button(
+                ui,
+                RowButton {
+                    id: id.with("confirm"),
+                    rect: confirm,
+                    glyph: theme::IconGlyph::Check,
+                    name: "Confirm uninstall",
+                    tooltip: None,
+                    tone: theme::ACCENT,
+                    enabled: true,
+                    reveal: confirm_reveal,
+                },
+                &browser.version,
+                &mut state.arming,
+            );
+            let (cancel, _) = ui.allocate_exact_size(button, Sense::hover());
+            let cancelled = row_button(
+                ui,
+                RowButton {
+                    id: id.with("cancel"),
+                    rect: cancel,
+                    glyph: theme::IconGlyph::Close,
+                    name: "Cancel",
+                    tooltip: None,
+                    tone: theme::ERROR,
+                    enabled: true,
+                    reveal: confirm_reveal,
+                },
+            );
+            if confirmed {
+                asked = Some(BrowserAction::Uninstall);
+            }
+            state.confirming = !(confirmed || cancelled);
+        } else if browser.downloaded {
+            let (trash, _) = ui.allocate_exact_size(button, Sense::hover());
+            if row_button(
+                ui,
+                RowButton {
+                    id: id.with("uninstall"),
+                    rect: trash,
+                    glyph: theme::IconGlyph::Trash,
+                    name: "Uninstall browser",
+                    tooltip: None,
+                    tone: theme::ERROR,
+                    enabled: true,
+                    reveal: trash_reveal,
+                },
+            ) {
+                state.confirming = true;
+                state.error = None;
+                ui.memory_mut(|memory| memory.request_focus(id.with("confirm")));
+            }
+        } else if browser.refused {
+            let label = "Switch to Chrome for Testing";
+            if theme::ghost_button(ui, label, false, layout.button_height).clicked() {
+                asked = Some(BrowserAction::AskAgain);
+            }
+        }
+    });
+    if let Some(error) = &state.error {
+        ui.label(theme::micro(error).color(theme::ERROR));
+    }
+    asked
+}
+
+fn about_browser_id() -> egui::Id {
+    egui::Id::unique("made-about-browser")
+}
+
 fn about_open_id() -> egui::Id {
     egui::Id::unique("made-about-open")
 }
@@ -7163,7 +7293,8 @@ impl Workbench {
     }
 
     pub(crate) fn sync_terminal_visibility(&mut self, ctx: &egui::Context) {
-        let visible = self.is_visible() && self.left_surface() == LeftSurface::Terminal;
+        let visible = self.is_visible() && self.terminal_on_screen();
+        self.sync_browser();
         if let Some(terminal) = self.terminal.as_mut() {
             terminal.set_visible(visible);
             terminal.sync_visibility(ctx, self.diag.log_mut());
@@ -7174,7 +7305,7 @@ impl Workbench {
     /// or panel transition. Focus is re-applied for a few frames because the
     /// first terminal frame after a hidden preview can legitimately allocate a
     /// new auto widget id.
-    fn request_terminal_focus(&mut self, ctx: &egui::Context) {
+    pub(crate) fn request_terminal_focus(&mut self, ctx: &egui::Context) {
         if ssh_field_held(ctx) {
             return;
         }
@@ -7191,7 +7322,7 @@ impl Workbench {
             return;
         }
         let boost_id = egui::Id::unique(("made-terminal-focus-boost", self.pane_id()));
-        if self.left_surface() != LeftSurface::Terminal {
+        if !self.terminal_on_screen() {
             ctx.data_mut(|data| data.remove::<u8>(boost_id));
             return;
         }
@@ -7451,7 +7582,7 @@ impl Workbench {
                 if !show_preview {
                     // While a file prompt is drawn over the terminal, exclude
                     // pointer hits so clicks on the dialog/scrim never leak.
-                    self.terminal_card(ui, layout, prompt.is_some());
+                    self.terminal_and_browser(ui, layout, prompt.is_some());
                 }
                 if let Some(prompt) = &prompt {
                     if let Some(choice) = file_prompt_ui(ui, card, layout, prompt, self.pane_id()) {
@@ -7626,7 +7757,7 @@ impl Workbench {
         }
     }
 
-    fn terminal_card(&mut self, ui: &mut Ui, layout: &Layout, file_prompt_open: bool) {
+    pub(crate) fn terminal_card(&mut self, ui: &mut Ui, layout: &Layout, file_prompt_open: bool) {
         let card_rect = ui.available_rect_before_wrap();
         ui.ctx()
             .data_mut(|data| data.insert_temp(terminal_hit_rect_id(), card_rect));
@@ -7661,10 +7792,13 @@ impl Workbench {
             .is_some_and(|terminal| terminal.is_focused());
         let terminal_error = self.terminal_error.clone();
         let mut terminal = self.terminal.take();
+        let browser_button = self.browser_button_rect(card_rect);
         if let Some(terminal) = terminal.as_mut() {
-            terminal.set_pointer_exclusion(
-                (url_card.is_some() || file_prompt_open).then_some(body_rect),
-            );
+            terminal.set_pointer_exclusion(if url_card.is_some() || file_prompt_open {
+                Some(body_rect)
+            } else {
+                browser_button
+            });
         }
         let mut output = TerminalUiOutput::default();
         if self.is_remote()
@@ -7707,6 +7841,10 @@ impl Workbench {
             );
         }
         self.terminal = terminal;
+
+        if let Some(rect) = browser_button {
+            self.browser_button_ui(ui, rect);
+        }
 
         // Drawn over the terminal body after it, so it is on top: showing or
         // hiding it never changes the terminal grid, so the child gets no
@@ -8024,8 +8162,19 @@ impl Workbench {
             self.about_open_generation = self.about_open_generation.wrapping_add(1);
             ctx.data_mut(|data| {
                 data.remove::<Arc<DiagnosticsUiCache>>(diagnostics_cache_id(self.pane_id()));
+                data.insert_temp(
+                    about_browser_id(),
+                    AboutBrowserUi {
+                        browser: crate::browser::about(self.paths.as_ref()),
+                        ..AboutBrowserUi::default()
+                    },
+                );
             });
         }
+        let mut browser = ctx
+            .data(|data| data.get_temp::<AboutBrowserUi>(about_browser_id()))
+            .unwrap_or_default();
+        let mut browser_action = None;
         let cache = self.diagnostics_cache(ctx);
         let previous_log_exists = self.diagnostics_previous_log_exists(ctx);
         let metrics_cache = self.diagnostics_metrics_cache(ctx);
@@ -8049,7 +8198,8 @@ impl Workbench {
         let mut previous_copy_requested = false;
         let mut detail_visible = self.about_diagnostics_visible;
         // The compact card fits the Updates section and its confirmation.
-        let collapsed_height = 220.0 + updates_section_height(updates);
+        let browser_height = browser.height();
+        let collapsed_height = 220.0 + updates_section_height(updates) + browser_height;
         // The expanded card leaves the title-bar band and egui's 5px pointer
         // margin around the window clear, so the wordmark that closes About
         // and the caption buttons stay reachable.
@@ -8122,6 +8272,7 @@ impl Workbench {
                 ui.label(theme::micro(APP_DESCRIPTION));
                 ui.add_space(6.0);
                 updates_section(ui, updates, layout);
+                browser_action = browser_section(ui, &mut browser, layout);
                 ui.add_space(6.0);
                 if reveal <= 0.001 {
                     let remaining = ui.available_height().max(0.0);
@@ -8132,7 +8283,6 @@ impl Workbench {
                 ui.separator();
                 ui.horizontal(|ui| {
                     about_pill_ui(ui, &about.headline, layout);
-                    ui.label(theme::micro(&reason)).on_hover_text(&reason_full);
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let copy_action = theme::secondary_action(
                             ui,
@@ -8148,6 +8298,9 @@ impl Workbench {
                         if copy_action.activated {
                             copy_requested = true;
                         }
+                        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                            cut_label(ui, theme::micro(&reason), &reason_full);
+                        });
                     });
                 });
                 // Compact cards scroll the rows with the detail so the log
@@ -8513,13 +8666,16 @@ impl Workbench {
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label(theme::mono(log_path, 10.0, theme::TEXT_TERTIARY));
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if theme::ghost_button(ui, "Copy log path", false, layout.button_height)
                             .clicked()
                         {
                             ctx.copy_text(log_path.to_owned());
                         }
+                        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                            let text = theme::mono(log_path, 10.0, theme::TEXT_TERTIARY);
+                            cut_label(ui, text, log_path);
+                        });
                     });
                 });
                 let remaining = ui.available_height().max(0.0);
@@ -8544,6 +8700,15 @@ impl Workbench {
             let fresh = self.diagnostics_cache(ctx);
             ctx.copy_text(fresh.copy.clone());
         }
+        if let Some((action, paths)) = browser_action.zip(self.paths.as_ref()) {
+            let done = match action {
+                BrowserAction::AskAgain => crate::browser::ask_again(paths),
+                BrowserAction::Uninstall => crate::browser::uninstall(paths),
+            };
+            browser.error = done.err();
+            browser.browser = crate::browser::about(Some(paths));
+        }
+        ctx.data_mut(|data| data.insert_temp(about_browser_id(), browser));
         ctx.data_mut(|data| data.insert_temp(about_open_id(), open));
     }
 }
@@ -8598,9 +8763,8 @@ fn updates_section_height(updates: &UpdatePanel) -> f32 {
 fn updates_section(ui: &mut Ui, updates: &mut UpdatePanel, layout: &Layout) {
     ui.horizontal(|ui| {
         ui.label(theme::mono("UPDATES", 10.0, theme::TEXT_TERTIARY));
-        ui.label(theme::micro(
-            updates.notice.as_deref().unwrap_or(&updates.status_line),
-        ));
+        let status = updates.notice.as_deref().unwrap_or(&updates.status_line);
+        cut_label(ui, theme::micro(status), status);
     });
     if !updates.controls {
         return;
@@ -9758,6 +9922,132 @@ mod tests {
     use std::sync::MutexGuard;
 
     static APP_PATH_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn uninstalling_the_browser_takes_a_deliberate_second_click() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut state = AboutBrowserUi {
+            browser: Some(crate::browser::AboutBrowser {
+                version: "Chrome for Testing 1".to_owned(),
+                downloaded: true,
+                refused: false,
+            }),
+            ..AboutBrowserUi::default()
+        };
+        let mut time = 0.0;
+        let mut frame = |state: &mut AboutBrowserUi, events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut asked = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(600.0);
+                asked = browser_section(ui, state, &Layout::for_window(1280.0, 760.0));
+            });
+            output.textures_delta.clear();
+            asked
+        };
+        let rect = |part: &str| {
+            let id = about_browser_id().with(part);
+            ctx.read_response(id).map(|response| response.rect)
+        };
+        let click = |at: egui::Pos2, pressed| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let press = |frame: &mut dyn FnMut(Vec<egui::Event>) -> Option<BrowserAction>, at| {
+            frame(click(at, true)).or(frame(click(at, false)))
+        };
+        frame(&mut state, Vec::new());
+        frame(&mut state, Vec::new());
+        let trash = rect("uninstall").unwrap().center();
+
+        // A double click on the bin only asks.
+        for _ in 0..2 {
+            assert!(press(&mut |events| frame(&mut state, events), trash).is_none());
+            assert!(state.confirming);
+            frame(&mut state, Vec::new());
+        }
+        let cancel = rect("cancel").unwrap().center();
+        assert!(press(&mut |events| frame(&mut state, events), cancel).is_none());
+        assert!(!state.confirming);
+        frame(&mut state, Vec::new());
+        // The check does not act before it could be read.
+        assert!(press(&mut |events| frame(&mut state, events), trash).is_none());
+        frame(&mut state, Vec::new());
+        let confirm = rect("confirm").unwrap().center();
+        assert!(press(&mut |events| frame(&mut state, events), confirm).is_none());
+        assert!(state.confirming);
+        for _ in 0..20 {
+            frame(&mut state, Vec::new());
+        }
+        let asked = press(&mut |events| frame(&mut state, events), confirm);
+        assert!(matches!(asked, Some(BrowserAction::Uninstall)));
+        assert!(!state.confirming);
+    }
+
+    #[test]
+    fn a_refused_browser_can_be_switched_to_the_download() {
+        for (downloaded, refused, offered) in [(false, true, true), (false, false, false)] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let mut state = AboutBrowserUi {
+                browser: Some(crate::browser::AboutBrowser {
+                    version: "Chrome installed on this computer".to_owned(),
+                    downloaded,
+                    refused,
+                }),
+                ..AboutBrowserUi::default()
+            };
+            let mut frame = |events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut asked = None;
+                let mut output = ctx.run_ui(input, |ui| {
+                    ui.set_width(600.0);
+                    asked = browser_section(ui, &mut state, &Layout::for_window(1280.0, 760.0));
+                });
+                output.textures_delta.clear();
+                (output, asked)
+            };
+            frame(Vec::new());
+            let (output, _) = frame(Vec::new());
+            let label = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Switch to Chrome for Testing" => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            });
+            assert_eq!(label.is_some(), offered);
+            let Some(at) = label else { continue };
+            let button = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            let asked = frame(button(true)).1.or(frame(button(false)).1);
+            assert!(matches!(asked, Some(BrowserAction::AskAgain)));
+        }
+    }
 
     #[test]
     fn command_enter_never_overrides_another_action_that_took_enter() {

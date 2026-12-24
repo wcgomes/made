@@ -16,6 +16,9 @@ AppImage marked executable), then fails on any miss:
 - `plugins/grok-made` holds an executable `made-grok-status` and no Python file;
 - `plugins/claude-code-made` resolves from the install root with its manifest,
   hooks.json, README and an executable `made-claude-status`;
+- the pinned `agent-browser` runs from beside `made-app`, each plugin package
+  has the `made-browser` skill with a helper that runs, the browser's notices
+  are installed, and no Chrome is;
 - executables keep their executable bit on Unix;
 - the program started as a drawing process, with a cleared environment, says
   its hello and ends.
@@ -38,6 +41,7 @@ import time
 from pathlib import Path
 
 REPOSITORY = "wcgomes/made"
+ROOT = Path(__file__).resolve().parents[2]
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
 FAILURES: list[str] = []
 
@@ -67,6 +71,11 @@ def one(assets: Path, pattern: str) -> Path:
     if len(found) != 1:
         raise SystemExit(f"expected one {pattern} in {assets}, found {[p.name for p in found]}")
     return found[0]
+
+
+def check_signature(app: Path) -> None:
+    verify = run(["codesign", "--verify", "--deep", "--strict", app])
+    check(verify.returncode == 0, "codesign --verify accepts the installed bundle")
 
 
 def install(form: str, assets: Path, version: str) -> tuple[list[str], Path, Path]:
@@ -103,8 +112,7 @@ def install(form: str, assets: Path, version: str) -> tuple[list[str], Path, Pat
             result = run(["ditto", "-x", "-k", archive, apps])
             check(result.returncode == 0, "the .zip extracts into ~/Applications")
         check(app.is_dir(), "Made.app is installed in ~/Applications")
-        verify = run(["codesign", "--verify", "--deep", "--strict", app])
-        check(verify.returncode == 0, "codesign --verify accepts the installed bundle")
+        check_signature(app)
         exe = app / "Contents" / "MacOS" / "made-app"
         return [str(exe)], exe.parent, app / "Contents" / "Resources"
     if form == "appimage":
@@ -120,6 +128,42 @@ def install(form: str, assets: Path, version: str) -> tuple[list[str], Path, Pat
         bin_dir = extract / "squashfs-root" / "usr" / "bin"
         return [str(installed)], bin_dir, bin_dir
     raise SystemExit(f"unknown form {form}")
+
+
+def check_browser(exe_dir: Path, install_root: Path) -> None:
+    """The files of the built-in browser, by running them."""
+    exe = ".exe" if os.name == "nt" else ""
+    pins = json.loads((ROOT / ".github/scripts/agent-browser.json").read_text(encoding="utf-8"))
+    cli = exe_dir / f"agent-browser{exe}"
+    check(cli.is_file(), "agent-browser sits beside made-app")
+    if cli.is_file():
+        reported = run([cli, "--version"], timeout=60).stdout.strip()
+        check(reported == f"agent-browser {pins['version']}", f"agent-browser reports the pinned {pins['version']}")
+        # Signing the bundle rewrites it on macOS.
+        if sys.platform != "darwin":
+            pinned = [asset["sha256"] for asset in pins["assets"].values()]
+            check(sha256(cli) in pinned, "agent-browser is the pinned file")
+    helpers = []
+    for agent in json.loads((ROOT / "plugins/made-browser/agents.json").read_text(encoding="utf-8")):
+        skill = install_root / "plugins" / agent["folder"] / "skills/made-browser"
+        helper = skill / "bin" / f"made-browser{exe}"
+        for path in (skill / "SKILL.md", skill / "bin/agent", helper):
+            check(path.is_file(), f"{path.relative_to(install_root).as_posix()} is installed")
+        if helper.is_file():
+            helpers.append(helper)
+            # No Made runs now: it says so, with its own exit code.
+            result = run([helper, "--version"], timeout=60)
+            check(result.returncode == 77 and "needs a running Made" in result.stderr,
+                  f"the made-browser of {agent['folder']} runs")
+    notices = install_root / "THIRD-PARTY-NOTICES-browser.txt"
+    check(notices.is_file() and notices.read_text(encoding="utf-8").splitlines()[0].endswith(f" {pins['version']}"),
+          "the notices of the pinned agent-browser are installed")
+    chromes = [path for root in {exe_dir, install_root} for path in root.rglob("*")
+               if path.name.lower().startswith(("chrome", "chromium", "google chrome"))]
+    check(not chromes, f"no Chrome is installed with Made {[str(path) for path in chromes] or ''}".rstrip())
+    if os.name != "nt":
+        for path in [cli, *helpers]:
+            check(path.is_file() and bool(path.stat().st_mode & stat.S_IXUSR), f"{path.relative_to(path.parents[4])} is executable")
 
 
 def check_layout(exe_dir: Path, install_root: Path) -> None:
@@ -149,6 +193,7 @@ def check_layout(exe_dir: Path, install_root: Path) -> None:
     check((install_root / "LICENSE").is_file(), "LICENSE is installed")
     check((exe_dir / askpass).is_file(), "made-askpass sits beside made-app")
     check((exe_dir / open_url).is_file(), "made-open sits beside made-app")
+    check_browser(exe_dir, install_root)
     manifest_path = exe_dir / "remote" / "manifest.json"
     check(manifest_path.is_file(), "remote/manifest.json is installed")
     if manifest_path.is_file():
@@ -256,6 +301,7 @@ def smoke(command: list[str], version: str) -> None:
         "grok_status=present",
         "companions=3/3",
         "askpass=found",
+        "browser=found",
         "updates=disabled",
         f"update_repo={REPOSITORY}",
         "update_seam=0",

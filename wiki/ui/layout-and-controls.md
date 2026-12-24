@@ -71,6 +71,14 @@ Panels have no separator lines; cards and gaps do the grouping. The Explorer is 
 - Binary, invalid UTF-8, over-2-MiB, missing, unreadable and empty states use safe cards/messages; no raw binary is rendered.
 - The hidden shell keeps running and consuming bounded output. Hidden file-view input never reaches it. A root change returns a clean view to the terminal; a document with unsaved edits stays open as a retained document.
 
+## Built-in browser panel
+
+- A globe button sits 6 pt from the top right corner of the terminal, without a background until hovered. A shell tab shows it only while a browser runs or a question, download or failure waits. It opens the panel over the whole terminal area.
+- The panel has two rows: page tabs with the panel's own controls at the right (quit, split, full, hide), and back, forward, reload, address and "open in your browser". Hiding keeps the browser; quitting discards its sign-ins.
+- The panel belongs to the terminal surface: a file view covers it and leaves it as it was. The browser shown is the one of the conversation on the terminal.
+- When an agent causes the download question while the panel is hidden, the panel opens once in the split, and the keyboard stays in the terminal.
+- F6 moves the keyboard from the page to the terminal, or to the address when the terminal is covered.
+
 ## Open workspace screen
 
 One card replaces the former folder picker, the `+` menu and the SSH server window; it is shown for `+`, `--picker`, last-tab close and the folder-less smoke surface. Contract: the `Open Workspace *` requirements in the [UI spec](../../specs/made-ui-ux.md) and SSH-01/SSH-12 in [`ssh-remote-workspaces.md`](../../specs/ssh-remote-workspaces.md); rationale: [ADR 0012](../decisions/0012-open-workspace-screen.md).

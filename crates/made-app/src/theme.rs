@@ -1292,6 +1292,18 @@ pub struct ActionResponse {
 /// Monochrome app-drawn glyphs for header actions and new-tab menu rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconGlyph {
+    /// Circle with a meridian and an equator: the tab's browser.
+    Globe,
+    Power,
+    OpenExternal,
+    /// Arrow left: the previous page.
+    Back,
+    /// Arrow right: the next page.
+    Forward,
+    /// Terminal prompt beside an empty pane: browser and terminal side by side.
+    SplitTerminal,
+    /// One empty pane: the browser over the whole area.
+    FullPane,
     /// Simple app-drawn plus: open another workspace.
     Plus,
     /// Outlined panel with a right column: show/hide the explorer.
@@ -1878,6 +1890,55 @@ fn paint_icon_with(
                 false,
                 false,
             );
+        }
+        IconGlyph::Globe => {
+            painter.circle_stroke(center, 5.75, stroke);
+            line(vec![point(-5.75, 0.0), point(5.75, 0.0)]);
+            painter.add(egui::Shape::ellipse_stroke(
+                center,
+                egui::vec2(2.5, 5.75),
+                stroke,
+            ));
+        }
+        IconGlyph::OpenExternal => {
+            // A box with an arrow that leaves by its corner.
+            line(vec![
+                point(0.0, -4.5),
+                point(-5.0, -4.5),
+                point(-5.0, 5.0),
+                point(4.5, 5.0),
+                point(4.5, 0.0),
+            ]);
+            line(vec![point(-0.5, 0.5), point(5.5, -5.5)]);
+            line(vec![point(1.5, -5.5), point(5.5, -5.5), point(5.5, -1.5)]);
+        }
+        IconGlyph::Power => {
+            // A ring open at the top, around a stem.
+            let ring = (0..=20).map(|step| {
+                let angle = (-55.0 + step as f32 * 14.5).to_radians();
+                point(5.5 * angle.cos(), 0.75 + 5.5 * angle.sin())
+            });
+            line(ring.collect());
+            line(vec![point(0.0, -6.0), point(0.0, 0.0)]);
+        }
+        IconGlyph::Back => {
+            line(vec![point(5.5, 0.0), point(-5.0, 0.0)]);
+            line(vec![point(-1.0, -4.0), point(-5.0, 0.0), point(-1.0, 4.0)]);
+        }
+        IconGlyph::Forward => {
+            line(vec![point(-5.5, 0.0), point(5.0, 0.0)]);
+            line(vec![point(1.0, -4.0), point(5.0, 0.0), point(1.0, 4.0)]);
+        }
+        IconGlyph::SplitTerminal => {
+            let panel = egui::Rect::from_center_size(center, egui::vec2(ICON_GLYPH_WIDTH, 11.0));
+            painter.rect_stroke(panel, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            line(vec![point(0.5, -5.5), point(0.5, 5.5)]);
+            line(vec![point(-4.5, -2.0), point(-2.5, 0.0), point(-4.5, 2.0)]);
+        }
+        IconGlyph::FullPane => {
+            let panel = egui::Rect::from_center_size(center, egui::vec2(ICON_GLYPH_WIDTH, 11.0));
+            painter.rect_stroke(panel, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            line(vec![point(-7.0, -2.5), point(7.0, -2.5)]);
         }
         IconGlyph::Up => {
             line(vec![point(0.0, 5.5), point(0.0, -5.0)]);
