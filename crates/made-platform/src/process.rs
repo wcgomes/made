@@ -799,6 +799,10 @@ mod tests {
             } else {
                 command.env_remove(LAST_ARGUMENT);
             }
+            // As the CLI's process is. A stopped member that loses its parent
+            // can make macOS hang up the whole group, which was the test's.
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
             let mut root = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
