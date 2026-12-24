@@ -426,7 +426,7 @@ impl TabState for CodexTabState {
                 .as_ref()
                 .is_none_or(|tracker| !tracker.has_identified_session())
         {
-            session_id = io.codex_launch_session.map(str::to_owned);
+            session_id = io.launch_session_id.map(str::to_owned);
         }
         self.poll_server_status(session_id);
         if directory == self.followed {

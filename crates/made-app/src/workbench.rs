@@ -2271,8 +2271,9 @@ impl Workbench {
                 terminal: self.terminal.as_mut(),
                 target: self.terminal_target,
                 remote,
-                codex_launch_session: self.resume.as_ref().and_then(|session| {
-                    (session.program == SessionProgram::Codex).then_some(session.id.as_str())
+                launch_session_id: self.resume.as_ref().and_then(|session| {
+                    (Some(session.program) == entry.session_program())
+                        .then_some(session.id.as_str())
                 }),
                 follow: FollowPort::new(
                     self.follow.as_mut(),
