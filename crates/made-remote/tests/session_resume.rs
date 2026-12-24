@@ -524,7 +524,7 @@ fn listing_claude(host: &Host) {
     fs::write(
         &claude,
         format!(
-            "#!/bin/sh\necho \"$*\" >> \"$HOME/starts\"\n[ \"$1\" = agents ] && {{ echo '{listed}'; exit 0; }}\nexec sleep 60\n"
+            "#!/bin/sh\necho \"$*\" >> \"$HOME/starts\"\n[ \"$1\" = agents ] && {{ echo '{listed}'; exit 0; }}\necho attached\nexec sleep 60\n"
         ),
     )
     .unwrap();
