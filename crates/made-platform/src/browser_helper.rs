@@ -532,10 +532,15 @@ mod tests {
             open
         });
         assert!(started.elapsed() >= short.total);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !open.is_gone() {
-            assert!(Instant::now() < deadline, "it is not noticed");
-            thread::sleep(Duration::from_millis(20));
+        // On Windows the connection ends with the helper's process, which here
+        // is the test's. `tests/browser_helper.rs` ends a real one.
+        #[cfg(unix)]
+        {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !open.is_gone() {
+                assert!(Instant::now() < deadline, "it is not noticed");
+                thread::sleep(Duration::from_millis(20));
+            }
         }
         open.send(Answer::Unknown);
     }

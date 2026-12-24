@@ -187,7 +187,9 @@ fn stage_marketplace(source: &Path, market: &Path) -> io::Result<()> {
         let target = market.join(relative);
         let temporary = target.with_extension("made-stage");
         let mut input = made_platform::open_regular_file_nofollow(&source.join(relative), false)?;
-        let mut file = made_platform::open_private_log(&temporary).map_err(io::Error::other)?;
+        drop(made_platform::open_private_log(&temporary).map_err(io::Error::other)?);
+        // Windows locks and empties no file that is open for appending only.
+        let mut file = made_platform::open_regular_file_nofollow(&temporary, true)?;
         file.try_lock().map_err(io::Error::other)?;
         file.set_len(0)?;
         io::copy(&mut input, &mut file)?;
