@@ -610,6 +610,7 @@ mod tests {
                 terminal: Some(&mut pane),
                 target: TerminalTarget::Shell,
                 remote: false,
+                codex_launch_session: None,
                 follow: FollowPort::new(None, None),
             };
             state.poll(start + after, &mut io)

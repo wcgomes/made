@@ -594,6 +594,8 @@ pub struct TabIo<'a> {
     pub target: TerminalTarget,
     /// The tab is a remote tab.
     pub remote: bool,
+    /// The Codex thread explicitly selected when launching this tab.
+    pub codex_launch_session: Option<&'a str>,
     /// The tab's follow coordinator, for a state that follows as it polls.
     pub follow: FollowPort<'a>,
 }

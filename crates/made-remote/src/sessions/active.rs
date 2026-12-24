@@ -121,6 +121,19 @@ pub fn read_active(
     read_active_within(programs, environment, SOURCE_DEADLINE)
 }
 
+/// Read the status of one known Codex thread without starting a server.
+pub fn read_codex_status(id: &str, environment: &Environment) -> Option<ActiveStatus> {
+    if !valid_session_id(id) {
+        return None;
+    }
+    let context = ReadContext {
+        environment: environment.clone(),
+        home: home_directory(environment)?,
+        deadline: Instant::now() + Duration::from_secs(1),
+    };
+    codex::read_status(id, &context)
+}
+
 /// [`read_active`] with another time limit per program.
 pub fn read_active_within(
     programs: &[(SessionProgram, PathBuf)],

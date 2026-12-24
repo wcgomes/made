@@ -309,6 +309,7 @@ pub struct Tracker {
     offset: u64,
     owned: Option<Owned>,
     displayed: Option<(String, u32)>,
+    identified_session: bool,
     wake: Option<Wake>,
     watch: Option<FileWatch>,
     title_requested: bool,
@@ -330,6 +331,7 @@ impl Tracker {
             offset: 0,
             owned: None,
             displayed: None,
+            identified_session: false,
             wake: None,
             watch: None,
             title_requested: false,
@@ -346,6 +348,7 @@ impl Tracker {
     pub fn set_root(&mut self, root: Option<u32>) {
         if self.root != root {
             self.root = root;
+            self.identified_session = false;
             self.owned = None;
             self.displayed = None;
         }
@@ -370,6 +373,20 @@ impl Tracker {
     /// The identifier of the session [`Self::session`] describes.
     pub fn session_id(&self) -> Option<&str> {
         self.owned.as_ref().map(|owned| owned.id.as_str())
+    }
+
+    /// The terminal's displayed thread, or the one owned through hooks.
+    pub fn displayed_session_id(&self) -> Option<&str> {
+        self.displayed
+            .as_ref()
+            .map(|(id, _)| id.as_str())
+            .or_else(|| self.session_id())
+    }
+
+    /// Whether the current terminal has identified a thread, even if it has
+    /// since closed that thread.
+    pub fn has_identified_session(&self) -> bool {
+        self.identified_session
     }
 
     pub fn session(&self) -> Option<&Session> {
@@ -465,6 +482,7 @@ impl Tracker {
                         });
                     }
                 }
+                self.identified_session = true;
                 self.displayed = Some((session_id, pid));
             }
             ResumeReport::Clear { pid }
@@ -484,6 +502,7 @@ impl Tracker {
         let Some(pid) = ownership_pid(self.direct, root, &record.pids, parents) else {
             return;
         };
+        self.identified_session = true;
         // A completed turn may have assigned a title to a new chat.
         if record.state == State::Idle
             && self
@@ -737,6 +756,7 @@ esac
         let mut tracker = Tracker::new(Spool::new(temp.path()).unwrap(), None);
         let parents = HashMap::from([(10, 1), (11, 10), (20, 1)]);
         let first = temp.path().join("first");
+        assert!(!tracker.has_identified_session());
         let second = temp.path().join("second");
         for (id, cwd) in [("first", &first), ("second", &second), ("first", &first)] {
             tracker.apply_resume(
@@ -749,12 +769,15 @@ esac
                 &parents,
             );
             assert_eq!(&tracker.session().unwrap().cwd, cwd);
+            assert_eq!(tracker.displayed_session_id(), Some(id));
             assert!(!tracker.session().unwrap().hooks_observed);
         }
         tracker.apply_resume(ResumeReport::Clear { pid: 20 }, 10, &parents);
         assert_eq!(tracker.session().unwrap().cwd, first);
         tracker.apply_resume(ResumeReport::Clear { pid: 11 }, 10, &parents);
         assert!(tracker.session().is_none());
+        assert_eq!(tracker.displayed_session_id(), None);
+        assert!(tracker.has_identified_session());
     }
 
     #[test]
