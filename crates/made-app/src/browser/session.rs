@@ -55,17 +55,29 @@ impl Folder {
         let gone = self.0.with_extension("gone");
         for _ in 0..20 {
             // Windows refuses to move a folder that a process uses.
-            if !self.0.is_file() && std::fs::rename(&self.0, &gone).is_err() {
+            let moved = std::fs::rename(&self.0, &gone);
+            eprintln!("DIAG {:?} {:?} rename {moved:?}", Instant::now(), self.0);
+            if !self.0.is_file() && moved.is_err() {
+                let pid = std::fs::read_to_string(self.pid_file());
+                let ended = made_platform::end_browser_processes(&self.0, &self.pid_file(), cli);
+                eprintln!("DIAG pid {pid:?} ended {ended:?}");
                 self.end_processes(cli);
-                let _ = std::fs::remove_dir_all(&self.0);
+                let removed = std::fs::remove_dir_all(&self.0);
+                eprintln!("DIAG removed {removed:?}");
+                if removed.is_err() {
+                    let out = Command::new("powershell").args(["-NoProfile", "-Command", &format!(
+                        "Get-ChildItem -Recurse -Force '{}' | Select-Object -First 15 -ExpandProperty FullName; Get-CimInstance Win32_Process | Where-Object {{ $_.Name -match 'chrome|agent' }} | ForEach-Object {{ \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\".Substring(0, [Math]::Min(300, \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\".Length)) }}; whoami; (Get-Acl '{}').Access | Out-String", self.0.display(), self.0.display())]).output();
+                    if let Ok(out) = out { eprintln!("DIAG left {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)); }
+                }
             }
             let replaced = self.0.is_file() || std::fs::File::create_new(&self.0).is_ok();
             // Another thread may still be at it.
             if gone.is_dir() {
                 let pid_file = Self(gone.clone()).pid_file();
-                let _ = made_platform::end_browser_processes(&self.0, &pid_file, cli);
+                let ended = made_platform::end_browser_processes(&self.0, &pid_file, cli);
                 // Chrome may still write while its processes end.
-                let _ = std::fs::remove_dir_all(&gone);
+                let removed = std::fs::remove_dir_all(&gone);
+                eprintln!("DIAG gone: ended {ended:?} removed {removed:?}");
             }
             if replaced && !gone.exists() {
                 return;
