@@ -139,7 +139,7 @@ impl Chrome {
     }
 
     fn write_note(&self, name: &str, text: &str) -> Result<(), String> {
-        made_platform::ensure_private_directory(&self.notes).map_err(|error| error.to_string())?;
+        made_platform::ensure_app_directory(&self.notes).map_err(|error| error.to_string())?;
         std::fs::write(self.notes.join(name), text).map_err(|error| error.to_string())
     }
 
@@ -298,7 +298,7 @@ impl Chrome {
 
     fn run_installer(&self, progress: &Mutex<(u64, u64)>) -> Result<(), String> {
         let text = |error: std::io::Error| error.to_string();
-        made_platform::ensure_private_directory(&self.notes).map_err(|error| error.to_string())?;
+        made_platform::ensure_app_directory(&self.notes).map_err(|error| error.to_string())?;
         let _alone = self.alone().map_err(text)?;
         if let Some(pid) = self.installer() {
             // Of a Made that quit. One that stands still is not waited for.
@@ -571,7 +571,7 @@ pub(crate) fn ask_again(home: &Path, notes: &Path, run: &Path) -> Result<(), Str
 /// As [`ask_again`]. No Made changes the versions while the result lives.
 fn withdraw(home: &Path, notes: &Path, run: &Path) -> Result<std::fs::File, String> {
     let saving = |error: &dyn std::fmt::Display| format!("The answer could not be saved: {error}");
-    made_platform::ensure_private_directory(notes).map_err(|error| saving(&error))?;
+    made_platform::ensure_app_directory(notes).map_err(|error| saving(&error))?;
     let alone = std::fs::File::create(notes.join("lock")).map_err(|error| saving(&error))?;
     let orphan = std::fs::read_to_string(notes.join(INSTALLING))
         .ok()

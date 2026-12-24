@@ -244,7 +244,7 @@ impl Browser {
             ));
         }
         let failed = |error: std::io::Error| format!("browser unavailable: {error}");
-        made_platform::ensure_private_directory(&folder.0)
+        made_platform::ensure_app_directory(&folder.0)
             .map_err(|error| format!("browser unavailable: {error}"))?;
         std::fs::write(folder.config(), "{}").map_err(failed)?;
         let launcher = Launcher {

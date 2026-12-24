@@ -409,3 +409,14 @@ fn windows_detach_preflight_fails_without_a_multiplexer_fallback() {
     assert!(text.contains("no multiplexer fallback"), "{text}");
     assert!(remote_target().is_err());
 }
+
+#[test]
+fn an_app_directory_can_be_made_on_every_desktop_family() {
+    let temp = tempfile::tempdir().unwrap();
+    let nested = temp.path().join("app").join("browser");
+    made_platform::ensure_app_directory(&nested).unwrap();
+    std::fs::write(nested.join("file"), "x").unwrap();
+    made_platform::ensure_app_directory(&nested).unwrap();
+    assert_eq!(std::fs::read(nested.join("file")).unwrap(), b"x");
+    assert!(made_platform::ensure_app_directory(&nested.join("file")).is_err());
+}

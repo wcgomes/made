@@ -1996,6 +1996,25 @@ fn create_private_dir_all(path: &Path) -> Result<(), PlatformError> {
     }
 }
 
+/// Create a directory of Made that only this user may enter, with its missing
+/// parents, or make an existing one so. Works on every desktop family, unlike
+/// [`ensure_private_directory`], which a companion's host must support.
+///
+/// # Errors
+///
+/// Fails when the directory cannot be created, is not a directory or a link to
+/// one, or belongs to another user.
+pub fn ensure_app_directory(path: &Path) -> Result<(), PlatformError> {
+    #[cfg(unix)]
+    {
+        ensure_private_directory(path)
+    }
+    #[cfg(not(unix))]
+    {
+        create_private_dir_all(path)
+    }
+}
+
 /// Maximum RGBA byte length accepted from the clipboard before encoding.
 ///
 /// 128 MiB covers 8K screenshots (7680x4320 RGBA is about 127 MiB) while still
