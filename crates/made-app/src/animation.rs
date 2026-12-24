@@ -788,7 +788,8 @@ mod tests {
         let mut broken = stream(5, Some(0));
         broken.picture = Arc::new(|_| {
             std::thread::sleep(Duration::from_millis(130));
-            panic!("a broken frame")
+            // Exercise the unwind without waiting for the panic hook's backtrace.
+            std::panic::resume_unwind(Box::new("a broken frame"))
         });
         assert_eq!(run_on_demand(&mut broken, 1), 0);
         assert!(broken.finished);
@@ -798,7 +799,7 @@ mod tests {
     fn a_stream_whose_thread_gives_no_frame_stops() {
         let ctx = egui::Context::default();
         let mut stream = stream(3, Some(0));
-        stream.picture = Arc::new(|_| panic!("a broken frame"));
+        stream.picture = Arc::new(|_| std::panic::resume_unwind(Box::new("a broken frame")));
         let mut texture = ctx.load_texture("t", ColorImage::default(), TextureOptions::LINEAR);
         let now = Instant::now();
         stream.advance(&ctx, now, &mut texture);
