@@ -126,6 +126,11 @@ impl Chrome {
         program_in(&self.browsers().join(version))
     }
 
+    #[cfg(test)]
+    pub(super) fn is_installed(&self) -> bool {
+        is_installed_chosen(&self.notes)
+    }
+
     fn browsers(&self) -> PathBuf {
         browsers_in(&self.home)
     }

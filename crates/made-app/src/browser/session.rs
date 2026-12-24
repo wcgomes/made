@@ -153,8 +153,11 @@ impl Launcher {
         // With it the CLI turns Chrome's sandbox off.
         command.env_remove("CI");
         command.envs(self.env()).args(args).stdin(Stdio::null());
+        // An installed Chrome does not start on Windows with another home.
         #[cfg(test)]
-        command.env(chrome::home_variable(), self.chrome.home());
+        if PlatformFamily::current() != PlatformFamily::Windows || !self.chrome.is_installed() {
+            command.env(chrome::home_variable(), self.chrome.home());
+        }
         made_platform::hide_console_window(&mut command);
         command
     }
