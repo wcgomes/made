@@ -274,8 +274,21 @@ fn a_live_descendant_counts_and_a_dead_one_does_not_with_real_processes() {
         .unwrap_or_else(|| snap(&tracker.state()));
     assert_eq!(session_ids(&snapshot), vec!["live"]);
     assert!(!snapshot.running);
-    let _ = child.kill();
-    let _ = child.wait();
+    child.kill().expect("stop the sleep child");
+    child.wait().expect("wait for the sleep child");
+    drop(child);
+    // Windows can still enumerate the exited process while its handles close.
+    #[cfg(windows)]
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while made_platform::process_parent(child_pid).is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "the exited child left the process list"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     let dropped = tracker.tick(clock.step(INVENTORY_CADENCE), true);
     assert!(
         snapshot_of(&dropped).is_some_and(|s| session_ids(&s).is_empty()),

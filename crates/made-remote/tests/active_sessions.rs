@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 use made_platform::Environment;
 use made_remote::sessions::{
-    attach_arguments, delete_session, read_active, read_active_within, ActiveList, ActiveSession,
-    ActiveStatus, DeletionStart, DirectoryState, SessionDeletion, SessionProgram, SourceFailure,
-    MAX_ACTIVE,
+    attach_arguments, delete_session, read_active, read_active_within, read_codex_status,
+    ActiveList, ActiveSession, ActiveStatus, DeletionStart, DirectoryState, SessionDeletion,
+    SessionProgram, SourceFailure, MAX_ACTIVE,
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -219,6 +219,35 @@ fn uuid(number: usize) -> String {
 fn pairs(expected: &[(&str, ActiveStatus)]) -> Vec<(String, ActiveStatus)> {
     let pair = |(id, status): &(&str, ActiveStatus)| ((*id).to_owned(), *status);
     expected.iter().map(pair).collect()
+}
+
+#[test]
+fn codex_tab_reads_only_its_thread_status() {
+    let host = Host::new();
+    let server = CodexServer::serve(&host, |method, params| match method {
+        "initialize" => Some(json!({"userAgent": MARKER})),
+        "thread/read" => {
+            assert_eq!(params["includeTurns"], false);
+            let requested = params["threadId"].as_str()?;
+            let (id, status) = if requested == uuid(1) {
+                (uuid(1), json!({"type": "active"}))
+            } else if requested == uuid(2) {
+                (uuid(2), json!({"type": "idle"}))
+            } else {
+                (uuid(1), json!({"type": "active"}))
+            };
+            Some(json!({"thread": {"id": id, "status": status}}))
+        }
+        _ => None,
+    });
+    let env = host.environment();
+    assert_eq!(read_codex_status(&uuid(1), &env), Some(Running));
+    assert_eq!(read_codex_status(&uuid(2), &env), Some(Idle));
+    assert_eq!(read_codex_status(&uuid(3), &env), None);
+    assert_eq!(
+        server.asked(),
+        ["initialize", "initialized", "thread/read"].repeat(3)
+    );
 }
 
 /// A stand-in for Codex's local server.

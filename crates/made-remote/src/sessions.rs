@@ -29,8 +29,8 @@ mod opencode;
 mod sqlite;
 
 pub use active::{
-    attach_arguments, read_active, read_active_within, ActiveList, ActiveSession, ActiveStatus,
-    MAX_ACTIVE,
+    attach_arguments, read_active, read_active_within, read_codex_status, ActiveList,
+    ActiveSession, ActiveStatus, MAX_ACTIVE,
 };
 pub use delete::{delete_session, DeletionStart, SessionDeletion, DELETE_DEADLINE};
 

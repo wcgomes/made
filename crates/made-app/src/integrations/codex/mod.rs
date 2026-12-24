@@ -3,13 +3,15 @@
 use std::any::Any;
 use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::time::{Duration, Instant};
 
-use made_platform::{find_executable_on_path, host_platform, AppPaths, Platform, PlatformFamily};
+use made_platform::{
+    find_executable_on_path, host_platform, AppPaths, Environment, Platform, PlatformFamily,
+};
 use made_remote::codex::{install, Spool, Tracker, SPOOL_ENV};
 use made_remote::protocol::{CodexSessionSnapshot, CodexSetup};
-use made_remote::sessions::SessionProgram;
+use made_remote::sessions::{read_codex_status, ActiveStatus, SessionProgram};
 use made_terminal::{ResumeToken, RESUME_TOKEN_ENV};
 
 use super::{
@@ -212,6 +214,14 @@ pub(crate) struct CodexTabState {
     direct_running: bool,
     followed: Option<PathBuf>,
     reported: Option<Option<PathBuf>>,
+    server_status: Option<ServerStatus>,
+}
+
+struct ServerStatus {
+    id: String,
+    activity: Option<SessionActivity>,
+    updates: Receiver<Option<SessionActivity>>,
+    _stop: Sender<()>,
 }
 
 impl CodexTabState {
@@ -233,24 +243,78 @@ impl CodexTabState {
     }
 
     fn session_presentation(&self) -> Option<Presentation> {
-        let (working, title) = if let Some(session) = self
+        let observed = self
             .remote
             .as_ref()
             .and_then(|snapshot| snapshot.session.as_ref())
-        {
-            (session.working, session.title.clone())
-        } else {
-            let session = self.tracker.as_ref()?.session()?;
-            (session.working, session.title.clone())
-        };
+            .map(|session| (session.working, session.title.clone()))
+            .or_else(|| {
+                let session = self.tracker.as_ref()?.session()?;
+                Some((session.working, session.title.clone()))
+            });
+        let activity = self
+            .server_status
+            .as_ref()
+            .and_then(|status| status.activity);
+        if observed.is_none() && activity.is_none() {
+            return None;
+        }
+        let (working, title) = observed.unwrap_or_default();
         Some(Presentation {
-            dots: vec![if working {
+            dots: vec![activity.unwrap_or(if working {
                 SessionActivity::Busy
             } else {
                 SessionActivity::Idle
-            }],
+            })],
             title,
         })
+    }
+
+    fn poll_server_status(&mut self, id: Option<String>) {
+        if self.server_status.as_ref().map(|status| status.id.as_str()) != id.as_deref() {
+            self.server_status = id.and_then(|id| {
+                let (sender, updates) = WakingSender::channel(self.wake.clone());
+                let (stop, stopped) = mpsc::channel();
+                let thread_id = id.clone();
+                std::thread::Builder::new()
+                    .name("made-codex-status".to_owned())
+                    .spawn(move || {
+                        let environment = Environment::current();
+                        let mut previous = None;
+                        loop {
+                            let activity = match read_codex_status(&thread_id, &environment) {
+                                Some(ActiveStatus::Running) => Some(SessionActivity::Busy),
+                                Some(ActiveStatus::Attention) => Some(SessionActivity::Attention),
+                                Some(ActiveStatus::Idle) => Some(SessionActivity::Idle),
+                                Some(ActiveStatus::Open) | None => None,
+                            };
+                            if activity != previous {
+                                if sender.send(activity).is_err() {
+                                    break;
+                                }
+                                previous = activity;
+                            }
+                            if stopped.recv_timeout(Duration::from_secs(1))
+                                != Err(RecvTimeoutError::Timeout)
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .ok()?;
+                Some(ServerStatus {
+                    id,
+                    activity: None,
+                    updates,
+                    _stop: stop,
+                })
+            });
+        }
+        if let Some(status) = self.server_status.as_mut() {
+            for activity in status.updates.try_iter() {
+                status.activity = activity;
+            }
+        }
     }
 
     fn setup(&self, remote: bool) -> CodexSetup {
@@ -334,25 +398,37 @@ impl TabState for CodexTabState {
         if io.remote {
             return TabReport::default();
         }
-        let Some(tracker) = self.tracker.as_mut() else {
-            return TabReport::default();
-        };
-        tracker.set_direct(self.direct_running);
-        let terminal = io.terminal.as_deref_mut();
-        tracker.set_root(
-            terminal
+        let mut session_id = None;
+        let mut directory = None;
+        if let Some(tracker) = self.tracker.as_mut() {
+            tracker.set_direct(self.direct_running);
+            let terminal = io.terminal.as_deref_mut();
+            tracker.set_root(
+                terminal
+                    .as_ref()
+                    .filter(|_| running)
+                    .and_then(|pane| pane.pid()),
+            );
+            if let Some(terminal) = terminal {
+                tracker.observe_resume(terminal.take_resume_reports());
+            }
+            tracker.poll(now);
+            if let Some(wake) = tracker.next_wake(now) {
+                self.wake.wake_after(wake.saturating_duration_since(now));
+            }
+            session_id = tracker.displayed_session_id().map(str::to_owned);
+            directory = tracker.session().map(|session| session.cwd.clone());
+        }
+        if self.direct_running
+            && session_id.is_none()
+            && self
+                .tracker
                 .as_ref()
-                .filter(|_| running)
-                .and_then(|pane| pane.pid()),
-        );
-        if let Some(terminal) = terminal {
-            tracker.observe_resume(terminal.take_resume_reports());
+                .is_none_or(|tracker| !tracker.has_identified_session())
+        {
+            session_id = io.launch_session_id.map(str::to_owned);
         }
-        tracker.poll(now);
-        if let Some(wake) = tracker.next_wake(now) {
-            self.wake.wake_after(wake.saturating_duration_since(now));
-        }
-        let directory = tracker.session().map(|session| session.cwd.clone());
+        self.poll_server_status(session_id);
         if directory == self.followed {
             return TabReport::default();
         }
@@ -417,13 +493,17 @@ impl TabState for CodexTabState {
             (ctx.terminal_running
                 && (ctx.target == TerminalTarget::Tui(CODEX)
                     || matches!(ctx.target, TerminalTarget::RemoteCodex { .. })))
-            .then(Presentation::default)
+            .then(|| Presentation {
+                dots: vec![SessionActivity::Idle],
+                title: None,
+            })
         })
     }
 
     fn teardown(&mut self) {
         self.tracker = None;
         self.remote = None;
+        self.server_status = None;
         self.direct_running = false;
         self.local_binding_failed = false;
         self.followed = None;
@@ -444,4 +524,48 @@ pub(crate) fn tab_state_mut(
     slots: &mut Slots<Box<dyn TabState>>,
 ) -> Option<&mut CodexTabState> {
     super::tab_state_mut(list, slots, CODEX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_codex_tab_shows_idle_then_server_activity() {
+        let sessions = crate::session_map::SessionMap::default();
+        let ctx = PresentationCtx {
+            target: TerminalTarget::Tui(CODEX),
+            remote: false,
+            terminal_running: true,
+            terminal_title: None,
+            connected: false,
+            session_map: &sessions,
+        };
+        let mut tab = CodexTabState::default();
+        assert_eq!(
+            tab.presentation(&ctx).unwrap().dots,
+            [SessionActivity::Idle]
+        );
+
+        let (sender, updates) = mpsc::channel();
+        let (stop, _) = mpsc::channel();
+        tab.server_status = Some(ServerStatus {
+            id: "thread".to_owned(),
+            activity: None,
+            updates,
+            _stop: stop,
+        });
+        sender.send(Some(SessionActivity::Busy)).unwrap();
+        tab.poll_server_status(Some("thread".to_owned()));
+        assert_eq!(
+            tab.presentation(&ctx).unwrap().dots,
+            [SessionActivity::Busy]
+        );
+
+        tab.poll_server_status(None);
+        assert_eq!(
+            tab.presentation(&ctx).unwrap().dots,
+            [SessionActivity::Idle]
+        );
+    }
 }

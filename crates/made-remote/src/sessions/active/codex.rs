@@ -22,18 +22,9 @@ pub(super) fn read(
     wanted: Wanted,
     context: &ReadContext,
 ) -> Result<Vec<FoundActive>, SourceFailure> {
-    let socket = context
-        .data_directory("CODEX_HOME", ".codex")
-        .join("app-server-control")
-        .join("app-server-control.sock");
-    let Some(mut server) = Server::connect(&socket, context)? else {
+    let Some(mut server) = connect(context)? else {
         return Ok(Vec::new());
     };
-    let client = json!({"clientInfo": {"name": "made", "version": env!("CARGO_PKG_VERSION")}});
-    if server.ask("initialize", client)?.is_none() {
-        return Ok(Vec::new());
-    }
-    server.send(&json!({"method": "initialized"}))?;
     let Some(loaded) = server.ask("thread/loaded/list", json!({}))? else {
         return Ok(Vec::new());
     };
@@ -66,6 +57,37 @@ pub(super) fn read(
         }
     }
     Ok(found)
+}
+
+pub(super) fn read_status(id: &str, context: &ReadContext) -> Option<ActiveStatus> {
+    let mut server = connect(context).ok()??;
+    let answer = server
+        .ask_more(
+            "thread/read",
+            json!({"threadId": id, "includeTurns": false}),
+        )
+        .ok()??;
+    let thread = answer.get("thread")?;
+    if !super::same_id(thread.get("id")?.as_str()?, id) {
+        return None;
+    }
+    described(id, thread).map(|session| session.status)
+}
+
+fn connect(context: &ReadContext) -> Result<Option<Server>, SourceFailure> {
+    let socket = context
+        .data_directory("CODEX_HOME", ".codex")
+        .join("app-server-control")
+        .join("app-server-control.sock");
+    let Some(mut server) = Server::connect(&socket, context)? else {
+        return Ok(None);
+    };
+    let client = json!({"clientInfo": {"name": "made", "version": env!("CARGO_PKG_VERSION")}});
+    if server.ask("initialize", client)?.is_none() {
+        return Ok(None);
+    }
+    server.send(&json!({"method": "initialized"}))?;
+    Ok(Some(server))
 }
 
 /// The `data` list of an answer.

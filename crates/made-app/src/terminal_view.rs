@@ -3339,10 +3339,10 @@ mod tests {
             "a frame within the window drained {drained} bytes"
         );
         assert!(pane.has_backlog(), "the flood is left for the next drain");
-        // Still waiting for the window, unless a loaded runner let it pass.
+        // Still waiting for the window, unless the drain became due during the frame.
         assert!(
             pane.hidden_drain_due_in() > Duration::ZERO
-                || drain_began.elapsed() >= crate::wake::HIDDEN_COALESCE,
+                || drain_began.elapsed() >= crate::wake::HIDDEN_COALESCE - HIDDEN_DUE_SLACK,
             "the frame within the window did not take the next drain"
         );
     }

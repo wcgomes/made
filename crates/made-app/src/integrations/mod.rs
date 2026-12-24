@@ -594,6 +594,8 @@ pub struct TabIo<'a> {
     pub target: TerminalTarget,
     /// The tab is a remote tab.
     pub remote: bool,
+    /// The session explicitly selected for this integration when launching the tab.
+    pub launch_session_id: Option<&'a str>,
     /// The tab's follow coordinator, for a state that follows as it polls.
     pub follow: FollowPort<'a>,
 }
