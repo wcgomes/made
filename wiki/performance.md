@@ -23,7 +23,7 @@ Environment: AMD Ryzen 9 7900X3D (12C/24T), 15.9 GB RAM; no `/dev/dri`; Vulkan l
 
 ## Agent Browser
 
-Measured on 2026-12-24 on an Apple M4 Pro, macOS 27.2, release build, installed Chrome, a page of 1280×800 points at two pixels per point, from the event Made sends to the decoded image (egui adds at most one frame). Contract: AB-09 in [`add-agent-browser`](../specs/changes/add-agent-browser/spec.md).
+Measured on 2026-12-24 on an Apple M4 Pro, macOS 27.2, release build, installed Chrome, a page of 1280×800 points at two pixels per point, from the event Made sends to the decoded image (egui adds at most one frame). Contract: AB-09 in [`agent-browser`](../specs/agent-browser.md).
 
 | Measurement | Result | Budget |
 |---|---|---|

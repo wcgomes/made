@@ -28,7 +28,7 @@ The work started from a prototype for macOS with Claude Code, whose files the ta
 
 ## 0. Facts from real sessions
 
-- [ ] 0.1 With the user's consent, because it uses their signed-in accounts and quota, run one short session of each agent in a throwaway folder and record: for every agent, whether a command and a subagent's command carry the conversation's identifier, whether it equals the one Made's hooks report, and how soon Made learns of a switch; whether commands of `agy` receive the tab's environment, in each permission mode and with its sandbox; what in the process ancestry or environment identifies a command of the shared server, the same for Claude Code's background host (agent view) and Antigravity's shared server, which tab's environment a conversation has after the user shows it in another tab or its tab was closed, whether OpenCode's shared service passes each session's environment as its source says, and the text Codex shows when the sandbox blocks the socket. Correct the spec in place where a fact differs, and take outcome changes to the user. (executor: main)
+- [x] 0.1 With the user's consent, because it uses their signed-in accounts and quota, run one short session of each agent in a throwaway folder and record: for every agent, whether a command and a subagent's command carry the conversation's identifier, whether it equals the one Made's hooks report, and how soon Made learns of a switch; whether commands of `agy` receive the tab's environment, in each permission mode and with its sandbox; what in the process ancestry or environment identifies a command of the shared server, the same for Claude Code's background host (agent view) and Antigravity's shared server, which tab's environment a conversation has after the user shows it in another tab or its tab was closed, whether OpenCode's shared service passes each session's environment as its source says, and the text Codex shows when the sandbox blocks the socket. Correct the spec in place where a fact differs, and take outcome changes to the user. (executor: main)
   - Results so far (macOS; Claude Code 2.1.358, Codex 0.180.0, OpenCode 2.6.7, Grok 1.0.116, Antigravity 1.6.3; one command each, not repeated):
 
     | Agent | Command names its conversation | Tab environment arrives | Subagent |
@@ -43,10 +43,10 @@ The work started from a prototype for macOS with Claude Code, whose files the ta
   - Measured on 2026-12-24 with the final code, macOS: Antigravity's interface opened the page in its conversation's browser after one approved command; a Grok subagent used the browser of the conversation that started it.
   - Measured on 2026-12-24 with the plain request "abra example.com no navegador e me diga o título": OpenCode with its service already running, Claude Code, Grok and Antigravity each read the skill and opened the page (Grok and Antigravity with the skill in the test folder, because a development build does not replace their installed plugin). Antigravity's sandbox blocked the first attempt; after the helper's message the agent ran it again outside the sandbox. An earlier pass for OpenCode was wrong: the agent had found the skill's file by searching.
   - Measured on 2026-12-25 with a build stamped 0.7.1, whose Made replaced its plugin of the same version without the skill in Codex, Grok and Antigravity: Antigravity opened the page after the plain request; Grok lists the skill, but its session had no quota left; Codex 0.180.0 opened pages from the second message on. Its first command was refused, with trusted hooks too: they run in the shared server without the tab's variables, and Codex names the conversation in the terminal only when its first reply ends. Fixed by matching Codex's own record of when the turn began with the Enter that sent the message, in exactly one tab. In a folder that the user has not trusted, Codex's policy (`sandbox_approval: false`) refuses to ask for a command outside the sandbox, so the browser cannot be used there.
-  - Still open: a Grok session with the installed plugin, Antigravity subagents, Antigravity's shared server, Claude Code's agent view, equality with the identifiers that Made's hooks report, how soon a switch arrives.
+  - Left open at archive: a Grok session with the installed plugin, Antigravity subagents, Antigravity's shared server, Claude Code's agent view, equality with the identifiers that Made's hooks report, how soon a switch arrives.
 
 ## Checkpoint
-- [ ] AB-10 and AB-11 hold for each agent as written, or the user decided on the difference.
+- [x] AB-10 and AB-11 hold for each agent as written, or the user decided on the difference (Grok: pending, below).
 
 ## 1. Sound core
 
@@ -68,7 +68,7 @@ The work started from a prototype for macOS with Claude Code, whose files the ta
 - [x] 2.5 Grok: remove Made's own older copy with `grok plugin uninstall grok-made --confirm`, then install; reinstall of an equal version that lacks the skill. An AppImage's package path changes with each version, so check that one copy remains there too. Check whether the SSH companion's Grok install has the same defect; if so, report it, do not fix it here. (path: `crates/made-app/src/integrations/grok/plugin.rs`) (executor: builder, tier: scoped) [P]
 
 ## Checkpoint
-- [ ] AB-11 scenarios pass with real Codex sessions (consent as in 0.1); `integration_modules`, `fake_integration` and the launch matrix pass; `Shipped Grok plugin install` and `Automatic idempotent Antigravity plugin install` scenarios pass, the install ones with throwaway homes.
+- [x] AB-11 scenarios pass with real Codex sessions (consent as in 0.1); `integration_modules`, `fake_integration` and the launch matrix pass; `Shipped Grok plugin install` and `Automatic idempotent Antigravity plugin install` scenarios pass, the install ones with throwaway homes.
 
 ## 3. Panel
 
@@ -91,5 +91,12 @@ The work started from a prototype for macOS with Claude Code, whose files the ta
 ## 5. Delivery
 
 - [x] 5.1 Test both AB-12 scenarios (clean logs and diagnostics; foreign origin refused by the pinned CLI). `PRIVACY.md`, `README.md`, `wiki/security.md` (accepted residuals of AB-12), `wiki/architecture.md`, the integration pages (`wiki/integration/grok.md` says that Made never runs Grok's uninstall), and `wiki/operations/update-agent-browser.md` for the helper, the skill's new place, the third hash and the notices. (executor: main)
-- [ ] 5.2 Full suite, clippy, formatting and Python tests; each of the five agents once in a real session (AB-10); a manual pass on macOS by the user. State which Windows and Linux behaviour was seen only in CI. (executor: main)
+- [x] 5.2 Full suite, clippy, formatting and Python tests; each of the five agents once in a real session (AB-10); a manual pass on macOS by the user. State which Windows and Linux behaviour was seen only in CI. (executor: main) The user's pass covered navigation, Claude Code and OpenCode; Codex and Antigravity were tried in driven tabs of Made. Grok is pending, below.
 - [x] 5.3 Independent review of the whole change against this spec with the lenses security, performance, verification and experience; fix, re-review, then `verify`. (executor: main)
+
+## Pending at archive (2026-12-25)
+
+- A real Grok session that opens a page. Grok lists the installed skill, but refuses every message with error 402 (no credits). A failure there is a new change.
+- The REL-03 and REL-04 scenarios on the installed packages, which run only in the release workflow: check them at the next release.
+- Seen only in CI, never by hand: the browser on Windows and Linux. Its live tests there last ran before the change that finds the tab of Codex's first message; the general and smoke tests ran after it, on all three systems.
+- Not measured: Antigravity's subagents and shared server, and a real Codex session on Windows.

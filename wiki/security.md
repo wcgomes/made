@@ -138,7 +138,7 @@ A child's `$BROWSER <url>` is untrusted terminal content and never opens anythin
 - **Page content:** addresses, titles and page text reach neither the log nor the diagnostics. Page icons are loaded by the page's own Chrome, never by Made.
 - **Downloads:** only Chrome for Testing, by the pinned `agent-browser`, after the user agreed. Made updates and removes only what it downloaded itself.
 
-Contract: AB-12 in [`add-agent-browser`](../specs/changes/add-agent-browser/spec.md).
+Contract: AB-12 in [`agent-browser`](../specs/agent-browser.md).
 
 ## Private state and lifecycle
 

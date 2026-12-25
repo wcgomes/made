@@ -678,7 +678,7 @@ For local workspaces, Made MUST accept integration connections only over the loo
 
 ### Requirement: Responsiveness and Lightness
 
-Made MUST NOT use a webview runtime. Extreme responsiveness and fluid interaction are base v1 acceptance criteria; Calm Editor visual quality is owned by the UI spec. Shell use, optional OpenCode, tab switching, preview roundtrip, and explorer hide/resize MUST NOT block input or perform synchronous tree/preview scans on the UI thread. On a supported reference machine, Made SHOULD meet these targets: startup to an interactive terminal and browsable explorer within 2 seconds for a 10,000-file workspace, reported cwd, active-session, or view-directory change to explorer update within 500 ms, terminal input-to-render within 50 ms, and sustained output at 60 frames per second without losing input. Hidden tabs and preview-covered terminals MUST consume bounded output and connection state without rendering hidden grids; activation MUST show current state without replaying an unbounded UI backlog. Evidence MUST distinguish automated/model and software-rendered checks from real hardware-accelerated GUI measurements, with machine, backend, workload, tab count and unverified platforms recorded; software evidence alone MUST NOT claim hardware smoothness.
+Made MUST NOT use a webview runtime for its interface. The browser of a conversation (`specs/agent-browser.md`) is a separate program that runs only after it was used, and Made draws its pages itself. Extreme responsiveness and fluid interaction are base v1 acceptance criteria; Calm Editor visual quality is owned by the UI spec. Shell use, optional OpenCode, tab switching, preview roundtrip, and explorer hide/resize MUST NOT block input or perform synchronous tree/preview scans on the UI thread. On a supported reference machine, Made SHOULD meet these targets: startup to an interactive terminal and browsable explorer within 2 seconds for a 10,000-file workspace, reported cwd, active-session, or view-directory change to explorer update within 500 ms, terminal input-to-render within 50 ms, and sustained output at 60 frames per second without losing input. Hidden tabs and preview-covered terminals MUST consume bounded output and connection state without rendering hidden grids; activation MUST show current state without replaying an unbounded UI backlog. Evidence MUST distinguish automated/model and software-rendered checks from real hardware-accelerated GUI measurements, with machine, backend, workload, tab count and unverified platforms recorded; software evidence alone MUST NOT claim hardware smoothness.
 
 #### Scenario: Startup budget
 
@@ -706,9 +706,9 @@ Made MUST NOT use a webview runtime. Extreme responsiveness and fluid interactio
 
 #### Scenario: No webview
 
-- Given a running Made instance
+- Given a running Made instance in which no browser was used
 - When its process tree is inspected
-- Then no webview runtime is present
+- Then no webview or browser process is present
 
 #### Scenario: Complete terminal-first performance evidence
 
