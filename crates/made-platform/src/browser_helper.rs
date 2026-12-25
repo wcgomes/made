@@ -81,13 +81,14 @@ fn try_again(message: &str) -> Stop {
 
 const NO_MADE: &str = "This session has no browser: it needs a running Made that shows this \
     conversation in a local tab.";
-const UNKNOWN: &str = "This session has no browser because no open Made tab has shown its \
-    conversation: ask the user to show this conversation in a local Made tab, then run the \
-    command again.";
+const UNKNOWN: &str = "This session has no browser because no open Made tab is known to show its \
+    conversation: ask the user to show it in a local Made tab or, if it is already there, to send \
+    another message, then run the command again.";
 const UNNAMED: &str = "This session has no browser because the agent does not say which \
     conversation the command belongs to: ask the user to start the agent in a local Made tab.";
 const SANDBOX: &str = "The sandbox blocked the connection to this session's browser: ask the \
-    user to approve running this command outside the sandbox.";
+    user to approve running this command outside the sandbox or, if your settings do not let you \
+    ask, to allow it in the agent's permission settings for this folder.";
 const OTHER_VERSION: &str = "The made-browser skill does not match the running Made and must be \
     updated: ask the user to restart Made and then this session.";
 const INCOMPLETE: &str = "The made-browser skill is incomplete: ask the user to restart Made, \

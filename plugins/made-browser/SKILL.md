@@ -19,7 +19,7 @@ In PowerShell put `&` before it: `& "C:\path\to\this\skill\bin\made-browser.exe"
 
 - Exit code 77: this session has no browser. The message says why. Tell the user if they can change it, and otherwise use another tool.
 - Exit code 75: not ready yet. The very first use on a computer waits until the user answers in the browser panel whether to download a browser. Tell the user to look at that panel, then run the command again.
-- The message says that the sandbox blocked the connection: ask the user to approve running this command outside the sandbox. Do not look for a way around it.
+- The message says that the sandbox blocked the connection: ask the user to approve running this command outside the sandbox. If your settings do not let you ask, say so, and that the user can change the permission settings for this folder. Do not look for a way around it, and do not open the page in another browser instead without telling the user.
 
 ## Working loop
 
