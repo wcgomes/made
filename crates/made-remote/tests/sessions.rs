@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use made_platform::Environment;
 use made_remote::sessions::{
-    self, codex_start_in_made, opencode_root_session, read_sessions, read_sessions_within,
+    self, codex_turn_in_made, opencode_root_session, read_sessions, read_sessions_within,
     DeletionStart, DirectoryState, SessionDeletion, SessionList, SessionProgram, SessionRecord,
     SourceFailure, MAX_SESSIONS, SOURCE_DEADLINE,
 };
@@ -734,29 +734,30 @@ fn opencode_reads_the_old_table_only_without_the_new_one() {
 }
 
 #[test]
-fn a_codex_thread_tells_where_it_began_in_made() {
+fn a_codex_thread_tells_when_its_turn_began_in_made() {
     let host = Host::new();
-    let start = |id: &str| codex_start_in_made(&host.environment(), id, Duration::from_secs(5));
-    assert_eq!(start("mine"), Ok(None), "no store");
+    let apart = Duration::from_secs(3);
+    let turn = |id: &str| codex_turn_in_made(&host.environment(), id, apart, apart);
+    assert_eq!(turn("mine"), Ok(None), "no store");
     let store = host.codex();
     codex_thread(&store, "mine", 1, &host.work());
-    assert_eq!(start("mine"), Err(SourceFailure::UnrecognizedFormat));
-    store
-        .execute_batch("ALTER TABLE threads ADD COLUMN originator TEXT")
-        .unwrap();
-    assert_eq!(start("mine"), Ok(None), "another terminal");
-    store
-        .execute_batch("UPDATE threads SET originator = 'made'")
-        .unwrap();
-    let found = start("mine").unwrap().unwrap();
-    assert_eq!(found.directory, Path::new(&host.work()));
-    let created = SystemTime::UNIX_EPOCH + Duration::from_millis(ms(0).unsigned_abs());
-    assert_eq!(found.created, created);
-    store
-        .execute_batch("UPDATE threads SET thread_source = 'subagent'")
-        .unwrap();
-    assert_eq!(start("mine"), Ok(None), "not the user's");
-    assert_eq!(start("x' OR '1'='1"), Ok(None));
+    assert_eq!(turn("mine"), Err(SourceFailure::UnrecognizedFormat));
+    let run = |sql: &str| store.execute_batch(sql).unwrap();
+    run("ALTER TABLE threads ADD COLUMN originator TEXT");
+    assert_eq!(turn("mine"), Ok(None), "another terminal");
+    run("UPDATE threads SET originator = 'made'");
+    let began = SystemTime::UNIX_EPOCH + Duration::from_millis(ms(1).unsigned_abs());
+    assert_eq!(turn("mine"), Ok(Some(began)));
+    // Another one that began a turn at the same time makes it uncertain.
+    codex_thread(&store, "other", 1, &host.work());
+    assert_eq!(turn("mine"), Ok(None));
+    run("UPDATE threads SET recency_at_ms = recency_at_ms + 3001 WHERE id = 'other'");
+    assert_eq!(turn("mine"), Ok(Some(began)));
+    run("UPDATE threads SET recency_at_ms = -5 WHERE id = 'mine'");
+    assert_eq!(turn("mine"), Ok(None));
+    run("UPDATE threads SET recency_at_ms = 5, thread_source = 'subagent'");
+    assert_eq!(turn("mine"), Ok(None), "not the user's");
+    assert_eq!(turn("x' OR '1'='1"), Ok(None));
 }
 
 #[test]

@@ -4,16 +4,14 @@ use std::any::Any;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use made_platform::{
     find_executable_on_path, host_platform, AppPaths, Environment, Platform, PlatformFamily,
 };
 use made_remote::codex::{install, Spool, Tracker, SPOOL_ENV};
 use made_remote::protocol::{CodexSessionSnapshot, CodexSetup};
-use made_remote::sessions::{
-    codex_start_in_made, read_codex_status, ActiveStatus, ConversationStart, SessionProgram,
-};
+use made_remote::sessions::{codex_turn_in_made, read_codex_status, ActiveStatus, SessionProgram};
 use made_terminal::{ResumeToken, RESUME_TOKEN_ENV};
 
 use super::{
@@ -60,10 +58,10 @@ impl Integration for Codex {
         Some("CODEX_SESSION_ID")
     }
 
-    fn conversation_start(&self) -> Option<fn(&str) -> Option<ConversationStart>> {
-        Some(|id| {
+    fn turn_start(&self) -> Option<fn(&str, Duration) -> Option<SystemTime>> {
+        Some(|id, apart| {
             const LIMIT: Duration = Duration::from_secs(1);
-            codex_start_in_made(&Environment::current(), id, LIMIT).ok()?
+            codex_turn_in_made(&Environment::current(), id, apart, LIMIT).ok()?
         })
     }
 

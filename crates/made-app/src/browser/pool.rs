@@ -5,7 +5,6 @@
 //! one. A conversation's browser ends with the last tab that showed it.
 
 use made_platform::browser_endpoint::Endpoint;
-use made_remote::sessions::ConversationStart;
 
 use super::*;
 
@@ -13,10 +12,11 @@ use super::*;
 /// one may not be stored yet.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
-/// How long after a program stops naming its conversation, or starts, it makes
-/// the next one. Before that only for the clocks.
-const BEGINS_WITHIN: Duration = Duration::from_secs(60);
-const CLOCKS: Duration = Duration::from_secs(5);
+/// A turn begins at most this long after the Enter that sent the message.
+const TURN_AFTER_ENTER: Duration = Duration::from_secs(3);
+
+/// How many of a tab's last Enters are remembered.
+const MAX_ENTERS: usize = 64;
 
 /// A conversation of an agent.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -38,16 +38,10 @@ struct Tab {
     shown: Vec<(Conversation, Instant)>,
     /// What the user opened before any conversation was known.
     early: Option<Arc<Browser>>,
-    nameless: Option<Nameless>,
-}
-
-/// A program that has not named the conversation it shows.
-struct Nameless {
-    agent: &'static str,
-    folder: PathBuf,
-    since: SystemTime,
-    /// Its conversation was found by [`Pool::find_tab`].
-    found: bool,
+    /// The agent it was opened for, while that names no conversation.
+    nameless: Option<&'static str>,
+    /// When the user last sent lines to its terminal, the newest at the end.
+    enters: VecDeque<Instant>,
 }
 
 enum Root {
@@ -234,83 +228,67 @@ impl Pool {
         }
     }
 
-    pub(super) fn set_nameless(&self, tab: TabId, program: Option<(&'static str, &Path)>) {
+    /// `tab` was opened for the agent `nameless`, which names no conversation
+    /// now, and the user last sent it a line at `enter`.
+    pub(super) fn note(&self, tab: TabId, nameless: Option<&'static str>, enter: Option<Instant>) {
         let mut state = lock(&self.state);
         let Some(tab) = state.tabs.get_mut(&tab) else {
             return;
         };
-        match (program, &tab.nameless) {
-            (None, _) => tab.nameless = None,
-            (Some((agent, folder)), Some(now)) if now.agent == agent && now.folder == folder => {}
-            (Some((agent, folder)), _) => {
-                tab.nameless = Some(Nameless {
-                    agent,
-                    folder: folder.to_owned(),
-                    since: SystemTime::now(),
-                    found: false,
-                });
+        tab.nameless = nameless;
+        if let Some(enter) = enter.filter(|enter| tab.enters.back() != Some(enter)) {
+            if tab.enters.len() == MAX_ENTERS {
+                tab.enters.pop_front();
             }
+            tab.enters.push_back(enter);
         }
     }
 
-    /// Find the tab of a conversation that its program has not named yet: the
-    /// only one that waits for a name where and when the conversation began.
-    /// With two such tabs none is chosen. Reads files.
+    /// Find the tab of a conversation that its agent has not named yet: the
+    /// user sent its message there, so its turn began right after an Enter in
+    /// that tab. An Enter in any other tab at that time leaves it unknown.
+    /// Reads a file.
     fn find_tab(&self, conversation: &Conversation) {
-        let Some(lookup) =
-            integration(conversation.agent).and_then(|entry| entry.conversation_start())
-        else {
-            return;
-        };
-        self.find_tab_with(conversation, lookup);
+        let turn = integration(conversation.agent).and_then(|entry| entry.turn_start());
+        if let Some(turn) = turn {
+            self.find_tab_with(conversation, |id| turn(id, TURN_AFTER_ENTER));
+        }
     }
 
     pub(super) fn find_tab_with(
         &self,
         conversation: &Conversation,
-        lookup: impl FnOnce(&str) -> Option<ConversationStart>,
+        turn: impl FnOnce(&str) -> Option<SystemTime>,
     ) {
-        let waiting = |state: &State| -> Vec<(TabId, PathBuf, SystemTime)> {
-            let mut tabs = state.tabs.iter();
-            if tabs.any(|(_, tab)| tab.shown.iter().any(|(shown, _)| shown == conversation)) {
-                return Vec::new();
-            }
-            let nameless = state.tabs.iter().filter_map(|(id, tab)| {
-                let now = tab.nameless.as_ref()?;
-                (now.agent == conversation.agent && !now.found)
-                    .then(|| (*id, now.folder.clone(), now.since))
-            });
-            nameless.collect()
+        let shown = |state: &State| {
+            let mut tabs = state.tabs.values();
+            tabs.any(|tab| tab.shown.iter().any(|(shown, _)| shown == conversation))
         };
-        let tabs = waiting(&lock(&self.state));
-        if tabs.is_empty() {
+        if shown(&lock(&self.state)) {
             return;
         }
-        let Some(start) = lookup(&conversation.id) else {
+        let Some(began) = turn(&conversation.id) else {
             return;
         };
-        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        let folder = real(&start.directory);
-        let mut fitting = tabs.iter().filter(|(_, tab, since)| {
-            start.created + CLOCKS >= *since
-                && start.created <= *since + BEGINS_WITHIN
-                && real(tab) == folder
-        });
-        let (Some((tab, _, since)), None) = (fitting.next(), fitting.next()) else {
+        let state = lock(&self.state);
+        // Both as ages, because a turn is known by the clock of the day.
+        let Ok(turn_age) = SystemTime::now().duration_since(began) else {
             return;
         };
-        let mut state = lock(&self.state);
-        let nameless = state
-            .tabs
-            .get_mut(tab)
-            .and_then(|tab| tab.nameless.as_mut());
-        // It may have named one, or begun another, meanwhile.
-        let Some(nameless) = nameless.filter(|now| now.since == *since && !now.found) else {
+        let sent = |tab: &Tab| {
+            let mut ages = tab.enters.iter().map(Instant::elapsed);
+            ages.any(|age| age >= turn_age && age - turn_age <= TURN_AFTER_ENTER)
+        };
+        let mut tabs = state.tabs.iter().filter(|(_, tab)| sent(tab));
+        let (Some((id, tab)), None) = (tabs.next(), tabs.next()) else {
             return;
         };
-        nameless.found = true;
+        if tab.nameless != Some(conversation.agent) || shown(&state) {
+            return;
+        }
+        let id = *id;
         drop(state);
-        self.show_root(*tab, conversation.clone());
+        self.show_root(id, conversation.clone());
         self.wake.wake();
     }
 
@@ -372,6 +350,13 @@ impl Pool {
     }
 
     /// The browser of what `tab` shows, if one was used.
+    #[cfg(test)]
+    pub(crate) fn shown(&self, tab: TabId) -> Option<Conversation> {
+        let state = lock(&self.state);
+        let (shown, _) = state.tabs.get(&tab)?.shown.last()?;
+        Some(shown.clone())
+    }
+
     pub(super) fn browser(&self, tab: TabId) -> Option<Arc<Browser>> {
         let state = lock(&self.state);
         let tab = state.tabs.get(&tab)?;

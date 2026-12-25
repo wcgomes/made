@@ -17,12 +17,12 @@ use std::ffi::OsString;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use made_bridge::security::Token;
 use made_bridge::server::BridgeHandle;
 use made_platform::AppPaths;
-use made_remote::sessions::{ConversationStart, SessionProgram};
+use made_remote::sessions::SessionProgram;
 use made_terminal::PtyOptions;
 
 use crate::app::WorkspaceId;
@@ -156,10 +156,11 @@ pub trait Integration: Sync + 'static {
         None
     }
 
-    /// Where and when a conversation began in a terminal of Made, for programs
-    /// that name it to their terminal only after the first reply. It reads a
-    /// file, so not for the UI thread.
-    fn conversation_start(&self) -> Option<fn(&str) -> Option<ConversationStart>> {
+    /// When the latest turn of a conversation began in a terminal of Made, for
+    /// programs that name a new conversation to their terminal only after the
+    /// first reply. `None` from it also when another conversation began a turn
+    /// within the given time. It reads a file, so not for the UI thread.
+    fn turn_start(&self) -> Option<fn(&str, Duration) -> Option<SystemTime>> {
         None
     }
 

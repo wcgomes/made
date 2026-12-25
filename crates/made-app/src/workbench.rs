@@ -2718,16 +2718,16 @@ impl Workbench {
     pub(crate) fn sync_browser(&mut self) {
         // While the program reveals nothing, the panel keeps the last one.
         let shown = self.displayed_conversations();
-        let running = self.terminal.as_ref().is_some_and(TerminalPane::is_running);
-        let nameless = match self.terminal_target {
-            TerminalTarget::Tui(entry)
-                if running && shown.is_empty() && entry.conversation_start().is_some() =>
-            {
-                Some((entry.descriptor().key, self.terminal_cwd.as_path()))
-            }
+        let opened_for = match self.terminal_target {
+            TerminalTarget::Tui(entry) => Some(entry.descriptor().key),
             _ => None,
         };
-        self.browser.set_nameless(nameless);
+        let nameless = opened_for.filter(|agent| shown.iter().all(|shown| shown.agent != *agent));
+        let enter = self
+            .terminal
+            .as_ref()
+            .and_then(TerminalPane::input_submitted_at);
+        self.browser.note(nameless, enter);
         if !shown.is_empty() {
             self.conversations = latest_first(&self.conversations, shown);
             self.browser.show(self.conversations[0].clone());
@@ -11743,6 +11743,79 @@ mod tests {
                 shown,
                 "{what}"
             );
+        }
+    }
+
+    /// Codex names a new conversation only after its first reply, so its first
+    /// command is matched with the Enter that sent the message.
+    #[test]
+    fn codex_gets_the_browser_of_the_tab_where_its_first_message_was_sent() {
+        use crate::browser::{Conversation, Known};
+        if crate::isolated_home::isolated(
+            "workbench::tests::codex_gets_the_browser_of_the_tab_where_its_first_message_was_sent",
+        ) {
+            return;
+        }
+        assert_eq!(std::env::var_os("CODEX_HOME"), None, "never a real store");
+        let store = std::env::home_dir().unwrap().join(".codex");
+        std::fs::create_dir_all(&store).unwrap();
+        let store = rusqlite::Connection::open(store.join("state_5.sqlite")).unwrap();
+        store
+            .execute_batch(
+                "CREATE TABLE threads (id TEXT, thread_source TEXT, originator TEXT,
+                 recency_at_ms INTEGER)",
+            )
+            .unwrap();
+        let begin_turn = |id: &str| {
+            let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let now = i64::try_from(now.unwrap().as_millis()).unwrap();
+            // Earlier turns are long over.
+            store
+                .execute("UPDATE threads SET recency_at_ms = 0", [])
+                .unwrap();
+            store
+                .execute(
+                    "INSERT INTO threads VALUES (?1, 'user', 'made', ?2)",
+                    rusqlite::params![id, now],
+                )
+                .unwrap();
+        };
+        let talk = |id: &str| Conversation {
+            agent: "codex",
+            id: id.to_owned(),
+        };
+
+        let (_temp, mut workbench, _writes) = browser_workbench();
+        let known = |workbench: &Workbench, id: &str| {
+            let (pool, _) = workbench.browser().joined().unwrap();
+            pool.known(&talk(id), &[], Instant::now())
+        };
+        let on_screen = |workbench: &Workbench| {
+            let (pool, tab) = workbench.browser().joined().unwrap();
+            pool.shown(*tab)
+        };
+        let enter = |workbench: &mut Workbench| {
+            let key = made_terminal::Key::Enter;
+            let pane = workbench.terminal.as_mut().unwrap();
+            pane.send_key(key, Default::default(), &mut crate::DiagnosticLog::new());
+            workbench.sync_browser();
+        };
+
+        // Typed in a shell tab, it is not known whose it is.
+        enter(&mut workbench);
+        begin_turn("in-a-shell");
+        assert_eq!(known(&workbench, "in-a-shell"), Known::No);
+
+        workbench.terminal_target = TerminalTarget::Tui(crate::integrations::CODEX);
+        // The tab showed another one, which the program names no more.
+        workbench.conversations = vec![talk("before")];
+        workbench.browser().show(talk("before"));
+        enter(&mut workbench);
+        begin_turn("first");
+        assert_ne!(known(&workbench, "first"), Known::No);
+        for _ in 0..3 {
+            workbench.sync_browser();
+            assert_eq!(on_screen(&workbench), Some(talk("first")));
         }
     }
 

@@ -311,21 +311,16 @@ pub fn opencode_root_session(
     opencode::root_of(&context, id)
 }
 
-/// Where and when a conversation began.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConversationStart {
-    pub directory: PathBuf,
-    pub created: SystemTime,
-}
-
-/// Where and when the user of `environment` began the Codex thread `id` in a
-/// terminal of Made. `None` when the store does not hold such a thread. Blocks
-/// up to `limit`.
-pub fn codex_start_in_made(
+/// When the latest turn of the Codex thread `id` began, for the user of
+/// `environment`. `None` when the store does not hold it, when it was not begun
+/// in a terminal of Made, and when another thread began a turn within `apart`
+/// of it. Blocks up to `limit`.
+pub fn codex_turn_in_made(
     environment: &Environment,
     id: &str,
+    apart: Duration,
     limit: Duration,
-) -> Result<Option<ConversationStart>, SourceFailure> {
+) -> Result<Option<SystemTime>, SourceFailure> {
     if !valid_session_id(id) {
         return Ok(None);
     }
@@ -334,7 +329,7 @@ pub fn codex_start_in_made(
         home: home_directory(environment).ok_or(SourceFailure::Unreadable)?,
         deadline: Instant::now() + limit,
     };
-    codex::start_in_made(&context, id)
+    codex::turn_in_made(&context, id, apart)
 }
 
 /// What `read` gives for each of `sources`, in their order. Each has a thread

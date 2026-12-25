@@ -6,7 +6,7 @@
 //! images are streamed only while the browser is on screen. The Chrome profile
 //! is temporary: the browser's end discards its sign-ins.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
@@ -40,6 +40,8 @@ mod viewport;
 pub use address::normalize_address;
 use chrome::{Chrome, Repair, Setup};
 use pages::*;
+#[cfg(test)]
+pub(crate) use pool::Known;
 #[cfg(test)]
 pub(crate) use pool::Places;
 use pool::TabId;
@@ -323,11 +325,11 @@ impl PaneBrowser {
         }
     }
 
-    /// The program that runs in the tab, started in `folder`, names no
-    /// conversation now. `None` when it does, or when there is none.
-    pub(crate) fn set_nameless(&self, program: Option<(&'static str, &Path)>) {
+    /// The tab was opened for the agent `nameless`, which names no conversation
+    /// now, and the user last sent its terminal a line at `enter`.
+    pub(crate) fn note(&self, nameless: Option<&'static str>, enter: Option<Instant>) {
         if let Some((pool, tab)) = &self.joined {
-            pool.set_nameless(*tab, program);
+            pool.note(*tab, nameless, enter);
         }
     }
 
@@ -336,6 +338,11 @@ impl PaneBrowser {
         if let Some((pool, tab)) = &self.joined {
             pool.show(*tab, conversation);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn joined(&self) -> Option<&(Arc<Pool>, TabId)> {
+        self.joined.as_ref()
     }
 
     fn browser(&self) -> Option<Arc<Browser>> {
@@ -611,7 +618,6 @@ impl Drop for PaneBrowser {
 mod tests {
     use super::viewport::VIEWPORT_SETTLE;
     use super::*;
-    use made_remote::sessions::ConversationStart;
 
     #[test]
     fn addresses_are_completed_and_anything_else_is_refused() {
@@ -1368,20 +1374,24 @@ mod tests {
         assert!(!second.open(&site), "nothing starts any more");
     }
 
+    /// Places where no browser can start.
+    pub(crate) fn places_in(folder: &Path) -> pool::Places {
+        pool::Places {
+            tools: BrowserTools {
+                cli: folder.join("agent-browser"),
+            },
+            run: folder.join("run"),
+            notes: folder.join("notes"),
+            home: folder.join("home"),
+        }
+    }
+
     #[test]
     fn a_tab_gets_the_browser_of_the_conversation_it_shows() {
         let temp = tempfile::Builder::new().prefix("mb").tempdir_in("/tmp");
         let temp = temp.or_else(|_| tempfile::tempdir()).unwrap();
         // Never started: nothing here opens a page.
-        let places = pool::Places {
-            tools: BrowserTools {
-                cli: temp.path().join("agent-browser"),
-            },
-            run: temp.path().join("run"),
-            notes: temp.path().join("notes"),
-            home: temp.path().join("home"),
-        };
-        let pool = Pool::new(places, AppWake::new());
+        let pool = Pool::new(places_in(temp.path()), AppWake::new());
         let same = |a: &Arc<Browser>, b: &Arc<Browser>| Arc::ptr_eq(a, b);
         let (one, two) = (pool.open_tab(), pool.open_tab());
         pool.set_root(one, Some(10));
@@ -1428,57 +1438,47 @@ mod tests {
     }
 
     #[test]
-    fn a_command_finds_the_tab_whose_program_has_not_named_its_conversation() {
+    fn a_command_finds_the_tab_where_its_message_was_sent() {
         let temp = tempfile::tempdir().unwrap();
-        let places = pool::Places {
-            tools: BrowserTools {
-                cli: temp.path().join("agent-browser"),
-            },
-            run: temp.path().join("run"),
-            notes: temp.path().join("notes"),
-            home: temp.path().join("home"),
-        };
-        let pool = Pool::new(places, AppWake::new());
-        let folder = |name: &str| {
-            let folder = temp.path().join(name);
-            std::fs::create_dir_all(&folder).unwrap();
-            folder
-        };
-        let (work, other) = (folder("work"), folder("other"));
+        let pool = Pool::new(places_in(temp.path()), AppWake::new());
         let agent = talk("a").agent;
-        let find = |id: &str, directory: &Path, created: SystemTime| {
-            let directory = directory.to_owned();
-            pool.find_tab_with(&talk(id), |_| {
-                Some(ConversationStart { directory, created })
-            });
-            let now = Instant::now();
-            pool.known(&talk(id), &[], now) != pool::Known::No
+        // Times are seconds ago, far apart to tell them from the test's own.
+        let ago = |seconds: f32| Instant::now() - Duration::from_secs_f32(seconds);
+        let find = |id: &str, turn: f32| {
+            let began = SystemTime::now() - Duration::from_secs_f32(turn);
+            pool.find_tab_with(&talk(id), |_| Some(began));
+            pool.known(&talk(id), &[], Instant::now()) != pool::Known::No
         };
-        let now = SystemTime::now;
+        let (one, two) = (pool.open_tab(), pool.open_tab());
+        pool.note(one, Some(agent), None);
+        assert!(!find("a", 50.0), "nothing was sent");
+        pool.note(one, Some(agent), Some(ago(90.0)));
+        assert!(!find("a", 91.0), "it began before the Enter");
+        assert!(!find("a", 80.0), "it began long after the Enter");
+        // The user opened a page in a tab that did not send the message.
+        let early = pool.obtain(one).unwrap();
+        pool.note(two, None, Some(ago(70.0)));
+        assert!(!find("shell", 69.0), "sent in a tab of another kind");
+        assert!(Arc::ptr_eq(&early, &pool.browser(one).unwrap()));
 
-        let one = pool.open_tab();
-        assert!(!find("early", &work, now()), "no program runs");
-        pool.set_nameless(one, Some((agent, &work)));
-        assert!(!find("elsewhere", &other, now()));
-        assert!(!find("old", &work, now() - Duration::from_secs(600)));
-        assert!(!find("later", &work, now() + Duration::from_secs(600)));
-        assert!(find("a", &work, now()));
-        // One conversation for each time that the program names none.
-        pool.set_nameless(one, Some((agent, &work)));
-        assert!(!find("b", &work, now()));
-        pool.set_nameless(one, None);
-        pool.show(one, talk("a"));
-        assert!(!find("b", &work, now()));
-        pool.set_nameless(one, Some((agent, &work)));
-        assert!(find("b", &work, now()), "a new one in the same tab");
+        // Any wait before the message, and the user's own page comes along.
+        assert!(find("a", 89.0));
+        assert!(Arc::ptr_eq(&early, &pool.browser(one).unwrap()));
+        // A new conversation before the first was named.
+        pool.note(one, Some(agent), Some(ago(60.0)));
+        assert!(find("b", 59.0));
+        assert!(pool.browser(one).is_none());
 
-        // Two that it could be are none.
-        let (two, three) = (pool.open_tab(), pool.open_tab());
-        pool.set_nameless(two, Some((agent, &work)));
-        pool.set_nameless(three, Some((agent, &work)));
-        assert!(!find("c", &work, now()));
-        pool.close_tab(three);
-        assert!(find("c", &work, now()));
+        // Not while the tab names one, nor with two Enters at that time.
+        pool.note(one, None, Some(ago(50.0)));
+        assert!(!find("c", 49.0));
+        pool.note(one, Some(agent), Some(ago(40.0)));
+        pool.note(two, Some(agent), Some(ago(39.5)));
+        assert!(!find("c", 39.0));
+        // The tab that sent it was closed: no other one takes it.
+        pool.note(one, Some(agent), Some(ago(30.0)));
+        pool.close_tab(one);
+        assert!(!find("d", 29.0));
         pool.end_all();
     }
 
