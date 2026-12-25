@@ -1475,10 +1475,25 @@ mod tests {
         pool.note(one, Some(agent), Some(ago(40.0)));
         pool.note(two, Some(agent), Some(ago(39.5)));
         assert!(!find("c", 39.0));
-        // The tab that sent it was closed: no other one takes it.
+        // The tab that sent it was closed: no other one takes it, nor one with
+        // an Enter at that time, though it is the only one left.
         pool.note(one, Some(agent), Some(ago(30.0)));
+        pool.note(two, Some(agent), Some(ago(20.0)));
+        pool.note(one, Some(agent), Some(ago(19.5)));
         pool.close_tab(one);
         assert!(!find("d", 29.0));
+        assert!(!find("e", 19.0));
+        // The turn's start is cut to milliseconds: it can seem to come first.
+        pool.note(two, Some(agent), Some(ago(10.0)));
+        assert!(find("f", 10.0005));
+        // So many Enters since that the sender's was forgotten.
+        let three = pool.open_tab();
+        pool.note(three, Some(agent), Some(ago(9.5)));
+        pool.note(two, Some(agent), Some(ago(9.4)));
+        for each in 0..1023 {
+            pool.note(three, None, Some(ago(5.0 - each as f32 / 1000.0)));
+        }
+        assert!(!find("g", 9.3));
         pool.end_all();
     }
 

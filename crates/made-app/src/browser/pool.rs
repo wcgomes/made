@@ -15,8 +15,11 @@ const LOOK_AGAIN: Duration = Duration::from_secs(2);
 /// A turn begins at most this long after the Enter that sent the message.
 const TURN_AFTER_ENTER: Duration = Duration::from_secs(3);
 
-/// How many of a tab's last Enters are remembered.
-const MAX_ENTERS: usize = 64;
+/// Agents record the start of a turn in whole milliseconds.
+const TURN_PRECISION: Duration = Duration::from_millis(1);
+
+/// How many of the last Enters are remembered.
+const MAX_ENTERS: usize = 1024;
 
 /// A conversation of an agent.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -40,8 +43,8 @@ struct Tab {
     early: Option<Arc<Browser>>,
     /// The agent it was opened for, while that names no conversation.
     nameless: Option<&'static str>,
-    /// When the user last sent lines to its terminal, the newest at the end.
-    enters: VecDeque<Instant>,
+    /// When the user last sent a line to its terminal.
+    enter: Option<Instant>,
 }
 
 enum Root {
@@ -54,6 +57,10 @@ enum Root {
 #[derive(Default)]
 struct State {
     tabs: HashMap<TabId, Tab>,
+    /// The last Enters in any tab, also in those closed since, the newest at
+    /// the end. By the clock of the day, which goes on while the computer
+    /// sleeps and is the one that agents record.
+    enters: VecDeque<(TabId, SystemTime)>,
     browsers: HashMap<Conversation, Arc<Browser>>,
     /// The conversation that each one belongs to, where agents name their
     /// subagents' too.
@@ -232,22 +239,25 @@ impl Pool {
     /// now, and the user last sent it a line at `enter`.
     pub(super) fn note(&self, tab: TabId, nameless: Option<&'static str>, enter: Option<Instant>) {
         let mut state = lock(&self.state);
-        let Some(tab) = state.tabs.get_mut(&tab) else {
+        let Some(entry) = state.tabs.get_mut(&tab) else {
             return;
         };
-        tab.nameless = nameless;
-        if let Some(enter) = enter.filter(|enter| tab.enters.back() != Some(enter)) {
-            if tab.enters.len() == MAX_ENTERS {
-                tab.enters.pop_front();
+        entry.nameless = nameless;
+        if let Some(at) = enter.filter(|enter| entry.enter != Some(*enter)) {
+            entry.enter = enter;
+            if state.enters.len() == MAX_ENTERS {
+                state.enters.pop_front();
             }
-            tab.enters.push_back(enter);
+            state
+                .enters
+                .push_back((tab, SystemTime::now() - at.elapsed()));
         }
     }
 
     /// Find the tab of a conversation that its agent has not named yet: the
     /// user sent its message there, so its turn began right after an Enter in
-    /// that tab. An Enter in any other tab at that time leaves it unknown.
-    /// Reads a file.
+    /// that tab. An Enter in any other tab at that time leaves it unknown,
+    /// also when that tab was closed since. Reads a file.
     fn find_tab(&self, conversation: &Conversation) {
         let turn = integration(conversation.agent).and_then(|entry| entry.turn_start());
         if let Some(turn) = turn {
@@ -271,22 +281,23 @@ impl Pool {
             return;
         };
         let state = lock(&self.state);
-        // Both as ages, because a turn is known by the clock of the day.
-        let Ok(turn_age) = SystemTime::now().duration_since(began) else {
+        let first = began - TURN_AFTER_ENTER;
+        let forgotten = state.enters.len() == MAX_ENTERS && state.enters[0].1 >= first;
+        let mut senders = state
+            .enters
+            .iter()
+            .filter(|(_, enter)| (first..=began + TURN_PRECISION).contains(enter))
+            .map(|(tab, _)| *tab);
+        let Some(id) = senders.next() else {
             return;
         };
-        let sent = |tab: &Tab| {
-            let mut ages = tab.enters.iter().map(Instant::elapsed);
-            ages.any(|age| age >= turn_age && age - turn_age <= TURN_AFTER_ENTER)
-        };
-        let mut tabs = state.tabs.iter().filter(|(_, tab)| sent(tab));
-        let (Some((id, tab)), None) = (tabs.next(), tabs.next()) else {
-            return;
-        };
-        if tab.nameless != Some(conversation.agent) || shown(&state) {
+        if forgotten || senders.any(|other| other != id) || shown(&state) {
             return;
         }
-        let id = *id;
+        let waits = |tab: &Tab| tab.nameless == Some(conversation.agent);
+        if !state.tabs.get(&id).is_some_and(waits) {
+            return;
+        }
         drop(state);
         self.show_root(id, conversation.clone());
         self.wake.wake();
@@ -349,7 +360,6 @@ impl Pool {
         self.changed.notify_all();
     }
 
-    /// The browser of what `tab` shows, if one was used.
     #[cfg(test)]
     pub(crate) fn shown(&self, tab: TabId) -> Option<Conversation> {
         let state = lock(&self.state);
@@ -357,6 +367,7 @@ impl Pool {
         Some(shown.clone())
     }
 
+    /// The browser of what `tab` shows, if one was used.
     pub(super) fn browser(&self, tab: TabId) -> Option<Arc<Browser>> {
         let state = lock(&self.state);
         let tab = state.tabs.get(&tab)?;
