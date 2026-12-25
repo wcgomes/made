@@ -13,7 +13,10 @@ pub(super) enum Signal {
     Look,
     /// The user's input for the page.
     Input(Value),
-    StreamEnded,
+    /// Connect to the stream again.
+    Restart,
+    /// The connection of this number ended.
+    StreamEnded(u64),
 }
 
 /// The stream's connection, read by one thread and written by two: a message
@@ -58,6 +61,7 @@ pub(super) struct Watcher {
 impl Watcher {
     pub(super) fn run(&self, signals: &Receiver<Signal>) {
         let mut starting: Option<Instant> = None;
+        let mut connections = 0;
         while !self.shared.stop.load(Ordering::Acquire) {
             if self.shared.wanted.swap(false, Ordering::AcqRel) {
                 prepare_chrome(&self.launcher.chrome, &self.shared, &self.wake);
@@ -68,7 +72,11 @@ impl Watcher {
                 let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
                 if let Ok(tcp) = TcpStream::connect_timeout(&address, Duration::from_secs(1)) {
                     // An error means the browser went away: look for it again.
-                    let _ = self.stream(port, tcp, signals);
+                    connections += 1;
+                    if self.stream(port, tcp, connections, signals) == Ok(true) {
+                        // What the user did meanwhile waits for the next one.
+                        continue;
+                    }
                 }
             }
             // Only a signal can start a browser that is not there.
@@ -136,7 +144,14 @@ impl Watcher {
     }
 
     /// Show the page until nobody watches it any more or the browser ends.
-    fn stream(&self, port: u16, tcp: TcpStream, signals: &Receiver<Signal>) -> Result<(), String> {
+    /// Returns whether to connect again at once.
+    fn stream(
+        &self,
+        port: u16,
+        tcp: TcpStream,
+        number: u64,
+        signals: &Receiver<Signal>,
+    ) -> Result<bool, String> {
         let text = |error: &dyn std::fmt::Display| error.to_string();
         tcp.set_nodelay(true).map_err(|error| text(&error))?;
         tcp.set_read_timeout(Some(Duration::from_secs(2)))
@@ -156,26 +171,33 @@ impl Watcher {
             .map_err(|error| text(&error))?;
         let mut writer = WebSocket::from_raw_socket(connection.clone(), Role::Client, None);
         let (ended, end) = mpsc::channel::<()>();
+        let mut again = false;
         std::thread::scope(|scope| {
             scope.spawn(move || self.follow_titles(&end));
             scope.spawn(move || {
                 self.read_stream(&mut reader);
-                let _ = self.signals.send(Signal::StreamEnded);
+                let _ = self.signals.send(Signal::StreamEnded(number));
             });
             while self.watching() {
                 match signals.recv() {
                     Ok(Signal::Input(event)) if send(&mut writer, &event).is_ok() => {}
                     Ok(Signal::Look) => {}
-                    Ok(Signal::Input(_) | Signal::StreamEnded) | Err(_) => break,
+                    Ok(Signal::StreamEnded(ended)) if ended != number => {}
+                    Ok(Signal::Restart) => {
+                        again = true;
+                        break;
+                    }
+                    Ok(Signal::Input(_) | Signal::StreamEnded(_)) | Err(_) => break,
                 }
             }
             drop(ended);
             let _ = connection.tcp.shutdown(Shutdown::Both);
         });
-        Ok(())
+        Ok(again)
     }
 
     fn read_stream(&self, socket: &mut WebSocket<Connection>) {
+        let mut given = GivenSize::default();
         loop {
             match socket.read() {
                 Ok(Message::Text(message)) => {
@@ -187,7 +209,7 @@ impl Watcher {
                             return;
                         }
                     }
-                    self.receive(&message);
+                    self.receive(&message, &mut given);
                 }
                 Ok(Message::Close(_)) | Err(_) => return,
                 Ok(_) => {}
@@ -196,14 +218,22 @@ impl Watcher {
     }
 
     /// Apply one stream message, if it is a known one.
-    fn receive(&self, message: &Value) -> Option<()> {
+    fn receive(&self, message: &Value, given: &mut GivenSize) -> Option<()> {
+        if given.note(message) {
+            let signals = self.signals.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(RESTART_AFTER);
+                let _ = signals.send(Signal::Restart);
+            });
+        }
         match message["type"].as_str()? {
             "frame" => {
                 let size = egui::vec2(
                     message.pointer("/metadata/deviceWidth")?.as_f64()? as f32,
                     message.pointer("/metadata/deviceHeight")?.as_f64()? as f32,
                 );
-                if let Some(image) = message["data"].as_str().and_then(decode_frame) {
+                if let Some(mut image) = message["data"].as_str().and_then(decode_frame) {
+                    let size = given.crop(&mut image, size);
                     let mut frame = lock(&self.shared.frame);
                     frame.0 += 1;
                     frame.1 = Some(Arc::new(image));

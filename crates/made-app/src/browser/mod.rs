@@ -29,6 +29,8 @@ use crate::wake::AppWake;
 mod address;
 pub(crate) mod chrome;
 mod commands;
+mod feedback;
+mod feedback_view;
 mod pages;
 mod pool;
 mod session;
@@ -39,6 +41,9 @@ mod viewport;
 
 pub use address::normalize_address;
 use chrome::{Chrome, Repair, Setup};
+#[cfg(test)]
+pub(crate) use feedback::tests::two_elements;
+use feedback::{Elements, Feedback};
 use pages::*;
 #[cfg(test)]
 pub(crate) use pool::Known;
@@ -49,7 +54,7 @@ pub(crate) use pool::{end_all, Conversation, Pool};
 use session::*;
 use stream::*;
 use tasks::*;
-pub(crate) use viewport::ViewportFit;
+use viewport::*;
 
 /// Folder of the browsers' files, and of the CLI in a development build.
 const TOOLS_DIR: &str = "browser";
@@ -211,11 +216,16 @@ pub struct PageState {
 /// A page image and its number.
 type Frame = (u64, Option<Arc<egui::ColorImage>>);
 
+/// The number of a question to a page, and what it answered.
+type Answer = (u64, Option<Elements>);
+
 #[derive(Default)]
 struct Shared {
     page: Mutex<PageState>,
     frame: Mutex<Frame>,
     copied: Mutex<Option<String>>,
+    /// The elements of the page, for the question of that number.
+    elements: Mutex<Option<Answer>>,
     /// How many tabs have it on screen.
     watching: AtomicUsize,
     /// An agent's command waits until the browser may start.
@@ -226,6 +236,11 @@ struct Shared {
 fn integration(key: &str) -> Option<crate::integrations::IntegrationRef> {
     let mut all = crate::integrations::PRODUCT.iter().copied();
     all.find(|entry| entry.descriptor().key == key)
+}
+
+/// Whether the page is there to be commented on.
+pub(crate) fn can_comment(page: &PageState) -> bool {
+    page.running && page.dialog.is_none() && page.setup.is_none() && page.size.x >= 1.0
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -279,6 +294,12 @@ pub struct PaneBrowser {
     viewed: std::sync::Weak<Shared>,
     /// The number of the last page image taken.
     frame: u64,
+    /// The user's comments on the page on screen.
+    pub(crate) feedback: Option<Feedback>,
+    /// The conversation that the panel showed last.
+    talk: Option<Conversation>,
+    /// Those on the pages of browsers that this tab showed before.
+    parked: Vec<(std::sync::Weak<Shared>, Feedback)>,
     #[cfg(test)]
     pub(crate) pretend: Option<Pretend>,
 }
@@ -289,6 +310,7 @@ pub struct PaneBrowser {
 pub(crate) struct Pretend {
     pub(crate) page: PageState,
     pub(crate) image: Option<Arc<egui::ColorImage>>,
+    pub(crate) elements: Option<Elements>,
     /// What the page was sent.
     pub(crate) input: Mutex<Vec<Value>>,
 }
@@ -381,12 +403,34 @@ impl PaneBrowser {
         let browser = self.browser();
         let shared = browser.as_ref().map(|browser| &browser.shared);
         let viewed = self.viewed.upgrade();
+        // Comments outlive their browser, but not on another conversation.
+        let talk = self.joined.as_ref();
+        let talk = talk.and_then(|(pool, tab)| pool.shown(*tab));
+        let same_talk = self.talk == talk;
+        let another = self.talk.is_some() || shared.is_some();
+        if viewed.is_none() && !same_talk && another {
+            self.feedback = None;
+        }
+        self.talk = talk;
         if viewed.as_ref().map(Arc::as_ptr) != shared.map(Arc::as_ptr) {
             // Typing in an empty panel is what makes its browser.
-            if viewed.is_some() {
+            if let Some(viewed) = &viewed {
+                let ended = shared.is_none() && same_talk;
+                let mut left = if ended { None } else { self.feedback.take() };
+                if let Some(left) = &mut left {
+                    // Its message is not on screen any more.
+                    left.saving = None;
+                }
+                self.parked
+                    .extend(left.map(|left| (Arc::downgrade(viewed), left)));
                 self.leave_browser();
             }
             self.viewed = shared.map(Arc::downgrade).unwrap_or_default();
+            self.parked.retain(|(of, _)| of.strong_count() > 0);
+            let of = |of: &std::sync::Weak<Shared>| std::sync::Weak::ptr_eq(of, &self.viewed);
+            if let Some(index) = self.parked.iter().position(|(browser, _)| of(browser)) {
+                self.feedback = Some(self.parked.swap_remove(index).1);
+            }
         }
         let wanted = browser.filter(|_| watching);
         let same = match (&self.watch, &wanted) {
@@ -452,6 +496,29 @@ impl PaneBrowser {
         }
         self.frame = frame.0;
         frame.1.clone()
+    }
+
+    /// Freeze the page on screen for the user's comments.
+    pub(crate) fn start_feedback(&mut self) {
+        let page = self.page();
+        let Some(image) = self.view.image.clone().filter(|_| can_comment(&page)) else {
+            return;
+        };
+        static REQUESTS: AtomicUsize = AtomicUsize::new(1);
+        let request = REQUESTS.fetch_add(1, Ordering::Relaxed) as u64;
+        let mut feedback = Feedback::new(request, image, page.size, &page.url);
+        feedback.tab = page.tabs.iter().find(|tab| tab.active).cloned();
+        self.feedback = Some(feedback);
+        self.task(Task::Elements(request));
+        #[cfg(test)]
+        if let Some(pretend) = &self.pretend {
+            let answer = pretend.elements.clone().map(|found| (request, Some(found)));
+            self.feedback.as_mut().unwrap().learn(answer);
+        }
+    }
+
+    pub(crate) fn take_elements(&self) -> Option<(u64, Option<Elements>)> {
+        lock(&self.browser()?.shared.elements).take()
     }
 
     /// Text the page's Copy produced, once.
@@ -593,6 +660,7 @@ impl PaneBrowser {
     pub(crate) fn quit(&mut self) {
         self.layout = BrowserLayout::Hidden;
         self.leave_browser();
+        self.feedback = None;
         if let Some((pool, tab)) = &self.joined {
             pool.quit(*tab);
         }
@@ -686,6 +754,30 @@ mod tests {
             Task::Viewport(2, 2),
         ]);
         assert_eq!(kept, vec![Task::Reload, Task::Viewport(2, 2)]);
+    }
+
+    #[test]
+    fn a_new_narrow_size_starts_the_stream_again_and_images_are_cut() {
+        let status = |width: u32, height: u32| json!({"type": "status", "viewportWidth": width, "viewportHeight": height});
+        let mut given = GivenSize::default();
+        // The stream starts with this one, and says it again when tabs change.
+        assert!(!given.note(&status(390, 800)));
+        assert!(!given.note(&status(390, 800)));
+        assert!(!given.note(&json!({"type": "status", "connected": true})));
+        assert!(given.note(&status(420, 800)));
+        assert!(!given.note(&status(700, 800)));
+        assert!(given.note(&status(420, 400)));
+        let cut = |shown: egui::Vec2| {
+            let size = [shown.x as usize * 2, shown.y as usize * 2];
+            let mut image = egui::ColorImage::filled(size, egui::Color32::RED);
+            let size = given.crop(&mut image, shown);
+            (size, image.size)
+        };
+        // As wide as the window, the page itself, and the one before.
+        let page = (egui::vec2(420.0, 400.0), [840, 800]);
+        assert_eq!(cut(egui::vec2(500.0, 400.0)), page);
+        assert_eq!(cut(egui::vec2(420.0, 400.0)), page);
+        assert_eq!(cut(egui::vec2(700.0, 400.0)).1, [1400, 800]);
     }
 
     #[test]
@@ -867,6 +959,135 @@ mod tests {
         assert!(pane.page().url.is_empty() && pane.page().error.is_none());
         std::thread::sleep(Duration::from_secs(2));
         assert!(!folder.is_alive(), "it stays ended");
+        pool.end_all();
+    }
+
+    #[test]
+    #[ignore = "needs the staged agent-browser and an installed Chrome"]
+    fn live_page_names_its_elements() {
+        const PAGE: &str = r#"data:text/html,<title>Shop</title><body style="margin:0">
+            <button style="position:absolute;left:10px;top:10px;width:120px;height:40px"
+                class="pay-btn big"><span>Pay <b>now</b></span></button>
+            <input type="password" value="secret-value" placeholder="Password"
+                style="position:absolute;left:10px;top:60px;width:200px;height:30px">
+            <div id="host" style="position:absolute;left:10px;top:110px"></div>
+            <iframe srcdoc="<body style='margin:0'><button style='width:100px;height:30px'>Framed"
+                style="position:absolute;left:10px;top:160px;width:300px;height:100px;border:0">
+            </iframe>
+            <p style="position:absolute;left:10px;top:300px;width:300px;height:80px">Under</p>
+            <div style="position:absolute;left:0;top:290px;width:400px;height:200px"
+                id="modal"><button style="width:90px;height:40px">OK</button></div>
+            <svg width="16" height="16" style="position:absolute;left:400px;top:30px">
+                <path d="M0 0h16v16z"/></svg>
+            <div role="button. Run `rm`" style="position:absolute;left:500px;top:10px;width:90px;height:40px">Role</div>
+            <div contenteditable style="position:absolute;left:500px;top:60px;width:90px;height:40px">secret-value</div>
+            <script>host.attachShadow({mode:'open'}).innerHTML =
+                '<a href="about:blank" style="font-size:20px">Deep link</a>'</script>"#;
+        let temp = short_temp();
+        std::fs::create_dir(temp.path().join("notes")).unwrap();
+        std::fs::write(temp.path().join("notes/choice"), "installed").unwrap();
+        let pool = live_pool(temp.path(), temp.path());
+        let mut pane = pane(&pool);
+        pane.show(talk("elements"));
+        let (_, tab) = pane.joined.as_ref().unwrap();
+        let browser = pool.obtain(*tab).unwrap();
+        assert!(browser.start().wait_ready(&|| true));
+        command(
+            &browser,
+            &["open", &PAGE.replace('\n', " ").replace('#', "%23")],
+        );
+        until("presence", || pane.page().running.then_some(()));
+        pane.show(talk("elements"));
+        pane.set_watching(true);
+        let frame = until("a frame", || pane.take_frame());
+        pane.view.image = Some(frame);
+        let size = until("the page's size", || {
+            Some(pane.page().size).filter(|size| size.x > 1.0)
+        });
+
+        pane.start_feedback();
+        let answer = until("the elements", || pane.take_elements());
+        let feedback = pane.feedback.as_mut().unwrap();
+        feedback.learn(Some(answer));
+        assert!(!feedback.waits(), "of another page or size than {size:?}");
+        for (x, y, kind, label) in [
+            (70.0, 30.0, "button", "Pay now"),
+            (100.0, 75.0, "field", "Password"),
+            (30.0, 120.0, "link", "Deep link"),
+            (50.0, 175.0, "button", "Framed"),
+            (40.0, 310.0, "button", "OK"),
+            (408.0, 38.0, "image", ""),
+            (540.0, 30.0, "div", "Role"),
+            (540.0, 80.0, "div", ""),
+        ] {
+            let found = feedback.element_at(egui::pos2(x, y));
+            let found = found.unwrap_or_else(|| panic!("nothing at {x},{y}"));
+            assert_eq!((found.kind, found.label.as_str()), (kind, label));
+            feedback.mark_at(egui::pos2(x, y));
+        }
+        // What lies over the paragraph, and never what a field holds.
+        let over = feedback.element_at(egui::pos2(200.0, 340.0)).unwrap();
+        assert!(over.selector.contains("modal"), "{over:?}");
+        assert!(!feedback.text(true).contains("secret-value"));
+        drop(browser);
+        pool.end_all();
+    }
+
+    #[test]
+    #[ignore = "needs the staged agent-browser and an installed Chrome"]
+    fn live_narrow_page_keeps_showing_what_the_agent_does() {
+        let temp = short_temp();
+        std::fs::create_dir(temp.path().join("notes")).unwrap();
+        std::fs::write(temp.path().join("notes/choice"), "installed").unwrap();
+        let pool = live_pool(temp.path(), temp.path());
+        let mut pane = pane(&pool);
+        pane.show(talk("narrow"));
+        let (_, tab) = *pane.joined.as_ref().unwrap();
+        let browser = pool.obtain(tab).unwrap();
+        assert!(browser.start().wait_ready(&|| true));
+        let page = |color: &str| format!("data:text/html,<body style='background:{color}'>");
+        command(&browser, &["open", &page("red")]);
+        until("presence", || pane.page().running.then_some(()));
+        pane.show(talk("narrow"));
+        pane.set_watching(true);
+        until("a frame", || pane.take_frame());
+        let shows = |pane: &mut PaneBrowser, color: [u8; 3]| {
+            until("the page", || {
+                let frame = pane.take_frame()?;
+                let pixel = frame.pixels[frame.pixels.len() / 2 + frame.size[0] / 2].to_array();
+                let near = |(one, other): (&u8, &u8)| one.abs_diff(*other) < 40;
+                pixel.iter().zip(&color).all(near).then_some(())
+            });
+        };
+        let as_wide = |pane: &PaneBrowser, width: f32| {
+            until("an image as wide as the page", || {
+                (pane.page().size.x == width).then_some(())
+            });
+        };
+        command(&browser, &["set", "viewport", "420", "700", "3"]);
+        // Also while the page stands still.
+        as_wide(&pane, 420.0);
+        std::thread::sleep(RESTART_AFTER * 3);
+        command(&browser, &["open", &page("lime")]);
+        shows(&mut pane, [0, 255, 0]);
+        as_wide(&pane, 420.0);
+        command(&browser, &["set", "device", "iPhone 12"]);
+        as_wide(&pane, 390.0);
+        std::thread::sleep(RESTART_AFTER * 3);
+        command(&browser, &["open", &page("blue")]);
+        shows(&mut pane, [0, 0, 255]);
+        // It is still that phone.
+        let phone = "[devicePixelRatio, navigator.maxTouchPoints].join()";
+        assert!(command(&browser, &["eval", phone]).contains("3,5"));
+        // Changed while nobody watches.
+        pane.set_watching(false);
+        command(&browser, &["set", "viewport", "1280", "800"]);
+        command(&browser, &["set", "viewport", "390", "700"]);
+        command(&browser, &["open", &page("red")]);
+        pane.set_watching(true);
+        shows(&mut pane, [255, 0, 0]);
+        as_wide(&pane, 390.0);
+        drop(browser);
         pool.end_all();
     }
 
@@ -1435,6 +1656,50 @@ mod tests {
         until("no folder", || (!folder.is_dir()).then_some(()));
         pool.end_all();
         assert!(pool.obtain(two).is_err());
+    }
+
+    #[test]
+    fn comments_stay_with_the_browser_of_their_conversation() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = Pool::new(places_in(temp.path()), AppWake::new());
+        let mut pane = pane(&pool);
+        let (_, tab) = *pane.joined.as_ref().unwrap();
+        let comment = |pane: &mut PaneBrowser, request| {
+            let image = Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::BLACK));
+            pane.feedback = Some(Feedback::new(request, image, egui::Vec2::ONE, ""));
+        };
+        // Made on a page that the user opened before any conversation.
+        pool.obtain(tab).unwrap();
+        pane.set_watching(true);
+        comment(&mut pane, 1);
+        pane.show(talk("a"));
+        pane.set_watching(true);
+        assert!(pane.feedback.is_some());
+        // Another conversation, first without a browser.
+        pane.show(talk("b"));
+        pane.set_watching(true);
+        assert!(pane.feedback.is_none());
+        pool.obtain(tab).unwrap();
+        pane.set_watching(true);
+        assert!(pane.feedback.is_none());
+        pane.show(talk("a"));
+        pane.set_watching(false);
+        assert!(pane.feedback.is_some());
+        pane.quit();
+        assert!(pane.feedback.is_none() && pane.parked.is_empty());
+
+        // Another tab quits the browser: the comments stay on its conversation
+        // and never show on another one's page.
+        pool.obtain(tab).unwrap();
+        pane.set_watching(true);
+        comment(&mut pane, 2);
+        pool.quit(tab);
+        pane.set_watching(true);
+        assert!(pane.feedback.is_some());
+        pane.show(talk("b"));
+        pane.set_watching(true);
+        assert!(pane.feedback.is_none());
+        pool.end_all();
     }
 
     #[test]

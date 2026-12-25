@@ -1330,6 +1330,8 @@ pub enum IconGlyph {
     Refresh,
     /// Floppy disk outline: save the current document.
     Save,
+    /// Speech bubble: comment on the page.
+    Comment,
     /// Two overlapping rounded sheets: copy text to the clipboard.
     Copy,
     /// Panel with lines of text: the diff in one column.
@@ -2000,6 +2002,20 @@ fn paint_icon_with(
                 line(vec![point(2.25, y), point(4.5, y)]);
             }
         }
+        IconGlyph::Comment => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    point(-5.5, -4.75),
+                    point(5.5, -4.75),
+                    point(5.5, 2.75),
+                    point(-0.5, 2.75),
+                    point(-3.25, 5.5),
+                    point(-3.25, 2.75),
+                    point(-5.5, 2.75),
+                ],
+                stroke,
+            ));
+        }
         IconGlyph::OpenFile => {
             painter.add(egui::Shape::closed_line(
                 vec![
@@ -2592,14 +2608,16 @@ pub fn secondary_button_with(
         height,
         ButtonColors {
             rest: if enabled { BG_ELEVATED } else { BG_CARD },
-            hover: if enabled { BG_HOVER } else { BG_CARD },
+            hover: if enabled { ACCENT_TINT } else { BG_CARD },
             pressed: BG_SELECTED,
             text: if enabled {
                 TEXT_SECONDARY
             } else {
                 TEXT_DISABLED
             },
+            hover_text: TEXT_PRIMARY,
             stroke: Stroke::new(1.0, if enabled { BORDER_CONTROL } else { BORDER }),
+            hover_stroke: Stroke::new(1.0, BORDER_CONTROL_HOVER),
         },
         enabled,
     )
@@ -2612,19 +2630,13 @@ pub fn primary_button(ui: &mut Ui, label: &str, height: f32, enabled: bool) -> e
         label,
         height,
         ButtonColors {
-            rest: if enabled {
-                ACCENT
-            } else {
-                Color32::from_rgb(59, 48, 38)
-            },
+            rest: if enabled { ACCENT } else { BG_CARD },
             hover: ACCENT_HOVER,
             pressed: ACCENT_PRESSED,
-            text: if enabled {
-                ACCENT_TEXT
-            } else {
-                Color32::from_rgb(140, 122, 99)
-            },
+            text: if enabled { ACCENT_TEXT } else { TEXT_DISABLED },
+            hover_text: ACCENT_TEXT,
             stroke: Stroke::NONE,
+            hover_stroke: Stroke::NONE,
         },
         enabled,
     )
@@ -2658,19 +2670,13 @@ pub fn primary_action_sized(
         label,
         egui::vec2(min_width, height),
         ButtonColors {
-            rest: if enabled {
-                ACCENT
-            } else {
-                Color32::from_rgb(59, 48, 38)
-            },
+            rest: if enabled { ACCENT } else { BG_CARD },
             hover: ACCENT_HOVER,
             pressed: ACCENT_PRESSED,
-            text: if enabled {
-                ACCENT_TEXT
-            } else {
-                Color32::from_rgb(140, 122, 99)
-            },
+            text: if enabled { ACCENT_TEXT } else { TEXT_DISABLED },
+            hover_text: ACCENT_TEXT,
             stroke: Stroke::NONE,
+            hover_stroke: Stroke::NONE,
         },
         gap,
         enabled,
@@ -2777,14 +2783,16 @@ pub fn secondary_action_sized(
         egui::vec2(min_width, height),
         ButtonColors {
             rest: if enabled { BG_ELEVATED } else { BG_CARD },
-            hover: if enabled { BG_HOVER } else { BG_CARD },
+            hover: if enabled { ACCENT_TINT } else { BG_CARD },
             pressed: BG_SELECTED,
             text: if enabled {
                 TEXT_SECONDARY
             } else {
                 TEXT_DISABLED
             },
+            hover_text: TEXT_PRIMARY,
             stroke: Stroke::new(1.0, if enabled { BORDER_CONTROL } else { BORDER }),
+            hover_stroke: Stroke::new(1.0, BORDER_CONTROL_HOVER),
         },
         gap,
         enabled,
@@ -2807,14 +2815,16 @@ pub fn quiet_secondary_action(
         egui::vec2(0.0, height),
         ButtonColors {
             rest: if enabled { BG_ELEVATED } else { BG_CARD },
-            hover: if enabled { BG_HOVER } else { BG_CARD },
+            hover: if enabled { ACCENT_TINT } else { BG_CARD },
             pressed: BG_SELECTED,
             text: if enabled {
                 TEXT_SECONDARY
             } else {
                 TEXT_DISABLED
             },
+            hover_text: TEXT_PRIMARY,
             stroke: Stroke::NONE,
+            hover_stroke: Stroke::NONE,
         },
         gap,
         enabled,
@@ -2852,18 +2862,17 @@ fn filled_action(
     } else {
         colors.rest
     };
+    let (text, outline) = colors.label_and_outline(hovered);
     ui.painter().rect(
         rect,
         CornerRadius::same(6),
         fill,
-        colors.stroke,
+        outline,
         StrokeKind::Inside,
     );
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, colors.text);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text);
     ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, colors.text);
+        .galley(rect.center() - galley.size() / 2.0, galley, text);
     if enabled && response.has_focus() {
         paint_focus_ring(ui, rect, CornerRadius::same(6), gap);
     }
@@ -2884,7 +2893,20 @@ struct ButtonColors {
     hover: Color32,
     pressed: Color32,
     text: Color32,
+    hover_text: Color32,
     stroke: Stroke,
+    hover_stroke: Stroke,
+}
+
+impl ButtonColors {
+    /// The colors of the label and the outline.
+    fn label_and_outline(&self, hovered: bool) -> (Color32, Stroke) {
+        if hovered {
+            (self.hover_text, self.hover_stroke)
+        } else {
+            (self.text, self.stroke)
+        }
+    }
 }
 
 fn filled_button(
@@ -2914,11 +2936,12 @@ fn filled_button(
     } else {
         colors.rest
     };
+    let (text, outline) = colors.label_and_outline(hovered);
     ui.painter().rect(
         rect,
         CornerRadius::same(6),
         fill,
-        colors.stroke,
+        outline,
         StrokeKind::Inside,
     );
     let mut builder = UiBuilder::new()
@@ -2931,7 +2954,7 @@ fn filled_button(
     }
     let mut child = ui.new_child(builder);
     let response = child.add(
-        egui::Button::new(RichText::new(label).font(font).color(colors.text))
+        egui::Button::new(RichText::new(label).font(font).color(text))
             .frame(false)
             .min_size(rect.size()),
     );
@@ -3082,7 +3105,7 @@ pub fn visuals() -> Visuals {
         },
         hovered: WidgetVisuals {
             bg_fill: SCROLL_THUMB_HOVER,
-            weak_bg_fill: BG_HOVER,
+            weak_bg_fill: ACCENT_TINT,
             bg_stroke: Stroke::new(1.0, BORDER_CONTROL_HOVER),
             corner_radius: CornerRadius::same(6),
             fg_stroke: Stroke::new(1.0, TEXT_PRIMARY),

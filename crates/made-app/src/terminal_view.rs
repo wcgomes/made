@@ -1246,6 +1246,34 @@ impl TerminalPane {
         self.write(&bytes, log)
     }
 
+    /// Whether the program takes line breaks in a paste as part of its text.
+    pub(crate) fn takes_paste_lines(&self) -> bool {
+        self.core.input_modes().bracketed_paste
+    }
+
+    /// Paste the image at `path`, which agents attach, and then `text`: both or
+    /// nothing. Unlike a paste of the user, it never counts as a sent line.
+    pub(crate) fn paste_image_and_text(
+        &mut self,
+        path: &str,
+        text: &str,
+        log: &mut DiagnosticLog,
+    ) -> bool {
+        if self.input_paused {
+            return false;
+        }
+        self.clear_selection_for_input();
+        let mut bytes = self.encoder.encode_paste(path);
+        if !self.takes_paste_lines() {
+            bytes.push(b' ');
+        }
+        bytes.extend(self.encoder.encode_paste(text));
+        self.note_user_input(text);
+        // A program that ended in the meantime says so there.
+        self.input_notice = None;
+        self.write_raw(&bytes, log) && self.input_notice.is_none()
+    }
+
     /// Run a command line Made composed at the shell prompt: Ctrl+U first
     /// when `clear_line` (the line editor drops what was half typed), the line
     /// as a paste so line-editor plugins leave its quotes alone, then Return.

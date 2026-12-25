@@ -28,6 +28,7 @@ Made only makes outbound network requests in the following cases:
 4. **The Agent Browser:**
    - The first time you or your agent need it, Made asks before downloading Chrome for Testing from Google (`googlechromelabs.github.io` and `storage.googleapis.com`). If you accept, Made looks there for a newer version about once a week, while you use the browser. If you refuse, it uses the Chrome installed on your computer and downloads nothing.
    - The browser then connects to the pages that you or your agent open, and is governed by [Google's terms](https://www.google.com/chrome/terms/).
+   - When you comment on a page and choose `Add to message`, Made saves one image of the visible page with your marks in its private temporary folder, as it does with an image you paste, and removes it by the same rules: after 7 days, or earlier when there are more than 64. The image and your comments go into your agent's message field; the agent's provider receives them only when you send the message.
 
 ## Local Storage and Secrets
 

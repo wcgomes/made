@@ -1247,7 +1247,7 @@ pub struct Workbench {
     tab_states: Slots<Box<dyn TabState>>,
     instrumentation: RuntimeInstrumentation,
     pane_id: String,
-    visible: bool,
+    pub(crate) visible: bool,
     left_surface: LeftSurface,
     explorer_visible: bool,
     /// The document a pending document link card belongs to.
@@ -1271,7 +1271,7 @@ pub struct Workbench {
     frame_ctx: Option<egui::Context>,
     /// Makes the window run a frame; workers hold clones and call it after
     /// the result they deliver. Bound by the first tick.
-    wake: AppWake,
+    pub(crate) wake: AppWake,
     /// Whether this tab's terminal is shown, for the wake of its output.
     terminal_shown: Arc<AtomicBool>,
     pub(crate) last_activity: Instant,
@@ -2692,7 +2692,7 @@ impl Workbench {
     }
     /// The conversations that the tab's programs show, as far as they reveal
     /// them. A shell can have run several.
-    fn displayed_conversations(&self) -> Vec<crate::browser::Conversation> {
+    pub(crate) fn displayed_conversations(&self) -> Vec<crate::browser::Conversation> {
         if self.remote.is_some() {
             return Vec::new();
         }
@@ -2711,6 +2711,13 @@ impl Workbench {
                 })
             })
             .collect()
+    }
+
+    /// See [`TerminalPane::paste_image_and_text`].
+    pub(crate) fn paste_image_and_text(&mut self, path: &str, text: &str) -> bool {
+        let log = self.diag.log_mut();
+        let terminal = self.terminal.as_mut();
+        terminal.is_some_and(|terminal| terminal.paste_image_and_text(path, text, log))
     }
 
     /// Let the panel follow the conversation on screen, and stream the
@@ -8323,6 +8330,7 @@ impl Workbench {
         self.browser.window_hidden = ctx.input(|input| input.viewport().visible()) == Some(false);
         self.browser.set_density(ctx.pixels_per_point());
         self.sync_browser();
+        self.finish_feedback(ctx);
         let now = Instant::now();
         let frame_time = now.saturating_duration_since(self.last_frame);
         self.last_frame = now;
@@ -11688,8 +11696,508 @@ mod tests {
                 [100, 100],
                 egui::Color32::WHITE,
             ))),
+            elements: None,
             input: Mutex::default(),
         }
+    }
+
+    /// The panel of an agent's tab over a page of 100 by 100 points, whose
+    /// upper left quarter is a button.
+    struct Commenting {
+        _temp: tempfile::TempDir,
+        ctx: egui::Context,
+        bench: Workbench,
+        writes: Arc<Mutex<Vec<u8>>>,
+        size: egui::Vec2,
+    }
+
+    impl Commenting {
+        fn new(layout: crate::browser::BrowserLayout) -> Self {
+            let (temp, mut bench, writes) = browser_workbench();
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            bench.terminal_target = TerminalTarget::Tui(crate::integrations::CLAUDE_CODE);
+            bench.browser_mut().set_layout(layout);
+            bench.browser_mut().pretend = Some(crate::browser::Pretend {
+                elements: Some(crate::browser::two_elements("Pay")),
+                ..pretend_page()
+            });
+            let mut this = Self {
+                _temp: temp,
+                ctx,
+                bench,
+                writes,
+                size: egui::vec2(1000.0, 600.0),
+            };
+            this.idle();
+            this.press("comment");
+            assert!(this.bench.browser().feedback.is_some());
+            this
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            workbench_frame_sized(&self.ctx, &mut self.bench, self.size, events)
+        }
+
+        fn idle(&mut self) -> egui::FullOutput {
+            self.frame(Vec::new());
+            self.frame(Vec::new())
+        }
+
+        fn point(&mut self, from: egui::Pos2, to: egui::Pos2) {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.frame(vec![button(from, true)]);
+            if from != to {
+                self.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+                self.frame(vec![egui::Event::PointerMoved(to)]);
+            }
+            self.frame(vec![button(to, false)]);
+            self.idle();
+        }
+
+        /// Click a control by the last part of its identifier.
+        fn press(&mut self, part: &str) {
+            let id = self.bench.browser_id(part);
+            let at = self.ctx.read_response(id).expect(part).rect.center();
+            self.point(at, at);
+        }
+
+        fn press_text(&mut self, label: &str) {
+            let output = self.idle();
+            let at = text_rect(&output, label).expect(label).0.center();
+            self.point(at, at);
+        }
+
+        fn press_cancel(&mut self) {
+            let id = self.bench.browser_id("cancel-comments");
+            let at = self.ctx.read_response(id).unwrap().rect.center();
+            self.point(at, at);
+        }
+
+        /// Where a point of the page is on screen.
+        fn on_page(&self, x: f32, y: f32) -> egui::Pos2 {
+            let page = self.ctx.read_response(self.bench.browser_id("page"));
+            let rect = page.unwrap().rect;
+            rect.min + egui::vec2(x, y) / 100.0 * rect.size()
+        }
+
+        fn click_page(&mut self, x: f32, y: f32) {
+            let at = self.on_page(x, y);
+            self.point(at, at);
+        }
+
+        fn key(&mut self, key: egui::Key) {
+            self.frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.idle();
+        }
+
+        fn write(&mut self, text: &str) {
+            self.frame(vec![egui::Event::Text(text.to_owned())]);
+            self.idle();
+        }
+
+        fn comments(&self) -> Vec<&str> {
+            let feedback = self.bench.browser().feedback.as_ref();
+            let marks = &feedback.expect("the mode ended").marks;
+            marks.iter().map(|mark| mark.comment.as_str()).collect()
+        }
+
+        fn focused(&self, part: &str) -> bool {
+            let id = self.bench.browser_id(part);
+            self.ctx.memory(|memory| memory.has_focus(id))
+        }
+
+        fn press_mark(&mut self, index: usize) {
+            let id = self.bench.browser_id("mark").with(index);
+            let at = self.ctx.read_response(id).unwrap().rect.center();
+            self.point(at, at);
+        }
+
+        fn set_open(&mut self, open: Option<usize>) {
+            self.bench.browser_mut().feedback.as_mut().unwrap().open = open;
+            self.idle();
+        }
+
+        fn set_comment(&mut self, index: usize, text: &str) {
+            let feedback = self.bench.browser_mut().feedback.as_mut().unwrap();
+            text.clone_into(&mut feedback.marks[index].comment);
+            self.idle();
+        }
+
+        /// What the terminal got, once the picture was saved or not.
+        fn add(&mut self) -> String {
+            self.writes.lock().unwrap().clear();
+            self.press_text("Add to message");
+            let started = Instant::now();
+            loop {
+                self.bench.tick(&self.ctx.clone());
+                self.idle();
+                let feedback = self.bench.browser().feedback.as_ref();
+                if feedback.is_none_or(|feedback| feedback.saving.is_none()) {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            String::from_utf8(self.writes.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    #[test]
+    fn the_user_comments_on_a_frozen_page() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated("workbench::tests::the_user_comments_on_a_frozen_page") {
+            return;
+        }
+        for (layout, size) in [
+            (BrowserLayout::Full, egui::vec2(1000.0, 600.0)),
+            (BrowserLayout::Split, egui::vec2(720.0, 480.0)),
+        ] {
+            let mut panel = Commenting::new(layout);
+            panel.size = size;
+            panel.idle();
+            // An element, whose comment is typed right away.
+            panel.click_page(10.0, 10.0);
+            assert!(panel.focused("comment-field"));
+            panel.write("too low");
+            panel.key(egui::Key::Enter);
+            assert_eq!(panel.comments(), ["too low"]);
+            assert!(panel.focused("page"));
+            // An area.
+            let (from, to) = (panel.on_page(50.0, 60.0), panel.on_page(95.0, 95.0));
+            panel.point(from, to);
+            assert_eq!(panel.comments(), ["too low", ""]);
+            panel.write("empty");
+            let area = panel.bench.browser().feedback.as_ref().unwrap().marks[1].rect;
+            assert!((area.width() - 45.0).abs() < 2.0, "{area:?}");
+            // Escape keeps the text, asks before the marks go, and takes it back.
+            panel.key(egui::Key::Escape);
+            assert_eq!(panel.comments(), ["too low", "empty"]);
+            let output = panel.idle();
+            assert!(text_rect(&output, "Discard these").is_none());
+            panel.key(egui::Key::Escape);
+            let output = panel.idle();
+            assert!(text_rect(&output, "Discard these 2 comments?").is_some());
+            panel.key(egui::Key::Escape);
+            let output = panel.idle();
+            assert!(text_rect(&output, "Discard these").is_none());
+            assert_eq!(panel.comments().len(), 2);
+
+            // The agent shows another page, and the panel changes and goes.
+            let pretend = panel.bench.browser_mut().pretend.as_mut().unwrap();
+            pretend.page.url = "https://example.com/other".to_owned();
+            pretend.page.running = false;
+            panel.size.x += 80.0;
+            panel.idle();
+            panel.press("close");
+            assert_eq!(panel.bench.browser().layout(), BrowserLayout::Hidden);
+            panel.press("open");
+            panel.bench.set_left_surface(LeftSurface::Preview);
+            panel.idle();
+            panel.bench.set_left_surface(LeftSurface::Terminal);
+            panel.idle();
+            assert_eq!(panel.comments(), ["too low", "empty"]);
+
+            // An open comment stays open meanwhile, and nothing resizes the page.
+            let fit = format!("{:?}", panel.bench.browser().view.fit);
+            panel.press_mark(1);
+            panel.press("close");
+            panel.press("open");
+            panel.size.x += 40.0;
+            panel.idle();
+            let feedback = panel.bench.browser().feedback.as_ref().unwrap();
+            assert_eq!(feedback.open, Some(1));
+            assert_eq!(format!("{:?}", panel.bench.browser().view.fit), fit);
+            // The arrows move its cursor, and F6 leaves from there too.
+            let field = panel.bench.browser_id("comment-field");
+            panel.ctx.memory_mut(|memory| memory.request_focus(field));
+            panel.idle();
+            for (key, text) in [(egui::Key::ArrowLeft, "1"), (egui::Key::ArrowUp, "")] {
+                panel.key(key);
+                panel.write(text);
+                assert!(panel.focused("comment-field"));
+            }
+            panel.key(egui::Key::ArrowDown);
+            panel.key(egui::Key::Backspace);
+            panel.write("y");
+            assert_eq!(panel.comments()[1].len(), "empt1y".len());
+            panel.set_comment(1, "empty");
+            let terminal_seen = panel.bench.terminal_on_screen();
+            panel.key(egui::Key::F6);
+            assert!(!panel.focused("comment-field"));
+            assert_eq!(
+                panel.bench.terminal.as_ref().unwrap().is_focused(),
+                terminal_seen
+            );
+            panel.set_open(None);
+
+            // By keyboard: from the page to the marks, and into a comment.
+            let page = panel.bench.browser_id("page");
+            panel.ctx.memory_mut(|memory| memory.request_focus(page));
+            panel.idle();
+            panel.key(egui::Key::Tab);
+            let mark = panel.bench.browser_id("mark");
+            let on = |panel: &Commenting, index: usize| {
+                panel
+                    .ctx
+                    .memory(|memory| memory.has_focus(mark.with(index)))
+            };
+            assert!(on(&panel, 0));
+            panel.key(egui::Key::Tab);
+            assert!(on(&panel, 1));
+            panel.key(egui::Key::Enter);
+            assert!(panel.focused("comment-field"));
+            panel.write("!");
+            assert_eq!(panel.comments(), ["too low", "empty!"]);
+            // On through its buttons to the first control, not to the terminal.
+            panel.key(egui::Key::Tab);
+            assert!(panel.focused("close-comment"));
+            panel.key(egui::Key::Tab);
+            assert!(panel.focused("remove-mark"));
+            panel.key(egui::Key::Tab);
+            let add = panel.bench.browser().feedback.as_ref().unwrap().controls[0];
+            assert!(panel.ctx.memory(|memory| memory.has_focus(add)));
+            assert!(panel.writes.lock().unwrap().is_empty(), "a Tab got there");
+            panel.set_open(None);
+            // Removing the first makes the second the first.
+            let first = panel.ctx.read_response(mark.with(0_usize)).unwrap();
+            let at = first.rect.center();
+            panel.point(at, at);
+            panel.press("remove-mark");
+            assert_eq!(panel.comments(), ["empty!"]);
+
+            panel.press_cancel();
+            panel.press_text("Discard");
+            assert!(panel.bench.browser().feedback.is_none());
+            let pretend = panel.bench.browser().pretend.as_ref().unwrap();
+            let input = pretend.input.lock().unwrap();
+            let pressed = input
+                .iter()
+                .any(|event| event["eventType"] == "mousePressed");
+            assert!(!pressed, "the page got a click: {input:?}");
+            let written = panel.writes.lock().unwrap().clone();
+            assert_eq!(String::from_utf8_lossy(&written), "");
+        }
+    }
+
+    #[test]
+    fn comments_go_into_the_message_and_are_not_sent() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::comments_go_into_the_message_and_are_not_sent",
+        ) {
+            return;
+        }
+        for bracketed in [true, false] {
+            let mut panel = Commenting::new(BrowserLayout::Full);
+            let modes: &[u8] = if bracketed {
+                b"\x1b[?2004h"
+            } else {
+                b"\x1b[?2004l"
+            };
+            let terminal = panel.bench.terminal.as_mut().unwrap();
+            terminal.apply_resnapshot(modes);
+            terminal.resume_input();
+            assert_eq!(panel.add(), "", "nothing is marked");
+            panel.click_page(10.0, 10.0);
+            panel.write("too low");
+
+            // Nothing is lost when the image cannot be saved.
+            let temp = panel.bench.paths.as_ref().unwrap().temp_dir.clone();
+            std::fs::write(&temp, "a file").unwrap();
+            assert_eq!(panel.add(), "");
+            assert_eq!(panel.comments(), ["too low"]);
+            let output = panel.idle();
+            assert!(text_rect(&output, "The image could not be saved").is_some());
+            std::fs::remove_file(&temp).unwrap();
+
+            let sent = panel.add();
+            let folder = temp.join("clipboard-images");
+            let mut images = std::fs::read_dir(folder).unwrap();
+            let image = images.next().unwrap().unwrap().path();
+            let image = image.to_str().unwrap();
+            let png = std::fs::read(image).unwrap();
+            assert_eq!(&png[1..4], b"PNG");
+            let (one, two) = (
+                "Comments on https://example.com/ (the numbers are in the image):",
+                "1. area 34×34 at 0,0: too low",
+            );
+            let expected = if bracketed {
+                format!("\x1b[200~{image}\x1b[201~\x1b[200~{one}\n{two}\x1b[201~")
+            } else {
+                format!("{image} {one} {two}")
+            };
+            assert_eq!(sent, expected);
+            let terminal = panel.bench.terminal.as_ref().unwrap();
+            assert_eq!(terminal.input_submitted_at(), None, "not an Enter");
+            assert!(terminal.is_focused());
+            assert!(panel.bench.browser().feedback.is_none());
+            assert_eq!(panel.bench.browser().layout(), BrowserLayout::Split);
+        }
+
+        // Agents attach a path with a space only in quotes. A terminal that
+        // takes no input gets nothing, and nothing is lost.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        let paths = panel.bench.paths.as_mut().unwrap();
+        paths.temp_dir = paths.temp_dir.with_file_name("a user");
+        panel.click_page(10.0, 10.0);
+        let terminal = panel.bench.terminal.as_mut().unwrap();
+        terminal.pause_input();
+        assert_eq!(panel.add(), "");
+        assert_eq!(panel.comments(), [""]);
+        let output = panel.idle();
+        assert!(text_rect(&output, "did not take the comments").is_some());
+        let terminal = panel.bench.terminal.as_mut().unwrap();
+        terminal.resume_input();
+        let sent = panel.add();
+        assert!(
+            sent.starts_with('"') && sent.contains(".png\" Comments on"),
+            "{sent}"
+        );
+
+        // While the page asks something, the mode neither starts nor ends.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        let ask = |panel: &mut Commenting, dialog| {
+            panel
+                .bench
+                .browser_mut()
+                .pretend
+                .as_mut()
+                .unwrap()
+                .page
+                .dialog = dialog;
+            panel.idle()
+        };
+        let dialog = crate::browser::PageDialog {
+            message: "Really?".to_owned(),
+            prompt: None,
+        };
+        let output = ask(&mut panel, Some(dialog));
+        assert!(text_rect(&output, "Really?").is_none());
+        assert!(text_rect(&output, "The page waits for an answer").is_some());
+        panel.press_cancel();
+        let output = panel.idle();
+        assert!(text_rect(&output, "Really?").is_some());
+        panel.press("comment");
+        assert!(panel.bench.browser().feedback.is_none());
+
+        // Only the tab of the frozen page stays, whatever the agent opens.
+        let tab = |name: &str, active| crate::browser::PageTab {
+            id: name.to_owned(),
+            target: name.to_owned(),
+            title: name.to_owned(),
+            url: String::new(),
+            icon: None,
+            active,
+        };
+        let show = |panel: &mut Commenting, tabs| {
+            let pretend = panel.bench.browser_mut().pretend.as_mut().unwrap();
+            pretend.page.tabs = tabs;
+            panel.idle()
+        };
+        ask(&mut panel, None);
+        show(&mut panel, vec![tab("Docs", true), tab("Shop", false)]);
+        panel.press("comment");
+        let output = show(&mut panel, vec![tab("Docs", false), tab("Shop", true)]);
+        assert!(text_rect(&output, "Docs").is_some());
+        assert!(text_rect(&output, "Shop").is_none());
+        for part in ["new-tab", "close-Docs"] {
+            let id = panel.bench.browser_id(part);
+            let left = panel.ctx.read_response(id);
+            assert!(left.is_none(), "{part}");
+        }
+        panel.press_cancel();
+        assert!(text_rect(&panel.idle(), "Shop").is_some());
+
+        // Before the first mark the button says why it waits, and F6 leaves it.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        let add = panel.bench.browser_id("add-comments");
+        panel.ctx.memory_mut(|memory| memory.request_focus(add));
+        panel.idle();
+        assert!(text_rect(&panel.idle(), "Click an element or drag over an area first").is_some());
+        panel.key(egui::Key::F6);
+        assert!(!panel.focused("add-comments"));
+
+        // By keyboard alone, beside the terminal. Nothing of it is recorded.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        panel.click_page(10.0, 10.0);
+        panel.write("private words");
+        // Done, Remove, Cancel and then Add to message.
+        for _ in 0..4 {
+            panel.key(egui::Key::Tab);
+        }
+        panel.key(egui::Key::Enter);
+        let started = Instant::now();
+        while panel.bench.browser().feedback.is_some() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            panel.bench.tick(&panel.ctx.clone());
+            panel.idle();
+        }
+        let sent = String::from_utf8(panel.writes.lock().unwrap().clone()).unwrap();
+        assert!(
+            sent.contains("private words") && !sent.contains('\t'),
+            "{sent:?}"
+        );
+        let report = panel.bench.sanitized_diagnostics_text();
+        for secret in ["private words", "example.com", "clipboard-", "34×34"] {
+            assert!(!report.contains(secret), "{secret} in {report}");
+        }
+
+        // A hidden panel does not hold the message back, and Discard stops it.
+        for discards in [false, true] {
+            let mut panel = Commenting::new(BrowserLayout::Split);
+            panel.click_page(10.0, 10.0);
+            panel.key(egui::Key::Enter);
+            panel.press_text("Add to message");
+            if discards {
+                panel.press_cancel();
+                let controls = &panel.bench.browser().feedback.as_ref().unwrap().controls;
+                let discard = controls[controls.len() - 2];
+                let at = panel.ctx.read_response(discard).unwrap().rect.center();
+                panel.point(at, at);
+            } else {
+                panel.press("close");
+            }
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(if discards { 1 } else { 20 }) {
+                panel.bench.tick(&panel.ctx.clone());
+                if !panel.writes.lock().unwrap().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(panel.writes.lock().unwrap().is_empty(), discards);
+            assert!(panel.bench.browser().feedback.is_none());
+        }
+
+        // The program ended.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        panel.click_page(10.0, 10.0);
+        let ended = TerminalPane::open_remote(TerminalTarget::Shell, 24, 80);
+        panel.bench.terminal = Some(ended);
+        assert_eq!(panel.add(), "");
+        let feedback = panel.bench.browser().feedback.as_ref().unwrap();
+        assert!(feedback.problem.is_none(), "the button is disabled");
+        assert_eq!(panel.comments(), [""]);
+
+        // Without an agent there is no message.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        panel.click_page(10.0, 10.0);
+        panel.bench.terminal_target = TerminalTarget::Shell;
+        assert_eq!(panel.add(), "");
+        assert_eq!(panel.comments(), [""]);
     }
 
     #[test]

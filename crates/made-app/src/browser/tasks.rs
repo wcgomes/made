@@ -23,6 +23,8 @@ pub(super) enum Task {
     NewTab,
     SelectTab(String),
     CloseTab(String),
+    /// Name the elements on screen, for the question of this number.
+    Elements(u64),
     /// Ask where the page is, to see whether an error still holds.
     Locate,
     /// See whether the CLI, which runs now, has a Chrome: when none starts for
@@ -53,6 +55,7 @@ impl Task {
                     density.to_string(),
                 ]
             }
+            Self::Elements(_) => &["eval", feedback::ELEMENTS_SCRIPT, "--json"],
             Self::NewTab => &["tab", "new"],
             Self::Locate | Self::CheckStart => &["get", "url"],
             Self::SelectTab(id) => return vec!["tab".into(), id.clone()],
@@ -255,6 +258,10 @@ impl TaskRunner {
                     }
                 }
                 *lock(&self.shared.copied) = text;
+            }
+            Task::Elements(request) => {
+                let found = result.ok().and_then(|reply| Elements::parse(&reply));
+                *lock(&self.shared.elements) = Some((*request, found));
             }
             Task::CheckDialog => {
                 let before = lock(&self.shared.page).dialog.clone();

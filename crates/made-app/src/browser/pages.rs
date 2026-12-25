@@ -69,6 +69,10 @@ impl Watcher {
         } else {
             load_icon(chrome, &page.target, address, end)
         };
+        if bytes.is_none() && end.try_recv() == Err(mpsc::TryRecvError::Disconnected) {
+            // Not tried to the end: the next connection loads it.
+            return None;
+        }
         let icon = bytes
             .and_then(|bytes| crate::rendered_images::site_icon(bytes, ICON_PIXELS))
             .map(|image| SiteIcon {

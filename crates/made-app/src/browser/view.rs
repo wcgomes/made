@@ -43,20 +43,22 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// UI state of one tab's browser panel.
 pub(crate) struct BrowserView {
     texture: Option<egui::TextureHandle>,
+    /// What the texture holds.
+    pub(super) image: Option<Arc<egui::ColorImage>>,
     pub(crate) address: String,
-    address_focus_pending: bool,
+    pub(super) address_focus_pending: bool,
     /// The address got the keyboard: a click without a drag selects all of it.
     address_entered: bool,
     /// The answer typed for a page's `prompt`.
     answer: Option<String>,
-    page_focus_pending: bool,
+    pub(super) page_focus_pending: bool,
     /// The question about a download was brought to the user's attention.
     asked: bool,
     /// The active tab that was last scrolled into view.
     shown_tab: Option<String>,
     /// The sites' icons on the tabs, by address.
     icons: std::collections::HashMap<std::sync::Arc<str>, egui::TextureHandle>,
-    fit: ViewportFit,
+    pub(crate) fit: ViewportFit,
     /// Share of the area the terminal keeps in the split.
     split: f32,
     pointer: Option<Pos2>,
@@ -70,6 +72,7 @@ impl Default for BrowserView {
     fn default() -> Self {
         Self {
             texture: None,
+            image: None,
             address: String::new(),
             address_focus_pending: false,
             address_entered: false,
@@ -138,7 +141,7 @@ fn on_pixels(shown: Rect, image: [usize; 2], density: f32) -> Rect {
 
 /// Where the page's image goes. A page asked to fill `area` keeps its pixels:
 /// what Chrome rounds up beyond the area is cut off by [`cut_to`].
-fn image_rect(area: Rect, page: egui::Vec2, image: [usize; 2], density: f32) -> Rect {
+pub(super) fn image_rect(area: Rect, page: egui::Vec2, image: [usize; 2], density: f32) -> Rect {
     let size = egui::vec2(image[0] as f32, image[1] as f32) / density;
     let off = (size - area.size()).abs() * density;
     if off.x <= ROUNDED_PIXELS && off.y <= ROUNDED_PIXELS {
@@ -150,7 +153,7 @@ fn image_rect(area: Rect, page: egui::Vec2, image: [usize; 2], density: f32) -> 
 
 /// The part of an image drawn on `image` that is inside `area`, and which part
 /// of the texture that is.
-fn cut_to(area: Rect, image: Rect) -> (Rect, Rect) {
+pub(super) fn cut_to(area: Rect, image: Rect) -> (Rect, Rect) {
     let seen = image.intersect(area);
     let part = |at: Pos2| ((at - image.min) / image.size()).to_pos2();
     (seen, Rect::from_min_max(part(seen.min), part(seen.max)))
@@ -306,7 +309,11 @@ impl Workbench {
         let toolbar = Rect::from_min_size(header.left_bottom(), row);
         paint_card_header(ui, header.union(toolbar), layout, theme::BG_HEADER);
         self.browser_header(ui, header, layout, &page);
-        self.browser_toolbar(ui, toolbar, layout, &page);
+        if self.browser().feedback.is_some() {
+            self.feedback_toolbar(ui, toolbar, layout, &page);
+        } else {
+            self.browser_toolbar(ui, toolbar, layout, &page);
+        }
         let top = toolbar.bottom();
         let body = Rect::from_min_max(
             egui::pos2(card.left() + 1.0, top),
@@ -379,7 +386,11 @@ impl Workbench {
             egui::pos2(content.left() - 4.0, content.top()),
             egui::pos2(right.min_rect().left() - 12.0, content.bottom()),
         );
-        self.browser_tabs(ui, tabs, page);
+        let commented = self.browser().feedback.as_ref().map(|it| it.tab.clone());
+        match commented {
+            None => self.browser_tabs(ui, tabs, page),
+            Some(tab) => self.commented_tab(ui, tabs, tab.as_ref()),
+        }
 
         if quit {
             self.browser_mut().quit();
@@ -414,6 +425,18 @@ impl Workbench {
             24.0,
             theme::BG_HEADER,
             outside.is_some(),
+        )
+        .activated;
+        right.add_space(4.0);
+        let commenting = theme::icon_action_enabled(
+            &mut right,
+            self.browser_id("comment"),
+            theme::IconGlyph::Comment,
+            "Comment on this page",
+            false,
+            24.0,
+            theme::BG_HEADER,
+            super::can_comment(page) && self.browser().view.image.is_some(),
         )
         .activated;
         let right_edge = right.min_rect().left() - 8.0;
@@ -463,6 +486,11 @@ impl Workbench {
         }
         self.address_field(&mut left, page);
 
+        if commenting {
+            self.browser_mut().start_feedback();
+            self.browser_mut().view.page_focus_pending = true;
+            ui.ctx().request_repaint();
+        }
         if external {
             if let Some(url) = outside {
                 self.apply_url_effect(crate::url_open::UrlEffect::Open(url));
@@ -558,20 +586,20 @@ impl Workbench {
         blocked: bool,
     ) {
         let density = ui.ctx().pixels_per_point();
-        let fit = self
-            .browser_mut()
-            .view
-            .fit
-            .update(body.size(), page.running, Instant::now());
-        match fit {
-            Ok(Some((width, height))) => self.browser().set_viewport(width, height),
-            Ok(None) => {}
-            Err(wait) => ui.ctx().request_repaint_after(wait),
+        // The agent goes on with a page that the user comments on.
+        if self.browser().feedback.is_none() {
+            let view = &mut self.browser_mut().view;
+            match view.fit.update(body.size(), page.running, Instant::now()) {
+                Ok(Some((width, height))) => self.browser().set_viewport(width, height),
+                Ok(None) => {}
+                Err(wait) => ui.ctx().request_repaint_after(wait),
+            }
         }
         if let Some(image) = self.browser_mut().take_frame() {
             // The agent may set any page size; egui refuses a larger texture.
             let image = fit_texture(image, ui.input(|input| input.max_texture_side));
             let view = &mut self.browser_mut().view;
+            view.image = Some(Arc::clone(&image));
             match view.texture.as_mut() {
                 Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
                 None => {
@@ -585,6 +613,11 @@ impl Workbench {
         }
         if !page.running {
             self.browser_mut().view.texture = None;
+            self.browser_mut().view.image = None;
+        }
+        if self.browser().feedback.is_some() {
+            self.feedback_page(ui, body, radius, blocked);
+            return;
         }
         if let Some(text) = self.browser().take_copied() {
             ui.ctx().copy_text(text);
@@ -657,27 +690,7 @@ impl Workbench {
         };
         let image = image_rect(page_area, page.size, pixels, density);
         let (seen, part) = cut_to(page_area, image);
-        // The page fills the card down to its round corners.
-        let round = |corner: Pos2, inside: Pos2| {
-            if (corner - inside).length() < 1.0 {
-                radius
-            } else {
-                0
-            }
-        };
-        ui.painter().add(
-            egui::epaint::RectShape::filled(
-                seen,
-                CornerRadius {
-                    nw: 0,
-                    ne: 0,
-                    sw: round(body.left_bottom(), seen.left_bottom()),
-                    se: round(body.right_bottom(), seen.right_bottom()),
-                },
-                egui::Color32::WHITE,
-            )
-            .with_texture(texture, part),
-        );
+        paint_page(ui, body, radius, texture, seen, part);
         if blocked {
             return;
         }
@@ -774,7 +787,7 @@ impl Workbench {
     }
 
     /// The page as a control that can hold the keyboard.
-    fn page_response(&mut self, ui: &mut Ui, area: Rect) -> egui::Response {
+    pub(super) fn page_response(&mut self, ui: &mut Ui, area: Rect) -> egui::Response {
         let id = self.browser_id("page");
         let response = ui.interact(area, id, Sense::click_and_drag());
         response
@@ -1055,6 +1068,19 @@ impl Workbench {
         }
     }
 
+    /// Only the tab of the page that the user comments on, which stays the same
+    /// whatever the agent opens meanwhile.
+    fn commented_tab(&mut self, ui: &mut Ui, area: Rect, tab: Option<&PageTab>) {
+        let Some(tab) = tab else { return };
+        let width = area.width().min(TAB_WIDTH.max);
+        let row = Rect::from_center_size(
+            egui::pos2(area.left() + width * 0.5, area.center().y),
+            egui::vec2(width, TAB_HEIGHT),
+        );
+        let mut strip = ui.new_child(UiBuilder::new().max_rect(row));
+        self.browser_tab(&mut strip, tab, width, false, false);
+    }
+
     /// One tab: Made's own in shape, in the header's tones instead of green.
     fn browser_tab(&mut self, ui: &mut Ui, tab: &PageTab, width: f32, live: bool, closes: bool) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, TAB_HEIGHT), Sense::hover());
@@ -1263,9 +1289,41 @@ impl Workbench {
     }
 }
 
+/// The `part` of the page's image in `seen`, which fills the card down to its
+/// round corners.
+pub(super) fn paint_page(
+    ui: &Ui,
+    body: Rect,
+    radius: u8,
+    texture: egui::TextureId,
+    seen: Rect,
+    part: Rect,
+) {
+    let round = |corner: Pos2, inside: Pos2| {
+        if (corner - inside).length() < 1.0 {
+            radius
+        } else {
+            0
+        }
+    };
+    let radius = CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: round(body.left_bottom(), seen.left_bottom()),
+        se: round(body.right_bottom(), seen.right_bottom()),
+    };
+    ui.painter().add(
+        egui::epaint::RectShape::filled(seen, radius, egui::Color32::WHITE)
+            .with_texture(texture, part),
+    );
+}
+
 /// A button that never breaks its label.
-fn button(ui: &mut Ui, label: &str) -> egui::Response {
-    ui.add(egui::Button::new(label).wrap_mode(egui::TextWrapMode::Extend))
+pub(super) fn button(ui: &mut Ui, label: &str) -> egui::Response {
+    let (id, enabled) = (ui.scope_id().with(label), ui.is_enabled());
+    let button = theme::secondary_action(ui, id, label, 24.0, enabled, theme::BG_CARD).response;
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    button
 }
 
 /// A notice at the top of `body`: a few lines of `text`, and `add` for
@@ -1273,7 +1331,7 @@ fn button(ui: &mut Ui, label: &str) -> egui::Response {
 /// called with `true` for the end
 /// of the first line, and with `false` for the `actions`, which go under the
 /// text where both do not fit beside each other. Returns the lower edge.
-fn band(
+pub(super) fn band(
     ui: &mut Ui,
     body: Rect,
     text: &str,

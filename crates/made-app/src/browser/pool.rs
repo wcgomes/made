@@ -360,7 +360,6 @@ impl Pool {
         self.changed.notify_all();
     }
 
-    #[cfg(test)]
     pub(crate) fn shown(&self, tab: TabId) -> Option<Conversation> {
         let state = lock(&self.state);
         let (shown, _) = state.tabs.get(&tab)?.shown.last()?;
