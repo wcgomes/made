@@ -111,7 +111,9 @@ impl Launcher {
     /// replace every variable of the CLI that the caller inherited.
     pub(super) fn env(&self) -> Vec<(OsString, OsString)> {
         let dir = self.folder.0.as_os_str();
-        let scale = format!("--force-device-scale-factor={}", self.density);
+        // Without a page to start with, Chrome loads Google's new tab page. The
+        // CLI may take that tab while it loads, and then the first page fails.
+        let args = format!("--force-device-scale-factor={}\nabout:blank", self.density);
         let config = self.folder.config();
         let mut pairs: Vec<(&str, &OsStr)> = vec![
             ("AGENT_BROWSER_SESSION", SESSION.as_ref()),
@@ -119,7 +121,7 @@ impl Launcher {
             // An explicit file replaces the user's and the project's, which
             // could name another browser or a saved profile.
             ("AGENT_BROWSER_CONFIG", config.as_os_str()),
-            ("AGENT_BROWSER_ARGS", scale.as_ref()),
+            ("AGENT_BROWSER_ARGS", args.as_ref()),
             ("AGENT_BROWSER_IDLE_TIMEOUT_MS", IDLE_TIMEOUT_MS.as_ref()),
             ("AGENT_BROWSER_NO_VERSION_CHECK", "1".as_ref()),
             ("AGENT_BROWSER_STREAM_QUALITY", "85".as_ref()),

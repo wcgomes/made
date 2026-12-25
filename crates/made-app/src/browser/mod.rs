@@ -737,6 +737,25 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
+    /// What Chrome says of all its tabs.
+    fn chrome_tabs(browser: &Browser) -> String {
+        let folder = std::fs::read_dir(&browser.launcher.folder.0).unwrap();
+        let port = folder
+            .flatten()
+            .find_map(|entry| std::fs::read_to_string(entry.path().join("DevToolsActivePort")).ok())
+            .unwrap();
+        let host = format!("127.0.0.1:{}", port.lines().next().unwrap());
+        let mut stream = TcpStream::connect(&host).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(stream, "GET /json/list HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        // It may keep the connection open.
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+
     fn until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -1549,6 +1568,10 @@ mod tests {
         pane.choose_chrome(false);
         assert!(agent.join().unwrap());
         command(&browser, &["open", "about:blank"]);
+        // The CLI hides Google's new tab page, so Chrome itself is asked.
+        let tabs = chrome_tabs(&browser);
+        assert!(tabs.contains("about:blank"), "{tabs}");
+        assert!(!tabs.contains("chrome://newtab"), "{tabs}");
         until("presence", || pane.page().running.then_some(()));
         assert!(!home.join(".agent-browser/browsers").exists());
         drop(browser);
