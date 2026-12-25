@@ -92,9 +92,8 @@ pub(crate) struct Sizing {
     /// The stream is there, so that `told` holds.
     connected: bool,
     by_agent: bool,
-    /// The page's tab on screen, and all that this connection listed.
+    /// The page's tab on screen.
     tab: Option<String>,
-    listed: Vec<String>,
     /// The sizes that Made gave the tabs. The others may be the agent's work.
     given: HashMap<Option<String>, PageSize>,
     /// The panel's size that must settle first, and since when.
@@ -155,20 +154,11 @@ impl Sizing {
         at.is_some()
     }
 
-    /// The page's tabs, and the one on screen. Each has a size of its own,
-    /// though the stream tells one for all.
-    pub(super) fn show_tab(&mut self, tabs: Vec<String>, shown: &str) {
-        if !self.listed.is_empty() && !self.by_agent {
-            // A new tab starts with the size that was set last.
-            if let Some(size) = self.told.filter(|size| self.asked.contains(size)) {
-                for tab in tabs.iter().filter(|tab| !self.listed.contains(tab)) {
-                    self.given.insert(Some(tab.clone()), size);
-                }
-            }
-        }
-        self.listed = tabs;
+    /// The page's tab on screen. Each has a size of its own, though the stream
+    /// tells one for all.
+    pub(super) fn show_tab(&mut self, shown: &str) {
         self.tab = Some(shown.to_owned());
-        // Given before the first list.
+        // Given before the tab was known.
         if let Some(size) = self.given.remove(&None) {
             self.given.insert(self.tab.clone(), size);
         }
@@ -178,7 +168,6 @@ impl Sizing {
     pub(super) fn disconnect(&mut self) {
         self.connected = false;
         self.tab = None;
-        self.listed.clear();
         self.pending = None;
     }
 

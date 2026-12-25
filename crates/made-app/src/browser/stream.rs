@@ -281,8 +281,7 @@ impl Watcher {
                 let listed: Vec<PageTab> = tabs.iter().filter_map(page_tab).collect();
                 let switched = before.is_some() && before != id(&listed);
                 if let Some(tab) = id(&listed) {
-                    let tabs = listed.iter().map(|tab| tab.id.clone()).collect();
-                    lock(&self.shared.sizing).show_tab(tabs, &tab);
+                    lock(&self.shared.sizing).show_tab(&tab);
                 }
                 self.set_tabs(listed);
                 let active = tabs.iter().find(|tab| tab["active"] == true)?;

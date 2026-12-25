@@ -906,9 +906,6 @@ mod tests {
         let now = Instant::now();
         let later = now + VIEWPORT_SETTLE;
         let panel = egui::vec2(800.0, 600.0);
-        let show = |sizing: &mut Sizing, tabs: &[&str], shown: &str| {
-            sizing.show_tab(tabs.iter().map(ToString::to_string).collect(), shown);
-        };
         let asks = |sizing: &mut Sizing, wanted: PageSize| {
             assert_eq!(sizing.update(panel, now), Err(VIEWPORT_SETTLE));
             assert_eq!(sizing.update(panel, later), Ok(Some(wanted)));
@@ -917,39 +914,39 @@ mod tests {
         let mut sizing = Sizing::default();
         sizing.tell((1280, 720));
         assert_eq!(sizing.update(panel, now), Ok(Some((800, 600))));
-        show(&mut sizing, &["a", "old"], "a");
+        sizing.show_tab("a");
         sizing.tell((800, 600));
         assert_eq!(sizing.update(panel, now), Ok(None));
-        show(&mut sizing, &["a", "old"], "old");
+        sizing.show_tab("old");
         asks(&mut sizing, (800, 600));
-        show(&mut sizing, &["a", "old", "new"], "new");
-        assert_eq!(sizing.update(panel, now), Ok(None), "it starts with it");
+        sizing.show_tab("new");
+        asks(&mut sizing, (800, 600));
 
         // The agent's: only a tab that Made gave another size gets it.
         sizing.tell((390, 844));
         assert_eq!(sizing.update(panel, now), Ok(None));
-        show(&mut sizing, &["a", "old", "new", "agents"], "agents");
+        sizing.show_tab("agents");
         assert_eq!(sizing.update(panel, now), Ok(None));
-        show(&mut sizing, &["a", "old", "new", "agents"], "a");
+        sizing.show_tab("a");
         asks(&mut sizing, (390, 844));
         assert!(sizing.is_agents());
         // Put back there, and then the others follow again.
         sizing.tell((800, 600));
         assert_eq!(sizing.update(panel, now), Ok(None));
-        show(&mut sizing, &["a", "old", "new", "agents"], "agents");
+        sizing.show_tab("agents");
         asks(&mut sizing, (800, 600));
 
         // Set while nobody watched: which tab has it is not known.
         sizing.disconnect();
         sizing.tell((412, 923));
         for tab in ["a", "agents"] {
-            show(&mut sizing, &["a", "agents"], tab);
+            sizing.show_tab(tab);
             assert_eq!(sizing.update(panel, later), Ok(None));
         }
         // The user's choice is for all.
         sizing.choose(SizeChoice::Panel);
         assert_eq!(sizing.update(panel, now), Ok(Some((800, 600))));
-        show(&mut sizing, &["a", "agents"], "a");
+        sizing.show_tab("a");
         asks(&mut sizing, (800, 600));
     }
 
@@ -1283,8 +1280,12 @@ mod tests {
         // As the panel does in each frame.
         let settles = |pane: &PaneBrowser, panel: (f32, f32), wanted: PageSize, agents: bool| {
             let panel = egui::vec2(panel.0, panel.1);
-            let mut since = Instant::now();
+            let (start, mut since) = (Instant::now(), Instant::now());
             until("the size", || {
+                if start.elapsed() > Duration::from_secs(14) {
+                    let is = pane.sizing(|sizing| format!("{sizing:?}"));
+                    panic!("not {wanted:?}, agents {agents}: {is:?}");
+                }
                 let asked = pane.sizing(|sizing| sizing.update(panel, Instant::now()));
                 if let Some(Ok(Some((width, height)))) = asked {
                     pane.set_viewport(width, height);
@@ -1338,6 +1339,15 @@ mod tests {
         command(&browser, &["tab", "new", "data:text/html,<p>y"]);
         settles(&pane, (640.0, 480.0), (412, 923), false);
         assert!(inner().contains("412,923"), "{}", inner());
+        // Also one that the page opens, which starts as wide as the window.
+        let link = "data:text/html,<a href='about:blank' target=_blank>new</a>";
+        command(&browser, &["open", link]);
+        command(&browser, &["click", "a"]);
+        command(&browser, &["tab", "t3"]);
+        settles(&pane, (640.0, 480.0), (412, 923), false);
+        assert!(inner().contains("412,923"), "{}", inner());
+        command(&browser, &["tab", "close", "t3"]);
+        command(&browser, &["tab", "t2"]);
         choose(&pane, SizeChoice::Fixed((820, 600)));
         settles(&pane, (640.0, 480.0), (820, 600), false);
         command(&browser, &["tab", "t1"]);
@@ -1357,14 +1367,14 @@ mod tests {
         };
         command(&browser, &["set", "device", "Pixel 9"]);
         command(&browser, &["tab", "new", "data:text/html,<p>w"]);
-        phone(&pane, "t3");
+        phone(&pane, "t4");
         pane.set_watching(false);
         command(&browser, &["set", "viewport", "700", "500"]);
         command(&browser, &["set", "device", "Pixel 9"]);
         command(&browser, &["tab", "new", "data:text/html,<p>v"]);
         pane.set_watching(true);
+        phone(&pane, "t5");
         phone(&pane, "t4");
-        phone(&pane, "t3");
         for size in [(1000, 768), (900, 700), (1010, 760)] {
             command(&browser, &["tab", "new", "data:text/html,<p>u"]);
             command(
@@ -1386,6 +1396,7 @@ mod tests {
             });
             if !watched {
                 let read = inner();
+                eprintln!("a new page measures {read}");
                 let sides = read.trim().trim_matches('"').split_once(',').unwrap();
                 command(&browser, &["set", "viewport", "390", "844"]);
                 command(&browser, &["set", "viewport", sides.0, sides.1]);
