@@ -114,3 +114,11 @@ jobs:
           cargo test -p made-app --lib --locked -- --ignored --test-threads=1 --nocapture "${tests[@]}" \
             2>&1 | tee live.log
           grep -q "test result: ok\. ${#tests[@]} passed" live.log
+
+      - name: Measure the first page
+        if: always() && runner.os == 'Windows'
+        shell: bash
+        run: |
+          chrome="$(find target/debug/browser-home/.agent-browser/browsers -name chrome.exe | head -1)"
+          node --version
+          node .github/scripts/tmp-first-page.mjs "$(cygpath -w "$PWD/target/debug/browser/agent-browser.exe")" "$(cygpath -w "$PWD/$chrome")"
