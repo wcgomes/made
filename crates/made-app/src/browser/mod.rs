@@ -891,9 +891,11 @@ mod tests {
         assert!(late.follows_panel());
         assert_eq!(late.update(wider, now), Err(VIEWPORT_SETTLE));
         // What the page of a new browser measures, as an agent reads it.
-        late.tell((390, 844));
-        late.tell((1280, 633));
-        assert!(late.follows_panel());
+        for read in [(1264, 625), (1280, 633)] {
+            late.tell((390, 844));
+            late.tell(read);
+            assert!(late.follows_panel());
+        }
         assert_eq!(late.update(panel, now), Ok(Some((800, 600))));
         late.tell((800, 600));
         late.tell((390, 844));

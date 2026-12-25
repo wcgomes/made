@@ -61,10 +61,10 @@ pub(crate) type PageSize = (u32, u32);
 /// What the stream tells of a browser that nobody gave a size.
 const START: PageSize = (1280, 720);
 
-/// What the bars of Chrome's window take from [`START`] at most: its page
+/// What the frame of Chrome's window takes from [`START`] at most: its page
 /// measures less than the stream tells, and that is what an agent reads and
-/// puts back.
-const BARS: u32 = 160;
+/// puts back. It is 1280×633 on macOS and Linux, and 1264×625 on Windows.
+const FRAME: PageSize = (40, 160);
 
 /// What the user chose for the page.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -111,8 +111,9 @@ pub(super) fn told_size(message: &Value) -> Option<PageSize> {
 /// the page's own size puts it back at any time; the one that the stream tells
 /// is only that of a browser that Made gave no other.
 fn is_start((width, height): PageSize, reached: bool) -> bool {
-    let read = (START.1 - BARS..START.1).contains(&height);
-    width == START.0 && (read || height == START.1 && !reached)
+    let read = (START.0 - FRAME.0..=START.0).contains(&width)
+        && (START.1 - FRAME.1..START.1).contains(&height);
+    read || (width, height) == START && !reached
 }
 
 impl Sizing {
