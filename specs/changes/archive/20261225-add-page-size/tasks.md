@@ -21,4 +21,4 @@ Checkpoint: every scenario of AB-15 has a passing test.
 ## 3. Delivery (executor: main)
 
 - [x] 3.1 Wiki: `ui/layout-and-controls.md`, `operations/update-agent-browser.md` (measured device sizes, default size).
-- [ ] 3.2 Look at it in a driven app with a real agent; independent review; full CI on the three systems.
+- [x] 3.2 Look at it in a driven app with a real agent; independent review; full CI on the three systems.
