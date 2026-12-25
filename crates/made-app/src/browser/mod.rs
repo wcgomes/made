@@ -1455,7 +1455,6 @@ mod tests {
         let temp = short_temp();
         let home = temp.path().join("home");
         std::fs::create_dir_all(home.join("notes")).unwrap();
-        std::fs::write(home.join("notes/choice"), "download").unwrap();
         let program = broken_chrome(&home);
         let pool = live_pool(&temp.path().join("run"), &home);
         let pane = pane(&pool);
@@ -1501,6 +1500,16 @@ mod tests {
         browser.launcher.run(&["open", "about:blank"]).unwrap_err();
         until("the reason once more", || pane.page().repair);
         std::fs::write(home.join("notes/choice"), "installed").unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nobody = format!("http://{}/", closed.local_addr().unwrap());
+        drop(closed);
+        assert!(pane.open(&nobody));
+        until("the page's error", || {
+            let page = pane.page();
+            (page.running && !page.busy && page.error.is_some() && page.repair.is_none())
+                .then_some(())
+        });
+        std::fs::write(home.join("notes/choice"), "download").unwrap();
         let site = small_site();
         assert!(pane.open(&site));
         until("the user's page", || {
