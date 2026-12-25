@@ -165,14 +165,21 @@ impl Launcher {
     }
 
     pub(super) fn run(&self, args: &[&str]) -> Result<String, String> {
+        Self::answer(&self.output(args)?)
+    }
+
+    pub(super) fn output(&self, args: &[&str]) -> Result<Output, String> {
         let mut command = self.command(args);
         let output = if PlatformFamily::current() == PlatformFamily::Windows {
             made_platform::browser_helper::output_with_repeat(&mut command, &self.folder.0)
         } else {
             command.output()
         };
-        let output =
-            output.map_err(|error| format!("The browser could not be started: {error}"))?;
+        output.map_err(|error| format!("The browser could not be started: {error}"))
+    }
+
+    /// What a command printed, or its error in short.
+    pub(super) fn answer(output: &Output) -> Result<String, String> {
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }

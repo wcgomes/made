@@ -11,7 +11,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -794,6 +794,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_command_tells_that_it_started_the_browser() {
+        let json = |launched: &str| {
+            format!(
+                r#"{{"success":true,"data":{{"hasDialog":false,"lifecycle":{{"launched":{launched}}}}}}}"#
+            )
+        };
+        assert!(started_browser(json("true").as_bytes(), b""));
+        assert!(!started_browser(json("false").as_bytes(), b""));
+        assert!(started_browser(
+            b"about:blank\n",
+            b"[agent-browser] launched browser\n"
+        ));
+        assert!(!started_browser(b"about:blank\n", b""));
+    }
+
     /// Wait for a page image, or fail with what is known of the stream.
     fn image(pane: &mut PaneBrowser, what: &str) {
         let asked = Instant::now();
@@ -1227,13 +1243,28 @@ mod tests {
             PlatformFamily::Windows => ("taskkill", ["/F", "/PID"].as_slice()),
             PlatformFamily::MacOs | PlatformFamily::Linux => ("kill", ["-KILL"].as_slice()),
         };
+        if PlatformFamily::current() != PlatformFamily::Windows {
+            // Killed while Made asks it something: the CLI starts another one
+            // to ask again. Windows has no command that freezes a process.
+            // A check for a dialog, which is not asked again, may still wait.
+            std::thread::sleep(Duration::from_secs(1));
+            let frozen = Command::new("kill").args(["-STOP", pid.trim()]).status();
+            assert!(frozen.unwrap().success());
+            second.task(Task::Locate);
+            std::thread::sleep(Duration::from_millis(500));
+        }
         let killed = Command::new(program)
             .args(arguments)
             .arg(pid.trim())
             .status();
         assert!(killed.unwrap().success());
         let asked = Instant::now();
-        while second.page().running {
+        let mut ended = Instant::now();
+        // It must also stay ended.
+        while ended.elapsed() < Duration::from_secs(3) {
+            if second.page().running {
+                ended = Instant::now();
+            }
             if asked.elapsed() > Duration::from_secs(15) {
                 let now = std::fs::read_to_string(&pid_file);
                 let gone = made_platform::process_parent(pid.trim().parse().unwrap()).is_none();

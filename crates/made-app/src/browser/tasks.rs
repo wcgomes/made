@@ -163,7 +163,21 @@ impl TaskRunner {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         // It may start the browser: look for it.
         let _ = self.signals.send(Signal::Look);
-        self.launcher.run(&args)
+        if task.is_navigation() {
+            return self.launcher.run(&args);
+        }
+        let folder = &self.launcher.folder;
+        let pid = || std::fs::read_to_string(folder.pid_file()).ok();
+        let before = pid();
+        let output = self.launcher.output(&args)?;
+        // When a browser ends during a question, the CLI starts another one to
+        // ask it again. Nobody wants that one. One that an agent has just
+        // started is not touched: it was there before.
+        if started_browser(&output.stdout, &output.stderr) && pid() != before {
+            folder.end_processes(&self.launcher.tools.cli);
+            return Err("The browser was closed.".to_owned());
+        }
+        Launcher::answer(&output)
     }
 
     /// Change the Chrome that does not start, if `task` asks for it. Returns
@@ -303,6 +317,13 @@ impl TaskRunner {
         let _ = self.signals.send(Signal::Look);
         self.wake.wake();
     }
+}
+
+/// Whether a command of the CLI started the browser that answered it.
+pub(super) fn started_browser(stdout: &[u8], stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).contains("launched browser")
+        || serde_json::from_slice::<Value>(stdout)
+            .is_ok_and(|reply| reply["data"]["lifecycle"]["launched"] == true)
 }
 
 /// Only the last size of a resize drag and the last dialog check matter.
