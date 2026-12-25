@@ -190,6 +190,18 @@ cargo run -p made-app
 
 Linux needs a few system packages first. See [BUILDING.md](BUILDING.md) for those, launch options and tests. To understand how Made works, start with the [wiki](wiki/index.md) and the [specs](specs/).
 
+## Credits
+
+Made is built on the work of others. Thank you to:
+
+- **Browser:** [agent-browser](https://github.com/vercel-labs/agent-browser) by Vercel Labs (Apache-2.0), with its [notices](THIRD-PARTY-NOTICES-browser.txt).
+- **File icons:** [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) by Material Extensions ([MIT](crates/made-app/assets/material-icons/LICENSE)).
+- **Fonts:** [Inter](https://github.com/rsms/inter) ([OFL](crates/made-app/assets/document-fonts/LICENSE-Inter)), [Iosevka](https://github.com/be5invis/Iosevka) ([OFL](crates/made-app/assets/terminal-font/LICENSE-Iosevka)) and [DejaVu](https://github.com/dejavu-fonts/dejavu-fonts) ([license](crates/made-app/assets/terminal-font/LICENSE-DejaVu)).
+- **Syntax highlighting:** [syntect](https://github.com/trishume/syntect), with grammars collected by [bat](https://github.com/sharkdp/bat) and the [Nord](https://www.nordtheme.com) theme ([licenses](crates/made-explorer/assets/syntaxes/LICENSES.md)).
+- **Interface, terminal and updates:** [egui](https://github.com/emilk/egui), [Alacritty](https://github.com/alacritty/alacritty)'s terminal library and [Velopack](https://github.com/velopack/velopack).
+
+[Cargo.lock](Cargo.lock) lists every Rust library. The names and logos of the agents belong to their owners, and Made is not affiliated with them.
+
 ## License
 
 [MIT](LICENSE)
