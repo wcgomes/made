@@ -33,10 +33,10 @@ jobs:
         include:
           - name: Windows
             os: windows-2025
-            tests: live_browser_is_shared live_agent_waits live_command_finds
+            tests: live_browser_is_shared live_agent_waits live_command_finds live_unused_browser
           - name: Linux
             os: ubuntu-24.04
-            tests: live_browser_is_shared live_agent_waits live_command_finds live_browser_keeps live_agent_command
+            tests: live_browser_is_shared live_agent_waits live_command_finds live_unused_browser live_browser_keeps live_agent_command
             restricted: "0"
           # As Ubuntu is installed: only programs with an AppArmor profile, like
           # an installed Chrome, get the user namespaces that Chrome's sandbox

@@ -735,7 +735,7 @@ Made MUST observe Claude Code only through the structured status-protocol emissi
 
 - Given two background sessions with pages open, both opened in one tab from Claude Code's agent view
 - When the user switches between them
-- Then the panel shows the page of the one on screen, and when no listed entry or more than one matches the title, the panel keeps the last conversation it knew
+- Then the panel shows the page of the one on screen, and when no listed entry or more than one matches the title, the panel shows the session of that tab that the user last started or prompted
 
 ### Requirement: Claude Code explorer follow and precedence
 

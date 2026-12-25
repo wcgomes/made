@@ -74,7 +74,7 @@ The work started from a prototype for macOS with Claude Code, whose files the ta
 - [x] 3.2 Measure AB-09 with a release build and a local test page (sharpness at the screen's density, click to visible change, scrolling frame rate, idle wakeups, terminal input delay while a page animates) and fix what misses it. Record the numbers in `wiki/performance.md`. (executor: main)
 
 ## Checkpoint
-- [ ] AB-07, AB-08, AB-09, `About Presentation` and `Responsiveness and Lightness` scenarios have a passing test or a recorded measurement.
+- [x] AB-07, AB-08, AB-09, `About Presentation` and `Responsiveness and Lightness` scenarios have a passing test or a recorded measurement.
 
 ## 4. Release
 

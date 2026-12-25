@@ -816,6 +816,46 @@ mod tests {
         }
     }
 
+    /// The time limit is short here, the way is the same.
+    #[test]
+    #[ignore = "runs the staged agent-browser and an installed Chrome"]
+    fn live_unused_browser_closes_and_a_watched_one_stays() {
+        let limit = Duration::from_millis(IDLE_TIMEOUT_MS.parse().unwrap());
+        assert_eq!(limit, Duration::from_secs(600));
+        assert!(KEEP_OPEN_EVERY * 2 < limit);
+        let temp = short_temp();
+        std::fs::create_dir(temp.path().join("notes")).unwrap();
+        std::fs::write(temp.path().join("notes/choice"), "installed").unwrap();
+        std::fs::write(temp.path().join("idle"), "4000").unwrap();
+        let pool = live_pool(temp.path(), temp.path());
+        let mut pane = pane(&pool);
+        pane.show(talk("one"));
+        pane.set_watching(true);
+        assert!(pane.open(&small_site()));
+        until("a browser", || {
+            let page = pane.page();
+            (page.running && !page.busy).then_some(())
+        });
+        let folder = pane.browser().unwrap().launcher.folder.clone();
+        let pid = || std::fs::read_to_string(folder.pid_file()).ok();
+        let first = pid();
+        // What Made asks now and then while the page is on screen.
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_secs(1));
+            pane.task(Task::CheckDialog);
+        }
+        assert!(pane.page().running && folder.is_alive());
+        assert_eq!(pid(), first, "the same browser");
+        pane.set_watching(false);
+        until("the end of an unused browser", || {
+            (!pane.page().running && !folder.is_alive()).then_some(())
+        });
+        assert!(pane.page().url.is_empty() && pane.page().error.is_none());
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(!folder.is_alive(), "it stays ended");
+        pool.end_all();
+    }
+
     /// Prints what `wiki/performance.md` records. Run it in a release build.
     #[test]
     #[ignore = "measures the staged agent-browser and an installed Chrome"]

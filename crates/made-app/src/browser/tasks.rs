@@ -3,7 +3,7 @@
 use super::*;
 
 /// How often a page on screen, which may only be read, counts as use.
-const KEEP_OPEN_EVERY: Duration = Duration::from_secs(4 * 60);
+pub(super) const KEEP_OPEN_EVERY: Duration = Duration::from_secs(4 * 60);
 /// How long a click or Enter may take to open a page dialog.
 pub(super) const DIALOG_DELAY: Duration = Duration::from_millis(300);
 /// How often an open dialog is checked for an answer of the agent.

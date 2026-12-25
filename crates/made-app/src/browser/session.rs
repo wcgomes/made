@@ -4,7 +4,7 @@ use super::*;
 
 /// A browser nobody uses closes itself, also when Made did not exit cleanly.
 /// Commands and input are use.
-const IDLE_TIMEOUT_MS: &str = "600000";
+pub(super) const IDLE_TIMEOUT_MS: &str = "600000";
 /// macOS limits a socket path to 104 bytes, Linux to 108.
 const MAX_SOCKET_PATH: usize = 100;
 /// The CLI's name of the browser. Each one has a folder of its own, so that a
@@ -159,6 +159,10 @@ impl Launcher {
         #[cfg(test)]
         if PlatformFamily::current() != PlatformFamily::Windows || !self.chrome.is_installed() {
             command.env(chrome::home_variable(), self.chrome.home());
+        }
+        #[cfg(test)]
+        if let Ok(idle) = std::fs::read_to_string(self.chrome.home().join("idle")) {
+            command.env("AGENT_BROWSER_IDLE_TIMEOUT_MS", idle);
         }
         made_platform::hide_console_window(&mut command);
         command

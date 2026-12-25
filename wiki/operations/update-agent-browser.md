@@ -38,7 +38,9 @@ A release can break these without a changelog entry. The code is in [`browser/`]
 | Any command starts Chrome when none runs; Made checks the pid file first | Browsers start by themselves |
 | Only commands and input reset the idle timer, not streaming; Made sends a command now and then while the page is watched | The browser closes under the user |
 | `install` prints `10/192 MB (5%)` and extracts to `~/.agent-browser/browsers/chrome-<version>`; its output says `Downloading Chrome <version> for` and `installed successfully`, and it extracts in place. The CLI takes the highest name as text (`.40` before `.192`), so Made names the program itself, by the paths of `chrome_binary_in_dir` | No progress, repeated question, an old Chrome, a download that About cannot remove |
-| A read command whose background process went away starts another one, and the folder it needs; a file in the folder's place stops it | A hidden browser stays after Quit |
+| A command whose background process went away starts another one, and the folder it needs; a file in the folder's place stops it | A hidden browser stays after Quit |
+| Such a command says so in stderr (`launched browser`), or with `--json` in `data.lifecycle.launched`, but only when it succeeds; Made then ends that browser | A browser that ended comes back by itself |
+| `AGENT_BROWSER_ARGS` takes one argument per line; a comma only separates before another `--`. Made gives `about:blank` as the first page, in place of Google's new tab page, which the CLI hides from its tab list | Blurry page, or an unknown first tab |
 | A command with another `AGENT_BROWSER_EXECUTABLE_PATH` than the running browser's relaunches it; Made keeps the one it started with | Open pages and sign-ins vanish |
 | The text `Navigation failed: net::ERR_ABORTED`. Chrome on Windows drops the first page while it starts, so Made asks once more when `DevToolsActivePort` is seconds old; `b.pid` stays as it was when the CLI starts Chrome again | The first page of an agent fails on Windows |
 | A background process whose Chrome did not start stays, with its files | "Opening…" for ever: Made asks `get url` once after each start |
