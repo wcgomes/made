@@ -268,6 +268,17 @@ impl Watcher {
                 Some(())
             }
             "url" => {
+                if given.is_narrow() {
+                    let shared = Arc::clone(&self.shared);
+                    let signals = self.signals.clone();
+                    let before = lock(&shared.frame).0;
+                    std::thread::spawn(move || {
+                        std::thread::sleep(IMAGE_LATE);
+                        if lock(&shared.frame).0 == before {
+                            let _ = signals.send(Signal::Restart);
+                        }
+                    });
+                }
                 self.set_url(message["url"].as_str()?, true);
                 None
             }

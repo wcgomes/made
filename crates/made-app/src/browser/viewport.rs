@@ -11,11 +11,15 @@ const NARROWEST_WINDOW: f32 = 500.0;
 /// Until the stream starts again for a new narrow size.
 pub(super) const RESTART_AFTER: Duration = Duration::from_millis(300);
 
+/// Until the stream starts again for a new narrow page without an image.
+pub(super) const IMAGE_LATE: Duration = Duration::from_secs(1);
+
 /// The size that the page was given, as the stream tells it. When the page is
 /// narrower than Chrome's window, Chrome sends images as wide as its window,
 /// with the page at their left, and leaves out the image after a change of the
-/// size. Starting the stream again brings the images back. Giving the size
-/// again would too, but it ends the phone that an agent may have set.
+/// size, and at times the one of a page just opened. Starting the stream again
+/// brings the images back. Giving the size again would too, but it ends the
+/// phone that an agent may have set.
 #[derive(Default)]
 pub(super) struct GivenSize(Option<egui::Vec2>);
 
@@ -30,6 +34,10 @@ impl GivenSize {
         let before = self.0.replace(egui::vec2(width, height));
         // The first one is what the stream started with.
         width < NARROWEST_WINDOW && before.is_some() && before != self.0
+    }
+
+    pub(super) fn is_narrow(&self) -> bool {
+        self.0.is_some_and(|given| given.x < NARROWEST_WINDOW)
     }
 
     /// Keep only the page of an image of `shown` points. Returns its size.
