@@ -158,7 +158,7 @@ impl TaskRunner {
         }
     }
 
-    fn run_task(&self, task: &Task) -> Result<String, String> {
+    pub(super) fn run_task(&self, task: &Task) -> Result<String, String> {
         let args = task.args(self.launcher.density);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         // It may start the browser: look for it.
@@ -171,9 +171,9 @@ impl TaskRunner {
         let before = pid();
         let output = self.launcher.output(&args)?;
         // When a browser ends during a question, the CLI starts another one to
-        // ask it again. Nobody wants that one. One that an agent has just
-        // started is not touched: it was there before.
-        if started_browser(&output.stdout, &output.stderr) && pid() != before {
+        // ask it again. Nobody wants that one. One that an agent's command
+        // started stays; a command that came just after this one fails.
+        if pid() != before && started_browser(&output) {
             folder.end_processes(&self.launcher.tools.cli);
             return Err("The browser was closed.".to_owned());
         }
@@ -319,10 +319,13 @@ impl TaskRunner {
     }
 }
 
-/// Whether a command of the CLI started the browser that answered it.
-pub(super) fn started_browser(stdout: &[u8], stderr: &[u8]) -> bool {
-    String::from_utf8_lossy(stderr).contains("launched browser")
-        || serde_json::from_slice::<Value>(stdout)
+/// Whether a command that a new process of the CLI answered started the
+/// browser. One that fails does not tell: a tab or a dialog it names is not
+/// there, because the browser is new.
+pub(super) fn started_browser(output: &Output) -> bool {
+    !output.status.success()
+        || String::from_utf8_lossy(&output.stderr).contains("launched browser")
+        || serde_json::from_slice::<Value>(&output.stdout)
             .is_ok_and(|reply| reply["data"]["lifecycle"]["launched"] == true)
 }
 

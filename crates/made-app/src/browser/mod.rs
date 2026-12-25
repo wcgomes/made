@@ -794,22 +794,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_command_tells_that_it_started_the_browser() {
-        let json = |launched: &str| {
-            format!(
-                r#"{{"success":true,"data":{{"hasDialog":false,"lifecycle":{{"launched":{launched}}}}}}}"#
-            )
-        };
-        assert!(started_browser(json("true").as_bytes(), b""));
-        assert!(!started_browser(json("false").as_bytes(), b""));
-        assert!(started_browser(
-            b"about:blank\n",
-            b"[agent-browser] launched browser\n"
-        ));
-        assert!(!started_browser(b"about:blank\n", b""));
-    }
-
     /// Wait for a page image, or fail with what is known of the stream.
     fn image(pane: &mut PaneBrowser, what: &str) {
         let asked = Instant::now();
@@ -902,6 +886,7 @@ mod tests {
         let _ = pane.take_frame();
         std::thread::sleep(Duration::from_secs(10));
         assert!(pane.take_frame().is_none(), "a still page sends no image");
+        drop(browser);
         pool.end_all();
     }
 
@@ -1243,34 +1228,49 @@ mod tests {
             PlatformFamily::Windows => ("taskkill", ["/F", "/PID"].as_slice()),
             PlatformFamily::MacOs | PlatformFamily::Linux => ("kill", ["-KILL"].as_slice()),
         };
-        if PlatformFamily::current() != PlatformFamily::Windows {
-            // Killed while Made asks it something: the CLI starts another one
-            // to ask again. Windows has no command that freezes a process.
-            // A check for a dialog, which is not asked again, may still wait.
-            std::thread::sleep(Duration::from_secs(1));
-            let frozen = Command::new("kill").args(["-STOP", pid.trim()]).status();
-            assert!(frozen.unwrap().success());
-            second.task(Task::Locate);
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        let killed = Command::new(program)
-            .args(arguments)
-            .arg(pid.trim())
-            .status();
-        assert!(killed.unwrap().success());
-        let asked = Instant::now();
-        let mut ended = Instant::now();
-        // It must also stay ended.
-        while ended.elapsed() < Duration::from_secs(3) {
-            if second.page().running {
-                ended = Instant::now();
-            }
-            if asked.elapsed() > Duration::from_secs(15) {
+        let kill = |pid: &str| {
+            let killed = Command::new(program).args(arguments).arg(pid).status();
+            assert!(killed.unwrap().success());
+            let pid = pid.parse().unwrap();
+            until("the end of a killed process", || {
+                made_platform::process_parent(pid).is_none().then_some(())
+            });
+        };
+        let ends = |pane: &PaneBrowser, what: &str| {
+            let asked = Instant::now();
+            let mut ended = Instant::now();
+            // It must also stay ended.
+            while ended.elapsed() < Duration::from_secs(2) {
+                if pane.page().running {
+                    ended = Instant::now();
+                }
                 let now = std::fs::read_to_string(&pid_file);
-                let gone = made_platform::process_parent(pid.trim().parse().unwrap()).is_none();
-                panic!("runs on: {pid} (gone: {gone}) was killed, {now:?} is noted");
+                assert!(
+                    asked.elapsed() < Duration::from_secs(15),
+                    "{pid} was killed and runs after {what}: {now:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(Duration::from_millis(20));
+        };
+        kill(pid.trim());
+        ends(&second, "its end");
+        // Nor does it come back when it ends just before Made asks it
+        // something, for which the CLI starts another one.
+        let browser = pool.browser(second_tab).unwrap();
+        let runner = TaskRunner {
+            launcher: browser.launcher.clone(),
+            shared: Arc::clone(&browser.shared),
+            wake: AppWake::default(),
+            signals: browser.signals.clone(),
+        };
+        drop(browser);
+        for task in [
+            Task::Locate,
+            Task::CheckDialog,
+            Task::SelectTab("t9".into()),
+        ] {
+            runner.run_task(&task).unwrap_err();
+            ends(&second, &format!("{task:?}"));
         }
         assert!(second.open(&site));
         until("a browser again", || {
@@ -1278,6 +1278,9 @@ mod tests {
             (page.running && !page.busy).then_some(())
         });
         assert_eq!(second.page().error, None);
+        // One that runs stays when a command fails.
+        runner.run_task(&Task::SelectTab("t9".into())).unwrap_err();
+        assert!(runner.launcher.folder.is_alive());
 
         // Also when it ends while it is starting.
         second.show(talk("four"));
