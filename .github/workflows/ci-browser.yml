@@ -111,11 +111,6 @@ jobs:
           set -euo pipefail
           unset CI
           read -r -a tests <<< "$TESTS"
-          if [ "$RUNNER_OS" = Windows ]; then
-            for i in 1 2 3 4 5 6; do
-              cargo test -p made-app --lib --locked -- --ignored --test-threads=1 --nocapture live_browser_is_shared 2>&1 | grep 'panicked\|ERR_\|test result' | sed "s/^/REPEAT $i /" || true
-            done
-          fi
           cargo test -p made-app --lib --locked -- --ignored --test-threads=1 --nocapture "${tests[@]}" \
             2>&1 | tee live.log
           grep -q "test result: ok\. ${#tests[@]} passed" live.log
