@@ -6,21 +6,9 @@
  * implementation lives in src/integration.ts and has no OpenCode imports.
  */
 
-import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { Plugin } from "@opencode/plugin/tui";
 import { createEffect } from "solid-js";
-import { createIntegration, type TuiPluginContext } from "./src/integration.ts";
-
-/** Only the desktop build of Made adds the skill to this package. */
-function browserSkill(): string | undefined {
-  try {
-    const path = fileURLToPath(new URL("./skills/made-browser/SKILL.md", import.meta.url));
-    return existsSync(path) ? path : undefined;
-  } catch {
-    return undefined;
-  }
-}
+import { createIntegration, findBrowserSkill, type TuiPluginContext } from "./src/integration.ts";
 
 export default Plugin.define({
   id: "made.opencode.bridge",
@@ -29,7 +17,7 @@ export default Plugin.define({
       context as TuiPluginContext,
       createEffect,
       {},
-      { browserSkill: browserSkill() },
+      { browserSkill: findBrowserSkill(import.meta.url) },
     );
   },
 });

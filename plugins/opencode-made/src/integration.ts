@@ -12,6 +12,9 @@
  * the limits keeps that from becoming a reconnect loop.
  */
 
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
 import {
   MAX_CONSECUTIVE_FATAL_CLOSURES,
   MAX_ERROR_CODE_LENGTH,
@@ -356,8 +359,8 @@ function positiveInteger(value: unknown, fallback: number): number {
 
 export const BROWSER_ENTRY = "made-browser";
 
-/** Attempts for one conversation, whose service may not be ready at first. */
-const MAX_NOTE_ATTEMPTS = 3;
+/** Waits before trying again, for a service that is not ready at first. */
+const NOTE_RETRY_MS = [1_000, 5_000, 15_000];
 
 interface EntryApi {
   put(input: { sessionID: string; key: string; value: unknown }): PromiseLike<unknown>;
@@ -395,25 +398,38 @@ export function browserInstruction(skill: string): string {
 export function createBrowserNote(
   client: () => BrowserClient | undefined,
   skill: string | undefined,
+  stopped: () => boolean,
+  retryMs: readonly number[] = NOTE_RETRY_MS,
 ): (sessionID: string) => void {
-  const attempts = new Map<string, number>();
-  return (sessionID) => {
-    const before = attempts.get(sessionID) ?? 0;
-    if (skill === undefined || before >= MAX_NOTE_ATTEMPTS) return;
-    // Until it fails, no other attempt.
-    attempts.set(sessionID, MAX_NOTE_ATTEMPTS);
-    const failed = () => attempts.set(sessionID, before + 1);
+  if (skill === undefined) return () => {};
+  const noted = new Set<string>();
+  const put = async (sessionID: string, attempt: number): Promise<void> => {
+    if (stopped()) return;
     try {
       const api = client();
       const session = api?.experimental?.session?.instructions ? api.experimental.session : api?.session;
-      const entry = session?.instructions?.entry;
-      if (!entry) return;
-      const input = { sessionID, key: BROWSER_ENTRY, value: browserInstruction(skill) };
-      Promise.resolve(entry.put(input)).catch(failed);
+      const value = browserInstruction(skill);
+      await session?.instructions?.entry?.put({ sessionID, key: BROWSER_ENTRY, value });
     } catch {
-      failed();
+      const wait = retryMs[attempt];
+      if (wait !== undefined) setTimeout(() => void put(sessionID, attempt + 1), wait).unref?.();
     }
   };
+  return (sessionID) => {
+    if (noted.has(sessionID)) return;
+    noted.add(sessionID);
+    void put(sessionID, 0);
+  };
+}
+
+/** The skill of the package at `root`. Only the desktop build of Made adds it. */
+export function findBrowserSkill(root: string): string | undefined {
+  try {
+    const path = fileURLToPath(new URL("./skills/made-browser/SKILL.md", root));
+    return existsSync(path) ? path : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function createIntegration(
@@ -443,7 +459,6 @@ export function createIntegration(
   }
 
   const options: MadeOptions = parsed.options;
-  const noteBrowser = createBrowserNote(() => context.client, files.browserSkill);
   const WebSocketCtor = getWebSocketFactory();
   if (!WebSocketCtor) {
     toast("Made bridge disabled: WebSocket unavailable");
@@ -1042,6 +1057,12 @@ export function createIntegration(
 
     infoBySession.set(sessionID, normalizeSessionInfo(result));
   };
+
+  const noteBrowser = createBrowserNote(
+    () => context.client,
+    files.browserSkill,
+    () => unloaded,
+  );
 
   const refresh = (force: boolean): void => {
     if (unloaded) return;

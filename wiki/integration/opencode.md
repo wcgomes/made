@@ -53,7 +53,7 @@ OpenCode v2.1.4 did not load a bare `.ts` path in the Phase 0 probe; it loaded t
 
 ## Configuration injection
 
-Nothing that a launch sets in the environment reaches the managed service, which reads `OPENCODE_CONFIG_CONTENT` and its skill folders only when it starts, usually before Made does. So the browser skill does not go through it: the plugin attaches an instruction entry to each conversation on screen (`createBrowserNote` in [`integration.ts`](../../plugins/opencode-made/src/integration.ts)), which a running service takes at once.
+The managed service reads its configuration (`OPENCODE_CONFIG_CONTENT` included) and its skill folders only when it starts, usually before Made does, so what a later launch sets there has no effect. So the browser skill does not go through it: the plugin attaches an instruction entry to each conversation on screen (`createBrowserNote` in [`integration.ts`](../../plugins/opencode-made/src/integration.ts)), which a running service takes at once. The entry is stored with the conversation and stays after Made is closed; subagent sessions do not inherit it, but their parent passes the skill on.
 
 Made composes `OPENCODE_CLI_CONFIG_CONTENT` in memory for the launch; it never edits the user's `cli.json`:
 
@@ -136,7 +136,7 @@ The plugin is pinned to this observed surface. Bridge protocol version gates maj
 
 ## Evidence and limits
 
-- Plugin tests: 39/39 plus typecheck (`plugins/opencode-made`).
+- Plugin tests pass, plus typecheck (`plugins/opencode-made`).
 - Phase 0 gate: 19/19 gate plus 5/5 supporting checks against OpenCode v2.1.4; see the [Phase 0 gate record](../records/20261025-phase-0-gate.md). The harness was removed after the gate.
 - App-level live session switching on the revised terminal-first build is still pending; the current evidence for bridge/config/root precedence is test-level plus historical real-OpenCode runs.
 - Connected view-directory follow is TUI-only; a folder selected in the OpenCode desktop app's own picker is not observable.
